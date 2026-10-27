@@ -86,7 +86,7 @@ them under `forge:` or `overlays:` is ignored, not an error:
 | `allow_forge_write` | Opt-in for an `external` run to attach a forge-write provider (type `fullsend-github`, `fullsend-gitlab-rw` or `fullsend-gitlab-forge`) or a provider with no definition (#9509) |
 | `privilege_levels` | Mint privilege per run-stage (ADR-0073)            |
 | `schema_version`   | Schema contract version (ADR-0127); absent = `1`; malformed, zero, negative or unsupported values fail load |
-| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Top level only** — not a `ForgeConfig` field, so it is not settable under `forge:` or `overlays:` (a `preflight_check:` key there is ignored, not an error) |
+| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Top level only** |
 
 The config-level `allowed_remote_resources` (the `config.yaml` layer over
 `config.base.yaml`) bounds the harness-level field, and every command
