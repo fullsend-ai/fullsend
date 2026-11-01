@@ -437,10 +437,9 @@ fullsend if the version is newer. A missing lock file is not an error.
 
 When `--forge` is specified, only that platform variant is locked. When omitted,
 all forge variants defined in the harness are resolved and the union of their
-dependencies is locked. If your agent's forge-specific files come only from a
-`base:` harness (your harness has no `forge:` block), pass `--forge <platform>`,
-for example `--forge github`, so `fullsend lock` pins them. Without it, the run
-warns that the lock entry does not pin them.
+dependencies is locked. A harness with no `forge:` block of its own, such as a
+thin child over a `base:` harness, locks every forge variant declared anywhere
+in its base chain, so the base's `forge.<platform>.*` files are pinned too.
 
 When the lock entry is current (the SHA256 of the harness and its `harness:`
 block matches), dependencies are resolved from the local cache without network
