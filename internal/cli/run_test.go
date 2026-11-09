@@ -10591,7 +10591,7 @@ func TestRunAgent_ReadonlyRepoFromBase(t *testing.T) {
 
 			out := buf.String()
 			require.Contains(t, out, "Scanning target repo context files", "the run must get past the read-only step")
-			assert.Equal(t, tc.want, strings.Contains(out, "Target repo set to read-only"))
+			assert.Equal(t, tc.want, strings.Contains(out, "Target repo tree set read-only"))
 		})
 	}
 }
