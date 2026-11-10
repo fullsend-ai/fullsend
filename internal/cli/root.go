@@ -102,6 +102,7 @@ func newRootCmd() *cobra.Command {
 	cmd.AddCommand(newResolveMRSourceCmd())
 	cmd.AddCommand(newCheckProtectedBranchCmd())
 	cmd.AddCommand(newCICmd())
+	cmd.AddCommand(newPushSignedCmd())
 	cmd.AddCommand(newLintCmd())
 	cmd.AddCommand(newSelfUpdateCmd())
 	return cmd
