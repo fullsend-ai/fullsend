@@ -121,7 +121,7 @@ func (h *Handler) handleBotRole(w http.ResponseWriter, r *http.Request) {
 		reason := authFailureReason(oidcErr)
 		spanFromContext(r.Context()).setStr(authFailureAttr, reason)
 		log.Printf("bot-role authentication failed: reason=%s: %v", reason, oidcErr)
-		writeError(w, http.StatusUnauthorized, "authentication failed")
+		writeOIDCAuthError(w, oidcErr)
 		return
 	}
 

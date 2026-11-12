@@ -274,7 +274,7 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			reason := authFailureReason(err)
 			root.setStr(authFailureAttr, reason)
 			log.Printf("/v1/status authentication failed: reason=%s", reason)
-			writeError(w, http.StatusUnauthorized, "authentication failed")
+			writeOIDCAuthError(w, err)
 			return
 		}
 		h.handleStatusWithAuth(w, auth)
@@ -374,7 +374,7 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		reason := authFailureReason(oidcErr)
 		root.setStr(authFailureAttr, reason)
 		log.Printf("authentication failed: reason=%s: %v", reason, oidcErr)
-		writeError(w, http.StatusUnauthorized, "authentication failed")
+		writeOIDCAuthError(w, oidcErr)
 		return
 	}
 
