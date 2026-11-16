@@ -404,6 +404,10 @@ func clonePerRepo(src *perRepoConfig) *perRepoConfig {
 		v := *src.KillSwitch
 		out.KillSwitch = &v
 	}
+	if src.ResolveFixedThreads != nil {
+		v := *src.ResolveFixedThreads
+		out.ResolveFixedThreads = &v
+	}
 	if src.Roles != nil {
 		out.Roles = cloneStringSlice(src.Roles)
 	}
@@ -490,6 +494,10 @@ func applyManagedLayer(out, child *perRepoConfig) {
 	}
 	if child.Runtime != "" {
 		out.Runtime = child.Runtime
+	}
+	if child.ResolveFixedThreads != nil {
+		v := *child.ResolveFixedThreads
+		out.ResolveFixedThreads = &v
 	}
 	if child.Roles != nil {
 		out.Roles = cloneStringSlice(child.Roles)
