@@ -104,7 +104,7 @@ func TestSearchJQL(t *testing.T) {
 		{
 			name:     "one project, default predicate",
 			projects: []string{"PROJ"},
-			want:     `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`,
+			want:     `project = "PROJ" AND (statusCategory != Done)`,
 		},
 		{
 			name:     "one project, configured predicate with ORDER BY",
@@ -224,8 +224,8 @@ func TestRun_InvalidScopeMakesNoJiraRequest(t *testing.T) {
 }
 
 // TestRun_TwoProjectsShareOneSearch: the set is searched once, scoped to
-// both projects, so M and the pagination budget apply across the set and
-// N selects across it.
+// both projects and to the backfill window, with no row limit, and N
+// selects across it.
 func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newProjectRolesClient()
@@ -241,7 +241,6 @@ func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
 		JQL:          `labels = x OR project = OTHER ORDER BY created ASC`,
-		M:            3,
 		N:            2,
 	})
 	if err := p.Run(context.Background()); err != nil {
@@ -250,10 +249,10 @@ func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 	if mc.searchCalls != 1 {
 		t.Errorf("SearchIssues called %d times, want once for the whole set", mc.searchCalls)
 	}
-	if mc.lastLimit != 3 {
-		t.Errorf("SearchIssues limit = %d, want M = 3 across the set", mc.lastLimit)
+	if mc.lastLimit != 0 {
+		t.Errorf("SearchIssues limit = %d, want 0: no row limit across the set", mc.lastLimit)
 	}
-	if want := `project in ("ALPHA", "BETA") AND (labels = x OR project = OTHER) ORDER BY created ASC`; mc.lastQuery != want {
+	if want := `(project in ("ALPHA", "BETA") AND (labels = x OR project = OTHER)) AND updated >= "-24h" ORDER BY created ASC`; mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
 	// N = 2 of the candidates are processed: each processed issue gets its
