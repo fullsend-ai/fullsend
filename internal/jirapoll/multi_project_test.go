@@ -56,9 +56,9 @@ func newProjectRolesClient() *projectRolesClient {
 	}
 }
 
-func (c *projectRolesClient) SearchIssues(ctx context.Context, jql string, limit int) ([]jira.Issue, error) {
+func (c *projectRolesClient) SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
 	c.searchCalls++
-	return c.mockClient.SearchIssues(ctx, jql, limit)
+	return c.mockClient.SearchIssues(ctx, jql, limit, properties...)
 }
 
 func (c *projectRolesClient) GetProjectRoleActors(_ context.Context, project string) (map[string]jira.ProjectRoleActors, error) {
