@@ -255,16 +255,16 @@ func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 	if want := `(project in ("ALPHA", "BETA") AND (labels = x OR project = OTHER)) AND updated >= "-24h" ORDER BY created ASC`; mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
-	// N = 2 issues of the 3 candidates are processed: each processed issue
-	// gets its lastCheck read under the lock.
-	locked := 0
+	// N = 2 of the candidates are processed: each processed issue gets its
+	// write-check property.
+	processed := 0
 	for _, key := range []string{"ALPHA-1", "BETA-1", "ALPHA-2", "BETA-2", "ALPHA-3"} {
 		if _, ok := mc.properties[key]; ok {
-			locked++
+			processed++
 		}
 	}
-	if locked > 2 {
-		t.Errorf("%d issues were processed, want at most N = 2 across the set", locked)
+	if processed > 2 {
+		t.Errorf("%d issues were processed, want at most N = 2 across the set", processed)
 	}
 }
 
