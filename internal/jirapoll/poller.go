@@ -504,7 +504,7 @@ func (p *Poller) searchCandidates(ctx context.Context, jql string) ([]jira.Issue
 // ID, which stays the same when an issue moves between projects of the
 // set, or its key when Jira serves no ID. Jira can return the same issue
 // twice when results shift between the pages of one search; processing it
-// once per cycle keeps its lock, checkpoint and dispatches single.
+// once per cycle keeps its checkpoint and dispatches single.
 func uniqueIssues(issues []jira.Issue) []jira.Issue {
 	seen := make(map[string]bool, len(issues))
 	unique := issues[:0:0]
