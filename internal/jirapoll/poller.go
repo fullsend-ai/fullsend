@@ -20,7 +20,6 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
-	"github.com/fullsend-ai/fullsend/internal/jql"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/randutil"
 )
@@ -544,7 +543,7 @@ func uniqueIssues(issues []jira.Issue) []jira.Issue {
 // WARNING, once per cycle: under a backlog that order can leave older
 // requests waiting until they leave the window.
 func (p *Poller) windowJQL(query string) string {
-	predicate, orderBy := jql.SplitOrderBy(query)
+	predicate, orderBy := config.SplitJQLOrderBy(query)
 	windowed := fmt.Sprintf(`updated >= "-%dh"`, int(math.Ceil(p.opts.FirstPollBackfillWindow.Hours())))
 	if predicate = strings.TrimSpace(predicate); predicate != "" {
 		windowed = "(" + predicate + ") AND " + windowed
