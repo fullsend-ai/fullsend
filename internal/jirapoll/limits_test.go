@@ -83,11 +83,11 @@ func limitsTestIssue(t *testing.T, targetForge string, n int, matcher EventMatch
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 
 	p := newTestPoller(mc, matcher, Options{
-		TargetRepo:  "acme/platform",
-		TargetForge: targetForge,
-		GitLabURL:   "https://gitlab.example.com",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		TargetForge:  targetForge,
+		GitLabURL:    "https://gitlab.example.com",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	pc, err := p.processIssue(context.Background(), idleTestIssue(123, now.Add(-48*time.Hour), now))
 	if err != nil {
