@@ -10,8 +10,6 @@ import (
 	"unicode"
 
 	"gopkg.in/yaml.v3"
-
-	"github.com/fullsend-ai/fullsend/internal/jql"
 )
 
 // Issue-tracker provider names accepted as keys under tracker:.
@@ -251,6 +249,9 @@ func (j *JiraTrackingConfig) HasConnectionSettings() bool {
 	return j != nil && (j.BaseURL != "" || j.APIURL != "" || j.Project != "" || j.RunLabel != "" || j.Poll != nil)
 }
 
+// jqlOrderByRe finds a trailing ORDER BY clause, case-insensitively.
+var jqlOrderByRe = regexp.MustCompile(`(?i)\border\s+by\b`)
+
 // ScopeJQLToProject scopes query to project as
 // `project = "<project>" AND (<predicate>)`, keeping a trailing ORDER BY
 // clause after the closing parenthesis. The ORDER BY is located outside
@@ -258,10 +259,29 @@ func (j *JiraTrackingConfig) HasConnectionSettings() bool {
 // value is not split. An empty predicate (a query that is only an
 // ORDER BY clause) yields `project = "<project>"` plus the ORDER BY.
 func ScopeJQLToProject(project, query string) string {
-	predicate, orderBy := jql.SplitOrderBy(query)
+	return ScopeJQLToProjects([]string{project}, query)
+}
+
+// ScopeJQLToProjects scopes query to exactly projects the way
+// ScopeJQLToProject scopes it to one project. A one-item set yields the
+// same JQL as ScopeJQLToProject; a larger set uses
+// `project in ("<A>", "<B>") AND (<predicate>)`. The caller validates the
+// keys and the predicate's parentheses (see ValidJiraProjectKey and
+// JQLParensBalanced): this function only formats.
+func ScopeJQLToProjects(projects []string, query string) string {
+	predicate, orderBy := SplitJQLOrderBy(query)
 	predicate = strings.TrimSpace(predicate)
-	// Quote the key so a reserved-word key (AND, OR, IN) stays a value.
-	scoped := fmt.Sprintf("project = %q", project)
+	// Quote each key so a reserved-word key (AND, OR, IN) stays a value.
+	quoted := make([]string, len(projects))
+	for i, project := range projects {
+		quoted[i] = fmt.Sprintf("%q", project)
+	}
+	var scoped string
+	if len(quoted) == 1 {
+		scoped = "project = " + quoted[0]
+	} else {
+		scoped = "project in (" + strings.Join(quoted, ", ") + ")"
+	}
 	if predicate != "" {
 		scoped += " AND (" + predicate + ")"
 	}
@@ -269,6 +289,56 @@ func ScopeJQLToProject(project, query string) string {
 		scoped += " " + orderBy
 	}
 	return scoped
+}
+
+// SplitJQLOrderBy splits query at its last ORDER BY that is outside a
+// quoted string, returning the predicate and the ORDER BY clause.
+func SplitJQLOrderBy(query string) (string, string) {
+	query = strings.TrimSpace(query)
+	quoted := quotedRanges(query)
+	matches := jqlOrderByRe.FindAllStringIndex(query, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		start := matches[i][0]
+		if inRanges(start, quoted) {
+			continue
+		}
+		return query[:start], strings.TrimSpace(query[start:])
+	}
+	return query, ""
+}
+
+// quotedRanges returns the [start, end) byte ranges of single- or
+// double-quoted strings in s, honoring backslash escapes.
+func quotedRanges(s string) [][2]int {
+	var out [][2]int
+	var quote byte
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0 && c == '\\':
+			i++
+		case quote != 0 && c == quote:
+			out = append(out, [2]int{start, i + 1})
+			quote = 0
+		case quote == 0 && (c == '"' || c == '\''):
+			quote = c
+			start = i
+		}
+	}
+	if quote != 0 {
+		out = append(out, [2]int{start, len(s)})
+	}
+	return out
+}
+
+func inRanges(pos int, ranges [][2]int) bool {
+	for _, r := range ranges {
+		if pos >= r[0] && pos < r[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // JiraAllowedTargets lists the Jira projects (by key) agents may create
@@ -446,6 +516,12 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 // followed by uppercase letters, digits, or underscores.
 var jiraProjectKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
+// ValidJiraProjectKey reports whether key is a Jira project key in the
+// form tracker.jira.project accepts (see jiraProjectKeyRe).
+func ValidJiraProjectKey(key string) bool {
+	return jiraProjectKeyRe.MatchString(key)
+}
+
 // validPathSegments reports whether p is a slash-separated path with at
 // least minSegments segments and no empty segment.
 func validPathSegments(p string, minSegments int) bool {
@@ -544,7 +620,7 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	if !jiraProjectKeyRe.MatchString(j.Project) {
 		return fmt.Errorf("tracker.jira: project %q must be a Jira project key (for example PROJ)", j.Project)
 	}
-	if j.Poll != nil && !jqlParensBalanced(j.Poll.Query) {
+	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
 	}
 	if limit := j.PollMaxDispatchesPerCycle(); limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
@@ -553,14 +629,15 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	return nil
 }
 
-// jqlParensBalanced reports whether the parentheses of query, ignoring
+// JQLParensBalanced reports whether the parentheses of query, ignoring
 // those inside quoted strings, are balanced and never close before they
-// open.
-func jqlParensBalanced(query string) bool {
-	quoted := jql.QuotedRanges(query)
+// open. A query that passes cannot close the parenthesis ScopeJQLToProjects
+// wraps it in, so it cannot widen the project scope.
+func JQLParensBalanced(query string) bool {
+	quoted := quotedRanges(query)
 	depth := 0
 	for i := 0; i < len(query); i++ {
-		if jql.InRanges(i, quoted) {
+		if inRanges(i, quoted) {
 			continue
 		}
 		switch query[i] {
