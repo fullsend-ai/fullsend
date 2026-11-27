@@ -49,10 +49,10 @@ func addTriageComment(mc *mockClient, key, id string, t time.Time) {
 
 func idleTestPoller(mc *mockClient, t *testing.T) *Poller {
 	return newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 }
 
@@ -434,11 +434,11 @@ func TestFilterActiveDecision(t *testing.T) {
 func TestFilterActiveGitLabTargetReadsItsOwnKey(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	opts := Options{
-		TargetRepo:  "group/project",
-		TargetForge: TargetForgeGitLab,
-		GitLabURL:   "https://gitlab.example.com",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "group/project",
+		TargetForge:  TargetForgeGitLab,
+		GitLabURL:    "https://gitlab.example.com",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	}
 	issue := idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Hour))
 
@@ -677,7 +677,7 @@ func timeLimitPoller(t *testing.T, mc *mockClient, slow map[string]bool, cycle, 
 	return newTestPoller(slowClient{mc, slow}, &stubMatcher{agents: []string{"triage"}}, Options{
 		TargetRepo:     "acme/platform",
 		JiraBaseURL:    "https://acme.atlassian.net",
-		JiraProject:    "PROJ",
+		JiraProjects:   []string{"PROJ"},
 		OutputPath:     filepath.Join(t.TempDir(), "dispatches.json"),
 		CycleTimeLimit: cycle,
 		IssueTimeLimit: issue,
@@ -815,7 +815,7 @@ func TestRunTimeLimitOutcomes(t *testing.T) {
 			p := newTestPoller(slowSearchClient{mc, late}, &stubMatcher{agents: []string{"triage"}}, Options{
 				TargetRepo:     "acme/platform",
 				JiraBaseURL:    "https://acme.atlassian.net",
-				JiraProject:    "PROJ",
+				JiraProjects:   []string{"PROJ"},
 				OutputPath:     out,
 				CycleTimeLimit: 50 * time.Millisecond,
 			})
