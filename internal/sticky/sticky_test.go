@@ -1,9 +1,11 @@
 package sticky
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -306,7 +308,8 @@ func TestPost_CreateNew_TruncatesOversizedBody(t *testing.T) {
 
 			comments := client.IssueComments["o/r/1"]
 			require.Len(t, comments, 1)
-			assert.LessOrEqual(t, len(comments[0].Body), tt.want)
+			assert.Equal(t, tt.want, len(comments[0].Body))
+			assert.Contains(t, comments[0].Body, strings.Repeat("a", 400))
 			assert.True(t, strings.HasPrefix(comments[0].Body, "<!-- test -->\n"))
 			assert.Contains(t, comments[0].Body, "truncated")
 		})
@@ -343,6 +346,23 @@ func TestPost_DryRun(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, commentURL)
 
+	assert.Empty(t, client.IssueComments)
+	assert.Empty(t, client.UpdatedComments)
+}
+
+func TestPost_DryRun_TruncatesOversizedBody(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.AuthenticatedUser = "bot"
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+
+	cfg := Config{Marker: "<!-- test -->", DryRun: true}
+	body := strings.Repeat("a", defaultMaxSize+1000)
+	commentURL, err := Post(context.Background(), client, "o", "r", 1, body, cfg, printer)
+	require.NoError(t, err)
+	assert.Empty(t, commentURL)
+
+	assert.Contains(t, buf.String(), "Body length: "+strconv.Itoa(defaultMaxSize))
 	assert.Empty(t, client.IssueComments)
 	assert.Empty(t, client.UpdatedComments)
 }
