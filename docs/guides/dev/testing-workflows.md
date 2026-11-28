@@ -84,9 +84,10 @@ The `Jira poll batch check` workflow
 (`.github/workflows/jira-poll-batch-check.yml`) shows on GitHub that a batch
 at those limits arrives whole. It runs one real poll cycle against a fake Jira
 (`hack/prove-jira-poll-batch`), so the batch is as large as the driver allows,
-and sends it along the same path as the managed workflow: a job output of a
-reusable workflow, then an input of a second reusable workflow, then one
-matrix job per record. Each matrix job compares the record it received with
+and sends it along the same path as the managed workflow: an artifact from
+the poll job to the matrix job, that job's output returned by a reusable
+workflow, then an input of a second reusable workflow, then one matrix job
+per record. Each matrix job compares the record it received with
 the one the batch held, and a last job checks that every record got a job. No
 agent runs, and the check needs no Jira site, secrets or mint.
 

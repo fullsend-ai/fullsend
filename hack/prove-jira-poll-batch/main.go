@@ -158,7 +158,7 @@ func runCycle(c batchCase, fillerLen int, targetRepo, out string) (int, error) {
 		// A fixed site name, so a record's size does not depend on the
 		// fake server's port.
 		JiraBaseURL:           "https://example.atlassian.net",
-		JiraProject:           "PROJ",
+		JiraProjects:          []string{"PROJ"},
 		OutputPath:            out,
 		MaxDispatchesPerCycle: config.MaxJiraPollMaxDispatchesPerCycle,
 	})

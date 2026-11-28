@@ -46,28 +46,20 @@ if digest '{"agent":' >/dev/null 2>&1; then
   fail "input that is not JSON produced a digest"
 fi
 
-# The poll stand-in builds the matrix output with the real workflow's step.
-matrix_step() {
-  awk '
-    /^      - name: Build dispatch matrix$/ { on = 1 }
-    on && seen && /^      - / { exit }
-    on {
-      seen = 1
-      if ($0 ~ /^[[:space:]]*$/) { blank = blank $0 "\n"; next }
-      printf "%s%s\n", blank, $0
-      blank = ""
-    }
-  ' "$1"
-}
-real_step="$(matrix_step "${WORKFLOWS}/reusable-poll-jira.yml")"
-[[ -n "${real_step}" ]] || fail "reusable-poll-jira.yml has no Build dispatch matrix step"
-[[ "$(matrix_step "${WORKFLOWS}/jira-poll-batch-check-poll.yml")" == "${real_step}" ]] ||
-  fail "the Build dispatch matrix step of jira-poll-batch-check-poll.yml differs from reusable-poll-jira.yml"
+# The poll stand-in builds the matrix output in the real workflow's matrix
+# job, which differs only in taking its runner and timeout from inputs.
+matrix_job() { awk '/^  matrix:$/ { on = 1 } on && !/^    (runs-on|timeout-minutes): /' "$1"; }
+real_job="$(matrix_job "${WORKFLOWS}/reusable-poll-jira.yml")"
+[[ -n "${real_job}" ]] || fail "reusable-poll-jira.yml has no matrix job"
+[[ "$(matrix_job "${WORKFLOWS}/jira-poll-batch-check-poll.yml")" == "${real_job}" ]] ||
+  fail "the matrix job of jira-poll-batch-check-poll.yml differs from reusable-poll-jira.yml"
 
-# Both return the matrix as the poll job's output.
+# Both return that job's output, and feed the job from the poll job's
+# artifact under the same name.
 for workflow in reusable-poll-jira.yml jira-poll-batch-check-poll.yml; do
-  contains "${WORKFLOWS}/${workflow}" 'value: ${{ jobs.poll.outputs.matrix }}'
-  contains "${WORKFLOWS}/${workflow}" 'matrix: ${{ steps.matrix.outputs.matrix }}'
+  contains "${WORKFLOWS}/${workflow}" "value: \${{ jobs.matrix.outputs.matrix || '{\"include\":[]}' }}"
+  contains "${WORKFLOWS}/${workflow}" 'dispatch_count: ${{ steps.check.outputs.count }}'
+  contains "${WORKFLOWS}/${workflow}" 'name: fullsend-jira-dispatches-${{ steps.check.outputs.artifact_suffix }}'
 done
 
 # The caller hands the matrix on under the managed caller's condition.
