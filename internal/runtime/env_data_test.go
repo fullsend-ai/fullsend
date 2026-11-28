@@ -506,7 +506,7 @@ func TestEnvDataLoad_IgnoresPlantedModules(t *testing.T) {
 // not from a directory early on the launch PATH.
 func TestEnvDataLoad_PinsPythonFromDefaultPath(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("as root every directory is writable")
+		t.Skip("env_data.go gates its writable-ancestor filter on `test -O /`; as root the trusted PATH degenerates and the planted launch-PATH python3 would be pinned")
 	}
 	if err := exec.Command("/bin/sh", "-c", "command -p -v python3").Run(); err != nil {
 		t.Skip("no python3 on the default PATH")

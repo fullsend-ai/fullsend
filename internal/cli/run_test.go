@@ -495,14 +495,11 @@ func TestRequireFullsendConfig_MissingFile(t *testing.T) {
 }
 
 func TestRequireFullsendConfig_UnreadableFile(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("running as root bypasses file permission checks")
-	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("version: 1"), 0o644))
-	require.NoError(t, os.Chmod(path, 0o000))
-	t.Cleanup(func() { os.Chmod(path, 0o644) })
+	// A config path under a regular file fails with ENOTDIR for any user,
+	// root included, so this needs no chmod and no root skip.
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o644))
+	path := filepath.Join(blocker, "config.yaml")
 
 	printer := ui.New(io.Discard)
 	cfg, err := requireFullsendConfig(path, printer)
