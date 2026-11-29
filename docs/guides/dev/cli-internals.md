@@ -193,7 +193,8 @@ fullsend
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
 │       ├── --number <int>                   #     Issue number
-│       ├── --state closed                   #     Portable closure; one selector required
+│       ├── --state started                  #     Jira only: move to an in-progress status; one selector required
+│       ├── --state closed                   #     Portable closure on all trackers; one selector required
 │       ├── --transition <name>              #     Exact Jira transition name
 │       ├── --status <name>                  #     Exact Jira destination status
 │       ├── --resolution <id-or-name>        #     Jira resolution allowed by the transition
