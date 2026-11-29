@@ -20,6 +20,22 @@ type transitionJira struct {
 	calls             int
 	key, id, comment  string
 	fields            map[string]any
+	defaultRes        *jira.Resolution
+	resErr            error
+	resCalls          int
+	commentErr        error
+}
+
+func (f *transitionJira) CreateComment(ctx context.Context, key, body string) (*jira.Comment, error) {
+	if f.commentErr != nil {
+		return nil, f.commentErr
+	}
+	return f.FakeJiraClient.CreateComment(ctx, key, body)
+}
+
+func (f *transitionJira) DefaultResolution(context.Context) (*jira.Resolution, error) {
+	f.resCalls++
+	return f.defaultRes, f.resErr
 }
 
 func (f *transitionJira) ListTransitions(context.Context, string) ([]jira.Transition, error) {
@@ -47,7 +63,6 @@ func TestJiraTransition(t *testing.T) {
 		{name: "missing", opts: TransitionOptions{Name: "Review"}, wantErr: "no matching"},
 		{name: "case sensitive", opts: TransitionOptions{Name: "review"}, transitions: []jira.Transition{review}, wantErr: "no matching"},
 		{name: "ambiguous", opts: TransitionOptions{Name: "Review"}, transitions: []jira.Transition{review, review}, wantErr: "ambiguous"},
-		{name: "ambiguous close", opts: TransitionOptions{State: "closed"}, transitions: []jira.Transition{close, close}, wantErr: "ambiguous"},
 		{name: "no id", opts: TransitionOptions{Name: "Review"}, transitions: []jira.Transition{{Name: "Review"}}, wantErr: "no ID"},
 		{name: "list error", opts: TransitionOptions{Name: "Review"}, listErr: forge.ErrNotFound, wantErr: "not found"},
 		{name: "apply error", opts: TransitionOptions{Name: "Review"}, transitions: []jira.Transition{review}, applyErr: errors.New("permission denied"), wantErr: "permission denied"},
@@ -93,7 +108,7 @@ func TestTransitionFields(t *testing.T) {
 		{"bad data", "Fixed", map[string]jira.TransitionField{"resolution": {AllowedValues: []json.RawMessage{json.RawMessage(`"bad"`), json.RawMessage(`{"name":"Fixed"}`)}}}, "must match one"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			fields, err := transitionFields(jira.Transition{Name: "Close", Fields: tt.fields}, tt.res, "")
+			fields, err := transitionFields(jira.Transition{Name: "Close", Fields: tt.fields}, tt.res, "", nil)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
@@ -164,6 +179,7 @@ func TestForgeTransition(t *testing.T) {
 		{name: "unsupported", opts: TransitionOptions{Name: "Review"}, wantErr: "not supported"},
 		{name: "resolution", opts: TransitionOptions{State: "closed", Resolution: "Fixed"}, wantErr: "not supported"},
 		{name: "invalid", opts: TransitionOptions{State: "open"}, wantErr: "unsupported lifecycle"},
+		{name: "started", opts: TransitionOptions{State: "started"}, wantErr: "not supported"},
 		{name: "get fails", opts: TransitionOptions{State: "closed"}, getErr: forge.ErrNotFound, wantErr: "not found"},
 		{name: "close fails", opts: TransitionOptions{State: "closed", Comment: "done"}, closeErr: errors.New("close denied"), wantErr: "close denied", closes: 1},
 		{name: "comment fails", opts: TransitionOptions{State: "closed", Comment: "done"}, commentErr: errors.New("comment denied"), wantErr: "issue is closed, but", closes: 1, comments: 1},
@@ -236,7 +252,7 @@ func TestTransitionAutomaticResolution(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tr := jira.Transition{Name: "Close", Fields: map[string]jira.TransitionField{"resolution": {Required: !tt.optional, HasDefaultValue: tt.defaulted, AllowedValues: tt.values}}}
-			fields, err := transitionFields(tr, "", "")
+			fields, err := transitionFields(tr, "", "", nil)
 			if tt.wantErr {
 				require.ErrorContains(t, err, "requires a resolution")
 				return
@@ -285,5 +301,148 @@ func TestForgeTransitionRejectsPullRequests(t *testing.T) {
 				assert.Zero(t, f.comments)
 			})
 		}
+	}
+}
+
+func jiraStatus(name, category string) jira.Status {
+	return jira.Status{Name: name, StatusCategory: jira.StatusCategory{Key: category}}
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestJiraTransitionSemanticState(t *testing.T) {
+	newMove := jira.Transition{ID: "11", Name: "New", To: jiraStatus("New", "new")}
+	refine := jira.Transition{ID: "12", Name: "Refinement", To: jiraStatus("Refinement", "new")}
+	start := jira.Transition{ID: "21", Name: "Start", To: jiraStatus("In Progress", "indeterminate")}
+	review := jira.Transition{ID: "22", Name: "Review", To: jiraStatus("Review", "indeterminate")}
+	coding := jira.Transition{ID: "23", Name: "Code", To: jiraStatus("Coding", "indeterminate")}
+	closed := jira.Transition{ID: "31", Name: "Close", To: jiraStatus("Closed", "done")}
+	done := jira.Transition{ID: "32", Name: "Finish", To: jiraStatus("done", "done")}
+	pending := jira.Transition{ID: "33", Name: "Release", To: jiraStatus("Release Pending", "done")}
+	resolve := jira.Transition{ID: "34", Name: "Resolve", To: jiraStatus("Resolved", "done")}
+	for _, tt := range []struct {
+		name           string
+		state          string
+		current        string
+		transitions    []jira.Transition
+		wantTransition string
+		wantCandidates []TransitionCandidate
+	}{
+		{name: "start from new", state: "started", current: "new", transitions: []jira.Transition{newMove, refine, start, closed}, wantTransition: "Start"},
+		{name: "start prefers In Progress", state: "started", current: "new", transitions: []jira.Transition{review, start}, wantTransition: "Start"},
+		{name: "start without category", state: "started", transitions: []jira.Transition{coding}, wantTransition: "Code"},
+		{name: "start ambiguous", state: "started", current: "new", transitions: []jira.Transition{review, coding, closed}, wantCandidates: []TransitionCandidate{{"Review", "Review"}, {"Code", "Coding"}}},
+		{name: "start duplicate default", state: "started", current: "new", transitions: []jira.Transition{start, start}, wantCandidates: []TransitionCandidate{{"Start", "In Progress"}, {"Start", "In Progress"}}},
+		{name: "close prefers Done", state: "closed", current: "indeterminate", transitions: []jira.Transition{resolve, closed, done}, wantTransition: "Finish"},
+		{name: "close prefers Closed", state: "closed", current: "indeterminate", transitions: []jira.Transition{pending, closed}, wantTransition: "Close"},
+		{name: "close falls back to Resolved", state: "closed", current: "new", transitions: []jira.Transition{pending, resolve}, wantTransition: "Resolve"},
+		{name: "close ambiguous", state: "closed", current: "new", transitions: []jira.Transition{pending, {ID: "35", Name: "Reject", To: jiraStatus("Rejected", "done")}}, wantCandidates: []TransitionCandidate{{"Release", "Release Pending"}, {"Reject", "Rejected"}}},
+		{name: "close duplicate default", state: "closed", current: "new", transitions: []jira.Transition{closed, closed, done, done}, wantCandidates: []TransitionCandidate{{"Close", "Closed"}, {"Close", "Closed"}, {"Finish", "done"}, {"Finish", "done"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			issue := &jira.Issue{Fields: jira.IssueFields{Status: jiraStatus("Current", tt.current), IssueType: &jira.IssueType{Name: "Story", HierarchyLevel: intPtr(0)}}}
+			f := &transitionJira{FakeJiraClient: &FakeJiraClient{Issues: map[string]*jira.Issue{"P-1": issue}}, transitions: tt.transitions}
+			c, err := NewJiraClient(f, "https://example.atlassian.net")
+			require.NoError(t, err)
+			result, err := c.TransitionIssue(context.Background(), "P", 1, TransitionOptions{State: tt.state, Comment: "Started"})
+			require.NoError(t, err)
+			assert.Equal(t, "Story", result.IssueType)
+			assert.Equal(t, intPtr(0), result.HierarchyLevel)
+			if tt.wantCandidates != nil {
+				assert.True(t, result.Skipped)
+				assert.False(t, result.Changed)
+				assert.Contains(t, result.Reason, "--transition")
+				assert.Equal(t, tt.wantCandidates, result.Candidates)
+				assert.Zero(t, f.calls)
+				assert.Empty(t, f.Comments, "a skip must not post the comment")
+				return
+			}
+			assert.False(t, result.Skipped)
+			assert.True(t, result.Changed)
+			assert.Equal(t, tt.wantTransition, result.Transition)
+			assert.Equal(t, 1, f.calls)
+			assert.Equal(t, "Started", f.comment)
+		})
+	}
+}
+
+func TestJiraTransitionStartedAlreadySatisfied(t *testing.T) {
+	start := jira.Transition{ID: "21", Name: "Start", To: jiraStatus("In Progress", "indeterminate")}
+	for _, category := range []string{"indeterminate", "done"} {
+		for _, comment := range []Body{"", "Picked up"} {
+			t.Run(category+"/"+string(comment), func(t *testing.T) {
+				issue := &jira.Issue{Fields: jira.IssueFields{Status: jiraStatus("Current", category), IssueType: &jira.IssueType{Name: "Epic", HierarchyLevel: intPtr(1)}}}
+				f := &transitionJira{FakeJiraClient: &FakeJiraClient{Issues: map[string]*jira.Issue{"P-1": issue}}, transitions: []jira.Transition{start}}
+				c, err := NewJiraClient(f, "https://example.atlassian.net")
+				require.NoError(t, err)
+				result, err := c.TransitionIssue(context.Background(), "P", 1, TransitionOptions{State: "started", Comment: comment})
+				require.NoError(t, err)
+				assert.False(t, result.Changed)
+				assert.Equal(t, "Current", result.Status)
+				assert.Equal(t, intPtr(1), result.HierarchyLevel)
+				assert.Zero(t, f.calls)
+				if comment != "" {
+					assert.Len(t, f.Comments["P-1"], 1)
+				} else {
+					assert.Empty(t, f.Comments)
+				}
+			})
+		}
+	}
+}
+
+func TestJiraTransitionStartedErrors(t *testing.T) {
+	f := &transitionJira{FakeJiraClient: &FakeJiraClient{Issues: map[string]*jira.Issue{"P-1": {}}}}
+	c, err := NewJiraClient(f, "https://example.atlassian.net")
+	require.NoError(t, err)
+	_, err = c.TransitionIssue(context.Background(), "P", 1, TransitionOptions{State: "started", Resolution: "Fixed"})
+	require.ErrorContains(t, err, "resolution cannot be applied")
+	_, err = c.TransitionIssue(context.Background(), "P", 1, TransitionOptions{State: "started"})
+	require.ErrorContains(t, err, "no matching")
+	_, err = c.TransitionIssue(context.Background(), "P", 2, TransitionOptions{State: "started"})
+	assert.True(t, IsNotFound(err))
+	f.Issues["P-1"].Fields.Status = jiraStatus("Doing", "indeterminate")
+	f.commentErr = errors.New("comment denied")
+	_, err = c.TransitionIssue(context.Background(), "P", 1, TransitionOptions{State: "started", Comment: "x"})
+	require.ErrorContains(t, err, "issue already started, but posting the comment failed")
+	assert.Zero(t, f.calls)
+}
+
+func TestJiraTransitionSiteDefaultResolution(t *testing.T) {
+	required := jira.TransitionField{Required: true, AllowedValues: []json.RawMessage{
+		json.RawMessage(`{"id":"1","name":"Done"}`), json.RawMessage(`null`), json.RawMessage(`{"id":"2","name":"Won't Do"}`), json.RawMessage(`{"id":"3","name":"Duplicate"}`),
+	}}
+	closeTr := jira.Transition{ID: "31", Name: "Close", To: jiraStatus("Closed", "done"), Fields: map[string]jira.TransitionField{"resolution": required}}
+	for _, tt := range []struct {
+		name       string
+		opts       TransitionOptions
+		defaultRes *jira.Resolution
+		resErr     error
+		wantID     string
+		wantErr    string
+		wantLookup bool
+	}{
+		{name: "default allowed", opts: TransitionOptions{State: "closed"}, defaultRes: &jira.Resolution{ID: "2", Default: true}, wantID: "2", wantLookup: true},
+		{name: "default not allowed", opts: TransitionOptions{State: "closed"}, defaultRes: &jira.Resolution{ID: "9", Default: true}, wantErr: "requires a resolution", wantLookup: true},
+		{name: "no site default", opts: TransitionOptions{State: "closed"}, wantErr: "requires a resolution", wantLookup: true},
+		{name: "lookup fails", opts: TransitionOptions{State: "closed"}, resErr: errors.New("rate limited"), wantErr: "rate limited", wantLookup: true},
+		{name: "explicit resolution", opts: TransitionOptions{State: "closed", Resolution: "Duplicate"}, defaultRes: &jira.Resolution{ID: "2"}, wantID: "3"},
+		{name: "named transition unchanged", opts: TransitionOptions{Name: "Close"}, defaultRes: &jira.Resolution{ID: "2"}, wantErr: "requires a resolution"},
+		{name: "status unchanged", opts: TransitionOptions{Status: "Closed"}, defaultRes: &jira.Resolution{ID: "2"}, wantErr: "requires a resolution"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &transitionJira{FakeJiraClient: &FakeJiraClient{Issues: map[string]*jira.Issue{"P-1": {}}}, transitions: []jira.Transition{closeTr}, defaultRes: tt.defaultRes, resErr: tt.resErr}
+			c, err := NewJiraClient(f, "https://example.atlassian.net")
+			require.NoError(t, err)
+			_, err = c.TransitionIssue(context.Background(), "P", 1, tt.opts)
+			assert.Equal(t, tt.wantLookup, f.resCalls == 1)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Zero(t, f.calls)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"resolution": map[string]string{"id": tt.wantID}}, f.fields)
+		})
 	}
 }

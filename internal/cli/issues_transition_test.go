@@ -93,6 +93,7 @@ type failingTransitionWriter struct{}
 func (failingTransitionWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
 
 func TestRunIssuesTransitionJSONContract(t *testing.T) {
+	zeroLevel, epicLevel := 0, 1
 	for _, tt := range []struct {
 		name   string
 		result tracker.TransitionResult
@@ -100,6 +101,8 @@ func TestRunIssuesTransitionJSONContract(t *testing.T) {
 	}{
 		{"changed", tracker.TransitionResult{Changed: true, Transition: "Review", Status: "In Review"}, `{"changed":true,"transition":"Review","status":"In Review"}`},
 		{"already closed", tracker.TransitionResult{Status: "Closed"}, `{"changed":false,"status":"Closed"}`},
+		{"skipped", tracker.TransitionResult{Skipped: true, Reason: "ambiguous", Candidates: []tracker.TransitionCandidate{{Transition: "Review", Status: "Review"}, {Transition: "Code", Status: "Coding"}}, IssueType: "Bug", HierarchyLevel: &zeroLevel}, `{"changed":false,"skipped":true,"reason":"ambiguous","candidates":[{"transition":"Review","status":"Review"},{"transition":"Code","status":"Coding"}],"issue_type":"Bug","hierarchy_level":0}`},
+		{"started", tracker.TransitionResult{Changed: true, Transition: "Start", Status: "In Progress", IssueType: "Epic", HierarchyLevel: &epicLevel}, `{"changed":true,"transition":"Start","status":"In Progress","issue_type":"Epic","hierarchy_level":1}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer

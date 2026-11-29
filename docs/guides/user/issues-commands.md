@@ -295,11 +295,15 @@ created in the type's outward direction: the example above records that
 
 ## `fullsend issues transition`
 
-Close an issue through its tracker, or execute a named Jira workflow action:
+Close an issue through its tracker, start a Jira issue, or execute a named Jira
+workflow action:
 
 ```bash
 fullsend issues transition --tracker github --project owner/repo \
   --number 42 --state closed --comment "Triage complete."
+
+fullsend issues transition --fullsend-dir .fullsend --tracker jira \
+  --project PROJ --number 42 --state started
 
 fullsend issues transition --fullsend-dir .fullsend --tracker jira \
   --project PROJ --number 42 --transition "Review"
@@ -314,10 +318,11 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 
 | Flag | Meaning |
 |------|---------|
-| `--state closed` | Portable closure on GitHub, GitLab, and Jira. Jira selects a unique available transition whose destination has status category `done`. |
+| `--state closed` | Portable closure on GitHub, GitLab, and Jira. Jira selects the available transition whose destination has status category `done`. |
+| `--state started` | Jira only. Selects the available transition whose destination has status category `indeterminate` (in progress). Does nothing when the issue is already in progress or done. GitHub and GitLab return a not-supported error. |
 | `--transition NAME` | Exact, case-sensitive Jira transition name, such as `Review`. This names an action, not its destination status. |
 | `--status NAME` | Exact Jira destination status name. Requires one available transition to that status. |
-| `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value. |
+| `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value (or, for `--state closed`, does not allow the site default resolution). Not accepted with `--state started`. |
 | `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
 
 `--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token`
@@ -329,8 +334,13 @@ its connection settings in the configuration directory. The target project must 
 other projects are rejected before a client is built.
 
 The command prints JSON with `changed`, and, where available, `transition` and
-`status`. Portable closure of an already closed issue returns `changed: false`,
-but still posts a requested comment. For Jira, supplying `--resolution` on an
+`status`. For Jira `--state`, it also prints `issue_type` and `hierarchy_level`
+(`-1` sub-task, `0` standard work, `1` epic, higher above epics) when Jira
+reports them, so a caller can leave epics alone without listing type names.
+Portable closure of an already closed issue returns `changed: false`,
+but still posts a requested comment. `--state started` on an issue already in
+progress or done also returns `changed: false` and posts a requested comment; a
+start never reopens a closed issue. For Jira, supplying `--resolution` on an
 already closed issue instead returns an error before posting a comment: no
 transition would run to apply that resolution. Explicit named transitions always execute,
 including self-transitions. The command does not infer that an unavailable action
@@ -338,11 +348,26 @@ means the issue is already at the desired destination.
 
 Jira controls allowed source states and account permissions. The account needs
 issue visibility and Transition Issues permission (and permission to add a comment
-when one is requested). Zero or multiple matching actions fail without a write.
+when one is requested). Zero matching actions fail without a write. Multiple
+actions matching `--transition` or `--status` also fail without a write.
+
+`--state` selects by Jira status category, so no status names are configured.
+When more than one available action reaches the category, the command prefers
+Jira's default status names: `In Progress` for a start, and `Done`, `Closed`,
+then `Resolved` for a close. If that does not leave exactly one action (none of
+the names is available, or several actions reach the same name), nothing is
+written, not even the comment. The command exits 0 and prints a skip that lists
+the candidates; choose one with `--transition` or `--status`:
+
+```json
+{"changed":false,"skipped":true,"reason":"2 Jira transitions on \"PROJ-42\" fit lifecycle state \"started\" ...","candidates":[{"transition":"Review","status":"Review"},{"transition":"Code","status":"Coding"}],"issue_type":"Bug","hierarchy_level":0}
+```
+
 When Jira requires a resolution without a default, the command selects it
 automatically only if the allowed-values list contains exactly one valid ID.
-Otherwise, supply `--resolution`; the command never chooses among different
-resolution meanings. A supplied `--comment` satisfies a required comment on the
+For `--state closed`, it otherwise sends the site default resolution when the
+transition allows it. Otherwise, supply `--resolution`; the command never
+chooses among different resolution meanings. A supplied `--comment` satisfies a required comment on the
 transition screen. Jira validates other required fields against the existing
 issue values. If a required field is missing, Jira rejects the transition and
 the command reports the API error. Complete those fields in Jira before retrying.
