@@ -51,6 +51,12 @@ const (
 	NeedWorkItem       Need = "work_item"
 	NeedChangeProposal Need = "change_proposal"
 	NeedConversation   Need = "conversation"
+	// NeedText is the text and command members of the body, comment, and
+	// review records that are read. It qualifies NeedBody, NeedComments,
+	// and NeedReviews rather than naming an entity member: without it those
+	// records are read with their text and command unknown, so a predicate
+	// that does not use text never reads it.
+	NeedText Need = "text"
 )
 
 // Collections. Each has independent coverage, so one can be read without
@@ -73,7 +79,7 @@ const (
 // factNeeds lists every scalar fact group in canonical order.
 var factNeeds = []Need{
 	NeedState, NeedTitle, NeedAuthor, NeedCreatedAt, NeedUpdatedAt,
-	NeedLifecycle, NeedBody, NeedExtensions,
+	NeedLifecycle, NeedBody, NeedText, NeedExtensions,
 	NeedWorkItem, NeedChangeProposal, NeedConversation,
 }
 
@@ -83,6 +89,10 @@ var collectionNeeds = []Need{
 	NeedCurrentApprovals, NeedLabelApplications, NeedThreads, NeedReactions,
 	NeedChecks, NeedChangedFiles, NeedCommits,
 }
+
+// textMembers are the members of body, comment, and review records that
+// carry filtered text. Selecting one, at any path, needs [NeedText].
+var textMembers = map[string]bool{"text": true, "command": true}
 
 // identityMembers are entity members every base read supplies.
 var identityMembers = map[string]bool{
@@ -242,6 +252,11 @@ func (a *analysis) visit(e ast.Expr, ctx useContext) {
 	}
 	switch e.Kind() {
 	case ast.SelectKind:
+		// A member of a comprehension variable, such as c.text inside
+		// entity.comments.exists(c, ...), is not an entity path.
+		if textMembers[e.AsSelect().FieldName()] {
+			a.facts[NeedText] = true
+		}
 		a.visit(e.AsSelect().Operand(), useOther)
 	case ast.CallKind:
 		a.visitCall(e.AsCall(), ctx)
@@ -270,6 +285,16 @@ func (a *analysis) visit(e ast.Expr, ctx useContext) {
 
 func (a *analysis) visitCall(call ast.CallExpr, ctx useContext) {
 	args := call.Args()
+	if call.FunctionName() == operators.Index && !call.IsMemberFunction() && len(args) == 2 {
+		// A constant text member index needs text, and so may a dynamic
+		// key, which could name a text member.
+		key := args[1]
+		if key.Kind() != ast.LiteralKind {
+			a.facts[NeedText] = true
+		} else if s, ok := key.AsLiteral().(types.String); ok && textMembers[string(s)] {
+			a.facts[NeedText] = true
+		}
+	}
 	switch fn := call.FunctionName(); {
 	case (fn == operators.LogicalAnd || fn == operators.LogicalOr) && !call.IsMemberFunction():
 		for _, arg := range args {
@@ -310,6 +335,9 @@ func (a *analysis) record(path []string, ctx useContext) {
 		return
 	}
 	head := path[0]
+	if slices.ContainsFunc(path[1:], func(m string) bool { return textMembers[m] }) {
+		a.facts[NeedText] = true
+	}
 	if identityMembers[head] {
 		return
 	}
@@ -338,7 +366,7 @@ func (a *analysis) record(path []string, ctx useContext) {
 			ctx = useOther
 		}
 		a.addCollection(n, ctx)
-	case slices.Contains(factNeeds, n):
+	case n != NeedText && slices.Contains(factNeeds, n):
 		a.facts[n] = true
 	}
 	// Any other member is not part of the entity contract: it is always
