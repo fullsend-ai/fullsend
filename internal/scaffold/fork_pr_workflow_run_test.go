@@ -784,10 +784,10 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "${{ steps.fork-pr.outputs.number }}", route.Outputs["pr_number"])
-	for _, job := range []string{"review", "retro"} {
-		assert.True(t, strings.HasSuffix(wf.Jobs[job].Concurrency.Group,
-			"${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}"), job)
-	}
+	// review and retro run in the agent job, whose concurrency group falls
+	// back to the fork PR number on workflow_run.
+	assert.True(t, strings.HasSuffix(wf.Jobs["agent"].Concurrency.Group,
+		"${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}"), "agent")
 	assert.Contains(t, wf.Jobs["harness-dispatch"].If, "github.event_name != 'workflow_run'")
 	assert.NotContains(t, wf.Jobs["harness-run"].If, "workflow_run", "a precomputed matrix may come from any event")
 }

@@ -43,7 +43,8 @@ GitLab routes agents through its own built-in router and does not evaluate
 
 The review, retro, triage and prioritize agents are the exception on
 GitHub: a `trigger` you set on the agent's entry in `config.yaml` decides
-whether the built-in `Review`, `Retro`, `Triage` or `Prioritize` job starts,
+whether the built-in agent job starts for it (shown on the pull request as
+`Agent (review)`, `Agent (retro)`, `Agent (triage)` or `Agent (prioritize)`),
 in place of the stage-based rules. A harness `trigger:` field never changes
 built-in routing; copy it into `config.yaml` to opt in. See
 [Routing built-in agents with triggers](#routing-built-in-agents-with-triggers).
@@ -303,8 +304,8 @@ same-repository pull request is opened, pushed to, marked ready or labeled
 `ready-for-review`, and on a `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](#writing-cel-triggers) over the event. The review still
-runs in the same `Review` job; the trigger only decides whether that job
-starts.
+runs in the same `Agent (review)` job; the trigger only decides whether that
+job starts.
 
 #### Example: review only on `/fs-review`
 
@@ -368,8 +369,8 @@ a trigger you keep in a harness, copy the expression into the `review` entry's
 `trigger` in `config.yaml`. The kill switch and `enabled: false` on the review
 entry keep working as before. The `Route`
 job evaluates the trigger with the fullsend CLI built at the dispatch
-workflow's commit; if your workflow call pins `fullsend_version`, the `Review`
-job runs that version instead.
+workflow's commit; if your workflow call pins `fullsend_version`, the
+`Agent (review)` job runs that version instead.
 
 #### Known differences from the default rules
 
@@ -480,7 +481,7 @@ A trigger decides which events start a retro, not who may start one:
 The triage and prioritize agents opt in the same way as review: give the
 `triage` or `prioritize` entry in `.fullsend/config.yaml` a `trigger`, and
 that trigger, not the dispatch workflow's built-in rules, decides whether the
-`Triage` or `Prioritize` job starts. The rules in
+`Agent (triage)` or `Agent (prioritize)` job starts. The rules in
 [What opts a repository in](#what-opts-a-repository-in) apply to both, with
 `triage` or `prioritize` in place of `review`. Each agent opts in on its own: a
 `triage` trigger does not change when prioritize runs. To check either trigger

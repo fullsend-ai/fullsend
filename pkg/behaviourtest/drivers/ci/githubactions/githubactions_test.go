@@ -468,25 +468,32 @@ func TestCountHarnessDispatches_MatchesBuiltinRoleJobName(t *testing.T) {
 	t.Parallel()
 
 	// Regression (#7957 review): built-in stages (triage, code, review,
-	// fix, retro, prioritize) run as a fixed per-role job named after the
-	// stage (e.g. "Triage"), not as a "Harness run (<agent>)" matrix job
-	// — that naming is only used for user-registered custom harnesses.
-	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	client := forge.NewFakeClient()
-	client.WorkflowRuns = map[string]*forge.WorkflowRun{
-		"org/repo/fullsend.yaml": {
-			ID: 10, Status: "completed", Conclusion: "success",
-			CreatedAt: "2026-01-02T00:00:00Z",
-		},
-	}
-	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
-		10: {{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "success"}},
-	}
+	// fix, retro, prioritize) run as a job named after the stage, not as a
+	// "Harness run (<agent>)" matrix job — that naming is only used for
+	// user-registered custom harnesses. The stage-matrix name ("Agent
+	// (triage)") and the legacy static name ("Triage") of workflows pinned
+	// to an older commit both count.
+	for _, name := range []string{"dispatch / Agent (triage)", "dispatch / Triage"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			client := forge.NewFakeClient()
+			client.WorkflowRuns = map[string]*forge.WorkflowRun{
+				"org/repo/fullsend.yaml": {
+					ID: 10, Status: "completed", Conclusion: "success",
+					CreatedAt: "2026-01-02T00:00:00Z",
+				},
+			}
+			client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
+				10: {{ID: 1, Name: name, Status: "completed", Conclusion: "success"}},
+			}
 
-	d := newTestDriver(client)
-	count, err := d.CountHarnessDispatches(context.Background(), "org", "repo", "triage", after)
-	require.NoError(t, err)
-	assert.Equal(t, 1, count)
+			d := newTestDriver(client)
+			count, err := d.CountHarnessDispatches(context.Background(), "org", "repo", "triage", after)
+			require.NoError(t, err)
+			assert.Equal(t, 1, count)
+		})
+	}
 }
 
 func TestCountHarnessDispatches_BuiltinRoleJobNameDoesNotMatchOtherAgent(t *testing.T) {
@@ -501,7 +508,7 @@ func TestCountHarnessDispatches_BuiltinRoleJobNameDoesNotMatchOtherAgent(t *test
 		},
 	}
 	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
-		10: {{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "success"}},
+		10: {{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "success"}},
 	}
 
 	d := newTestDriver(client)
@@ -948,6 +955,90 @@ func TestWaitForHarnessAgentRound_RoutePendingBlocksUnrelatedExpandedMatrix(t *t
 	assert.Equal(t, 100, run.ID, "a pending Route job must keep the earliest run authoritative")
 }
 
+// stageJobLagClient wraps FakeClient so targetRun's first callsLeft job
+// listings show a completed Route and an unrelated custom-harness row, but
+// not yet the stage-matrix job that Route scheduled, which only appears
+// after Route completes.
+type stageJobLagClient struct {
+	*forge.FakeClient
+	mu        sync.Mutex
+	targetRun int
+	callsLeft int
+}
+
+func (c *stageJobLagClient) ListWorkflowRunJobs(ctx context.Context, owner, repo string, runID int) ([]forge.WorkflowJob, error) {
+	if runID == c.targetRun {
+		c.mu.Lock()
+		if c.callsLeft > 0 {
+			c.callsLeft--
+			c.mu.Unlock()
+			return []forge.WorkflowJob{
+				{ID: 1, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
+				{ID: 2, Name: "dispatch / Harness run (pr-ping)", Status: "completed", Conclusion: "success"},
+			}, nil
+		}
+		c.mu.Unlock()
+	}
+	return c.FakeClient.ListWorkflowRunJobs(ctx, owner, repo, runID)
+}
+
+func TestWaitForHarnessAgentRound_CompletedRouteWaitsForStageMatrixJob(t *testing.T) {
+	t.Parallel()
+
+	// Route and Harness dispatch finish independently, and the built-in
+	// stage-matrix job only appears after Route completes. A completed Route
+	// plus an unrelated expanded harness row must not settle the earliest
+	// run as "agent absent" and let a later successful run win this round.
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	fake := forge.NewFakeClient()
+	fake.WorkflowRunsList = map[string][]forge.WorkflowRun{
+		"org/repo/fullsend.yaml": {
+			{ID: 200, Status: "completed", Conclusion: "success", CreatedAt: "2026-01-02T01:00:00Z"},
+			{ID: 100, Status: "in_progress", CreatedAt: "2026-01-02T00:00:00Z"},
+		},
+	}
+	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
+		100: {
+			{ID: 1, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
+			{ID: 2, Name: "dispatch / Harness run (pr-ping)", Status: "completed", Conclusion: "success"},
+			{ID: 3, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "success"},
+		},
+		200: {{ID: 4, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "success"}},
+	}
+	client := &stageJobLagClient{FakeClient: fake, targetRun: 100, callsLeft: 1}
+
+	run, err := newTestDriver(client).WaitForHarnessAgentRound(context.Background(), "org", "repo", "triage", after, nil)
+	require.NoError(t, err)
+	require.NotNil(t, run)
+	assert.Equal(t, 100, run.ID, "the earliest run stays authoritative until its stage-matrix job appears")
+}
+
+func TestBuiltinStageUnresolved(t *testing.T) {
+	t.Parallel()
+
+	route := forge.WorkflowJob{Name: "dispatch / Route", Status: "completed", Conclusion: "success"}
+	for _, tc := range []struct {
+		name  string
+		jobs  []forge.WorkflowJob
+		agent string
+		want  bool
+	}{
+		{"custom harness agent", nil, "pr-ping", false},
+		{"no stage job yet", []forge.WorkflowJob{route}, "triage", true},
+		{"own stage job", []forge.WorkflowJob{route, {Name: "dispatch / Agent (triage)", Status: "in_progress"}}, "triage", false},
+		{"skipped placeholder", []forge.WorkflowJob{route, {Name: "dispatch / Agent (${{ matrix.stage }})", Status: "completed", Conclusion: "skipped"}}, "triage", false},
+		{"placeholder not yet completed", []forge.WorkflowJob{route, {Name: "dispatch / Agent (${{ matrix.stage }})", Status: "queued"}}, "triage", true},
+		{"other job's placeholder", []forge.WorkflowJob{route, {Name: "dispatch / Coder (${{ matrix.stage }})", Status: "completed", Conclusion: "skipped"}}, "triage", true},
+		{"another stage of the same job", []forge.WorkflowJob{route, {Name: "dispatch / Agent (review)", Status: "in_progress"}}, "triage", false},
+		{"legacy static job", []forge.WorkflowJob{{Name: "dispatch / Triage", Status: "queued"}}, "triage", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, builtinStageUnresolved(tc.jobs, tc.agent))
+		})
+	}
+}
+
 // skippedBuiltinThenMatrixJobsClient wraps FakeClient so ListWorkflowRunJobs
 // returns only targetRun's skipped built-in stage job (no "Harness run ("
 // marker, so the matrix is unresolved) for the first callsLeft calls, then
@@ -966,7 +1057,7 @@ func (c *skippedBuiltinThenMatrixJobsClient) ListWorkflowRunJobs(ctx context.Con
 		if c.callsLeft > 0 {
 			c.callsLeft--
 			c.mu.Unlock()
-			return []forge.WorkflowJob{{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "skipped"}}, nil
+			return []forge.WorkflowJob{{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "skipped"}}, nil
 		}
 		c.mu.Unlock()
 	}
@@ -991,7 +1082,7 @@ func (c *cancelledBuiltinThenMatrixJobsClient) ListWorkflowRunJobs(ctx context.C
 		if c.callsLeft > 0 {
 			c.callsLeft--
 			c.mu.Unlock()
-			return []forge.WorkflowJob{{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "cancelled"}}, nil
+			return []forge.WorkflowJob{{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "cancelled"}}, nil
 		}
 		c.mu.Unlock()
 	}
@@ -1002,7 +1093,7 @@ func TestWaitForHarnessAgentRound_SkippedBuiltinMatrixUnresolvedWaits(t *testing
 	t.Parallel()
 
 	// Regression (#7957 review, second pass): run 100 (earliest,
-	// in_progress) only shows its skipped built-in "Review" stage job on
+	// in_progress) only shows its skipped built-in "Agent (review)" stage job on
 	// the first poll — the matrix that would carry a same-named custom
 	// harness job has not resolved yet (no "Harness run (" job present).
 	// matchAgentJob reports a match on that skipped built-in job, so the
@@ -1021,7 +1112,7 @@ func TestWaitForHarnessAgentRound_SkippedBuiltinMatrixUnresolvedWaits(t *testing
 	}
 	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		100: {
-			{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "skipped"},
+			{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "skipped"},
 			{ID: 92, Name: "dispatch / Harness run (review)", Status: "completed", Conclusion: "success"},
 		},
 		200: {{ID: 2, Name: "dispatch / Harness run (review)", Status: "completed", Conclusion: "success"}},
@@ -1038,7 +1129,7 @@ func TestWaitForHarnessAgentRound_SkippedBuiltinMatrixUnresolvedWaits(t *testing
 // TestWaitForHarnessAgentRound_CancelledBuiltinMatrixUnresolvedWaits is a
 // regression test for the #7996 review: like the skipped-builtin case
 // above, run 100 (earliest, in_progress) only shows its cancelled built-in
-// "Review" stage job on the first poll — the matrix that would carry a
+// "Agent (review)" stage job on the first poll — the matrix that would carry a
 // same-named custom harness job has not resolved yet. Before the fix,
 // isConcurrencySuperseded treated the cancelled conclusion as settled
 // ("continue"), letting the scan fall through to run 200 (later, already
@@ -1058,7 +1149,7 @@ func TestWaitForHarnessAgentRound_CancelledBuiltinMatrixUnresolvedWaits(t *testi
 	}
 	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		100: {
-			{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "cancelled"},
+			{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "cancelled"},
 			{ID: 92, Name: "dispatch / Harness run (review)", Status: "completed", Conclusion: "success"},
 		},
 		200: {{ID: 2, Name: "dispatch / Harness run (review)", Status: "completed", Conclusion: "success"}},
@@ -1091,7 +1182,7 @@ func (c *successfulBuiltinThenFailedMatrixJobsClient) ListWorkflowRunJobs(ctx co
 		if c.callsLeft > 0 {
 			c.callsLeft--
 			c.mu.Unlock()
-			return []forge.WorkflowJob{{ID: 91, Name: "dispatch / Triage", Status: "completed", Conclusion: "success"}}, nil
+			return []forge.WorkflowJob{{ID: 91, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "success"}}, nil
 		}
 		c.mu.Unlock()
 	}
@@ -1101,7 +1192,7 @@ func (c *successfulBuiltinThenFailedMatrixJobsClient) ListWorkflowRunJobs(ctx co
 // TestWaitForHarnessAgentRound_SuccessfulBuiltinMatrixUnresolvedWaits is a
 // regression test for the #7996 review (second pass): the unresolved-matrix
 // guard previously only protected skipped/cancelled matches. Run 100
-// (earliest, in_progress) shows only its successful built-in "Triage" stage
+// (earliest, in_progress) shows only its successful built-in "Agent (triage)" stage
 // job on the first poll — the matrix that would carry a same-named custom
 // harness job has not resolved yet. Before the fix, a successful built-in
 // match fell straight through to the `job.Conclusion == "success"` return,
@@ -1122,7 +1213,7 @@ func TestWaitForHarnessAgentRound_SuccessfulBuiltinMatrixUnresolvedWaits(t *test
 	}
 	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		100: {
-			{ID: 91, Name: "dispatch / Triage", Status: "completed", Conclusion: "success"},
+			{ID: 91, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "success"},
 			{ID: 92, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "failure"},
 		},
 	}
@@ -1159,7 +1250,7 @@ func (c *completedRoutePendingDispatchThenMatrixJobsClient) ListWorkflowRunJobs(
 			c.mu.Unlock()
 			return []forge.WorkflowJob{
 				{ID: 90, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
-				{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "skipped"},
+				{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "skipped"},
 				{ID: 93, Name: "dispatch / Harness dispatch", Status: "in_progress"},
 			}, nil
 		}
@@ -1172,7 +1263,7 @@ func (c *completedRoutePendingDispatchThenMatrixJobsClient) ListWorkflowRunJobs(
 // is a regression test for the #7996 review: Route and Harness dispatch are
 // independent jobs, and the custom-harness matrix depends on Harness
 // dispatch, not Route. Run 100 (earliest, in_progress) shows a completed
-// Route job, a skipped static "Review" job, and a still-running Harness
+// Route job, a skipped "Agent (review)" job, and a still-running Harness
 // dispatch job on the first poll — the matrix that would carry a same-named
 // custom harness job has not expanded yet. Before the fix,
 // harnessMatrixUnresolved treated the completed Route job as proof the
@@ -1194,7 +1285,7 @@ func TestWaitForHarnessAgentRound_CompletedRouteStillWaitsForPendingHarnessDispa
 	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		100: {
 			{ID: 90, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
-			{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "skipped"},
+			{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "skipped"},
 			{ID: 92, Name: "dispatch / Harness run (review)", Status: "completed", Conclusion: "success"},
 		},
 		200: {{ID: 2, Name: "dispatch / Harness run (review)", Status: "completed", Conclusion: "success"}},
@@ -1229,7 +1320,7 @@ func (c *completedProducersNoMatrixThenMatrixJobsClient) ListWorkflowRunJobs(ctx
 			c.mu.Unlock()
 			return []forge.WorkflowJob{
 				{ID: 90, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
-				{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "skipped"},
+				{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "skipped"},
 				{ID: 93, Name: "dispatch / Harness dispatch", Status: "completed", Conclusion: "success"},
 			}, nil
 		}
@@ -1260,7 +1351,7 @@ func TestWaitForHarnessAgentRound_CompletedProducersWithoutMatrixStillWait(t *te
 	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		100: {
 			{ID: 90, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
-			{ID: 91, Name: "dispatch / Review", Status: "completed", Conclusion: "skipped"},
+			{ID: 91, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "skipped"},
 			{ID: 93, Name: "dispatch / Harness dispatch", Status: "completed", Conclusion: "success"},
 			{ID: 92, Name: "dispatch / Harness run (review)", Status: "completed", Conclusion: "success"},
 		},
@@ -1764,7 +1855,7 @@ func TestWaitForFailedHarnessAgent_FromRepositoryArtifact(t *testing.T) {
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	client := forge.NewFakeClient()
 	// The fullsend action uploads the artifact with if: always(), so a
-	// failed standard-stage run (job named "Fix", not "Harness run
+	// failed standard-stage run (job named "Coder (fix)", not "Harness run
 	// (fix)") is still resolvable through its artifact.
 	client.RepositoryArtifacts = map[string][]forge.RepositoryArtifact{
 		"org/repo": {
@@ -1778,7 +1869,7 @@ func TestWaitForFailedHarnessAgent_FromRepositoryArtifact(t *testing.T) {
 		},
 	}
 	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
-		77: {{ID: 1, Name: "dispatch / Fix", Status: "completed", Conclusion: "failure"}},
+		77: {{ID: 1, Name: "dispatch / Coder (fix)", Status: "completed", Conclusion: "failure"}},
 	}
 
 	d := newTestDriver(client)
@@ -1882,10 +1973,10 @@ func TestHarnessPollOnce_SkippedBuiltinJobDoesNotTriggerFailFast(t *testing.T) {
 	t.Parallel()
 
 	// Regression (#7957 review): builtinRoleJobName makes matchAgentJob
-	// also match a built-in stage's static job name (e.g. "Fix"), which a
+	// also match a built-in stage's static job name (e.g. "Coder (fix)"), which a
 	// run's job list carries even when that stage was skipped for this
 	// particular trigger. The run's overall "failure" here comes entirely
-	// from a sibling "Code" job; the "fix" agent's own job never ran, so
+	// from a sibling "Coder (code)" job; the "fix" agent's own job never ran, so
 	// it must not be fail-fasted.
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	client := forge.NewFakeClient()
@@ -1898,8 +1989,8 @@ func TestHarnessPollOnce_SkippedBuiltinJobDoesNotTriggerFailFast(t *testing.T) {
 	}
 	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		55: {
-			{ID: 1, Name: "dispatch / Code", Status: "completed", Conclusion: "failure"},
-			{ID: 2, Name: "dispatch / Fix", Status: "completed", Conclusion: "skipped"},
+			{ID: 1, Name: "dispatch / Coder (code)", Status: "completed", Conclusion: "failure"},
+			{ID: 2, Name: "dispatch / Coder (fix)", Status: "completed", Conclusion: "skipped"},
 		},
 	}
 
@@ -1947,7 +2038,7 @@ func TestWaitForHarnessAgent_SiblingRunFailureIgnored(t *testing.T) {
 	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		100: {
 			{ID: 1, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
-			{ID: 2, Name: "dispatch / Review", Status: "completed", Conclusion: "failure"},
+			{ID: 2, Name: "dispatch / Agent (review)", Status: "completed", Conclusion: "failure"},
 		},
 		200: {
 			{ID: 3, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
@@ -2723,6 +2814,9 @@ func TestWaitForHarnessAgent_NewerSiblingWithoutAgentJobDoesNotSuppressFailFast(
 		100: {{ID: 1, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "failure"}},
 		200: {
 			{ID: 2, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
+			// The stage-matrix job was skipped (route chose no built-in
+			// stage), so it shows its unexpanded placeholder name.
+			{ID: 4, Name: "dispatch / Agent (${{ matrix.stage }})", Status: "completed", Conclusion: "skipped"},
 			{ID: 3, Name: "dispatch / Harness run (review)", Status: "in_progress"},
 		},
 	}
@@ -2950,7 +3044,7 @@ func TestCountHarnessDispatches_SkippedBuiltinMatchOnUnresolvedMatrixSettles(t *
 	t.Parallel()
 
 	// Regression (#7957 review, third pass): run 10 exposes only its
-	// skipped static "Triage" job while its matrix is still unresolved (no
+	// skipped "Agent (triage)" job while its matrix is still unresolved (no
 	// "Harness run (" job yet) and the run itself has not terminated.
 	// matchAgentJob reports that skipped job as a match, so without the
 	// guard this run was silently classified as neither pending nor
@@ -2968,9 +3062,9 @@ func TestCountHarnessDispatches_SkippedBuiltinMatchOnUnresolvedMatrixSettles(t *
 		FakeClient: fake,
 		settleRun:  10,
 		callsLeft:  1,
-		beforeJobs: []forge.WorkflowJob{{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "skipped"}},
+		beforeJobs: []forge.WorkflowJob{{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "skipped"}},
 		afterJobs: []forge.WorkflowJob{
-			{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "skipped"},
+			{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "skipped"},
 			{ID: 2, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "success"},
 		},
 	}
@@ -2983,7 +3077,7 @@ func TestCountHarnessDispatches_SkippedBuiltinMatchOnUnresolvedMatrixSettles(t *
 
 // TestCountHarnessDispatches_CancelledBuiltinMatchOnUnresolvedMatrixSettles
 // is a regression test for the #7996 review: like the skipped-builtin case
-// above, run 10 exposes only its cancelled static "Triage" job while its
+// above, run 10 exposes only its cancelled "Agent (triage)" job while its
 // matrix is still unresolved (no "Harness run (" job yet) and the run
 // itself has not terminated. Before the fix, settleHarnessDispatchCount's
 // unresolved-matrix guard only matched a "skipped" conclusion, so this
@@ -3006,9 +3100,9 @@ func TestCountHarnessDispatches_CancelledBuiltinMatchOnUnresolvedMatrixSettles(t
 		FakeClient: fake,
 		settleRun:  10,
 		callsLeft:  1,
-		beforeJobs: []forge.WorkflowJob{{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "cancelled"}},
+		beforeJobs: []forge.WorkflowJob{{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "cancelled"}},
 		afterJobs: []forge.WorkflowJob{
-			{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "cancelled"},
+			{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "cancelled"},
 			{ID: 2, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "success"},
 		},
 	}
@@ -3023,7 +3117,7 @@ func TestCountHarnessDispatches_CancelledBuiltinMatchOnUnresolvedMatrixSettles(t
 // a regression test for the #7996 review (second pass): the
 // unresolved-matrix guard previously only classified a weak (skipped or
 // cancelled) built-in match as pending. A successful (or genuinely failed)
-// built-in match — e.g. a completed "Triage" job — on a still-executing run
+// built-in match — e.g. a completed "Agent (triage)" job — on a still-executing run
 // whose matrix has not resolved yet (no "Harness run (" job and no "Route"
 // job present) was counted immediately instead, before the independent
 // Harness dispatch job had a chance to expand a same-named custom harness
@@ -3040,7 +3134,7 @@ func TestSettleHarnessDispatchCount_SuccessfulBuiltinMatrixUnresolvedPending(t *
 		},
 	}
 	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
-		10: {{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "success"}},
+		10: {{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "success"}},
 	}
 
 	d := &Driver{Client: fake}
@@ -3198,7 +3292,7 @@ func TestHasSupersedingAgentRun(t *testing.T) {
 		CreatedAt: "2026-01-02T00:07:00Z",
 	}
 	// Still executing, and the only match so far is the skipped static
-	// "Triage" job — present on every run regardless of whether a
+	// "Agent (triage)" job — present on every run regardless of whether a
 	// same-named custom harness matrix job will still appear. The matrix
 	// has not resolved (no "Harness run (" job yet), so this skipped
 	// match alone must not rule the run out as superseding (#7957
@@ -3218,7 +3312,7 @@ func TestHasSupersedingAgentRun(t *testing.T) {
 	}
 
 	// Still executing, and the only match so far is a completed failed
-	// built-in "Triage" job. Its matrix has not resolved, so a same-named
+	// built-in "Agent (triage)" job. Its matrix has not resolved, so a same-named
 	// custom harness matrix job can still appear; the built-in failure
 	// alone must not rule the run out as superseding (#7996 review).
 	newerFailedBuiltinUnexpanded := forge.WorkflowRun{
@@ -3229,12 +3323,16 @@ func TestHasSupersedingAgentRun(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
 		100: {{ID: 1, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "failure"}},
-		209: {{ID: 12, Name: "dispatch / Triage", Status: "completed", Conclusion: "failure"}},
+		209: {{ID: 12, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "failure"}},
 		200: {{ID: 2, Name: "dispatch / Harness run (triage)", Status: "in_progress"}},
 		201: {{ID: 3, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "success"}},
 		202: {{ID: 4, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "failure"}},
 		50:  {{ID: 5, Name: "dispatch / Harness run (triage)", Status: "in_progress"}},
-		203: {{ID: 6, Name: "dispatch / Harness run (review)", Status: "in_progress"}},
+		203: {
+			{ID: 6, Name: "dispatch / Harness run (review)", Status: "in_progress"},
+			// Skipped stage-matrix job: route chose no built-in stage.
+			{ID: 13, Name: "dispatch / Agent (${{ matrix.stage }})", Status: "completed", Conclusion: "skipped"},
+		},
 		// Matrix not expanded yet: only the dispatch job that computes
 		// the matrix has appeared so far.
 		204: {{ID: 7, Name: "dispatch / Route", Status: "in_progress"}},
@@ -3244,8 +3342,8 @@ func TestHasSupersedingAgentRun(t *testing.T) {
 			{ID: 8, Name: "dispatch / Harness run (other-agent)", Status: "completed", Conclusion: "success"},
 			{ID: 9, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "skipped"},
 		},
-		207: {{ID: 10, Name: "dispatch / Triage", Status: "completed", Conclusion: "skipped"}},
-		208: {{ID: 11, Name: "dispatch / Triage", Status: "completed", Conclusion: "cancelled"}},
+		207: {{ID: 10, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "skipped"}},
+		208: {{ID: 11, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "cancelled"}},
 	}
 	d := newTestDriver(client)
 	var lookupErrs pollErrors
@@ -3333,11 +3431,39 @@ func TestAssertNoHarnessAgentArtifact_DetectsAgentJob(t *testing.T) {
 	assert.Contains(t, err.Error(), `expected harness "triage" not to run`)
 }
 
+// TestAssertNoHarnessAgentArtifact_DetectsBuiltinJob checks that a
+// built-in stage job that ran is evidence the agent ran, under both the
+// stage-matrix name and the legacy static name of older workflows.
+func TestAssertNoHarnessAgentArtifact_DetectsBuiltinJob(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"dispatch / Agent (triage)", "dispatch / Triage"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			client := forge.NewFakeClient()
+			client.WorkflowRuns = map[string]*forge.WorkflowRun{
+				"org/repo/fullsend.yaml": {
+					ID: 10, Status: "completed", Conclusion: "success",
+					CreatedAt: "2026-01-02T00:00:00Z",
+				},
+			}
+			client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
+				10: {{ID: 1, Name: name, Status: "completed", Conclusion: "success"}},
+			}
+
+			err := newTestDriver(client).AssertNoHarnessAgentArtifact(context.Background(), "org", "repo", "triage", after)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `expected harness "triage" not to run`)
+		})
+	}
+}
+
 func TestAssertNoHarnessAgentArtifact_SkippedBuiltinJobIsNotEvidence(t *testing.T) {
 	t.Parallel()
 
 	// Regression (#7957 review): builtinRoleJobName makes matchAgentJob
-	// also match a built-in stage's static job name (e.g. "Fix"), which
+	// also match a built-in stage's static job name (e.g. "Coder (fix)"), which
 	// is present on every run's job list but skipped for a trigger that
 	// never reached that stage. A skipped job must not count as evidence
 	// the agent ran.
@@ -3350,7 +3476,7 @@ func TestAssertNoHarnessAgentArtifact_SkippedBuiltinJobIsNotEvidence(t *testing.
 		},
 	}
 	client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
-		10: {{ID: 1, Name: "dispatch / Fix", Status: "completed", Conclusion: "skipped"}},
+		10: {{ID: 1, Name: "dispatch / Coder (fix)", Status: "completed", Conclusion: "skipped"}},
 	}
 
 	d := newTestDriver(client)
@@ -3424,7 +3550,7 @@ func TestAssertNoHarnessAgentArtifact_JobsAPIError(t *testing.T) {
 
 // TestAssertNoHarnessAgentArtifact_SkippedThenCancelledOrderIndependent is a
 // regression test for the #7996 review: a job list can contain both a
-// skipped built-in stage job (e.g. "Triage") and a cancelled same-named
+// skipped built-in stage job (e.g. "Agent (triage)") and a cancelled same-named
 // custom harness matrix job ("Harness run (triage)") for the same run.
 // matchAgentJob's single "best" match keeps whichever of the two weak
 // (skipped/cancelled) jobs it saw first, so before the fix a skipped match
@@ -3435,7 +3561,7 @@ func TestAssertNoHarnessAgentArtifact_SkippedThenCancelledOrderIndependent(t *te
 	t.Parallel()
 
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	skipped := forge.WorkflowJob{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "skipped"}
+	skipped := forge.WorkflowJob{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "skipped"}
 	cancelled := forge.WorkflowJob{ID: 2, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "cancelled"}
 
 	t.Run("skipped listed before cancelled", func(t *testing.T) {
@@ -3483,21 +3609,45 @@ func TestHarnessJobSuffix(t *testing.T) {
 func TestBuiltinRoleJobName(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "Triage", builtinRoleJobName("triage"))
-	assert.Equal(t, "Code", builtinRoleJobName("code"))
-	assert.Equal(t, "Review", builtinRoleJobName("review"))
-	assert.Equal(t, "Fix", builtinRoleJobName("fix"))
-	assert.Equal(t, "Retro", builtinRoleJobName("retro"))
-	assert.Equal(t, "Prioritize", builtinRoleJobName("prioritize"))
+	assert.Equal(t, "Agent (triage)", builtinRoleJobName("triage"))
+	assert.Equal(t, "Coder (code)", builtinRoleJobName("code"))
+	assert.Equal(t, "Agent (review)", builtinRoleJobName("review"))
+	assert.Equal(t, "Coder (fix)", builtinRoleJobName("fix"))
+	assert.Equal(t, "Agent (retro)", builtinRoleJobName("retro"))
+	assert.Equal(t, "Agent (prioritize)", builtinRoleJobName("prioritize"))
 	assert.Empty(t, builtinRoleJobName("pr-ping"), "custom harness names are not built-in roles")
 	assert.Empty(t, builtinRoleJobName(""))
+	assert.Equal(t, "Triage", legacyBuiltinRoleJobName("triage"))
+	assert.Equal(t, "Fix", legacyBuiltinRoleJobName("fix"))
+	assert.Empty(t, legacyBuiltinRoleJobName("pr-ping"))
+
+	// Workflows pinned to an older commit name built-in jobs after the stage.
+	for _, name := range []string{"dispatch / Agent (triage)", "dispatch / Triage", "Triage"} {
+		found, _ := matchAgentJob([]forge.WorkflowJob{{ID: 1, Name: name, Status: "completed", Conclusion: "success"}}, "triage")
+		assert.True(t, found, "%q is a triage job", name)
+	}
+	for _, name := range []string{"dispatch / Agent (review)", "dispatch / Coder (fix)", "dispatch / Prefix", "dispatch / Retriage"} {
+		found, _ := matchAgentJob([]forge.WorkflowJob{{ID: 1, Name: name, Status: "completed", Conclusion: "success"}}, "triage")
+		assert.False(t, found, "%q is not a triage job", name)
+	}
+
+	// A run that routes no stage skips the stage-matrix jobs under their
+	// unexpanded placeholder names, which are not a run of any stage.
+	placeholders := []forge.WorkflowJob{
+		{ID: 1, Name: "dispatch / Agent (${{ matrix.stage }})", Status: "completed", Conclusion: "skipped"},
+		{ID: 2, Name: "dispatch / Coder (${{ matrix.stage }})", Status: "completed", Conclusion: "skipped"},
+	}
+	for _, stage := range []string{"triage", "code", "review", "fix", "retro", "prioritize"} {
+		found, _ := matchAgentJob(placeholders, stage)
+		assert.False(t, found, "a skipped placeholder must not match stage %q", stage)
+	}
 }
 
 func TestMatchAgentJob_BuiltinRoleAndCustomHarness(t *testing.T) {
 	t.Parallel()
 
 	jobs := []forge.WorkflowJob{
-		{ID: 1, Name: "dispatch / Triage"},
+		{ID: 1, Name: "dispatch / Agent (triage)"},
 		{ID: 2, Name: "dispatch / Harness run (pr-ping)"},
 	}
 
@@ -3514,7 +3664,7 @@ func TestMatchAgentJob_BuiltinRoleAndCustomHarness(t *testing.T) {
 }
 
 // TestMatchAgentJob_PrefersExecutedOverSkipped is a regression test for
-// the #7957 review: a skipped built-in stage job (e.g. a static "Triage"
+// the #7957 review: a skipped built-in stage job (e.g. a "Agent (triage)"
 // job present on every run but skipped for this trigger) must not shadow
 // a same-named, actually-executed matrix job ("Harness run (triage)")
 // just because it appears first in the job list. Both listing orders are
@@ -3522,7 +3672,7 @@ func TestMatchAgentJob_BuiltinRoleAndCustomHarness(t *testing.T) {
 func TestMatchAgentJob_PrefersExecutedOverSkipped(t *testing.T) {
 	t.Parallel()
 
-	skipped := forge.WorkflowJob{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "skipped"}
+	skipped := forge.WorkflowJob{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "skipped"}
 	executed := forge.WorkflowJob{ID: 2, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "success"}
 
 	t.Run("skipped listed before executed", func(t *testing.T) {
@@ -3560,7 +3710,7 @@ func TestMatchAgentJob_PrefersExecutedOverSkipped(t *testing.T) {
 
 // TestMatchAgentJob_PrefersExecutedOverCancelled is a regression test for
 // the #7957 review, fifth pass: a cancelled built-in stage job (e.g. a
-// static "Triage" job cancelled by its own concurrency group) must not
+// "Agent (triage)" job cancelled by its own concurrency group) must not
 // shadow a same-named, actually-executed or still-pending matrix job
 // ("Harness run (triage)") just because it appears first in the job
 // list, the same way a skipped static job was already prevented from
@@ -3571,7 +3721,7 @@ func TestMatchAgentJob_PrefersExecutedOverSkipped(t *testing.T) {
 func TestMatchAgentJob_PrefersExecutedOverCancelled(t *testing.T) {
 	t.Parallel()
 
-	cancelled := forge.WorkflowJob{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "cancelled"}
+	cancelled := forge.WorkflowJob{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "cancelled"}
 	executed := forge.WorkflowJob{ID: 2, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "success"}
 
 	t.Run("cancelled listed before executed", func(t *testing.T) {
@@ -3619,7 +3769,7 @@ func TestMatchAgentJob_PrefersExecutedOverCancelled(t *testing.T) {
 func TestMatchAgentJob_PendingAndFailureOutrankSuccess(t *testing.T) {
 	t.Parallel()
 
-	builtinSuccess := forge.WorkflowJob{ID: 1, Name: "dispatch / Triage", Status: "completed", Conclusion: "success"}
+	builtinSuccess := forge.WorkflowJob{ID: 1, Name: "dispatch / Agent (triage)", Status: "completed", Conclusion: "success"}
 	customPending := forge.WorkflowJob{ID: 2, Name: "dispatch / Harness run (triage)", Status: "in_progress"}
 	customFailed := forge.WorkflowJob{ID: 3, Name: "dispatch / Harness run (triage)", Status: "completed", Conclusion: "failure"}
 

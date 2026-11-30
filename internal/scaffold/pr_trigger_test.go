@@ -74,6 +74,7 @@ func checkoutSteps(t *testing.T, content []byte) map[string][]map[string]string 
 		Jobs map[string]struct {
 			Steps []struct {
 				Name string            `yaml:"name"`
+				If   string            `yaml:"if"`
 				Uses string            `yaml:"uses"`
 				With map[string]string `yaml:"with"`
 			} `yaml:"steps"`
@@ -86,7 +87,7 @@ func checkoutSteps(t *testing.T, content []byte) map[string][]map[string]string 
 			if !strings.HasPrefix(step.Uses, "actions/checkout@") {
 				continue
 			}
-			with := map[string]string{"name": step.Name}
+			with := map[string]string{"name": step.Name, "if": step.If}
 			for k, v := range step.With {
 				with[k] = v
 			}
@@ -103,7 +104,7 @@ func checkoutSteps(t *testing.T, content []byte) map[string][]map[string]string 
 //   - the caller repository at the base SHA (or the default branch, which is
 //     what github.ref was on pull_request_target);
 //   - the reusable workflow's repository at trustedWorkflowSHA;
-//   - the fix job's explicit PR-head checkout, which runs on pull_request_review.
+//   - the fix stage's explicit PR-head checkout, which runs on pull_request_review.
 func TestEveryCheckoutHasTrustedRef(t *testing.T) {
 	for _, file := range []string{".github/workflows/reusable-dispatch.yml", ".github/workflows/reusable-prioritize.yml"} {
 		t.Run(file, func(t *testing.T) {
@@ -118,7 +119,8 @@ func TestEveryCheckoutHasTrustedRef(t *testing.T) {
 					case repo == "${{ job.workflow_repository }}":
 						assert.Equal(t, "${{ "+trustedWorkflowSHA+" }}", ref, where)
 					case ref == "${{ steps.context.outputs.head_ref }}":
-						assert.Equal(t, "fix", job, "%s: only the fix job checks out the PR head", where)
+						assert.Equal(t, "coder", job, "%s: only the fix stage checks out the PR head", where)
+						assert.Equal(t, "matrix.stage == 'fix'", with["if"], "%s: only the fix stage checks out the PR head", where)
 					case repo == "":
 						assert.Regexp(t, `github\.event_name == 'pull_request'[ )]`, ref, where)
 						assert.Contains(t, ref, "github.event_name == 'pull_request_target'", where)

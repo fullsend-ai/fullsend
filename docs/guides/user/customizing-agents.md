@@ -571,8 +571,8 @@ requests need a `/fs-review` comment), when the
 `ready-for-review` label is added, and on a `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](cel-triggers-reference.md) over the event. The review still
-runs in the same `Review` job; the trigger only decides whether that job
-starts.
+runs in the same `Agent (review)` job; the trigger only decides whether that
+job starts.
 
 To stop the automatic review on every pull request but keep `/fs-review`, add
 this entry to `.fullsend/config.yaml` on your default branch:
