@@ -9,8 +9,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 func TestReadVersionedFileRequiresLastCommit(t *testing.T) {
@@ -18,7 +20,7 @@ func TestReadVersionedFileRequiresLastCommit(t *testing.T) {
 		t.Run(body, func(t *testing.T) {
 			c, mux := setupTest(t)
 			mux.HandleFunc("GET /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
-				require.Equal(t, "state", r.URL.Query().Get("ref"))
+				assert.Equal(t, "state", r.URL.Query().Get("ref"))
 				fmt.Fprint(w, body)
 			})
 			data, rev, err := c.ReadVersionedFile(context.Background(), "o", "r", "state", "journal.json")
@@ -38,10 +40,10 @@ func TestWriteVersionedFileUsesAtomicLastCommitGuard(t *testing.T) {
 	mux.HandleFunc("PUT /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
 		put.Add(1)
 		var payload map[string]string
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
-		require.Equal(t, "file-revision", payload["last_commit_id"])
-		require.Equal(t, "state", payload["branch"])
-		require.Equal(t, base64.StdEncoding.EncodeToString([]byte("next")), payload["content"])
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		assert.Equal(t, "file-revision", payload["last_commit_id"])
+		assert.Equal(t, "state", payload["branch"])
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("next")), payload["content"])
 		fmt.Fprint(w, `{"file_path":"journal.json"}`)
 	})
 	require.NoError(t, c.WriteFileIfRevision(context.Background(), "o", "r", "state", "journal.json", "file-revision", "checkpoint [skip ci]", []byte("next")))
@@ -72,8 +74,8 @@ func TestVersionedCreateNeverUpserts(t *testing.T) {
 	c, mux := setupTest(t)
 	mux.HandleFunc("POST /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]string
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
-		require.NotContains(t, payload, "last_commit_id")
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+		assert.NotContains(t, payload, "last_commit_id")
 		w.WriteHeader(http.StatusBadRequest)
 		fmt.Fprint(w, `{"message":"A file with this name already exists"}`)
 	})
@@ -109,7 +111,7 @@ func TestVersionedWriteRecognizesOnlyExactReferenceRaceRejection(t *testing.T) {
 			mux.HandleFunc("PUT /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				w.WriteHeader(tc.status)
-				require.NoError(t, json.NewEncoder(w).Encode(map[string]string{"message": tc.message}))
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"message": tc.message}))
 			})
 			err := c.WriteFileIfRevision(context.Background(), "o", "r", "state", "journal.json", "old", "checkpoint", []byte("next"))
 			require.Error(t, err)
@@ -139,4 +141,29 @@ func TestJournalWriteNeverFollowsRedirect(t *testing.T) {
 	require.Error(t, err)
 	require.EqualValues(t, 1, calls.Load())
 	require.Zero(t, redirects.Load())
+}
+
+func TestVersionedCreateAcceptsCreated(t *testing.T) {
+	c, mux := setupTest(t)
+	var calls atomic.Int32
+	mux.HandleFunc("POST /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode create payload: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if _, exists := payload["last_commit_id"]; exists {
+			t.Error("create sent last_commit_id")
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"file_path":"journal.json","branch":"state"}`)
+	})
+	if err := c.WriteFileIfRevision(context.Background(), "o", "r", "state", "journal.json", "", "initialize", []byte("x")); err != nil {
+		t.Fatalf("create versioned file: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("create calls = %d, want 1", got)
+	}
 }

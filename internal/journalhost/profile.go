@@ -4,9 +4,7 @@ package journalhost
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"os"
 	"path"
@@ -17,6 +15,7 @@ import (
 	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/gitlabroles"
 	"github.com/fullsend-ai/fullsend/internal/journal"
+	"github.com/fullsend-ai/fullsend/internal/strictjson"
 )
 
 const ProfileEnv = "FULLSEND_JOURNAL_PROFILE"
@@ -41,32 +40,7 @@ func Load(getenv func(string) string) (Profile, error) {
 	if len(raw) == 0 || len(raw) > 16384 {
 		return p, errors.New("protected journal profile required")
 	}
-	// All profile members are scalars. Reject duplicate keys before typed
-	// decoding, rather than silently accepting the last security scope.
-	keys := json.NewDecoder(strings.NewReader(raw))
-	token, err := keys.Token()
-	if err != nil || token != json.Delim('{') {
-		return p, errors.New("invalid protected journal profile")
-	}
-	seen := map[string]bool{}
-	for keys.More() {
-		key, err := keys.Token()
-		name, ok := key.(string)
-		if err != nil || !ok || seen[name] {
-			return p, errors.New("invalid protected journal profile")
-		}
-		seen[name] = true
-		var value json.RawMessage
-		if err = keys.Decode(&value); err != nil {
-			return p, errors.New("invalid protected journal profile")
-		}
-	}
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil {
-		return Profile{}, errors.New("invalid protected journal profile")
-	}
-	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+	if err := strictjson.Decode([]byte(raw), &p); err != nil {
 		return Profile{}, errors.New("invalid protected journal profile")
 	}
 	u, err := url.Parse(p.BaseURL)

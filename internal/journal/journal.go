@@ -12,6 +12,8 @@ import (
 	"reflect"
 	"regexp"
 	"time"
+
+	"github.com/fullsend-ai/fullsend/internal/strictjson"
 )
 
 var (
@@ -26,21 +28,29 @@ var (
 	ErrBudget     = errors.New("journal budget exhausted")
 )
 
+// MaxDocumentBytes bounds the encoded journal size.
 const MaxDocumentBytes = 4 << 20
 const (
-	EffectIntended  = "intended"
-	EffectInFlight  = "in_flight"
+	// EffectIntended records an effect before execution.
+	EffectIntended = "intended"
+	// EffectInFlight marks an effect whose execution has begun.
+	EffectInFlight = "in_flight"
+	// EffectAmbiguous marks an effect with an unknown outcome.
 	EffectAmbiguous = "ambiguous"
+	// EffectConfirmed marks an effect with a durable receipt.
 	EffectConfirmed = "confirmed"
 )
 
 var identity = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$`)
 
+// Lease identifies the current owner and its fencing generation.
 type Lease struct {
 	Owner      string    `json:"owner"`
 	Generation uint64    `json:"generation"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
+
+// Effect tracks an external operation and any confirmation receipt.
 type Effect struct {
 	ID      string          `json:"id"`
 	Kind    string          `json:"kind"`
@@ -48,6 +58,8 @@ type Effect struct {
 	Status  string          `json:"status"`
 	Receipt json.RawMessage `json:"receipt,omitempty"`
 }
+
+// Record holds a recoverable operation and its durable state.
 type Record struct {
 	ID         string            `json:"id"`
 	Binding    string            `json:"binding"`
@@ -57,6 +69,8 @@ type Record struct {
 	Counters   map[string]uint64 `json:"counters"`
 	Effects    map[string]Effect `json:"effects"`
 }
+
+// Document is the complete checksummed journal.
 type Document struct {
 	SchemaVersion int               `json:"schema_version"`
 	Records       map[string]Record `json:"records"`
@@ -81,11 +95,16 @@ func New(backend Backend, clock func() time.Time) *Engine {
 	return &Engine{backend: backend, clock: clock}
 }
 func Empty() Document { return Document{SchemaVersion: 1, Records: map[string]Record{}} }
-func clone[T any](v T) T {
-	b, _ := json.Marshal(v)
+func clone[T any](v T) (T, error) {
 	var result T
-	_ = json.Unmarshal(b, &result)
-	return result
+	b, err := json.Marshal(v)
+	if err != nil {
+		return result, ErrIntegrity
+	}
+	if err := json.Unmarshal(b, &result); err != nil {
+		return result, ErrIntegrity
+	}
+	return result, nil
 }
 func (e *Engine) load(ctx context.Context) (Document, string, error) {
 	if e.backend == nil {
@@ -153,7 +172,11 @@ func (e *Engine) Admit(ctx context.Context, id, binding string, data json.RawMes
 		}
 		return &old, nil
 	}
-	r := Record{ID: id, Binding: binding, Data: clone(data), Counters: map[string]uint64{}, Effects: map[string]Effect{}}
+	copiedData, err := clone(data)
+	if err != nil {
+		return nil, err
+	}
+	r := Record{ID: id, Binding: binding, Data: copiedData, Counters: map[string]uint64{}, Effects: map[string]Effect{}}
 	d.Records[id] = r
 	if err = e.save(ctx, d, rev, id); err != nil {
 		return nil, err
@@ -204,7 +227,10 @@ func (e *Engine) Update(ctx context.Context, id string, l Lease, update func(*Re
 	if !e.owns(old, l) {
 		return nil, ErrOwnership
 	}
-	next := clone(old)
+	next, err := clone(old)
+	if err != nil {
+		return nil, err
+	}
 	if update == nil {
 		return nil, ErrTransition
 	}
@@ -242,7 +268,10 @@ func (e *Engine) Rebind(ctx context.Context, id string, l Lease, binding string,
 		return nil, ErrOwnership
 	}
 	r.Binding = binding
-	r.Data = clone(data)
+	r.Data, err = clone(data)
+	if err != nil {
+		return nil, err
+	}
 	d.Records[id] = r
 	if err = e.save(ctx, d, rev, id); err != nil {
 		return nil, err
@@ -363,7 +392,7 @@ func validateDocument(d Document) error {
 		return ErrIntegrity
 	}
 	for key, r := range d.Records {
-		if !identity.MatchString(key) || r.ID != key || r.Binding == "" || len(r.Binding) > 1024 || strictDecode(r.Data, new(any)) != nil || r.Counters == nil || r.Effects == nil || len(r.Counters) > 256 || len(r.Effects) > 1000 {
+		if !identity.MatchString(key) || r.ID != key || r.Binding == "" || len(r.Binding) > 1024 || strictjson.Decode(r.Data, new(any)) != nil || r.Counters == nil || r.Effects == nil || len(r.Counters) > 256 || len(r.Effects) > 1000 {
 			return ErrIntegrity
 		}
 		if r.Lease.Generation != r.Generation && r.Lease.Owner != "" {
@@ -384,7 +413,7 @@ func validateDocument(d Document) error {
 					return ErrIntegrity
 				}
 			case "confirmed":
-				if strictDecode(effect.Receipt, new(any)) != nil || bytes.Equal(bytes.TrimSpace(effect.Receipt), []byte("null")) {
+				if strictjson.Decode(effect.Receipt, new(any)) != nil || bytes.Equal(bytes.TrimSpace(effect.Receipt), []byte("null")) {
 					return ErrIntegrity
 				}
 			default:
@@ -423,7 +452,7 @@ func Decode(data []byte) (Document, error) {
 	if len(data) > MaxDocumentBytes {
 		return d, ErrIntegrity
 	}
-	if err := strictDecode(data, &d); err != nil {
+	if err := strictjson.Decode(data, &d); err != nil {
 		return d, ErrIntegrity
 	}
 	if err := validateDocument(d); err != nil {

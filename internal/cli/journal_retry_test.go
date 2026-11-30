@@ -42,6 +42,9 @@ func TestJournalTransactionRetriesOnlyDefiniteConflicts(t *testing.T) {
 			_, err := retryJournalTransaction(context.Background(), func() (any, error) { calls++; return nil, tc.err })
 			require.ErrorIs(t, err, tc.err)
 			require.Equal(t, tc.calls, calls)
+			sanitized := sanitizeJournalError(err)
+			require.Equal(t, tc.calls > 1, errors.Is(sanitized, journal.ErrConflict))
+			require.NotContains(t, sanitized.Error(), "secret")
 		})
 	}
 	calls := 0
@@ -125,11 +128,10 @@ func TestJournalCLIConflictReloadsAuthorityAndReusesInput(t *testing.T) {
 				}
 				d.Records["case"] = r
 			}
-			old := openJournalHost
-			openJournalHost = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+			opener := func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
 				return journal.New(b, nil), nil, nil
 			}
-			t.Cleanup(func() { openJournalHost = old })
+
 			args := []string{"update", "--id", "case", "--owner", "worker", "--generation", "1"}
 			var want error
 			switch change {
@@ -152,7 +154,7 @@ func TestJournalCLIConflictReloadsAuthorityAndReusesInput(t *testing.T) {
 				delete(b.doc.Records, "case")
 				b.concurrent = func(d *journal.Document) { r := record; r.Binding = "changed"; d.Records["case"] = r }
 			}
-			output, err := runJournal(t, `{"payload":"read once"}`, args...)
+			output, err := runJournal(t, opener, `{"payload":"read once"}`, args...)
 			if want != nil {
 				require.ErrorIs(t, err, want)
 				require.NotContains(t, output, `"payload":"read once"`)
@@ -178,16 +180,15 @@ func TestJournalCLILostAcknowledgementDoesNotRepeatSpendOrClaim(t *testing.T) {
 			}
 			b := &retryJournalBackend{doc: journal.Empty(), uncertain: true}
 			b.doc.Records["case"] = r
-			old := openJournalHost
-			openJournalHost = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+			opener := func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
 				return journal.New(b, nil), nil, nil
 			}
-			t.Cleanup(func() { openJournalHost = old })
+
 			args := []string{action, "--id", "case", "--owner", "worker"}
 			if action == "spend" {
 				args = append(args, "--generation", "1", "--counter", "attempts", "--limit", "3")
 			}
-			_, err := runJournal(t, "", args...)
+			_, err := runJournal(t, opener, "", args...)
 			require.Equal(t, journal.ErrUncertain, err)
 			require.Equal(t, 1, b.loads)
 			require.Equal(t, 1, b.writes)
@@ -204,12 +205,11 @@ func TestJournalCLIInitializeDoesNotRetryConflict(t *testing.T) {
 	calls := 0
 	backend, err := journal.NewForgeBackend(forge.NewFakeClient(), journal.Location{Owner: "o", Repo: "r", Branch: "journal", Path: "state.json"}, func(context.Context, journal.Location, string) error { calls++; return journal.ErrConflict })
 	require.NoError(t, err)
-	old := openJournalHost
-	openJournalHost = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+	opener := func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
 		return journal.New(backend, nil), backend, nil
 	}
-	t.Cleanup(func() { openJournalHost = old })
-	_, err = runJournal(t, "", "initialize")
+
+	_, err = runJournal(t, opener, "", "initialize")
 	require.ErrorIs(t, err, journal.ErrConflict)
 	require.Equal(t, 1, calls)
 }
@@ -248,11 +248,10 @@ func TestJournalCLIRetryRejectsStaleParentEvenWhenMutationBecomesNoop(t *testing
 				}
 				d.Records["case"] = child
 			}
-			old := openJournalHost
-			openJournalHost = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+			opener := func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
 				return journal.New(b, nil), nil, nil
 			}
-			t.Cleanup(func() { openJournalHost = old })
+
 			sum := sha256.Sum256(parent.Data)
 			args := []string{action, "--id", "case", "--require-record", "parent", "--require-binding", "parent-sha", "--require-data-digest", hex.EncodeToString(sum[:])}
 			if action == "admit" {
@@ -263,7 +262,7 @@ func TestJournalCLIRetryRejectsStaleParentEvenWhenMutationBecomesNoop(t *testing
 			if action == "intent" {
 				args = append(args, "--effect-id", "publish", "--kind", "pr", "--binding", "approved")
 			}
-			output, err := runJournal(t, `{"desired":true}`, args...)
+			output, err := runJournal(t, opener, `{"desired":true}`, args...)
 			require.ErrorIs(t, err, journal.ErrBinding)
 			require.NotContains(t, output, `"desired":true`)
 			require.Equal(t, 2, b.loads)
@@ -279,12 +278,11 @@ func TestJournalCLIReadAuthorizationConflictIsNotRetried(t *testing.T) {
 		return fmt.Errorf("secret authorization failure: %w", journal.ErrConflict)
 	})
 	require.NoError(t, err)
-	old := openJournalHost
-	openJournalHost = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+	opener := func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
 		return journal.New(backend, nil), backend, nil
 	}
-	t.Cleanup(func() { openJournalHost = old })
-	_, err = runJournal(t, "", "spend", "--id", "case", "--owner", "worker", "--generation", "1", "--counter", "attempts", "--limit", "1")
+
+	_, err = runJournal(t, opener, "", "spend", "--id", "case", "--owner", "worker", "--generation", "1", "--counter", "attempts", "--limit", "1")
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "secret")
 	require.NotErrorIs(t, err, journal.ErrConflict)

@@ -77,7 +77,7 @@ func (b *ForgeBackend) CompareAndSwap(ctx context.Context, rev string, d Documen
 		return "", err
 	}
 	err = b.client.WriteFileIfRevision(ctx, b.location.Owner, b.location.Repo, b.location.Branch, b.location.Path, rev, "Checkpoint Fullsend journal [skip ci]", data)
-	if definitiveWriteConflict(err) {
+	if onlyConflict(err, forge.ErrConflict) {
 		return "", ErrConflict
 	}
 	if err != nil {
@@ -110,11 +110,16 @@ func (b *ForgeBackend) CompareAndSwap(ctx context.Context, rev string, d Documen
 	return newRev, nil
 }
 
-// definitiveWriteConflict requires every leaf to be the forge's conditional
+// IsDefiniteConflict reports whether a journal transaction can be retried.
+func IsDefiniteConflict(err error) bool {
+	return errors.Is(err, ErrConflict) && !errors.Is(err, ErrUncertain) && onlyConflict(err, ErrConflict)
+}
+
+// onlyConflict requires every leaf to be the forge's conditional
 // rejection sentinel. errors.Is alone also accepts mixed lost-ACK/conflict joins.
 // Unknown wrappers with custom Is methods cannot prove non-commitment.
-func definitiveWriteConflict(err error) bool {
-	if err == forge.ErrConflict {
+func onlyConflict(err, sentinel error) bool {
+	if err == sentinel {
 		return true
 	}
 	switch wrapped := err.(type) {
@@ -124,13 +129,13 @@ func definitiveWriteConflict(err error) bool {
 			return false
 		}
 		for _, child := range children {
-			if !definitiveWriteConflict(child) {
+			if !onlyConflict(child, sentinel) {
 				return false
 			}
 		}
 		return true
 	case interface{ Unwrap() error }:
-		return definitiveWriteConflict(wrapped.Unwrap())
+		return onlyConflict(wrapped.Unwrap(), sentinel)
 	default:
 		return false
 	}

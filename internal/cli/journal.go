@@ -8,14 +8,19 @@ import (
 	"os"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/fullsend-ai/fullsend/internal/journal"
 	"github.com/fullsend-ai/fullsend/internal/journalhost"
-	"github.com/spf13/cobra"
 )
 
-var openJournalHost = journalhost.Open
+type journalHostOpener func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error)
 
 func newJournalCmd() *cobra.Command {
+	return newJournalCmdWithHost(journalhost.Open)
+}
+
+func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 	var id, binding, owner, kind, effectID, status, counter string
 	var generation, limit uint64
 	var ttl time.Duration
@@ -44,7 +49,7 @@ func newJournalCmd() *cobra.Command {
 		if action != "initialize" && id == "" {
 			return errors.New("--id required")
 		}
-		engine, backend, err := openJournalHost(os.Getenv)
+		engine, backend, err := openHost(os.Getenv)
 		if err != nil {
 			return sanitizeJournalError(err)
 		}
@@ -118,10 +123,13 @@ func readJournalJSON(r io.Reader) (json.RawMessage, error) {
 	return json.RawMessage(data), nil
 }
 func sanitizeJournalError(err error) error {
-	for _, known := range []error{journal.ErrUncertain, journal.ErrConflict, journal.ErrIntegrity, journal.ErrOwnership, journal.ErrBinding, journal.ErrNotFound, journal.ErrTransition, journal.ErrBudget, context.Canceled, context.DeadlineExceeded} {
+	for _, known := range []error{journal.ErrUncertain, journal.ErrIntegrity, journal.ErrOwnership, journal.ErrBinding, journal.ErrNotFound, journal.ErrTransition, journal.ErrBudget, context.Canceled, context.DeadlineExceeded} {
 		if errors.Is(err, known) {
 			return known
 		}
+	}
+	if journal.IsDefiniteConflict(err) {
+		return journal.ErrConflict
 	}
 	return errors.New("journal operation failed; inspect control repository and connection permissions")
 }
@@ -134,7 +142,7 @@ func retryJournalTransaction(ctx context.Context, operation func() (any, error))
 			return nil, err
 		}
 		result, err := operation()
-		if err == nil || attempt == 2 || !journalConflictOnly(err) {
+		if err == nil || attempt == 2 || !journal.IsDefiniteConflict(err) {
 			return result, err
 		}
 		timer := time.NewTimer(time.Duration(20*(attempt+1)) * time.Millisecond)
@@ -145,28 +153,4 @@ func retryJournalTransaction(ctx context.Context, operation func() (any, error))
 		case <-timer.C:
 		}
 	}
-}
-
-// A joined unknown failure can indicate an uncertain outcome even when another
-// branch is a conflict. Require every leaf to be the definite-conflict sentinel.
-func journalConflictOnly(err error) bool {
-	if !errors.Is(err, journal.ErrConflict) || errors.Is(err, journal.ErrUncertain) {
-		return false
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		children := joined.Unwrap()
-		if len(children) == 0 {
-			return false
-		}
-		for _, child := range children {
-			if !journalConflictOnly(child) {
-				return false
-			}
-		}
-		return true
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		return journalConflictOnly(wrapped.Unwrap())
-	}
-	return err == journal.ErrConflict
 }

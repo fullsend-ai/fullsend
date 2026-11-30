@@ -45,47 +45,51 @@ func TestRequiredParentStateFencesChildEffects(t *testing.T) {
 	require.NoError(t, err)
 	_, err = guarded.Intent(ctx, "child", lease, Effect{ID: "first", Kind: "code", Binding: "approved-plan"})
 	require.NoError(t, err)
-	// Parent changes after a child read but before its conditional write.
-	racing, err := New(&hookCAS{Backend: b, hook: func() {
-		_, updateErr := e.Update(ctx, parent.ID, parentLease, func(r *Record) error { r.Data = json.RawMessage(`{"revoked":true}`); return nil })
-		require.NoError(t, updateErr)
-	}}, e.clock).RequireRecord(req)
-	require.NoError(t, err)
-	_, err = racing.Intent(ctx, "child", lease, Effect{ID: "stale", Kind: "publish", Binding: "approved-plan"})
-	require.ErrorIs(t, err, ErrConflict)
-	// Reload cannot silently accept the stale admission either.
-	_, err = guarded.Intent(ctx, "child", lease, Effect{ID: "stale", Kind: "publish", Binding: "approved-plan"})
-	require.ErrorIs(t, err, ErrBinding)
-	child, err := guarded.Read(ctx, "child")
-	require.NoError(t, err)
-	require.NotContains(t, child.Effects, "stale")
-	require.Contains(t, child.Effects, "first")
-	fresh, err := e.Read(ctx, parent.ID)
-	require.NoError(t, err)
-	req.DataDigest = dataHash(fresh.Data)
-	guarded, err = e.RequireRecord(req)
-	require.NoError(t, err)
-	_, err = guarded.Spend(ctx, "child", lease, "code-attempts", 1)
-	require.NoError(t, err)
-	req.Binding = "superseded"
-	guarded, err = e.RequireRecord(req)
-	require.NoError(t, err)
-	_, err = guarded.Spend(ctx, "child", lease, "code-attempts", 2)
-	require.ErrorIs(t, err, ErrBinding)
-	req.ID = "missing"
-	guarded, err = e.RequireRecord(req)
-	require.NoError(t, err)
-	_, err = guarded.Spend(ctx, "child", lease, "code-attempts", 2)
-	require.ErrorIs(t, err, ErrBinding)
-	for _, invalid := range []Requirement{{}, {ID: "parent", Binding: "binding", DataDigest: "bad"}, {ID: "bad space", Binding: "binding", DataDigest: req.DataDigest}, {ID: "parent", DataDigest: req.DataDigest}} {
-		_, err = e.RequireRecord(invalid)
+	t.Run("concurrent parent change fences stale child", func(t *testing.T) {
+		// Parent changes after a child read but before its conditional write.
+		racing, err := New(&hookCAS{Backend: b, hook: func() {
+			_, updateErr := e.Update(ctx, parent.ID, parentLease, func(r *Record) error { r.Data = json.RawMessage(`{"revoked":true}`); return nil })
+			require.NoError(t, updateErr)
+		}}, e.clock).RequireRecord(req)
+		require.NoError(t, err)
+		_, err = racing.Intent(ctx, "child", lease, Effect{ID: "stale", Kind: "publish", Binding: "approved-plan"})
+		require.ErrorIs(t, err, ErrConflict)
+		// Reload cannot silently accept the stale admission either.
+		_, err = guarded.Intent(ctx, "child", lease, Effect{ID: "stale", Kind: "publish", Binding: "approved-plan"})
 		require.ErrorIs(t, err, ErrBinding)
-	}
-	var nilEngine *Engine
-	_, err = nilEngine.RequireRecord(req)
-	require.ErrorIs(t, err, ErrBinding)
-	_, err = New(nil, nil).RequireRecord(req)
-	require.ErrorIs(t, err, ErrBinding)
+		child, err := guarded.Read(ctx, "child")
+		require.NoError(t, err)
+		require.NotContains(t, child.Effects, "stale")
+		require.Contains(t, child.Effects, "first")
+		fresh, err := e.Read(ctx, parent.ID)
+		require.NoError(t, err)
+		req.DataDigest = dataHash(fresh.Data)
+		guarded, err = e.RequireRecord(req)
+		require.NoError(t, err)
+		_, err = guarded.Spend(ctx, "child", lease, "code-attempts", 1)
+		require.NoError(t, err)
+		req.Binding = "superseded"
+		guarded, err = e.RequireRecord(req)
+		require.NoError(t, err)
+		_, err = guarded.Spend(ctx, "child", lease, "code-attempts", 2)
+		require.ErrorIs(t, err, ErrBinding)
+		req.ID = "missing"
+		guarded, err = e.RequireRecord(req)
+		require.NoError(t, err)
+		_, err = guarded.Spend(ctx, "child", lease, "code-attempts", 2)
+		require.ErrorIs(t, err, ErrBinding)
+	})
+	t.Run("invalid requirements", func(t *testing.T) {
+		for _, invalid := range []Requirement{{}, {ID: "parent", Binding: "binding", DataDigest: "bad"}, {ID: "bad space", Binding: "binding", DataDigest: req.DataDigest}, {ID: "parent", DataDigest: req.DataDigest}} {
+			_, err := e.RequireRecord(invalid)
+			require.ErrorIs(t, err, ErrBinding)
+		}
+		var nilEngine *Engine
+		_, err := nilEngine.RequireRecord(req)
+		require.ErrorIs(t, err, ErrBinding)
+		_, err = New(nil, nil).RequireRecord(req)
+		require.ErrorIs(t, err, ErrBinding)
+	})
 }
 
 func TestRequiredParentFencesNoOpMutationsAndNestedRequirements(t *testing.T) {

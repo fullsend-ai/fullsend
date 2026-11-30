@@ -205,7 +205,7 @@ func TestDefinitiveWriteConflict(t *testing.T) {
 		{"mixed", errors.Join(forge.ErrConflict, errors.New("unknown")), false},
 		{"empty-join", emptyConflictJoin{}, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.definite, definitiveWriteConflict(tc.err)) })
+		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.definite, onlyConflict(tc.err, forge.ErrConflict)) })
 	}
 }
 
@@ -226,6 +226,25 @@ func TestCheckpointLoadCannotSupplyRetryableConflict(t *testing.T) {
 			_, _, err := b.Load(context.Background())
 			require.Error(t, err)
 			require.NotErrorIs(t, err, ErrConflict)
+		})
+	}
+}
+
+func TestIsDefiniteConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"journal conflict", fmt.Errorf("wrapped: %w", ErrConflict), true},
+		{"forge conflict", forge.ErrConflict, false},
+		{"uncertain journal conflict", errors.Join(ErrConflict, ErrUncertain), false},
+		{"unknown journal conflict", errors.Join(ErrConflict, errors.New("unknown")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsDefiniteConflict(tc.err); got != tc.want {
+				t.Errorf("IsDefiniteConflict(%v) = %t, want %t", tc.err, got, tc.want)
+			}
 		})
 	}
 }

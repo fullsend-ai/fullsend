@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,14 +38,16 @@ func TestAdmissionOwnershipAndRestart(t *testing.T) {
 	ctx := context.Background()
 	e, b, _, now := fixture(t)
 	l := admitted(t, e)
-	r, err := e.Admit(ctx, "case-1", "binding-1", json.RawMessage(`{}`))
-	require.NoError(t, err)
-	require.Contains(t, string(r.Data), "required")
-	_, err = e.Admit(ctx, "case-1", "different", json.RawMessage(`{}`))
-	require.ErrorIs(t, err, ErrBinding)
-	_, err = e.Claim(ctx, "case-1", "host-2", time.Minute)
-	require.ErrorIs(t, err, ErrOwnership)
-	_, err = e.Spend(ctx, "case-1", l, "attempts-a", 2)
+	t.Run("idempotent admission and exclusive claim", func(t *testing.T) {
+		r, err := e.Admit(ctx, "case-1", "binding-1", json.RawMessage(`{}`))
+		require.NoError(t, err)
+		require.Contains(t, string(r.Data), "required")
+		_, err = e.Admit(ctx, "case-1", "different", json.RawMessage(`{}`))
+		require.ErrorIs(t, err, ErrBinding)
+		_, err = e.Claim(ctx, "case-1", "host-2", time.Minute)
+		require.ErrorIs(t, err, ErrOwnership)
+	})
+	_, err := e.Spend(ctx, "case-1", l, "attempts-a", 2)
 	require.NoError(t, err)
 	*now = now.Add(2 * time.Minute)
 	replacement := New(b, func() time.Time { return *now })
@@ -53,7 +56,7 @@ func TestAdmissionOwnershipAndRestart(t *testing.T) {
 	require.Greater(t, l2.Generation, l.Generation)
 	_, err = e.Spend(ctx, "case-1", l, "attempts-a", 2)
 	require.ErrorIs(t, err, ErrOwnership)
-	r, err = replacement.Rebind(ctx, "case-1", l2, "binding-2", json.RawMessage(`{"required":["a","b","c"]}`))
+	r, err := replacement.Rebind(ctx, "case-1", l2, "binding-2", json.RawMessage(`{"required":["a","b","c"]}`))
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), r.Counters["attempts-a"])
 	_, err = replacement.Spend(ctx, "case-1", l2, "attempts-a", 2)
@@ -193,33 +196,45 @@ func TestStrictDocumentIntegrity(t *testing.T) {
 func TestInvalidArgumentsAndMissingRecords(t *testing.T) {
 	ctx := context.Background()
 	e, _, _, _ := fixture(t)
-	_, err := e.Read(ctx, "missing")
-	require.ErrorIs(t, err, ErrNotFound)
-	for _, id := range []string{"", "../x"} {
-		_, err = e.Admit(ctx, id, "b", json.RawMessage(`{}`))
+	t.Run("read missing record", func(t *testing.T) {
+		_, err := e.Read(ctx, "missing")
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+	t.Run("invalid admission", func(t *testing.T) {
+		for _, id := range []string{"", "../x"} {
+			_, err := e.Admit(ctx, id, "b", json.RawMessage(`{}`))
+			require.Error(t, err)
+		}
+		_, err := e.Admit(ctx, "case", "", json.RawMessage(`{}`))
 		require.Error(t, err)
-	}
-	_, err = e.Admit(ctx, "case", "", json.RawMessage(`{}`))
-	require.Error(t, err)
-	_, err = e.Claim(ctx, "missing", "host", time.Minute)
-	require.ErrorIs(t, err, ErrNotFound)
-	for _, ttl := range []time.Duration{0, 25 * time.Hour} {
-		_, err = e.Claim(ctx, "missing", "host", ttl)
-		require.ErrorIs(t, err, ErrOwnership)
-		_, err = e.Renew(ctx, "missing", Lease{}, ttl)
-		require.ErrorIs(t, err, ErrOwnership)
-	}
-	_, err = e.Update(ctx, "missing", Lease{}, func(*Record) error { return nil })
-	require.ErrorIs(t, err, ErrNotFound)
-	_, err = e.Rebind(ctx, "missing", Lease{}, "new", json.RawMessage(`{}`))
-	require.ErrorIs(t, err, ErrNotFound)
-	_, err = e.Rebind(ctx, "missing", Lease{}, "", nil)
-	require.ErrorIs(t, err, ErrBinding)
-	require.ErrorIs(t, e.Release(ctx, "missing", Lease{}), ErrNotFound)
-	_, err = e.Renew(ctx, "missing", Lease{}, time.Minute)
-	require.ErrorIs(t, err, ErrNotFound)
-	_, err = New(nil, nil).Read(ctx, "missing")
-	require.ErrorIs(t, err, ErrIntegrity)
+	})
+	t.Run("claim missing record", func(t *testing.T) {
+		_, err := e.Claim(ctx, "missing", "host", time.Minute)
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+	t.Run("invalid TTL", func(t *testing.T) {
+		for _, ttl := range []time.Duration{0, 25 * time.Hour} {
+			_, err := e.Claim(ctx, "missing", "host", ttl)
+			require.ErrorIs(t, err, ErrOwnership)
+			_, err = e.Renew(ctx, "missing", Lease{}, ttl)
+			require.ErrorIs(t, err, ErrOwnership)
+		}
+	})
+	t.Run("missing record mutations", func(t *testing.T) {
+		_, err := e.Update(ctx, "missing", Lease{}, func(*Record) error { return nil })
+		require.ErrorIs(t, err, ErrNotFound)
+		_, err = e.Rebind(ctx, "missing", Lease{}, "new", json.RawMessage(`{}`))
+		require.ErrorIs(t, err, ErrNotFound)
+		_, err = e.Rebind(ctx, "missing", Lease{}, "", nil)
+		require.ErrorIs(t, err, ErrBinding)
+		require.ErrorIs(t, e.Release(ctx, "missing", Lease{}), ErrNotFound)
+		_, err = e.Renew(ctx, "missing", Lease{}, time.Minute)
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+	t.Run("missing backend", func(t *testing.T) {
+		_, err := New(nil, nil).Read(ctx, "missing")
+		require.ErrorIs(t, err, ErrIntegrity)
+	})
 }
 
 func TestDuplicatePayloadKeysRejectedBeforeWriting(t *testing.T) {
@@ -231,4 +246,105 @@ func TestDuplicatePayloadKeysRejectedBeforeWriting(t *testing.T) {
 	require.NoError(t, err)
 	_, err = engine.Read(ctx, "good")
 	require.NoError(t, err)
+}
+
+func TestConfirmedEffectRequiresReceiptBeforeWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		receipt json.RawMessage
+	}{
+		{name: "missing"},
+		{name: "null", receipt: json.RawMessage("null")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			e, backend, _, _ := fixture(t)
+			lease := admitted(t, e)
+			_, err := e.Intent(ctx, "case-1", lease, Effect{ID: "publish", Kind: "pr", Binding: "approved", Status: EffectIntended})
+			require.NoError(t, err)
+
+			attempted := false
+			guarded := New(&hookCAS{Backend: backend, hook: func() { attempted = true }}, e.clock)
+			_, err = guarded.Effect(ctx, "case-1", lease, "publish", EffectConfirmed, tc.receipt)
+			if !errors.Is(err, ErrIntegrity) || attempted {
+				t.Fatalf("invalid receipt returned %v, write attempted: %t", err, attempted)
+			}
+		})
+	}
+}
+
+func TestClaimRejectsGenerationOverflow(t *testing.T) {
+	ctx := context.Background()
+	e, backend, _, _ := fixture(t)
+	d, rev, err := backend.Load(ctx)
+	require.NoError(t, err)
+	d.Records["max"] = Record{
+		ID: "max", Binding: "binding", Generation: ^uint64(0),
+		Data: json.RawMessage(`{}`), Counters: map[string]uint64{}, Effects: map[string]Effect{},
+	}
+	_, err = backend.CompareAndSwap(ctx, rev, d)
+	require.NoError(t, err)
+	_, err = e.Claim(ctx, "max", "worker", time.Minute)
+	require.ErrorIs(t, err, ErrOwnership)
+}
+
+func TestJournalDocumentCardinality(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		add   func(Document, Record, string)
+	}{
+		{"records", 1000, func(d Document, r Record, id string) { r.ID = id; d.Records[id] = r }},
+		{"counters", 256, func(_ Document, r Record, id string) { r.Counters[id] = 1 }},
+		{"effects", 1000, func(_ Document, r Record, id string) {
+			r.Effects[id] = Effect{ID: id, Kind: "publish", Binding: "approved", Status: EffectIntended}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := Empty()
+			r := Record{ID: "base", Binding: "binding", Data: json.RawMessage(`{}`), Counters: map[string]uint64{}, Effects: map[string]Effect{}}
+			d.Records[r.ID] = r
+			count := tc.limit
+			if tc.name == "records" {
+				count--
+			}
+			for i := range count {
+				tc.add(d, r, fmt.Sprint(i))
+			}
+			require.NoError(t, validateDocument(d))
+			tc.add(d, r, "extra")
+			require.ErrorIs(t, validateDocument(d), ErrIntegrity)
+		})
+	}
+}
+
+func TestEffectRejectsUnknownIDAndPrematureReceipt(t *testing.T) {
+	ctx := context.Background()
+	e, _, _, _ := fixture(t)
+	lease := admitted(t, e)
+	t.Run("unknown effect", func(t *testing.T) {
+		_, err := e.Effect(ctx, "case-1", lease, "missing", EffectInFlight, nil)
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+	t.Run("receipt before confirmation", func(t *testing.T) {
+		_, err := e.Intent(ctx, "case-1", lease, Effect{ID: "publish", Kind: "pr", Binding: "approved"})
+		require.NoError(t, err)
+		_, err = e.Effect(ctx, "case-1", lease, "publish", EffectInFlight, json.RawMessage(`{}`))
+		require.ErrorIs(t, err, ErrIntegrity)
+	})
+}
+
+func TestCloneReturnsIntegrityError(t *testing.T) {
+	if _, err := clone(json.RawMessage("invalid")); !errors.Is(err, ErrIntegrity) {
+		t.Errorf("clone invalid JSON returned %v, want ErrIntegrity", err)
+	}
+	if _, err := clone(rejectCloneDecode{}); !errors.Is(err, ErrIntegrity) {
+		t.Errorf("clone with decode failure returned %v, want ErrIntegrity", err)
+	}
+}
+
+type rejectCloneDecode struct{}
+
+func (*rejectCloneDecode) UnmarshalJSON([]byte) error {
+	return errors.New("decode rejected")
 }

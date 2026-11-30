@@ -1,4 +1,5 @@
-package journal
+// Package strictjson decodes JSON with unambiguous object keys.
+package strictjson
 
 import (
 	"bytes"
@@ -7,9 +8,8 @@ import (
 	"io"
 )
 
-// Reject duplicate object keys before decoding typed state. Last-wins JSON is
-// inappropriate for lease and effect authority.
-func strictDecode(data []byte, out any) error {
+// Decode rejects duplicate keys, unknown struct fields, and trailing values.
+func Decode(data []byte, out any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var value func() error
