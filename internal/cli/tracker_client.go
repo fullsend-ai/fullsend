@@ -233,29 +233,24 @@ func resolveIssueProject(trackerName, project, fullsendDir string, testConfigRea
 	return project, nil
 }
 
-// checkJiraIssueTarget refuses a Jira project that is neither the default
-// project (see resolveIssueProject) nor listed in the Jira connection's
-// allowed_targets.projects. It guards cross-project issue creation and
-// transitions.
+// checkJiraIssueTarget refuses a Jira project that is not listed in the Jira
+// connection's allowed_targets.projects. It guards cross-project issue
+// creation and transitions. The default project (see resolveIssueProject)
+// only supplies an omitted --project; it grants no destination by itself. A
+// legacy tracker.jira block's primary project is listed because the
+// translation adds it to allowed_targets.projects.
 func checkJiraIssueTarget(project, fullsendDir string, testConfigReader config.PerRepoConfigReader) error {
-	conn, ec, err := loadJiraConnection(fullsendDir, testConfigReader)
+	conn, _, err := loadJiraConnection(fullsendDir, testConfigReader)
 	if err != nil {
 		return err
 	}
-	// Ambiguous sources have no default project; only allowed_targets
-	// grants a destination then.
-	defaultProject, _ := ec.JiraCommandProject()
-	return checkJiraTargetProject(conn, defaultProject, project)
+	return checkJiraTargetProject(conn, project)
 }
 
-// checkJiraTargetProject refuses a Jira project that is neither
-// defaultProject nor listed in conn's allowed_targets.projects. A legacy
-// tracker.jira block's primary project is both. Jira project keys are
-// case-insensitive, so the comparison is too.
-func checkJiraTargetProject(conn config.ResolvedConnection, defaultProject, project string) error {
-	if defaultProject != "" && strings.EqualFold(project, defaultProject) {
-		return nil
-	}
+// checkJiraTargetProject refuses a Jira project that is not listed in conn's
+// allowed_targets.projects. Jira project keys are case-insensitive, so the
+// comparison is too.
+func checkJiraTargetProject(conn config.ResolvedConnection, project string) error {
 	for _, allowed := range conn.AllowedTargets.Projects {
 		if strings.EqualFold(project, allowed) {
 			return nil
@@ -265,10 +260,7 @@ func checkJiraTargetProject(conn config.ResolvedConnection, defaultProject, proj
 	if conn.Origin == config.EntryTranslated {
 		setting = "tracker.jira.allowed_targets.projects"
 	}
-	if defaultProject == "" {
-		return fmt.Errorf("Jira project %q is not allowed: add the project to %s", project, setting)
-	}
-	return fmt.Errorf("Jira project %q is not allowed: use the default project (%s) or add the project to %s", project, defaultProject, setting)
+	return fmt.Errorf("Jira project %q is not allowed: add the project to %s", project, setting)
 }
 
 // resolveGitLabTrackerToken returns a GitLab token from the explicit

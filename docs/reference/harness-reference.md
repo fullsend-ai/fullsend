@@ -245,8 +245,8 @@ Outside `env.runner`, the Jira repository secrets expand as follows:
 For a Jira-sourced run, `fullsend run` sets three connection variables before env expansion,
 replacing any inherited value:
 
-- `JIRA_BASE_URL`: `tracker.jira.base_url`.
-- `JIRA_API_URL`: the API gateway base `{tracker.jira.api_url}/ex/jira/{cloudId}`.
+- `JIRA_BASE_URL`: `base_url` of the resolved `connections.jira` (declared directly, or translated from legacy `tracker.jira`).
+- `JIRA_API_URL`: the API gateway base `{api_url}/ex/jira/{cloudId}`, with `api_url` from the same connection.
 - `JIRA_USER_EMAIL`: the trimmed `FULLSEND_JIRA_EMAIL`, or empty when that is unset or blank.
 
 A `${JIRA_BASE_URL}`, `${JIRA_API_URL}` or `${JIRA_USER_EMAIL}` reference in `env.runner`,
@@ -258,7 +258,7 @@ of letting agents fall back to the site URL:
 
 - cloud-ID discovery fails;
 - the run is `--offline`;
-- the `tracker.jira` connection settings are missing or invalid.
+- the Jira connection settings (`connections.jira`, or legacy `tracker.jira`) are missing or invalid.
 
 Runs from other sources do not get these variables from `fullsend run`, so reference them only in an overlay guarded on `event.source.system == "jira"`: an unset reference
 fails env validation on a GitHub or GitLab run. See

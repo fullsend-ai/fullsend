@@ -333,10 +333,11 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 
 	project := cfg.project
 	if trackerName == trackerJira {
-		// Jira issues are created in the default project (tracker.jira.project,
-		// or the one project of the Jira sources on connections.jira) or a
-		// project listed in the Jira connection's allowed_targets.projects;
-		// anything else is refused before a client is built.
+		// An omitted --project defaults to tracker.jira.project (or the one
+		// project of the Jira sources on connections.jira). Jira issues are
+		// created only in a project listed in the Jira connection's
+		// allowed_targets.projects; anything else is refused before a client
+		// is built.
 		project, err = resolveIssueProject(trackerName, project, cfg.fullsendDir, cfg.testConfigReader)
 		if err != nil {
 			return err

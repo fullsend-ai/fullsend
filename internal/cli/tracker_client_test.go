@@ -324,11 +324,10 @@ func TestCheckJiraTargetProject(t *testing.T) {
 		Name: "jira", Kind: "jira", Origin: config.EntryTranslated,
 		AllowedTargets: config.ConnectionAllowedTargets{Projects: []string{"OPS"}},
 	}
-	assert.NoError(t, checkJiraTargetProject(settings, "PROJ", "PROJ"))
-	assert.NoError(t, checkJiraTargetProject(settings, "PROJ", "proj"), "project keys are case-insensitive")
-	assert.NoError(t, checkJiraTargetProject(settings, "PROJ", "OPS"))
+	assert.NoError(t, checkJiraTargetProject(settings, "OPS"))
+	assert.NoError(t, checkJiraTargetProject(settings, "ops"), "project keys are case-insensitive")
 
-	err := checkJiraTargetProject(settings, "PROJ", "SEC")
+	err := checkJiraTargetProject(settings, "SEC")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `Jira project "SEC" is not allowed`)
 	assert.Contains(t, err.Error(), "tracker.jira.allowed_targets.projects")

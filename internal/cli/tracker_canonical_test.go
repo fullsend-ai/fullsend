@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,14 +103,55 @@ func TestJiraConsumers_LegacyAndCanonicalEquivalent(t *testing.T) {
 func TestCheckJiraTargetProject_Explicit(t *testing.T) {
 	conn := config.ResolvedConnection{Name: "jira", Kind: "jira", Origin: config.EntryExplicit,
 		AllowedTargets: config.ConnectionAllowedTargets{Projects: []string{"OPS"}}}
-	err := checkJiraTargetProject(conn, "PROJ", "SEC")
+	err := checkJiraTargetProject(conn, "SEC")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "connections.jira.allowed_targets.projects")
 
-	err = checkJiraTargetProject(conn, "", "PROJ")
-	require.Error(t, err, "without a default project only allowed_targets grants a destination")
-	assert.NotContains(t, err.Error(), "default project")
-	require.NoError(t, checkJiraTargetProject(conn, "", "ops"))
+	err = checkJiraTargetProject(conn, "PROJ")
+	require.Error(t, err, "only allowed_targets grants a destination")
+	require.NoError(t, checkJiraTargetProject(conn, "ops"))
+}
+
+// A canonical Jira source's project is a lookup scope, not a creation grant:
+// it only fills in an omitted --project, and the issue commands refuse it
+// unless allowed_targets.projects lists it.
+func TestJiraIssueTarget_CanonicalSourceProjectNeedsAllowlist(t *testing.T) {
+	const base = `connections:
+  jira:
+    kind: jira
+    base_url: https://acme.atlassian.net
+%sentity_sources:
+  jira:
+    projects: [PROJ]
+    query: 'statusCategory != Done'
+`
+	for name, targets := range map[string]string{
+		"absent":   "",
+		"empty":    "    allowed_targets:\n      projects: []\n",
+		"excludes": "    allowed_targets:\n      projects: [OPS]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := parseTestConfig(t, fmt.Sprintf(base, targets))
+
+			project, err := resolveIssueProject(trackerJira, "", "", reader)
+			require.NoError(t, err)
+			assert.Equal(t, "PROJ", project, "the source project still fills in an omitted --project")
+
+			err = checkJiraIssueTarget("PROJ", "", reader)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `Jira project "PROJ" is not allowed`)
+
+			tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+			require.NoError(t, err)
+			err = runIssuesCreate(context.Background(), &issuesCreateConfig{
+				issueType: "Task", title: "t",
+				testClient: tc, testWriter: &bytes.Buffer{}, testConfigReader: reader,
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `Jira project "PROJ" is not allowed`)
+			assert.Empty(t, fake.CreatedIssues)
+		})
+	}
 }
 
 func TestResolveIssueProject_AmbiguousJiraSources(t *testing.T) {
