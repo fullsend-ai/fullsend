@@ -173,7 +173,7 @@ func TestAcquireReadsOnlyRequiredCategory(t *testing.T) {
 
 	assert.Equal(t, StatusSettled, res.Status)
 	assert.Equal(t, entitycel.True, res.Value)
-	assert.Equal(t, [][]Need{nil}, a.baseFacts)
+	assert.Equal(t, [][]Need{{NeedText}}, a.baseFacts, "a command predicate reads text and no other fact")
 	assert.Equal(t, []Need{NeedComments, NeedComments}, a.readNeeds())
 	assert.Equal(t, ProofWitness, a.reads[0].Proof)
 	assert.Equal(t, ne.KindWorkItem, a.reads[0].Kind)
