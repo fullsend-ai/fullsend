@@ -173,7 +173,15 @@ type fakeForgejo struct {
 	workflow    atomic.Value
 	failCreate  bool
 	password    atomic.Value
+	// seedFail selects a failure of the agent-definition seeding: "org",
+	// "repo", "commit", "garbled", or "no-sha".
+	seedFail string
+	// seeded holds the fixture files committed to the agents repository.
+	seeded atomic.Value
 }
+
+// fakeAgentsCommit is the commit the fake reports for the seeded fixture.
+const fakeAgentsCommit = "89abcdef0123456789abcdef0123456789abcdef"
 
 func (f *fakeForgejo) handler() http.Handler {
 	mux := http.NewServeMux()
@@ -212,6 +220,75 @@ func (f *fakeForgejo) handler() http.Handler {
 		assert.Equal(f.t, readinessRepo, body["name"])
 		assert.Equal(f.t, true, body["auto_init"])
 		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("POST /api/v1/orgs", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		var body map[string]any
+		if !assert.NoError(f.t, json.NewDecoder(r.Body).Decode(&body)) {
+			return
+		}
+		assert.Equal(f.t, AgentsOwner, body["username"])
+		assert.Equal(f.t, "public", body["visibility"])
+		if f.seedFail == "org" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"user already exists"}`))
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("POST /api/v1/orgs/"+AgentsOwner+"/repos", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		var body map[string]any
+		if !assert.NoError(f.t, json.NewDecoder(r.Body).Decode(&body)) {
+			return
+		}
+		assert.Equal(f.t, AgentsRepo, body["name"])
+		assert.Equal(f.t, true, body["auto_init"])
+		assert.Equal(f.t, false, body["private"])
+		if f.seedFail == "repo" {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("POST /api/v1/repos/"+AgentsOwner+"/"+AgentsRepo+"/contents", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		var body struct {
+			Branch string
+			Files  []struct{ Operation, Path, Content string }
+		}
+		if !assert.NoError(f.t, json.NewDecoder(r.Body).Decode(&body)) {
+			return
+		}
+		assert.Equal(f.t, defaultBranch, body.Branch)
+		files := map[string]string{}
+		for _, file := range body.Files {
+			assert.Equal(f.t, "create", file.Operation)
+			data, err := base64.StdEncoding.DecodeString(file.Content)
+			assert.NoError(f.t, err)
+			files[file.Path] = string(data)
+		}
+		f.seeded.Store(files)
+		switch f.seedFail {
+		case "commit":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"database is locked"}`))
+		case "garbled":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"commit":`))
+		case "no-sha":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"commit":{"sha":"main"}}`))
+		default:
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"commit":{"sha":"` + fakeAgentsCommit + `"}}`))
+		}
 	})
 	repo := "/api/v1/repos/" + adminUser + "/" + readinessRepo
 	mux.HandleFunc("PATCH "+repo, func(w http.ResponseWriter, r *http.Request) {
@@ -266,10 +343,14 @@ type forgejoOpts struct {
 	healthAfter int32
 	runStatuses []string
 	failCreate  bool
+	seedFail    string
 }
 
-// startFakeForgejo serves f on 127.0.0.1 and returns its port.
-func startFakeForgejo(t *testing.T, f *fakeForgejo) int {
+// startFakeForgejo serves f on 127.0.0.1 and returns its port and client.
+// The server's client has its own transport, so another parallel test's
+// httptest.Server.Close cannot interrupt Start's requests via the shared
+// http.DefaultTransport.
+func startFakeForgejo(t *testing.T, f *fakeForgejo) (int, *http.Client) {
 	t.Helper()
 	f.t = t
 	srv := httptest.NewServer(f.handler())
@@ -278,12 +359,15 @@ func startFakeForgejo(t *testing.T, f *fakeForgejo) int {
 	require.NoError(t, err)
 	port, err := strconv.Atoi(portStr)
 	require.NoError(t, err)
-	return port
+	client := srv.Client()
+	client.Timeout = 30 * time.Second
+	return port, client
 }
 
-func testConfig(engine Engine, port int) Config {
+func testConfig(engine Engine, port int, client *http.Client) Config {
 	return Config{
 		Engine:        engine,
+		HTTPClient:    client,
 		SocketPath:    "/run/user/1000/podman/podman.sock",
 		Port:          port,
 		Name:          "stack-test",
@@ -296,11 +380,11 @@ func testConfig(engine Engine, port int) Config {
 func TestStart_ReadyAndTeardown(t *testing.T) {
 	t.Parallel()
 	ff := &fakeForgejo{healthAfter: 2, runStatuses: []string{"", "http-500", "running", "success"}}
-	port := startFakeForgejo(t, ff)
+	port, client := startFakeForgejo(t, ff)
 	engine := newFakeEngine()
 	var logs []string
 	var logMu sync.Mutex
-	cfg := testConfig(engine, port)
+	cfg := testConfig(engine, port, client)
 	cfg.Logf = func(format string, args ...any) {
 		logMu.Lock()
 		defer logMu.Unlock()
@@ -348,6 +432,14 @@ func TestStart_ReadyAndTeardown(t *testing.T) {
 	assert.Equal(t, []string{"forgejo", "admin", "user", "create", "--admin", "--username", adminUser}, engine.execs[0][:7])
 	assert.Contains(t, engine.execs[0], ff.password.Load(), "the API is called with the password the admin was created with")
 	assert.Equal(t, []string{"forgejo", "actions", "generate-runner-token"}, engine.execs[1])
+
+	assert.Equal(t, fakeAgentsCommit, s.AgentsRef())
+	assert.Equal(t, AgentFixtureFiles(), ff.seeded.Load(), "the whole fixture is committed")
+	assert.Equal(t, map[string]string{
+		"FULLSEND_FORGEJO_URL":         strings.TrimSuffix(wantURL, "/"),
+		"FULLSEND_FORGEJO_AGENTS_REPO": "fullsend-ai/agents",
+		"FULLSEND_FORGEJO_AGENTS_REF":  fakeAgentsCommit,
+	}, s.AgentSourceEnv())
 
 	workflow, _ := ff.workflow.Load().(string)
 	assert.Contains(t, workflow, "runs-on: docker")
@@ -475,6 +567,36 @@ func TestStart_Failures(t *testing.T) {
 			wantRemoved: []string{"id-stack-test-forgejo"},
 		},
 		{
+			name:        "agents organization cannot be created",
+			forgejo:     forgejoOpts{seedFail: "org"},
+			wantErr:     []string{"startup: seeding the agent-definition repository: creating organization fullsend-ai: POST api/v1/orgs: HTTP 422"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
+			name:        "agents repository cannot be created",
+			forgejo:     forgejoOpts{seedFail: "repo"},
+			wantErr:     []string{"creating repository fullsend-ai/agents: POST api/v1/orgs/fullsend-ai/repos: HTTP 409"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
+			name:        "agents fixture cannot be committed",
+			forgejo:     forgejoOpts{seedFail: "commit"},
+			wantErr:     []string{"committing the fixture: HTTP 500: {\"message\":\"database is locked\"}"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
+			name:        "agents commit response unreadable",
+			forgejo:     forgejoOpts{seedFail: "garbled"},
+			wantErr:     []string{"committing the fixture: unexpected end of JSON input"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
+			name:        "agents commit response has no SHA",
+			forgejo:     forgejoOpts{seedFail: "no-sha"},
+			wantErr:     []string{"committing the fixture: response has no commit SHA"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
 			name:        "runner container fails to create",
 			setup:       func(e *fakeEngine) { e.createErr["runner"] = errors.New("no such image") },
 			wantErr:     []string{"startup: no such image"},
@@ -525,11 +647,11 @@ func TestStart_Failures(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ff := &fakeForgejo{healthAfter: tc.forgejo.healthAfter, runStatuses: tc.forgejo.runStatuses, failCreate: tc.forgejo.failCreate}
+			ff := &fakeForgejo{healthAfter: tc.forgejo.healthAfter, runStatuses: tc.forgejo.runStatuses, failCreate: tc.forgejo.failCreate, seedFail: tc.forgejo.seedFail}
 			if ff.runStatuses == nil {
 				ff.runStatuses = []string{"success"}
 			}
-			port := startFakeForgejo(t, ff)
+			port, client := startFakeForgejo(t, ff)
 			engine := newFakeEngine()
 			if tc.setup != nil {
 				tc.setup(engine)
@@ -538,7 +660,7 @@ func TestStart_Failures(t *testing.T) {
 				// Exercise the teardown error path with a wrapped error.
 				engine.removeErr = fmt.Errorf("removing: %w", engine.removeErr)
 			}
-			s, err := Start(context.Background(), testConfig(engine, port))
+			s, err := Start(context.Background(), testConfig(engine, port, client))
 			require.Error(t, err)
 			assert.Nil(t, s)
 			for _, want := range tc.wantErr {
@@ -552,9 +674,9 @@ func TestStart_Failures(t *testing.T) {
 func TestTeardown_ReportsEveryError(t *testing.T) {
 	t.Parallel()
 	ff := &fakeForgejo{runStatuses: []string{"success"}}
-	port := startFakeForgejo(t, ff)
+	port, client := startFakeForgejo(t, ff)
 	engine := newFakeEngine()
-	s, err := Start(context.Background(), testConfig(engine, port))
+	s, err := Start(context.Background(), testConfig(engine, port, client))
 	require.NoError(t, err)
 
 	engine.stopErr = errors.New("stop timed out")
@@ -572,9 +694,9 @@ func TestTeardown_ReportsEveryError(t *testing.T) {
 func TestTeardown_StopFailureRemovesRunnerBeforeListing(t *testing.T) {
 	t.Parallel()
 	ff := &fakeForgejo{runStatuses: []string{"success"}}
-	port := startFakeForgejo(t, ff)
+	port, client := startFakeForgejo(t, ff)
 	engine := newFakeEngine()
-	s, err := Start(context.Background(), testConfig(engine, port))
+	s, err := Start(context.Background(), testConfig(engine, port, client))
 	require.NoError(t, err)
 
 	// A runner that survives a failed stop can start one more job

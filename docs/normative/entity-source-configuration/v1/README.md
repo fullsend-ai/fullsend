@@ -6,8 +6,12 @@ It applies to effective per-repository configuration, including managed
 `repos.yaml` layers. MUST, SHOULD, and MAY express requirements for conforming
 implementations.
 
-**Target contract, not implemented:** existing configuration continues to use
-`tracker`. This document is not the complete discovery/query wire protocol,
+**Implementation status:** the configuration model, its validation, the
+legacy `tracker` translation, and the Jira poller's use of the resolved
+model are implemented in `internal/config` (`ResolveEntityConfig`). Other
+consumers, harness `entity_kinds`/`entity_filters` fields, and
+entity-driven execution are not implemented yet. Existing configuration
+continues to use `tracker`. This document is not the complete discovery/query wire protocol,
 normalized-entity specification, or authorization contract. Those contracts,
 provider conformance, and context support are prerequisites for entity-driven
 execution, as required by ADR 0079.
@@ -652,28 +656,44 @@ replaces the inherited list for that slot. Creation allowlists MUST NOT be
 unioned across layers.
 
 Resolve legacy `tracker` using its existing whole-block replacement semantics
-across layers, then translate the effective result into a canonical fallback.
-Explicit new entries override their translated equivalents, even if legacy
-syntax occurs in a later layer; diagnostics MUST identify shadowed settings.
-A new explicit slot binding replaces that translated slot's entire list. This
-allows mixed-layer migration without changing legacy-only behavior or retaining
-write grants from a replaced tracker provider.
+across layers, then translate the effective result in memory into
+provider-named canonical entries. Changing the effective provider in a more
+specific layer replaces the whole block, so no grant, endpoint, or scope from
+the replaced provider remains active.
 
-For every present provider block, the translator creates the compatibility
-connection `legacy_tracker` using the legacy endpoint and credential-resolution
-rules. It attaches that block's `allowed_targets` to this connection, including
-for GitHub and GitLab blocks that contain only creation policy; they MUST NOT be
-copied to another provider-default connection. A provider-only block still does
-not create a discovery scope. Explicit entries with the name `legacy_tracker`
-replace the corresponding generated entries and undergo ordinary validation;
-independent new names coexist. Effective-config inspection MUST distinguish translated entries, explicit
-replacements, and compatibility-only command defaults.
+An effective configuration MUST NOT combine legacy `tracker` with entity
+configuration: a `connections` entry of an entity kind (including the reserved
+provider-default names) or any `entity_sources` entry. Validation fails even
+when the conflicting values come from different layers, and the diagnostic
+MUST name the conflicting settings and the remediation: move the tracker
+settings into provider-named connections and sources in every layer, or remove
+the entity configuration. A `connections` map that contains only non-entity
+services, such as Vault, MAY coexist with `tracker`, but no such connection may
+take the name of the translated provider connection. Explicit migration of
+configuration files is a separate operation; reads never rewrite them.
+
+For the present provider block, the translator creates the connection named
+after its provider (`github`, `gitlab`, or `jira`) using the legacy endpoint
+and credential-resolution rules. It attaches that block's `allowed_targets` to
+this connection, including for GitHub and GitLab blocks that contain only
+creation policy; they MUST NOT be copied to another provider-default
+connection. GitHub and GitLab blocks create no entity source. A complete Jira
+block also creates the `jira` entity source on `connections.jira`, and its
+`run_label` becomes `connections.jira.jira_agent_start_label`. A provider-only
+block does not create a discovery scope. Effective-config inspection MUST
+distinguish translated entries from explicit ones, report the layer that set
+the effective `tracker` block, show compatibility-only command defaults, and
+never show secret values.
 
 Translate existing tracker configuration without guessing missing values:
 
 - Preserve provider, endpoint, host credential binding, and effective command
   default connection/project. Jira's primary project becomes the lookup
   scope's `projects` element; native JQL and its legacy default are retained.
+  A Jira endpoint that cannot be preserved, such as one that is not an https
+  URL or that embeds credentials, fails translation with an actionable error
+  rather than producing a connection with a different host or credential
+  scope.
 - Preserve `poll.enabled`: true permits discovery, while false or omission
   does not. A provider-only declaration creates no usable discovery scope;
   incomplete Jira declarations retain their existing use-time failure.
@@ -822,12 +842,16 @@ Implementations MUST cover at least these observable cases:
 - A source match alone cannot authorize a sandbox or admit content; uncertain
   membership, actor authority, or coverage cannot masquerade as a non-match.
 - Legacy translation preserves command defaults, polling enablement, credential
-  resolution, and creation permissions, including whole-block tracker replacement
-  and shadowing. For provider-only GitHub and GitLab blocks, `allowed_targets`
-  attaches to the generated `legacy_tracker` connection; it is not lost or
-  copied to a provider-default connection. Provider-only Jira entries follow the
-  same rule. Standalone invocations without legacy defaults or agent/entity
-  context require explicit scope selection.
+  resolution, and creation permissions, including whole-block tracker
+  replacement across layers. For provider-only GitHub and GitLab blocks,
+  `allowed_targets` attaches to the translated `github` or `gitlab`
+  connection; it is not lost, copied to another provider-default connection,
+  or turned into an entity source. Provider-only Jira entries follow the same
+  rule, and `tracker.jira.run_label` becomes
+  `connections.jira.jira_agent_start_label`. Legacy `tracker` combined with
+  entity connections or `entity_sources` fails validation, including across
+  layers; Vault-only connections may coexist. Standalone invocations without
+  legacy defaults or agent/entity context require explicit scope selection.
 - Standalone `--entity-source` selects one work-item scope independently of
   agent bindings. Unique projects are inferred; ambiguous projects require
   selection. Explicit identity operations can access entities outside a source's
@@ -842,4 +866,5 @@ Implementations MUST cover at least these observable cases:
 
 Provider query pagination/consistency proofs, detailed authorization evidence,
 and normalized entity/context schemas are specified and tested in their owning
-contracts. Passing configuration conformance alone MUST NOT enable execution.
+contracts. [Entity discovery v1](../../entity-discovery/v1/README.md) defines
+the discovery coverage, recovery, and replanning guarantees. Passing configuration conformance alone MUST NOT enable execution.
