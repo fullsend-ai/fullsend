@@ -65,7 +65,15 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    `.fullsend/config.yaml`: set `base_url`, `project`, and
    `poll.enabled: true`, plus `poll.query` if you want a narrower candidate
    set. The poller reads these settings only from the config. See
-   [Custom JQL](#custom-jql).
+   [Custom JQL](#custom-jql). Fullsend translates this block in memory into
+   `connections.jira` and the `jira` entity source. Do not add
+   [`entity_sources`](../../reference/config-reference.md#entity_sources) or
+   entity connections alongside `tracker`: a configuration that combines
+   them fails validation, and the poller refuses sources on explicit Jira
+   connections because it reuses the job's Jira credentials only for the
+   connection translated from `tracker.jira`.
+   `fullsend repos install` still manages the scheduled workflow from
+   `tracker.jira.poll.enabled`.
 5. **Run `fullsend repos install`** with either `--jira-token` (and optional
    `--jira-email`) or `--jira-client-id` and `--jira-client-secret`. On GitHub,
    install writes the scheduled workflow; on GitLab, it creates the pipeline
