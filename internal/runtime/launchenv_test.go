@@ -57,10 +57,13 @@ func launchCommandVariants(t *testing.T, rt Runtime) []string {
 		trusted := openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, CredentialsPath: "/runner/adc.json"}
 		withHooks := trusted
 		withHooks.Hooks = &openCodeHookConfig{}
-		return []string{
-			buildOpenCodeRunCommand(params, "triage", trusted),
-			buildOpenCodeRunCommand(params, "triage", withHooks),
+		var cmds []string
+		for _, env := range []openCodeTrustedEnv{trusted, withHooks} {
+			cmd, err := buildOpenCodeRunCommand(params, "triage", env)
+			require.NoError(t, err)
+			cmds = append(cmds, cmd)
 		}
+		return cmds
 	case PiRuntime:
 		var cmds []string
 		for _, model := range []string{"opus", piXaiVertexProvider + "/xai/grok-4.6", piOpenAIProvider + "/gpt-5.6-luna"} {

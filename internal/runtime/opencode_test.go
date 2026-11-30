@@ -277,20 +277,24 @@ func TestOpenCodeAgentMarkdown(t *testing.T) {
 	md, err := openCodeAgentMarkdown("triage", def,
 		parseTrustedPermissionPolicy(`{"permission":{"*":"deny","bash":"allow","read":"allow"}}`))
 	require.NoError(t, err)
-	s := string(md)
-	assert.True(t, strings.HasPrefix(s, "---\n"), "starts with frontmatter fence")
-	assert.Contains(t, s, `"mode": "primary"`)
-	assert.Contains(t, s, `"description": "Triage incoming issues"`)
-	assert.Contains(t, s, `"model": "opus"`)
-	assert.Contains(t, s, `"bash": "allow"`)
-	assert.Contains(t, s, `"read": "allow"`)
-	// Tools not in the allowlist are explicitly denied.
-	assert.Contains(t, s, `"write": "deny"`)
-	assert.Contains(t, s, `"webfetch": "deny"`)
-	assert.Contains(t, s, "You are the triage agent.")
-	assert.True(t, strings.HasSuffix(s, "\n"))
-	// The body follows a closing fence.
-	assert.Contains(t, s, "\n---\n\n")
+	content, ok := strings.CutPrefix(string(md), "---\n")
+	require.True(t, ok, "starts with frontmatter fence")
+	frontmatter, body, ok := strings.Cut(content, "\n---\n\n")
+	require.True(t, ok, "body follows the closing frontmatter fence")
+	var fm openCodeAgentFrontmatter
+	require.NoError(t, json.Unmarshal([]byte(frontmatter), &fm))
+	assert.Equal(t, "primary", fm.Mode)
+	assert.Equal(t, def.Description, fm.Description)
+	assert.Equal(t, "opus", fm.Model)
+	// Only the declared tools are allowed; all others have an explicit deny,
+	// including the wildcard for tools unknown to this runtime.
+	assert.Equal(t, map[string]any{
+		"*": "deny", "bash": "allow", "edit": "deny", "glob": "deny",
+		"grep": "deny", "lsp": "deny", "read": "allow", "skill": "deny",
+		"task": "deny", "todowrite": "deny", "webfetch": "deny",
+		"websearch": "deny", "write": "deny",
+	}, fm.Permission)
+	assert.Equal(t, def.Body+"\n", body)
 }
 
 func TestOpenCodeValidatedArg(t *testing.T) {
@@ -331,7 +335,8 @@ func TestBuildOpenCodeRunCommand(t *testing.T) {
 		ConfigContent:   `{"permission":{"*":"deny"}}`,
 		CredentialsPath: "/runner/adc.json",
 	}
-	cmd := buildOpenCodeRunCommand(params, "triage", trustedEnv)
+	cmd, err := buildOpenCodeRunCommand(params, "triage", trustedEnv)
+	require.NoError(t, err)
 
 	assert.Contains(t, cmd, "cd "+shellQuote(params.RepoDir))
 	// .env is read as data, never sourced (#8574).
@@ -780,7 +785,8 @@ func TestBuildOpenCodeRunCommand_PromptOverride(t *testing.T) {
 		RepoDir:       "/repo",
 		Prompt:        "Previous attempt failed: retry with the fix.",
 	}
-	cmd := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{})
+	cmd, err := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{})
+	require.NoError(t, err)
 	assert.NotContains(t, cmd, params.Prompt)
 	assert.Contains(t, cmd, "<"+shellQuote(sandbox.SandboxWorkspace+"/"+openCodePromptFile))
 	assert.Contains(t, cmd, openCodePromptGuard(sandbox.SandboxWorkspace+"/"+openCodePromptFile, params.Prompt))
@@ -810,7 +816,8 @@ func TestBuildOpenCodeRunCommand_CommandSize(t *testing.T) {
 		AgentDefinition: strings.Repeat("Agent instructions.\n", 2048), Hooks: policy,
 	}
 	for _, prompt := range []string{"", strings.Repeat("validation failed\n", 640), strings.Repeat("'", 10*1024) + "\nretry\n"} {
-		cmd := buildOpenCodeRunCommand(RunParams{RepoDir: sandbox.SandboxWorkspace + "/repo", Model: "opus", Prompt: prompt}, "fix", trusted)
+		cmd, err := buildOpenCodeRunCommand(RunParams{RepoDir: sandbox.SandboxWorkspace + "/repo", Model: "opus", Prompt: prompt}, "fix", trusted)
+		require.NoError(t, err)
 		assert.Less(t, len(cmd), 32*1024, "command with %d prompt bytes is %d bytes", len(prompt), len(cmd))
 		assert.Equal(t, 2, strings.Count(cmd, "refusing to run unhooked"), "both hook guards must remain")
 		t.Logf("prompt=%d bytes, command=%d bytes", len(prompt), len(cmd))
@@ -855,7 +862,8 @@ func TestBuildOpenCodeRunCommand_HooksGuard(t *testing.T) {
 		RepoDir:           "/repo",
 		HooksSettingsPath: "enabled",
 	}
-	cmd := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil)})
+	cmd, err := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil)})
+	require.NoError(t, err)
 	// The sha256 fail-closed guard is emitted before and after .env is sourced.
 	firstGuardIdx := strings.Index(cmd, "refusing to run unhooked")
 	lastGuardIdx := strings.LastIndex(cmd, "refusing to run unhooked")
@@ -879,7 +887,8 @@ func TestBuildOpenCodeRunCommand_ResetsOverridesAfterEnv(t *testing.T) {
 	t.Setenv(openCodeProviderEnv, "")
 
 	env := openCodeTrustedEnv{AgentPath: sandbox.SandboxOpenCodeConfig + "/agent/triage.md", AgentDefinition: "---\n{}\n---\nbody\n"}
-	cmd := buildOpenCodeRunCommand(RunParams{AgentBaseName: "triage", RepoDir: "/repo"}, "triage", env)
+	cmd, err := buildOpenCodeRunCommand(RunParams{AgentBaseName: "triage", RepoDir: "/repo"}, "triage", env)
+	require.NoError(t, err)
 	envIdx := strings.Index(cmd, "&& "+openCodeEnvLoad)
 	resetIdx := strings.Index(cmd, `"$`+openCodeRmVar+`" -rf -- `+OpenCodeRuntime{}.openCodeOverridePaths(false))
 	guardIdx := strings.Index(cmd, openCodeAgentGuard(env.AgentPath, env.AgentDefinition))
@@ -914,10 +923,12 @@ func TestBuildOpenCodeRunCommand_AgentModelPrecedence(t *testing.T) {
 	t.Setenv(openCodeProviderEnv, "")
 
 	env := openCodeTrustedEnv{AgentModel: "haiku"}
-	cmd := buildOpenCodeRunCommand(RunParams{AgentBaseName: "triage", RepoDir: "/repo"}, "triage", env)
+	cmd, err := buildOpenCodeRunCommand(RunParams{AgentBaseName: "triage", RepoDir: "/repo"}, "triage", env)
+	require.NoError(t, err)
 	assert.Contains(t, cmd, "--model "+shellQuote("google-vertex-anthropic/claude-haiku-5-5@default"))
 
-	cmd = buildOpenCodeRunCommand(RunParams{AgentBaseName: "triage", RepoDir: "/repo", Model: "sonnet"}, "triage", env)
+	cmd, err = buildOpenCodeRunCommand(RunParams{AgentBaseName: "triage", RepoDir: "/repo", Model: "sonnet"}, "triage", env)
+	require.NoError(t, err)
 	assert.Contains(t, cmd, "--model "+shellQuote("google-vertex-anthropic/claude-sonnet-5-5@default"))
 }
 
@@ -929,7 +940,8 @@ func TestBuildOpenCodeRunCommand_DebugMode(t *testing.T) {
 		RepoDir:       "/repo",
 		Debug:         "true",
 	}
-	cmd := buildOpenCodeRunCommand(params, "triage", openCodeTrustedEnv{})
+	cmd, err := buildOpenCodeRunCommand(params, "triage", openCodeTrustedEnv{})
+	require.NoError(t, err)
 	// Global flags must precede `run` so they apply globally (opencode_run.go comment).
 	assert.Contains(t, cmd, `"`+"$"+openCodeBinaryVar+`" --print-logs --log-level DEBUG run --format json`)
 	assert.Contains(t, cmd, "2>>"+shellQuote(sandbox.SandboxWorkspace+"/"+openCodeDebugLogFile))
@@ -944,7 +956,8 @@ func TestBuildOpenCodeRunCommand_FallbackModelsIgnored(t *testing.T) {
 		RepoDir:        "/repo",
 		FallbackModels: []string{"sonnet", "haiku"},
 	}
-	cmd := buildOpenCodeRunCommand(params, "triage", openCodeTrustedEnv{})
+	cmd, err := buildOpenCodeRunCommand(params, "triage", openCodeTrustedEnv{})
+	require.NoError(t, err)
 	assert.Contains(t, cmd, `"$`+openCodeBinaryVar+`" run`)
 }
 
@@ -981,7 +994,8 @@ func TestBuildOpenCodeRunCommand_UnmappedEffortOmitsVariant(t *testing.T) {
 		RepoDir:       "/repo",
 		Effort:        "off",
 	}
-	cmd := buildOpenCodeRunCommand(params, "triage", openCodeTrustedEnv{})
+	cmd, err := buildOpenCodeRunCommand(params, "triage", openCodeTrustedEnv{})
+	require.NoError(t, err)
 	assert.NotContains(t, cmd, "--variant", "unmapped effort should not produce --variant")
 }
 

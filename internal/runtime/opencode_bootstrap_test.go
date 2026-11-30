@@ -151,8 +151,9 @@ func TestOpenCodeRuntimeBootstrap_RejectsUnvettedBashBuiltins(t *testing.T) {
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	fakeOpenshellOpenCode(t, logPath, filepath.Join(work, "store"))
-	for _, entry := range openCodeBashBuiltins {
-		if slices.Contains(openCodeBashSafeBuiltins, entry) {
+	safeBuiltins := openCodeBashSafeBuiltins()
+	for _, entry := range openCodeBashBuiltins() {
+		if slices.Contains(safeBuiltins, entry) {
 			continue
 		}
 		t.Run(entry, func(t *testing.T) {
@@ -174,7 +175,7 @@ func TestOpenCodeRuntimeBootstrap_RejectsUnvettedBashBuiltins(t *testing.T) {
 func TestOpenCodeRuntimeBootstrap_AllowsVettedBashBuiltins(t *testing.T) {
 	work := t.TempDir()
 	fakeOpenshellOpenCode(t, filepath.Join(work, "log"), filepath.Join(work, "store"))
-	programs := append(slices.Clone(openCodeBashSafeBuiltins), "gh", "jq")
+	programs := append(openCodeBashSafeBuiltins(), "gh", "jq")
 	definition := strings.Replace(openCodeTestAgentDef, "Bash(gh,jq)", "Bash("+strings.Join(programs, ",")+")", 1)
 	err := OpenCodeRuntime{}.Bootstrap(bootstrapInput{
 		sandboxName: "sb", agentPath: writeAgentFile(t, definition),
@@ -183,8 +184,8 @@ func TestOpenCodeRuntimeBootstrap_AllowsVettedBashBuiltins(t *testing.T) {
 	env, ok := lookupOpenCodeTrustedEnv("sb")
 	require.True(t, ok)
 	assert.Equal(t, programs, env.Hooks.BashAllowlist)
-	assert.Equal(t, openCodeBashBuiltins, env.Hooks.BashBuiltins)
-	assert.Equal(t, openCodeBashSafeBuiltins, env.Hooks.BashSafeBuiltins)
+	assert.Equal(t, openCodeBashBuiltins(), env.Hooks.BashBuiltins)
+	assert.Equal(t, openCodeBashSafeBuiltins(), env.Hooks.BashSafeBuiltins)
 }
 
 func TestOpenCodeRuntimeBootstrap_EmptyAgentPath(t *testing.T) {

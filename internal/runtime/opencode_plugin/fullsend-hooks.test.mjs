@@ -805,6 +805,34 @@ test("unchanged historical errors reuse only successful sanitization", async (t)
   await assert.rejects(h.messages([failed]), /modified/);
 });
 
+test("historical-error cache retains 512 entries and evicts the oldest on entry 513", async (t) => {
+  const source = "import json,os,sys\np=json.load(sys.stdin)\nwith open(os.path.join(p['cwd'],'scans'),'a') as f: f.write('scan\\n')\nv=p['tool_response']; v['output']=v['output'].replace('secret','masked')\nprint(json.dumps({'hookSpecificOutput':{'updatedToolOutput':v}}))\n";
+  const h = await setup(t, { groups: [{ Phase: "PostToolUse", Tools: ["*"], Scripts: ["post.py"] }] }, { "post.py": source });
+  const part = (id, error = "safe error") => ({ id, type: "tool", tool: "read",
+    state: { status: "error", input: {}, error } });
+  const scans = () => readFileSync(path.join(h.workspace, "scans"), "utf8").trim().split("\n").length;
+  // Unchanged output uses one key; the rewritten error uses raw and sanitized keys.
+  await h.messages(Array.from({ length: 510 }, (_, i) => part(`part-${i}`)));
+  const recent = part("recent", "secret");
+  await h.messages([recent]);
+  assert.equal(recent.state.error, "masked");
+  assert.equal(scans(), 511);
+
+  await h.messages([part("part-0")]);
+  assert.equal(scans(), 511, "entry 512 must not evict the oldest cached error");
+
+  await h.messages([part("entry-513")]);
+  assert.equal(scans(), 512, "a new error must be scanned before caching");
+  const reloaded = part("recent", "secret");
+  await h.messages([part("part-1"), recent, reloaded]);
+  assert.equal(recent.state.error, "masked");
+  assert.equal(reloaded.state.error, "masked");
+  assert.equal(scans(), 512, "the next-oldest error and recent raw and sanitized output must stay cached");
+
+  await h.messages([part("part-0")]);
+  assert.equal(scans(), 513, "entry 513 must evict the oldest error even after a cache hit");
+});
+
 test("a failed historical-error scan is never cached", async (t) => {
   const source = "import json,os,sys\np=json.load(sys.stdin)\nwith open(os.path.join(p['cwd'],'scans'),'a') as f: f.write('scan\\n')\nsys.exit(7)\n";
   const h = await setup(t, { groups: [{ Phase: "PostToolUse", Tools: ["*"], Scripts: ["post.py"] }] }, { "post.py": source });

@@ -449,6 +449,8 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", openCodeTrustedEnvPin(trusted)+" && "+envDataTrustedPin()+" && "+envDataLoad(filepath.Join(work, ".env"), openCodeLaunchEnvDataDrop...)+" && "+restore+" && "+openCodeSDKCacheRestoreFrom(sdkDir, configDir)+" && exec "+strings.Join(launch, " "))
 	}
 	cmd.Dir = work
+	policyJSON, err := openCodeHookConfigJSON(policy)
+	require.NoError(t, err)
 	// Do not inherit provider credentials, user plugins, or the harness config.
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "SHELL=/bin/sh",
@@ -461,7 +463,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		"OPENCODE_DISABLE_DEFAULT_PLUGINS=true", "OPENCODE_DISABLE_AUTOUPDATE=true",
 		"FULLSEND_PROBE_EVENTS=" + eventsPath,
 		"FULLSEND_PROBE_ERROR_FILE=" + errorFile,
-		openCodeHookConfigEnv + "=" + openCodeHookConfigJSON(policy),
+		openCodeHookConfigEnv + "=" + policyJSON,
 	}
 	if configIsolation {
 		cmd.Env = append(cmd.Env, "OPENCODE_PURE=true", "OPENCODE_TEST_MANAGED_CONFIG_DIR="+filepath.Join(work, "managed-config"))
