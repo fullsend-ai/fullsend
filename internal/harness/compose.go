@@ -975,6 +975,12 @@ func mergeBaseIntoChild(base, child *Harness) error {
 	if child.Trigger == "" {
 		child.Trigger = base.Trigger
 	}
+	// EntityKinds and EntityFilters (entity-source configuration v1)
+	// compose by slot (and, for filters, provider); defaults apply only
+	// after composition (EffectiveEntityKinds). Top level only, not
+	// ForgeConfig fields, so mergeForgeConfig needs no matching slot.
+	child.EntityKinds = mergeEntityKinds(base.EntityKinds, child.EntityKinds)
+	child.EntityFilters = mergeEntityFilters(base.EntityFilters, child.EntityFilters)
 	// InputSource (#9509) inherits only when the base declares external, so
 	// a base keeps its children external unless they say otherwise, but a
 	// base that declares maintainer cannot override FULLSEND_INPUT_SOURCE
