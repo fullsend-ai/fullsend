@@ -529,11 +529,14 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	if jc, ok := tc.(*tracker.JiraClient); ok {
 		// The Jira write path routes every body through
 		// jira.MarkdownToADF, which hard-rejects input over
-		// jira.MaxMarkdownBytes. Sticky's default max size (65000,
-		// derived from GitHub's comment cap) is well over that, so a
-		// body capped at the default would only fail once it reaches
-		// Jira. Capping here keeps the pre-create truncation under the
-		// limit that will actually be enforced.
+		// jira.MaxMarkdownBytes — fullsend's own 32 KiB parse cap,
+		// not a verified Jira Cloud limit. Sticky's default max size
+		// (65000, derived from GitHub's comment cap) is well over
+		// that, so a body capped at the default would only fail once
+		// it reaches the conversion. Capping here keeps the
+		// pre-create truncation under the locally enforced limit; a
+		// body over Jira's own server-side limit (unverified) fails
+		// at post time with Jira's API error.
 		stickyCfg.MaxSize = jira.MaxMarkdownBytes
 		_, err = postJiraStickyComment(ctx, jc, project, cfg.number, body, stickyCfg, cfg.onlyIfExists, printer)
 	} else {

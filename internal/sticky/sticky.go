@@ -375,7 +375,7 @@ func TruncateBody(body string, maxSize int) string {
 	// the body through MarkdownToADF/ADFToMarkdown, and that renders a
 	// thematic break with a following blank line — one byte longer than
 	// the markdown that was posted. Without the break the round trip is
-	// byte-stable, so a body truncated to the Jira limit stays within it
+	// byte-stable, so a body truncated to the size cap stays within it
 	// as the stored comment's markdown rendering too.
 	truncationMsg := "\n\n*Comment truncated due to comment size limits.*"
 	budget := maxSize - len(truncationMsg)
