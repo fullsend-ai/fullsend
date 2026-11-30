@@ -427,6 +427,25 @@ agents:
 	}
 }
 
+// With no tracker block at all, the per-cycle limit is its default: an
+// explicit Jira source that no agent binds leaves polling disabled and is
+// not an error.
+func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t, `connections:
+  ja:
+    kind: jira
+    base_url: https://example.atlassian.net
+entity_sources:
+  sa:
+    connection: ja
+    projects: [A]
+    query: ''
+`), "", "", "")
+	require.NoError(t, err)
+	assert.False(t, got.enabled)
+	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+}
+
 func TestLoadJiraPollSettings_ShadowDiagnostics(t *testing.T) {
 	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`entity_sources:
   legacy_tracker:
