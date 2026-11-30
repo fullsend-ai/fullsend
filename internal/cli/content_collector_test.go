@@ -1013,13 +1013,17 @@ func TestContentCollector_CodexToolCallsCorrelateWithResults(t *testing.T) {
 
 func TestContentCollector_CodexResultFlagsReachTheRecord(t *testing.T) {
 	// The live capture has no failed call and no partial result, so the
-	// wire's failure status and a skipped content block are checked here,
-	// through the real parser, on the hand-authored fixture and one line.
+	// wire's failure status, a skipped content block and a dropped
+	// structured_content are checked here, through the real parser, on the
+	// hand-authored fixture and two lines.
 	f, err := os.Open(filepath.Join("..", "runtime", "testdata", "codex", "mcp_and_file_change.ndjson"))
 	require.NoError(t, err)
 	t.Cleanup(func() { f.Close() })
 	mixed := `{"type":"item.completed","item":{"id":"item_20","type":"mcp_tool_call","server":"s","tool":"t","arguments":{},` +
 		`"result":{"content":[{"type":"text","text":"caption"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"structured_content":null},` +
+		`"error":null,"status":"completed"}}` + "\n" +
+		`{"type":"item.completed","item":{"id":"item_21","type":"mcp_tool_call","server":"s","tool":"t","arguments":{},` +
+		`"result":{"content":[{"type":"text","text":"3 open"}],"structured_content":{"open":3,"ids":[7,8,9]}},` +
 		`"error":null,"status":"completed"}}` + "\n"
 	c := newContentCollector(maxContentBytes)
 	_, err = agentruntime.ParseCodexStream(io.MultiReader(f, strings.NewReader(mixed)), c.Handle)
@@ -1050,6 +1054,10 @@ func TestContentCollector_CodexResultFlagsReachTheRecord(t *testing.T) {
 	assert.Equal(t, "caption", parts["item_20"]["response"])
 	assert.Equal(t, true, parts["item_20"]["fullsend.truncated"], "the image block was skipped")
 	assert.NotContains(t, parts["item_20"], "is_error")
+	require.Contains(t, parts, "item_21")
+	assert.Equal(t, "3 open", parts["item_21"]["response"])
+	assert.Equal(t, true, parts["item_21"]["fullsend.truncated"],
+		"structured_content the text does not repeat was dropped")
 	assert.True(t, res.Truncated)
 }
 

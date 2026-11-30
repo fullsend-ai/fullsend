@@ -137,7 +137,10 @@ carried them.
 Codex tool results are what its `exec --json` stream reports: a
 command's `aggregated_output` and an MCP call's text or error message. An MCP
 call's `structured_content` is not recorded, since flattened to bare values it
-would lose the field names the redactor recognises some secrets by. A web
+would lose the field names the redactor recognises some secrets by. Codex
+gives the model that value rather than the text, so the result is marked
+`fullsend.truncated` unless its text is the same value as JSON, the copy
+the MCP spec asks a server to send. A web
 search's `results` are not recorded either: fullsend runs codex with web
 search disabled, so no capture shows their shape. That stream carries a tool's
 output from before any `PostToolUse` hook ran, and a codex hook can

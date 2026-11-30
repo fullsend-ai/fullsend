@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -445,12 +446,14 @@ func codexCommandFailed(item codexCommandExecutionItem) bool {
 // codexMcpResultText returns an MCP call's result as ToolResultEvent carries
 // it, and whether it failed: the error message when the item carries one,
 // otherwise the text of its content blocks, with partial set when a block of
-// another type was skipped (as for Claude and pi). A result whose blocks
-// hold no text but which carries a structured_content is marked partial and
-// that value dropped, as piResultText drops a result it cannot read as text:
-// as JSON, an escape can hide a secret from the redactor, and as bare values,
-// a secret loses the field name the redactor recognises it by. A result, or
-// a block, in a shape this parser does not know is skipped and the result
+// another type was skipped (as for Claude and pi). structured_content is
+// never recorded, as piResultText drops a result it cannot read as text: as
+// JSON, an escape can hide a secret from the redactor, and as bare values, a
+// secret loses the field name the redactor recognises it by. Codex gives the
+// model that value, not the text, when it holds anything, so the result is
+// marked partial unless the text is the same value as JSON, the copy the MCP
+// spec asks a server to send beside it (see codexTextIsValue). A result, or a
+// block, in a shape this parser does not know is skipped and the result
 // marked partial.
 func codexMcpResultText(item codexMcpToolCallItem) (text string, isError, partial bool) {
 	if item.Error != nil {
@@ -475,10 +478,32 @@ func codexMcpResultText(item codexMcpToolCallItem) (text string, isError, partia
 	}
 	text, skipped := piContentText(blocks)
 	partial = partial || skipped
-	if text == "" && codexHasValue(result.StructuredContent) {
+	if codexHasValue(result.StructuredContent) && !codexTextIsValue(text, result.StructuredContent) {
 		partial = true
 	}
 	return text, isError, partial
+}
+
+// codexTextIsValue reports whether an MCP result's text, read as JSON, is
+// the same value as its structured_content. Numbers are compared as written,
+// so 1 and 1.0 differ: a mismatch only marks the result partial, while a
+// false match would pass a result off as whole.
+func codexTextIsValue(text string, raw json.RawMessage) bool {
+	decode := func(b []byte) (any, bool) {
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.UseNumber()
+		var v any
+		if d.Decode(&v) != nil || d.More() {
+			return nil, false
+		}
+		return v, true
+	}
+	t, ok := decode([]byte(text))
+	if !ok {
+		return false
+	}
+	s, ok := decode(raw)
+	return ok && reflect.DeepEqual(t, s)
 }
 
 // codexHasValue reports whether a JSON value the exec stream carries holds

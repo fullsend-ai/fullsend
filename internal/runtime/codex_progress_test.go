@@ -942,6 +942,15 @@ func TestParseCodexStream_ToolResultEdgeCases(t *testing.T) {
 		assert.False(t, results[0].Partial)
 	})
 
+	t.Run("MCP structured_content that the text does not repeat marks the result partial", func(t *testing.T) {
+		t.Parallel()
+		for _, text := range []string{`done`, `{\"key\":\"beta\"}`, `{\"key\":\"alpha\",\"more\":1}`} {
+			_, results := parse(t, `{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"s","tool":"t","arguments":null,"result":{"content":[{"type":"text","text":"`+text+`"}],"structured_content":{"key":"alpha"}},"error":null,"status":"completed"}}`)
+			require.Len(t, results, 1, text)
+			assert.True(t, results[0].Partial, "codex gave the model a value the record does not hold: %s", text)
+		}
+	})
+
 	t.Run("web search results are not recorded, only marked", func(t *testing.T) {
 		t.Parallel()
 		_, results := parse(t, `{"type":"item.completed","item":{"id":"w1","type":"web_search","query":"q","action":{"type":"search","query":"q"},"results":[{"title":"First","url":"https://example.com/a"}]}}`)
@@ -1142,6 +1151,29 @@ func TestCodexHasValue_FindsAnyScalar(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tc.want, codexHasValue(json.RawMessage(tc.raw)))
+		})
+	}
+}
+
+func TestCodexTextIsValue_ComparesAsJSON(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, text, raw string
+		want            bool
+	}{
+		{"the same object", `{"a":1,"b":["x"]}`, `{"a":1,"b":["x"]}`, true},
+		{"spacing and key order", "{ \"b\": [\"x\"],\n \"a\": 1 }", `{"a":1,"b":["x"]}`, true},
+		{"a different value", `{"a":2}`, `{"a":1}`, false},
+		{"an extra field", `{"a":1,"b":2}`, `{"a":1}`, false},
+		{"1 and 1.0", `{"a":1.0}`, `{"a":1}`, false},
+		{"plain text", `done`, `{"a":1}`, false},
+		{"two values", `{"a":1}{"a":1}`, `{"a":1}`, false},
+		{"empty text", ``, `{"a":1}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, codexTextIsValue(tc.text, json.RawMessage(tc.raw)))
 		})
 	}
 }
