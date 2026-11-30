@@ -199,11 +199,12 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 	return result
 }
 
-// isExemptJSONKey reports whether a json_field match has a key that only
-// looks like a credential key because a trigger word is part of a longer
-// word: "author" contains "auth" but names a sender, such as a codex
-// child agent path (#9944). RE2 has no lookahead, so the exemption is
-// checked here rather than in the pattern. match starts with the key's
+// isExemptJSONKey reports whether a json_field match has the key "author",
+// in any case. "author" contains the trigger word "auth" but names a
+// sender, such as a codex child agent path (#9944). Only that one name is
+// exempt: "authors" and other keys that merely contain "auth" stay masked.
+// RE2 has no lookahead, so the exemption is checked here rather than in
+// the pattern. match starts with the key's
 // opening quote, and the pattern keeps that quote character out of the
 // key.
 func isExemptJSONKey(match string) bool {

@@ -101,6 +101,11 @@ func TestSecretRedactor_AuthKeysStillMasked(t *testing.T) {
 			assert.NotContains(t, res.Sanitized, value)
 		})
 	}
+
+	// In the mixed case only the credential is masked; the author value
+	// survives.
+	mixed := r.Scan(`{"author":"/root/correctness","auth_token":"` + value + `"}`)
+	assert.Contains(t, mixed.Sanitized, "/root/correctness")
 }
 
 // TestSecretRedactor_AuthorValueNestedCredential guards against an exempt
