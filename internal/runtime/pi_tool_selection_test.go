@@ -19,9 +19,19 @@ import (
 
 func TestPiExactNativeTools(t *testing.T) {
 	t.Parallel()
-	tools, invalid := piToolsFor([]string{"inspect_record", "Read", "inspect_record", "native*", "bad,name", "bad/name"})
-	assert.Equal(t, []string{"inspect_record", "read"}, tools)
-	assert.Equal(t, []string{"native*", "bad,name", "bad/name"}, invalid)
+	for _, tc := range []struct {
+		name                  string
+		input, tools, invalid []string
+	}{
+		{name: "native, builtin alias and MCP", input: []string{"inspect_record", "Read", "inspect_record", "mcp__docs__*"}, tools: []string{"inspect_record", "read", "mcp__docs__*"}},
+		{name: "malformed names", input: []string{"native*", "bad,name", "bad/name", "0bad", "-bad", "", "mcp__", "list_mcp_unknown"}, tools: []string{}, invalid: []string{"native*", "bad,name", "bad/name", "0bad", "-bad", "", "mcp__", "list_mcp_unknown"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tools, invalid := piToolsFor(tc.input)
+			assert.Equal(t, tc.tools, tools)
+			assert.Equal(t, tc.invalid, invalid)
+		})
+	}
 	assert.Equal(t, []string{"inspect_record"}, piNativeToolsFor([]string{"Bash", "Skill", "Agent", "inspect_record", "inspect_record", "native*"}))
 	child, unsupported := piPersonaTools([]string{"Read", "inspect_record"})
 	assert.Equal(t, []string{"read"}, child)
@@ -37,15 +47,19 @@ func TestPiToolSelectorBootstrap(t *testing.T) {
 	var manifest piManifest
 	require.NoError(t, json.Unmarshal(storedUpload(t, store, PiRuntime{}.piManifestPath()), &manifest))
 	assert.True(t, manifest.StrictTools)
+	selector := PiRuntime{}.ConfigDir() + "/" + piToolSelectionExtensionFile
 	assert.Equal(t, []string{"inspect_record"}, manifest.NativeTools)
 	assert.Equal(t, []string{"inspect_record"}, manifest.Tools)
-	assert.Equal(t, piToolSelectionExtensionJS, storedUpload(t, store, PiRuntime{}.ConfigDir()+"/"+piToolSelectionExtensionFile))
+	assert.Equal(t, piToolSelectionExtensionJS, storedUpload(t, store, selector))
 	input.agentPath = writeAgentFile(t, "---\nname: assess\ntools: ['native*']\n---\nAssess.")
 	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), "exact names")
 }
 
 func TestPiToolSelectorGuard(t *testing.T) {
 	t.Parallel()
+	if err := exec.Command("sh", "-c", "command -p sha256sum /dev/null && command -p cut </dev/null").Run(); err != nil {
+		t.Skip("shell guard requires sha256sum and cut on the standard utility path")
+	}
 	file := filepath.Join(t.TempDir(), "selector.js")
 	guard := piToolSelectionGuard(file)
 	for _, bytes := range [][]byte{[]byte("modified"), piToolSelectionExtensionJS} {
@@ -126,4 +140,15 @@ func TestPiGatewayGuardWithExplicitTools(t *testing.T) {
 		"manifest-digest", "gateway/test", time.Second, false, io.Discard, func(AgentEvent) {}, ui.New(io.Discard))
 	assert.Equal(t, piGatewayConfigTamperedExit, result.exitCode)
 	require.ErrorContains(t, result.guardErr, PiInferenceGatewayLocalConfigFile)
+}
+
+func TestPiExecModel_SelectorExitWithoutExplicitTools(t *testing.T) {
+	binDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte("#!/bin/sh\nexit 99\n"), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	result := (PiRuntime{}).piExecModel(context.Background(), piTestParams(), &piManifest{}, nil,
+		"", "openai/gpt-5", time.Second, false, io.Discard, func(AgentEvent) {}, ui.New(io.Discard))
+	assert.Equal(t, piToolSelectionExit, result.exitCode)
+	assert.NoError(t, result.guardErr)
 }

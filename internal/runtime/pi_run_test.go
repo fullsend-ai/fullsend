@@ -103,6 +103,9 @@ func TestBuildPiRunCommand_Basic(t *testing.T) {
 	// The guard runs before the agent-writable .env is sourced; the
 	// runner-owned locations are re-pinned right after it.
 	assert.True(t, strings.HasPrefix(cmd, `cd '/sandbox/workspace/repo' && `+piBinaryPin()+` && `+piToolSelectionGuard("/sandbox/pi-config/fullsend-tools.js")+` && `+piHooksGuard("/sandbox/pi-config/fullsend-hooks.js", "/sandbox/pi-config/fullsend-manifest.json")+` && `+piEnvLoad), cmd)
+	afterEnv := strings.SplitN(cmd, piEnvLoad, 2)
+	require.Len(t, afterEnv, 2)
+	assert.Contains(t, afterEnv[1], "&& unset -f test [ command sha256sum cut && "+piToolSelectionGuard("/sandbox/pi-config/fullsend-tools.js"))
 	// Gemini on Vertex needs GOOGLE_CLOUD_LOCATION; the fleet exports the
 	// region as CLOUD_ML_REGION, so it is mirrored after .env is sourced.
 	assert.Contains(t, cmd, `&& export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-$CLOUD_ML_REGION}"`)

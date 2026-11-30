@@ -405,7 +405,7 @@ persona declarations prevent registration. Setup fails if the repo config
 references that persona.
 
 An explicit agent tool list requires `Bootstrap` and `Run` in the same process
-so the selector can verify the manifest digest before inference.
+so the selector can verify the manifest digest before inference. See the [tool selection requirements](https://github.com/fullsend-ai/fullsend/issues/9254).
 
 **Migration:** previously ignored unknown names now request exact native tools.
 Pi treats an unmapped exact name such as `WebFetch` as an extension request

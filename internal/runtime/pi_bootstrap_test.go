@@ -837,6 +837,11 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 		editExt := cfg + "/fullsend-edit-repair.js"
 		require.Len(t, m.Agent.ExtensionDigests, 4,
 			"both child -e entries Bootstrap wrote into the config dir are digest-covered, so the extension can re-check them before every dispatch")
+		selector := cfg + "/" + piToolSelectionExtensionFile
+		assert.Equal(t, selector, m.Agent.ToolSelector)
+		assert.Equal(t, piToolSelectionDigest(), m.Agent.ExtensionDigests[selector])
+		assert.False(t, m.StrictTools)
+		assert.Empty(t, m.NativeTools)
 		require.NotEmpty(t, m.Agent.ExtensionDigests[hooksExt])
 		assert.Contains(t, piHooksGuard(hooksExt, cfg+"/fullsend-manifest.json"), m.Agent.ExtensionDigests[hooksExt],
 			"and against the same digest the launch guard checks, so the two cannot drift")

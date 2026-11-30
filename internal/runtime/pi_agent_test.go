@@ -284,9 +284,3 @@ func TestPiToolNameMapsUseClaudeVocabulary(t *testing.T) {
 			"piToolForClaude key %q is not a canonical or legacy Claude tool name", claude)
 	}
 }
-
-func TestPiExactNativeSelection(t *testing.T) {
-	tools, invalid := piToolsFor([]string{"inspect_record", "Read", "inspect_record", "native*", "bad/name", "mcp__docs__*"})
-	assert.Equal(t, []string{"inspect_record", "read", "mcp__docs__*"}, tools)
-	assert.Equal(t, []string{"native*", "bad/name"}, invalid)
-}
