@@ -216,8 +216,9 @@ Unlike a denied spawn, a refused wait is not final. On V2 Codex refuses a `wait_
 again with a shorter timeout; on V1 Codex has no such setting, and the runtime note asks for the
 same cap. The deny reason for an `agent_type` that names no registered role lists the
 registered roles and the closest one (`did you mean 'intent-coherence'?` for `intent`). After each
-iteration the runner prints each denied spawn in the run's output (`Spawn denied by the runner's
-spawn guard: ...`), without its reason at the quiet progress level. The lines come from the
+iteration the runner prints each denied multi-agent call, not only a spawn, in the run's output
+(`Multi-agent call denied by the runner's spawn guard: ...`), without its reason at the quiet
+progress level. The runner reads at most 1 MiB of the log, and warns when that read is cut. The lines come from the
 hook's `codex_spawn_guard_block` entries in `/sandbox/workspace/.security/findings.jsonl`, which
 the agent can write, so they are a report, not a check.
 A spawn the hook did not admit fails the run after the fact, within

@@ -1141,8 +1141,8 @@ func TestReportCodexSpawnDenials_ThroughTheSandbox(t *testing.T) {
 		var out bytes.Buffer
 		assert.Equal(t, 3, reportCodexSpawnDenials("sb", ui.New(&out), 1, config.ProgressVerbosityFull))
 		assert.NotContains(t, out.String(), "an earlier iteration's denial")
-		assert.Contains(t, out.String(), "! Spawn denied by the runner's spawn guard: "+denied)
-		assert.Equal(t, 2, strings.Count(out.String(), "Spawn denied by the runner's spawn guard"))
+		assert.Contains(t, out.String(), "! Multi-agent call denied by the runner's spawn guard: "+denied)
+		assert.Equal(t, 2, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard"))
 		assert.NotContains(t, out.String(), token, "the detail is agent-writable and goes through the redactor")
 
 		out.Reset()
@@ -1157,7 +1157,7 @@ func TestReportCodexSpawnDenials_ThroughTheSandbox(t *testing.T) {
 
 		var out bytes.Buffer
 		assert.Equal(t, 1, reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityQuiet))
-		assert.Equal(t, "  ! Spawn denied by the runner's spawn guard\n", out.String())
+		assert.Equal(t, "  ! Multi-agent call denied by the runner's spawn guard\n", out.String())
 		assert.NotContains(t, out.String(), "intent", "the reason comes from an agent-writable file")
 	})
 
@@ -1172,8 +1172,54 @@ func TestReportCodexSpawnDenials_ThroughTheSandbox(t *testing.T) {
 
 		var out bytes.Buffer
 		assert.Equal(t, len(details), reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityFull))
-		assert.Equal(t, codexSpawnDenialsPrinted, strings.Count(out.String(), "Spawn denied by the runner's spawn guard"))
-		assert.Contains(t, out.String(), "! 5 more spawn(s) denied; see "+codexFindingsLogPath)
+		assert.Equal(t, codexSpawnDenialsPrinted, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard"))
+		assert.Contains(t, out.String(), "! 5 more multi-agent call(s) denied; see "+codexFindingsLogPath)
+	})
+
+	t.Run("a planted detail prints as one line without escapes or workflow commands", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		appendCodexSpawnDenials(t, sessions, "\x1b[31mx\n::warning::y")
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		var out bytes.Buffer
+		assert.Equal(t, 1, reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityFull))
+		assert.Equal(t, 1, strings.Count(out.String(), "\n"), "the embedded newline does not split the line")
+		assert.Contains(t, out.String(), "Multi-agent call denied by the runner's spawn guard: x")
+		assert.NotContains(t, out.String(), "\x1b", "no escape sequence")
+		assert.NotContains(t, out.String(), "::", "no workflow command")
+	})
+
+	t.Run("a read at the cap warns at every progress level", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		details := make([]string, codexChildUsageMaxBytes/512+10)
+		for i := range details {
+			details[i] = fmt.Sprintf("denial %d %s", i, strings.Repeat("a", 500))
+		}
+		appendCodexSpawnDenials(t, sessions, details...)
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		warning := fmt.Sprintf("! The spawn guard's denials read was cut at %d bytes; denials past the cut are not reported\n", codexChildUsageMaxBytes)
+		for _, level := range []string{config.ProgressVerbosityFull, config.ProgressVerbosityQuiet} {
+			var out bytes.Buffer
+			n := reportCodexSpawnDenials("sb", ui.New(&out), 0, level)
+			assert.Positive(t, n)
+			assert.Contains(t, out.String(), warning, level)
+
+			// The next iteration reads the same first bytes: the cut is named again.
+			out.Reset()
+			assert.Equal(t, n, reportCodexSpawnDenials("sb", ui.New(&out), n, level))
+			assert.Equal(t, "  "+warning, out.String(), level+": nothing but the cut is printed")
+		}
+	})
+
+	t.Run("a read under the cap does not warn", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		appendCodexSpawnDenials(t, sessions, denied)
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		var out bytes.Buffer
+		reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityFull)
+		assert.NotContains(t, out.String(), "was cut")
 	})
 
 	t.Run("the read exits non-zero", func(t *testing.T) {
@@ -1212,7 +1258,7 @@ func TestCodexRun_PrintsSpawnDenials(t *testing.T) {
 	var out bytes.Buffer
 	_, err := r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
 	require.NoError(t, err)
-	assert.Contains(t, out.String(), "! Spawn denied by the runner's spawn guard: "+first)
+	assert.Contains(t, out.String(), "! Multi-agent call denied by the runner's spawn guard: "+first)
 	assert.Equal(t, 1, strings.Count(readFileString(t, logPath), codexSpawnDenyFinding), "one denials read")
 	d, ok = lookupRunnerHeldDigests("sb")
 	require.True(t, ok)
@@ -1224,8 +1270,8 @@ func TestCodexRun_PrintsSpawnDenials(t *testing.T) {
 	out.Reset()
 	_, err = r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
 	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(out.String(), "Spawn denied by the runner's spawn guard"), "only the retry's own denial")
-	assert.Contains(t, out.String(), "! Spawn denied by the runner's spawn guard: fullsend: spawn_agent must pass fork_context: false")
+	assert.Equal(t, 1, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard"), "only the retry's own denial")
+	assert.Contains(t, out.String(), "! Multi-agent call denied by the runner's spawn guard: fullsend: spawn_agent must pass fork_context: false")
 
 	// At the quiet progress level the denial prints without its reason.
 	quiet := codexChildrenRunParams
@@ -1236,8 +1282,40 @@ func TestCodexRun_PrintsSpawnDenials(t *testing.T) {
 	out.Reset()
 	_, err = r.Run(context.Background(), quiet, ui.New(&out), time.Now(), &RunMetrics{})
 	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(out.String(), "! Spawn denied by the runner's spawn guard\n"), "the label alone")
+	assert.Equal(t, 1, strings.Count(out.String(), "! Multi-agent call denied by the runner's spawn guard\n"), "the label alone")
 	assert.NotContains(t, out.String(), "quietly")
+}
+
+// A delegating run with a denial and no child: the stream has no spawn and
+// the disk has no rollout, so the count Run stores after the denials read is
+// the only thing that keeps a retry from printing the denial again.
+func TestCodexRun_DenialWithoutChildPrintsOnceAcrossARetry(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	storeDir := t.TempDir()
+	r := CodexRuntime{}
+	seedCodexManifest(t, storeDir, r, nil)
+	d, ok := lookupRunnerHeldDigests("sb")
+	require.True(t, ok)
+	d.RoleFiles = map[string]string{"default": "d0d0", "explore": "e0e0"}
+	recordRunnerHeldDigests("sb", d)
+	sessions := writeCodexChildRollouts(t)
+	denial := "fullsend: spawn_agent must pass fork_context: false; a child starts without the parent's context"
+	appendCodexSpawnDenials(t, sessions, denial)
+	fakeOpenshellCodexChildren(t, logPath, storeDir, filepath.Join("testdata", "codex", "basic_run.ndjson"), sessions)
+
+	var out bytes.Buffer
+	_, err := r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard: "+denial))
+	d, ok = lookupRunnerHeldDigests("sb")
+	require.True(t, ok)
+	assert.Equal(t, 1, d.ReportedDenials)
+
+	out.Reset()
+	_, err = r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	assert.Zero(t, strings.Count(out.String(), "Multi-agent call denied"), "the retry does not print the first iteration's denial again")
+	assert.Equal(t, 2, strings.Count(readFileString(t, logPath), codexSpawnDenyFinding), "both iterations read the log")
 }
 
 // The count spans the run: the findings log keeps the earlier iterations'

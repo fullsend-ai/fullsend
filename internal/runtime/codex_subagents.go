@@ -727,7 +727,9 @@ func checkCodexSpawnAdmissions(sandboxName, primary string, senders []string, co
 	return err
 }
 
-// The denials report. Codex shows the guard's deny reason to the parent
+// The denials report. The hook logs every denied multi-agent call, not only
+// a spawn: a root resume_agent or send_message and a child's wait_agent too.
+// Codex shows the guard's deny reason to the parent
 // only; the stream carries no item for a denied spawn, so without this a
 // selected sub-agent that never ran leaves no trace in the run's own output
 // (#9073). The findings log is agent-writable, so this is visibility, not
@@ -773,6 +775,12 @@ func reportCodexSpawnDenials(sandboxName string, printer *ui.Printer, reported i
 		printer.StepWarn(detailWarning("Could not read the spawn guard's denials", redactSummary(sanitizeOutput(err.Error())), progressVerbosity))
 		return reported
 	}
+	// Past the cap every iteration reads the same first bytes, so a later
+	// denial would print nothing; name the cut like the other reads do. The
+	// line carries no agent text, so it prints at every progress level.
+	if len(stdout) >= codexChildUsageMaxBytes {
+		printer.StepWarn(fmt.Sprintf("The spawn guard's denials read was cut at %d bytes; denials past the cut are not reported", codexChildUsageMaxBytes))
+	}
 	denials := parseCodexSpawnDenials([]byte(stdout))
 	if len(denials) <= reported {
 		return len(denials)
@@ -780,10 +788,10 @@ func reportCodexSpawnDenials(sandboxName string, printer *ui.Printer, reported i
 	fresh := denials[reported:]
 	for i, detail := range fresh {
 		if i == codexSpawnDenialsPrinted {
-			printer.StepWarn(fmt.Sprintf("%d more spawn(s) denied; see %s", len(fresh)-i, codexFindingsLogPath))
+			printer.StepWarn(fmt.Sprintf("%d more multi-agent call(s) denied; see %s", len(fresh)-i, codexFindingsLogPath))
 			break
 		}
-		printer.StepWarn(detailWarning("Spawn denied by the runner's spawn guard", redactSummary(sanitizeOutput(detail)), progressVerbosity))
+		printer.StepWarn(detailWarning("Multi-agent call denied by the runner's spawn guard", redactSummary(sanitizeOutput(detail)), progressVerbosity))
 	}
 	return len(denials)
 }
