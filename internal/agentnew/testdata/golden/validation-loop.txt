@@ -2,7 +2,7 @@
 ---
 name: lint-docs
 description: Check docs changes for broken links
-tools: Bash(gh,jq,fullsend-check-output), Read, Grep, Glob, Write
+tools: Bash(gh,jq,/sandbox/workspace/bin/fullsend-check-output), Read, Grep, Glob, Write
 model: opus
 ---
 
@@ -51,7 +51,7 @@ Write exactly one JSON object to `$FULLSEND_OUTPUT_DIR/agent-result.json`:
 Do not push commits, open issues, apply labels, or call any mutating API. The
 post-script performs every side effect; your only output is this file.
 
-Before you finish, run `fullsend-check-output "$FULLSEND_OUTPUT_DIR/agent-result.json"`
+Before you finish, run `/sandbox/workspace/bin/fullsend-check-output "$FULLSEND_OUTPUT_DIR/agent-result.json"`
 to catch schema violations while you can still fix them.
 === harness/lint-docs.yaml mode=644
 ---
