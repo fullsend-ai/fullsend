@@ -16,6 +16,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/entityacquire"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/security"
 )
 
 // entityPageSize is the GitHub GraphQL connection page size (its maximum).
@@ -45,11 +46,21 @@ const entityLimitCursor = "fullsend:result-cap"
 // comments (with a pull request's review-thread comments), an issue's threads
 // (always none), and a pull request's changed files, commits, reviews,
 // reviewers, and current approvals. Other collections are reported
-// unsupported, which can never read as empty. Text the content-safety filter
-// must process first (title, body, and comment and review text and commands)
-// stays unknown.
-// Actor roles are left unknown for the authorized entity view (#9584) to
-// resolve.
+// unsupported, which can never read as empty.
+//
+// Text (the title, and the text and command of the body, comments, and
+// reviews) is read only when requested: the title with [entityacquire.NeedTitle],
+// and action text with [entityacquire.NeedText]. Read text becomes known only
+// as the complete output of the versioned content-safety pipeline
+// ([security.FilterEntityText], version [security.EntityTextFilterVersion])
+// within its bound, and commands are derived from that filtered text. Text
+// the filter rejects, that exceeds its bound, or that was not read stays
+// unknown, never empty. Unrequested action text is unknown with reason
+// not_loaded.
+//
+// Actor roles, and the admission of each text's current-revision actor
+// (including the title editor), are left to the authorized entity view
+// (#9584).
 //
 // An EntityAdapter is not safe for concurrent use.
 type EntityAdapter struct {
@@ -73,6 +84,9 @@ type EntityAdapter struct {
 	// labelEvents records the labels whose most recent label event has been
 	// read in the current label-application read sequence.
 	labelEvents map[string]bool
+	// text is set by ReadBase when action text was requested, so the body,
+	// comment, and review reads select and filter it.
+	text bool
 }
 
 var _ entityacquire.Adapter = (*EntityAdapter)(nil)
@@ -106,7 +120,7 @@ const entityActorFragment = `fragment entityActor on Actor {
 	... on Bot { databaseId }
 }`
 
-const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $author: Boolean!, $lifecycle: Boolean!, $workItem: Boolean!, $changeProposal: Boolean!) {
+const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $author: Boolean!, $lifecycle: Boolean!, $workItem: Boolean!, $changeProposal: Boolean!, $title: Boolean!, $body: Boolean!, $bodyText: Boolean!) {
 	repository(owner: $owner, name: $name) {
 		id
 		nameWithOwner
@@ -121,7 +135,8 @@ const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $
 				updatedAt
 				stateReason @include(if: $workItem)
 				closedAt @include(if: $lifecycle)
-				author @include(if: $author) { ...entityActor }
+				issueClosedEvents: timelineItems` + entityClosedEventSelection + `
+				author @include(if: $author) { ...entityActor }` + entityTextBaseSelection + `
 			}
 			... on PullRequest {
 				id
@@ -132,9 +147,10 @@ const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $
 				updatedAt
 				headRefOid
 				closedAt @include(if: $lifecycle)
+				pullRequestClosedEvents: timelineItems` + entityClosedEventSelection + `
 				mergedAt @include(if: $lifecycle)
 				mergedBy @include(if: $lifecycle) { ...entityActor }
-				author @include(if: $author) { ...entityActor }
+				author @include(if: $author) { ...entityActor }` + entityTextBaseSelection + `
 				baseRefName @include(if: $changeProposal)
 				headRefName @include(if: $changeProposal)
 				isCrossRepository @include(if: $changeProposal)
@@ -146,6 +162,34 @@ const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $
 	}
 }
 ` + entityActorFragment
+
+// entityTextBaseSelection selects the title and the body action. The body
+// action's actor is its current editor when edited, otherwise its author,
+// selected under an alias so it is independent of the author fact group. The
+// body text itself is selected only when action text is requested.
+const entityTextBaseSelection = `
+				title @include(if: $title)
+				body @include(if: $bodyText)
+				lastEditedAt @include(if: $body)
+				editor @include(if: $body) { ...entityActor }
+				bodyAuthor: author @include(if: $body) { ...entityActor }`
+
+// entityClosedEventSelection selects an entity's most recent ClosedEvent. The
+// response names are aliased per fragment, as state is: the issue and pull
+// request timeline connections are different GraphQL types.
+const entityClosedEventSelection = `(itemTypes: [CLOSED_EVENT], last: 1) @include(if: $lifecycle) {
+					nodes { __typename ... on ClosedEvent { createdAt actor { ...entityActor } } }
+				}`
+
+// gqlClosedEvents is the timeline connection selected with
+// entityClosedEventSelection.
+type gqlClosedEvents struct {
+	Nodes []struct {
+		Typename  string          `json:"__typename"`
+		CreatedAt string          `json:"createdAt"`
+		Actor     *gqlEntityActor `json:"actor"`
+	} `json:"nodes"`
+}
 
 type gqlEntityBase struct {
 	Typename string `json:"__typename"`
@@ -176,6 +220,19 @@ type gqlEntityBase struct {
 	HeadRepository *struct {
 		NameWithOwner string `json:"nameWithOwner"`
 	} `json:"headRepository"`
+	// IssueClosedEvents and PullRequestClosedEvents are the per-fragment
+	// aliases of the most recent ClosedEvent. ClosedEvents is the one
+	// matching the entity's kind, set by ReadBase.
+	IssueClosedEvents       *gqlClosedEvents `json:"issueClosedEvents"`
+	PullRequestClosedEvents *gqlClosedEvents `json:"pullRequestClosedEvents"`
+	ClosedEvents            *gqlClosedEvents `json:"-"`
+	// Title and Body are raw source text, which only the content-safety
+	// filter may expose.
+	Title        *string         `json:"title"`
+	Body         *string         `json:"body"`
+	LastEditedAt *string         `json:"lastEditedAt"`
+	Editor       *gqlEntityActor `json:"editor"`
+	BodyAuthor   *gqlEntityActor `json:"bodyAuthor"`
 }
 
 // ReadBase reads the entity's identity and the requested fact groups.
@@ -198,6 +255,9 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		"lifecycle":      want(entityacquire.NeedLifecycle),
 		"workItem":       want(entityacquire.NeedWorkItem),
 		"changeProposal": want(entityacquire.NeedChangeProposal),
+		"title":          want(entityacquire.NeedTitle),
+		"body":           want(entityacquire.NeedBody),
+		"bodyText":       want(entityacquire.NeedBody) && want(entityacquire.NeedText),
 	}, &out)
 	if err != nil {
 		return nil, fmt.Errorf("github entity base read: %w", err)
@@ -239,8 +299,9 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		URL:      g.URL,
 	}
 	rawState := g.IssueState
+	g.ClosedEvents = g.IssueClosedEvents
 	if kind == normentity.KindChangeProposal {
-		rawState = g.PullRequestState
+		rawState, g.ClosedEvents = g.PullRequestState, g.PullRequestClosedEvents
 	}
 	g.State = rawState
 	state := entityState(kind, rawState)
@@ -252,9 +313,7 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		case entityacquire.NeedState:
 			e.State = state
 		case entityacquire.NeedTitle:
-			// Concrete title text must pass the content-safety filter
-			// pipeline, which this adapter does not run.
-			e.Title = normentity.Unknown[string](normentity.ReasonUnsupported)
+			e.Title = entityTitle(g.Title)
 		case entityacquire.NeedAuthor:
 			e.Author = entityActor(g.Author)
 		case entityacquire.NeedCreatedAt:
@@ -264,9 +323,7 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		case entityacquire.NeedLifecycle:
 			e.Lifecycle = entityLifecycle(kind, state, g)
 		case entityacquire.NeedBody:
-			// Body text needs the content-safety filter and the current
-			// editor's provenance.
-			e.Body = normentity.Unknown[normentity.TextAction](normentity.ReasonUnsupported)
+			e.Body = entityBody(g, want(entityacquire.NeedText))
 		case entityacquire.NeedWorkItem:
 			e.WorkItem = entityWorkItem(g)
 		case entityacquire.NeedChangeProposal:
@@ -276,6 +333,7 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		}
 	}
 	a.sourceID, a.kind = g.ID, kind
+	a.text = want(entityacquire.NeedText)
 	a.revision = entityRevision(kind, g.UpdatedAt, g.HeadRefOid)
 	return &entityacquire.Base{Entity: e, Revision: a.revision}, nil
 }
@@ -307,6 +365,9 @@ type entityCollection struct {
 	// the page's, so a read that does not fit in one page keeps every member
 	// it read as a witness, then reports a limit.
 	extraWitnesses bool
+	// text: the nodes select action text with entityTextSelection, gated by
+	// the query's $text variable.
+	text bool
 }
 
 // entityActorSelection selects an Actor with the fields entityActor maps.
@@ -355,7 +416,7 @@ var entityCollections = map[entityacquire.Need]entityCollection{
 	// Comments are an issue's comments, which are unthreaded. Comment edits
 	// are not shown to advance updatedAt, so the read must fit in one page.
 	entityacquire.NeedComments: {
-		field: "comments", counted: true, singlePage: true,
+		field: "comments", counted: true, singlePage: true, text: true,
 		nodes: entityCommentNodes,
 	},
 	// Reviews are a pull request's submitted reviews: a pending review is not
@@ -363,13 +424,17 @@ var entityCollections = map[entityacquire.Need]entityCollection{
 	// read must fit in one page.
 	entityacquire.NeedReviews: {
 		field: "reviews", args: "states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED], ",
-		counted: true, singlePage: true,
-		nodes: "id state submittedAt lastEditedAt author " + entityActorSelection + " editor " + entityActorSelection,
+		counted: true, singlePage: true, text: true,
+		nodes: "id state submittedAt lastEditedAt author " + entityActorSelection + " editor " + entityActorSelection + " " + entityTextSelection,
 	},
 }
 
+// entityTextSelection selects a comment's or review's raw text, only when
+// action text is requested.
+const entityTextSelection = "body @include(if: $text)"
+
 // entityCommentNodes selects a comment's action members.
-const entityCommentNodes = "id url createdAt lastEditedAt author " + entityActorSelection + " editor " + entityActorSelection
+const entityCommentNodes = "id url createdAt lastEditedAt author " + entityActorSelection + " editor " + entityActorSelection + " " + entityTextSelection
 
 // changeProposalCollections replaces entries of entityCollections for a pull
 // request.
@@ -380,7 +445,7 @@ var changeProposalCollections = map[entityacquire.Need]entityCollection{
 	// not yet an action, from a submitted one. Comment edits are not shown to
 	// advance updatedAt, so every connection must fit in one page.
 	entityacquire.NeedComments: {
-		field: "comments", counted: true, singlePage: true, extraWitnesses: true,
+		field: "comments", counted: true, singlePage: true, extraWitnesses: true, text: true,
 		nodes: entityCommentNodes,
 		extra: "reviewThreads(first: $first) { totalCount pageInfo { hasNextPage } nodes { id comments(first: $first) { totalCount pageInfo { hasNextPage } nodes { state " + entityCommentNodes + " } } } }",
 	},
@@ -443,6 +508,9 @@ type gqlEntityNode struct {
 	URL               string            `json:"url"`
 	LastEditedAt      *string           `json:"lastEditedAt"`
 	Editor            *gqlEntityActor   `json:"editor"`
+	// Body is a comment's or review's raw text, which only the
+	// content-safety filter may expose.
+	Body *string `json:"body"`
 	// Comments is a review thread's comments connection.
 	Comments *gqlEntityConn `json:"comments"`
 }
@@ -494,7 +562,20 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 	if coll.extra != "" {
 		extra = "extra: " + coll.extra
 	}
-	q := fmt.Sprintf(`query($owner: String!, $name: String!, $number: Int!, $first: Int!, $cursor: String) {
+	vars := map[string]any{
+		"owner":  a.owner,
+		"name":   a.repo,
+		"number": a.number,
+		"first":  entityPageSize,
+	}
+	textVar := ""
+	if coll.text {
+		// GraphQL rejects a declared variable the query does not use, so
+		// $text is declared only for collections that select text.
+		textVar = ", $text: Boolean!"
+		vars["text"] = a.text
+	}
+	q := fmt.Sprintf(`query($owner: String!, $name: String!, $number: Int!, $first: Int!, $cursor: String%s) {
 	repository(owner: $owner, name: $name) {
 		issueOrPullRequest(number: $number) {
 			__typename
@@ -511,11 +592,12 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 			}
 		}
 	}
-}`, typename, revField, coll.field, coll.args, window, count, pageInfo, coll.nodes, extra)
+}`, textVar, typename, revField, coll.field, coll.args, window, count, pageInfo, coll.nodes, extra)
 	var cursor any
 	if req.Cursor != "" {
 		cursor = req.Cursor
 	}
+	vars["cursor"] = cursor
 	var out struct {
 		Data struct {
 			Repository *struct {
@@ -530,13 +612,7 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 			} `json:"repository"`
 		} `json:"data"`
 	}
-	err := a.query(ctx, q, map[string]any{
-		"owner":  a.owner,
-		"name":   a.repo,
-		"number": a.number,
-		"first":  entityPageSize,
-		"cursor": cursor,
-	}, &out)
+	err := a.query(ctx, q, vars, &out)
 	if err != nil {
 		return nil, fmt.Errorf("github entity %s read: %w", req.Need, err)
 	}
@@ -690,13 +766,13 @@ func (a *EntityAdapter) entityMembers(need entityacquire.Need, nodes, extra []gq
 		}
 		frag.Reviewers.Known = reviewers
 	case entityacquire.NeedComments:
-		comments, err := comments(nodes, extra)
+		comments, err := comments(nodes, extra, a.text)
 		if err != nil {
 			return nil, err
 		}
 		frag.Comments.Known = comments
 	case entityacquire.NeedReviews:
-		reviews, err := reviews(nodes)
+		reviews, err := reviews(nodes, a.text)
 		if err != nil {
 			return nil, err
 		}
@@ -705,13 +781,13 @@ func (a *EntityAdapter) entityMembers(need entityacquire.Need, nodes, extra []gq
 	return frag, nil
 }
 
-// textAction maps the shared members of a comment or review record created
-// at createdAt. The actor is the source-authenticated editor of the current
-// revision when the record was edited, otherwise its author: an edited
-// record never borrows its author's attribution. The text and command need
-// the content-safety filter, which this adapter does not run, so they stay
-// unknown.
-func textAction(n gqlEntityNode, createdAt string) (normentity.TextAction, error) {
+// textAction maps the shared members of a body, comment, or review record
+// created at createdAt. The actor is the source-authenticated editor of the
+// current revision when the record was edited, otherwise its author: an
+// edited record never borrows its author's attribution. When withText is set
+// the text is the record's filtered current text and the command is derived
+// from it; otherwise both are unknown with reason not_loaded.
+func textAction(n gqlEntityNode, createdAt string, withText bool) (normentity.TextAction, error) {
 	if n.ID == "" {
 		return normentity.TextAction{}, errors.New("record without an ID")
 	}
@@ -741,11 +817,62 @@ func textAction(n gqlEntityNode, createdAt string) (normentity.TextAction, error
 			act.RevisedAt = normentity.Known(revised)
 		}
 	}
-	return normentity.TextAction{
+	ta := normentity.TextAction{
 		Action:  act,
-		Text:    normentity.Unknown[string](normentity.ReasonUnsupported),
-		Command: normentity.Unknown[string](normentity.ReasonUnsupported),
-	}, nil
+		Text:    normentity.Unknown[string](normentity.ReasonNotLoaded),
+		Command: normentity.Unknown[string](normentity.ReasonNotLoaded),
+	}
+	if withText {
+		ta.Text = normentity.Unknown[string](normentity.ReasonFailed)
+		if n.Body != nil {
+			ta.Text = filteredText(*n.Body, security.MaxEntityTextBytes)
+		}
+		// An unknown text leaves the command unknown for the same reason.
+		ta.Command = ta.Text
+		if text, ok := ta.Text.Value(); ok {
+			ta.Command = normentity.CommandToken(text)
+		}
+	}
+	return ta, nil
+}
+
+// filteredText passes the complete raw source text through the content-safety
+// pipeline. Only a complete filtered value within bound is known: a rejected
+// source is unknown with reason failed, and an oversized one is unknown with
+// reason partial, because only a bounded prefix could be represented.
+func filteredText(raw string, bound int) normentity.Field[string] {
+	switch r := security.FilterEntityText(raw, bound); r.Status {
+	case security.TextAccepted:
+		return normentity.Known(r.Text)
+	case security.TextOversized:
+		return normentity.Unknown[string](normentity.ReasonPartial)
+	}
+	return normentity.Unknown[string](normentity.ReasonFailed)
+}
+
+// entityTitle maps the filtered title. A known title is nonempty, so a title
+// that is missing or filters to the empty string is unknown.
+func entityTitle(raw *string) normentity.Field[string] {
+	if raw == nil {
+		return normentity.Unknown[string](normentity.ReasonFailed)
+	}
+	title := filteredText(*raw, security.MaxEntityTitleBytes)
+	if v, ok := title.Value(); ok && v == "" {
+		return normentity.Unknown[string](normentity.ReasonFailed)
+	}
+	return title
+}
+
+// entityBody maps the body action: the issue or pull request itself, created
+// with the entity, with its source ID and its current editor's provenance.
+func entityBody(g *gqlEntityBase, withText bool) normentity.Field[normentity.TextAction] {
+	n := gqlEntityNode{Author: g.BodyAuthor, LastEditedAt: g.LastEditedAt, Editor: g.Editor, Body: g.Body}
+	n.ID = g.ID
+	ta, err := textAction(n, g.CreatedAt, withText)
+	if err != nil {
+		return normentity.Unknown[normentity.TextAction](normentity.ReasonFailed)
+	}
+	return normentity.Known(ta)
 }
 
 // compareActions orders actions by creation time, then ID in byte order.
@@ -759,10 +886,10 @@ func compareActions(x, y normentity.Action) int {
 // comments maps unthreaded comments and the comments of review threads,
 // sorted by creation time, then ID. A pending review's draft comment is not
 // yet an action, so it is left out.
-func comments(nodes, threads []gqlEntityNode) ([]normentity.Comment, error) {
+func comments(nodes, threads []gqlEntityNode, withText bool) ([]normentity.Comment, error) {
 	out := make([]normentity.Comment, 0, len(nodes))
 	add := func(n gqlEntityNode, threadID normentity.Field[string]) error {
-		ta, err := textAction(n, n.CreatedAt)
+		ta, err := textAction(n, n.CreatedAt, withText)
 		if err != nil {
 			return fmt.Errorf("comment: %w", err)
 		}
@@ -811,7 +938,7 @@ var reviewStates = map[string]normentity.ReviewState{
 // reviews maps a pull request's submitted reviews, created at submission and
 // sorted by submission time, then ID. GitHub orders reviews by creation, which
 // for a review drafted while pending precedes its submission.
-func reviews(nodes []gqlEntityNode) ([]normentity.Review, error) {
+func reviews(nodes []gqlEntityNode, withText bool) ([]normentity.Review, error) {
 	out := make([]normentity.Review, 0, len(nodes))
 	for _, n := range nodes {
 		if n.State == "PENDING" {
@@ -819,7 +946,7 @@ func reviews(nodes []gqlEntityNode) ([]normentity.Review, error) {
 			// not an action.
 			return nil, errors.New("pending review among submitted reviews")
 		}
-		ta, err := textAction(n, n.SubmittedAt)
+		ta, err := textAction(n, n.SubmittedAt, withText)
 		if err != nil {
 			return nil, fmt.Errorf("review: %w", err)
 		}
@@ -1193,8 +1320,7 @@ func entityLifecycle(kind normentity.Kind, state normentity.Field[normentity.Sta
 		if g.ClosedAt != nil {
 			l.ClosedAt = entityTimestamp(*g.ClosedAt)
 		}
-		// The closing actor needs a timeline read.
-		l.ClosedBy = normentity.Unknown[normentity.Actor](normentity.ReasonUnsupported)
+		l.ClosedBy = entityCloser(l.ClosedAt, g.ClosedEvents)
 	}
 	if kind != normentity.KindChangeProposal {
 		return l
@@ -1213,6 +1339,24 @@ func entityLifecycle(kind normentity.Kind, state normentity.Field[normentity.Sta
 		l.MergedBy = entityActor(g.MergedBy)
 	}
 	return l
+}
+
+// entityCloser maps the actor of the entity's current close: the actor of
+// its most recent ClosedEvent, read in the same response, when that event
+// occurred at the entity's close time. Otherwise the event cannot be tied to
+// the current close (there may be none, or the close time is unresolved), so
+// the actor stays unknown rather than being inferred.
+func entityCloser(closedAt normentity.Field[normentity.Timestamp], events *gqlClosedEvents) normentity.Field[normentity.Actor] {
+	unresolved := normentity.Unknown[normentity.Actor](normentity.ReasonFailed)
+	at, ok := closedAt.Value()
+	if !ok || events == nil || len(events.Nodes) != 1 || events.Nodes[0].Typename != "ClosedEvent" {
+		return unresolved
+	}
+	ev := events.Nodes[0]
+	if t, ok := entityTimestamp(ev.CreatedAt).Value(); !ok || t != at {
+		return unresolved
+	}
+	return entityActor(ev.Actor)
 }
 
 func entityWorkItem(g *gqlEntityBase) normentity.Field[normentity.WorkItem] {
