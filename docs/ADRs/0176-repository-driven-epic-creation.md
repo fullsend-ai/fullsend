@@ -25,6 +25,13 @@ it splits epics by Jira component and team boundary. Epics have no
 assigned repository — a human knows which repo a component lives in,
 but the system does not record or verify it.
 
+Here a strategy is a Jira issue in RHAISTRAT, and an implementation
+epic is the Jira Epic issue type as a decomposition pipeline uses it:
+one planned PR in one repository, closer to a story than to an agile
+epic. The breakdown level is the consuming pipeline's convention (Epic
+Creator's today), not a fullsend standard; other consumers map the
+resolver's output to their own hierarchy.
+
 The relationship between Jira components and repositories is
 many-to-many: one Jira component can map to multiple repos, and
 multiple Jira components can share the same repo.
@@ -47,8 +54,8 @@ Resolution must be:
   or rules
 
 This ADR aims to define how implementation epics are assigned to
-repositories, replacing the current component-based epic boundary with
-a repository-based one that produces one epic per planned PR.
+repositories, and how a decomposition pipeline uses the result to split
+work into one epic per planned PR, replacing a component-based split.
 
 ## Options
 
@@ -327,10 +334,11 @@ Exact field-by-field schemas for the declarations and for the resolver
 output are follow-up work, tracked in
 [#9851](https://github.com/fullsend-ai/fullsend/issues/9851).
 
-### Complete flow
+### Complete flow for a decomposition pipeline
 
-A strategy arrives with a description containing requirements
-and acceptance criteria, and zero or more Jira components.
+Epic Creator is the first such pipeline. A strategy arrives with a
+description containing requirements and acceptance criteria, and zero
+or more Jira components.
 
 **Step 1 — Resolve repositories.** Call the resolution skill once for
 the strategy (see "Two-phase resolution" above): the strategy
@@ -408,8 +416,8 @@ repo field alone.
 
 ### Epic boundary shift: component → repo
 
-Current main splits epics by Jira component and team boundary. This
-ADR changes the epic boundary to repository.
+Today's decomposition splits epics by Jira component and team
+boundary. This ADR changes the epic boundary to repository.
 
 This matters because the relationship between Jira components and repos
 is many-to-many:
@@ -436,8 +444,8 @@ environment variable. The flag controls whether the resolver runs
 before decomposition:
 
 - **Off (the production default):** the resolver is skipped entirely.
-  Epic Creator splits by Jira component and team boundary — the current
-  main behavior. No repository is assigned to epics.
+  Today's decomposition splits epics by Jira component and team
+  boundary. No repository is assigned to epics.
 - **On:** the resolver runs first (Step 1 in the complete flow), then
   decomposition splits along repo boundaries (Steps 2–5). Epics
   carry the resolved repository URL.
@@ -544,8 +552,8 @@ not forge-specific.
   Wrong or stale assignments are caught by Phase 2 verification.
 - Unresolved is an honest answer — no low-confidence guesses published
   as hints. The system resolves with evidence or says it cannot.
-- Epic boundaries shift from Jira component to repository — each epic
-  corresponds to exactly one PR in one repo
+- A decomposition pipeline using the resolver produces one epic per
+  planned PR in one repository, instead of one per Jira component
 - Groups declare their own sources and optionally a mapping; each
   group is configuration, not code
 - A reviewed result is published as reviewed; source changes apply to

@@ -785,8 +785,9 @@ The existing design principle is that [the repo is the coordinator](problems/age
 - Repository resolution for implementation epics: a two-phase resolution
   skill (optional component-mapping hints, then LLM-verified resolution
   against architecture context with cited evidence) resolves the set of
-  repositories a strategy touches; each epic is assigned exactly one
-  repository — one epic per planned PR. Results are written to a
+  repositories a strategy touches; a decomposition pipeline assigns
+  each epic exactly one repository (one epic per planned PR). Results
+  are written to a
   group-configured Jira URL field, which polling agents use as a
   discovery signal
   ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
