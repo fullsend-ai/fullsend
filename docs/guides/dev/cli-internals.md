@@ -29,6 +29,11 @@ fullsend
 │       ├── --level <name>                   #   Privilege level (read or write; default: write)
 │       ├── --mint-url <url>                 #   Mint service URL ($FULLSEND_MINT_URL)
 │       └── --audience <string>              #   OIDC audience (default: fullsend-mint)
+├── journal <operation>                      # Explicit protected-host recovery journal
+│   ├── initialize                           # Create only on a pre-provisioned protected branch
+│   ├── read | admit | claim                  # Inspect or admit work and acquire ownership
+│   ├── renew | release | update | rebind     # Fenced lease and state transitions
+│   └── intent | effect | spend               # Record effects and persistent budget consumption
 ├── inference                                # Inference credentials (GCP Vertex, OpenAI)
 │   ├── provision    <org|owner/repo|group/project> # Create WIF pool/provider for Agent Platform
 │   │   ├── --forge <github|gitlab>          #   Forge whose CI identities the provider trusts (default: github)
@@ -1016,6 +1021,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
+| `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
 | `internal/mint/main.go` | ~95 | GCF token mint entry point (wiring only) |
 | `cmd/mint/` | ~285 | Standalone mint server (no GCP dependency) |

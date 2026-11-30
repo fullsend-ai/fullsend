@@ -233,6 +233,27 @@ marker needs adoption and is left untouched (install skips that repository
 before any write, reports it as failed and exits non-zero, and converges the
 others).
 
+## Opt in to a recovery journal
+
+```sh
+fullsend journal initialize
+fullsend journal read --id OPERATION_ID
+```
+
+These commands require an administrator-provisioned protected journal branch,
+a trusted `FULLSEND_JOURNAL_PROFILE`, and a separately registered GitLab role
+with its own `write_repository` credential. Follow the
+[journal command reference](../../cli/journal.md#protected-host-profile) before
+running them. Initialize only a new journal; never recreate or reset missing
+state to release budgets or unresolved effects.
+
+Workflow integration is explicit. The command neither adds a schedule nor
+changes normal poll/webhook dispatch. Keep writer credentials outside assessment
+runs, including their pre/post scripts. Trusted adapters remain responsible for
+fresh authorization, source binding, evidence retention and reconciliation.
+[ADR 0165](../../ADRs/0165-recover-work-through-repository-owned-operation-journals.md)
+defines that boundary.
+
 ## Uninstalling
 
 ### Per-repo teardown
