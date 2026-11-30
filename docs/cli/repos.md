@@ -194,7 +194,10 @@ false` suppressions, the selected provider's
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, and
 `progress.by_source.<source>`; a candidate whose connections and entity sources
-do not resolve is reported under the key `connections`). A less-restrictive candidate is rejected unless
+do not resolve is reported under the key `connections`; a current configuration
+that does not resolve is treated as granting nothing, so every
+`allowed_targets` grant in the candidate must then be declared in `repos.yaml`).
+A less-restrictive candidate is rejected unless
 the manifest explicitly declares that relaxation; a change to either
 `inference.gateway` field, including a preset introducing a gateway where an
 established installation has none configured, must be declared in the manifest;
