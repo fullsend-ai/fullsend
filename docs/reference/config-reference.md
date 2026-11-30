@@ -612,8 +612,10 @@ slots are not polled. The selected sources must share one Jira connection
 and one query, and their projects are combined. Sources with different
 connections or queries fail as unsupported. The poller reuses the job's Jira
 credentials only for the connection translated from `tracker.jira`, so a
-selected source on an explicit Jira connection is refused. Configure the
-source on the `legacy_tracker` connection instead. Because the poller
+selected source on an explicit Jira connection is refused. Because `tracker`
+cannot be combined with entity sources, keep using `tracker.jira` for
+polling until explicit Jira connections have their own credential binding.
+The translated source is named `jira`. Because the poller
 applies one merged scope and does not yet apply each agent's own
 `entities.source` binding, every enabled agent must bind the same
 `entities.source` list when explicit sources are selected. Agents whose lists
@@ -1216,6 +1218,10 @@ of the `vault_*` fields:
   `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
   `projects` for Jira. If you omit it, the connection grants no extra
   destinations.
+- **`jira_agent_start_label`** — Jira only. The label added at the start of
+  Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not
+  contain whitespace or control characters. Runtime consumers still read
+  `tracker.jira.run_label` until they are ported to the canonical model.
 
 ### `entity_sources`
 
@@ -1263,20 +1269,34 @@ with a change-proposal target needs an explicit `target: [native]`. Only the
 #### Legacy `tracker` translation
 
 The effective `tracker` block, after its whole-block layering, is translated
-in memory. Nothing is rewritten on disk:
+in memory into provider-named entries. Nothing is rewritten on disk:
 
-- Every provider block becomes a `legacy_tracker` connection that carries the
-  block's `allowed_targets`. A Jira block also carries its `base_url` and
-  `api_url`, and its primary `project` stays an implicit creation grant.
-- A complete `tracker.jira` block also becomes a `legacy_tracker` source with
-  `projects: [<project>]`, the poll query (or its default), and
-  `discovery` set from `poll.enabled`. A provider-only block creates no
-  source, and an incomplete Jira block keeps its existing use-time error.
-- Explicit `connections.legacy_tracker` or `entity_sources.legacy_tracker`
-  entries replace the translated ones, and the poller prints a warning to
-  stderr that names the shadowed setting.
+- The provider block becomes the connection named after its provider
+  (`github`, `gitlab`, or `jira`), carrying the block's `allowed_targets`.
+  GitHub and GitLab blocks create no entity source. A Jira block also carries
+  its `base_url` and `api_url`, its primary `project` stays an implicit
+  creation grant, and its `run_label` becomes `jira_agent_start_label`. A
+  Jira `base_url` or `api_url` that is not an https URL without credentials
+  fails translation.
+- A complete `tracker.jira` block also becomes the `jira` source on
+  `connections.jira` with `projects: [<project>]`, the poll query (or its
+  default), and `discovery` set from `poll.enabled`. A provider-only block
+  creates no source, and an incomplete Jira block keeps its existing use-time
+  error.
+- Because a more-specific `tracker` block replaces the whole inherited block,
+  switching provider in a layer leaves no grants from the replaced provider.
+- An effective configuration that combines `tracker` with an entity
+  connection (including `github`, `gitlab`, or `forgejo`) or any
+  `entity_sources` entry fails validation, even when they are set in
+  different layers. Move the `tracker` settings to provider-named connections
+  and sources in every layer, or remove the entity configuration. Connections
+  of kind `vault` can stay alongside `tracker`.
 - Translation adds no agent bindings and does not change event-only
   behavior.
+- The effective configuration view (`EffectiveYAML`) shows the translated
+  entries under `normalized_tracker`, with the layer that set the effective
+  `tracker` block (`0` is the most specific layer) and the compatibility-only
+  command default.
 
 **Compatibility.** `entity_sources`, entity connection kinds, and
 `agents[].entities` need a Fullsend release that reads managed configuration

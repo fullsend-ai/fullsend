@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -15,7 +16,8 @@ import (
 // docs/normative/entity-source-configuration/v1). This file holds the
 // configuration shape (connections of an entity kind, entity_sources, and
 // agents[].entities bindings), its validation, and the canonical resolver
-// that translates legacy tracker settings into the same in-memory model.
+// that translates legacy tracker settings into the same in-memory model as
+// provider-named entries.
 
 // Entity connection kinds. github, gitlab and forgejo are also reserved
 // provider-default connection and source names; forgejo is reserved but its
@@ -43,10 +45,6 @@ const (
 // configuration origin's reserved provider source. It is not a definable
 // source name.
 const EntityNativeSelector = "native"
-
-// LegacyTrackerName is the name of the connection, and of the Jira lookup
-// source, translated from the legacy tracker setting.
-const LegacyTrackerName = "legacy_tracker"
 
 // ErrEntityUnsupported marks a configuration that is valid in shape but
 // names a provider, kind, or combination no adapter supports. Callers must
@@ -305,6 +303,14 @@ func validateEntityConnection(name, kind string, c SecretConnection) error {
 	}
 	if kind == ConnectionKindJira && c.BaseURL == "" {
 		return fmt.Errorf("connections.%s: base_url is required for kind: jira (the Jira site URL, for example https://example.atlassian.net)", name)
+	}
+	if c.JiraAgentStartLabel != "" {
+		if kind != ConnectionKindJira {
+			return fmt.Errorf("connections.%s: jira_agent_start_label is valid only with kind: jira", name)
+		}
+		if strings.ContainsFunc(c.JiraAgentStartLabel, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return fmt.Errorf("connections.%s: jira_agent_start_label must not contain whitespace or control characters", name)
+		}
 	}
 	return validateConnectionAllowedTargets(name, kind, c.AllowedTargets)
 }
@@ -672,7 +678,8 @@ type EntryOrigin string
 const (
 	// EntryExplicit is declared in connections or entity_sources.
 	EntryExplicit EntryOrigin = "explicit"
-	// EntryTranslated is generated from the legacy tracker setting.
+	// EntryTranslated is generated from the legacy tracker setting under
+	// the provider's name (github, gitlab, or jira).
 	EntryTranslated EntryOrigin = "translated"
 	// EntrySynthesized is the configuration origin's provider default.
 	EntrySynthesized EntryOrigin = "synthesized"
@@ -686,7 +693,11 @@ type ResolvedConnection struct {
 	BaseURL        string
 	APIURL         string
 	AllowedTargets ConnectionAllowedTargets
-	Origin         EntryOrigin
+	// JiraAgentStartLabel is the label a Jira connection adds at the start
+	// of Jira-sourced runs (translated from tracker.jira.run_label). Empty
+	// disables it.
+	JiraAgentStartLabel string
+	Origin              EntryOrigin
 }
 
 // EffectiveAPIURL returns a Jira connection's API gateway, or
@@ -715,6 +726,15 @@ type ResolvedEntitySource struct {
 	NeedsOrigin bool
 }
 
+// LegacyCommandDefault is the compatibility-only default that standalone
+// issue commands without agent context used from the legacy tracker
+// setting: the translated connection and, for Jira, the primary project.
+// It is not an entity source and is never derived from entity_sources.
+type LegacyCommandDefault struct {
+	Connection string `yaml:"connection"`
+	Project    string `yaml:"project,omitempty"`
+}
+
 // EntityConfig is the canonical in-memory entity-source model: effective
 // connections and sources (explicit, translated from tracker, or origin
 // defaults) plus the composed agent bindings.
@@ -722,13 +742,16 @@ type EntityConfig struct {
 	Origin      *ConfigOrigin
 	Connections map[string]ResolvedConnection
 	Sources     map[string]ResolvedEntitySource
-	// Diagnostics lists warnings such as explicit entries that shadow
-	// entries translated from tracker. They belong on stderr, never on
-	// machine-readable output.
-	Diagnostics []string
 	// LegacyTracker is the effective legacy tracker setting that was
 	// translated, or nil.
 	LegacyTracker *TrackingConfig
+	// LegacyTrackerLayer is the configuration layer that set the effective
+	// tracker block, counted from the most specific layer (0); -1 when
+	// there is no translated tracker or the layer is unknown.
+	LegacyTrackerLayer int
+	// LegacyCommandDefault is the standalone command default translated
+	// from tracker, or nil.
+	LegacyCommandDefault *LegacyCommandDefault
 
 	agents          []AgentEntry
 	legacySourceErr error
@@ -736,20 +759,23 @@ type EntityConfig struct {
 
 // ResolveEntityConfig composes the effective entity-source configuration of
 // r: explicit connections and entity_sources (merged by name across layers),
-// the legacy tracker setting translated into a legacy_tracker connection and
-// Jira lookup source, and origin defaults for the native provider. origin
-// may be nil when the invocation has no trusted configuration origin; native
-// resolution then fails at use. Errors are actionable validation failures;
-// unsupported combinations wrap ErrEntityUnsupported.
+// the legacy tracker setting translated into the provider-named connection
+// (github, gitlab, or jira) and, for a complete Jira block, the jira lookup
+// source, and origin defaults for the native provider. An effective legacy
+// tracker cannot be combined with entity connections or entity_sources.
+// origin may be nil when the invocation has no trusted configuration origin;
+// native resolution then fails at use. Errors are actionable validation
+// failures; unsupported combinations wrap ErrEntityUnsupported.
 func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityConfig, error) {
 	if origin != nil && !isReservedProvider(origin.Provider) {
 		return nil, fmt.Errorf("configuration origin provider %q must be one of %s", origin.Provider, strings.Join(reservedProviderNames, ", "))
 	}
 	ec := &EntityConfig{
-		Origin:      origin,
-		Connections: map[string]ResolvedConnection{},
-		Sources:     map[string]ResolvedEntitySource{},
-		agents:      r.AgentEntries(),
+		Origin:             origin,
+		Connections:        map[string]ResolvedConnection{},
+		Sources:            map[string]ResolvedEntitySource{},
+		LegacyTrackerLayer: -1,
+		agents:             r.AgentEntries(),
 	}
 	explicitConns := r.ConfigConnections()
 	explicitSources := r.ConfigEntitySources()
@@ -760,7 +786,15 @@ func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityCo
 		return nil, err
 	}
 
-	ec.translateLegacyTracker(r.IssueTracking(), explicitConns, explicitSources)
+	if t := r.IssueTracking(); t.Provider() != "" {
+		if err := checkLegacyTrackerMix(t.Provider(), explicitConns, explicitSources); err != nil {
+			return nil, err
+		}
+		if err := ec.translateLegacyTracker(t); err != nil {
+			return nil, err
+		}
+		ec.LegacyTrackerLayer = configLayer(r, func(c *perRepoConfig) bool { return c.Tracker != nil })
+	}
 
 	for _, name := range sortedKeys(explicitConns) {
 		c := explicitConns[name]
@@ -776,17 +810,9 @@ func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityCo
 		}
 		ec.Connections[name] = ResolvedConnection{
 			Name: name, Kind: kind, BaseURL: c.BaseURL, APIURL: c.APIURL,
-			AllowedTargets: derefTargets(c.AllowedTargets), Origin: EntryExplicit,
+			AllowedTargets: derefTargets(c.AllowedTargets), JiraAgentStartLabel: c.JiraAgentStartLabel,
+			Origin: EntryExplicit,
 		}
-	}
-	// An explicit legacy_tracker connection replaces the translated one, so
-	// the translated lookup source uses it.
-	if src, ok := ec.Sources[LegacyTrackerName]; ok && src.Origin == EntryTranslated {
-		src.Connection = ec.Connections[LegacyTrackerName]
-		if src.Connection.Kind != ConnectionKindJira || src.Connection.BaseURL == "" {
-			return nil, fmt.Errorf("connections.%s replaces the connection translated from tracker.jira, so it must have kind: jira and a base_url", LegacyTrackerName)
-		}
-		ec.Sources[LegacyTrackerName] = src
 	}
 	if origin != nil {
 		conn, ok := ec.Connections[origin.Provider]
@@ -865,19 +891,56 @@ func validateJiraConnectionURLs(j *JiraTrackingConfig) error {
 	return nil
 }
 
-// translateLegacyTracker translates the effective (whole-block layered)
-// tracker setting into the legacy_tracker connection and, for a complete
-// Jira declaration, the legacy_tracker lookup source. Explicit entries of
-// the same name replace the translated ones and are reported as shadowing.
-// An incomplete Jira declaration creates no source and keeps its use-time
-// failure (see JiraDiscoveryScope).
-func (ec *EntityConfig) translateLegacyTracker(t *TrackingConfig, explicitConns map[string]SecretConnection, explicitSources map[string]EntitySource) {
-	provider := t.Provider()
-	if provider == "" {
-		return
+// checkLegacyTrackerMix rejects an effective configuration that combines the
+// legacy tracker setting (translated from provider) with entity-source
+// configuration: a connections entry of an entity kind (or a reserved
+// provider name) or any entity_sources entry. The maps are the merged
+// effective values, so values from different layers conflict too.
+// Connections of a non-entity kind, such as vault, may coexist unless one
+// takes the name of the connection translated from tracker.
+func checkLegacyTrackerMix(provider string, conns map[string]SecretConnection, sources map[string]EntitySource) error {
+	var conflicts []string
+	for _, name := range sortedKeys(conns) {
+		kind := conns[name].Kind
+		if kind == "" && isReservedProvider(name) {
+			kind = name
+		}
+		switch {
+		case isEntityConnectionKind(kind):
+			conflicts = append(conflicts, "connections."+name)
+		case name == provider:
+			return fmt.Errorf("connections.%s is not an entity connection but uses the name of the connection translated from tracker.%s: rename that connection", name, provider)
+		}
 	}
+	for _, name := range sortedKeys(sources) {
+		conflicts = append(conflicts, "entity_sources."+name)
+	}
+	if len(conflicts) == 0 {
+		return nil
+	}
+	target := "connections." + provider
+	if provider == TrackingProviderJira {
+		target += " (and entity_sources.jira for its project scope)"
+	}
+	return fmt.Errorf("tracker.%s cannot be combined with entity-source configuration (%s) in the effective configuration, even when they are set in different layers: "+
+		"move the tracker.%s settings to %s in every layer and remove tracker, "+
+		"or remove the entity connections and entity_sources; connections of kind vault may stay alongside tracker",
+		provider, strings.Join(conflicts, ", "), provider, target)
+}
+
+// translateLegacyTracker translates the effective (whole-block layered)
+// tracker setting into the connection named after its provider (github,
+// gitlab, or jira) and, for a complete Jira declaration, the jira lookup
+// source on that connection. GitHub and GitLab blocks carry only creation
+// policy and create no source. A Jira endpoint that is not a valid https URL
+// without credentials cannot be preserved and fails translation. An
+// incomplete Jira declaration creates no source and keeps its use-time
+// failure (see JiraDiscoveryScope).
+func (ec *EntityConfig) translateLegacyTracker(t *TrackingConfig) error {
+	provider := t.Provider()
 	ec.LegacyTracker = t
-	conn := ResolvedConnection{Name: LegacyTrackerName, Kind: provider, Origin: EntryTranslated}
+	conn := ResolvedConnection{Name: provider, Kind: provider, Origin: EntryTranslated}
+	ec.LegacyCommandDefault = &LegacyCommandDefault{Connection: provider}
 	var source *ResolvedEntitySource
 	switch provider {
 	case TrackingProviderGitHub:
@@ -886,7 +949,11 @@ func (ec *EntityConfig) translateLegacyTracker(t *TrackingConfig, explicitConns 
 		conn.AllowedTargets = ConnectionAllowedTargets{Groups: cloneStringSlice(t.GitLab.AllowedTargets.Groups), Repos: cloneStringSlice(t.GitLab.AllowedTargets.Repos)}
 	case TrackingProviderJira:
 		j := t.Jira
-		conn.BaseURL, conn.APIURL = j.BaseURL, j.APIURL
+		if err := validateJiraConnectionURLs(j); err != nil {
+			return fmt.Errorf("cannot translate tracker.jira to connections.%s without changing its endpoint: %w", ConnectionKindJira, err)
+		}
+		conn.BaseURL, conn.APIURL, conn.JiraAgentStartLabel = j.BaseURL, j.APIURL, j.RunLabel
+		ec.LegacyCommandDefault.Project = j.Project
 		projects := cloneStringSlice(j.AllowedTargets.Projects)
 		if j.Project != "" && !slices.Contains(projects, j.Project) {
 			// The legacy primary project was an implicit creation grant.
@@ -898,34 +965,102 @@ func (ec *EntityConfig) translateLegacyTracker(t *TrackingConfig, explicitConns 
 				ec.legacySourceErr = err
 			} else {
 				source = &ResolvedEntitySource{
-					Name: LegacyTrackerName, Connection: conn, Projects: []string{j.Project},
+					Name: provider, Connection: conn, Projects: []string{j.Project},
 					Query: j.PollQuery(), Discovery: j.PollEnabled(), Origin: EntryTranslated,
 				}
 			}
 		}
 	}
-	if _, ok := explicitConns[LegacyTrackerName]; ok {
-		ec.Diagnostics = append(ec.Diagnostics, fmt.Sprintf("connections.%s replaces the connection translated from tracker.%s", LegacyTrackerName, provider))
-	} else {
-		ec.Connections[LegacyTrackerName] = conn
-	}
-	if _, ok := explicitSources[LegacyTrackerName]; ok {
-		if source != nil || ec.legacySourceErr != nil {
-			ec.Diagnostics = append(ec.Diagnostics, fmt.Sprintf("entity_sources.%s replaces the lookup scope translated from tracker.%s", LegacyTrackerName, provider))
-		}
-		// The explicit source replaces the translated lookup scope, so its
-		// project and query errors no longer apply. The translated
-		// connection is still in use unless an explicit connection replaced
-		// it, so its URL errors must survive.
-		ec.legacySourceErr = nil
-		if _, ok := explicitConns[LegacyTrackerName]; !ok && provider == TrackingProviderJira {
-			ec.legacySourceErr = validateJiraConnectionURLs(t.Jira)
-		}
-		return
-	}
+	ec.Connections[provider] = conn
 	if source != nil {
-		ec.Sources[LegacyTrackerName] = *source
+		ec.Sources[provider] = *source
 	}
+	return nil
+}
+
+// configLayer returns the index, counted from the most specific layer (0),
+// of the first layer of r's parent chain for which has reports true, or -1.
+func configLayer(r PerRepoConfigReader, has func(*perRepoConfig) bool) int {
+	for i := 0; ; i++ {
+		c, ok := r.(*perRepoConfig)
+		if !ok || c == nil {
+			return -1
+		}
+		if has(c) {
+			return i
+		}
+		r = c.parent
+	}
+}
+
+// normalizedTrackerView is the read-only effective view of the legacy
+// tracker translation: the provider-named entries, the layer that set the
+// effective tracker block, and the compatibility-only command default. It
+// holds no credentials: connections carry endpoints and policy only.
+type normalizedTrackerView struct {
+	From           string                              `yaml:"from"`
+	Layer          int                                 `yaml:"layer"`
+	Connections    map[string]normalizedConnectionView `yaml:"connections"`
+	EntitySources  map[string]normalizedSourceView     `yaml:"entity_sources,omitempty"`
+	CommandDefault *LegacyCommandDefault               `yaml:"command_default,omitempty"`
+}
+
+type normalizedConnectionView struct {
+	Kind                string                    `yaml:"kind"`
+	BaseURL             string                    `yaml:"base_url,omitempty"`
+	APIURL              string                    `yaml:"api_url,omitempty"`
+	AllowedTargets      *ConnectionAllowedTargets `yaml:"allowed_targets,omitempty"`
+	JiraAgentStartLabel string                    `yaml:"jira_agent_start_label,omitempty"`
+	Origin              EntryOrigin               `yaml:"origin"`
+}
+
+type normalizedSourceView struct {
+	Connection string      `yaml:"connection"`
+	Projects   []string    `yaml:"projects,omitempty"`
+	Query      string      `yaml:"query"`
+	Discovery  bool        `yaml:"discovery"`
+	Origin     EntryOrigin `yaml:"origin"`
+}
+
+// normalizedTracker returns the view of the entries translated from the
+// legacy tracker setting, or nil when no tracker was translated.
+func (ec *EntityConfig) normalizedTracker() *normalizedTrackerView {
+	provider := ec.LegacyTracker.Provider()
+	if provider == "" {
+		return nil
+	}
+	v := &normalizedTrackerView{
+		From:           "tracker." + provider,
+		Layer:          ec.LegacyTrackerLayer,
+		Connections:    map[string]normalizedConnectionView{},
+		CommandDefault: ec.LegacyCommandDefault,
+	}
+	for name, c := range ec.Connections {
+		if c.Origin != EntryTranslated {
+			continue
+		}
+		cv := normalizedConnectionView{
+			Kind: c.Kind, BaseURL: c.BaseURL, APIURL: c.APIURL,
+			JiraAgentStartLabel: c.JiraAgentStartLabel, Origin: c.Origin,
+		}
+		if t := c.AllowedTargets; len(t.Orgs)+len(t.Groups)+len(t.Repos)+len(t.Projects) > 0 {
+			cv.AllowedTargets = t.clone()
+		}
+		v.Connections[name] = cv
+	}
+	for name, s := range ec.Sources {
+		if s.Origin != EntryTranslated {
+			continue
+		}
+		if v.EntitySources == nil {
+			v.EntitySources = map[string]normalizedSourceView{}
+		}
+		v.EntitySources[name] = normalizedSourceView{
+			Connection: s.Connection.Name, Projects: cloneStringSlice(s.Projects),
+			Query: s.Query, Discovery: s.Discovery, Origin: s.Origin,
+		}
+	}
+	return v
 }
 
 // resolveSource resolves one explicit entity_sources entry.
@@ -1282,7 +1417,7 @@ func (ec *EntityConfig) JiraDiscoveryScope() (*JiraDiscoveryScope, error) {
 		if anyJira {
 			// Report the translated scope's settings, as the legacy reader
 			// did, but leave polling disabled.
-			if src, ok := ec.Sources[LegacyTrackerName]; ok && src.Connection.Kind == ConnectionKindJira {
+			if src, ok := ec.Sources[ConnectionKindJira]; ok && src.Origin == EntryTranslated {
 				return &JiraDiscoveryScope{Sources: []string{src.Name}, Connection: src.Connection, Projects: slices.Clone(src.Projects), Query: src.Query}, nil
 			}
 			return &JiraDiscoveryScope{}, nil
