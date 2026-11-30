@@ -52,6 +52,11 @@ type Base struct {
 	// a provider updated-at or version). Empty when the provider cannot
 	// establish one, which prevents any collection from becoming complete.
 	Revision string
+	// Inconsistent is non-empty when a fact group needed more than one
+	// provider read and a later read observed a different source revision
+	// than Revision. It says why; Acquire then produces no result from the
+	// mixed evidence.
+	Inconsistent string
 }
 
 // PageRequest asks for one page of one collection.
@@ -250,6 +255,10 @@ func Acquire(ctx context.Context, req Request) (*Result, error) {
 			res.Reads = append(res.Reads, st.read)
 		}
 		return res, nil
+	}
+	if base.Inconsistent != "" {
+		res.Value = entitycel.Unknown
+		return finish(StatusInconsistent, base.Inconsistent)
 	}
 
 	for {
