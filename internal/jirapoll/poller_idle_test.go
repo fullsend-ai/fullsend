@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 // Tests for ADR 0160: the poller skips candidates with nothing new since
@@ -686,6 +687,53 @@ func TestRunIssueTimeLimit(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	p := timeLimitPoller(t, mc, map[string]bool{"PROJ-1": true}, time.Hour, 50*time.Millisecond)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if got := dispatchedKeys(p); len(got) != 1 || got[0] != "10002" {
+		t.Errorf("dispatched for %v, want PROJ-2 only", got)
+	}
+	if !storedLastCheckAt(t, mc, "PROJ-1").IsZero() {
+		t.Error("the timed-out issue's lastCheck advanced")
+	}
+	if storedLastCheckAt(t, mc, "PROJ-2").IsZero() {
+		t.Error("the served issue's lastCheck was not committed")
+	}
+	if want := "WARNING: reading PROJ-1 took longer than 50ms"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log lacks %q:\n%s", want, logs)
+	}
+}
+
+// slowMatcher matches the first event of the issue with ID slow and holds
+// that issue's later events until the call's context ends, like a matcher
+// that honours its context.
+type slowMatcher struct {
+	stubMatcher
+	slow  string
+	calls int
+}
+
+func (m *slowMatcher) Match(ctx context.Context, event *normevent.Event) ([]DispatchRecord, error) {
+	if fmt.Sprintf("%d", event.Entity.ID) == m.slow {
+		if m.calls++; m.calls > 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	}
+	return m.stubMatcher.Match(ctx, event)
+}
+
+// The per-issue limit holds when it passes inside the matcher, where the
+// failure does not reach Run as an error: an event whose match fails is
+// dropped and the checkpoint advances past it. An issue that ran out of
+// time after its first event contributes none of its records and keeps its
+// lastCheck, so the next cycle serves all of its requests.
+func TestRunIssueTimeLimitInsideTheMatcher(t *testing.T) {
+	logs := captureLog(t)
+	mc := newMockClient()
+	p := timeLimitPoller(t, mc, nil, time.Hour, 50*time.Millisecond)
+	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	p.matcher = &slowMatcher{stubMatcher: stubMatcher{agents: []string{"triage"}}, slow: "10001"}
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
