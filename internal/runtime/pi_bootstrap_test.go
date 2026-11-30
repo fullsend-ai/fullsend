@@ -1254,8 +1254,8 @@ func forgetPiManifestHash(t *testing.T, sandboxName string) {
 
 // TestPiManifestHash covers the Bootstrap-to-Run seam: the digest is
 // recorded per sandbox and read back by name, and a sandbox this process
-// never bootstrapped yields "" so Run emits no guard rather than failing a
-// caller that bootstrapped elsewhere.
+// never bootstrapped yields an empty digest so Run can check whether the
+// manifest requires the strict selector.
 func TestPiManifestHash(t *testing.T) {
 	forgetPiManifestHash(t, "sb-hash")
 	assert.Empty(t, piManifestHash("sb-hash"), "not bootstrapped in this process")

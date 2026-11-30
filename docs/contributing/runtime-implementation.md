@@ -1111,18 +1111,15 @@ uses that loaded snapshot, not a mutable sidecar file. Changing the manifest
 resource names after load refuses the next dispatch.
 
 Child launch keeps registration permissions separate from activation. The
-registration allowlist retains the callable union, while a child-only mode of
-`fullsend-agent.js` restores only the inherited active subset at `session_start`,
-before any model request. Parse, validation or activation failures terminate the
-child nonzero: throwing alone is unsafe because pi logs extension-handler errors
-and continues. The guard reads back the active set and refuses any name outside
-the requested subset. Unregistered inherited names remain pending rather than
-killing the child. It reapplies the subset at `before_agent_start`,
-`agent_start` (after MCP startup handlers), and `turn_start`, so late
-registrations can become active without activating nested-only tools. Inactive
-codemode/deferred tools stay callable through an executor without being declared
-directly to the model. The dispatcher script is included in `extensionDigests`
-because children now load this guard too. The resource list is embedded in the
+registration allowlist retains the callable union. The dispatcher loads
+`-e /sandbox/pi-config/fullsend-tools.js --fullsend-selected-tools` with the
+resolved callable and active lists. The selector checks the runner-exported
+manifest digest and restores the active subset at `session_start`,
+`before_agent_start`, `agent_start`, and `turn_start`. An unregistered non-MCP
+selection, invalid payload, or activation mismatch exits 99 before inference.
+MCP tools may register late. Inactive codemode and deferred tools retain their
+nested-call permissions without becoming directly available to the model.
+The resource list is embedded in the
 binary and copied into the digest-covered manifest, not uploaded as a sidecar.
 The pinned-pi parity test reads the complete upstream resource category, so
 additions fail the test.
@@ -1132,7 +1129,7 @@ additions fail the test.
 | `enabled` | The tool is registered. `Run` also gates the `-e` and the integrity guard on it |
 | `piBin` | The `pi` binary the `Bootstrap` probe found (`command -v pi`); `pi` when it found nothing. Children do not start through it: the launch exports the `pi` and `node` it pinned before `.env` as `FULLSEND_PI_CHILD_BIN` and `FULLSEND_PI_CHILD_NODE`, and the extension starts children with those |
 | `sessionsDir` | Parent's session dir; child `<seq>` gets `--session-dir <sessionsDir>/agent-<seq>` |
-| `extensions` | The `-e` list every child gets, in order: the vendored provider extensions actually present in the image (`test -d` at `Bootstrap`) then the hook adapter when security is on. `childArgs` separately adds `fullsend-agent.js` in child-only mode when it must restore the inherited active-tool subset |
+| `extensions` | The `-e` list every child gets, in order: the vendored provider extensions actually present in the image (`test -d` at `Bootstrap`) then the hook adapter when security is on. `childArgs` adds the strict selector from `toolSelector` separately |
 | `mcpResourceTools` | Required list of MCP resource names copied from the embedded shared data into the digest-covered manifest. The dispatcher uses the loaded snapshot rather than a mutable sidecar. Missing or malformed data rejects dispatch before launch |
 | `declaredExtensions` | Host-vetted harness pi plugins: name, sandbox path, tree SHA-256, arguments and environment metadata. Children append these paths and arguments with `-e`, inheriting the parent's extension environment. The dispatcher asynchronously re-hashes every tree before each launch and fallback retry; changed, missing or non-regular content refuses dispatch. No metadata-only cache is used |
 | `extensionDigests` | SHA-256 (hex) of each child `-e` entry `Bootstrap` itself wrote under the config dir — always `fullsend-agent.js`, plus the hook adapter and edit-repair extension when used, with the same bytes their launch guards check. Re-hashed before every dispatch; a mismatch refuses the dispatch naming the file. The vendored provider extensions are absent on purpose: root-owned and read-only in the image, outside anything the agent can write. Present for every enabled Agent manifest, including runs with hooks off and no `edit` tool |
@@ -1151,10 +1148,15 @@ additions fail the test.
 | `maxConcurrent`, `timeoutSeconds` | Semaphore and per-child deadline (4, 900 s) |
 | `usageFile` | Where the extension appends one line per child; `Run` folds it into `RunMetrics` and `ExtractTranscripts` downloads it. A persona dispatch's line carries `persona`; aggregation stays keyed by model (#7031) |
 
-- Children conditionally load `fullsend-agent.js` in child-only mode to restore
-  active tools. That branch returns before registering Agent. Children also run
-  with `FULLSEND_SUBAGENT_DEPTH=1`; the normal branch refuses to register Agent
-  when that variable is set, providing a recursion backstop.
+- Children run the strict selector without registering Agent.
+  `FULLSEND_SUBAGENT_DEPTH=1` prevents Agent registration if the dispatcher
+  extension is loaded. A child selector requires the Bootstrap digest even
+  when the parent runs in default tool mode.
+- The selector uses exit 99 for integrity and selection failures. The shell
+  guard reports `fullsend: pi tool selector missing or modified; refusing to run`.
+  Selector startup logs the specific `[fullsend-tools]` error, and Run reports
+  `pi strict tool selection failed or selector changed; refusing inference` for
+  a strict parent launch.
 - The extension's code is SHA-256-checked against the embedded copy in the same pre-`.env` guard
   block as the hook adapter, under its own exit 94 so `Run` can name the artifact that actually
   failed, and **the manifest it reads is checked the same way**
@@ -1185,13 +1187,11 @@ additions fail the test.
   reopens the verified paths. A same-user background writer can race that load, as with the
   [hook and extension launch guards](#pi-extensions-adr-0094). Closing this TOCTOU requires a
   stronger filesystem isolation boundary, not just another hash or an owner-writable copy.
-- **`Bootstrap` and `Run` must run in one process** for any of the manifest guards to exist. The
-  digest lives in a package-level map keyed by sandbox name (`piManifestHashes`), recorded by
-  `Bootstrap` and read by `Run`; the CLI's `run` path does both in one process. A caller that
-  bootstrapped elsewhere gets no entry, and then neither the shell guard nor the
-  `FULLSEND_PI_MANIFEST_SHA256` export is emitted — silently, because failing closed there would
-  break every such caller. The per-dispatch checks above are unaffected: they compare against
-  bytes the extension read itself.
+- **`Bootstrap` and `Run` share a process for manifest verification.** Bootstrap
+  records the digest in `piManifestHashes` by sandbox name. Run requires that
+  entry when the parent declares tools or the Agent manifest configures a child
+  selector. Other runs may bootstrap in a separate process, in which case Run
+  omits the manifest guard and `FULLSEND_PI_MANIFEST_SHA256` export.
 - The hook adapter's `*` PreToolUse groups therefore see `Agent` calls, and the manifest's
   `hooks.toolNames` carries `Agent`/`Task` verbatim (they are already Claude vocabulary). Claude
   Code runs the same hooks on its own `Agent` tool.

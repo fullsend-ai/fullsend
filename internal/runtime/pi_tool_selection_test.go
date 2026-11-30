@@ -152,3 +152,28 @@ func TestPiExecModel_SelectorExitWithoutExplicitTools(t *testing.T) {
 	assert.Equal(t, piToolSelectionExit, result.exitCode)
 	assert.NoError(t, result.guardErr)
 }
+
+func TestPiRuntimeRun_DefaultAgentRequiresManifestDigest(t *testing.T) {
+	t.Setenv("FULLSEND_PI_MODEL", "")
+	params := piTestParams()
+	forgetPiManifestHash(t, params.SandboxName)
+	work := t.TempDir()
+	store := filepath.Join(work, "store")
+	fakeOpenshellPi(t, filepath.Join(work, "openshell.log"), store, "/dev/null")
+	runtime := PiRuntime{}
+	require.NoError(t, runtime.Bootstrap(bootstrapInput{
+		sandboxName: params.SandboxName,
+		agentPath:   writeAgentFile(t, "---\nname: review\nmodel: opus\n---\nReview."),
+		agentName:   "review",
+	}))
+	var manifest piManifest
+	require.NoError(t, json.Unmarshal(storedUpload(t, store, runtime.piManifestPath()), &manifest))
+	require.Nil(t, manifest.Tools)
+	require.NotNil(t, manifest.Agent)
+	require.NotEmpty(t, manifest.Agent.ToolSelector)
+
+	forgetPiManifestHash(t, params.SandboxName)
+	exit, err := runtime.Run(context.Background(), params, ui.New(io.Discard), time.Now(), &RunMetrics{})
+	assert.Equal(t, -1, exit)
+	require.ErrorContains(t, err, "run Bootstrap in the same process")
+}

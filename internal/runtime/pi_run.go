@@ -704,8 +704,7 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	if agentEnabled {
 		// After the adapter, so its PreToolUse hooks see Agent calls
 		// (Claude Code runs the same hooks on its Agent tool). Children
-		// get their -e list from the manifest; they load this file only
-		// in child-only mode to restore inherited active tools.
+		// load the strict tool selector to restore inherited active tools.
 		parts = append(parts, "-e "+shellQuote(agentExt))
 	}
 	if editRepair {
@@ -1244,7 +1243,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		return -1, err
 	}
 	manifestSum := piManifestHash(params.SandboxName)
-	if m.Tools != nil && manifestSum == "" {
+	if manifestSum == "" && (m.Tools != nil || (m.Agent != nil && m.Agent.ToolSelector != "")) {
 		return -1, fmt.Errorf("pi strict tool selection requires the manifest digest for sandbox %s; run Bootstrap in the same process before Run", params.SandboxName)
 	}
 

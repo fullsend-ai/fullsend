@@ -404,8 +404,9 @@ shared declaration also grants the Pi agent access to its shell tool. Persona
 persona declarations prevent registration. Setup fails if the repo config
 references that persona.
 
-An explicit agent tool list requires `Bootstrap` and `Run` in the same process
-so the selector can verify the manifest digest before inference. See the [tool selection requirements](https://github.com/fullsend-ai/fullsend/issues/9254).
+An explicit agent tool list or a child tool selector requires `Bootstrap` and
+`Run` in the same process so the selector can verify the manifest digest. This
+includes default-mode parents with sub-agent dispatch enabled. See the [tool selection requirements](https://github.com/fullsend-ai/fullsend/issues/9254).
 
 **Migration:** previously ignored unknown names now request exact native tools.
 Pi treats an unmapped exact name such as `WebFetch` as an extension request
@@ -446,15 +447,14 @@ is `codemode` or `deferred`. Pi permits nested calls to those tools even when
 inactive. Inactive direct tools (including `defaultActive: false` direct tools)
 and other inactive registrations are not added. Explicit parent selections
 and persona patterns still restrict this union; registration alone is not a grant.
-The child registration allowlist retains the callable union, but a child-only
-loadout guard restores the inherited active subset before the first model
-request and again at agent/turn boundaries after MCP startup handlers. Inherited
-names not yet registered may remain pending; any active name outside the
-inherited subset terminates the child, as do parse, validation or setter
-failures. A thrown extension error alone would let pi continue. Inactive
-codemode/deferred tools remain nested-call permissions rather than becoming
-directly available to the model. The guard script is digest-checked before
-dispatch. An empty child allowlist hides both built-in and extension tools. Explicit
+The child registration allowlist retains the callable union. The dispatcher
+loads `-e /sandbox/pi-config/fullsend-tools.js --fullsend-selected-tools` with
+the resolved callable and active tool lists. The selector verifies the manifest
+digest, restores the active subset at session start, and reapplies it at agent
+and turn boundaries. An unregistered non-MCP selection or invalid activation
+exits 99 before inference. MCP tools may register late. Inactive codemode and
+deferred tools keep their nested-call permissions without becoming directly
+available to the model. The dispatcher checks the selector digest before launch. An empty child allowlist hides both built-in and extension tools. Explicit
 nonempty parent and child selections without `mcp__` entries also get
 `--exclude-tools`: `mcp__*` plus each unselected MCP resource tool
 (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`).
@@ -953,6 +953,13 @@ pi; the plan block's `Runtime:` line and stderr's `runtime: selected ...` show w
 
 **`--debug "..."` fails with `accepts 1 arg(s)`.** `--debug` takes an optional value: write
 `--debug='*'` (with `=`).
+
+**`pi strict tool selection failed or selector changed` (exit 99).** Read the
+`[fullsend-tools]` error in the Pi output for the invalid selection or manifest
+failure. The shell guard emits `fullsend: pi tool selector missing or modified; refusing to run`
+if the selector file fails its digest check. Check that selected non-MCP tools
+are registered by the runtime or a vetted extension, and rerun Bootstrap if
+the selector file is missing or changed.
 
 **`fullsend: pi edit-repair extension missing or modified; refusing to run` (exit 93).** The
 runner-owned `/sandbox/pi-config/fullsend-edit-repair.js` is not the copy bootstrap wrote. Treat it
