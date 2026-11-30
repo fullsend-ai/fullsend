@@ -394,6 +394,7 @@ func TestLint_PreflightCheck_NestedFieldDeprecation(t *testing.T) {
 		require.Len(t, diags, 1)
 		assert.Equal(t, SeverityWarning, diags[0].Severity)
 		assert.Equal(t, "validation_loop.preflight_check", diags[0].Field)
+		assert.Equal(t, CodePreflightCheckNestedDeprecated, diags[0].Code)
 		// The message names the replacement:
 		// "deprecated" plus the top-level preflight_check field.
 		assert.Contains(t, diags[0].Message, "deprecated")
@@ -784,6 +785,7 @@ func TestDiagnosticCodeConstantsMatchPattern(t *testing.T) {
 		CodeForgeDeprecated,
 		CodeTriggerInvalid,
 		CodePreflightCheckPath,
+		CodePreflightCheckNestedDeprecated,
 		CodeGithubIssueURLDeprecated,
 		CodeBlockDropsRuntimeFetch,
 		CodeBlockDropsCIVariableCred,
@@ -805,6 +807,7 @@ func TestLint_AllRuleDiagnosticsHaveNonEmptyCodes(t *testing.T) {
 		RunnerEnv:              map[string]string{"FOO": "bar", "GITHUB_ISSUE_URL": "x"},
 		AllowedRemoteResources: []string{"https://github.com/org/"},
 		Trigger:                "this is not cel",
+		PreflightCheck:         "scripts/top-preflight.sh",
 		ValidationLoop: &ValidationLoop{
 			Script:         "scripts/validate.sh",
 			PreflightCheck: "scripts/common-preflight.sh",

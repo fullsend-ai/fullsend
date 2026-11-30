@@ -202,7 +202,8 @@ Codes appear only in `--format json`.
 | `allowed-remote-implicit-fetch` | `allowed_remote_resources` without `allow_runtime_fetch: true` |
 | `forge-deprecated` | a `forge:` block was present before composition |
 | `trigger-invalid` | `trigger` fails CEL validation |
-| `preflight-check-path` | `preflight_check` looks like a bare script path |
+| `preflight-check-path` | `preflight_check` or `validation_loop.preflight_check` looks like a bare script path |
+| `preflight-check-nested-deprecated` | `validation_loop.preflight_check` is set; use the top-level `preflight_check` |
 | `github-issue-url-deprecated` | `GITHUB_ISSUE_URL` is set or referenced |
 | `block-drops-runtime-fetch` | an `agents:` entry's `harness:` block leaves out a runtime fetch field that a layer below it sets, unless the block sets `allow_runtime_fetch: false` |
 | `block-drops-ci-variable-credential` | an `agents:` entry's `harness:` block leaves out `allow_ci_variable_credential` when a layer below it sets it to `true`, unless the block sets it to `false`; not reported when the forge is known and is not GitLab |

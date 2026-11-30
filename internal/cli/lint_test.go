@@ -1422,6 +1422,7 @@ func TestLintDiagnosticCodesMatchPattern(t *testing.T) {
 		harness.CodeForgeDeprecated,
 		harness.CodeTriggerInvalid,
 		harness.CodePreflightCheckPath,
+		harness.CodePreflightCheckNestedDeprecated,
 		harness.CodeGithubIssueURLDeprecated,
 		harness.CodeBlockDropsRuntimeFetch,
 		harness.CodeBlockDropsCIVariableCred,
