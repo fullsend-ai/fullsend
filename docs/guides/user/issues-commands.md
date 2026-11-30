@@ -56,9 +56,11 @@ instead of `tracker.jira`. The commands read the resolved connection either
 way. With `connections.jira`, the Jira entity sources on that connection
 supply the default `--project`. If they scope exactly one project, that
 project is the default. If they scope several projects, the default is
-ambiguous and `--project` is required. The connection's
-`allowed_targets.projects`, plus the default project, lists the projects that
-`issues create` and `issues transition` may target:
+ambiguous and `--project` is required. Only the connection's
+`allowed_targets.projects` lists the projects that `issues create` and
+`issues transition` may target. The default project only fills in an omitted
+`--project` and grants no destination, so list it in
+`allowed_targets.projects` too if it must be targetable:
 
 ```yaml
 connections:

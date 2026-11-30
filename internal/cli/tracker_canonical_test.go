@@ -222,6 +222,28 @@ func TestAddJiraRunLabel_LookupError(t *testing.T) {
 	assert.Contains(t, out.String(), "jira_agent_start_label must not contain")
 }
 
+// A malformed connections.jira.jira_agent_start_label loaded from YAML must
+// skip only the best-effort label write, never stop the run.
+func TestJiraStartLabel_MalformedFromYAMLSkipsOnlyLabel(t *testing.T) {
+	jc := lookupJiraConn(parseTestConfig(t, `connections:
+  jira:
+    kind: jira
+    base_url: https://acme.atlassian.net
+    jira_agent_start_label: "bad label"
+`))
+	require.NoError(t, jc.err)
+
+	t.Setenv(jira.EmailEnvVar, "bot@example.com")
+	var gotCfg jira.ScopedConfig
+	_, err := resolveJiraRunEnv(context.Background(), "jira", jc, false, stubJiraGateway(&gotCfg))
+	require.NoError(t, err)
+
+	var out bytes.Buffer
+	addJiraRunLabel(context.Background(), jc, statusOpts{trackerSource: "jira", trackerProject: "PROJ", statusNum: 7}, ui.New(&out))
+	assert.Contains(t, out.String(), "Jira run label skipped")
+	assert.Contains(t, out.String(), "jira_agent_start_label must not contain")
+}
+
 func TestNewReconcileStatusCmd_JiraCanonicalConnection(t *testing.T) {
 	var gotBaseURL string
 	origReconcile := reconcileOrphaned

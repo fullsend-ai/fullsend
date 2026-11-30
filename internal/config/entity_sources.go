@@ -801,12 +801,21 @@ func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityCo
 		// ParsePerRepoConfig does not validate connections semantically
 		// and callers may resolve without Validate, so check each
 		// effective explicit connection before it enters the model.
-		if err := validateSecretConnection(name, c); err != nil {
-			return nil, err
-		}
 		kind := c.Kind
 		if kind == "" && isReservedProvider(name) {
 			kind = name
+		}
+		// The optional Jira start label is checked on its own by
+		// ResolvedConnection.ValidateJiraAgentStartLabel, so a malformed
+		// label skips only the best-effort label write and never fails
+		// runtime connection resolution. Explicit config validation
+		// (Validate) still rejects it.
+		vc := c
+		if kind == ConnectionKindJira {
+			vc.JiraAgentStartLabel = ""
+		}
+		if err := validateSecretConnection(name, vc); err != nil {
+			return nil, err
 		}
 		ec.Connections[name] = ResolvedConnection{
 			Name: name, Kind: kind, BaseURL: c.BaseURL, APIURL: c.APIURL,
