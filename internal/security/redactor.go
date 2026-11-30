@@ -152,6 +152,9 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 		// Other structural patterns: process matches in reverse order so
 		// byte offsets remain valid as we replace substrings.
 		locs := p.regex.FindAllStringSubmatchIndex(current, -1)
+		if p.name == "json_field" {
+			locs = expandExemptJSONMatches(p.regex, current, locs)
+		}
 		for i := len(locs) - 1; i >= 0; i-- {
 			loc := locs[i]
 			// Use last non-negative capture group as the secret value.
@@ -169,9 +172,6 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 				}
 			}
 			if start < 0 || end < 0 {
-				continue
-			}
-			if p.name == "json_field" && isExemptJSONKey(current[loc[0]:loc[1]]) {
 				continue
 			}
 
@@ -213,6 +213,44 @@ func isExemptJSONKey(match string) bool {
 		return false
 	}
 	return strings.EqualFold(match[1:1+end], "author")
+}
+
+// expandExemptJSONMatches drops json_field matches whose key is exempt (see
+// isExemptJSONKey) and replaces each with the matches found by rescanning
+// its value span. Matches do not overlap, so an exempt outer match would
+// otherwise swallow a credential pair nested inside its value, such as
+// {"author":"'password': '...'"}. The result stays ordered and
+// non-overlapping, as the reverse-order replacement loop requires.
+func expandExemptJSONMatches(re *regexp.Regexp, text string, locs [][]int) [][]int {
+	out := make([][]int, 0, len(locs))
+	for _, loc := range locs {
+		if !isExemptJSONKey(text[loc[0]:loc[1]]) {
+			out = append(out, loc)
+			continue
+		}
+		// The value is whichever capture group matched (double- or
+		// single-quoted); rescan just that span.
+		start, end := -1, -1
+		for g := len(loc)/2 - 1; g >= 1; g-- {
+			if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
+				start, end = loc[g*2], loc[g*2+1]
+				break
+			}
+		}
+		if start < 0 {
+			continue
+		}
+		nested := re.FindAllStringSubmatchIndex(text[start:end], -1)
+		for _, n := range nested {
+			for k := range n {
+				if n[k] >= 0 {
+					n[k] += start
+				}
+			}
+		}
+		out = append(out, expandExemptJSONMatches(re, text, nested)...)
+	}
+	return out
 }
 
 func mask(value string) string {

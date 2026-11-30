@@ -103,6 +103,26 @@ func TestSecretRedactor_AuthKeysStillMasked(t *testing.T) {
 	}
 }
 
+// TestSecretRedactor_AuthorValueNestedCredential guards against an exempt
+// author match consuming a credential pair nested inside its value.
+func TestSecretRedactor_AuthorValueNestedCredential(t *testing.T) {
+	const value = "fakefakefakefake"
+	r := NewSecretRedactor()
+	for _, input := range []string{
+		`{"author":"'password': '` + value + `'"}`,
+		`{'author': '"password": "` + value + `"'}`,
+		`{"author":"'author': '/root/x', 'password': '` + value + `'"}`,
+		`{"author":"/root/correctness","note":"'token': '` + value + `'"}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			res := r.Scan(input)
+			assert.False(t, res.Safe)
+			assert.True(t, hasFinding(res, "json_field"), "want json_field finding, got %+v", res.Findings)
+			assert.NotContains(t, res.Sanitized, value)
+		})
+	}
+}
+
 func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
 	assert.False(t, isExemptJSONKey(""))
 	assert.False(t, isExemptJSONKey(`"author`))
