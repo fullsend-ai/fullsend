@@ -185,7 +185,7 @@ func openCodeEffortFor(effort string) (string, bool) {
 // single `sh -c` string, not an argv array. With hooks enabled
 // (params.HooksSettingsPath != ""), the command verifies the adapter's
 // SHA-256 before reading .env and fails closed.
-func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv openCodeTrustedEnv) string {
+func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv openCodeTrustedEnv) (string, error) {
 	r := OpenCodeRuntime{}
 	envFile := sandbox.SandboxWorkspace + "/.env"
 	hooksEnabled := params.HooksSettingsPath != "" || trustedEnv.Hooks != nil
@@ -247,11 +247,15 @@ func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv open
 	if hooksEnabled {
 		// Re-verify the adapter and export its runner-held hook environment
 		// only after untrusted environment handling.
+		hookEnv, err := openCodeHookEnvExport(trustedEnv.Hooks)
+		if err != nil {
+			return "", err
+		}
 		prelude = append(prelude,
 			"&& "+openCodeHookFunctionsUnset,
 			"&& "+openCodeHookGuard(trustedEnv.Hooks),
 			"&& \"$"+openCodeRmVar+"\" -f -- "+shellQuote(sandbox.SandboxWorkspace+"/"+openCodeHookActivationFile),
-			"&& "+openCodeHookEnvExport(trustedEnv.Hooks),
+			"&& "+hookEnv,
 		)
 	}
 
@@ -303,7 +307,7 @@ func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv open
 	if hooksEnabled && trustedEnv.Hooks != nil {
 		activation = trustedEnv.Hooks.Activation
 	}
-	return strings.Join(prelude, " ") + " && " + openCodeExitPipeline(invocation, rcFile, sandboxTranscript, activation)
+	return strings.Join(prelude, " ") + " && " + openCodeExitPipeline(invocation, rcFile, sandboxTranscript, activation), nil
 }
 
 func openCodeExitPipeline(invocation []string, rcFile, transcript string, activation *openCodeHookActivation) string {
@@ -503,6 +507,10 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 	hooks := *trustedEnv.Hooks
 	hooks.Activation = newOpenCodeHookActivation()
 	trustedEnv.Hooks = &hooks
+	cmd, err := buildOpenCodeRunCommand(params, agentName, trustedEnv)
+	if err != nil {
+		return -1, fmt.Errorf("opencode run: %w", err)
+	}
 	if trustedEnv.AgentDefinition != "" {
 		if err := r.restoreOpenCodeAgent(params.SandboxName, agentName, trustedEnv); err != nil {
 			return -1, fmt.Errorf("opencode run: %w", err)
@@ -513,8 +521,6 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 			return -1, fmt.Errorf("opencode run: uploading retry prompt: %w", err)
 		}
 	}
-	cmd := buildOpenCodeRunCommand(params, agentName, trustedEnv)
-
 	agentStderr, endAgentStderr := openAgentStderr(params, printer)
 	defer endAgentStderr()
 	fallback := &openCodeFallbackWatcher{w: agentStderr}

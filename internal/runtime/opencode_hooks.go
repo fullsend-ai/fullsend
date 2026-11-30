@@ -64,7 +64,7 @@ func openCodeHookPolicy(dir, workspace string, def *piAgentDef, rules []openCode
 		Dir: dir, Workspace: workspace, Env: map[string]string{},
 		Groups: []security.HookGroup{}, Digests: map[string]string{},
 		Tools: def.Tools, BashAllowlist: def.BashAllowlist,
-		BashBuiltins: openCodeBashBuiltins, BashSafeBuiltins: openCodeBashSafeBuiltins,
+		BashBuiltins: openCodeBashBuiltins(), BashSafeBuiltins: openCodeBashSafeBuiltins(),
 		Permission: intersectPermissionRecord(record, rules),
 	}
 }
@@ -124,6 +124,9 @@ func (r OpenCodeRuntime) installOpenCodeHooks(input BootstrapInput, def *piAgent
 		return nil, fmt.Errorf("reading OpenCode command HOME: %v (exit %d): %s", err, code, sanitizeOutput(stderr))
 	}
 	cfg.ShellHome = strings.TrimSpace(stdout)
+	if _, err := openCodeHookConfigJSON(cfg); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -141,9 +144,12 @@ func readOpenCodeTraceID(sandboxName string) (string, error) {
 	return strings.TrimSpace(stdout), nil
 }
 
-func openCodeHookConfigJSON(cfg *openCodeHookConfig) string {
-	data, _ := json.Marshal(cfg)
-	return string(data)
+func openCodeHookConfigJSON(cfg *openCodeHookConfig) (string, error) {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("serializing OpenCode hook configuration: %w", err)
+	}
+	return string(data), nil
 }
 
 func openCodeHookGuard(cfg *openCodeHookConfig) string {
@@ -196,8 +202,12 @@ func openCodeApplyBashPatterns(permission map[string]any, allowlist []string, ru
 	}
 }
 
-func openCodeHookEnvExport(cfg *openCodeHookConfig) string {
-	return "export " + openCodeHookConfigEnv + "=" + shellQuote(openCodeHookConfigJSON(cfg))
+func openCodeHookEnvExport(cfg *openCodeHookConfig) (string, error) {
+	data, err := openCodeHookConfigJSON(cfg)
+	if err != nil {
+		return "", err
+	}
+	return "export " + openCodeHookConfigEnv + "=" + shellQuote(data), nil
 }
 
 // openCodeHookInterpreterConfigured reports whether Bootstrap recorded an

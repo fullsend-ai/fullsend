@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/security"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,9 +36,68 @@ func TestOpenCodeHookAdapter(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, node, "--test", "opencode_plugin/fullsend-hooks.test.mjs")
 	policy := openCodeHookPolicy("", "", &piAgentDef{}, nil)
-	cmd.Env = append(os.Environ(), "FULLSEND_TEST_ADAPTER="+adapter, "FULLSEND_TEST_PYTHON="+python, "FULLSEND_TEST_BASH="+bash, "FULLSEND_TEST_BASH_POLICY="+openCodeHookConfigJSON(policy))
+	policyJSON, err := openCodeHookConfigJSON(policy)
+	require.NoError(t, err)
+	cmd.Env = append(os.Environ(), "FULLSEND_TEST_ADAPTER="+adapter, "FULLSEND_TEST_PYTHON="+python, "FULLSEND_TEST_BASH="+bash, "FULLSEND_TEST_BASH_POLICY="+policyJSON)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
+}
+
+func TestOpenCodeHookSerializationFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value any
+	}{
+		{name: "unsupported permission value", value: make(chan string)},
+		{name: "invalid raw JSON", value: json.RawMessage(`{"*":`)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := openCodeHookPolicy("/hooks", "/workspace", &piAgentDef{}, nil)
+			policy.Permission["bash"] = tt.value
+			trusted := openCodeTrustedEnv{Hooks: policy}
+			for _, stage := range []struct {
+				name string
+				run  func() (string, error)
+			}{
+				{name: "JSON", run: func() (string, error) { return openCodeHookConfigJSON(policy) }},
+				{name: "environment", run: func() (string, error) { return openCodeHookEnvExport(policy) }},
+				{name: "command", run: func() (string, error) {
+					return buildOpenCodeRunCommand(RunParams{RepoDir: "/repo"}, "triage", trusted)
+				}},
+			} {
+				t.Run(stage.name, func(t *testing.T) {
+					output, err := stage.run()
+					require.ErrorContains(t, err, "serializing OpenCode hook configuration")
+					assert.Empty(t, output, "serialization failure must not return a partial launch command or export")
+					if _, ok := tt.value.(json.RawMessage); ok {
+						var marshalErr *json.MarshalerError
+						require.ErrorAs(t, err, &marshalErr)
+					} else {
+						var unsupportedErr *json.UnsupportedTypeError
+						require.ErrorAs(t, err, &unsupportedErr)
+					}
+				})
+			}
+
+			work := t.TempDir()
+			logPath := filepath.Join(work, "calls.log")
+			fakeOpenshellOpenCode(t, logPath, filepath.Join(work, "store"))
+			require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+			// Include an agent definition and retry prompt so rejection must
+			// precede both debug-agent verification and stream execution.
+			trusted.AgentPath = OpenCodeRuntime{}.openCodeAgentPath("triage")
+			trusted.AgentDefinition = "---\n{}\n---\nbody\n"
+			recordOpenCodeTrustedEnv("sb", trusted)
+			exitCode, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{
+				SandboxName: "sb", AgentBaseName: "triage", RepoDir: "/repo", Prompt: "retry",
+			}, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
+			require.ErrorContains(t, err, "opencode run: serializing OpenCode hook configuration")
+			assert.Equal(t, -1, exitCode)
+			calls, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			assert.Empty(t, string(calls), "invalid policy must prevent all sandbox calls, including ExecStreamReader")
+		})
+	}
 }
 
 func TestOpenCodeBashBuiltinInventory(t *testing.T) {
@@ -51,14 +111,44 @@ func TestOpenCodeBashBuiltinInventory(t *testing.T) {
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	out, err := cmd.Output()
 	require.NoError(t, err)
+	builtins, safeBuiltins := openCodeBashBuiltins(), openCodeBashSafeBuiltins()
 	for _, name := range strings.Fields(string(out)) {
-		assert.Contains(t, openCodeBashBuiltins, name, "update the shared inventory for this Bash version")
+		assert.Contains(t, builtins, name, "update the shared inventory for this Bash version")
 	}
-	for _, name := range openCodeBashSafeBuiltins {
-		assert.True(t, slices.Contains(openCodeBashBuiltins, name), "safe exceptions must name known builtins")
+	for _, name := range safeBuiltins {
+		assert.True(t, slices.Contains(builtins, name), "safe exceptions must name known builtins")
 	}
-	assert.Equal(t, []string{"cd", "echo", "false", "printf", "pwd", "true"}, openCodeBashSafeBuiltins,
+	assert.Equal(t, []string{"cd", "echo", "false", "printf", "pwd", "true"}, safeBuiltins,
 		"new builtin exceptions need review of their options and shell-state effects")
+}
+
+func TestOpenCodeBashInventoriesAreIndependent(t *testing.T) {
+	for _, source := range []string{"inventory", "hook policy"} {
+		t.Run(source, func(t *testing.T) {
+			wantBuiltins := slices.Clone(openCodeBashBuiltins())
+			wantSafeBuiltins := []string{"cd", "echo", "false", "printf", "pwd", "true"}
+			original := openCodeHookPolicy("/hooks", "/workspace", &piAgentDef{}, nil)
+			builtins, safeBuiltins := openCodeBashBuiltins(), openCodeBashSafeBuiltins()
+			if source == "hook policy" {
+				policy := openCodeHookPolicy("/hooks", "/workspace", &piAgentDef{}, nil)
+				builtins, safeBuiltins = policy.BashBuiltins, policy.BashSafeBuiltins
+			}
+			for i := range builtins {
+				builtins[i] = "gh"
+			}
+			for i := range safeBuiltins {
+				safeBuiltins[i] = "eval"
+			}
+
+			assert.Equal(t, wantBuiltins, openCodeBashBuiltins())
+			assert.Equal(t, wantSafeBuiltins, openCodeBashSafeBuiltins(), "mutation must not admit eval to the default builtin allowlist")
+			assert.Equal(t, wantBuiltins, original.BashBuiltins)
+			assert.Equal(t, wantSafeBuiltins, original.BashSafeBuiltins)
+			next := openCodeHookPolicy("/hooks", "/workspace", &piAgentDef{}, nil)
+			assert.Equal(t, wantBuiltins, next.BashBuiltins)
+			assert.Equal(t, wantSafeBuiltins, next.BashSafeBuiltins)
+		})
+	}
 }
 
 func TestOpenCodeApplyBashPatternsPreservesTrustedPatterns(t *testing.T) {
@@ -122,8 +212,10 @@ func TestOpenCodeBootstrapHookPlan(t *testing.T) {
 		assert.Equal(t, codexAssetSHA256(content), env.Hooks.Digests[name])
 		assert.Equal(t, content, storedUpload(t, store, env.Hooks.Dir+"/"+name))
 	}
-	assert.Contains(t, openCodeHookEnvExport(env.Hooks), "FULLSEND_CANARY_TOKEN")
-	assert.Contains(t, openCodeHookEnvExport(env.Hooks), `"FULLSEND_TRACE_ID":"trace-id"`)
+	hookEnv, err := openCodeHookEnvExport(env.Hooks)
+	require.NoError(t, err)
+	assert.Contains(t, hookEnv, "FULLSEND_CANARY_TOKEN")
+	assert.Contains(t, hookEnv, `"FULLSEND_TRACE_ID":"trace-id"`)
 }
 
 func TestReadOpenCodeTraceID(t *testing.T) {
