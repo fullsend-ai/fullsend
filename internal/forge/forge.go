@@ -1919,10 +1919,14 @@ type GitHubExtensions interface {
 	// GitHub documents for github.com — on GitHub Enterprise Server the
 	// ID format follows the server — so on github.com long-lived issues
 	// and pull requests report the same ID from this
-	// lookup as newly created ones. REST and webhook node_id payloads
-	// still return the legacy format on older objects, and which
-	// canonical format every producer can emit is not settled (see the
-	// normalized-entity spec, docs/normative/normalized-entity/v1/README.md).
+	// lookup as newly created ones. REST honours the header too (observed
+	// on github.com, not documented), so a REST producer can request the
+	// new format by sending it; without the header a REST response on an
+	// older object still returns the legacy format, and webhook payloads,
+	// which cannot carry a request header, are fixed to whatever format
+	// GitHub sends. Which canonical format every producer can emit is not
+	// settled (see the normalized-entity spec,
+	// docs/normative/normalized-entity/v1/README.md).
 	// Returns forge.ErrNotFound when no such issue or pull request exists.
 	GetIssueOrPullRequestNodeID(ctx context.Context, owner, repo string, number int) (typename, nodeID string, err error)
 

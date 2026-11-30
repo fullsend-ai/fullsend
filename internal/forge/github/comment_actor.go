@@ -21,8 +21,11 @@ const maxCommentActorResponseBytes = 1 << 20
 // which GitHub documents for github.com — on GitHub Enterprise Server the
 // ID format follows the server — so on github.com long-lived issues and
 // pull requests report the same ID from this lookup as newly created ones.
-// REST and webhook node_id payloads still return
-// the legacy format on older objects, and which canonical format every
+// REST honours the header too (observed on github.com, not documented), so
+// a REST producer can request the new format by sending it; without the
+// header a REST response on an older object still returns the legacy
+// format, and webhook payloads, which cannot carry a request header, are
+// fixed to whatever format GitHub sends. Which canonical format every
 // producer can emit is not settled (see the normalized-entity spec,
 // docs/normative/normalized-entity/v1/README.md).
 func (c *LiveClient) GetIssueOrPullRequestNodeID(ctx context.Context, owner, repo string, number int) (string, string, error) {
@@ -59,13 +62,15 @@ type graphqlActor struct {
 // entity IDs this package produces are in that format for long-lived and
 // newly created entities alike on github.com. GitHub documents the header
 // for github.com only, and on GitHub Enterprise Server the ID format
-// follows the server. REST and webhook node_id payloads still return the
-// legacy format on older objects, so a producer reading IDs from those
-// emits the legacy format, and which canonical format every producer can
-// emit is not settled (see the normalized-entity spec,
-// docs/normative/normalized-entity/v1/README.md). node() accepts either
-// input format, so a caller holding a legacy-format comment node ID still
-// resolves.
+// follows the server. REST honours the header too (observed on github.com,
+// not documented), so a REST producer can request the new format by
+// sending it; without the header a REST response on an older object still
+// returns the legacy format, and webhook payloads, which cannot carry a
+// request header, are fixed to whatever format GitHub sends. Which
+// canonical format every producer can emit is not settled (see the
+// normalized-entity spec, docs/normative/normalized-entity/v1/README.md).
+// node() accepts either input format, so a caller holding a legacy-format
+// comment node ID still resolves.
 const nextGlobalIDHeader = "X-Github-Next-Global-ID"
 
 // GetCommentActor reads a comment's current-revision actor and the issue
