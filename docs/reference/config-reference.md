@@ -1290,7 +1290,10 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   `entity_sources` entry fails validation, even when they are set in
   different layers. Move the `tracker` settings to provider-named connections
   and sources in every layer, or remove the entity configuration. Connections
-  of kind `vault` can stay alongside `tracker`.
+  of kind `vault` can stay alongside `tracker`, but a non-entity connection
+  must not share the name of the translated provider connection (`jira`,
+  `github`, or `gitlab` for the configured provider). Rename any existing
+  connection that does.
 - Translation adds no agent bindings and does not change event-only
   behavior.
 - The effective configuration view (`EffectiveYAML`) shows the translated
