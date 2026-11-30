@@ -718,7 +718,21 @@ authorized fact that could affect the result; otherwise fullsend expands the
 query or leaves the dependent result unknown. A provider aggregate may replace
 individual reads only if it preserves the actor-filtered meaning under the
 eligible CEL verdicts for the current check and proves the coverage needed for
-that result. Unanalyzable dynamic access requires a conservative broader plan
+that result. The forge-native approval gate
+(`entity.change_proposal.approval.gate` in
+[Normalized entity v1](../../normalized-entity/v1/README.md#reviewers-and-current-approvals))
+is not such an aggregate: it is the forge's evaluation of its configured
+review policy for the current proposal revision, and the forge decides which
+reviews count. A reviewer whose review the forge accepts under that policy
+can change the gate; that is the policy the repository configured. Fullsend
+keeps a known gate in each harness's authorized CEL view without
+recomputing it from admitted actors, provided the gate and its policy
+evidence are bound to the current proposal revision. The gate is not a
+fullsend trust verdict, does not satisfy `human_min_role`, and does not mean
+overall mergeability. A harness that needs a fullsend role condition MUST
+express it separately over admitted `current_approvals` or `reviewers`,
+subject to their coverage; their actor admission is unchanged.
+Unanalyzable dynamic access requires a conservative broader plan
 or a fail-closed unresolved outcome.
 Cached fields or history may satisfy a planned read only after their source
 revision and query coverage are validated for the current check. Accepted

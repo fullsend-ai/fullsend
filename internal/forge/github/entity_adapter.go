@@ -41,6 +41,11 @@ const entityLimitCursor = "fullsend:result-cap"
 // its head commit), which is the source revision. Acquire rejects evidence
 // read at different revisions.
 //
+// A pull request's approval gate is read only for
+// [entityacquire.NeedApprovalGate]: ReadBase then reads the base branch's
+// classic protection and ruleset rules, and confirms GitHub's review decision
+// at the base read's revision (see [EntityAdapter.approvalGate]).
+//
 // The adapter never applies a narrowing filter, so every page it returns is
 // unfiltered. It reads labels, assignees, reactions, label applications,
 // comments (with a pull request's review-thread comments), an issue's threads
@@ -335,7 +340,255 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 	a.sourceID, a.kind = g.ID, kind
 	a.text = want(entityacquire.NeedText)
 	a.revision = entityRevision(kind, g.UpdatedAt, g.HeadRefOid)
-	return &entityacquire.Base{Entity: e, Revision: a.revision}, nil
+	base := &entityacquire.Base{Entity: e, Revision: a.revision}
+	if cp := e.ChangeProposal.Ptr(); cp != nil && want(entityacquire.NeedApprovalGate) {
+		gate, inconsistent := a.approvalGate(ctx, g.BaseRefName)
+		cp.Approval = normentity.Known(normentity.Approval{Gate: gate})
+		base.Inconsistent = inconsistent
+	}
+	return base, nil
+}
+
+// entityApprovalQuery reads a pull request's review decision and the review
+// settings of the classic branch protection rule that applies to its base
+// branch. Ref.refUpdateRule is readable without administration access,
+// unlike Ref.branchProtectionRule.
+const entityApprovalQuery = `query($owner: String!, $name: String!, $number: Int!) {
+	repository(owner: $owner, name: $name) {
+		pullRequest(number: $number) {
+			id
+			updatedAt
+			headRefOid
+			reviewDecision
+			baseRef { name refUpdateRule { requiredApprovingReviewCount requiresCodeOwnerReviews } }
+		}
+	}
+}`
+
+// gqlRefUpdateRule is the review part of the classic branch protection rule
+// that applies to a ref.
+type gqlRefUpdateRule struct {
+	RequiredApprovingReviewCount *int `json:"requiredApprovingReviewCount"`
+	RequiresCodeOwnerReviews     bool `json:"requiresCodeOwnerReviews"`
+}
+
+// branchRule is one active rule returned by GitHub's rules-for-a-branch
+// endpoint, which merges every repository and organization ruleset that
+// applies to the branch.
+type branchRule struct {
+	Type       string                     `json:"type"`
+	Parameters map[string]json.RawMessage `json:"parameters"`
+}
+
+// entityBranchRulePages bounds the pages of branch rules read for one gate.
+const entityBranchRulePages = 10
+
+// approvalGate resolves the pull request's forge-native approval gate for
+// base branch baseRef: whether GitHub's effective review requirements for
+// this revision are not required, satisfied, or unsatisfied. GitHub applies
+// its configured policy and decides which reviews count; the gate is not a
+// fullsend trust verdict and does not mean overall mergeability.
+//
+// The branch rules are read first, then the review decision, which must be
+// read at the base read's revision: the rules were read between two reads of
+// the same revision. A changed revision makes the base read inconsistent,
+// returned as the reason. Any other read failure, or a rule the adapter does
+// not understand, leaves the gate unknown; not_required is never inferred
+// from the review decision alone.
+func (a *EntityAdapter) approvalGate(ctx context.Context, baseRef string) (normentity.Field[normentity.ApprovalGate], string) {
+	failed := normentity.Unknown[normentity.ApprovalGate](normentity.ReasonFailed)
+	if a.revision == "" || baseRef == "" {
+		return failed, ""
+	}
+	classic, err := a.classicProtection(ctx, baseRef)
+	if err != nil {
+		return failed, ""
+	}
+	rules, err := a.branchRules(ctx, baseRef)
+	if err != nil {
+		return failed, ""
+	}
+	var out struct {
+		Data struct {
+			Repository *struct {
+				PullRequest *struct {
+					ID             string  `json:"id"`
+					UpdatedAt      string  `json:"updatedAt"`
+					HeadRefOid     string  `json:"headRefOid"`
+					ReviewDecision *string `json:"reviewDecision"`
+					BaseRef        *struct {
+						Name          string            `json:"name"`
+						RefUpdateRule *gqlRefUpdateRule `json:"refUpdateRule"`
+					} `json:"baseRef"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	err = a.query(ctx, entityApprovalQuery, map[string]any{"owner": a.owner, "name": a.repo, "number": a.number}, &out)
+	if err != nil || out.Data.Repository == nil || out.Data.Repository.PullRequest == nil {
+		return failed, ""
+	}
+	pr := out.Data.Repository.PullRequest
+	if pr.ID != a.sourceID || pr.BaseRef == nil {
+		return failed, ""
+	}
+	if rev := entityRevision(normentity.KindChangeProposal, pr.UpdatedAt, pr.HeadRefOid); rev != a.revision {
+		return normentity.Unknown[normentity.ApprovalGate](normentity.ReasonConsistencyUnknown),
+			fmt.Sprintf("source revision changed from %q to %q while reading the approval gate", a.revision, rev)
+	}
+	if pr.BaseRef.Name != baseRef {
+		return normentity.Unknown[normentity.ApprovalGate](normentity.ReasonConsistencyUnknown), ""
+	}
+	return resolveApprovalGate(classic, pr.BaseRef.RefUpdateRule, rules, pr.ReviewDecision), ""
+}
+
+// classicProtection reports whether classic branch protection is enabled on
+// branch. The branch's protected flag is also set by rulesets, so the
+// protection summary's enabled flag is used.
+func (a *EntityAdapter) classicProtection(ctx context.Context, branch string) (bool, error) {
+	resp, err := a.c.get(ctx, fmt.Sprintf("/repos/%s/%s/branches/%s", url.PathEscape(a.owner), url.PathEscape(a.repo), escapePathSegments(branch)))
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	var b struct {
+		Name       string `json:"name"`
+		Protection *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"protection"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&b); err != nil {
+		return false, fmt.Errorf("decode branch: %w", err)
+	}
+	if b.Name != branch || b.Protection == nil || b.Protection.Enabled == nil {
+		return false, fmt.Errorf("branch %q without a protection summary", branch)
+	}
+	return *b.Protection.Enabled, nil
+}
+
+// branchRules reads every active ruleset rule that applies to branch.
+func (a *EntityAdapter) branchRules(ctx context.Context, branch string) ([]branchRule, error) {
+	var rules []branchRule
+	for page := 1; page <= entityBranchRulePages; page++ {
+		resp, err := a.c.get(ctx, fmt.Sprintf("/repos/%s/%s/rules/branches/%s?per_page=%d&page=%d",
+			url.PathEscape(a.owner), url.PathEscape(a.repo), escapePathSegments(branch), entityPageSize, page))
+		if err != nil {
+			return nil, err
+		}
+		var batch []branchRule
+		err = json.NewDecoder(resp.Body).Decode(&batch)
+		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("decode branch rules: %w", err)
+		}
+		rules = append(rules, batch...)
+		if len(batch) < entityPageSize {
+			return rules, nil
+		}
+	}
+	return nil, fmt.Errorf("branch %q has more than %d pages of rules", branch, entityBranchRulePages)
+}
+
+// resolveApprovalGate maps the base branch's approval rules and GitHub's
+// review decision to the gate. The rules establish whether any mandatory
+// approval rule may apply; GitHub's review decision, which applies those
+// rules to this proposal, then gives the result. Evidence that disagrees, or
+// a rule whose effect on approvals is not understood, leaves the gate
+// unknown.
+func resolveApprovalGate(classic bool, rule *gqlRefUpdateRule, rules []branchRule, decision *string) normentity.Field[normentity.ApprovalGate] {
+	unknown := normentity.Unknown[normentity.ApprovalGate]
+	required := false
+	switch {
+	case classic && rule == nil:
+		// Classic protection applies, but its review settings are unreadable.
+		return unknown(normentity.ReasonFailed)
+	case !classic && rule != nil:
+		return unknown(normentity.ReasonConsistencyUnknown)
+	case rule != nil:
+		required = (rule.RequiredApprovingReviewCount != nil && *rule.RequiredApprovingReviewCount > 0) || rule.RequiresCodeOwnerReviews
+	}
+	for _, r := range rules {
+		req, ok := ruleRequiresApproval(r)
+		if !ok {
+			return unknown(normentity.ReasonUnsupported)
+		}
+		required = required || req
+	}
+	d := ""
+	if decision != nil {
+		d = *decision
+	}
+	switch {
+	case !required && d == "":
+		return normentity.Known(normentity.GateNotRequired)
+	case !required:
+		// GitHub applies a review requirement the readable rules do not show.
+		return unknown(normentity.ReasonConsistencyUnknown)
+	case d == "APPROVED":
+		return normentity.Known(normentity.GateSatisfied)
+	case d == "REVIEW_REQUIRED", d == "CHANGES_REQUESTED":
+		return normentity.Known(normentity.GateUnsatisfied)
+	case d == "":
+		// A rule may require approval (a code owner rule, say), but GitHub
+		// applies no requirement to this proposal; that cannot be told from
+		// a requirement the adapter does not see.
+		return unknown(normentity.ReasonConsistencyUnknown)
+	}
+	return unknown(normentity.ReasonUnsupported)
+}
+
+// nonApprovalRuleTypes are ruleset rule types that never make an approval
+// mandatory.
+var nonApprovalRuleTypes = map[string]bool{
+	"creation": true, "update": true, "deletion": true, "required_linear_history": true,
+	"merge_queue": true, "required_deployments": true, "required_signatures": true,
+	"required_status_checks": true, "non_fast_forward": true,
+	"commit_message_pattern": true, "commit_author_email_pattern": true,
+	"committer_email_pattern": true, "branch_name_pattern": true, "tag_name_pattern": true,
+	"file_path_restriction": true, "max_file_path_length": true,
+	"file_extension_restriction": true, "max_file_size": true, "workflows": true,
+	"code_scanning": true, "copilot_code_review": true,
+}
+
+// ruleRequiresApproval reports whether a ruleset rule may make an approval
+// mandatory. ok is false for a rule type or pull_request parameter the
+// adapter does not understand, which may impose one.
+func ruleRequiresApproval(r branchRule) (required, ok bool) {
+	if nonApprovalRuleTypes[r.Type] {
+		return false, true
+	}
+	if r.Type != "pull_request" {
+		return false, false
+	}
+	for k, v := range r.Parameters {
+		switch k {
+		case "dismiss_stale_reviews_on_push", "required_review_thread_resolution",
+			"allowed_merge_methods", "dismissal_restriction", "automatic_copilot_code_review_enabled":
+			// These settings do not make an approval mandatory.
+		case "required_approving_review_count":
+			var n int
+			if json.Unmarshal(v, &n) != nil || n < 0 {
+				return false, false
+			}
+			required = required || n > 0
+		case "require_code_owner_review", "require_last_push_approval",
+			"require_extra_approval_for_unattributed_changes":
+			var b bool
+			if json.Unmarshal(v, &b) != nil {
+				return false, false
+			}
+			required = required || b
+		case "required_reviewers":
+			var reviewers []json.RawMessage
+			if json.Unmarshal(v, &reviewers) != nil {
+				return false, false
+			}
+			required = required || len(reviewers) > 0
+		default:
+			return false, false
+		}
+	}
+	return required, true
 }
 
 // entityCollection describes how one collection is read.
@@ -1389,8 +1642,9 @@ func entityChangeProposal(g *gqlEntityBase) normentity.Field[normentity.ChangePr
 		HeadSHA:        normentity.Known(g.HeadRefOid),
 		IsFork:         normentity.Known(g.IsCrossRepository),
 		Draft:          normentity.Known(g.IsDraft),
-		// The approval gate needs review decisions and branch rules.
-		Approval: normentity.Unknown[normentity.Approval](normentity.ReasonUnsupported),
+		// The approval gate needs review decisions and branch rules, which
+		// ReadBase reads only for NeedApprovalGate.
+		Approval: normentity.Unknown[normentity.Approval](normentity.ReasonNotLoaded),
 	}
 	if g.HeadRepository != nil {
 		cp.HeadRepository = normentity.Known(strings.ToLower(g.HeadRepository.NameWithOwner))

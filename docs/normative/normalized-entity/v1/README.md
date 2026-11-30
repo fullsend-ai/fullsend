@@ -424,20 +424,34 @@ partial list can prove existence without proving the total count. There is no
 separate `has_current_approval` field: CEL can test the approval list with
 ordinary `exists`, subject to its coverage. A known `approval.gate` is scoped
 to the current proposal revision and applicable target-branch rules. It may
-remain unknown while the lists are known, or vice versa. `not_required` means
-no mandatory approval rule; an optional approval can still be present.
-`satisfied` means the approval requirement is met after the selected harness's
-actor admission. Raw forge approval summaries may support conservative
-`unsatisfied` or `not_required` results, but cannot turn an unauthorized
-approval into a positive CEL signal under Authorization Contract v2. If the
-producer cannot establish the current head, rule state, or relevant actor
-admission, the dependent field or collection coverage remains unknown.
+remain unknown while the lists are known, or vice versa. The gate is the
+forge-native approval-policy result: the forge evaluates its effective review
+requirements for this proposal revision and decides which reviews count.
+`not_required` means no mandatory approval rule applies; an optional approval
+can still be present. `satisfied` means the forge reports the applicable
+approval requirement met; `unsatisfied` means it reports it unmet. The gate is
+independent of the selected harness's `human_min_role`: it is neither a
+fullsend trust verdict nor overall mergeability, and Authorization Contract v2
+keeps it in each harness's CEL view without recomputing it from admitted
+actors. A harness that needs a fullsend role condition tests the admitted
+`current_approvals` or `reviewers`, subject to their coverage. A producer
+never infers `not_required` from a review summary alone; it must establish
+that no mandatory approval rule applies. If the producer cannot establish the
+current head, the applicable rules, or the forge's result, or does not
+recognize a rule that may require approval, the gate remains unknown.
 
 GitHub maps current requests and latest per-user review standing into
 `reviewers`; team requests remain team subjects. It derives
 `current_approvals` from current, nondismissed approving reviews, checking
 revision and policy validity rather than treating every historical approval
-as current. GitLab maps its MR
+as current. It maps the gate from the pull request's review decision and the
+base branch's classic branch protection and active ruleset approval
+requirements, read at the same proposal revision: no approval rule maps to
+`not_required`, and an approval rule maps the review decision to `satisfied`
+or `unsatisfied`. Classic protection whose review settings are unreadable
+with the producer's existing permissions, an unrecognized rule, or a review
+decision that disagrees with the rules leaves the gate unknown. GitLab maps
+its MR
 [`/reviewers`](https://docs.gitlab.com/api/merge_requests/#retrieve-merge-request-reviewers)
 response and
 [`/approvals`](https://docs.gitlab.com/api/merge_request_approvals/#retrieve-approval-state-for-a-merge-request)
@@ -786,7 +800,7 @@ snapshot fetches separate model-facing context.
 | `reactions` | Entity-level issue or pull-request reactions; the current login-only adapter requires immutable actor enrichment |
 | `reviews` | Submitted pull-request reviews; pending reviews are not actions |
 | `reviewers` | Current `reviewRequests` plus latest per-user submitted review standing; a team request is a team subject |
-| `current_approvals`, `change_proposal.approval.gate` | Current valid approving reviews and current review decision plus applicable approval rules; unresolved rule or actor evidence leaves the gate unknown |
+| `current_approvals`, `change_proposal.approval.gate` | Current valid approving reviews; the gate from the current review decision plus applicable classic branch protection and ruleset approval rules, at the same head; unresolved or unrecognized rule evidence leaves the gate unknown |
 | `label_applications` | Most recent attributable `LabeledEvent` for each applied label |
 | `checks` | Current-head check runs, with status, conclusion, times, check-run output and annotations, and optional line views of logs |
 | `checks[].url`, `.run_attempt`, `.trigger_event` | Workflow-run URL, attempt and event only when the check can be source-bound to that run; otherwise null or unknown |

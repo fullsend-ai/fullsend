@@ -46,19 +46,50 @@ type fakeEntityGraphQL struct {
 	pageID string
 	// respond, when set, replaces the response to a request.
 	respond func(w http.ResponseWriter, req gqlRequest) bool
+	// approval is served as the pull request of an approval-gate query.
+	approval map[string]any
+	// rest serves REST reads by URL path: a JSON body, or a restStatus to
+	// fail with.
+	rest map[string]any
 
 	mu       sync.Mutex
 	requests []gqlRequest
+	// restReads records each REST read's path and query.
+	restReads []string
 }
 
+// restStatus is a fake REST response status without a body.
+type restStatus int
+
 func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	require.Equal(f.t, "/graphql", r.URL.Path)
+	if r.URL.Path != "/graphql" {
+		f.mu.Lock()
+		f.restReads = append(f.restReads, r.URL.RequestURI())
+		f.mu.Unlock()
+		require.Equal(f.t, http.MethodGet, r.Method)
+		body, ok := f.rest[r.URL.Path]
+		require.True(f.t, ok, "unexpected REST read: %s", r.URL.Path)
+		if status, isStatus := body.(restStatus); isStatus {
+			w.WriteHeader(int(status))
+			json.NewEncoder(w).Encode(map[string]any{"message": http.StatusText(int(status))})
+			return
+		}
+		json.NewEncoder(w).Encode(body)
+		return
+	}
 	var req gqlRequest
 	require.NoError(f.t, json.NewDecoder(r.Body).Decode(&req))
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
 	f.mu.Unlock()
 	if f.respond != nil && f.respond(w, req) {
+		return
+	}
+	if strings.Contains(req.Query, "reviewDecision") {
+		require.NotNil(f.t, f.approval, "unexpected approval-gate query")
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{
+			"pullRequest": f.approval,
+		}}})
 		return
 	}
 	if _, isBase := req.Variables["author"]; isBase {
@@ -194,7 +225,7 @@ func (f *fakeEntityGraphQL) pageQueries() []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, r := range f.requests {
-		if _, isBase := r.Variables["author"]; !isBase {
+		if _, isBase := r.Variables["author"]; !isBase && !strings.Contains(r.Query, "reviewDecision") {
 			out = append(out, r.Query)
 		}
 	}
@@ -374,7 +405,10 @@ func TestEntityAdapterReadBasePullRequest(t *testing.T) {
 	assert.Equal(t, ne.Known(entityHead), cp.HeadSHA)
 	assert.Equal(t, ne.Known(true), cp.IsFork)
 	assert.Equal(t, ne.Known(false), cp.Draft)
-	assert.Equal(t, ne.Unknown[ne.Approval](ne.ReasonUnsupported), cp.Approval)
+	assert.Equal(t, ne.Unknown[ne.Approval](ne.ReasonNotLoaded), cp.Approval, "the gate is read only when requested")
+	assert.Len(t, f.requests, 1)
+	assert.NotContains(t, f.requests[0].Query, "reviewDecision")
+	assert.Empty(t, f.restReads)
 }
 
 func TestEntityAdapterReadBaseOnlyRequestedGroups(t *testing.T) {
