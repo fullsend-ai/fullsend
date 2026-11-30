@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { childArgs, childTools } from "./fullsend-agent.js";
-import { initializeSelector, selectTools } from "./fullsend-tools.js";
+import { initializeSelector, selectTools, SELECTION_EXIT } from "./fullsend-tools.js";
 
 const native = (name = "inspect_record", path = "/vetted/inspect_record/index.js") => ({ name, exposure: "direct", sourceInfo: { path } });
 const manifest = (tools = ["inspect_record"]) => ({ strictTools: true, tools, nativeTools: ["inspect_record"], extensions: [{ path: "/vetted/inspect_record" }] });
@@ -18,6 +18,17 @@ test("missing, ambiguous and non-vetted registrations fail", () => {
     assert.throws(() => selectTools(manifest(), registry));
   }
   assert.throws(() => selectTools(manifest(), [{ ...native(), exposure: "hidden" }]), /hidden/);
+});
+test("session startup fails before activating a missing native tool", () => {
+  const handlers = {};
+  const pi = {
+    on: (name, fn) => { handlers[name] = fn; },
+    getAllTools: () => [native("unrelated")],
+    setActiveTools: () => assert.fail("activated tools with a missing selection"),
+  };
+  initializeSelector(pi, manifest(), { fatal: (message) => { throw new Error(message); } });
+  assert.throws(() => handlers.session_start(), /missing or ambiguous tool: inspect_record/);
+  assert.equal(handlers.tool_call({ toolName: "unrelated" }).block, true);
 });
 test("activation and hook enforcement share canonical names", () => {
   const handlers = {}; let active = [];
@@ -144,7 +155,7 @@ test("real Pi empty selections prevent all tool execution", { skip: !realPi }, a
 
 test("real Pi refuses a modified manifest before inference", { skip: !realPi }, async () => {
  const result = await actualSelection({ exercise: true, corruptManifest: true });
- assert.equal(result.code, 92, result.stderr);
+ assert.equal(result.code, SELECTION_EXIT, result.stderr);
  assert.doesNotMatch(result.stderr, /MODEL_START|EXECUTED=/);
 });
 

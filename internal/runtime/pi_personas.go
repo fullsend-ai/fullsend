@@ -459,9 +459,13 @@ func piChildSpecResolver(modelsTable map[string]string, modelFallbacks map[strin
 // the same rule so a persona that will not register never counts.
 func piPersonaTools(claudeTools []string) (filtered, unsupported []string) {
 	piTools, unsupported := piToolsFor(claudeTools)
+	// Persona dispatch intersects names before launch and cannot validate
+	// exact extension declarations that fall out of that intersection.
+	native := piNativeToolsFor(claudeTools)
+	unsupported = append(unsupported, native...)
 	filtered = make([]string, 0, len(piTools))
 	for _, t := range piTools {
-		if t != piAgentToolName && t != piAgentToolAlias {
+		if t != piAgentToolName && t != piAgentToolAlias && !hasTool(native, t) {
 			filtered = append(filtered, t)
 		}
 	}

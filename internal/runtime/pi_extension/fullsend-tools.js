@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
 
-export const SELECTION_EXIT = 92;
+export const SELECTION_EXIT = 99;
 
 function within(file, directory) {
   if (typeof file !== "string" || typeof directory !== "string") return false;

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,8 +24,8 @@ func TestPiExactNativeTools(t *testing.T) {
 	assert.Equal(t, []string{"native*", "bad,name", "bad/name"}, invalid)
 	assert.Equal(t, []string{"inspect_record"}, piNativeToolsFor([]string{"Bash", "Skill", "Agent", "inspect_record", "inspect_record", "native*"}))
 	child, unsupported := piPersonaTools([]string{"Read", "inspect_record"})
-	assert.Equal(t, []string{"read", "inspect_record"}, child)
-	assert.Empty(t, unsupported)
+	assert.Equal(t, []string{"read"}, child)
+	assert.Equal(t, []string{"inspect_record"}, unsupported)
 }
 
 func TestPiToolSelectorBootstrap(t *testing.T) {
@@ -89,7 +90,7 @@ if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
     cat\ *) f=$(printf '%s' "${last#cat }" | tr -d "'" | tr '/' '_'); cat '` + store + `'/"$f"; exit $? ;;
-    *"exit 92"*) echo 'fullsend: pi tool selector missing or modified' >&2; exit 92 ;;
+    *"exit 99"*) echo 'fullsend: pi tool selector missing or modified' >&2; exit 99 ;;
   esac
 fi
 exit 0
@@ -104,4 +105,25 @@ exit 0
 	assert.Equal(t, piToolSelectionExit, exit)
 	require.ErrorContains(t, err, "strict tool selection failed")
 	assert.NotContains(t, err.Error(), "Agent extension")
+
+	forgetPiManifestHash(t, "sb")
+	exit, err = PiRuntime{}.Run(context.Background(), RunParams{
+		SandboxName: "sb", RepoDir: "/r", Timeout: 30 * time.Second,
+	}, ui.New(os.Stderr), time.Now(), &RunMetrics{})
+	assert.Equal(t, -1, exit)
+	require.ErrorContains(t, err, "run Bootstrap in the same process")
+}
+
+func TestPiGatewayGuardWithExplicitTools(t *testing.T) {
+	params := piTestParams()
+	SetPiGatewayRun(params.SandboxName, &PiGatewayRun{})
+	t.Cleanup(func() { SetPiGatewayRun(params.SandboxName, nil) })
+	binDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte("#!/bin/sh\nexit 92\n"), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	result := (PiRuntime{}).piExecModel(context.Background(), params, &piManifest{Tools: []string{"read"}}, nil,
+		"manifest-digest", "gateway/test", time.Second, false, io.Discard, func(AgentEvent) {}, ui.New(io.Discard))
+	assert.Equal(t, piGatewayConfigTamperedExit, result.exitCode)
+	require.ErrorContains(t, result.guardErr, PiInferenceGatewayLocalConfigFile)
 }

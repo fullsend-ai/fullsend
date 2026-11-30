@@ -1244,6 +1244,9 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		return -1, err
 	}
 	manifestSum := piManifestHash(params.SandboxName)
+	if m.Tools != nil && manifestSum == "" {
+		return -1, fmt.Errorf("pi strict tool selection requires the manifest digest for sandbox %s; run Bootstrap in the same process before Run", params.SandboxName)
+	}
 
 	handler := params.OnEvent
 	if handler == nil {

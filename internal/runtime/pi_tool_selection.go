@@ -8,7 +8,7 @@ import (
 )
 
 const piToolSelectionExtensionFile = "fullsend-tools.js"
-const piToolSelectionExit = 92
+const piToolSelectionExit = 99
 
 //go:embed pi_extension/fullsend-tools.js
 var piToolSelectionExtensionJS []byte

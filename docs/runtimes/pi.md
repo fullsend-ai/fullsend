@@ -397,7 +397,19 @@ An explicit `tools: []` exposes no built-in or extension tools. An agent without
 `read`, which the runner adds when the harness includes skills or the agent
 selects `Skill`.
 
+Exact extension names in agent `tools:` are Pi-specific. Use a separate agent
+definition for runtimes that do not load the extension. Adding `Bash` to a
+shared declaration also grants the Pi agent access to its shell tool. Persona
+`tools:` supports mapped tools and MCP selectors. Exact extension names in
+persona declarations prevent registration. Setup fails if the repo config
+references that persona.
+
+An explicit agent tool list requires `Bootstrap` and `Run` in the same process
+so the selector can verify the manifest digest before inference.
+
 **Migration:** previously ignored unknown names now request exact native tools.
+Pi treats an unmapped exact name such as `WebFetch` as an extension request
+and checks the registry for a matching tool from a vetted extension.
 Remove stale Claude-only names such as `WebFetch` unless a vetted extension
 registers them. Correct typos and declare the extension that supplies each
 requested tool. Invalid native patterns now fail setup instead of being dropped.
@@ -449,8 +461,8 @@ nonempty parent and child selections without `mcp__` entries also get
 Selected resource names/patterns remain available. Pi otherwise retains these
 registrations, which can leave tools callable through codemode or deferred
 exposure even when inactive. Parents without `tools:` keep their defaults.
-Parents whose tools map to an empty list still use `--no-builtin-tools`, but
-cannot dispatch children: they have no `Agent` or `Task` tool.
+Parents whose tools map to an empty list use `--tools ''`, which filters out
+both built-in and extension tools, including `Agent` and `Task`.
 Direct-exposure MCP tools can reach the model through these tool lists.
 `codemode` and `deferred` tools need a separately reachable executor for nested
 calls. Fullsend uses `--no-extensions`, so pi's built-in MCP, codemode, and
