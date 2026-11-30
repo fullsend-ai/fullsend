@@ -433,9 +433,9 @@ func TestCodexIsRolloutFile(t *testing.T) {
 	}
 }
 
-// TestCodexRun_EmptyStreamIsAnError covers the interrupted-turn shape: codex
-// can exit 0 having emitted no terminal event, and a run with no completed
-// turn is a failure however the process exited.
+// TestCodexRun_EmptyStreamIsAnError covers a stream that ends before the turn
+// completes: codex can exit 0 when its event stream closes that way, and a run
+// with no completed turn is a failure however the process exited.
 func TestCodexRun_EmptyStreamIsAnError(t *testing.T) {
 	for name, body := range map[string]string{
 		"empty stream":     "",
