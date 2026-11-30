@@ -78,18 +78,21 @@ github.com that needs new-format node IDs sends the
 `X-Github-Next-Global-ID: 1` header on its GraphQL queries, so node IDs
 come back in the new global format on old and new entities alike; sending
 the header is the producer's choice, not a property of querying GraphQL —
-the snapshot's `EntityAdapter` producer does not send it. GitHub documents
-the header for github.com only, and on GitHub
-Enterprise Server the ID format follows the server, so a producer must take
-the entity ID and the comment IDs from the same API. GraphQL
-`node()` accepts either input format, so a legacy-format node ID still
-resolves. The header is GraphQL-only: REST and webhook `node_id` fields
-still return the legacy format on older objects, so a producer reading IDs
-from those payloads emits the legacy format. Entity IDs are compared as the
-recorded strings, so a legacy-format ID and a GraphQL-derived ID for the
-same entity do not match, and a comparison that cannot resolve both sides
-to one format must refuse rather than answer. Which canonical format every
-producer can emit is not settled, so an `EntityAdapter`-derived `entity.id`
+the snapshot's `EntityAdapter` producer does not send it. GitHub's
+migration guide documents the header's GraphQL behaviour for github.com
+only, and on GitHub Enterprise Server the ID format follows the server, so
+a producer must take the entity ID and the comment IDs from the same API.
+GraphQL `node()` accepts either input format, so a legacy-format node ID
+still resolves. REST honours the header too — observed on github.com, not
+documented — so a REST producer can join the new-format convention by
+sending it, and a REST response without it still returns the legacy format
+on older objects; only webhook payloads, which cannot carry a request
+header, are fixed to whatever format GitHub sends. Entity IDs are compared
+as the recorded strings, so a legacy-format ID and a GraphQL-derived ID for
+the same entity do not match, and a comparison that cannot resolve both
+sides to one format must refuse rather than answer. The unsettled gap is
+webhook-sourced IDs — every producer that makes API requests can send the
+header — so an `EntityAdapter`-derived `entity.id`
 is not yet guaranteed to match the new-format ID of a producer that sends
 the header for the same entity; that equivalence is provisional until the
 canonical format is settled. Including the system, host, and
