@@ -225,17 +225,25 @@ func TestAddJiraRunLabel_LookupError(t *testing.T) {
 // A malformed connections.jira.jira_agent_start_label loaded from YAML must
 // skip only the best-effort label write, never stop the run.
 func TestJiraStartLabel_MalformedFromYAMLSkipsOnlyLabel(t *testing.T) {
-	jc := lookupJiraConn(parseTestConfig(t, `connections:
+	cfg := parseTestConfig(t, `connections:
   jira:
     kind: jira
     base_url: https://acme.atlassian.net
     jira_agent_start_label: "bad label"
-`))
+`)
+
+	// runAgent resolves runner secrets before any Jira handling, and that
+	// step validates every connection. It must accept this YAML too.
+	vaultValues, err := resolveVaultRunnerSecrets(context.Background(), cfg, "github")
+	require.NoError(t, err)
+	assert.Nil(t, vaultValues)
+
+	jc := lookupJiraConn(cfg)
 	require.NoError(t, jc.err)
 
 	t.Setenv(jira.EmailEnvVar, "bot@example.com")
 	var gotCfg jira.ScopedConfig
-	_, err := resolveJiraRunEnv(context.Background(), "jira", jc, false, stubJiraGateway(&gotCfg))
+	_, err = resolveJiraRunEnv(context.Background(), "jira", jc, false, stubJiraGateway(&gotCfg))
 	require.NoError(t, err)
 
 	var out bytes.Buffer

@@ -810,11 +810,7 @@ func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityCo
 		// label skips only the best-effort label write and never fails
 		// runtime connection resolution. Explicit config validation
 		// (Validate) still rejects it.
-		vc := c
-		if kind == ConnectionKindJira {
-			vc.JiraAgentStartLabel = ""
-		}
-		if err := validateSecretConnection(name, vc); err != nil {
+		if err := validateSecretConnection(name, withoutJiraStartLabel(name, c)); err != nil {
 			return nil, err
 		}
 		ec.Connections[name] = ResolvedConnection{
