@@ -50,6 +50,32 @@ tracker:
   `allowed_targets.projects`. Any other project is refused before Jira is
   called.
 
+The same settings can be declared as a
+[`connections.jira`](../../reference/config-reference.md#connections) entry
+instead of `tracker.jira`. The commands read the resolved connection either
+way. With `connections.jira`, the Jira entity sources on that connection
+supply the default `--project`. If they scope exactly one project, that
+project is the default. If they scope several projects, the default is
+ambiguous and `--project` is required. The connection's
+`allowed_targets.projects`, plus the default project, lists the projects that
+`issues create` and `issues transition` may target:
+
+```yaml
+connections:
+  jira:
+    kind: jira
+    base_url: https://myteam.atlassian.net
+    allowed_targets:
+      projects: [PROJ, OPS]
+entity_sources:
+  jira:
+    projects: [PROJ]
+    query: 'statusCategory != Done'
+```
+
+Only the connection named `jira` uses the `FULLSEND_JIRA_*` credentials
+below. A Jira connection under another name is refused.
+
 Credentials come only from the environment:
 
 - `FULLSEND_JIRA_TOKEN` (required unless client credentials are set) is a
@@ -373,6 +399,10 @@ tracker:
 The provider block that is present under `tracker` selects the default.
 For Jira the same block also supplies the
 [connection settings](#jira-connection-settings).
+Without `tracker`, the one entity connection named `github`, `gitlab`, or
+`jira` under `connections` selects the default. If more than one of those
+connections is declared, the default is ambiguous and `--tracker` is
+required.
 Existing configs that use the scalar form (`tracker: jira`) must be migrated
 to this form; the scalar is rejected.
 

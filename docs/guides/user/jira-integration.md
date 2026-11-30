@@ -460,6 +460,10 @@ tracker:
     run_label: fs-code-agent
 ```
 
+With a [`connections.jira`](../../reference/config-reference.md#connections)
+entry instead of `tracker.jira`, set the label as
+`connections.jira.jira_agent_start_label`. It behaves the same way.
+
 `tracker.jira.run_label` has no default. Omit it or set it to `""` to disable
 label writes; Jira-sourced runs log that labeling was skipped. A configured
 name must not contain whitespace or control characters. Configuration validation
@@ -486,7 +490,7 @@ For a Jira-sourced run, `fullsend run` also sets two Jira URLs and the Jira acco
 
 | Variable | Value |
 |---|---|
-| `JIRA_BASE_URL` | `tracker.jira.base_url`. It replaces any inherited value, such as the `JIRA_BASE_URL` repository variable or the `jira_base_url` dispatch input, so config is the only source. |
+| `JIRA_BASE_URL` | The `base_url` of `connections.jira` (or `tracker.jira.base_url`). It replaces any inherited value, such as the `JIRA_BASE_URL` repository variable or the `jira_base_url` dispatch input, so config is the only source. |
 | `JIRA_API_URL` | The per-site API gateway base `{api_url}/ex/jira/{cloudId}`, with no trailing slash, where `api_url` is `tracker.jira.api_url` (default `https://api.atlassian.com`). It is the same base fullsend's own Jira client uses, and the cloud ID is discovered the same way, from `{base_url}/_edge/tenant_info`. |
 | `JIRA_USER_EMAIL` | The trimmed `FULLSEND_JIRA_EMAIL`, or empty when that secret is unset or blank. A set value selects Basic auth for a bot account's token; an empty value selects Bearer auth for a service account's token. It replaces any inherited value. |
 

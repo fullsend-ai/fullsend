@@ -28,9 +28,9 @@ var knownTrackers = []string{trackerGitHub, trackerGitLab, trackerJira}
 
 // Usage strings shared by the issues subcommands.
 const (
-	projectFlagUsage     = "project identifier: owner/repo (GitHub/GitLab, required) or project key (Jira, default: tracker.jira.project)"
+	projectFlagUsage     = "project identifier: owner/repo (GitHub/GitLab, required) or project key (Jira, default: tracker.jira.project, or the one project of the Jira sources on connections.jira)"
 	tokenFlagUsage       = "API token for GitHub/GitLab (default: env var per tracker; not accepted for Jira, which reads $FULLSEND_JIRA_TOKEN or $FULLSEND_JIRA_CLIENT_ID/$FULLSEND_JIRA_CLIENT_SECRET)"
-	fullsendDirFlagUsage = "path to .fullsend config directory (sources a default --tracker and, for Jira, the tracker.jira connection settings from its config.yaml)"
+	fullsendDirFlagUsage = "path to .fullsend config directory (sources a default --tracker and, for Jira, the connections.jira or tracker.jira connection settings from its config.yaml)"
 )
 
 func newIssuesCmd() *cobra.Command {
@@ -45,12 +45,14 @@ Use --tracker to select the tracker backend. For GitHub and GitLab,
 (e.g. "PROJ") and the issue is addressed as PROJ-<number>.
 
 --tracker is required unless a default is supplied via config: set
-"tracker: {jira: {...}}" (or github/gitlab) in config.yaml and pass --fullsend-dir
-pointing at the directory containing it.
+"tracker: {jira: {...}}" (or github/gitlab), or declare exactly one of
+connections.github, connections.gitlab, or connections.jira, in config.yaml
+and pass --fullsend-dir pointing at the directory containing it.
 
-Jira connection settings come only from tracker.jira in that config.yaml
-(base_url, optional api_url, and project, which is the default
---project). Credentials come from the FULLSEND_JIRA_TOKEN environment
+Jira connection settings come only from connections.jira (or the legacy
+tracker.jira) in that config.yaml: base_url and optional api_url. The
+default --project is tracker.jira.project, or the one project of the Jira
+entity sources on connections.jira. Credentials come from the FULLSEND_JIRA_TOKEN environment
 variable and, for a bot user, FULLSEND_JIRA_EMAIL, or from a service
 account's OAuth 2.0 client credentials in FULLSEND_JIRA_CLIENT_ID and
 FULLSEND_JIRA_CLIENT_SECRET.`,
@@ -331,18 +333,15 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 
 	project := cfg.project
 	if trackerName == trackerJira {
-		// Jira issues are created in the repository's primary project
-		// (tracker.jira.project, the default) or a project listed in
-		// tracker.jira.allowed_targets.projects; anything else is refused
-		// before a client is built.
-		settings, err := loadJiraTrackingSettings(cfg.fullsendDir, cfg.testConfigReader)
+		// Jira issues are created in the default project (tracker.jira.project,
+		// or the one project of the Jira sources on connections.jira) or a
+		// project listed in the Jira connection's allowed_targets.projects;
+		// anything else is refused before a client is built.
+		project, err = resolveIssueProject(trackerName, project, cfg.fullsendDir, cfg.testConfigReader)
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(project) == "" {
-			project = settings.Project
-		}
-		if err := checkJiraTargetProject(settings, project); err != nil {
+		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
 		}
 	}
@@ -876,7 +875,8 @@ func parseIssueKey(key string) (string, int, error) {
 // resolveTracker returns trackerFlag if it is non-empty (the --tracker
 // flag was set explicitly). Otherwise it looks for a default tracker
 // in the config.yaml under fullsendDir (the provider block under the
-// "tracker:" mapping), per
+// "tracker:" mapping, or the one connection named github, gitlab, or jira;
+// see config.EntityConfig.CommandDefaultTracker), per
 // fullsend-ai/fullsend#5991: --tracker is required unless a default is
 // supplied via config. testConfigReader, when non-nil, is used instead
 // of loading config from disk (for tests).
@@ -885,19 +885,16 @@ func resolveTracker(trackerFlag, fullsendDir string, testConfigReader config.Per
 		return validateTrackerName(trackerFlag)
 	}
 
-	prc := testConfigReader
-	if prc == nil && fullsendDir != "" {
-		reader, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
-		if err != nil {
-			return "", fmt.Errorf("loading config for default --tracker: %w", err)
-		}
-		prc, _ = reader.(config.PerRepoConfigReader)
+	ec, err := loadEntityConfig(fullsendDir, testConfigReader)
+	if err != nil {
+		return "", fmt.Errorf("resolving the default --tracker: %w", err)
 	}
-
-	if prc != nil {
-		if t := prc.ConfigTracker(); t != "" {
-			return validateTrackerName(t)
-		}
+	t, err := ec.CommandDefaultTracker()
+	if err != nil {
+		return "", fmt.Errorf("--tracker is required: %w", err)
+	}
+	if t != "" {
+		return validateTrackerName(t)
 	}
 
 	return "", fmt.Errorf("--tracker is required (no default tracker configured; set \"tracker: {jira: {}}\" (or github/gitlab) in config.yaml and pass --fullsend-dir, or pass --tracker explicitly)")

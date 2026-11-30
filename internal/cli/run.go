@@ -975,11 +975,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	for k, v := range workItemEnv {
 		setFlagEnv(k, v)
 	}
-	var issueTracking *config.TrackingConfig
-	if orgCfg != nil {
-		issueTracking = orgCfg.IssueTracking()
-	}
-	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, issueTracking, rFlags.offline, discoverJiraGatewayURL)
+	// Jira consumers read connections.jira from the canonical entity-source
+	// model (declared explicitly or translated from tracker.jira).
+	runJiraConn := lookupJiraConn(orgCfg)
+	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, runJiraConn, rFlags.offline, discoverJiraGatewayURL)
 	if err != nil {
 		return err
 	}
@@ -1511,7 +1510,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var statusFinalizerOnce sync.Once
 
 	// Label independently of comment settings or status-notifier failures.
-	addJiraRunLabel(ctx, issueTracking, sOpts, printer)
+	addJiraRunLabel(ctx, runJiraConn, sOpts, printer)
 
 	// 1c. Set up status notifications (comments on the issue/PR).
 	// Lives in the CLI layer (not harness or post-script) so it wraps the
@@ -1880,7 +1879,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 					// The run-scoped provider reaches only this run's site
 					// through the gateway: its profile is the embedded one
 					// rendered with that site's path (#9492).
-					cloudID, err := resolveJiraMintCloudID(ctx, jiraEnv[envJiraAPIURL], issueTracking, rFlags.offline, jiraMintGatewayDiscoverFn)
+					cloudID, err := resolveJiraMintCloudID(ctx, jiraEnv[envJiraAPIURL], runJiraConn, rFlags.offline, jiraMintGatewayDiscoverFn)
 					if err != nil {
 						printer.StepFail("Cannot limit the minted Jira token to the run's own site")
 						return err
@@ -7309,11 +7308,7 @@ func setupStatusNotifier(fullsendDir string, role string, forgePlatform string, 
 	// instead of the code-hosting forge. This check comes before the
 	// owner/repo parsing because Jira uses project-key addressing.
 	if sOpts.trackerSource == "jira" {
-		var tracking *config.TrackingConfig
-		if fsCfg != nil {
-			tracking = fsCfg.IssueTracking()
-		}
-		return setupStatusNotifierJira(notifyCfg, tracking, sOpts, printer)
+		return setupStatusNotifierJira(notifyCfg, lookupJiraConn(fsCfg), sOpts, printer)
 	}
 
 	parts := strings.SplitN(sOpts.statusRepo, "/", 2)
@@ -7483,10 +7478,10 @@ func setupStatusNotifierGitLab(notifyCfg config.StatusNotificationConfig, owner,
 // setupStatusNotifierJira creates a status notifier for Jira. Unlike the
 // GitHub/GitLab paths, Jira has no commit SHA or CI run ID equivalents, so a
 // synthetic run ID is generated from the current time when no CI run ID is
-// available. The Jira client is built from the effective tracker.jira
-// config (tracking) and the FULLSEND_JIRA_* credentials.
-func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, tracking *config.TrackingConfig, sOpts statusOpts, printer *ui.Printer) (*statuscomment.Notifier, error) {
-	tc, err := newJiraTrackerClientFromConfig(tracking)
+// available. The Jira client is built from the resolved connections.jira
+// (jc) and the FULLSEND_JIRA_* credentials.
+func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, jc jiraConn, sOpts statusOpts, printer *ui.Printer) (*statuscomment.Notifier, error) {
+	tc, err := newJiraTrackerClientFromConn(jc)
 	if err != nil {
 		return nil, err
 	}

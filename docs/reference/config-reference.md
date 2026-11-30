@@ -468,8 +468,14 @@ The configuration model is implemented: see [`connections`](#connections),
 `entity_sources`). Fullsend translates the effective
 `tracker` setting in memory into the same canonical model (see
 [Legacy `tracker` translation](#legacy-tracker-translation)), so `tracker`
-keeps working. The Jira poller reads the canonical model; other `tracker`
-consumers still read `tracker` directly until they are ported.
+keeps working. The Jira poller, Jira-sourced run setup (the Jira URL
+variables and the agent start label), Jira status notifications,
+`fullsend reconcile-status`, and the `fullsend issues` defaults read the
+canonical model. They use `connections.jira`, declared explicitly or
+translated from `tracker.jira`, with the `FULLSEND_JIRA_*` credentials. A Jira
+connection under another name has no credential binding and is refused. The
+`fullsend repos` lifecycle still reads `tracker` directly until it is
+ported.
 
 The issue tracker, as a single provider-discriminated mapping. `tracker` holds
 at most one provider block — `github`, `gitlab`, or `jira` — and the block that
@@ -1220,8 +1226,10 @@ of the `vault_*` fields:
   destinations.
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
   Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not
-  contain whitespace or control characters. Runtime consumers still read
-  `tracker.jira.run_label` until they are ported to the canonical model.
+  contain whitespace or control characters. Jira-sourced runs add it to
+  the work item before sandbox setup, on a best-effort basis, from
+  `connections.jira` (declared explicitly or translated from
+  `tracker.jira.run_label`).
 
 ### `entity_sources`
 

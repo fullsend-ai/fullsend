@@ -84,11 +84,7 @@ func runIssuesTransition(ctx context.Context, cfg *issuesTransitionConfig) error
 		return err
 	}
 	if name == trackerJira {
-		settings, err := loadJiraTrackingSettings(cfg.fullsendDir, cfg.testConfigReader)
-		if err != nil {
-			return err
-		}
-		if err := checkJiraTargetProject(settings, project); err != nil {
+		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
 		}
 	}
