@@ -52,6 +52,9 @@ type SecretConnection struct {
 	APIURL string `yaml:"api_url,omitempty"`
 	// AllowedTargets is the connection's work-item creation policy.
 	AllowedTargets *ConnectionAllowedTargets `yaml:"allowed_targets,omitempty"`
+	// JiraAgentStartLabel is the label a jira connection adds at the start
+	// of Jira-sourced runs (formerly tracker.jira.run_label).
+	JiraAgentStartLabel string `yaml:"jira_agent_start_label,omitempty"`
 }
 
 // SecretSource is one entry of the top-level secrets mapping: the
@@ -220,8 +223,8 @@ func validateSecretConnection(name string, c SecretConnection) error {
 	default:
 		return fmt.Errorf("connections.%s: unknown kind %q: must be one of %s, %s, %s, %s", name, c.Kind, SecretConnectionKindVault, ConnectionKindGitHub, ConnectionKindGitLab, ConnectionKindJira)
 	}
-	if c.BaseURL != "" || c.APIURL != "" || c.AllowedTargets != nil {
-		return fmt.Errorf("connections.%s: base_url, api_url and allowed_targets are valid only with an entity connection kind (github, gitlab, or jira)", name)
+	if c.BaseURL != "" || c.APIURL != "" || c.AllowedTargets != nil || c.JiraAgentStartLabel != "" {
+		return fmt.Errorf("connections.%s: base_url, api_url, allowed_targets and jira_agent_start_label are valid only with an entity connection kind (github, gitlab, or jira)", name)
 	}
 	if c.VaultAddress == "" {
 		return fmt.Errorf("connections.%s: vault_address is required for kind: vault", name)

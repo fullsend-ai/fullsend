@@ -183,7 +183,7 @@ func newPollCmd() *cobra.Command {
 }
 
 func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir string) error {
-	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride, stderrDiag(cmd))
+	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride)
 	if err != nil {
 		return err
 	}
@@ -360,9 +360,7 @@ type jiraPollSettings struct {
 // to the project set, with any ORDER BY last. The removed --jira-url,
 // --jira-project, and --jql flags are rejected with a pointer to the config
 // fields, and environment variables such as JIRA_BASE_URL are not read.
-// Diagnostics (such as explicit entries shadowing translated tracker
-// settings) go to diag, never to machine-readable output.
-func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ...func(string)) (jiraPollSettings, error) {
+func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPollSettings, error) {
 	var removed []string
 	for _, f := range []struct{ flag, value string }{
 		{"--jira-url", jiraURL}, {"--jira-project", jiraProject}, {"--jql", jql},
@@ -388,11 +386,6 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ..
 	ec, err := config.ResolveEntityConfig(pr, nil)
 	if err != nil {
 		return jiraPollSettings{}, fmt.Errorf("invalid entity-source configuration: %w", err)
-	}
-	for _, d := range ec.Diagnostics {
-		for _, f := range diag {
-			f(d)
-		}
 	}
 	scope, err := ec.JiraDiscoveryScope()
 	if err != nil {
@@ -420,12 +413,6 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ..
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
 	}, nil
-}
-
-// stderrDiag returns a diagnostics sink that writes warnings to the
-// command's stderr.
-func stderrDiag(cmd *cobra.Command) func(string) {
-	return func(msg string) { fmt.Fprintln(cmd.ErrOrStderr(), "WARNING: "+msg) }
 }
 
 // skipDisabledJiraPoll ends a jira-poll run without contacting Jira when
