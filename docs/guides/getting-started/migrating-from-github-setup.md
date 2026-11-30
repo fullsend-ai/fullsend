@@ -408,7 +408,9 @@ Install rejects a rewrite that makes the effective configuration less
 restrictive than the current one unless `repos.yaml` declares that
 relaxation. The compared keys are `kill_switch`, `roles`,
 `allowed_remote_resources`, agent `enabled: false` suppressions,
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`, `connections.<name>.allowed_targets`,
+`connections` (reported when the managed configuration's connections and
+entity sources do not resolve), `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, and
 `progress.by_source.<source>`. The output names the affected keys.
