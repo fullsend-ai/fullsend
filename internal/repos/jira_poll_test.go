@@ -148,8 +148,8 @@ func TestConverge_JiraPoll_FreshInstallWritesSecretsAndEnsures(t *testing.T) {
 	assert.True(t, req.EmailConfigured)
 	assert.False(t, req.DryRun)
 	require.NotNil(t, req.Jira)
-	assert.Equal(t, "PROJ", req.Jira.Project)
-	assert.Equal(t, "https://example.atlassian.net", req.Jira.BaseURL)
+	assert.Equal(t, []string{"PROJ"}, req.Jira.Projects)
+	assert.Equal(t, "https://example.atlassian.net", req.Jira.Connection.BaseURL)
 
 	a, ok := findAction(result.Results[0].Actions, "secret:"+forge.SecretJiraToken)
 	require.True(t, ok)
@@ -529,7 +529,66 @@ func TestEffectiveJiraPollState(t *testing.T) {
 	t.Run("other provider", func(t *testing.T) {
 		st, err := effectiveJiraPollState(resolve(t, "tracker:\n  github: {}\n"), nil)
 		require.NoError(t, err)
-		assert.Nil(t, st.jira)
+		assert.Nil(t, st.scope)
+	})
+
+	t.Run("disabled with incomplete connection", func(t *testing.T) {
+		st, err := effectiveJiraPollState(resolve(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n"), nil)
+		require.NoError(t, err)
+		assert.False(t, st.enabled)
+	})
+
+	// The canonical connections.jira and its entity source enable polling
+	// from the source's discovery setting, as tracker.jira.poll.enabled
+	// does for the legacy block.
+	canonical := func(discovery string) string {
+		return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
+			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n" + discovery +
+			"agents:\n  - name: triage\n    entities:\n      source: [jira]\n"
+	}
+	for _, tc := range []struct {
+		name, discovery string
+		enabled         bool
+	}{
+		{name: "canonical discovery enabled", discovery: "    discovery: true\n", enabled: true},
+		{name: "canonical discovery disabled", discovery: "    discovery: false\n"},
+		// An entity source's discovery defaults to true.
+		{name: "canonical discovery omitted", discovery: "", enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyPoll := "      enabled: false\n"
+			if tc.enabled {
+				legacyPoll = "      enabled: true\n"
+			}
+			legacy, err := effectiveJiraPollState(resolve(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n"+legacyPoll), nil)
+			require.NoError(t, err)
+			st, err := effectiveJiraPollState(resolve(t, canonical(tc.discovery)), nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.enabled, st.enabled)
+			assert.Equal(t, legacy.enabled, st.enabled, "the canonical and legacy forms converge the same poll resources")
+			require.NotNil(t, st.scope)
+			if tc.enabled {
+				assert.Equal(t, "https://example.atlassian.net", st.scope.Connection.BaseURL)
+				assert.Equal(t, []string{"PROJ"}, st.scope.Projects)
+			}
+		})
+	}
+
+	t.Run("discovery through a connection install does not provision", func(t *testing.T) {
+		cfg := "connections:\n  jira-eu:\n    kind: jira\n    base_url: https://eu.atlassian.net\n" +
+			"entity_sources:\n  eu:\n    connection: jira-eu\n    projects: [EU]\n    query: ''\n    discovery: true\n" +
+			"agents:\n  - name: triage\n    entities:\n      source: [eu]\n"
+		_, err := effectiveJiraPollState(resolve(t, cfg), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `connection "jira-eu"`)
+		assert.Contains(t, err.Error(), "only for the connection named jira")
+	})
+
+	t.Run("invalid entity-source configuration", func(t *testing.T) {
+		cfg := jiraPollEnabledConfig + "entity_sources:\n  jira:\n    projects: [PROJ]\n"
+		_, err := effectiveJiraPollState(resolve(t, cfg), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid entity-source configuration")
 	})
 
 	t.Run("enabled with incomplete connection", func(t *testing.T) {
@@ -907,6 +966,6 @@ func TestEffectiveJiraPollState_CollectsListVariablesForAnyTracker(t *testing.T)
 	require.NoError(t, err)
 	st, err := effectiveJiraPollState(ResolvedConfig{Owner: "acme", Repo: "api", Managed: managed}, nil)
 	require.NoError(t, err)
-	assert.Nil(t, st.jira)
+	assert.Nil(t, st.scope)
 	assert.Equal(t, []string{"WRITE_GROUPS"}, st.authEnv)
 }
