@@ -563,11 +563,10 @@ The existing design principle is that [the repo is the coordinator](problems/age
   input drivers to discover work from remote systems (Jira first), coordinates
   via source-native write-then-verify locks, and feeds the same dispatch pipeline
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
-  scope is per-repo mode only. In the target state the `jira-poll` driver no
-  longer uses those locks (see the next item).
-- Jira poll candidate selection (target state): one poller per repository
-  reads every issue that changed within the backfill window
-  (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
+  scope is per-repo mode only. The `jira-poll` driver no longer uses those
+  locks (see the next item).
+- Jira poll candidate selection: one poller per repository reads every issue
+  that changed within the 24-hour backfill window, oldest change
   first unless the configured query sets its own order, skips issues whose
   Jira `updated` is not newer than their
   per-repository checkpoint, and dispatches up to
@@ -577,6 +576,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially
   superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md) and
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
+  Target state: the window length becomes a setting,
+  `tracker.jira.poll.backfill_window_hours` (default 24).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under
   `authorization:`. With no `jira` entry, every Jira event resolves through the
@@ -809,8 +810,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   protocol.
 - Is GitHub's event system sufficient for forge-native duplicate protection, or
   do we need additional coordination beyond label/state conventions and agent
-  idempotency? (Jira polling per ADR 0063 uses entity-property locks and runner
-  lock refresh, which ADR 0085 removes for the `jira-poll` driver in favor of
+  idempotency? (Jira polling per ADR 0063 used entity-property locks and runner
+  lock refresh, which ADR 0085 removed for the `jira-poll` driver in favor of
   one poller per repository; ADR 0165 chooses an operation journal for
   recoverable effects, while adapter implementation and external-system
   guarantees remain open.)
