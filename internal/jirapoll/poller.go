@@ -572,7 +572,7 @@ const gapTolerance = time.Second
 type clampReport struct {
 	gap    []string // stored before the window, activity after it (beyond gapTolerance) but also before the window
 	old    []string // stored before the window, nothing lost
-	future []string // stored ahead of now, treated as unset
+	future []string // stored more than two minutes ahead of now, treated as unset
 }
 
 // log writes one line for the cycle when any lastCheck was clamped. The
