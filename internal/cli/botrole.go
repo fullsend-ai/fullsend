@@ -18,11 +18,13 @@ import (
 )
 
 // botRoleCmdTimeout bounds one `fullsend bot-role` request to the runner-side
-// helper service. The helper bounds each of its lookups: the GitHub comment
-// lookup to githubGraphQLTimeout and the mint lookup to its 30s request
-// timeout (internal/botidentity). This stops a hung helper beyond both from
-// blocking a script forever.
-const botRoleCmdTimeout = 60 * time.Second
+// helper service. The helper runs its lookups one after the other — the
+// GitHub comment lookup under githubGraphQLTimeout, then the mint lookup
+// (with its OIDC fetch) under internal/botidentity's 30s request timeout —
+// so the client bound sits above their sum, not at it: a slow but successful
+// lookup must not be aborted and reported as failed. This stops a hung
+// helper beyond the whole sequence from blocking a script forever.
+const botRoleCmdTimeout = 90 * time.Second
 
 // maxBotRoleResponseBytes bounds the response body read from the helper
 // service, matching the mint bound internal/botidentity enforces.

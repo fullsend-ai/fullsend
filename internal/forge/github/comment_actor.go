@@ -75,18 +75,22 @@ const nextGlobalIDHeader = "X-Github-Next-Global-ID"
 // edit-history entry the lastEditedAt field names: GitHub does not
 // document whether the top-level editor field is the first or the last
 // editor, and it does not document the order of the userContentEdits
-// connection either, so the first ten entries of the edit history are
-// read (the helper lookup is the hot path a pre-script waits on, so the
-// page is deliberately small) and the entry whose editedAt equals
-// lastEditedAt is the current revision, whichever end of the page it sits
-// at. A page that does not contain it, whose entry has no editor, whose
-// timestamp matches more than one entry, or that is truncated — the
-// comment has more edits than the ten-entry bound, which the connection's
-// pageInfo reports — is an error: the lookup fails closed rather than
-// guessing, so an edit omitted from the window can never leave an
-// in-page match accepted as the current revision. The bound can be grown
-// or paginated if a comment with that many edits shows up in practice.
-// An unedited comment's actor is its author.
+// connection either, so the edit history is read in ten-entry pages
+// (the helper lookup is the hot path a pre-script waits on, so the pages
+// are deliberately small) and the connection is followed with its cursor
+// until it ends — Fullsend's own sticky review comments carry more than
+// ten edits, so a truncated first page is not an answer. The entry whose
+// editedAt equals lastEditedAt is the current revision, whichever end of
+// whichever page it sits at. A history that does not contain it, whose
+// entry has no editor, whose timestamp matches more than one entry
+// anywhere in the history, whose page claims a next page without a
+// cursor, whose later page lacks the edit connection, or whose later
+// page reports a lastEditedAt that differs from the first page's (the
+// comment was edited while its history was being read, so the pages no
+// longer describe one revision), is an error: the lookup fails closed
+// rather than guessing, so an edit omitted from the pages read can never
+// leave an in-page match accepted as the current revision. An unedited
+// comment's actor is its author.
 // It accepts the comments the normalized entity lists: issue and
 // pull-request conversation comments (IssueComment) and pull-request
 // review-thread comments (PullRequestReviewComment). Any other node, and
@@ -104,7 +108,8 @@ func (c *LiveClient) GetCommentActor(ctx context.Context, commentID string) (for
 					EditedAt string        `json:"editedAt"`
 				} `json:"nodes"`
 				PageInfo struct {
-					HasNextPage bool `json:"hasNextPage"`
+					HasNextPage bool   `json:"hasNextPage"`
+					EndCursor   string `json:"endCursor"`
 				} `json:"pageInfo"`
 			} `json:"userContentEdits"`
 			Issue *struct {
@@ -115,10 +120,11 @@ func (c *LiveClient) GetCommentActor(ctx context.Context, commentID string) (for
 			} `json:"pullRequest"`
 		} `json:"node"`
 	}
-	const q = `query($id:ID!){node(id:$id){__typename ` +
-		`... on IssueComment{author{__typename login} lastEditedAt userContentEdits(first:10){nodes{editor{__typename login} editedAt} pageInfo{hasNextPage}} issue{id} pullRequest{id}} ` +
-		`... on PullRequestReviewComment{author{__typename login} lastEditedAt userContentEdits(first:10){nodes{editor{__typename login} editedAt} pageInfo{hasNextPage}} pullRequest{id}}}}`
-	if err := c.graphqlQuery(ctx, q, map[string]any{"id": commentID}, &data, withHeader(nextGlobalIDHeader, "1")); err != nil {
+	const q = `query($id:ID!,$after:String){node(id:$id){__typename ` +
+		`... on IssueComment{author{__typename login} lastEditedAt userContentEdits(first:10,after:$after){nodes{editor{__typename login} editedAt} pageInfo{hasNextPage endCursor}} issue{id} pullRequest{id}} ` +
+		`... on PullRequestReviewComment{author{__typename login} lastEditedAt userContentEdits(first:10,after:$after){nodes{editor{__typename login} editedAt} pageInfo{hasNextPage endCursor}} pullRequest{id}}}}`
+	vars := map[string]any{"id": commentID, "after": nil}
+	if err := c.graphqlQuery(ctx, q, vars, &data, withHeader(nextGlobalIDHeader, "1")); err != nil {
 		return forge.CommentActor{}, err
 	}
 	n := data.Node
@@ -142,30 +148,74 @@ func (c *LiveClient) GetCommentActor(ctx context.Context, commentID string) (for
 		// The current-revision actor is the editor of the edit whose
 		// editedAt equals lastEditedAt. GitHub does not document the
 		// order of the userContentEdits connection, so the revision is
-		// identified by its timestamp, not by its position in the page:
+		// identified by its timestamp, not by its position in a page:
 		// whichever end the matching entry sits at, it is the one
-		// lastEditedAt names. A page that does not contain the last
-		// revision, whose entry has no editor, or whose timestamp
-		// matches more than one entry (DateTime values carry no
-		// sub-second precision, so two edits in one second are
-		// ambiguous), fails closed. A truncated page fails closed the
-		// same way even when it holds a match: the entries past the
-		// ten-entry bound are unknown, so an omitted edit sharing
-		// lastEditedAt's second could make the in-page match ambiguous.
-		if n.UserContentEdits != nil && n.UserContentEdits.PageInfo.HasNextPage {
-			return forge.CommentActor{}, fmt.Errorf("comment %q's edit history is truncated past its first ten entries", commentID)
-		}
+		// lastEditedAt names. The connection is followed with its
+		// cursor until it ends, so the whole history is consulted
+		// before a match is accepted: an entry with no editor, a
+		// timestamp that matches more than one entry on any page
+		// (DateTime values carry no sub-second precision, so two edits
+		// in one second are ambiguous), a page that claims a next
+		// page without a cursor, a later page without the connection,
+		// or a later page whose lastEditedAt differs from the first
+		// page's (the comment was edited while being read, so the
+		// pages no longer describe one revision), fails closed.
 		var editor *graphqlActor
 		matches := 0
-		if n.UserContentEdits != nil {
+		lastEditedAt := *n.LastEditedAt
+		for page := 1; ; page++ {
+			if n.UserContentEdits == nil {
+				if page > 1 {
+					return forge.CommentActor{}, fmt.Errorf("comment %q's edit history page %d has no edit connection", commentID, page)
+				}
+				break
+			}
 			for _, e := range n.UserContentEdits.Nodes {
-				if e.EditedAt == *n.LastEditedAt {
+				if e.EditedAt == lastEditedAt {
 					matches++
-					editor = e.Editor
+					// The editor is copied, not kept by pointer, so the
+					// answer never aliases a page's decode buffer.
+					if e.Editor == nil {
+						editor = nil
+					} else {
+						copied := *e.Editor
+						editor = &copied
+					}
 				}
 			}
+			if matches > 1 {
+				return forge.CommentActor{}, fmt.Errorf("comment %q's current edit is not in its edit history", commentID)
+			}
+			if !n.UserContentEdits.PageInfo.HasNextPage {
+				break
+			}
+			cursor := n.UserContentEdits.PageInfo.EndCursor
+			if cursor == "" {
+				return forge.CommentActor{}, fmt.Errorf("comment %q's edit history page has no pagination cursor", commentID)
+			}
+			vars["after"] = cursor
+			// Each later page decodes into a fresh node: encoding/json
+			// leaves a key the page omits at the previous page's value,
+			// so a reused struct would hide a missing edit connection or
+			// a vanished lastEditedAt behind the earlier page's.
+			data.Node = nil
+			if err := c.graphqlQuery(ctx, q, vars, &data, withHeader(nextGlobalIDHeader, "1")); err != nil {
+				return forge.CommentActor{}, err
+			}
+			if data.Node == nil {
+				return forge.CommentActor{}, fmt.Errorf("comment %q's edit history page %q did not resolve the comment", commentID, cursor)
+			}
+			n = data.Node
+			// Every page must describe the same revision the first
+			// page named: a lastEditedAt that changed (or vanished)
+			// means the comment was edited while its history was
+			// being read, and a match against the stale timestamp
+			// would answer for an older revision's editor.
+			if n.LastEditedAt == nil || *n.LastEditedAt != lastEditedAt {
+				return forge.CommentActor{}, fmt.Errorf("comment %q was edited while its edit history was being read", commentID)
+			}
 		}
-		if matches > 1 || editor == nil {
+		if matches != 1 || editor == nil {
 			return forge.CommentActor{}, fmt.Errorf("comment %q's current edit is not in its edit history", commentID)
 		}
 		actor = editor
