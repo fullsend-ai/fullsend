@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -137,7 +138,7 @@ func TestCommentActor(t *testing.T) {
 		"edited, no history":                   {http.StatusOK, `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"x"},"lastEditedAt":"2026-11-18T00:00:00Z","userContentEdits":{"nodes":[]},"issue":{"id":"I_1"}}}}`, false},
 		"newest edit is not the last revision": {http.StatusOK, `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"x"},"lastEditedAt":"2026-11-18T00:00:00Z","userContentEdits":{"nodes":[{"editor":{"__typename":"Bot","login":"x"},"editedAt":"2026-11-17T00:00:00Z"}]},"issue":{"id":"I_1"}}}}`, false},
 		"two edits in the same second":         {http.StatusOK, `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"x"},"lastEditedAt":"2026-11-18T00:00:00Z","userContentEdits":{"nodes":[{"editor":{"__typename":"User","login":"octocat"},"editedAt":"2026-11-18T00:00:00Z"},{"editor":{"__typename":"User","login":"alice"},"editedAt":"2026-11-18T00:00:00Z"}]},"issue":{"id":"I_1"}}}}`, false},
-		"truncated edit history":               {http.StatusOK, `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"x"},"lastEditedAt":"2026-11-18T00:00:00Z","userContentEdits":{"nodes":[{"editor":{"__typename":"User","login":"octocat"},"editedAt":"2026-11-18T00:00:00Z"}],"pageInfo":{"hasNextPage":true}},"issue":{"id":"I_1"}}}}`, false},
+		"edit history page without a cursor":   {http.StatusOK, `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"x"},"lastEditedAt":"2026-11-18T00:00:00Z","userContentEdits":{"nodes":[{"editor":{"__typename":"User","login":"octocat"},"editedAt":"2026-11-18T00:00:00Z"}],"pageInfo":{"hasNextPage":true}},"issue":{"id":"I_1"}}}}`, false},
 		"graphql error":                        {http.StatusOK, `{"errors":[{"message":"Could not resolve to a node"}]}`, false},
 		"graphql not-found error":              {http.StatusOK, `{"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a node"}]}`, true},
 		"empty data":                           {http.StatusOK, `{"data":null}`, false},
@@ -157,6 +158,105 @@ func TestCommentActor(t *testing.T) {
 				// errors in the lookup.
 				assert.ErrorContains(t, err, `comment "C_1"`)
 			}
+		})
+	}
+}
+
+// A comment with more edits than one page holds is read in full: the
+// connection is followed with its cursor until it ends, so the sticky
+// review comments Fullsend itself leaves (more than ten edits) resolve
+// instead of failing on the truncated first page.
+func TestGetCommentActorPaginatesEditHistory(t *testing.T) {
+	page := func(cursor string, hasNext bool, edits string) string {
+		return `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"fs-review"},` +
+			`"lastEditedAt":"2026-11-18T00:00:00Z",` +
+			`"userContentEdits":{"nodes":[` + edits + `],"pageInfo":{"hasNextPage":` + strconv.FormatBool(hasNext) + `,"endCursor":"` + cursor + `"}},` +
+			`"issue":{"id":"I_1"},"pullRequest":null}}}`
+	}
+	older := `{"editor":{"__typename":"User","login":"alice"},"editedAt":"2026-11-17T00:00:00Z"}`
+	match := `{"editor":{"__typename":"User","login":"octocat"},"editedAt":"2026-11-18T00:00:00Z"}`
+	ambiguous := `{"editor":{"__typename":"User","login":"bob"},"editedAt":"2026-11-18T00:00:00Z"}`
+
+	for name, tc := range map[string]struct {
+		pages      []string
+		want       forge.CommentActor
+		wantErr    bool
+		wantErrMsg string
+	}{
+		"match on the second page resolves": {
+			[]string{page("cursor-2", true, older), page("", false, match)},
+			forge.CommentActor{EntityNodeID: "I_1", ActorType: "User", ActorLogin: "octocat"},
+			false,
+			"",
+		},
+		"match on the first page still resolves after a second page is read": {
+			[]string{page("cursor-2", true, match), page("", false, older)},
+			forge.CommentActor{EntityNodeID: "I_1", ActorType: "User", ActorLogin: "octocat"},
+			false,
+			"",
+		},
+		"a second page holding another edit in the same second fails closed": {
+			[]string{page("cursor-2", true, match), page("", false, ambiguous)},
+			forge.CommentActor{},
+			true,
+			"",
+		},
+		"a match with no editor on the second page fails closed": {
+			[]string{page("cursor-2", true, older), page("", false, `{"editor":null,"editedAt":"2026-11-18T00:00:00Z"}`)},
+			forge.CommentActor{},
+			true,
+			"",
+		},
+		"a match nowhere in a two-page history fails closed": {
+			[]string{page("cursor-2", true, older), page("", false, older)},
+			forge.CommentActor{},
+			true,
+			"",
+		},
+		"a second page whose lastEditedAt differs fails closed": {
+			[]string{page("cursor-2", true, match), `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"fs-review"},"lastEditedAt":"2026-11-18T00:01:00Z","userContentEdits":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}},"issue":{"id":"I_1"},"pullRequest":null}}}`},
+			forge.CommentActor{},
+			true,
+			"",
+		},
+		"a second page without the edit connection fails closed": {
+			[]string{page("cursor-2", true, match), `{"data":{"node":{"__typename":"IssueComment","author":{"__typename":"Bot","login":"fs-review"},"lastEditedAt":"2026-11-18T00:00:00Z","issue":{"id":"I_1"},"pullRequest":null}}}`},
+			forge.CommentActor{},
+			true,
+			"has no edit connection",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			var cursors []any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Variables struct {
+						After any `json:"after"`
+					} `json:"variables"`
+				}
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				mu.Lock()
+				cursors = append(cursors, req.Variables.After)
+				i := calls
+				calls++
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.pages[i]))
+			}))
+			t.Cleanup(srv.Close)
+			got, err := New("tok").WithBaseURL(srv.URL).GetCommentActor(context.Background(), "C_1")
+			if tc.wantErr {
+				assert.Error(t, err)
+				if tc.wantErrMsg != "" {
+					assert.ErrorContains(t, err, tc.wantErrMsg)
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, []any{nil, "cursor-2"}, cursors, "the second page must be asked for with the first page's cursor")
 		})
 	}
 }

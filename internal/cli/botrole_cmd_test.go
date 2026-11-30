@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -314,4 +315,13 @@ func TestBotRoleCmd_ArgumentsAreEntityAndComment(t *testing.T) {
 			})
 		}
 	})
+}
+
+// The client bound must sit above the helper's sequential worst case — the
+// GitHub comment lookup (githubGraphQLTimeout) followed by the mint lookup,
+// which internal/botidentity bounds to 30s per request, OIDC fetch included —
+// so a slow but successful lookup is never aborted and reported as failed.
+func TestBotRoleCmdTimeoutAboveHelperWorstCase(t *testing.T) {
+	assert.Greater(t, botRoleCmdTimeout, githubGraphQLTimeout+30*time.Second,
+		"the client bound must exceed the helper's sequential worst case: githubGraphQLTimeout plus internal/botidentity's 30s request timeout")
 }
