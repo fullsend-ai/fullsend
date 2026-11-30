@@ -188,6 +188,14 @@ func (p *Poller) Run(ctx context.Context) error {
 		pc, err := p.processIssue(issueCtx, issue)
 		issueTimedOut := errors.Is(issueCtx.Err(), context.DeadlineExceeded)
 		cancelIssue()
+		// A time limit that passed while the issue was read ends it the
+		// same way when processIssue reports no error. A matcher that
+		// honours its context fails the events it had left; processIssue
+		// drops an event whose match failed and advances past it, so
+		// taking the result would lose those requests.
+		if err == nil && issueTimedOut {
+			err = context.DeadlineExceeded
+		}
 		if err != nil {
 			var rle *roleLoadError
 			switch {
