@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -120,7 +121,7 @@ func (p Profile) Authorizer(client forge.Client, getenv func(string) string, aut
 		if !protected {
 			return errors.New("journal requires protected control branch")
 		}
-		return nil
+		return p.verifyWriterIsolation(ctx, client)
 	}
 }
 
@@ -143,4 +144,62 @@ func Open(getenv func(string) string) (*journal.Engine, *journal.ForgeBackend, e
 		return nil, nil, errors.New("journal profile rejected")
 	}
 	return journal.New(backend, nil), backend, nil
+}
+
+// verifyWriterIsolation checks every matching rule: GitLab combines overlapping
+// protections permissively, so an exact rule cannot neutralize a broad wildcard.
+func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client) error {
+	denied := errors.New("journal requires writer-only branch push and merge grants")
+	identity, ok := client.(interface {
+		GetAuthenticatedUserID(context.Context) (int, error)
+	})
+	if !ok {
+		return denied
+	}
+	writer, err := identity.GetAuthenticatedUserID(ctx)
+	if err != nil || writer <= 0 {
+		return denied
+	}
+	rules, err := client.ListProtectedBranches(ctx, p.Owner, p.Repo)
+	if err != nil {
+		return denied
+	}
+	matched, canPush := false, false
+	for _, rule := range rules {
+		if rule.Name == "" || strings.ContainsAny(rule.Name, "\\?[] \t\r\n") {
+			return denied
+		}
+		// GitLab protected-branch patterns support '*' across path separators.
+		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(rule.Name), `\*`, ".*") + "$"
+		if !regexp.MustCompile(pattern).MatchString(p.Branch) {
+			continue
+		}
+		matched = true
+		// Missing grant metadata cannot establish isolation.
+		if len(rule.PushAccessLevels) == 0 || len(rule.MergeAccessLevels) == 0 {
+			return denied
+		}
+		for _, grants := range [][]forge.ProtectedBranchAccess{rule.PushAccessLevels, rule.MergeAccessLevels} {
+			for _, grant := range grants {
+				if grant.GroupID != 0 || grant.DeployKeyID != 0 || grant.UserID < 0 || grant.AccessLevel < 0 {
+					return denied
+				}
+				if grant.UserID == writer {
+					continue
+				}
+				if grant.UserID != 0 || grant.AccessLevel != 0 {
+					return denied
+				}
+			}
+		}
+		for _, grant := range rule.PushAccessLevels {
+			if grant.UserID == writer {
+				canPush = true
+			}
+		}
+	}
+	if !matched || !canPush {
+		return denied
+	}
+	return nil
 }

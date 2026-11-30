@@ -24,7 +24,11 @@ func (b *hookCAS) CompareAndSwap(ctx context.Context, rev string, d Document) (s
 	}
 	return b.Backend.CompareAndSwap(ctx, rev, d)
 }
-func dataHash(raw json.RawMessage) string { s := sha256.Sum256(raw); return hex.EncodeToString(s[:]) }
+func dataHash(raw json.RawMessage) string {
+	data, _ := json.Marshal(raw)
+	s := sha256.Sum256(data)
+	return hex.EncodeToString(s[:])
+}
 
 func TestRequiredParentStateFencesChildEffects(t *testing.T) {
 	ctx := context.Background()
@@ -139,4 +143,9 @@ func TestRequiredParentStillChecksFinalCAS(t *testing.T) {
 	require.ErrorIs(t, err, ErrBinding)
 	_, err = New(nil, nil).Admit(ctx, "child", "binding", json.RawMessage(`{}`))
 	require.ErrorIs(t, err, ErrIntegrity)
+}
+
+func TestRequiredParentRejectsInvalidJSON(t *testing.T) {
+	b := &requiredBackend{requirement: Requirement{ID: "parent", Binding: "binding", DataDigest: dataHash(json.RawMessage(`{}`))}}
+	require.ErrorIs(t, b.validateMutation(Document{Records: map[string]Record{"parent": {ID: "parent", Binding: "binding", Data: json.RawMessage(`{`)}}}), ErrBinding)
 }

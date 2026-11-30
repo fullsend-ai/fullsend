@@ -131,10 +131,12 @@ func TestJournalCLIParentPredicatesRejectStaleEffect(t *testing.T) {
 	e, b := journalCommandFixture(t)
 	ctx := context.Background()
 	require.NoError(t, b.Initialize(ctx))
-	parent, err := e.Admit(ctx, "parent", "manifest", json.RawMessage(`{"state":"admitted"}`))
+	_, err := e.Admit(ctx, "parent", "manifest", json.RawMessage(`{ "state": "admitted", "html": "<&>" }`))
 	require.NoError(t, err)
-	parent, err = e.Read(ctx, "parent")
+	output, err := runJournal(t, "", "read", "--id", "parent")
 	require.NoError(t, err)
+	var parent journal.Record
+	require.NoError(t, json.Unmarshal([]byte(output), &parent))
 	sum := sha256.Sum256(parent.Data)
 	flags := []string{"--require-record", "parent", "--require-binding", "manifest", "--require-data-digest", hex.EncodeToString(sum[:])}
 	_, err = runJournal(t, `{}`, append([]string{"admit", "--id", "child", "--binding", "plan"}, flags...)...)

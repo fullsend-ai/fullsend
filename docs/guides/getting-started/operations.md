@@ -235,17 +235,35 @@ others).
 
 ## Opt in to a recovery journal
 
-```sh
-fullsend journal initialize
-fullsend journal read --id OPERATION_ID
-```
+A recovery journal is a protected, conditionally updated record of operations
+that lets a workflow resume after interruption.
 
-These commands require an administrator-provisioned protected journal branch,
-a trusted `FULLSEND_JOURNAL_PROFILE`, and a separately registered GitLab role
-with its own `write_repository` credential. Follow the
-[journal command reference](../../cli/journal.md#protected-host-profile) before
-running them. Initialize only a new journal; never recreate or reset missing
-state to release budgets or unresolved effects.
+### Prerequisites
+
+Provision a protected journal branch, a trusted `FULLSEND_JOURNAL_PROFILE`,
+and a separately registered GitLab role with its own `write_repository`
+credential. Restrict every matching branch rule's push and merge grants to the
+journal writer's user ID (or no access). Role-level, group and deploy-key grants
+are refused. Follow the
+[journal command reference](../../cli/journal.md#protected-host-profile) to
+configure these prerequisites.
+
+### Initialize and inspect
+
+1. Initialize a new journal:
+
+   ```sh
+   fullsend journal initialize
+   ```
+
+   Initialize only a new journal; never recreate or reset missing state to
+   release budgets or unresolved effects.
+
+2. Read an admitted operation:
+
+   ```sh
+   fullsend journal read --id OPERATION_ID
+   ```
 
 Workflow integration is explicit. The command neither adds a schedule nor
 changes normal poll/webhook dispatch. Keep writer credentials outside assessment

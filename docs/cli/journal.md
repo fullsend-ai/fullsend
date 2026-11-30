@@ -17,8 +17,17 @@ Set `FULLSEND_JOURNAL_PROFILE` in trusted host installation state. Its strict JS
 fields are `forge` (`gitlab`), `base_url` (HTTPS site origin), `owner` (namespace),
 `repo`, `branch`, `path` (relative JSON file), and `role`. Source checkouts, tracker
 properties and model output cannot supply this profile. The journal branch must
-already exist and be protected. The profile selects its exact scope; there are
-no command flags to redirect writes elsewhere.
+already exist and be protected. Every exact or wildcard rule matching the
+branch must allow push and merge only to the journal writer's numeric user ID
+(or nobody), with at least one push grant for the writer. Role-level, group
+and deploy-key grants are refused, including
+Maintainer grants; an overlapping permissive rule also blocks access. The
+credential must be able to list protection rules and identify its user.
+Named-user protection grants require
+[GitLab Premium or Ultimate](https://docs.gitlab.com/user/project/repository/branches/protected/#in-a-project).
+Instances without these grants cannot host this journal backend.
+The profile selects its exact scope; there are no command flags to redirect
+writes elsewhere.
 
 Register `role` as a custom identity through the existing protected
 `FULLSEND_GITLAB_ROLE_REGISTRY`, with `write_repository` capability and its own
@@ -60,9 +69,9 @@ After admission and claim, leased mutations require `--id`, `--owner` and the
 The effect states are `intended`, `in_flight`, `ambiguous` and `confirmed`.
 Transition checks and immutable receipts prevent a stale owner or repeated
 in-flight admission from authorizing another external write. The CLI retries a
-mutation at most three times only when the conditional write was definitively
-rejected. It reloads state and rechecks all predicates on each attempt, with short
-cancellation-aware backoff. It reads stdin once. Initialization and reads are not
+mutation at most twice (three attempts total), only when the conditional write
+was definitively rejected. It reloads state and rechecks all predicates on each
+attempt, with short cancellation-aware backoff. It reads stdin once. Initialization and reads are not
 replayed. Exhausted conflicts still require caller recovery; do not force-push or
 merge competing JSON claims. These retries do not invoke an agent or repeat an
 external action.
@@ -95,9 +104,14 @@ Promotion controllers can pass all three flags on journal commands:
 --require-record CASE_ID --require-binding MANIFEST_DIGEST --require-data-digest PARENT_DATA_SHA256
 ```
 
-The data digest is SHA256 of the exact parent record's `data` bytes, as observed
-by a trusted context exporter. Every mutation checks all parent requirements on
-its fresh loaded snapshot, including idempotent no-op paths, and again in the
+The data digest is SHA256 of the compact JSON bytes of the parent record's
+`data` value as emitted by `fullsend journal read`, excluding surrounding
+whitespace or a trailing newline. This uses Go's `encoding/json` HTML escaping
+(for example, `<` becomes `\u003c`) and preserves object key order and number
+spellings. Extract the raw value without parsing and reserializing it through a
+serializer that changes those bytes. Go callers can use `json.Marshal(record.Data)`
+to obtain the same representation. Storage indentation does not affect the digest.
+Every mutation checks all parent requirements on its fresh loaded snapshot, including idempotent no-op paths, and again in the
 whole-document conditional write. A changed parent rejects the mutation. A
 concurrent revision conflict can trigger the bounded transaction retry above;
 a newly stale parent then fails its fresh check. This does not retry a model call
@@ -118,9 +132,11 @@ writer credential merely because they participate in a workflow.
 The storage backend is initially GitLab only. GitHub and Forgejo source targets
 remain independent of the journal location; their control-journal backends stay
 unsupported pending conformance. No journal access to source repositories is
-needed. Hosted cross-machine conformance and end-to-end workflow migration are
-tracked in [#9253](https://github.com/fullsend-ai/fullsend/issues/9253); local
-fake-backend and HTTP-adapter tests do not establish that acceptance.
+needed. Local fake-backend and HTTP-adapter tests do not establish hosted
+acceptance.
+
+> **Planned:** Hosted cross-machine conformance and end-to-end workflow migration
+> remain tracked in [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
 
 Store only bounded identities, digests and receipts. Checksums detect corruption,
 not a writer's identity. Protected storage and host authorization supply that
@@ -131,6 +147,9 @@ installation responsibilities; exhaustion holds work rather than discarding
 unresolved operations.
 
 This initial command does not create journal-operation trace spans or capture
-journal payloads into telemetry. Journal/run trace correlation and metadata-only
-instrumentation remain implementation work in #9253. A journal receipt is not a
-replacement for the run's detailed telemetry or proof of a domain outcome.
+journal payloads into telemetry. A journal receipt is not a replacement for the
+run's detailed telemetry or proof of a domain outcome.
+
+> **Planned:** Journal-operation trace spans, journal/run trace correlation and
+> metadata-only instrumentation remain implementation work in
+> [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).

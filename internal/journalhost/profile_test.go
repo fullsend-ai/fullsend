@@ -93,7 +93,8 @@ func TestAuthorizerBindsCredentialScopeAndProtectedBranch(t *testing.T) {
 	require.NoError(t, err)
 	fc := forge.NewFakeClient()
 	fc.ProtectedBranches[p.Owner+"/"+p.Repo+"/"+p.Branch] = true
-	authorize := p.Authorizer(fc, getenv(env), "journal-private-token")
+	fc.ProtectedBranchRules[p.Owner+"/"+p.Repo+"/"+p.Branch] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{AccessLevel: 0}}}
+	authorize := p.Authorizer(writerClient{FakeClient: fc, id: 42}, getenv(env), "journal-private-token")
 	for _, action := range []string{"initialize", "read", "write"} {
 		require.NoError(t, authorize(ctx, p.Location(), action))
 	}
@@ -105,6 +106,7 @@ func TestAuthorizerBindsCredentialScopeAndProtectedBranch(t *testing.T) {
 	require.ErrorIs(t, authorize(ctx, p.Location(), "write"), gitlabroles.ErrIdentityMismatch)
 	env[gitlabroles.CustomSecretName("journal")] = "journal-private-token"
 	fc.ProtectedBranches[p.Owner+"/"+p.Repo+"/"+p.Branch] = false
+	delete(fc.ProtectedBranchRules, p.Owner+"/"+p.Repo+"/"+p.Branch)
 	require.Error(t, authorize(ctx, p.Location(), "write"))
 	fc.Errors["IsProtectedBranch"] = errors.New("server says journal-private-token")
 	err = authorize(ctx, p.Location(), "write")
@@ -135,7 +137,8 @@ func TestAuthorizerStopsWhenProtectedProfileChanges(t *testing.T) {
 	require.NoError(t, err)
 	fc := forge.NewFakeClient()
 	fc.ProtectedBranches[p.Owner+"/"+p.Repo+"/"+p.Branch] = true
-	authorize := p.Authorizer(fc, getenv(env), "journal-private-token")
+	fc.ProtectedBranchRules[p.Owner+"/"+p.Repo+"/"+p.Branch] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{AccessLevel: 0}}}
+	authorize := p.Authorizer(writerClient{FakeClient: fc, id: 42}, getenv(env), "journal-private-token")
 	require.NoError(t, authorize(context.Background(), p.Location(), "write"))
 	delete(env, ProfileEnv)
 	require.Error(t, authorize(context.Background(), p.Location(), "write"))
@@ -152,4 +155,73 @@ func TestJournalCredentialCannotReuseAssessmentRole(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, token)
 	require.NotContains(t, err.Error(), "assessment-only-secret")
+}
+
+type writerClient struct {
+	*forge.FakeClient
+	id          int
+	identityErr error
+}
+
+func (c writerClient) GetAuthenticatedUserID(context.Context) (int, error) {
+	return c.id, c.identityErr
+}
+
+func TestAuthorizerRequiresWriterOnlyEffectiveGrants(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		push, merge []forge.ProtectedBranchAccess
+		pattern     string
+		denied      bool
+	}{
+		{"writer", []forge.ProtectedBranchAccess{{UserID: 42}}, []forge.ProtectedBranchAccess{{UserID: 42}}, "fullsend-*", false},
+		{"developer push", []forge.ProtectedBranchAccess{{AccessLevel: 30}}, []forge.ProtectedBranchAccess{{}}, "*", true},
+		{"maintainer merge", []forge.ProtectedBranchAccess{{UserID: 42}}, []forge.ProtectedBranchAccess{{AccessLevel: 40}}, "*", true},
+		{"other user", []forge.ProtectedBranchAccess{{UserID: 43}}, []forge.ProtectedBranchAccess{{}}, "*", true},
+		{"group", []forge.ProtectedBranchAccess{{GroupID: 3}}, []forge.ProtectedBranchAccess{{}}, "*", true},
+		{"key", []forge.ProtectedBranchAccess{{DeployKeyID: 3, AccessLevel: 40}}, []forge.ProtectedBranchAccess{{}}, "*", true},
+		{"missing push", nil, []forge.ProtectedBranchAccess{{}}, "*", true},
+		{"missing merge", []forge.ProtectedBranchAccess{{UserID: 42}}, nil, "*", true},
+		{"unknown pattern", []forge.ProtectedBranchAccess{{UserID: 42}}, []forge.ProtectedBranchAccess{{}}, "fullsend-?", true},
+		{"unrelated broad rule", []forge.ProtectedBranchAccess{{AccessLevel: 30}}, []forge.ProtectedBranchAccess{{AccessLevel: 30}}, "other*", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := trustedEnv(t)
+			p, err := Load(getenv(env))
+			require.NoError(t, err)
+			fc := forge.NewFakeClient()
+			key := p.Owner + "/" + p.Repo + "/"
+			fc.ProtectedBranches[key+p.Branch] = true
+			fc.ProtectedBranchRules[key+p.Branch] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{}}}
+			fc.ProtectedBranchRules[key+tc.pattern] = &forge.ProtectedBranchRule{Name: tc.pattern, PushAccessLevels: tc.push, MergeAccessLevels: tc.merge}
+			err = p.Authorizer(writerClient{FakeClient: fc, id: 42}, getenv(env), "journal-private-token")(context.Background(), p.Location(), "write")
+			if tc.denied {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestWriterIsolationFailsClosed(t *testing.T) {
+	env := trustedEnv(t)
+	p, err := Load(getenv(env))
+	require.NoError(t, err)
+	fc := forge.NewFakeClient()
+	require.Error(t, p.verifyWriterIsolation(context.Background(), fc))
+	require.Error(t, p.verifyWriterIsolation(context.Background(), writerClient{FakeClient: fc, id: 0}))
+	require.Error(t, p.verifyWriterIsolation(context.Background(), writerClient{FakeClient: fc, id: 42, identityErr: errors.New("denied")}))
+	client := writerClient{FakeClient: fc, id: 42}
+	require.Error(t, p.verifyWriterIsolation(context.Background(), client))
+	fc.Errors["ListProtectedBranches"] = errors.New("denied")
+	require.Error(t, p.verifyWriterIsolation(context.Background(), client))
+	delete(fc.Errors, "ListProtectedBranches")
+	key := p.Owner + "/" + p.Repo + "/"
+	for _, grants := range [][]forge.ProtectedBranchAccess{{{}}, {{UserID: -1}}, {{AccessLevel: -1}}} {
+		fc.ProtectedBranchRules[key+p.Branch] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: grants, MergeAccessLevels: []forge.ProtectedBranchAccess{{}}}
+		require.Error(t, p.verifyWriterIsolation(context.Background(), client))
+	}
+	fc.ProtectedBranchRules[key+p.Branch] = &forge.ProtectedBranchRule{Name: "", PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}}
+	require.Error(t, p.verifyWriterIsolation(context.Background(), client))
 }

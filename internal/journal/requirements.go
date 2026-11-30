@@ -4,14 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"regexp"
 )
 
 // Requirement binds a mutation to another record's currently admitted inputs
 // and exact state. The same document CAS protects both records against races.
 type Requirement struct {
-	ID         string
-	Binding    string
+	ID      string
+	Binding string
+	// DataDigest hashes json.Marshal(record.Data), matching CLI JSON output.
 	DataDigest string
 }
 
@@ -41,7 +43,13 @@ func (b *requiredBackend) validateMutation(d Document) error {
 	if !ok || r.Binding != b.requirement.Binding {
 		return ErrBinding
 	}
-	sum := sha256.Sum256(r.Data)
+	// Match the compact, HTML-escaped RawMessage representation emitted by
+	// encoding/json (including the CLI), independent of document indentation.
+	data, err := json.Marshal(r.Data)
+	if err != nil {
+		return ErrBinding
+	}
+	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != b.requirement.DataDigest {
 		return ErrBinding
 	}

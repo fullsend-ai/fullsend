@@ -59,8 +59,10 @@ func TestVersionedWriteConflictAndNoRetry(t *testing.T) {
 			})
 			err := c.WriteFileIfRevision(context.Background(), "o", "r", "state", "journal.json", "old", "checkpoint", []byte("x"))
 			require.Error(t, err)
-			if status == 400 || status == 404 || status == 409 {
+			if status == 409 {
 				require.ErrorIs(t, err, forge.ErrConflict)
+			} else {
+				require.NotErrorIs(t, err, forge.ErrConflict)
 			}
 			require.Equal(t, int32(1), calls.Load())
 		})
@@ -86,6 +88,13 @@ func TestVersionedWriteRecognizesOnlyExactReferenceRaceRejection(t *testing.T) {
 		message  string
 		conflict bool
 	}{
+		{"missing project", http.StatusNotFound, "404 Project Not Found", false},
+		{"missing branch", http.StatusNotFound, "404 Branch Not Found", false},
+		{"empty commit message", http.StatusBadRequest, "commit_message is empty", false},
+		{"invalid last commit", http.StatusBadRequest, "last_commit_id is invalid", false},
+		{"unrelated changed setting", http.StatusBadRequest, "setting changed by administrator", false},
+		{"unrelated existing branch", http.StatusBadRequest, "Branch already exists", false},
+		{"file revision mismatch", http.StatusBadRequest, "You are attempting to update a file that has changed since you started editing it.", true},
 		{"reference CAS rejected", http.StatusBadRequest, rejection, true},
 		{"unknown bad request", http.StatusBadRequest, "reference update failed", false},
 		{"same text in server failure", http.StatusInternalServerError, rejection, false},

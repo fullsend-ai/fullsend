@@ -34,7 +34,7 @@ func newJournalCmd() *cobra.Command {
 	cmd.Flags().Uint64Var(&limit, "limit", 0, "maximum budget consumption")
 	cmd.Flags().StringVar(&required.ID, "require-record", "", "parent record required in the same conditional journal write")
 	cmd.Flags().StringVar(&required.Binding, "require-binding", "", "required parent input binding")
-	cmd.Flags().StringVar(&required.DataDigest, "require-data-digest", "", "SHA256 of exact observed parent data bytes")
+	cmd.Flags().StringVar(&required.DataDigest, "require-data-digest", "", "SHA256 of compact parent data JSON emitted by read")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		action := args[0]
 		allowed := map[string]bool{"initialize": true, "read": true, "admit": true, "claim": true, "renew": true, "release": true, "update": true, "rebind": true, "intent": true, "effect": true, "spend": true}
