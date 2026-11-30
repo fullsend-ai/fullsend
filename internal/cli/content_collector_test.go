@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -977,6 +978,8 @@ func TestContentCollector_CodexToolCallsCorrelateWithResults(t *testing.T) {
 				calls[part["id"].(string)] = string(args)
 			case "tool_call_response":
 				responses[part["id"].(string)] = part["response"]
+				assert.NotContains(t, part, "is_error", "every call in the capture succeeded")
+				assert.NotContains(t, part, "fullsend.truncated", "every result in the capture is whole")
 			}
 		}
 	}
@@ -1006,6 +1009,48 @@ func TestContentCollector_CodexToolCallsCorrelateWithResults(t *testing.T) {
 	require.Len(t, ids, 3, "the capture's two commands and its file write: %v", calls)
 	assert.Equal(t, map[string]any{ids["ls"]: "raw.ndjson\n", ids["cat"]: "hi\n"}, responses,
 		"the file change's empty result closes its span but records no part")
+}
+
+func TestContentCollector_CodexResultFlagsReachTheRecord(t *testing.T) {
+	// The live capture has no failed call and no partial result, so the
+	// wire's failure status and a skipped content block are checked here,
+	// through the real parser, on the hand-authored fixture and one line.
+	f, err := os.Open(filepath.Join("..", "runtime", "testdata", "codex", "mcp_and_file_change.ndjson"))
+	require.NoError(t, err)
+	t.Cleanup(func() { f.Close() })
+	mixed := `{"type":"item.completed","item":{"id":"item_20","type":"mcp_tool_call","server":"s","tool":"t","arguments":{},` +
+		`"result":{"content":[{"type":"text","text":"caption"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"structured_content":null},` +
+		`"error":null,"status":"completed"}}` + "\n"
+	c := newContentCollector(maxContentBytes)
+	_, err = agentruntime.ParseCodexStream(io.MultiReader(f, strings.NewReader(mixed)), c.Handle)
+	require.NoError(t, err)
+
+	res := c.Result("stop")
+	parts := map[string]map[string]any{}
+	for _, m := range decodeOutputMessages(t, res.OutputMessages) {
+		for _, p := range m["parts"].([]any) {
+			if part := p.(map[string]any); part["type"] == "tool_call_response" {
+				parts[part["id"].(string)] = part
+			}
+		}
+	}
+
+	require.Contains(t, parts, "item_2", "a failed call with no output is kept")
+	assert.Equal(t, true, parts["item_2"]["is_error"], "the failed patch")
+	require.Contains(t, parts, "item_4")
+	assert.Equal(t, true, parts["item_4"]["is_error"], "the errored MCP call")
+	require.Contains(t, parts, "item_8")
+	assert.Equal(t, true, parts["item_8"]["is_error"], "the declined command")
+	require.Contains(t, parts, "item_3")
+	assert.NotContains(t, parts["item_3"], "is_error", "the MCP call that succeeded")
+	require.Contains(t, parts, "item_9")
+	assert.NotContains(t, parts["item_9"], "is_error", "the command that succeeded")
+
+	require.Contains(t, parts, "item_20")
+	assert.Equal(t, "caption", parts["item_20"]["response"])
+	assert.Equal(t, true, parts["item_20"]["fullsend.truncated"], "the image block was skipped")
+	assert.NotContains(t, parts["item_20"], "is_error")
+	assert.True(t, res.Truncated)
 }
 
 func TestContentCollector_RedactsSecretsAndSurfacesFindings(t *testing.T) {

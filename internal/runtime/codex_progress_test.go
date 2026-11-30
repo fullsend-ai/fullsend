@@ -1106,7 +1106,7 @@ func TestParseCodexStream_ToolResultEdgeCases(t *testing.T) {
 	})
 }
 
-func TestCodexFirstID(t *testing.T) {
+func TestCodexFirstID_TakesTheFirstTopLevelID(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct{ raw, want string }{
@@ -1123,7 +1123,7 @@ func TestCodexFirstID(t *testing.T) {
 	}
 }
 
-func TestCodexHasValue(t *testing.T) {
+func TestCodexHasValue_FindsAnyScalar(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {

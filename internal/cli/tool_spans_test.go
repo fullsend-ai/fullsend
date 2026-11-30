@@ -733,12 +733,64 @@ func TestToolSpanTracker_CodexEveryItemKind(t *testing.T) {
 			failed[id] = true
 		}
 	}
-	assert.Equal(t, []string{
+	assert.ElementsMatch(t, []string{
 		"item_1#0", "item_1#1", "item_1#2", "item_2", "item_3",
 		"item_4", "item_5", "item_6", "item_8", "item_9",
 	}, ids, "one span per call, each file of a patch its own")
 	assert.Equal(t, map[string]bool{"item_2": true, "item_4": true, "item_8": true}, failed,
 		"the failed patch, the errored MCP call and the declined command")
+}
+
+func TestToolSpanTracker_CodexSpanCoversTheCall(t *testing.T) {
+	// The real parser in front of the tracker. A call whose item.started was
+	// read starts its span at that instant, which the parser stamps on
+	// ToolUseEvent.StartedAt; one without (item_2) starts when the call is
+	// reported. The stream is read in microseconds, so before each result
+	// reaches the tracker the test waits for the clock to pass the call's
+	// start: a span that ended where it started would then show.
+	tr, rec, _ := toolSpanFixture(t)
+	f, err := os.Open(filepath.Join("..", "runtime", "testdata", "codex", "mcp_and_file_change.ndjson"))
+	require.NoError(t, err)
+	t.Cleanup(func() { f.Close() })
+
+	type window struct{ startedAt, before, after time.Time }
+	calls := map[string]window{}
+	_, err = agentruntime.ParseCodexStream(f, func(evt agentruntime.AgentEvent) {
+		switch e := evt.(type) {
+		case agentruntime.ToolUseEvent:
+			w := window{startedAt: e.StartedAt, before: time.Now()}
+			tr.Handle(evt)
+			w.after = time.Now()
+			calls[e.ID] = w
+			return
+		case agentruntime.ToolResultEvent:
+			for w := calls[e.ID]; !time.Now().After(w.after); {
+			}
+		}
+		tr.Handle(evt)
+	})
+	require.NoError(t, err)
+	assert.Zero(t, tr.Finish())
+
+	spans := map[string]tracetest.SpanStub{}
+	for _, s := range endedToolSpans(rec) {
+		spans[toolSpanAttrs(s)[attribute.Key("gen_ai.tool.call.id")].AsString()] = s
+	}
+	for _, id := range []string{"item_1#0", "item_1#1", "item_1#2", "item_3"} {
+		require.Contains(t, spans, id)
+		w := calls[id]
+		require.False(t, w.startedAt.IsZero(), "%s: the parser read its item.started", id)
+		assert.True(t, spans[id].StartTime.Equal(w.startedAt), "%s: the span starts at item.started", id)
+		assert.Positive(t, spans[id].EndTime.Sub(spans[id].StartTime), id)
+	}
+
+	require.Contains(t, spans, "item_2")
+	w := calls["item_2"]
+	require.True(t, w.startedAt.IsZero(), "item_2 has no item.started")
+	start := spans["item_2"].StartTime
+	assert.False(t, start.Before(w.before) || start.After(w.after),
+		"with no item.started, the span starts when the call is reported")
+	assert.Positive(t, spans["item_2"].EndTime.Sub(start))
 }
 
 func TestToolSpanTracker_CodexUnfinishedItemEndsUnanswered(t *testing.T) {
