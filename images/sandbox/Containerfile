@@ -231,8 +231,8 @@ RUN curl -fsSL --retry 3 --retry-delay 5 \
 # carry the tarball SHA256) and set the two ARGs below:
 #   sha256sum <(curl -fsSL https://github.com/fullsend-ai/pi-inference-gateway/archive/refs/tags/v<ver>.tar.gz)
 # The last extension install locks the parent directory (see pi-xai-vertex).
-ARG PI_INFERENCE_GATEWAY_VERSION=0.2.0
-ARG PI_INFERENCE_GATEWAY_SHA256=359960609b3b6841f0cb3cd7d6c8b4a926d49c32c0237b01b2a8f5669c3a277d
+ARG PI_INFERENCE_GATEWAY_VERSION=0.3.0
+ARG PI_INFERENCE_GATEWAY_SHA256=8b30ec8bb0e1b756c97373d733e685a8f6ce2ac14f143cec2622d8abdc3baa56
 RUN curl -fsSL --retry 3 --retry-delay 5 \
       "https://github.com/fullsend-ai/pi-inference-gateway/archive/refs/tags/v${PI_INFERENCE_GATEWAY_VERSION}.tar.gz" \
       -o /tmp/pi-inference-gateway.tar.gz \
