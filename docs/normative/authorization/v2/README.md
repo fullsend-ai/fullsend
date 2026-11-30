@@ -731,7 +731,11 @@ evidence are bound to the current proposal revision. The gate is not a
 fullsend trust verdict, does not satisfy `human_min_role`, and does not mean
 overall mergeability. A harness that needs a fullsend role condition MUST
 express it separately over admitted `current_approvals` or `reviewers`,
-subject to their coverage; their actor admission is unchanged.
+subject to their coverage; their actor admission is unchanged. A harness
+written when the gate was always unknown, or that assumed it reflected only
+admitted actors, can now see `satisfied` or `unsatisfied`, and MUST add such
+an explicit `current_approvals` or `reviewers` condition if it depends on
+either property.
 Unanalyzable dynamic access requires a conservative broader plan
 or a fail-closed unresolved outcome.
 Cached fields or history may satisfy a planned read only after their source

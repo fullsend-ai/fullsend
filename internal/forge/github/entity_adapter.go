@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -475,12 +476,17 @@ func (a *EntityAdapter) branchRules(ctx context.Context, branch string) ([]branc
 		if err != nil {
 			return nil, err
 		}
-		var batch []branchRule
-		err = json.NewDecoder(resp.Body).Decode(&batch)
+		var body *[]branchRule
+		err = json.NewDecoder(resp.Body).Decode(&body)
 		resp.Body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("decode branch rules: %w", err)
 		}
+		if body == nil {
+			// A JSON null is not an empty rule list.
+			return nil, errors.New("decode branch rules: null response")
+		}
+		batch := *body
 		rules = append(rules, batch...)
 		if len(batch) < entityPageSize {
 			return rules, nil
@@ -557,7 +563,9 @@ func ruleRequiresApproval(r branchRule) (required, ok bool) {
 	if nonApprovalRuleTypes[r.Type] {
 		return false, true
 	}
-	if r.Type != "pull_request" {
+	if r.Type != "pull_request" || len(r.Parameters) == 0 {
+		// A pull_request rule without parameters carries no evidence about
+		// whether it requires an approval.
 		return false, false
 	}
 	for k, v := range r.Parameters {
@@ -567,20 +575,20 @@ func ruleRequiresApproval(r branchRule) (required, ok bool) {
 			// These settings do not make an approval mandatory.
 		case "required_approving_review_count":
 			var n int
-			if json.Unmarshal(v, &n) != nil || n < 0 {
+			if isJSONNull(v) || json.Unmarshal(v, &n) != nil || n < 0 {
 				return false, false
 			}
 			required = required || n > 0
 		case "require_code_owner_review", "require_last_push_approval",
 			"require_extra_approval_for_unattributed_changes":
 			var b bool
-			if json.Unmarshal(v, &b) != nil {
+			if isJSONNull(v) || json.Unmarshal(v, &b) != nil {
 				return false, false
 			}
 			required = required || b
 		case "required_reviewers":
 			var reviewers []json.RawMessage
-			if json.Unmarshal(v, &reviewers) != nil {
+			if isJSONNull(v) || json.Unmarshal(v, &reviewers) != nil {
 				return false, false
 			}
 			required = required || len(reviewers) > 0
@@ -589,6 +597,12 @@ func ruleRequiresApproval(r branchRule) (required, ok bool) {
 		}
 	}
 	return required, true
+}
+
+// isJSONNull reports whether v is a JSON null, which unmarshals into a zero
+// value without error and so must not be read as "no requirement".
+func isJSONNull(v json.RawMessage) bool {
+	return string(bytes.TrimSpace(v)) == "null"
 }
 
 // entityCollection describes how one collection is read.

@@ -141,6 +141,30 @@ func TestEntityAdapterApprovalGate(t *testing.T) {
 			rules: []any{pullRequestRule(map[string]any{"require_last_push_approval": "yes"})},
 			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
 		},
+		"pull request rule without parameters": {
+			rules: []any{map[string]any{"type": "pull_request"}},
+			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
+		},
+		"pull request rule with null parameters": {
+			rules: []any{pullRequestRule(nil)},
+			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
+		},
+		"pull request rule with empty parameters": {
+			rules: []any{pullRequestRule(map[string]any{})},
+			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
+		},
+		"null approval count": {
+			rules: []any{pullRequestRule(map[string]any{"required_approving_review_count": nil})},
+			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
+		},
+		"null flag": {
+			rules: []any{pullRequestRule(map[string]any{"require_code_owner_review": nil})},
+			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
+		},
+		"null required reviewers": {
+			rules: []any{pullRequestRule(map[string]any{"required_reviewers": nil})},
+			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
+		},
 		"malformed required reviewers": {
 			rules: []any{pullRequestRule(map[string]any{"required_reviewers": "team"})},
 			want:  ne.Unknown[ne.ApprovalGate](ne.ReasonUnsupported),
@@ -185,6 +209,7 @@ func TestEntityAdapterApprovalGateUnreadable(t *testing.T) {
 		},
 		"malformed branch": func(f *fakeEntityGraphQL) { f.rest[gateBranchPath] = []any{} },
 		"malformed rules":  func(f *fakeEntityGraphQL) { f.rest[gateRulesPath] = map[string]any{} },
+		"null rules":       func(f *fakeEntityGraphQL) { f.rest[gateRulesPath] = nil },
 		"review decision forbidden": func(f *fakeEntityGraphQL) {
 			f.respond = func(w http.ResponseWriter, req gqlRequest) bool {
 				if !strings.Contains(req.Query, "reviewDecision") {

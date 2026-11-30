@@ -66,9 +66,15 @@ func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.restReads = append(f.restReads, r.URL.RequestURI())
 		f.mu.Unlock()
-		require.Equal(f.t, http.MethodGet, r.Method)
+		if !assert.Equal(f.t, http.MethodGet, r.Method) {
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+			return
+		}
 		body, ok := f.rest[r.URL.Path]
-		require.True(f.t, ok, "unexpected REST read: %s", r.URL.Path)
+		if !assert.True(f.t, ok, "unexpected REST read: %s", r.URL.Path) {
+			http.Error(w, "unexpected REST read", http.StatusNotFound)
+			return
+		}
 		if status, isStatus := body.(restStatus); isStatus {
 			w.WriteHeader(int(status))
 			json.NewEncoder(w).Encode(map[string]any{"message": http.StatusText(int(status))})
@@ -78,7 +84,10 @@ func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req gqlRequest
-	require.NoError(f.t, json.NewDecoder(r.Body).Decode(&req))
+	if !assert.NoError(f.t, json.NewDecoder(r.Body).Decode(&req)) {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
 	f.mu.Unlock()
@@ -86,7 +95,10 @@ func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.Contains(req.Query, "reviewDecision") {
-		require.NotNil(f.t, f.approval, "unexpected approval-gate query")
+		if !assert.NotNil(f.t, f.approval, "unexpected approval-gate query") {
+			http.Error(w, "unexpected approval-gate query", http.StatusInternalServerError)
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{
 			"pullRequest": f.approval,
 		}}})
