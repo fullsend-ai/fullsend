@@ -415,6 +415,12 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ..
 			}
 		}
 	}
+	// The per-cycle limit is read from tracker.jira.poll. A config with no
+	// tracker block gets the default.
+	var tracker *config.JiraTrackingConfig
+	if tracking := cfg.IssueTracking(); tracking != nil {
+		tracker = tracking.Jira
+	}
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -423,7 +429,7 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ..
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
 
-		maxDispatches: cfg.IssueTracking().Jira.PollMaxDispatchesPerCycle(),
+		maxDispatches: tracker.PollMaxDispatchesPerCycle(),
 	}, nil
 }
 
