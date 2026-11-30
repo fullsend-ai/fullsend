@@ -123,6 +123,27 @@ func TestSecretRedactor_AuthorValueNestedCredential(t *testing.T) {
 	}
 }
 
+// TestSecretRedactor_AuthorValueNestedCredentialCrossesBoundary covers a
+// nested credential pair whose value contains an escaped quote of the
+// outer value's style. The outer json_field match stops at that quote, so
+// the nested pair crosses the exempt match's captured span.
+func TestSecretRedactor_AuthorValueNestedCredentialCrossesBoundary(t *testing.T) {
+	const tail = "tailtailtail"
+	r := NewSecretRedactor()
+	for _, input := range []string{
+		`{"author":"'password': 'headhead\"` + tail + `'"}`,
+		`{'author': '"password": "headhead\'` + tail + `"'}`,
+		`{"author":"'author': '/root/x', 'password': 'headhead\"` + tail + `'"}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			res := r.Scan(input)
+			assert.False(t, res.Safe)
+			assert.True(t, hasFinding(res, "json_field"), "want json_field finding, got %+v", res.Findings)
+			assert.NotContains(t, res.Sanitized, tail)
+		})
+	}
+}
+
 func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
 	assert.False(t, isExemptJSONKey(""))
 	assert.False(t, isExemptJSONKey(`"author`))

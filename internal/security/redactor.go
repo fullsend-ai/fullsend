@@ -151,9 +151,11 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 
 		// Other structural patterns: process matches in reverse order so
 		// byte offsets remain valid as we replace substrings.
-		locs := p.regex.FindAllStringSubmatchIndex(current, -1)
+		var locs [][]int
 		if p.name == "json_field" {
-			locs = expandExemptJSONMatches(p.regex, current, locs)
+			locs = findJSONFieldMatches(p.regex, current)
+		} else {
+			locs = p.regex.FindAllStringSubmatchIndex(current, -1)
 		}
 		for i := len(locs) - 1; i >= 0; i-- {
 			loc := locs[i]
@@ -215,40 +217,43 @@ func isExemptJSONKey(match string) bool {
 	return strings.EqualFold(match[1:1+end], "author")
 }
 
-// expandExemptJSONMatches drops json_field matches whose key is exempt (see
-// isExemptJSONKey) and replaces each with the matches found by rescanning
-// its value span. Matches do not overlap, so an exempt outer match would
-// otherwise swallow a credential pair nested inside its value, such as
-// {"author":"'password': '...'"}. The result stays ordered and
-// non-overlapping, as the reverse-order replacement loop requires.
-func expandExemptJSONMatches(re *regexp.Regexp, text string, locs [][]int) [][]int {
-	out := make([][]int, 0, len(locs))
-	for _, loc := range locs {
+// findJSONFieldMatches returns the json_field matches in text, skipping
+// matches whose key is exempt (see isExemptJSONKey). Matches do not
+// overlap, so an exempt outer match would otherwise swallow a credential
+// pair nested inside its value, such as {"author":"'password': '...'"}.
+// After an exempt match, scanning resumes at the start of its value in the
+// original text, not in a span cut at the value's captured end: the outer
+// pattern does not understand escapes, so a nested pair can cross that
+// boundary, as in {"author":"'password': 'x\"y'"}. The result stays ordered
+// and non-overlapping, as the reverse-order replacement loop requires.
+func findJSONFieldMatches(re *regexp.Regexp, text string) [][]int {
+	var out [][]int
+	pos := 0
+	for pos <= len(text) {
+		loc := re.FindStringSubmatchIndex(text[pos:])
+		if loc == nil {
+			break
+		}
+		for k := range loc {
+			if loc[k] >= 0 {
+				loc[k] += pos
+			}
+		}
 		if !isExemptJSONKey(text[loc[0]:loc[1]]) {
 			out = append(out, loc)
+			pos = loc[1]
 			continue
 		}
 		// The value is whichever capture group matched (double- or
-		// single-quoted); rescan just that span.
-		start, end := -1, -1
+		// single-quoted). It starts after the key, so pos always advances.
+		next := loc[1]
 		for g := len(loc)/2 - 1; g >= 1; g-- {
 			if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
-				start, end = loc[g*2], loc[g*2+1]
+				next = loc[g*2]
 				break
 			}
 		}
-		if start < 0 {
-			continue
-		}
-		nested := re.FindAllStringSubmatchIndex(text[start:end], -1)
-		for _, n := range nested {
-			for k := range n {
-				if n[k] >= 0 {
-					n[k] += start
-				}
-			}
-		}
-		out = append(out, expandExemptJSONMatches(re, text, nested)...)
+		pos = next
 	}
 	return out
 }
