@@ -83,6 +83,11 @@ for it.
 - This is a breaking change for Jira users: a repository or custom agent
   that relies on typed commands on Jira needs a label trigger before it
   upgrades.
+- Asking for an agent now works differently on Jira than on GitHub and
+  GitLab, where typed commands still start agents. This is a cost accepted to
+  make requests on Jira reliable, not a goal. Typed commands return to Jira,
+  and the difference goes away, only if a reliable way to handle them is
+  found.
 - `/fs-code --force` is no longer available from a Jira issue. When the code
   agent skips a run because a person's pull request is open, close that pull
   request and ask again. When it skips because the issue has child issues,
