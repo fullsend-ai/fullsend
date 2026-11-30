@@ -59,3 +59,51 @@ func TestSecretRedactor_SchemeWithoutCredentialUntouched(t *testing.T) {
 		})
 	}
 }
+
+// TestSecretRedactor_AuthorKeyKept covers a key that contains a json_field
+// trigger word only inside a longer word: "author" names a sender, such
+// as a codex child agent path, not a credential (#9944).
+func TestSecretRedactor_AuthorKeyKept(t *testing.T) {
+	r := NewSecretRedactor()
+	for _, input := range []string{
+		`{"type":"response_item","payload":{"type":"agent_message","author":"/root/correctness","recipient":"/root","content":[{"type":"input_text","text":"Sender: /root/correctness"}]}}`,
+		`{"author": "some-long-name"}`,
+		`{'author': '/root/correctness'}`,
+		`{"Author":"/root/correctness"}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			res := r.Scan(input)
+			assert.True(t, res.Safe, "unexpected findings: %+v", res.Findings)
+			assert.Empty(t, res.Sanitized)
+		})
+	}
+}
+
+// TestSecretRedactor_AuthKeysStillMasked guards the author exemption from
+// widening: keys the json_field rule targets stay masked, including when
+// they share a line with an author key.
+func TestSecretRedactor_AuthKeysStillMasked(t *testing.T) {
+	const value = "fakefakefakefake"
+	r := NewSecretRedactor()
+	for _, input := range []string{
+		`{"Authorization":"` + value + `"}`,
+		`{"authorization":"` + value + `"}`,
+		`{"auth_token":"` + value + `"}`,
+		`{"x-auth":"` + value + `"}`,
+		`{"author_token":"` + value + `"}`,
+		`{"authors":"` + value + `"}`,
+		`{"author":"/root/correctness","auth_token":"` + value + `"}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			res := r.Scan(input)
+			assert.False(t, res.Safe)
+			assert.True(t, hasFinding(res, "json_field"), "want json_field finding, got %+v", res.Findings)
+			assert.NotContains(t, res.Sanitized, value)
+		})
+	}
+}
+
+func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
+	assert.False(t, isExemptJSONKey(""))
+	assert.False(t, isExemptJSONKey(`"author`))
+}
