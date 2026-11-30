@@ -222,20 +222,28 @@ func hasJiraSource(ec *config.EntityConfig) bool {
 }
 
 // checkJiraPollScopeSupported rejects, before any write, an enabled Jira
-// discovery scope that install cannot provision: install writes the default
-// Jira credential secrets (FULLSEND_JIRA_*), which belong to the connection
-// named jira (translated from tracker.jira or declared as connections.jira).
-// Any other Jira connection needs its own credential binding, which install
-// does not provision. Selected explicit sources must also be bound
-// uniformly by the enabled agents (config.EntityConfig.CheckUniformSourceBindings).
+// discovery scope that install cannot provision or that the poller cannot
+// run. Install writes the default Jira credential secrets (FULLSEND_JIRA_*),
+// which belong to the connection translated from tracker.jira, named jira.
+// The jira-poll driver reuses those credentials only for that translated
+// connection (loadJiraPollSettings in internal/cli/poll.go): an explicit
+// connection, even one declared as connections.jira, has no separately
+// provisioned credential binding, so every scheduled poll would fail before
+// contacting Jira. Selected explicit sources must also be bound uniformly by
+// the enabled agents (config.EntityConfig.CheckUniformSourceBindings).
 func checkJiraPollScopeSupported(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
 	if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
 		return err
 	}
 	for _, name := range scope.Sources {
-		if c := ec.Sources[name].Connection; c.Name != config.ConnectionKindJira {
+		c := ec.Sources[name].Connection
+		if c.Name != config.ConnectionKindJira {
 			return fmt.Errorf("entity source %q discovers through connection %q, but install provisions the Jira credentials (%s) only for the connection named %s; rename the connection to %s or disable discovery",
 				name, c.Name, forge.SecretJiraToken, config.ConnectionKindJira, config.ConnectionKindJira)
+		}
+		if c.Origin != config.EntryTranslated {
+			return fmt.Errorf("entity source %q uses explicit connection %q: the jira-poll driver has no separately provisioned credential binding for explicit Jira connections, so discovery supports only the connection translated from tracker.jira; configure tracker.jira or disable discovery",
+				name, c.Name)
 		}
 	}
 	return nil

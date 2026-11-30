@@ -1247,7 +1247,12 @@ rejected.
   accepts `open`, `closed`, or `all`. Jira accepts JQL with balanced
   parentheses, which is always scoped to the source's projects.
 - **`discovery`** — Defaults to `true`. It permits polling only when an agent
-  binds the source in its primary `source` slot.
+  binds the source in its primary `source` slot. For a Jira source it also
+  decides whether `fullsend repos install` provisions the Jira poll resources
+  and credentials, as `tracker.jira.poll.enabled` does for the legacy block.
+  Install rejects an enabled Jira source whose connection is explicit, because
+  the `jira-poll` driver supports only the connection translated from
+  `tracker.jira`.
 
 An unbound reserved entry for a provider other than the configuration
 origin's is an inert preset. Unsupported providers or kinds are reported as

@@ -189,10 +189,12 @@ Before any write of a managed file, install and converge also compare the
 candidate and current effective configurations through the full runtime accessor
 chain (`kill_switch`, `roles`, `allowed_remote_resources`, agent `enabled:
 false` suppressions, the selected provider's
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`,
+`connections.<name>.allowed_targets` for an explicit connection, `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, and
-`progress.by_source.<source>`). A less-restrictive candidate is rejected unless
+`progress.by_source.<source>`; a candidate whose connections and entity sources
+do not resolve is reported under the key `connections`). A less-restrictive candidate is rejected unless
 the manifest explicitly declares that relaxation; a change to either
 `inference.gateway` field, including a preset introducing a gateway where an
 established installation has none configured, must be declared in the manifest;
@@ -677,10 +679,11 @@ its `entities.source` list. The Jira site, project, and query are read only
 from that configuration. No flag or environment variable supplies them.
 
 The default Jira credential flags and secret names below belong to the
-connection named `jira`: the one translated from `tracker.jira`, or an
-explicit `connections.jira`. A repo whose enabled discovery uses a Jira
-connection with any other name fails before any write, because install does
-not provision credentials for it.
+connection translated from `tracker.jira`, named `jira`. A repo whose enabled
+discovery uses any other Jira connection, including an explicit
+`connections.jira`, fails before any write: install does not provision
+credentials for it, and the `jira-poll` driver has no separately provisioned
+credential binding for explicit Jira connections.
 
 - **Enabled (`poll.enabled: true`, or a bound Jira source with
   discovery).** Install writes `--jira-token` as

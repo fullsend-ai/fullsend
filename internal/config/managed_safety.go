@@ -252,15 +252,17 @@ func CheckManagedSafetyGate(current PerRepoConfigReader, candidate PerRepoConfig
 // unresolvable current configuration grants nothing, and an unresolvable
 // candidate is reported.
 func connectionTargetRelaxations(current PerRepoConfigReader, candidate PerRepoConfigWriter, local *perRepoConfig) []SafetyRelaxation {
+	curConns := map[string]ResolvedConnection{}
+	curState := "unresolvable entity-source configuration"
+	if curEC, err := ResolveEntityConfig(current, nil); err == nil {
+		curConns = curEC.Connections
+		curState = "resolved"
+	}
 	candEC, err := ResolveEntityConfig(candidate, nil)
 	if err != nil {
 		// The resolution error may echo a rejected endpoint, so it is not
 		// copied into the report.
-		return []SafetyRelaxation{{Key: "connections", Current: "resolved", Candidate: "unresolvable entity-source configuration"}}
-	}
-	curConns := map[string]ResolvedConnection{}
-	if curEC, err := ResolveEntityConfig(current, nil); err == nil {
-		curConns = curEC.Connections
+		return []SafetyRelaxation{{Key: "connections", Current: curState, Candidate: "unresolvable entity-source configuration"}}
 	}
 	var out []SafetyRelaxation
 	for _, name := range sortedKeys(candEC.Connections) {

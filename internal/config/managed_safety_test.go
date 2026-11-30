@@ -379,10 +379,17 @@ func TestCheckManagedSafetyGate_UnresolvableCandidateFailsClosed(t *testing.T) {
 	got := CheckManagedSafetyGate(current, candidate)
 	require.Len(t, got, 1)
 	assert.Equal(t, "connections", got[0].Key)
+	assert.Equal(t, "resolved", got[0].Current)
 	assert.Equal(t, "unresolvable entity-source configuration", got[0].Candidate)
 
 	// An unresolvable current configuration grants nothing.
 	assert.Len(t, CheckManagedSafetyGate(candidate, current), 1)
+
+	// The report does not claim the current configuration resolved when it
+	// does not.
+	both := CheckManagedSafetyGate(candidate, candidate)
+	require.Len(t, both, 1)
+	assert.Equal(t, "unresolvable entity-source configuration", both[0].Current)
 }
 
 func TestCheckManagedSafetyGate_NilInputs(t *testing.T) {

@@ -538,9 +538,10 @@ func TestEffectiveJiraPollState(t *testing.T) {
 		assert.False(t, st.enabled)
 	})
 
-	// The canonical connections.jira and its entity source enable polling
-	// from the source's discovery setting, as tracker.jira.poll.enabled
-	// does for the legacy block.
+	// An explicit connections.jira and its entity source enable discovery
+	// from the source's discovery setting, but the jira-poll driver supports
+	// only the connection translated from tracker.jira, so install rejects
+	// an enabled explicit scope before provisioning poll resources.
 	canonical := func(discovery string) string {
 		return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
 			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n" + discovery +
@@ -548,31 +549,36 @@ func TestEffectiveJiraPollState(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, discovery string
-		enabled         bool
+		rejected        bool
 	}{
-		{name: "canonical discovery enabled", discovery: "    discovery: true\n", enabled: true},
-		{name: "canonical discovery disabled", discovery: "    discovery: false\n"},
+		{name: "explicit connection discovery enabled", discovery: "    discovery: true\n", rejected: true},
 		// An entity source's discovery defaults to true.
-		{name: "canonical discovery omitted", discovery: "", enabled: true},
+		{name: "explicit connection discovery omitted", discovery: "", rejected: true},
+		{name: "explicit connection discovery disabled", discovery: "    discovery: false\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			legacyPoll := "      enabled: false\n"
-			if tc.enabled {
-				legacyPoll = "      enabled: true\n"
-			}
-			legacy, err := effectiveJiraPollState(resolve(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n"+legacyPoll), nil)
-			require.NoError(t, err)
 			st, err := effectiveJiraPollState(resolve(t, canonical(tc.discovery)), nil)
-			require.NoError(t, err)
-			assert.Equal(t, tc.enabled, st.enabled)
-			assert.Equal(t, legacy.enabled, st.enabled, "the canonical and legacy forms converge the same poll resources")
-			require.NotNil(t, st.scope)
-			if tc.enabled {
-				assert.Equal(t, "https://example.atlassian.net", st.scope.Connection.BaseURL)
-				assert.Equal(t, []string{"PROJ"}, st.scope.Projects)
+			if tc.rejected {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `explicit connection "jira"`)
+				assert.Contains(t, err.Error(), "no separately provisioned credential binding")
+				return
 			}
+			require.NoError(t, err)
+			assert.False(t, st.enabled)
+			require.NotNil(t, st.scope)
 		})
 	}
+
+	t.Run("translated connection enables polling", func(t *testing.T) {
+		cfg := "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      enabled: true\n"
+		st, err := effectiveJiraPollState(resolve(t, cfg), nil)
+		require.NoError(t, err)
+		assert.True(t, st.enabled)
+		require.NotNil(t, st.scope)
+		assert.Equal(t, "https://example.atlassian.net", st.scope.Connection.BaseURL)
+		assert.Equal(t, []string{"PROJ"}, st.scope.Projects)
+	})
 
 	t.Run("discovery through a connection install does not provision", func(t *testing.T) {
 		cfg := "connections:\n  jira-eu:\n    kind: jira\n    base_url: https://eu.atlassian.net\n" +
