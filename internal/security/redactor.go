@@ -223,9 +223,11 @@ func isExemptJSONKey(match string) bool {
 // overlap, so an exempt outer match would otherwise swallow a credential
 // pair nested inside its value, such as {"author":"'password': '...'"}.
 // After an exempt match, scanning resumes at the start of its value in the
-// original text, not in a span cut at the value's captured end: the outer
-// pattern does not understand escapes, so a nested pair can cross that
-// boundary, as in {"author":"'password': 'x\"y'"}. The result stays ordered
+// original text, not in a span cut at the value's captured end, so a nested
+// pair is found whatever escapes its value holds, as in
+// {"author":"'password': 'x\"y'"}. The pattern's quoted values are
+// escape-aware: a backslash-escaped quote does not end a value, and an escape
+// pair counts once toward the 8-character floor. The result stays ordered
 // and non-overlapping, as the reverse-order replacement loop requires.
 func findJSONFieldMatches(re *regexp.Regexp, text string) [][]int {
 	var out [][]int
@@ -319,7 +321,7 @@ func defaultStructuralPatterns() []secretPattern {
 		// the mask keeps it visible. A bare value still ends at the first
 		// space, as in the PostToolUse hook.
 		{"env_assignment", `(?i)(?:^|\s)(?:export\s+)?((?:[A-Za-z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PASSWD|AUTH|API_KEY)(?:_[A-Za-z0-9]+)*)\s*=\s*(?:['"](?:(?:basic|bearer|token)[ \t]+)?)?([^\s"'}\]),;]{8,})['"]?`},
-		{"json_field", `(?:"[^"]*(?i:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?i:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"([^"]{8,})"|'([^']{8,})')`},
+		{"json_field", `(?:"[^"]*(?i:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?i:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"((?:[^"\\]|\\.){8,})"|'((?:[^'\\]|\\.){8,})')`},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},

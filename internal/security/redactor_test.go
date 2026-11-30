@@ -139,6 +139,36 @@ func TestSecretRedactor_AuthorValueNestedCredentialCrossesBoundary(t *testing.T)
 		`{"author":"'password': 'headhead\"` + tail + `'"}`,
 		`{'author': '"password": "headhead\'` + tail + `"'}`,
 		`{"author":"'author': '/root/x', 'password': 'headhead\"` + tail + `'"}`,
+		// Escaped quote of the nested value's own style.
+		`{"author":"'password': 'headhead\'` + tail + `'"}`,
+		`{'author': '"password": "headhead\"` + tail + `"'}`,
+		// Fewer than 8 characters before the escaped quote.
+		`{"author":"'password': 'head\'` + tail + `'"}`,
+		`{'author': '"password": "head\"` + tail + `"'}`,
+		`{"author":"'password': 'head\"` + tail + `'"}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			res := r.Scan(input)
+			assert.False(t, res.Safe)
+			assert.True(t, hasFinding(res, "json_field"), "want json_field finding, got %+v", res.Findings)
+			assert.NotContains(t, res.Sanitized, tail)
+		})
+	}
+}
+
+// TestSecretRedactor_JSONFieldEscapedQuote covers top-level credential values
+// that contain a backslash-escaped quote, in both quote styles: the escaped
+// quote does not end the value, so the text after it is masked too.
+func TestSecretRedactor_JSONFieldEscapedQuote(t *testing.T) {
+	const tail = "tailtailtail"
+	r := NewSecretRedactor()
+	for _, input := range []string{
+		`{"password":"headhead\"` + tail + `"}`,
+		`{'password': 'headhead\'` + tail + `'}`,
+		`{"password":"head\"` + tail + `"}`,
+		`{'password': 'head\'` + tail + `'}`,
+		`{"password":"headhead\'` + tail + `"}`,
+		`{'password': 'headhead\"` + tail + `'}`,
 	} {
 		t.Run(input, func(t *testing.T) {
 			res := r.Scan(input)
