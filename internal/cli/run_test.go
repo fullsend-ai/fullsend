@@ -3284,10 +3284,12 @@ func TestBuildFeedbackPrompt_Truncation(t *testing.T) {
 	long := strings.Repeat("x", maxFeedbackBytes+100)
 	prompt, _ := buildFeedbackPrompt(long)
 	assert.Contains(t, prompt, "\n[truncated: 100 bytes omitted]\n")
-	// The total prompt should be bounded: the injected feedback should be
-	// cut to maxFeedbackBytes plus the marker line.
-	assert.True(t, len(prompt) < maxFeedbackBytes+500,
-		"prompt length %d should be bounded", len(prompt))
+	// The fenced feedback is exactly maxFeedbackBytes of the input plus the
+	// marker line, which is added on top of the limit.
+	marker := "\n[truncated: 100 bytes omitted]\n"
+	want := strings.Repeat("x", feedbackHeadBytes) + marker + strings.Repeat("x", feedbackTailBytes)
+	assert.Equal(t, maxFeedbackBytes+len(marker), len(want))
+	assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+want+"\n"+feedbackDelimiterClose)
 }
 
 func TestBuildFeedbackPrompt_KeepsTrailingErrors(t *testing.T) {

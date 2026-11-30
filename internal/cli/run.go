@@ -95,10 +95,11 @@ const (
 	// lint/type-check diagnostics without overwhelming the model's context.
 	maxFeedbackBytes = 10 * 1024
 
-	// feedbackHeadBytes and feedbackTailBytes split maxFeedbackBytes between
-	// the start and the end of over-long validation output. Validators print
-	// their failures last, so most of the budget goes to the tail; the head
-	// keeps what was being validated. See #9850.
+	// Over-long validation feedback keeps its first feedbackHeadBytes (2 KiB)
+	// and last feedbackTailBytes (8 KiB), because its failures usually come
+	// near the end. They add up to maxFeedbackBytes; the
+	// "[truncated: N bytes omitted]" line is added on top of that limit.
+	// See #9850.
 	feedbackHeadBytes = 2 * 1024
 	feedbackTailBytes = maxFeedbackBytes - feedbackHeadBytes
 
@@ -4711,9 +4712,10 @@ func buildFeedbackPrompt(feedback string) (string, int) {
 // the feedback was cut (over maxFeedbackBytes) while it held what the
 // collector recognises only whole: compatibility characters, which only
 // its fold joins, or a URL whose userinfo, query or fragment maskURLs
-// masks — either cut can take the '@' that marks userinfo and leave the
-// password beside it. It checks the whole feedback, before the cuts, so
-// it covers both of them. Feedback cut with neither is recorded.
+// masks — the head cut can take the '@' that marks userinfo and leave the
+// password before it, and the tail cut can take the "https://" and leave
+// the userinfo after it. It checks the whole feedback, before the cuts,
+// so it covers both of them. Feedback cut with neither is recorded.
 func promptHidesAlterations(feedback string, sanitized int) bool {
 	if sanitized > 0 {
 		return true
@@ -4770,10 +4772,11 @@ func sanitizeFeedbackUnicode(feedback string) (string, int) {
 // of s, replacing what lies between with a "[truncated: N bytes omitted]"
 // line, where N is the number of bytes actually dropped. s is returned
 // unchanged when it fits in head+tail bytes. Both cuts move inward to a
-// rune boundary, so a multi-byte rune is never split: a byte-slice cut
-// would leave invalid UTF-8 in the middle of the agent prompt. A cut moves
-// at most utf8.UTFMax-1 bytes, so invalid input made of continuation bytes
-// cannot swallow the head or the tail.
+// rune boundary, so for valid UTF-8 a multi-byte rune is never split: a
+// byte-slice cut would leave invalid UTF-8 in the middle of the agent
+// prompt. A cut moves at most utf8.UTFMax-1 bytes, so invalid input made
+// of continuation bytes cannot swallow the head or the tail, but it can
+// still yield invalid output.
 func truncateMiddleUTF8(s string, head, tail int) string {
 	if len(s) <= head+tail {
 		return s
