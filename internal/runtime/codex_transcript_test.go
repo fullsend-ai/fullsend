@@ -110,8 +110,10 @@ func TestCodexParseTranscriptFile(t *testing.T) {
 }
 
 // TestCodexRun_StreamVerdictOverridesExitZero is the runtime half of the
-// exit-code contract: `codex exec` exits 0 on a failed turn, so a run whose
-// stream reports a failure must still be reported as failed.
+// exit-code contract: `codex exec` exits 1 on a failed turn but can exit 0
+// when its event stream closes before the turn completes, so a run whose
+// stream reports a failure must be reported as failed even when codex exits
+// 0, as the fake here does.
 func TestCodexRun_StreamVerdictOverridesExitZero(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "openshell.log")
 	storeDir := t.TempDir()
