@@ -86,11 +86,15 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
      The poller resolves it the same way
      `fullsend run` does: from the `fullsend-ai/agents` release tag that
      matches the fullsend release you run, or from `main` for a development
-     build. It reads the commit that ref points to at the start of the run,
-     authenticated with the same GitHub token `fullsend run` uses (`GH_TOKEN`,
-     `GITHUB_TOKEN` or `gh auth`) so the lookup does not depend on the
-     anonymous API rate limit. With no token it falls back to an anonymous
-     lookup.
+     build. It reads the commit that ref points to at the start of the run.
+     Authentication uses the same token sources as `fullsend run`, in order:
+     `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth`. The shipped GitHub workflow
+     passes its read-only job token to the poll step as `GH_TOKEN`. On GitLab,
+     supply `GITHUB_TOKEN` as a CI/CD variable (see
+     [GitLab requirements](#requirements)). With no token, the lookup is
+     anonymous and shares GitHub's unauthenticated API rate limit with other
+     jobs using the same public IP address. A refused lookup fails the poll
+     before checkpoints advance.
    - Every agent registered under `agents:` with a `source:` harness. An
      entry with a `source:` that has a built-in agent's name replaces that
      built-in.
@@ -1104,6 +1108,20 @@ for issues and merge requests.
   dispatches.
 - The effective config sets `tracker.jira.base_url`, `tracker.jira.project`,
   and `tracker.jira.poll.enabled: true` (see [Custom JQL](#custom-jql)).
+- When using built-in agents, the poll job needs HTTPS access to github.com,
+  including `api.github.com` and `raw.githubusercontent.com`, to resolve and
+  fetch `fullsend-ai/agents`. Set a GitHub token as a **masked, protected
+  `GITHUB_TOKEN` CI/CD variable** in the GitLab project. This is the same
+  variable `install-fullsend-cli.sh` accepts; the poll job inherits it and
+  the CLI uses it for the ref lookup. GitLab does not supply a GitHub token
+  automatically. `GH_TOKEN`, if also set, takes precedence for the poller.
+  GitLab job/role tokens and Jira credentials cannot replace this token.
+  Without a GitHub token or `gh auth`, the lookup is anonymous: GitHub allows
+  [60 unauthenticated API requests per hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users)
+  per public IP address, shared by every repository polling from that address.
+  Five repositories polling every five minutes can consume all 60 requests
+  with one ref lookup per cycle, before retries or other API calls. A
+  rate-limited lookup fails the poll without advancing checkpoints.
 - The poll job receives `FULLSEND_JIRA_TOKEN` and, for a bot user,
   `FULLSEND_JIRA_EMAIL`. A service account can use
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` instead (see

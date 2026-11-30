@@ -603,7 +603,9 @@ func TestNewCELMatcher_RestrictedAgentSourceAccess(t *testing.T) {
 // anonymous lookup only when no token is available.
 func TestNewJiraBuiltinResolver_TokenAuth(t *testing.T) {
 	var auth atomic.Value
+	var requests atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		auth.Store(r.Header.Get("Authorization"))
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -619,22 +621,27 @@ func TestNewJiraBuiltinResolver_TokenAuth(t *testing.T) {
 	lookup := func(t *testing.T) string {
 		t.Helper()
 		auth.Store("")
+		requests.Store(0)
 		opts := harness.ComposeOpts{WorkspaceRoot: t.TempDir()}
 		_, _, ok := newJiraBuiltinResolverFn()(context.Background(), "triage", opts)
 		assert.False(t, ok, "the fixture server has no agents repository")
+		assert.Positive(t, requests.Load(), "the resolver must attempt the ref lookup")
 		got, _ := auth.Load().(string)
 		return got
 	}
 
-	t.Run("token present", func(t *testing.T) {
-		t.Setenv("GH_TOKEN", "poll-token")
-		t.Setenv("GITHUB_TOKEN", "")
-		assert.Equal(t, "Bearer poll-token", lookup(t))
-	})
-
-	t.Run("no token", func(t *testing.T) {
-		t.Setenv("GH_TOKEN", "")
-		t.Setenv("GITHUB_TOKEN", "")
-		assert.Empty(t, lookup(t))
-	})
+	for _, tt := range []struct {
+		name, ghToken, githubToken, want string
+	}{
+		{name: "GH_TOKEN", ghToken: "poll-token", want: "Bearer poll-token"},
+		{name: "GITHUB_TOKEN", githubToken: "operator-token", want: "Bearer operator-token"},
+		{name: "GH_TOKEN takes precedence", ghToken: "poll-token", githubToken: "operator-token", want: "Bearer poll-token"},
+		{name: "no token"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GH_TOKEN", tt.ghToken)
+			t.Setenv("GITHUB_TOKEN", tt.githubToken)
+			assert.Equal(t, tt.want, lookup(t))
+		})
+	}
 }
