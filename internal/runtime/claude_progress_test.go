@@ -134,6 +134,12 @@ func TestExtractSafeContext(t *testing.T) {
 			want:     "",
 		},
 		{
+			name:     "bash command that is null",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": nil},
+			want:     "",
+		},
+		{
 			name:     "read without a file_path",
 			toolName: "Read",
 			input:    map[string]interface{}{"offset": 1},
@@ -189,6 +195,7 @@ func TestExtractSafeContextRejectsMalformedInput(t *testing.T) {
 		input json.RawMessage
 	}{
 		{"no input", nil},
+		{"input that is JSON null", json.RawMessage("null")},
 		{"input that is not JSON", json.RawMessage("not json")},
 		{"input that is not an object", json.RawMessage(`["command"]`)},
 	} {
