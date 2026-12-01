@@ -896,6 +896,27 @@ func validateJiraConnectionURLs(j *JiraTrackingConfig) error {
 	return nil
 }
 
+// DeclaresEntityConfig reports whether r's effective configuration declares
+// entity-source configuration: a connections entry of an entity kind (or a
+// reserved provider name without a kind) or any entity_sources entry. Such a
+// configuration cannot also take a legacy tracker setting (see
+// checkLegacyTrackerMix).
+func DeclaresEntityConfig(r PerRepoConfigReader) bool {
+	if len(r.ConfigEntitySources()) > 0 {
+		return true
+	}
+	for name, c := range r.ConfigConnections() {
+		kind := c.Kind
+		if kind == "" && isReservedProvider(name) {
+			kind = name
+		}
+		if isEntityConnectionKind(kind) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkLegacyTrackerMix rejects an effective configuration that combines the
 // legacy tracker setting (translated from provider) with entity-source
 // configuration: a connections entry of an entity kind (or a reserved

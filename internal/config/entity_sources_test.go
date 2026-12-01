@@ -981,3 +981,21 @@ func TestEffectiveYAML_EntitySources(t *testing.T) {
 	assert.Contains(t, string(out), "entity_sources:")
 	assert.Contains(t, string(out), "jira_related:")
 }
+
+func TestDeclaresEntityConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{name: "empty", body: "version: \"1\"\n"},
+		{name: "legacy tracker", body: "tracker:\n  github: {}\n"},
+		{name: "vault connection", body: "connections:\n  vault1:\n    kind: vault\n    vault_address: https://vault.example.com\n"},
+		{name: "reserved provider name without kind", body: "connections:\n  github: {}\n", want: true},
+		{name: "jira connection", body: "connections:\n  j:\n    kind: jira\n    base_url: https://example.atlassian.net\n", want: true},
+		{name: "entity source", body: "entity_sources:\n  github:\n    query: ''\n", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, DeclaresEntityConfig(parseEntityConfig(t, tc.body)))
+		})
+	}
+}
