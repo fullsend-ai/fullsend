@@ -80,6 +80,10 @@ needs an ADR.
 - The choice changes or supersedes an invariant in an Accepted ADR. Preserve
   the old record and write a new one for the changed decision.
 
+Here, **compatibility obligations** means a new durable promise about how
+components or configuration versions work together. It does not mean the
+ordinary need to preserve every user-facing command or field.
+
 **Do not write a new ADR when:**
 
 - You are **applying an existing invariant** to another runtime, provider,
@@ -104,13 +108,20 @@ needs an ADR.
   decision. Use a minor annotation as allowed above, and keep living documents
   current.
 
+**Borderline example — ADR 0157.** ADR 0157 leaves the actor authorization
+choices from ADR 0153 intact, so its startup check can look like a control under
+an existing security boundary. It also ends the implicit fallback for
+repositories using `jira-poll`, making an explicit authorization source a new
+requirement after a deprecation period. That new configuration promise changes
+the operating contract, so it warrants an ADR.
+
 [entity-context-snapshot ADR]:
   ../../docs/ADRs/0170-align-entity-context-snapshot-with-normalized-entity.md
 
 If the choice is still open, explore the alternatives in a problem doc. A new
 field, command, forge, or agent does not by itself establish a new invariant.
-Implementing a security control under an existing boundary does not either;
-changing that boundary may.
+Implementing a security control under an existing boundary does not by itself
+either; a new durable rule about configuration or operating behavior can.
 
 ## The Rules
 
