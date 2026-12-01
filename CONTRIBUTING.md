@@ -64,8 +64,8 @@ contribution.
   - If another maintainer authored or drove the change, that maintainer merges
     it after a different maintainer approves. For an agent-authored PR, treat
     the maintainer who triggered or drove the work as its originator.
-  - The approving maintainer merges bot-authored PRs and PRs from contributors
-    with Write access, unless another maintainer drove the change.
+  - The approving maintainer merges code-agent-authored PRs and PRs from
+    contributors with Write access, unless another maintainer drove the change.
 - **The PR author resolves review comments.** The author can address feedback
   and resolve the conversation themselves.
 - **If you need to block a PR on your feedback, use "Request changes."** A
@@ -77,7 +77,8 @@ contribution.
   review blocks the PR; do not resolve them to bypass the block. Once the
   reviewer clears the block by approving, or a maintainer dismisses the review
   because the reviewer is unavailable, the PR author resolves those threads as
-  usual.
+  usual. This is only applicable to project members with Write access or
+  higher.
 - **Be constructive.** Disagreement is expected and valuable. Critique ideas, not people. When you push back on a proposal, suggest an alternative or explain what concern drives your objection.
 
 ### Reworking a PR
