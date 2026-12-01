@@ -384,8 +384,9 @@ When an iteration reports usage for more than one model, the parent `agent` span
 > **Breaking change — mixed-model iterations:** `agent` spans for
 > mixed-model iterations (more than one `per_model_usage` entry) no
 > longer carry `gen_ai.usage.input_tokens` / `output_tokens` /
-> `cache_creation.input_tokens` / `cache_read.input_tokens`. Those values
-> move to the new `usage <model>` children, one per `per_model_usage` entry.
+> `cache_creation.input_tokens` / `cache_read.input_tokens` or
+> `fullsend.usage.input_includes_cache`. Those values move to the new
+> `usage <model>` children, one per `per_model_usage` entry.
 > Downstream consumers that summed `gen_ai.usage.*` directly off the `agent`
 > span will silently see missing or zero token counts for mixed-model
 > iterations going forward and must filter on `fullsend.usage.component`
@@ -397,7 +398,7 @@ When an iteration reports usage for more than one model, the parent `agent` span
 | Attribute | Present on | Description |
 |-----------|------------|-------------|
 | `fullsend.runtime` | `agent`, mixed-model `usage <model>` | Harness identity (`claude`, `pi`, …), distinct from `gen_ai.system` (the serving endpoint) |
-| `fullsend.usage.input_includes_cache` | `agent` | Emitted with `gen_ai.usage.input_tokens`, always `true`. Marks that count as including the two cache counters. Spans written before that change carry the count without it (see [Persisted token fields](#persisted-token-fields)) |
+| `fullsend.usage.input_includes_cache` | `agent`, mixed-model `usage <model>` | Emitted with `gen_ai.usage.input_tokens`, always `true`. Marks that count as including the two cache counters. Spans written before that change carry the count without it (see [Persisted token fields](#persisted-token-fields)) |
 | `fullsend.work_item_id` | `run` | Work item identity (e.g. `owner/repo#123`); primary cross-run correlation key |
 | `fullsend.agent` | `run` | Agent name |
 | `fullsend.cost_usd` | `run` (aggregated), `agent`, mixed-model `usage <model>` | Cost in USD, rounded to cents (see [Cost data contract](#cost-data-contract)). On mixed-model iterations the `agent` value is the iteration rollup and each `usage <model>` value is that component's share; do not sum both. |
