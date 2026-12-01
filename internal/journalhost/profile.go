@@ -39,21 +39,21 @@ func Load(getenv func(string) string) (Profile, error) {
 	}
 	raw := getenv(ProfileEnv)
 	if len(raw) == 0 || len(raw) > 16384 {
-		return p, errors.New("protected journal profile required")
+		return p, errProfileRequired
 	}
 	if err := strictjson.Decode([]byte(raw), &p); err != nil {
-		return Profile{}, errors.New("invalid protected journal profile")
+		return Profile{}, errInvalidProfile
 	}
 	u, err := url.Parse(p.BaseURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || p.Forge != "gitlab" || p.Owner == "" || p.Repo == "" || p.Branch == "" || p.Path == "" || p.Role == "" {
-		return Profile{}, errors.New("invalid protected journal profile")
+		return Profile{}, errInvalidProfile
 	}
 	if strings.Contains(p.Repo, "/") || path.Clean(p.Path) != p.Path || strings.HasPrefix(p.Path, "/") || strings.HasPrefix(p.Path, "../") || !strings.HasSuffix(p.Path, ".json") || strings.ContainsAny(p.Path, "\\%?#\r\n") || strings.ContainsAny(p.Branch, " \\%?#\r\n~^:*") || strings.Contains(p.Branch, "..") || strings.HasPrefix(p.Branch, "/") || strings.HasSuffix(p.Branch, "/") || strings.Contains(p.Branch, "@{") {
-		return Profile{}, errors.New("invalid protected journal scope")
+		return Profile{}, errInvalidScope
 	}
 	for _, part := range strings.Split(p.Owner+"/"+p.Repo, "/") {
 		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\%?#\r\n") {
-			return Profile{}, errors.New("invalid protected journal scope")
+			return Profile{}, errInvalidScope
 		}
 	}
 	return p, nil
@@ -66,12 +66,16 @@ func (p Profile) Location() journal.Location {
 func (p Profile) Credential(getenv func(string) string) (string, error) {
 	sel, err := gitlabroles.SelectAgent(p.Role, p.Role, getenv)
 	if err != nil {
-		return "", err
+		return "", errWriterRole
 	}
 	if string(sel.Registration.Name) != p.Role || sel.Registration.Kind != gitlabroles.RoleKindCustom || sel.Registration.Credential.Kind != gitlabroles.CredentialOwn || !sel.Registration.Has(gitlabroles.CapWriteRepository) {
-		return "", errors.New("registered journal writer role required")
+		return "", errWriterRole
 	}
-	return sel.Token(getenv)
+	token, err := sel.Token(getenv)
+	if err != nil {
+		return "", errWriterCredential
+	}
+	return token, nil
 }
 func (p Profile) Authorizer(client forge.Client, getenv func(string) string, authenticatingToken string) journal.AuthorizeFunc {
 	return func(ctx context.Context, loc journal.Location, action string) error {
@@ -80,7 +84,7 @@ func (p Profile) Authorizer(client forge.Client, getenv func(string) string, aut
 		}
 		currentProfile, err := Load(getenv)
 		if err != nil || currentProfile != p {
-			return errors.New("journal host profile changed")
+			return errProfileChanged
 		}
 		current, err := p.Credential(getenv)
 		if err != nil {
@@ -91,10 +95,10 @@ func (p Profile) Authorizer(client forge.Client, getenv func(string) string, aut
 		}
 		protected, err := client.IsProtectedBranch(ctx, p.Owner, p.Repo, p.Branch)
 		if err != nil {
-			return errors.New("journal branch protection could not be verified")
+			return errProtectionUnverified
 		}
 		if !protected {
-			return errors.New("journal requires protected control branch")
+			return errProtectedBranch
 		}
 		return p.verifyWriterIsolation(ctx, client)
 	}
@@ -107,7 +111,7 @@ func Open(getenv func(string) string) (*journal.Engine, *journal.ForgeBackend, e
 		return nil, nil, err
 	}
 	if !p.ExperimentalGitLab {
-		return nil, nil, errors.New("journal requires experimental_gitlab opt-in")
+		return nil, nil, errExperimentalOptIn
 	}
 	token, err := p.Credential(getenv)
 	if err != nil {
@@ -127,25 +131,24 @@ func Open(getenv func(string) string) (*journal.Engine, *journal.ForgeBackend, e
 // verifyWriterIsolation checks every matching rule: GitLab combines overlapping
 // protections permissively, so an exact rule cannot neutralize a broad wildcard.
 func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client) error {
-	denied := errors.New("journal requires writer-only branch push, merge and unprotect grants")
 	identity, ok := client.(interface {
 		GetAuthenticatedUserID(context.Context) (int, error)
 	})
 	if !ok {
-		return denied
+		return errWriterGrants
 	}
 	writer, err := identity.GetAuthenticatedUserID(ctx)
 	if err != nil || writer <= 0 {
-		return denied
+		return errWriterGrants
 	}
 	rules, err := client.ListProtectedBranches(ctx, p.Owner, p.Repo)
 	if err != nil {
-		return denied
+		return errWriterGrants
 	}
 	matched, canPush := false, false
 	for _, rule := range rules {
 		if rule.Name == "" || strings.ContainsAny(rule.Name, "\\?[] \t\r\n") {
-			return denied
+			return errWriterGrants
 		}
 		// GitLab protected-branch patterns support '*' across path separators.
 		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(rule.Name), `\*`, ".*") + "$"
@@ -155,24 +158,24 @@ func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client)
 		matched = true
 		// Missing grant metadata cannot establish isolation.
 		if len(rule.PushAccessLevels) == 0 || len(rule.MergeAccessLevels) == 0 || len(rule.UnprotectAccessLevels) == 0 {
-			return denied
+			return errWriterGrants
 		}
 		for _, grants := range [][]forge.ProtectedBranchAccess{rule.PushAccessLevels, rule.MergeAccessLevels} {
 			for _, grant := range grants {
 				if grant.GroupID != 0 || grant.DeployKeyID != 0 || grant.MemberRoleID != 0 || grant.UserID < 0 || grant.AccessLevel < 0 {
-					return denied
+					return errWriterGrants
 				}
 				if grant.UserID == writer {
 					continue
 				}
 				if grant.UserID != 0 || grant.AccessLevel != 0 {
-					return denied
+					return errWriterGrants
 				}
 			}
 		}
 		for _, grant := range rule.UnprotectAccessLevels {
 			if grant.UserID != writer || grant.GroupID != 0 || grant.DeployKeyID != 0 || grant.MemberRoleID != 0 || grant.AccessLevel < 0 {
-				return denied
+				return errWriterGrants
 			}
 		}
 		for _, grant := range rule.PushAccessLevels {
@@ -182,7 +185,7 @@ func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client)
 		}
 	}
 	if !matched || !canPush {
-		return denied
+		return errWriterGrants
 	}
 	return nil
 }

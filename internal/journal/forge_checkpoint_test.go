@@ -248,3 +248,15 @@ func TestIsDefiniteConflict(t *testing.T) {
 		})
 	}
 }
+
+func TestJournalInitializeUncertainAfterCreate(t *testing.T) {
+	ctx := context.Background()
+	fc := forge.NewFakeClient()
+	fc.BranchRefs["o/r/state"] = "tip"
+	client := &checkpointClient{Client: fc, writeError: errors.New("HTTP 409")}
+	backend, err := NewForgeBackend(client, Location{"o", "r", "state", "journal.json"}, func(context.Context, Location, string) error { return nil })
+	require.NoError(t, err)
+	require.ErrorIs(t, backend.Initialize(ctx), ErrUncertain)
+	_, _, err = backend.Load(ctx)
+	require.NoError(t, err)
+}

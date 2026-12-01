@@ -14,7 +14,16 @@ import (
 // ReadVersionedFile returns GitLab's last_commit_id, which is the precondition
 // its file update API actually enforces. A branch tip is not equivalent.
 func (c *LiveClient) ReadVersionedFile(ctx context.Context, owner, repo, branch, path string) ([]byte, string, error) {
-	apiPath := fmt.Sprintf("/projects/%s/repository/files/%s?ref=%s", projectPath(owner, repo), url.PathEscape(path), url.QueryEscape(branch))
+	// Resolve the branch through the branch endpoint, then read its immutable
+	// commit. The Files API also accepts tag names for ref.
+	tip, err := c.GetBranchRef(ctx, owner, repo, branch)
+	if err != nil {
+		return nil, "", err
+	}
+	if tip == "" {
+		return nil, "", fmt.Errorf("versioned file branch tip unavailable")
+	}
+	apiPath := fmt.Sprintf("/projects/%s/repository/files/%s?ref=%s", projectPath(owner, repo), url.PathEscape(path), url.QueryEscape(tip))
 	resp, err := c.get(ctx, apiPath)
 	if err != nil {
 		return nil, "", err
@@ -23,11 +32,12 @@ func (c *LiveClient) ReadVersionedFile(ctx context.Context, owner, repo, branch,
 		Content  string `json:"content"`
 		Encoding string `json:"encoding"`
 		Revision string `json:"last_commit_id"`
+		CommitID string `json:"commit_id"`
 	}
 	if err = decodeJSON(resp, &f); err != nil {
 		return nil, "", err
 	}
-	if f.Revision == "" || f.Encoding != "base64" {
+	if f.CommitID != tip || f.Revision == "" || f.Encoding != "base64" {
 		return nil, "", fmt.Errorf("versioned file metadata unavailable")
 	}
 	data, err := base64.StdEncoding.DecodeString(f.Content)
@@ -64,7 +74,7 @@ func (c *LiveClient) WriteFileIfRevision(ctx context.Context, owner, repo, branc
 				apiErr.Message == fmt.Sprintf("Could not update refs/heads/%s. Please refresh and try again.", branch))
 		fileRejected := apiErr.StatusCode == http.StatusBadRequest && ((method == http.MethodPost && apiErr.Message == "A file with this name already exists") ||
 			(method == http.MethodPut && apiErr.Message == "You are attempting to update a file that has changed since you started editing it."))
-		if referenceCASRejected || fileRejected || apiErr.StatusCode == http.StatusConflict {
+		if referenceCASRejected || fileRejected {
 			return fmt.Errorf("%w: conditional file write rejected", forge.ErrConflict)
 		}
 	}

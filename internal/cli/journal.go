@@ -115,21 +115,27 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 	}
 	return cmd
 }
+
+var errJournalJSONInput = errors.New("bounded JSON input required")
+
 func readJournalJSON(r io.Reader) (json.RawMessage, error) {
 	data, err := io.ReadAll(io.LimitReader(r, journal.MaxDocumentBytes+1))
 	if err != nil || len(data) > journal.MaxDocumentBytes || !json.Valid(data) {
-		return nil, errors.New("bounded JSON input required")
+		return nil, errJournalJSONInput
 	}
 	return json.RawMessage(data), nil
 }
 func sanitizeJournalError(err error) error {
-	for _, known := range []error{journal.ErrUncertain, journal.ErrIntegrity, journal.ErrOwnership, journal.ErrBinding, journal.ErrNotFound, journal.ErrTransition, journal.ErrBudget, context.Canceled, context.DeadlineExceeded} {
+	for _, known := range []error{journal.ErrUncertain, journal.ErrIntegrity, journal.ErrOwnership, journal.ErrBinding, journal.ErrNotFound, journal.ErrTransition, journal.ErrBudget, errJournalJSONInput, context.Canceled, context.DeadlineExceeded} {
 		if errors.Is(err, known) {
 			return known
 		}
 	}
 	if journal.IsDefiniteConflict(err) {
 		return journal.ErrConflict
+	}
+	if guidance := journalhost.OperatorError(err); guidance != nil {
+		return guidance
 	}
 	return errors.New("journal operation failed; inspect control repository and connection permissions")
 }

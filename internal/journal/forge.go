@@ -42,10 +42,13 @@ func (b *ForgeBackend) Initialize(ctx context.Context) error {
 		return err
 	}
 	err = b.client.WriteFileIfRevision(ctx, b.location.Owner, b.location.Repo, b.location.Branch, b.location.Path, "", "Initialize Fullsend journal [skip ci]", content)
-	if errors.Is(err, forge.ErrConflict) {
+	if onlyConflict(err, forge.ErrConflict) {
 		return ErrConflict
 	}
-	return conflict(err)
+	if err != nil {
+		return fmt.Errorf("%w: create acknowledgement failed: %v", ErrUncertain, err)
+	}
+	return nil
 }
 func (b *ForgeBackend) Load(ctx context.Context) (Document, string, error) {
 	if err := b.authorize(ctx, b.location, "read"); err != nil {

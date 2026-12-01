@@ -15,6 +15,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/journal"
+	"github.com/fullsend-ai/fullsend/internal/journalhost"
 	"github.com/stretchr/testify/require"
 )
 
@@ -98,6 +99,8 @@ func TestJournalCLIRejectsMalformedAndUnownedOperations(t *testing.T) {
 	require.NoError(t, err)
 	_, err = runJournal(t, opener, "", "spend", "--id", "case", "--owner", "wrong", "--generation", "1", "--counter", "attempts", "--limit", "1")
 	require.ErrorIs(t, err, journal.ErrOwnership)
+	_, err = runJournal(t, opener, "{", "admit", "--id", "case", "--binding", "sha")
+	require.EqualError(t, err, "bounded JSON input required")
 	opener = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
 		return nil, nil, errors.New("transport leaked token-secret")
 	}
@@ -158,4 +161,19 @@ func TestJournalCLIParentPredicatesRejectStaleEffect(t *testing.T) {
 		_, err = runJournal(t, opener, "", a...)
 		require.ErrorIs(t, err, journal.ErrBinding)
 	}
+}
+
+func TestJournalCLISafeOperatorGuidance(t *testing.T) {
+	opener := func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+		_, err := journalhost.Load(func(string) string { return "" })
+		return nil, nil, fmt.Errorf("sensitive context: %w", err)
+	}
+	_, err := runJournal(t, opener, "", "initialize")
+	require.EqualError(t, err, "protected journal profile required")
+
+	opener = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+		return nil, nil, errors.New("protected journal profile required: sensitive context")
+	}
+	_, err = runJournal(t, opener, "", "initialize")
+	require.EqualError(t, err, "journal operation failed; inspect control repository and connection permissions")
 }

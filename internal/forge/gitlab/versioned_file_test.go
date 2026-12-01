@@ -15,16 +15,35 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
-func TestReadVersionedFileRequiresLastCommit(t *testing.T) {
-	for _, body := range []string{`{"encoding":"base64","content":"eA==","last_commit_id":"file-revision"}`, `{"encoding":"base64","content":"eA=="}`, `{"encoding":"text","content":"x","last_commit_id":"r"}`, `{"encoding":"base64","content":"!","last_commit_id":"r"}`, `bad`} {
-		t.Run(body, func(t *testing.T) {
+func TestReadVersionedFilePinsBranchCommit(t *testing.T) {
+	const tip = "1234567890123456789012345678901234567890"
+	const valid = `{"encoding":"base64","content":"eA==","last_commit_id":"file-revision","commit_id":"` + tip + `"}`
+	for _, tc := range []struct{ name, branchBody, fileBody string }{
+		{"same-named tag", `{"commit":{"id":"` + tip + `"}}`, valid},
+		{"missing branch tip", `{}`, valid},
+		{"branch decode error", `bad`, valid},
+		{"wrong commit", `{"commit":{"id":"` + tip + `"}}`, `{"encoding":"base64","content":"eA==","last_commit_id":"r","commit_id":"tag-tip"}`},
+		{"missing revision", `{"commit":{"id":"` + tip + `"}}`, `{"encoding":"base64","content":"eA==","commit_id":"` + tip + `"}`},
+		{"wrong encoding", `{"commit":{"id":"` + tip + `"}}`, `{"encoding":"text","content":"x","last_commit_id":"r","commit_id":"` + tip + `"}`},
+		{"bad content", `{"commit":{"id":"` + tip + `"}}`, `{"encoding":"base64","content":"!","last_commit_id":"r","commit_id":"` + tip + `"}`},
+		{"file decode error", `{"commit":{"id":"` + tip + `"}}`, `bad`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			c, mux := setupTest(t)
+			mux.HandleFunc("GET /api/v4/projects/o%2Fr/repository/branches/state", func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.branchBody)
+			})
 			mux.HandleFunc("GET /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
-				assert.Equal(t, "state", r.URL.Query().Get("ref"))
-				fmt.Fprint(w, body)
+				ref := r.URL.Query().Get("ref")
+				if ref == "state" {
+					fmt.Fprint(w, `{"encoding":"base64","content":"dGFn","last_commit_id":"tag-revision","commit_id":"tag-tip"}`)
+					return
+				}
+				assert.Equal(t, tip, ref)
+				fmt.Fprint(w, tc.fileBody)
 			})
 			data, rev, err := c.ReadVersionedFile(context.Background(), "o", "r", "state", "journal.json")
-			if body == `{"encoding":"base64","content":"eA==","last_commit_id":"file-revision"}` {
+			if tc.name == "same-named tag" {
 				require.NoError(t, err)
 				require.Equal(t, "x", string(data))
 				require.Equal(t, "file-revision", rev)
@@ -61,11 +80,7 @@ func TestVersionedWriteConflictAndNoRetry(t *testing.T) {
 			})
 			err := c.WriteFileIfRevision(context.Background(), "o", "r", "state", "journal.json", "old", "checkpoint", []byte("x"))
 			require.Error(t, err)
-			if status == 409 {
-				require.ErrorIs(t, err, forge.ErrConflict)
-			} else {
-				require.NotErrorIs(t, err, forge.ErrConflict)
-			}
+			require.NotErrorIs(t, err, forge.ErrConflict)
 			require.Equal(t, int32(1), calls.Load())
 		})
 	}

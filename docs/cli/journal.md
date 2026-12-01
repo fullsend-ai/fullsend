@@ -86,19 +86,23 @@ replayed. Exhausted conflicts still require caller recovery; do not force-push o
 merge competing JSON claims. These retries do not invoke an agent or repeat an
 external action.
 
-The GitLab Files API adapter recognizes HTTP 409 and exact HTTP 400 rejection
+The GitLab Files API adapter recognizes exact HTTP 400 rejection
 messages. The recognized reference-update messages are
 `9:reference update: reference does not point to expected object.` and
 `Could not update refs/heads/<branch>. Please refresh and try again.` for the
 requested branch. File-revision and file-exists recognition also depends on
-exact English text. Localized or unrecognized HTTP 400 responses are treated
-as uncertain. Use an English response locale for trials that require these
+exact English text. Generic HTTP 409, localized HTTP 400, and other unrecognized rejection
+responses are treated as uncertain. Use an English response locale for trials that require these
 automatic retries. Hosted verification across GitLab versions is pending.
 
 A lost acknowledgement or failed checkpoint verification returns
 `journal checkpoint outcome uncertain` and is never automatically retried. Mixed
 conflict/unknown errors, invalid readback, and changes to the target record stay
 uncertain. Ownership, binding, integrity and budget failures do not retry either.
+Reads and write verification resolve the configured branch through GitLab’s
+branch API and read the file at the reported commit. This avoids ambiguity
+when a tag has the same name.
+
 The backend keeps all authority in one bounded document, using GitLab's file
 revision guard in deployments that serialize writers. After an acknowledged Engine
 write, it validates the readback document and its exact intended record; unrelated

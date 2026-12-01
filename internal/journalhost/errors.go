@@ -1,0 +1,30 @@
+package journalhost
+
+import "errors"
+
+var (
+	errProfileRequired      = errors.New("protected journal profile required")
+	errInvalidProfile       = errors.New("invalid protected journal profile")
+	errInvalidScope         = errors.New("invalid protected journal scope")
+	errWriterRole           = errors.New("registered journal writer role required")
+	errWriterCredential     = errors.New("journal writer credential unavailable")
+	errProfileChanged       = errors.New("journal host profile changed")
+	errProtectionUnverified = errors.New("journal branch protection could not be verified")
+	errProtectedBranch      = errors.New("journal requires protected control branch")
+	errExperimentalOptIn    = errors.New("journal requires experimental_gitlab opt-in")
+	errWriterGrants         = errors.New("journal requires writer-only branch push, merge and unprotect grants")
+)
+
+// OperatorError returns fixed, non-sensitive guidance for recognized host errors.
+func OperatorError(err error) error {
+	for _, known := range []error{
+		errProfileRequired, errInvalidProfile, errInvalidScope, errWriterRole,
+		errWriterCredential, errProfileChanged, errProtectionUnverified,
+		errProtectedBranch, errExperimentalOptIn, errWriterGrants,
+	} {
+		if errors.Is(err, known) {
+			return known
+		}
+	}
+	return nil
+}
