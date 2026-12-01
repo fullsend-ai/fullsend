@@ -5331,8 +5331,8 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 	// Mixed-model iterations emit gen_ai.usage.* on per-model usage
 	// children instead of here, so a backend that auto-sums those keys
 	// (MLflow) cannot add this rollup to the components (#7550). The
-	// parent identity and fullsend.cost_usd stay; reasoning_tokens has
-	// no per-model counterpart and remains on this span.
+	// parent identity and fullsend.cost_usd stay. Components carry no
+	// reasoning attribute, so the reasoning count remains on this span.
 	if isMixedModelUsage(m) {
 		attrs = append(attrs, attribute.Bool(attrUsageRollup, true))
 	} else {

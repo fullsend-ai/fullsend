@@ -211,7 +211,7 @@ func usageOK(tr Trace, run Span, agents []Span) bool {
 			return true
 		}
 	}
-	// Mixed-model Pi iterations put gen_ai.usage.* on per-model usage
+	// Mixed-model iterations put gen_ai.usage.* on per-model usage
 	// children, not on the agent span, so MLflow cannot double-count
 	// the rollup with the components (#7550). Those children still
 	// satisfy the usage check.

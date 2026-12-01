@@ -108,7 +108,7 @@ Until then, agent-specific math still lands as a named Go scorer in fullsend,
 enabled only for the agents that list it.
 
 First scorer: **`trace_fitness`** (catalog id `em-001`) — span tree + expected
-attributes so later scorers can trust the trace. Mixed-model Pi traces put
+attributes so later scorers can trust the trace. Mixed-model traces put
 `gen_ai.usage.*` on `usage <model>` children rather than the `agent` span;
 the usage check follows those children (`fullsend.usage.component`).
 

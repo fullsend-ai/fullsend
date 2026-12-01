@@ -284,7 +284,7 @@ func TestScoreFitness_ProviderNameAccepted(t *testing.T) {
 	assert.Equal(t, LabelPass, r.Label)
 }
 
-// Mixed-model Pi traces put gen_ai.usage.* on usage-component children,
+// Mixed-model traces put gen_ai.usage.* on usage-component children,
 // not on the agent span, so MLflow cannot double-count. EM-001 must still
 // pass: the usage check follows those children (#7550).
 func TestScoreFitness_MixedModelUsageComponentsPass(t *testing.T) {

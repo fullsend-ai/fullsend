@@ -349,11 +349,16 @@ and are recognized by LLM-aware backends for GenAI dashboards.
 | `gen_ai.system` / `gen_ai.provider.name` | `anthropic` / `anthropic-vertex` | `agent`, and each mixed-model `usage <model>` child (serving endpoint of the model used on this span — varies by runtime; `system` is the pre-v1.37 name — both keys are emitted with the same value so EM-001 and modern backends agree. Not the runtime name: `fullsend.runtime` is the harness.) |
 | `gen_ai.request.model` | `claude-opus-4-6` | `agent` (parent resolved model); each mixed-model `usage <model>` child (that component's model id) |
 | `gen_ai.usage.input_tokens` / `output_tokens` / `cache_*_input_tokens` | `109938` | `agent` on single-model runs (`input_tokens` includes the two cache counters, per the GenAI convention — see [Persisted token fields](#persisted-token-fields)); mixed-model iterations emit these on `usage <model>` children instead of the `agent` span (see [Per-model usage components](#per-model-usage-components)) |
-| `gen_ai.usage.reasoning.output_tokens` | `4096` | `agent` (only when non-zero; a breakdown of `output_tokens` — see [Persisted token fields](#persisted-token-fields)) |
+| `gen_ai.usage.reasoning.output_tokens` | `4096` | `agent` (only when non-zero; a breakdown of `output_tokens` — see [Persisted token fields](#persisted-token-fields)). Never on `usage <model>` children: a mixed-model iteration keeps its count on the `agent` span (see [Per-model usage components](#per-model-usage-components)) |
 
 Provider identity is the **serving endpoint**, not the model publisher and not the agent runtime. Claude Code reports `anthropic`. Pi reports the prefix of the resolved `provider/id` spec (`anthropic-vertex`, `xai-vertex`, `google-vertex`, `openai`, `anthropic`): a Claude model on Vertex is `anthropic-vertex` even though the publisher is Anthropic, because that is the catalog and credential path the run used. `fullsend.runtime` (`claude`, `pi`, …) stays a separate fullsend attribute. Fullsend does not emit `mlflow.*` attributes; backends that derive native cost fields do so from these portable GenAI keys.
 
-When an iteration reports usage for more than one model, the parent `agent` span keeps the parent serving-endpoint identity and the iteration's `fullsend.cost_usd` rollup, and one `usage <model>` child is emitted per `per_model_usage` entry. Each child carries that component's provider, model, tokens, request count, and cost. See [Per-model usage components](#per-model-usage-components).
+When an iteration reports usage for more than one model, the parent `agent`
+span keeps the parent serving-endpoint identity and the iteration's
+`fullsend.cost_usd` rollup, and one `usage <model>` child is emitted per
+`per_model_usage` entry. Each child carries that component's provider, model,
+tokens, request count, and cost. See
+[Per-model usage components](#per-model-usage-components).
 
 > **Breaking change — Pi runtime:** `agent` spans from the Pi runtime used to
 > report the literal string `pi` under `gen_ai.system`. They now report the
@@ -401,7 +406,7 @@ When an iteration reports usage for more than one model, the parent `agent` span
 | `fullsend.usage.input_includes_cache` | `agent`, mixed-model `usage <model>` | Emitted with `gen_ai.usage.input_tokens`, always `true`. Marks that count as including the two cache counters. Spans written before that change carry the count without it (see [Persisted token fields](#persisted-token-fields)) |
 | `fullsend.work_item_id` | `run` | Work item identity (e.g. `owner/repo#123`); primary cross-run correlation key |
 | `fullsend.agent` | `run` | Agent name |
-| `fullsend.cost_usd` | `run` (aggregated), `agent`, mixed-model `usage <model>` | Cost in USD, rounded to cents (see [Cost data contract](#cost-data-contract)). On mixed-model iterations the `agent` value is the iteration rollup and each `usage <model>` value is that component's share; do not sum both. |
+| `fullsend.cost_usd` | `run` (aggregated), `agent`, mixed-model `usage <model>` | Cost in USD, rounded to cents (see [Cost data contract](#cost-data-contract)). On mixed-model iterations the `agent` value is the iteration rollup and each `usage <model>` value is that component's share; do not sum both. Codex reports no cost, so on a Codex run the value is always `0`. Read it as not reported, not as free (see [Per-model usage components](#per-model-usage-components)). |
 | `fullsend.usage.rollup` | `agent` | Present (`true`) on mixed-model iterations: this span is the parent/root rollup, not a billable component. Absent on single-model runs. |
 | `fullsend.usage.component` | `usage <model>` | Present (`true`) on each per-model usage child. Query this flag (not span name) to sum billable tokens/cost without the parent rollup. |
 | `fullsend.usage.model_spec` | `usage <model>` | The `per_model_usage` key that produced this child (`anthropic-vertex/claude-sonnet-5`, `xai-vertex/xai/grok-4.6`, `unknown`). |
@@ -532,8 +537,8 @@ spec is keyed `unknown` (provider and model `unknown`) rather than dropped. Pi
 keys carry their serving endpoint as a `provider/id` prefix. Claude and Codex
 keys are model ids and inherit the iteration's serving endpoint, including
 `gateway` when that route is selected. Claude reports no per-model request
-count (`fullsend.usage.requests` is `0`); Codex reports no dollar cost
-(`fullsend.cost_usd` is `0`).
+count (`fullsend.usage.requests` is `0`). Codex reports no dollar cost, so
+`fullsend.cost_usd` is `0` there, which means not reported (see below).
 
 **How to query without double-counting.** The parent `agent` span is a rollup:
 it keeps the parent identity and the iteration's `fullsend.cost_usd`, and is
@@ -541,8 +546,8 @@ marked `fullsend.usage.rollup=true`. It does **not** carry
 `gen_ai.usage.input_tokens` / `output_tokens` / `cache_*_input_tokens` on
 mixed-model iterations, because backends that auto-sum those keys (MLflow; ADR
 0050, 2026-08-18) would otherwise add the rollup to the components.
-The `gen_ai.usage.reasoning.output_tokens` breakdown has no per-model
-counterpart and stays on the `agent` span.
+The `gen_ai.usage.reasoning.output_tokens` breakdown is not split by model
+and stays on the `agent` span (see below).
 
 Billable tokens and cost live on the children
 (`fullsend.usage.component=true`). Filter on that flag — not on span name —
@@ -554,6 +559,33 @@ it is not auto-summed with GenAI usage. Across retry iterations, each `agent`
 span (and its children, if mixed) covers that iteration only; the root remains
 the run rollup. The [worked example](#worked-example) shows a null-safe filter
 that reads single-model `agent` spans and mixed-model components together.
+
+**Gaps to show as unknown.** A dashboard that reads the components should
+show three cases as unknown, not as zero or as complete.
+
+- **Cost that was not reported.** No attribute marks a cost as unreported.
+  Codex reports no dollar cost, so on a Codex run `fullsend.cost_usd` is `0`
+  on the `run` span, every `agent` span and every component. Show it as not
+  reported rather than as free, and estimate it from the tokens if you need
+  a figure. `agent` spans and components carry `fullsend.runtime`. The root
+  `run` span does not, so take the runtime from its `agent` spans or from
+  `runtime` in `metrics.json`.
+  [Computing dollar cost from token telemetry](#computing-dollar-cost-from-token-telemetry)
+  covers this case and a Claude iteration interrupted before its result,
+  which has no reported cost either.
+- **Components left out by the cap.** When the `agent` span carries
+  `fullsend.usage.dropped`, that many specs have no component, so the
+  components cover only part of the iteration. `per_model_usage` in
+  `metrics.json` has no such limit.
+- **Reasoning by model.** Components carry no reasoning count. Their
+  `gen_ai.usage.output_tokens` already includes reasoning, so output is
+  complete, but the trace does not split reasoning by model (on Codex,
+  `per_model_usage` in `metrics.json` does). The iteration's count stays
+  on the `agent` span as `gen_ai.usage.reasoning.output_tokens` (absent when
+  zero). On pi it counts only the parent's own reasoning, because the usage
+  record written for each pi sub-agent has no reasoning count.
+
+The worked example reads the last two from the `agent` span.
 
 When no components were dropped by the 1,024-span cap, the sum of component
 uncached input (`input_tokens` minus the two cache attributes), cache-creation,
@@ -568,7 +600,10 @@ per component: three components each costing $0.006 round individually to $0.01
 This is the same class of discrepancy as the agent-vs-root rounding caveat
 below, one level down.
 
-This is usage attribution, not the recursive sub-agent span expansion [ADR 0050](../../ADRs/0050-distributed-tracing-instrumentation.md) deferred: the children are near-zero-duration, carry no turns or content, and are keyed by model spec rather than by `Agent`-tool call.
+This is usage attribution, not the recursive sub-agent span expansion
+[ADR 0050](../../ADRs/0050-distributed-tracing-instrumentation.md) deferred:
+the children are near-zero-duration, carry no turns or content, and are keyed
+by model spec rather than by `Agent`-tool call.
 
 ## Cost data contract
 
@@ -782,8 +817,11 @@ on a single-model iteration, or each `usage <model>` component
 (`fullsend.usage.component=true`) on a mixed-model one. The mixed-model
 `agent` span is a rollup (`fullsend.usage.rollup=true`) with no
 `gen_ai.usage.input_tokens` or cache attributes, so the filter skips it and
-defaults any missing counter to zero rather than failing on `null`. The
-filter normalizes two fields, so old and new files read the same way. `input` is
+defaults any missing counter to zero rather than failing on `null`. A
+component has no reasoning count of its own, so the filter reports its
+`reasoning` as `null`, not `0`. The second query below reads the iteration's
+count, and any dropped components, from the rollup. The filter normalizes two
+fields, so old and new files read the same way. `input` is
 uncached input: on a span that carries
 `fullsend.usage.input_includes_cache` it is `gen_ai.usage.input_tokens`
 minus the two cache attributes, and on an older span, which has no such
@@ -805,8 +843,9 @@ jq -c '
   | ((.["gen_ai.usage.cache_creation.input_tokens"] // 0) | tonumber) as $cache_creation
   | ((.["gen_ai.usage.cache_read.input_tokens"] // 0) | tonumber) as $cache_read
   | (.["fullsend.usage.input_includes_cache"] == true) as $input_includes_cache
+  | (.["fullsend.usage.component"] == true) as $component
   | ((.["gen_ai.usage.reasoning.output_tokens"] // .["gen_ai.usage.reasoning_tokens"] // 0) | tonumber) as $reasoning
-  | (has("gen_ai.usage.reasoning.output_tokens") | not) as $before_new_key
+  | ((has("gen_ai.usage.reasoning.output_tokens") or $component) | not) as $before_new_key
   | (.["fullsend.runtime"] == "codex" or .["fullsend.runtime"] == "opencode") as $kept_reasoning_out
   | {
       runtime: .["fullsend.runtime"],
@@ -817,7 +856,7 @@ jq -c '
                + (if $before_new_key and $kept_reasoning_out then $reasoning else 0 end)),
       cache_creation: $cache_creation,
       cache_read: $cache_read,
-      reasoning: $reasoning
+      reasoning: (if $component then null else $reasoning end)
     }
 ' run-telemetry.jsonl
 ```
@@ -853,8 +892,10 @@ cost = 1000/1e6 * 2.00
 Reasoning has no term of its own, because `output` already includes it on
 every runtime. If the provider prices reasoning differently from other
 output, split output into `output - reasoning` and `reasoning` and price
-each once. When you price from `metrics.json` instead, add a reasoning term
-for Codex and OpenCode, as described above.
+each once. A component's `reasoning` is `null`, so make that split for the
+whole iteration, with the rollup's count from the second query below. When
+you price from `metrics.json` instead, add a reasoning term for Codex and
+OpenCode, as described above.
 
 Pricing only uncached input and output would give $0.009 and miss the
 cache tokens that dominate this example. Substitute the rates and cache
@@ -873,6 +914,30 @@ span: on Codex they exclude reasoning, so add that entry's
 `usage <model>` span already includes that reasoning in its
 `gen_ai.usage.output_tokens`. Missing attribution or usage makes the result
 an estimate, not a complete billing record.
+
+The first filter skips each mixed-model rollup. Read the rollups separately
+to find the iteration's reasoning count and any components the cap dropped:
+
+```bash
+jq -c '
+  .resourceSpans[]?.scopeSpans[]?.spans[]?
+  | (.attributes
+     | map({key: .key, value: (.value.intValue // .value.doubleValue // .value.stringValue // .value.boolValue)})
+     | from_entries) as $attrs
+  | select(.name == "agent" and $attrs["fullsend.usage.rollup"] == true)
+  | {
+      iteration: (($attrs["iteration"] // 0) | tonumber),
+      reasoning: (($attrs["gen_ai.usage.reasoning.output_tokens"] // $attrs["gen_ai.usage.reasoning_tokens"] // 0) | tonumber),
+      dropped_components: (($attrs["fullsend.usage.dropped"] // 0) | tonumber)
+    }
+' run-telemetry.jsonl
+```
+
+A non-zero `dropped_components` means that iteration's components are
+incomplete, so an estimate built from them can be too low. Price that run
+from `per_model_usage` in `metrics.json` instead, which has no 1,024 limit.
+`reasoning` is the whole iteration's count, not any one component's (on pi,
+only the parent's own reasoning).
 
 ## Output file format
 
