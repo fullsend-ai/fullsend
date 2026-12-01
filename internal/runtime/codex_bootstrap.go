@@ -674,11 +674,15 @@ func hookInterpreterProbe() string {
 // before it reads .env (envDataPin) on a shell the agent has not touched,
 // rather than leaving a bare `python3` in hooks.json or taking the sandbox
 // PATH as is: an image can put a directory the agent owns (a virtualenv's
-// bin) first on PATH.
+// bin) first on PATH. When the sandbox user owns /, the probe stops
+// (envDataTrustedPath) and Bootstrap fails with that reason.
 func hookPreflightInterpreter(sandboxName string) (python, path string, err error) {
 	stdout, stderr, exitCode, err := sandbox.Exec(sandboxName, hookInterpreterProbe(), 10*time.Second)
 	if err != nil {
 		return "", "", fmt.Errorf("resolving python3 for the hooks: %w", err)
+	}
+	if exitCode == envDataAgentOwnsRootExit {
+		return "", "", fmt.Errorf("resolving python3 for the hooks: %s", strings.TrimPrefix(envDataAgentOwnsRootMessage, "fullsend: "))
 	}
 	line := strings.TrimSpace(stdout)
 	if i := strings.LastIndexByte(line, '\n'); i >= 0 {
