@@ -125,6 +125,50 @@ func TestExtractSafeContext(t *testing.T) {
 			input:    map[string]interface{}{},
 			want:     "",
 		},
+		// A tool whose argument is absent or not a string yields no
+		// context rather than a rendering of the raw JSON.
+		{
+			name:     "bash command of the wrong type",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": 42},
+			want:     "",
+		},
+		{
+			name:     "read without a file_path",
+			toolName: "Read",
+			input:    map[string]interface{}{"offset": 1},
+			want:     "",
+		},
+		{
+			name:     "read file_path of the wrong type",
+			toolName: "Read",
+			input:    map[string]interface{}{"file_path": []string{"/tmp/a"}},
+			want:     "",
+		},
+		{
+			name:     "agent without a prompt",
+			toolName: "Agent",
+			input:    map[string]interface{}{"subagent_type": "Explore"},
+			want:     "",
+		},
+		{
+			name:     "agent prompt of the wrong type",
+			toolName: "Agent",
+			input:    map[string]interface{}{"prompt": map[string]string{"text": "hi"}},
+			want:     "",
+		},
+		{
+			name:     "grep without a pattern",
+			toolName: "Grep",
+			input:    map[string]interface{}{"path": "/tmp"},
+			want:     "",
+		},
+		{
+			name:     "glob pattern of the wrong type",
+			toolName: "Glob",
+			input:    map[string]interface{}{"pattern": true},
+			want:     "",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -132,6 +176,25 @@ func TestExtractSafeContext(t *testing.T) {
 			got := extractSafeContext(tt.toolName, raw)
 			if got != tt.want {
 				t.Errorf("extractSafeContext(%q) = %q, want %q", tt.toolName, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExtractSafeContextRejectsMalformedInput(t *testing.T) {
+	// A tool_use block whose input is absent or not a JSON object must not
+	// reach the display path at all.
+	for _, tt := range []struct {
+		name  string
+		input json.RawMessage
+	}{
+		{"no input", nil},
+		{"input that is not JSON", json.RawMessage("not json")},
+		{"input that is not an object", json.RawMessage(`["command"]`)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extractSafeContext("Bash", tt.input); got != "" {
+				t.Errorf("extractSafeContext(Bash, %q) = %q, want %q", tt.input, got, "")
 			}
 		})
 	}
