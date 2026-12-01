@@ -137,8 +137,23 @@ func TestDerivePlan(t *testing.T) {
 		{
 			name:        "change proposal as a value",
 			expr:        `entity.change_proposal != null`,
-			facts:       []Need{NeedChangeProposal},
+			facts:       []Need{NeedChangeProposal, NeedApprovalGate},
 			collections: map[Need]Proof{NeedChangedFiles: ProofComplete, NeedCommits: ProofComplete},
+		},
+		{
+			name:  "approval gate",
+			expr:  `entity.change_proposal.approval.gate == "satisfied"`,
+			facts: []Need{NeedChangeProposal, NeedApprovalGate},
+		},
+		{
+			name:  "approval as a value",
+			expr:  `has(entity.change_proposal.approval)`,
+			facts: []Need{NeedChangeProposal, NeedApprovalGate},
+		},
+		{
+			name:  "change proposal scalars without the gate",
+			expr:  `entity.change_proposal.base_ref == "main" && !entity.change_proposal.draft`,
+			facts: []Need{NeedChangeProposal},
 		},
 		{name: "literals", expr: `[entity.title].exists(t, t == "x") && {"a": entity.body}.a != null`, facts: []Need{NeedTitle, NeedBody}},
 		{name: "member call target", expr: `entity.title.startsWith("x")`, facts: []Need{NeedTitle}},
@@ -190,6 +205,9 @@ func TestNeedAppliesTo(t *testing.T) {
 	assert.True(t, NeedReviews.AppliesTo(ne.KindChangeProposal))
 	assert.True(t, NeedConversation.AppliesTo(ne.KindConversation))
 	assert.False(t, NeedCommits.AppliesTo(ne.KindConversation))
+	assert.True(t, NeedApprovalGate.AppliesTo(ne.KindChangeProposal))
+	assert.False(t, NeedApprovalGate.AppliesTo(ne.KindWorkItem))
+	assert.False(t, NeedApprovalGate.IsCollection())
 	assert.True(t, NeedComments.IsCollection())
 	assert.False(t, NeedState.IsCollection())
 }

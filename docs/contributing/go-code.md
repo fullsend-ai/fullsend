@@ -518,12 +518,15 @@ function in `internal/cli/run.go` is the canonical implementation.
    never passed through either source — for example, a key baked into
    a test fixture or a pre-commit hook printing its own secrets.
 
-5. **Use `truncateUTF8` when enforcing size limits on external
-   content.** Naive byte slicing (`s[:max]`) can split a multi-byte
-   UTF-8 rune, producing invalid text that breaks downstream JSON
-   serialization or LLM tokenization. Use `truncateUTF8(s, max)`
-   (defined in `internal/cli/run.go`), which backs up to the last
-   valid rune boundary before appending a `[truncated]` marker.
+5. **Cut external content on a character boundary and mark the cut
+   when enforcing size limits on it.** Naive byte slicing (`s[:max]`)
+   can split a multi-byte UTF-8 rune, producing invalid text that
+   breaks downstream JSON serialization or LLM tokenization. Use
+   `truncateMiddleUTF8` (defined in `internal/cli/run.go`), which moves
+   each cut inward to a rune boundary and leaves a
+   `[truncated: N bytes omitted]` line where the content was dropped.
+   Validation feedback keeps its first 2 KiB and last 8 KiB, because
+   its failures usually come near the end.
 
 6. **Write files containing potential secrets with mode `0600`.**
    Feedback files, redacted logs, and any file derived from external
