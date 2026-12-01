@@ -1381,7 +1381,11 @@ func TestRouteJobPayloadStepPinsPrintEventCall(t *testing.T) {
 	// shape: a restored cache entry is validated before it is exposed, an
 	// invalid entry re-runs the install, the artifact is proven with
 	// `dispatch --help` before it is saved, and the keys carry the runner
-	// architecture.
+	// architecture. The probes require --print-event in that help output,
+	// not only a successful exit: where job.workflow_sha is empty (GitHub
+	// Enterprise Server) every ladder's key collapses to the same constant,
+	// so an entry saved before the payload step existed would otherwise
+	// pass and block every stage at its fail-closed call.
 	var validate, installUpstream, expose, prepare, save workflowStep
 	for _, step := range ladder {
 		switch step.Name {
@@ -1401,12 +1405,16 @@ func TestRouteJobPayloadStepPinsPrintEventCall(t *testing.T) {
 	require.NotEmpty(t, validate.Name, "the payload ladder must validate a restored cache entry before exposing it (main #9663)")
 	assert.Contains(t, validate.Run, "dispatch --help",
 		"the validate step must prove the cached binary answers `dispatch --help` before it is exposed")
+	assert.Contains(t, validate.Run, "grep -q -- '--print-event'",
+		"the validate step must require --print-event in the help output, not only a successful exit: a stale entry under the constant key an empty job.workflow_sha produces would otherwise pass and block every stage at the fail-closed payload call")
 	assert.Contains(t, installUpstream.If, invalidCache,
 		"the upstream install must re-run when the cached binary is missing or invalid (main #9663)")
 	assert.Contains(t, expose.If, "steps.payload-cli-cache-validation.outputs.valid == 'true'",
 		"the expose step must run only on a validated cache hit (main #9663)")
 	assert.Contains(t, prepare.Run, "dispatch --help",
 		"the prepare step must prove the binary with `dispatch --help` before it is saved (main #9663)")
+	assert.Contains(t, prepare.Run, "grep -q -- '--print-event'",
+		"the prepare step must require --print-event before the binary is saved: never cache a binary the payload step cannot use")
 	assert.Contains(t, save.If, invalidCache,
 		"the save must run only when the cache missed or held an invalid binary (main #9663)")
 	assert.Contains(t, save.If, "steps.payload-cli-cache-prepare.outcome == 'success'",
