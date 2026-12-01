@@ -805,6 +805,15 @@ The existing design principle is that [the repo is the coordinator](problems/age
   group-configured Jira URL field, which polling agents use as a
   discovery signal
   ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
+- Descriptor-driven planning workloads: a decomposition pipeline's stages
+  (fetch, decompose, review, revise, submit) resolve workload behavior from
+  a validated, versioned descriptor selected once at entry, instead of
+  hard-coding one workload's planning policy in shared code. Adding a
+  workload means adding a descriptor and its policies; the legacy
+  single-workload behavior is preserved as a compatibility path, and
+  each workload is to own its own discovery query (decided; the caller
+  supplies it today)
+  ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
 
 **Open questions:**
 
