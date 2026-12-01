@@ -1047,13 +1047,15 @@ jobs:
                 and (.source | tostring | sub("#[^#]*$"; "") | test("(?i)(^|/)" + strenv(AGENT) + "(\\.[^./]*)?$")))))] | length'
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
-          # and breaks up ::. Copied verbatim into each CEL route step that
+          # and breaks up :: and the legacy ##[ command prefix. Copied
+          # verbatim into each CEL route step that
           # prints workflow commands, since steps share no shell state.
           gha_text() {
             local v
             v=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
             v=${v//\%/%25}
             while [[ "${v}" == *::* ]]; do v=${v//::/: :}; done
+            while [[ "${v}" == *"##["* ]]; do v=${v//"##["/"#\#["}; done
             printf '%s' "${v}"
           }
           opt_in=false
@@ -1233,13 +1235,15 @@ jobs:
           set -euo pipefail
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
-          # and breaks up ::. Copied verbatim into each CEL route step that
+          # and breaks up :: and the legacy ##[ command prefix. Copied
+          # verbatim into each CEL route step that
           # prints workflow commands, since steps share no shell state.
           gha_text() {
             local v
             v=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
             v=${v//\%/%25}
             while [[ "${v}" == *::* ]]; do v=${v//::/: :}; done
+            while [[ "${v}" == *"##["* ]]; do v=${v//"##["/"#\#["}; done
             printf '%s' "${v}"
           }
           # A fork PR's workflow_run is evaluated as the pull_request event
@@ -1296,13 +1300,15 @@ jobs:
           set -euo pipefail
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
-          # and breaks up ::. Copied verbatim into each CEL route step that
+          # and breaks up :: and the legacy ##[ command prefix. Copied
+          # verbatim into each CEL route step that
           # prints workflow commands, since steps share no shell state.
           gha_text() {
             local v
             v=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
             v=${v//\%/%25}
             while [[ "${v}" == *::* ]]; do v=${v//::/: :}; done
+            while [[ "${v}" == *"##["* ]]; do v=${v//"##["/"#\#["}; done
             printf '%s' "${v}"
           }
           STAGE="${BASH_STAGE}"
@@ -1732,7 +1738,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help >/dev/null 2>&1; then
+          # --print-event, not a bare exit code: an entry saved before
+          # this change (possible where job.workflow_sha is empty and
+          # every ladder's key collapses to the same constant) would
+          # otherwise pass and fail every stage at the payload step.
+          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help 2>&1 | grep -q -- '--print-event'; then
             echo "valid=true" >> "${GITHUB_OUTPUT}"
           else
             echo "valid=false" >> "${GITHUB_OUTPUT}"
@@ -1799,7 +1809,9 @@ jobs:
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/fullsend-cache"
           cp "${RUNNER_TEMP}/fullsend/fullsend" "${RUNNER_TEMP}/fullsend-cache/fullsend"
-          "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help >/dev/null 2>&1
+          # Same --print-event requirement as the validate step: never
+          # cache a binary the payload step cannot use.
+          "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help 2>&1 | grep -q -- '--print-event'
 
       - name: Save fullsend CLI cache for event payload
         continue-on-error: true
@@ -1888,7 +1900,8 @@ jobs:
           PAYLOAD_NORM_ERR=".payload-normalize.stderr"
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
-          # and breaks up ::. Copied verbatim into each CEL route step that
+          # and breaks up :: and the legacy ##[ command prefix. Copied
+          # verbatim into each CEL route step that
           # prints workflow commands, since steps share no shell state; the
           # payload step needs it for the same reason — the captured stderr
           # can echo untrusted event fields, and this job holds
@@ -1898,13 +1911,16 @@ jobs:
             v=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
             v=${v//\%/%25}
             while [[ "${v}" == *::* ]]; do v=${v//::/: :}; done
+            while [[ "${v}" == *"##["* ]]; do v=${v//"##["/"#\#["}; done
             printf '%s' "${v}"
           }
           # gha_replay sends captured stderr to the log one line at a
-          # time through gha_text: the runner parses :: workflow
-          # commands on stderr as well — and it trims leading
-          # whitespace before the :: check, so a line-start prefix
-          # would not stop a command. This job holds id-token: write.
+          # time through gha_text: the runner parses workflow
+          # commands on stderr as well — the :: form after trimming
+          # leading whitespace, the legacy ##[ form anywhere in the
+          # line — so gha_text breaking both up is what stops a
+          # replayed line from forging one. This job holds
+          # id-token: write.
           gha_replay() {
             local line
             while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -1923,9 +1939,9 @@ jobs:
             else
               echo "::error::Failed to normalize the event for the routed stage"
             fi
-            # Sanitized through gha_replay: the runner parses ::
-            # commands on stderr as well, and this job holds
-            # id-token: write.
+            # Sanitized through gha_replay: the runner parses
+            # workflow commands (both :: and legacy ##[ forms) on
+            # stderr as well, and this job holds id-token: write.
             gha_replay "${PAYLOAD_NORM_ERR}" || true
             rm -f "${PAYLOAD_NORM_ERR}"
             exit 1
@@ -1933,7 +1949,8 @@ jobs:
           # The CLI's stderr carries success-path diagnostics too (a
           # denied bot role is a warning, not an error), so it reaches
           # the log before the scratch file goes — sanitized like the
-          # failure path, so no replayed line can forge a command.
+          # failure path (both command prefixes broken up), so no
+          # replayed line can forge a command.
           gha_replay "${PAYLOAD_NORM_ERR}" || true
           rm -f "${PAYLOAD_NORM_ERR}"
           EVENT_PAYLOAD=$(printf '%s' "${EVENT_PAYLOAD}" \
