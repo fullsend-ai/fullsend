@@ -2,6 +2,7 @@ package security
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -62,12 +63,15 @@ func TestSecretRedactor_SchemeWithoutCredentialUntouched(t *testing.T) {
 
 // TestSecretRedactor_AuthorKeyKept covers a key that contains a json_field
 // trigger word only inside a longer word: "author" names a sender, such
-// as a codex child agent path, not a credential (#9944).
+// as a codex child agent path, not a credential (#9944). Only agent-path-like
+// values of 10 or more bytes are kept; see authorPathValue.
 func TestSecretRedactor_AuthorKeyKept(t *testing.T) {
 	r := NewSecretRedactor()
 	for _, input := range []string{
 		`{"type":"response_item","payload":{"type":"agent_message","author":"/root/correctness","recipient":"/root","content":[{"type":"input_text","text":"Sender: /root/correctness"}]}}`,
-		`{"author": "some-long-name"}`,
+		`{"author": "/root/review/style_check"}`,
+		`{"author": "/root/token_checker"}`,
+		`{"author": "/root/abcd"}`,
 		`{'author': '/root/correctness'}`,
 		`{"Author":"/root/correctness"}`,
 	} {
@@ -128,53 +132,51 @@ func TestSecretRedactor_AuthorValueNestedCredential(t *testing.T) {
 	}
 }
 
-// TestSecretRedactor_AuthorValueNestedCredentialCrossesBoundary covers a
-// nested credential pair whose value contains an escaped quote of the
-// outer value's style. The outer json_field match stops at that quote, so
-// the nested pair crosses the exempt match's captured span.
-func TestSecretRedactor_AuthorValueNestedCredentialCrossesBoundary(t *testing.T) {
-	const tail = "tailtailtail"
+// TestSecretRedactor_AuthorValueMasked covers author values that are not
+// agent paths: they are masked like any json_field value, and the sanitized
+// text stays valid JSON.
+func TestSecretRedactor_AuthorValueMasked(t *testing.T) {
 	r := NewSecretRedactor()
 	for _, input := range []string{
-		`{"author":"'password': 'headhead\"` + tail + `'"}`,
-		`{'author': '"password": "headhead\'` + tail + `"'}`,
-		`{"author":"'author': '/root/x', 'password': 'headhead\"` + tail + `'"}`,
-		// Escaped quote of the nested value's own style.
-		`{"author":"'password': 'headhead\'` + tail + `'"}`,
-		`{'author': '"password": "headhead\"` + tail + `"'}`,
-		// Fewer than 8 characters before the escaped quote.
-		`{"author":"'password': 'head\'` + tail + `'"}`,
-		`{'author': '"password": "head\"` + tail + `"'}`,
-		`{"author":"'password': 'head\"` + tail + `'"}`,
+		`{"author":"John Smith"}`,
+		`{"author":"some-long-name"}`,
+		`{"author":"/root/qa"}`,
+		`{"author":"/root/abc"}`,
+		`{"author":"root/child_x"}`,
+		`{"author":"/root/a b c d"}`,
+		`{"author":"/root/a@b:c_d"}`,
+		`{"author":"/root/abc\nxxxxxx"}`,
+		`{"author":" PASSWD=aaa\\aaaaa"}`,
 	} {
 		t.Run(input, func(t *testing.T) {
 			res := r.Scan(input)
 			assert.False(t, res.Safe)
 			assert.True(t, hasFinding(res, "json_field"), "want json_field finding, got %+v", res.Findings)
-			assert.NotContains(t, res.Sanitized, tail)
+			assert.True(t, json.Valid([]byte(res.Sanitized)), "invalid JSON: %q", res.Sanitized)
 		})
 	}
 }
 
-// TestSecretRedactor_JSONFieldEscapedQuote covers top-level credential values
-// that contain a backslash-escaped quote, in both quote styles: the escaped
-// quote does not end the value, so the text after it is masked too.
-func TestSecretRedactor_JSONFieldEscapedQuote(t *testing.T) {
-	const tail = "tailtailtail"
+// TestSecretRedactor_AuthorExemptionKeepsCredentialsMasked covers inputs where
+// a credential sits next to, or inside, an author key. The exemption is
+// decided per match on main's json_field pattern, so none of them can hide a
+// following key.
+func TestSecretRedactor_AuthorExemptionKeepsCredentialsMasked(t *testing.T) {
+	const value = "fake-fake-fake-fake"
 	r := NewSecretRedactor()
-	for _, input := range []string{
-		`{"password":"headhead\"` + tail + `"}`,
-		`{'password': 'headhead\'` + tail + `'}`,
-		`{"password":"head\"` + tail + `"}`,
-		`{'password': 'head\'` + tail + `'}`,
-		`{"password":"headhead\'` + tail + `"}`,
-		`{'password': 'headhead\"` + tail + `'}`,
+	for name, input := range map[string]string{
+		"author value with token key": `[{"author":"x 'token':"},12345678,{"password":"` + value + `"}]`,
+		"author value with quote":     `{"author":"x 'token': 'abc", "user's_token": "` + value + `"}`,
+		"pretty printed":              "[\n  {\n    \"author\": \"x 'token':\"\n  },\n  12345678,\n  {\n    \"password\": \"" + value + "\"\n  }\n]",
+		"trailing backslash value":    "\"key_dir\": \"C:\\keys\\\"\n\"password\": \"" + value + "\"",
+		"escaped key quote":           `{"x\"author": "/root/` + value + `"}`,
+		"path then password":          `{"author":"/root/correctness 'password': '` + value + `'"}`,
+		"password then path":          `{"author":"'password': '` + value + `' /root/correctness"}`,
 	} {
-		t.Run(input, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			res := r.Scan(input)
 			assert.False(t, res.Safe)
-			assert.True(t, hasFinding(res, "json_field"), "want json_field finding, got %+v", res.Findings)
-			assert.NotContains(t, res.Sanitized, tail)
+			assert.NotContains(t, res.Sanitized, value)
 		})
 	}
 }

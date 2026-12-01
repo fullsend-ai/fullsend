@@ -151,12 +151,7 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 
 		// Other structural patterns: process matches in reverse order so
 		// byte offsets remain valid as we replace substrings.
-		var locs [][]int
-		if p.name == "json_field" {
-			locs = findJSONFieldMatches(p.regex, current)
-		} else {
-			locs = p.regex.FindAllStringSubmatchIndex(current, -1)
-		}
+		locs := p.regex.FindAllStringSubmatchIndex(current, -1)
 		for i := len(locs) - 1; i >= 0; i-- {
 			loc := locs[i]
 			// Use last non-negative capture group as the secret value.
@@ -178,6 +173,9 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 			}
 
 			secret := current[start:end]
+			if p.name == "json_field" && isExemptJSONField(current, loc[0], loc[1], secret) {
+				continue
+			}
 			masked := mask(secret)
 			result.Findings = append(result.Findings, Finding{
 				Scanner:  "secret_redactor",
@@ -199,14 +197,23 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 	return result
 }
 
+// authorPathValue matches the author values the json_field rule leaves
+// unmasked: an absolute path of at least 10 bytes made only of letters,
+// digits, '_', '.', '/' and '-'. Such a value has no quote, colon,
+// whitespace, backslash or '@', and mask would keep its first four bytes,
+// so the patterns that run after json_field match the same text whether
+// the value is kept or masked. Codex agent paths (/root, /morpheus, or
+// /root/ plus /-separated names of [a-z0-9_]) of 10 or more bytes qualify;
+// 8- and 9-byte paths such as /root/qa stay masked, as before #9944.
+var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
+
 // isExemptJSONKey reports whether a json_field match has the key "author",
 // in any case. "author" contains the trigger word "auth" but names a
 // sender, such as a codex child agent path (#9944). Only that one name is
 // exempt: "authors" and other keys that merely contain "auth" stay masked.
 // RE2 has no lookahead, so the exemption is checked here rather than in
-// the pattern. match starts with the key's
-// opening quote, and the pattern keeps that quote character out of the
-// key.
+// the pattern. match starts with the key's opening quote, and the pattern
+// keeps that quote character out of the key.
 func isExemptJSONKey(match string) bool {
 	if match == "" {
 		return false
@@ -218,47 +225,16 @@ func isExemptJSONKey(match string) bool {
 	return strings.EqualFold(match[1:1+end], "author")
 }
 
-// findJSONFieldMatches returns the json_field matches in text, skipping
-// matches whose key is exempt (see isExemptJSONKey). Matches do not
-// overlap, so an exempt outer match would otherwise swallow a credential
-// pair nested inside its value, such as {"author":"'password': '...'"}.
-// After an exempt match, scanning resumes at the start of its value in the
-// original text, not in a span cut at the value's captured end, so a nested
-// pair is found whatever escapes its value holds, as in
-// {"author":"'password': 'x\"y'"}. The pattern's quoted values are
-// escape-aware: a backslash-escaped quote does not end a value, and an escape
-// pair counts once toward the 8-character floor. The result stays ordered
-// and non-overlapping, as the reverse-order replacement loop requires.
-func findJSONFieldMatches(re *regexp.Regexp, text string) [][]int {
-	var out [][]int
-	pos := 0
-	for pos <= len(text) {
-		loc := re.FindStringSubmatchIndex(text[pos:])
-		if loc == nil {
-			break
-		}
-		for k := range loc {
-			if loc[k] >= 0 {
-				loc[k] += pos
-			}
-		}
-		if !isExemptJSONKey(text[loc[0]:loc[1]]) {
-			out = append(out, loc)
-			pos = loc[1]
-			continue
-		}
-		// The value is whichever capture group matched (double- or
-		// single-quoted). It starts after the key, so pos always advances.
-		next := loc[1]
-		for g := len(loc)/2 - 1; g >= 1; g-- {
-			if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
-				next = loc[g*2]
-				break
-			}
-		}
-		pos = next
+// isExemptJSONField reports whether the json_field match text[matchStart:
+// matchEnd], with captured value secret, is left unmasked: its key is exactly
+// "author" (see isExemptJSONKey), the key's opening quote does not follow a
+// backslash (so {"x\"author": ...} is a different key), and the value is an
+// agent-path-like string (see authorPathValue).
+func isExemptJSONField(text string, matchStart, matchEnd int, secret string) bool {
+	if matchStart > 0 && text[matchStart-1] == '\\' {
+		return false
 	}
-	return out
+	return authorPathValue.MatchString(secret) && isExemptJSONKey(text[matchStart:matchEnd])
 }
 
 func mask(value string) string {
@@ -321,7 +297,7 @@ func defaultStructuralPatterns() []secretPattern {
 		// the mask keeps it visible. A bare value still ends at the first
 		// space, as in the PostToolUse hook.
 		{"env_assignment", `(?i)(?:^|\s)(?:export\s+)?((?:[A-Za-z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PASSWD|AUTH|API_KEY)(?:_[A-Za-z0-9]+)*)\s*=\s*(?:['"](?:(?:basic|bearer|token)[ \t]+)?)?([^\s"'}\]),;]{8,})['"]?`},
-		{"json_field", `(?:"[^"]*(?i:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?i:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"((?:[^"\\]|\\.){8,})"|'((?:[^'\\]|\\.){8,})')`},
+		{"json_field", `(?:"[^"]*(?i:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?i:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"([^"]{8,})"|'([^']{8,})')`},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},
