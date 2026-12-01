@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -171,6 +172,32 @@ func TestAdoptionProposalDropsSettingsTheManifestCannotHold(t *testing.T) {
 	require.True(t, hasConfig, "a merge key's settings still move under config")
 	assert.Equal(t, false, merged["kill_switch"], "the merged setting is carried, not dropped with its anchor key")
 	assert.Contains(t, got, "# removed: falls back to the base layer or code default")
+
+	// A key with a dedicated migration error is not dropped like an
+	// unknown key: the proposal keeps the pair so the combined-block
+	// probe reports where the setting moved, and the settings difference
+	// carries the same migration text instead of a bare "no longer a
+	// setting" that loses the migration path.
+	existing = []byte("create_issues:\n  allow_targets:\n    orgs:\n      - acme\nkill_switch: false\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "create_issues:", "a migration-error key stays in the proposed config")
+	assert.Contains(t, got, "create_issues is no longer supported: move create_issues.allow_targets to tracker.<provider>.allowed_targets",
+		"the probe note carries the migration message")
+	assert.NotContains(t, got, "repos.yaml holds no such setting: create_issues", "a migration-error key is not called dropped")
+	assert.Contains(t, got, "# removed: no longer a setting: create_issues is no longer supported: move create_issues.allow_targets to tracker.<provider>.allowed_targets",
+		"the settings difference says where the setting moved")
+
+	// A dropped key is quoted: a YAML key can carry a decoded newline,
+	// and a raw one would end the comment early and add text that looks
+	// like an active repos.yaml entry to the advisory snippet.
+	existing = []byte("\"not-a-setting\\nroles: [triage]\": true\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "dropped (repos.yaml holds no such setting): "+strconv.Quote("not-a-setting\nroles: [triage]"),
+		"the dropped key is quoted with its newline escaped")
+	for _, line := range strings.Split(got, "\n") {
+		assert.NotEqual(t, "roles: [triage]", strings.TrimSpace(line),
+			"the injected text never becomes an active line")
+	}
 }
 
 func TestOverlayDifference_MultilineAndAdded(t *testing.T) {
