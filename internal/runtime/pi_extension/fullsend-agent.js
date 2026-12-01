@@ -9,10 +9,10 @@
 // hook adapter with -e, a strict --tools allowlist, its own session dir.
 // pi runs sibling tool calls from one assistant message concurrently, which
 // is the parallel dispatch the skills ask for; `run_in_background` is
-// accepted and ignored. Children conditionally load this file in child-only
-// mode to restore active tools before the first model request; that mode
-// returns without registering Agent. FULLSEND_SUBAGENT_DEPTH also prevents
-// Agent registration if this file loads in normal mode inside a child.
+// accepted and ignored. Children use fullsend-tools.js to restore active tools.
+// Older Agent manifests without toolSelector can still load this file in
+// child-only mode. FULLSEND_SUBAGENT_DEPTH prevents Agent registration if
+// the dispatcher loads in normal mode inside a child.
 //
 // The prompt goes over the child's stdin, never as a positional argument.
 // Without a terminator pi's argv parser (0.84.4 dist/cli/args.js) reads a
@@ -530,7 +530,8 @@ export function childArgs(agent, { seq, modelSpec, tools, activeTools = tools, p
   args.push("--tools", tools.join(","));
   // The CLI allowlist controls registration as well as activation. Keep the
   // callable union registered, then restore only the inherited active subset
-  // before the first model request. This child-only mode registers no Agent.
+  // before the first model request. Bootstrap always emits toolSelector for
+  // current manifests. The fallback serves older manifests without that field.
   if (agent.toolSelector) {
     args.push("-e", agent.toolSelector, "--fullsend-selected-tools", JSON.stringify({ tools, activeTools }));
   } else if (activeTools.length !== tools.length || activeTools.some((t, i) => t !== tools[i])) {

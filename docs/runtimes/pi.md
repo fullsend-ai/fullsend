@@ -466,8 +466,9 @@ both built-in and extension tools, including `Agent` and `Task`.
 Direct-exposure MCP tools can reach the model through these tool lists.
 `codemode` and `deferred` tools need a separately reachable executor for nested
 calls. Fullsend uses `--no-extensions`, so pi's built-in MCP, codemode, and
-search extensions do not load automatically. The tool mapper does not accept
-`codemode` or `tool_search` in explicit frontmatter. The nested-call fixtures
+search extensions do not load automatically. Explicit frontmatter uses Claude spellings such as
+`Read` and `Bash` for mapped built-ins. The reserved Pi names `powershell`,
+`codemode`, and `tool_search` are rejected during Bootstrap. The nested-call fixtures
 exercise pi's execution API; they are not examples of supported frontmatter.
 
 Parent and child resource exclusions originate from `mcp-resource-tools.json`.

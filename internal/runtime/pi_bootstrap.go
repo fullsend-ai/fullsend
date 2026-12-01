@@ -84,7 +84,8 @@ type piAgentManifest struct {
 	ToolSelector       string                `json:"toolSelector,omitempty"`
 	MCPResourceTools   []string              `json:"mcpResourceTools"`
 	// ExtensionDigests holds sha256 (hex) digests for runner-written child
-	// extensions: always fullsend-agent.js, plus hook/repair adapters when used.
+	// extensions and the dispatcher: always fullsend-tools.js and
+	// fullsend-agent.js, plus hook/repair adapters when used.
 	// The dispatcher re-hashes them before every dispatch; see
 	// piAgentExtensionDigests for why the vendored ones are absent.
 	ExtensionDigests map[string]string `json:"extensionDigests,omitempty"`
@@ -294,6 +295,14 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 
 	tools, unsupported := piToolsFor(def.Tools)
 	if len(unsupported) != 0 {
+		for _, name := range unsupported {
+			if claude, builtin := claudeToolForPi[name]; builtin {
+				return fmt.Errorf("reserved Pi tool name %q: use Claude spelling %q in tools:", name, claude)
+			}
+			if piReservedUnmappedToolName(name) {
+				return fmt.Errorf("reserved Pi tool name %q has no supported Claude spelling", name)
+			}
+		}
 		return fmt.Errorf("pi tool selections must be exact names (MCP selectors may use supported patterns): %q", unsupported)
 	}
 	// Children always have an explicit selection, even for a default-mode parent.

@@ -24,6 +24,7 @@ func TestPiExactNativeTools(t *testing.T) {
 		input, tools, invalid []string
 	}{
 		{name: "native, builtin alias and MCP", input: []string{"inspect_record", "Read", "inspect_record", "mcp__docs__*"}, tools: []string{"inspect_record", "read", "mcp__docs__*"}},
+		{name: "reserved Pi names", input: []string{"read", "bash", "powershell", "codemode", "tool_search"}, tools: []string{}, invalid: []string{"read", "bash", "powershell", "codemode", "tool_search"}},
 		{name: "malformed names", input: []string{"native*", "bad,name", "bad/name", "0bad", "-bad", "", "mcp__", "list_mcp_unknown"}, tools: []string{}, invalid: []string{"native*", "bad,name", "bad/name", "0bad", "-bad", "", "mcp__", "list_mcp_unknown"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,11 +54,15 @@ func TestPiToolSelectorBootstrap(t *testing.T) {
 	assert.Equal(t, piToolSelectionExtensionJS, storedUpload(t, store, selector))
 	input.agentPath = writeAgentFile(t, "---\nname: assess\ntools: ['native*']\n---\nAssess.")
 	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), "exact names")
+	input.agentPath = writeAgentFile(t, "---\nname: assess\ntools: [powershell]\n---\nAssess.")
+	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), `reserved Pi tool name "powershell" has no supported Claude spelling`)
+	input.agentPath = writeAgentFile(t, "---\nname: assess\ntools: [read]\n---\nAssess.")
+	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), `reserved Pi tool name "read": use Claude spelling "Read"`)
 }
 
 func TestPiToolSelectorGuard(t *testing.T) {
 	t.Parallel()
-	if err := exec.Command("sh", "-c", "command -p sha256sum /dev/null && command -p cut </dev/null").Run(); err != nil {
+	if err := exec.Command("sh", "-c", "command -p sha256sum /dev/null && command -p cut -d' ' -f1 /dev/null").Run(); err != nil {
 		t.Skip("shell guard requires sha256sum and cut on the standard utility path")
 	}
 	file := filepath.Join(t.TempDir(), "selector.js")

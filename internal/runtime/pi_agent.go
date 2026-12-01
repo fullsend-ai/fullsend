@@ -341,8 +341,17 @@ func piNativeToolsFor(specs []string) []string {
 	return out
 }
 
+func piReservedUnmappedToolName(name string) bool {
+	switch name {
+	case "powershell", "codemode", "tool_search":
+		return true
+	default:
+		return false
+	}
+}
+
 func piNativeToolName(name string) bool {
-	if _, builtin := claudeToolForPi[name]; builtin {
+	if _, builtin := claudeToolForPi[name]; builtin || piReservedUnmappedToolName(name) {
 		return false
 	}
 	return piExactNativeTool.MatchString(name) && !strings.HasPrefix(name, "mcp__") && !strings.HasPrefix(name, "list_mcp_") && !strings.HasPrefix(name, "read_mcp_")
