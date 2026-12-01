@@ -410,22 +410,24 @@ func TestPermissionLevelAtLeast(t *testing.T) {
 
 func TestIsOptionalRolePermission(t *testing.T) {
 	tests := []struct {
-		role, permission string
-		want             bool
+		role, permission, granted string
+		want                      bool
 	}{
-		{"coder", "packages", true},
-		{"coder", "contents", false},
-		{"fix", "packages", true},
-		{"fix", "contents", false},
-		{"review", "contents", true},
-		{"review", "pull_requests", false},
-		{"triage", "packages", false},
-		{"nosuchrole", "packages", false},
-		{"", "", false},
+		{"coder", "packages", "", true},
+		{"coder", "contents", "", false},
+		{"fix", "packages", "", true},
+		{"fix", "contents", "", false},
+		{"review", "contents", "read", true},
+		{"review", "contents", "", false},
+		{"review", "contents", "none", false},
+		{"review", "pull_requests", "read", false},
+		{"triage", "packages", "", false},
+		{"nosuchrole", "packages", "", false},
+		{"", "", "", false},
 	}
 	for _, tc := range tests {
-		assert.Equal(t, tc.want, IsOptionalRolePermission(tc.role, tc.permission),
-			"IsOptionalRolePermission(%q, %q)", tc.role, tc.permission)
+		assert.Equal(t, tc.want, IsOptionalRolePermission(tc.role, tc.permission, tc.granted),
+			"IsOptionalRolePermission(%q, %q, %q)", tc.role, tc.permission, tc.granted)
 	}
 }
 
@@ -494,13 +496,27 @@ func TestEffectiveInstallationPermissions_OptionalGrantedAtRequestedLevel(t *tes
 func TestEffectiveInstallationPermissions_OptionalUnknownLevelDropped(t *testing.T) {
 	// A level outside read/write/admin is not granted, so it is dropped
 	// rather than passed through.
-	effective, dropped, err := effectiveInstallationPermissions("review",
-		map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"},
-		map[string]string{"contents": "none", "pull_requests": "write", "metadata": "read"})
+	effective, dropped, err := effectiveInstallationPermissions("coder",
+		map[string]string{"packages": "read", "issues": "write", "metadata": "read"},
+		map[string]string{"packages": "none", "issues": "write", "metadata": "read"})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"contents:write"}, dropped)
-	_, hasContents := effective["contents"]
-	assert.False(t, hasContents)
+	assert.Equal(t, []string{"packages:read"}, dropped)
+	_, hasPackages := effective["packages"]
+	assert.False(t, hasPackages)
+}
+
+func TestEffectiveInstallationPermissions_DowngradeOnlyUngrantedFails(t *testing.T) {
+	// review's contents may be downgraded to read but never dropped: an
+	// installation with no contents grant still fails hard.
+	for _, level := range []string{LevelRead, LevelWrite} {
+		requested, err := RolePermissionsForLevel("review", level)
+		require.NoError(t, err)
+		_, _, err = effectiveInstallationPermissions("review", requested,
+			map[string]string{"pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"})
+		require.Error(t, err, "level %s", level)
+		assert.ErrorIs(t, err, ErrRequiredPermissionsMissing)
+		assert.Contains(t, err.Error(), "contents:")
+	}
 }
 
 func TestEffectiveInstallationPermissions_NonOptionalMissingFails(t *testing.T) {
