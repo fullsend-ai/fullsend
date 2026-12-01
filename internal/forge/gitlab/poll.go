@@ -333,6 +333,16 @@ func (pc *PollClient) CreateNoteAwardEmoji(ctx context.Context, owner, repo stri
 	return nil
 }
 
+// CreateMergeRequestNote posts a note on a merge request, independent of
+// the client's WithNoteTarget configuration (the poller reads notes on
+// both issues and merge requests).
+func (pc *PollClient) CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error {
+	if _, err := pc.createNote(ctx, owner, repo, "merge_requests", mrIID, body); err != nil {
+		return fmt.Errorf("create note on merge request !%d: %w", mrIID, err)
+	}
+	return nil
+}
+
 // GetIssue returns a single issue by its project-scoped IID.
 // This method shadows LiveClient.GetIssue to return *poll.Issue
 // instead of *forge.Issue.

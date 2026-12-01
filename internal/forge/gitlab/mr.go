@@ -414,6 +414,16 @@ func (c *LiveClient) CloseChangeProposal(ctx context.Context, owner, repo string
 	return nil
 }
 
+// AddMergeRequestLabels atomically appends labels to an existing merge
+// request using GitLab's add_labels parameter, avoiding the
+// read-modify-write race of replacing the full label set. Adding a label
+// the MR already carries is a no-op; a label that does not exist in the
+// project must be created first (EnsureLabel).
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
+	path := fmt.Sprintf("/projects/%s/merge_requests/%d", projectPath(owner, repo), number)
+	return c.addLabelsAtomically(ctx, path, fmt.Sprintf("merge request !%d", number), newLabels)
+}
+
 // MergeChangeProposal merges a merge request by its IID.
 func (c *LiveClient) MergeChangeProposal(ctx context.Context, owner, repo string, number int) error {
 	path := fmt.Sprintf("/projects/%s/merge_requests/%d/merge", projectPath(owner, repo), number)

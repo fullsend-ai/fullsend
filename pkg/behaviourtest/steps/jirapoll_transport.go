@@ -124,6 +124,21 @@ func (f *fakeGitLabAPI) GetMemberAccessLevel(ctx context.Context, owner, repo st
 	return 0, forge.ErrNotFound
 }
 
+// EnsureLabel, AddMergeRequestLabels, and CreateMergeRequestNote are
+// no-ops: the Jira transport scenarios exercise dispatch, not the
+// /fs-fix-stop control action.
+func (f *fakeGitLabAPI) EnsureLabel(ctx context.Context, owner, repo, name string) error {
+	return nil
+}
+
+func (f *fakeGitLabAPI) AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error {
+	return nil
+}
+
+func (f *fakeGitLabAPI) CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error {
+	return nil
+}
+
 func (f *fakeGitLabAPI) GetProjectPath(ctx context.Context, projectID int) (string, error) {
 	return "", forge.ErrNotFound
 }

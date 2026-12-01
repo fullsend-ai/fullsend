@@ -157,16 +157,24 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 // GitLab's add_labels parameter, avoiding the read-modify-write race of
 // replacing the full label set.
 func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	return c.addLabelsAtomically(ctx, path, fmt.Sprintf("issue #%d", number), newLabels)
+}
+
+// addLabelsAtomically appends labels to the issue or merge request at path
+// using GitLab's add_labels parameter. Adding a label the object already
+// carries is a no-op; a label that does not exist in the project must be
+// created first (EnsureLabel), because add_labels ignores unknown labels.
+func (c *LiveClient) addLabelsAtomically(ctx context.Context, path, object string, newLabels []string) error {
 	if len(newLabels) == 0 {
 		return nil
 	}
 
-	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
 	resp, err := c.put(ctx, path, map[string]string{
 		"add_labels": strings.Join(newLabels, ","),
 	})
 	if err != nil {
-		return fmt.Errorf("add labels to issue #%d: %w", number, err)
+		return fmt.Errorf("add labels to %s: %w", object, err)
 	}
 	resp.Body.Close()
 	return nil
@@ -240,11 +248,21 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 
 // CreateIssueComment creates a new note on an issue or merge request.
 func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
-	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), c.noteTarget, number)
+	comment, err := c.createNote(ctx, owner, repo, c.noteTarget, number, body)
+	if err != nil {
+		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+	}
+	return comment, nil
+}
+
+// createNote posts body as a note on the issue or merge request segment
+// ("issues" or "merge_requests") and returns the created note.
+func (c *LiveClient) createNote(ctx context.Context, owner, repo, segment string, number int, body string) (*forge.IssueComment, error) {
+	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), segment, number)
 
 	resp, err := c.post(ctx, path, map[string]string{"body": body})
 	if err != nil {
-		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+		return nil, err
 	}
 
 	var result struct {
@@ -260,7 +278,7 @@ func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string,
 	}
 
 	htmlURL := fmt.Sprintf("%s/-/%s/%d#note_%d",
-		c.projectWebURL(owner, repo), c.noteTarget, number, result.ID)
+		c.projectWebURL(owner, repo), segment, number, result.ID)
 
 	return &forge.IssueComment{
 		ID:        result.ID,

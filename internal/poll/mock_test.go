@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -143,6 +144,18 @@ type mockClient struct {
 
 	emojis []emojiCall
 
+	// ensuredLabels records EnsureLabel names in call order.
+	ensuredLabels  []string
+	ensureLabelErr error
+	// mrLabels holds labels applied by AddMergeRequestLabels, keyed by MR IID.
+	mrLabels     map[int][]string
+	mrLabelCalls int
+	mrLabelErr   error
+	// postedMRNotes holds note bodies posted by CreateMergeRequestNote,
+	// keyed by MR IID.
+	postedMRNotes   map[int][]string
+	postedMRNoteErr error
+
 	authenticatedUser string
 	authErr           error
 
@@ -196,6 +209,8 @@ func newMockClient() *mockClient {
 		userBotErr:     make(map[int]error),
 		projectPaths:   make(map[int]string),
 		branchGen:      make(map[string]int),
+		mrLabels:       make(map[int][]string),
+		postedMRNotes:  make(map[int][]string),
 	}
 }
 
@@ -579,6 +594,41 @@ func (m *mockClient) CreateNoteAwardEmoji(_ context.Context, _, _, _ string, not
 		NoteID:      noteID,
 		Emoji:       emoji,
 	})
+	return nil
+}
+
+func (m *mockClient) EnsureLabel(_ context.Context, _, _, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ensureLabelErr != nil {
+		return m.ensureLabelErr
+	}
+	m.ensuredLabels = append(m.ensuredLabels, name)
+	return nil
+}
+
+func (m *mockClient) AddMergeRequestLabels(_ context.Context, _, _ string, mrIID int, labels ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mrLabelErr != nil {
+		return m.mrLabelErr
+	}
+	m.mrLabelCalls++
+	for _, label := range labels {
+		if !slices.Contains(m.mrLabels[mrIID], label) {
+			m.mrLabels[mrIID] = append(m.mrLabels[mrIID], label)
+		}
+	}
+	return nil
+}
+
+func (m *mockClient) CreateMergeRequestNote(_ context.Context, _, _ string, mrIID int, body string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.postedMRNoteErr != nil {
+		return m.postedMRNoteErr
+	}
+	m.postedMRNotes[mrIID] = append(m.postedMRNotes[mrIID], body)
 	return nil
 }
 

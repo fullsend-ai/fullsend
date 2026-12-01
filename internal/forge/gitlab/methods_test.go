@@ -1003,6 +1003,56 @@ func TestCloseChangeProposal(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestAddMergeRequestLabels(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method)
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "fullsend-no-fix", body["add_labels"])
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.NoError(t, err)
+}
+
+func TestAddMergeRequestLabels_EmptyLabels(t *testing.T) {
+	client, _ := setupTest(t)
+
+	// No labels means no API call, even with no handler registered.
+	require.NoError(t, client.AddMergeRequestLabels(context.Background(), "myorg", "myrepo", 5))
+}
+
+func TestAddMergeRequestLabels_MultipleLabels(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "bug,new", body["add_labels"])
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5})
+	})
+
+	require.NoError(t, client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "bug", "new"))
+}
+
+func TestAddMergeRequestLabels_APIError(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"message": "403 Forbidden"})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "add labels to merge request !5")
+}
+
 func TestGetPullRequestHeadSHA(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()

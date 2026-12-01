@@ -935,6 +935,106 @@ func TestRunWebhook_FixCommandCarriesRefetchedBodyAtCanonicalPath(t *testing.T) 
 	}
 }
 
+// TestRunWebhook_FixStopAppliesNoFixLabel is the end-to-end case for the
+// GitLab /fs-fix-stop command: a webhook-delivered note creates and
+// applies fullsend-no-fix to the MR, launches no pipeline, acknowledges
+// the command with an eyes reaction, and a replayed delivery applies
+// nothing further.
+func TestRunWebhook_FixStopAppliesNoFixLabel(t *testing.T) {
+	mc := newMockClient()
+	mc.memberLevel[alice.ID] = 30 // Developer → write
+	mc.mr[3] = sameProjectMR(3, "opened")
+	mc.projectPaths[7] = "group/project"
+	mc.mrNotes[3] = []Note{{ID: 21, Body: "/fs-fix-stop", Author: alice, CreatedAt: recent}}
+	mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+	payload := notePayload(t, "MergeRequest", alice.ID, 21, 3)
+
+	if err := newWebhookPoller(mc).RunWebhook(context.Background(), payload); err != nil {
+		t.Fatalf("RunWebhook: %v", err)
+	}
+	if len(mc.pipelineCalls) != 0 {
+		t.Errorf("pipeline calls = %+v, want none for a control command", mc.pipelineCalls)
+	}
+	if len(mc.ensuredLabels) != 1 || mc.ensuredLabels[0] != dispatch.NoFixLabel {
+		t.Errorf("ensured labels = %v, want [%s]", mc.ensuredLabels, dispatch.NoFixLabel)
+	}
+	if got := mc.mrLabels[3]; len(got) != 1 || got[0] != dispatch.NoFixLabel {
+		t.Errorf("MR !3 labels = %v, want [%s]", got, dispatch.NoFixLabel)
+	}
+	slashState, _ := mc.getSlashState()
+	if _, ok := slashState.DispatchedKeysFast[dispatch.FixStopStage+":note-21"]; !ok {
+		t.Errorf("slash DispatchedKeysFast = %v, want %s:note-21", slashState.DispatchedKeysFast, dispatch.FixStopStage)
+	}
+	if len(mc.emojis) != 1 || mc.emojis[0].NoteID != 21 || mc.emojis[0].Emoji != "eyes" {
+		t.Errorf("emojis = %+v, want one eyes reaction on note 21", mc.emojis)
+	}
+
+	// Replayed webhook delivery must not apply the label again.
+	mc.mrLabelCalls = 0
+	mc.ensuredLabels = nil
+	if err := newWebhookPoller(mc).RunWebhook(context.Background(), payload); err != nil {
+		t.Fatalf("replayed RunWebhook: %v", err)
+	}
+	if mc.mrLabelCalls != 0 || len(mc.ensuredLabels) != 0 {
+		t.Errorf("replay applied labels again: calls=%d ensured=%v", mc.mrLabelCalls, mc.ensuredLabels)
+	}
+}
+
+// TestRun_SlashPollFixStopAppliesNoFixLabel covers the cron backstop: the
+// slash poll that discovers the same command applies the label once and
+// launches no pipeline.
+func TestRun_SlashPollFixStopAppliesNoFixLabel(t *testing.T) {
+	mc := newMockClient()
+	mc.memberLevel[alice.ID] = 30
+	mc.projectPaths[7] = "group/project"
+	mc.mr[3] = sameProjectMR(3, "opened")
+	mc.events = []ProjectEvent{{
+		ID:        1,
+		Author:    alice,
+		CreatedAt: recent,
+		Note:      EventNote{ID: 21, NoteableType: "MergeRequest", NoteableIID: 3, Body: "/fs-fix-stop"},
+	}}
+	mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+
+	poller := New(mc, newWebhookPoller(mc).router, "group/project", Options{Mode: "slash", BotUserID: 100, PipelineRef: "main", DispatchSecret: testDispatchSecret})
+	if err := poller.Run(context.Background()); err != nil {
+		t.Fatalf("slash poll Run: %v", err)
+	}
+	if len(mc.pipelineCalls) != 0 {
+		t.Errorf("pipeline calls = %+v, want none", mc.pipelineCalls)
+	}
+	if got := mc.mrLabels[3]; len(got) != 1 || got[0] != dispatch.NoFixLabel {
+		t.Errorf("MR !3 labels = %v, want [%s]", got, dispatch.NoFixLabel)
+	}
+	slashState, _ := mc.getSlashState()
+	if _, ok := slashState.DispatchedKeysFast[dispatch.FixStopStage+":note-21"]; !ok {
+		t.Errorf("slash DispatchedKeysFast = %v, want %s:note-21", slashState.DispatchedKeysFast, dispatch.FixStopStage)
+	}
+}
+
+// TestRunWebhook_FixStopIgnoredBelowWriteAccess checks the authorization
+// floor: a read-only commenter's command applies no label and dispatches
+// nothing.
+func TestRunWebhook_FixStopIgnoredBelowWriteAccess(t *testing.T) {
+	mc := newMockClient()
+	mc.memberLevel[alice.ID] = 20         // Reporter → read
+	mc.mr[3] = sameProjectMR(3, "opened") // authored by alice; bob is neither author nor assignee
+	mc.projectPaths[7] = "group/project"
+	mc.mrNotes[3] = []Note{{ID: 21, Body: "/fs-fix-stop", Author: bob, CreatedAt: recent}}
+	mc.memberLevel[bob.ID] = 20
+	mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+
+	if err := newWebhookPoller(mc).RunWebhook(context.Background(), notePayload(t, "MergeRequest", bob.ID, 21, 3)); err != nil {
+		t.Fatalf("RunWebhook: %v", err)
+	}
+	if mc.mrLabelCalls != 0 || len(mc.ensuredLabels) != 0 {
+		t.Errorf("below-write actor applied labels: calls=%d ensured=%v", mc.mrLabelCalls, mc.ensuredLabels)
+	}
+	if len(mc.pipelineCalls) != 0 {
+		t.Errorf("pipeline calls = %+v, want none", mc.pipelineCalls)
+	}
+}
+
 // TestRunWebhook_TransportBudgetRefusalFailsClosed covers the webhook
 // dispatcher's dispatch step, the third runtime consumer of the
 // ErrTransportBudget refusal beside the GitLab poller's drop
