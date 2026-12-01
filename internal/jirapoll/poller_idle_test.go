@@ -212,6 +212,10 @@ func TestRunLogsOneClampLinePerCycle(t *testing.T) {
 		// lastCheck saved before ADR 0160 sits below. Nothing was missed.
 		mc.searchResult = append(mc.searchResult, idleTestIssue(6, now.Add(-100*time.Hour), now.Add(-50*time.Hour+5*time.Millisecond)))
 		setLastCheck(mc, "PROJ-6", "acme", "platform", now.Add(-50*time.Hour))
+		// Idle, with updated exactly 1 s after such a lastCheck: the edge of
+		// gapTolerance, which still counts as nothing missed.
+		mc.searchResult = append(mc.searchResult, idleTestIssue(8, now.Add(-100*time.Hour), now.Add(-50*time.Hour+time.Second)))
+		setLastCheck(mc, "PROJ-8", "acme", "platform", now.Add(-50*time.Hour))
 		if err := idleTestPoller(mc, t).Run(context.Background()); err != nil {
 			t.Fatalf("Run() error: %v", err)
 		}
@@ -219,7 +223,7 @@ func TestRunLogsOneClampLinePerCycle(t *testing.T) {
 		if len(lines) != 1 {
 			t.Fatalf("got %d activity filter lines, want 1:\n%s", len(lines), logs.String())
 		}
-		for _, key := range []string{"PROJ-1", "PROJ-2", "PROJ-3", "PROJ-5", "PROJ-6"} {
+		for _, key := range []string{"PROJ-1", "PROJ-2", "PROJ-3", "PROJ-5", "PROJ-6", "PROJ-8"} {
 			if !strings.Contains(lines[0], key) {
 				t.Errorf("activity filter line lacks %s: %s", key, lines[0])
 			}
