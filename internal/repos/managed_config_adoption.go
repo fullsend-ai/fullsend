@@ -3,6 +3,7 @@ package repos
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -170,7 +171,11 @@ func nodeHasComments(n *yaml.Node) bool {
 // validation rejects, while a live setting whose value the strict decode
 // rejects is kept — the combined-block note reports the actual error —
 // and the settings difference keeps pointing at the base layer or code
-// default.
+// default. A key with a dedicated migration error (config.
+// ManagedRemovedKeyError, currently create_issues) is exempt from the drop:
+// the pair stays in the proposed block so the combined-block probe reports
+// the migration path, and the settings difference says where the setting
+// moved instead of a bare "no longer a setting".
 func manifestHoldsKey(key *yaml.Node) bool {
 	_, ok := yamlField(config.ManagedConfigSchema(), key.Value)
 	return ok
@@ -191,7 +196,10 @@ func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
 		// A `<<` merge key is YAML plumbing, not a setting name: the
 		// settings it merges in are live, so the pair is carried and the
 		// combined-block probe below reports any problem with them.
-		if key.ShortTag() != "!!merge" && !manifestHoldsKey(key) {
+		// A key with a dedicated migration error is carried the same way:
+		// the probe then reports where the setting moved, which a plain
+		// dropped-key note would lose.
+		if key.ShortTag() != "!!merge" && !manifestHoldsKey(key) && config.ManagedRemovedKeyError(key.Value) == nil {
 			dropped = append(dropped, key.Value)
 			continue
 		}
@@ -199,7 +207,14 @@ func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
 	}
 	var notes []string
 	if len(dropped) > 0 {
-		notes = append(notes, fmt.Sprintf("# note: dropped (repos.yaml holds no such setting): %s", strings.Join(dropped, ", ")))
+		// Each key is quoted: a YAML key can carry a decoded newline, and
+		// a raw one would end the comment early and add text that looks
+		// like an active repos.yaml entry to the advisory snippet.
+		quoted := make([]string, len(dropped))
+		for i, k := range dropped {
+			quoted[i] = strconv.Quote(k)
+		}
+		notes = append(notes, fmt.Sprintf("# note: dropped (repos.yaml holds no such setting): %s", strings.Join(quoted, ", ")))
 	}
 	if len(entryCfg.Content) > 0 {
 		entry.Content = append(entry.Content, scalar("config"), entryCfg)
@@ -276,10 +291,14 @@ func overlayDifference(current, next *yaml.Node) string {
 // declares means once adoption drops it: a setting the manifest still
 // holds falls back to the base layer or code default, while one it no
 // longer holds has nothing to fall back to — the setting is gone, and the
-// file should drop it. A `<<` merge key is not a setting name; the
+// file should drop it. A key with a dedicated migration error says where
+// the setting moved instead. A `<<` merge key is not a setting name; the
 // settings it merges in are live and fall back like any other.
 func removedSettingNote(key, _ *yaml.Node) string {
 	if key.ShortTag() != "!!merge" && !manifestHoldsKey(key) {
+		if mig := config.ManagedRemovedKeyError(key.Value); mig != nil {
+			return "   # removed: no longer a setting: " + mig.Error()
+		}
 		return "   # removed: no longer a setting"
 	}
 	return "   # removed: falls back to the base layer or code default"

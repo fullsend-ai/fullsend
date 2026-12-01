@@ -215,11 +215,11 @@ func decodeManagedConfig(n *yaml.Node) (*perRepoConfig, error) {
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode := node.Content[i]
 		key := keyNode.Value
-		if key == "create_issues" {
+		if mig := ManagedRemovedKeyError(key); mig != nil {
 			// The removed key gets an actionable migration message
 			// instead of the generic unknown-field error.
 			fieldErrs = append(fieldErrs, managedFieldError(keyNode,
-				fmt.Sprintf("unknown field %q: %s", key, errLegacyCreateIssues)))
+				fmt.Sprintf("unknown field %q: %s", key, mig)))
 		} else if !known[key] {
 			fieldErrs = append(fieldErrs, managedFieldError(keyNode,
 				fmt.Sprintf("unknown field %q", key)))
