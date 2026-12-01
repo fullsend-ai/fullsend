@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -65,6 +66,7 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
       enabled: true
       query: 'labels = "fullsend" ORDER BY updated DESC'
       max_dispatches_per_cycle: 40
+      backfill_window_hours: 72
 `)
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
@@ -76,7 +78,8 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 		enabled:  true,
 		sources:  []string{config.LegacyTrackerName},
 
-		maxDispatches: 40,
+		maxDispatches:  40,
+		backfillWindow: 72 * time.Hour,
 	}, got)
 
 	// The poller gets the project as a one-item set and the query before
@@ -85,6 +88,8 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 	assert.Equal(t, []string{"PROJ"}, opts.JiraProjects)
 	assert.Equal(t, `project = "PROJ" AND (labels = "fullsend") ORDER BY updated DESC`,
 		config.ScopeJQLToProjects(opts.JiraProjects, opts.JQL))
+	assert.Equal(t, 40, opts.MaxDispatchesPerCycle)
+	assert.Equal(t, 72*time.Hour, opts.FirstPollBackfillWindow)
 }
 
 func TestLoadJiraPollSettings_Defaults(t *testing.T) {
@@ -97,6 +102,7 @@ func TestLoadJiraPollSettings_Defaults(t *testing.T) {
 		config.ScopeJQLToProjects(got.projects, got.query))
 	assert.False(t, got.enabled, "an omitted poll mapping leaves polling disabled")
 	assert.Equal(t, 100, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
 }
 
 func TestLoadJiraPollSettings_QueryWithoutOrderBy(t *testing.T) {
@@ -357,7 +363,8 @@ agents:
 		enabled:  true,
 		sources:  []string{"legacy_tracker"},
 
-		maxDispatches: config.DefaultJiraPollMaxDispatchesPerCycle,
+		maxDispatches:  config.DefaultJiraPollMaxDispatchesPerCycle,
+		backfillWindow: config.DefaultJiraPollBackfillWindowHours * time.Hour,
 	}, got, "the entity source's projects list is the poller's whole set")
 	opts := jiraPollOptions(jiraPollArgs{jira: got}, &celMatcher{}, noJiraEnv)
 	assert.Equal(t, []string{"PROJ1", "PROJ2"}, opts.JiraProjects)
@@ -427,9 +434,9 @@ agents:
 	}
 }
 
-// With no tracker block at all, the per-cycle limit is its default: an
-// explicit Jira source that no agent binds leaves polling disabled and is
-// not an error.
+// With no tracker block at all, the per-cycle limit and the backfill window
+// are their defaults: an explicit Jira source that no agent binds leaves
+// polling disabled and is not an error.
 func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
 	got, err := loadJiraPollSettings(writeJiraPollConfig(t, `connections:
   ja:
@@ -444,6 +451,7 @@ entity_sources:
 	require.NoError(t, err)
 	assert.False(t, got.enabled)
 	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
 }
 
 // The per-cycle limit comes from tracker.jira.poll whichever source the
@@ -468,6 +476,28 @@ agents:
       source: [legacy_tracker]
 `), "", "", "")
 	require.ErrorContains(t, err, "poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)")
+}
+
+// The same holds for the backfill window: a negative length would put the
+// window in the future.
+func TestLoadJiraPollSettings_ExplicitSourceKeepsWindowValidation(t *testing.T) {
+	_, err := loadJiraPollSettings(writeJiraPollConfig(t, `tracker:
+  jira:
+    base_url: https://example.atlassian.net
+    project: PROJ
+    poll:
+      enabled: true
+      backfill_window_hours: -3
+entity_sources:
+  legacy_tracker:
+    projects: [PROJ1, PROJ2]
+    query: 'statusCategory != Done'
+agents:
+  - name: triage
+    entities:
+      source: [legacy_tracker]
+`), "", "", "")
+	require.ErrorContains(t, err, "poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got -3)")
 }
 
 func TestLoadJiraPollSettings_ShadowDiagnostics(t *testing.T) {

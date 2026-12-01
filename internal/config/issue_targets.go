@@ -3,10 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"gopkg.in/yaml.v3"
@@ -111,6 +113,15 @@ const (
 	MaxJiraPollMaxDispatchesPerCycle     = 250
 )
 
+// Bounds and default of tracker.jira.poll.backfill_window_hours (ADR 0085,
+// Decision items 2 and 4). The ADR sets no upper limit; the maximum here is
+// the longest window a time.Duration holds, about 292 years.
+const (
+	DefaultJiraPollBackfillWindowHours = 24
+	MinJiraPollBackfillWindowHours     = 1
+	MaxJiraPollBackfillWindowHours     = int(math.MaxInt64 / time.Hour)
+)
+
 // JiraTrackingConfig holds Jira issue-tracking settings: the Jira site and
 // project this repository is connected to, the cross-project issue
 // destinations, and the poller settings. Credentials (the Jira token and
@@ -144,6 +155,9 @@ type JiraPollConfig struct {
 	// poll cycle stops reading issues; nil means
 	// DefaultJiraPollMaxDispatchesPerCycle.
 	MaxDispatchesPerCycle *int `yaml:"max_dispatches_per_cycle,omitempty"`
+	// BackfillWindowHours is the length of the poller's backfill window in
+	// hours; nil means DefaultJiraPollBackfillWindowHours.
+	BackfillWindowHours *int `yaml:"backfill_window_hours,omitempty"`
 }
 
 // jiraTrackingKeys, jiraPollKeys, and jiraAllowedTargetsKeys are the keys
@@ -151,7 +165,7 @@ type JiraPollConfig struct {
 // tracker.jira.allowed_targets.
 var (
 	jiraTrackingKeys       = map[string]bool{"base_url": true, "api_url": true, "run_label": true, "project": true, "allowed_targets": true, "poll": true}
-	jiraPollKeys           = map[string]bool{"enabled": true, "query": true, "max_dispatches_per_cycle": true}
+	jiraPollKeys           = map[string]bool{"enabled": true, "query": true, "max_dispatches_per_cycle": true, "backfill_window_hours": true}
 	jiraAllowedTargetsKeys = map[string]bool{"projects": true}
 )
 
@@ -198,8 +212,10 @@ func (j *JiraTrackingConfig) UnmarshalYAML(n *yaml.Node) error {
 		// yaml.v3 decodes 2.5 into an int field as 2, so a value that is not
 		// a whole number is rejected here instead of being rounded down.
 		if poll := mappingNode(r, "poll"); poll != nil && poll.Kind == yaml.MappingNode {
-			if limit := mappingNode(poll, "max_dispatches_per_cycle"); limit != nil && limit.ShortTag() != "!!int" && limit.ShortTag() != "!!null" {
-				return managedFieldError(limit, "tracker.jira.poll.max_dispatches_per_cycle must be a whole number")
+			for _, key := range []string{"max_dispatches_per_cycle", "backfill_window_hours"} {
+				if v := mappingNode(poll, key); v != nil && v.ShortTag() != "!!int" && v.ShortTag() != "!!null" {
+					return managedFieldError(v, "tracker.jira.poll."+key+" must be a whole number")
+				}
 			}
 		}
 	}
@@ -235,6 +251,15 @@ func (j *JiraTrackingConfig) PollMaxDispatchesPerCycle() int {
 		return DefaultJiraPollMaxDispatchesPerCycle
 	}
 	return *j.Poll.MaxDispatchesPerCycle
+}
+
+// PollBackfillWindowHours returns poll.backfill_window_hours, or
+// DefaultJiraPollBackfillWindowHours when it is unset.
+func (j *JiraTrackingConfig) PollBackfillWindowHours() int {
+	if j == nil || j.Poll == nil || j.Poll.BackfillWindowHours == nil {
+		return DefaultJiraPollBackfillWindowHours
+	}
+	return *j.Poll.BackfillWindowHours
 }
 
 // PollJQL returns the poller's JQL: the configured (or default) query
@@ -506,6 +531,10 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 				limit := *p.MaxDispatchesPerCycle
 				poll.MaxDispatchesPerCycle = &limit
 			}
+			if p.BackfillWindowHours != nil {
+				hours := *p.BackfillWindowHours
+				poll.BackfillWindowHours = &hours
+			}
 			out.Jira.Poll = poll
 		}
 	}
@@ -625,6 +654,9 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	}
 	if limit := j.PollMaxDispatchesPerCycle(); limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
 		return fmt.Errorf("tracker.jira: poll.max_dispatches_per_cycle must be a whole number from %d to %d (got %d)", MinJiraPollMaxDispatchesPerCycle, MaxJiraPollMaxDispatchesPerCycle, limit)
+	}
+	if hours := j.PollBackfillWindowHours(); hours < MinJiraPollBackfillWindowHours || hours > MaxJiraPollBackfillWindowHours {
+		return fmt.Errorf("tracker.jira: poll.backfill_window_hours must be a whole number of hours from %d to %d (got %d)", MinJiraPollBackfillWindowHours, MaxJiraPollBackfillWindowHours, hours)
 	}
 	return nil
 }

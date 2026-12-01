@@ -2057,6 +2057,47 @@ func TestDetectChanges_FirstPoll_BackfillWindow(t *testing.T) {
 	}
 }
 
+// The window's length is a setting (ADR 0085, Decision item 2). With a
+// 72-hour window, a first poll reads a comment 48 hours old and a lastCheck
+// 48 hours old is kept; a lastCheck older than the window is floored at 72
+// hours. TestWindowJQL covers the search.
+func TestBackfillWindowLength(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	inside := now.Add(-48 * time.Hour)
+	mc := newMockClient()
+	mc.comments["PROJ-1"] = []jira.Comment{
+		{ID: "1", Created: inside.Format(jiraTimeLayout), Author: jira.User{AccountID: "human"}},
+	}
+	p := New(mc, nil, Options{
+		TargetRepo:              "acme/platform",
+		JiraBaseURL:             "https://acme.atlassian.net",
+		JiraProjects:            []string{"PROJ"},
+		FirstPollBackfillWindow: 72 * time.Hour,
+	})
+
+	issue := jira.Issue{ID: "10001", Key: "PROJ-1", Fields: jira.IssueFields{Created: now.Add(-96 * time.Hour).Format(jiraTimeLayout)}}
+	result, err := p.detectChanges(context.Background(), issue, time.Time{})
+	if err != nil {
+		t.Fatalf("detectChanges() error: %v", err)
+	}
+	if len(result.events) != 1 || result.events[0].CommentID != "1" {
+		t.Errorf("first poll events = %+v, want only the comment 48 hours old", result.events)
+	}
+
+	for key, stored := range map[string]time.Time{"PROJ-2": inside, "PROJ-3": now.Add(-96 * time.Hour)} {
+		if err := p.advanceLastCheck(context.Background(), key, stored); err != nil {
+			t.Fatalf("seed lastCheck for %s: %v", key, err)
+		}
+	}
+	if got, err := p.readLastCheck(context.Background(), "PROJ-2"); err != nil || !got.Equal(inside) {
+		t.Errorf("lastCheck inside the window = %v, %v; want %v unchanged", got, err, inside)
+	}
+	floor := now.Add(-72 * time.Hour)
+	if got, err := p.readLastCheck(context.Background(), "PROJ-3"); err != nil || got.Sub(floor).Abs() > time.Minute {
+		t.Errorf("lastCheck before the window = %v, %v; want it floored at about %v", got, err, floor)
+	}
+}
+
 func TestDetectChanges_EditedComment(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-1 * time.Hour)
