@@ -819,6 +819,9 @@ func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityCo
 			Origin: EntryExplicit,
 		}
 	}
+	if err := validateJiraCredentialNamespaces(ec.Connections); err != nil {
+		return nil, err
+	}
 	if origin != nil {
 		conn, ok := ec.Connections[origin.Provider]
 		if !ok {

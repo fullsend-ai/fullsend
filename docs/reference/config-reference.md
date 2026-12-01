@@ -1232,6 +1232,26 @@ of the `vault_*` fields:
   `connections.jira` (declared explicitly or translated from
   `tracker.jira.run_label`).
 
+Each Jira connection has its own set of credential secret names. Credential
+values are repository secrets and are never written to `config.yaml`:
+
+- The default Jira connection, named `jira`, uses `FULLSEND_JIRA_TOKEN`,
+  `FULLSEND_JIRA_EMAIL`, `FULLSEND_JIRA_CLIENT_ID`, and
+  `FULLSEND_JIRA_CLIENT_SECRET`. This applies to both an explicit
+  `connections.jira` and the connection translated from `tracker.jira`.
+- Any other Jira connection uses `FULLSEND_JIRA_<CONNECTION>_TOKEN`,
+  `FULLSEND_JIRA_<CONNECTION>_EMAIL`, `FULLSEND_JIRA_<CONNECTION>_CLIENT_ID`,
+  and `FULLSEND_JIRA_<CONNECTION>_CLIENT_SECRET`. `<CONNECTION>` is the
+  connection name in upper case, with `-` and `.` replaced by `_`. For
+  example, `site-b` uses `FULLSEND_JIRA_SITE_B_TOKEN`.
+
+Each set uses either a token, with an optional email, or OAuth 2.0 client
+credentials, never both. Validation rejects Jira connections whose names map
+to the same secret names, such as `site-b` and `site_b`. A connection never
+falls back to another connection's secrets. `fullsend repos` does not yet
+provision connection-scoped sets, and the Jira poller supports only the
+connection translated from `tracker.jira`.
+
 ### `entity_sources`
 
 Named entity scopes on entity connections, as defined by the
