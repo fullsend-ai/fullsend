@@ -73,7 +73,29 @@ as recorded; do not include the repository or project path or ID. For example,
 `github`, `github.com`, `work_item`, and `I_kwDOExample53` yield
 `fullsend:entity:v1:github:github.com:work_item:I_kwDOExample53`. GitLab
 record IDs are unique across projects within a kind; Jira issue IDs are
-site-wide; GitHub node IDs are host-wide. Including the system, host, and
+site-wide; GitHub node IDs are host-wide. A GitHub `source_id` producer on
+github.com that needs new-format node IDs sends the
+`X-Github-Next-Global-ID: 1` header on its GraphQL queries, so node IDs
+come back in the new global format on old and new entities alike; sending
+the header is the producer's choice, not a property of querying GraphQL —
+the snapshot's `EntityAdapter` producer does not send it. GitHub's
+migration guide documents the header's GraphQL behaviour for github.com
+only, and on GitHub Enterprise Server the ID format follows the server, so
+a producer must take the entity ID and the comment IDs from the same API.
+GraphQL `node()` accepts either input format, so a legacy-format node ID
+still resolves. REST honours the header too — observed on github.com, not
+documented — so a REST producer can join the new-format convention by
+sending it, and a REST response without it still returns the legacy format
+on older objects; only webhook payloads, which cannot carry a request
+header, are fixed to whatever format GitHub sends. Entity IDs are compared
+as the recorded strings, so a legacy-format ID and a GraphQL-derived ID for
+the same entity do not match, and a comparison that cannot resolve both
+sides to one format must refuse rather than answer. The unsettled gap is
+webhook-sourced IDs — every producer that makes API requests can send the
+header — so an `EntityAdapter`-derived `entity.id`
+is not yet guaranteed to match the new-format ID of a producer that sends
+the header for the same entity; that equivalence is provisional until the
+canonical format is settled. Including the system, host, and
 kind prevents cross-source and cross-kind collisions while preserving identity
 through a repository or Jira project move. A source migrated to a different
 host is a different identity unless a separate migration mapping relates it.
@@ -741,6 +763,59 @@ and Authorization Contract v2 govern when a result may authorize a run.
 No complete acquisition plan must be materialized in this data document.
 Deferred and nested fetches can fill individual fields or collection
 coverage over time without changing the document's meaning.
+
+### CEL binding resource limits
+
+The evaluator binds the entity, event, and predicate within a finite resource
+envelope, so one huge or hostile input cannot exhaust memory or time in a
+dispatcher or poller that evaluates many candidates. The envelope covers
+binding, compilation and program construction, and evaluation, including the
+unknown-preserving equality, membership, and concatenation operators over
+partial lists. The fullsend implementation
+(`internal/entitycel/limits.go`) uses these values, all far above what a
+realistic forge entity or harness trigger needs:
+
+| Input | Bound | Over the bound |
+|-------|-------|----------------|
+| Known members of one collection | 5,000 | Extra members are dropped and the collection binds as partial |
+| Known members across all collections, nested ones included | 20,000 | Later members are dropped and their collections bind as partial |
+| One string | 1 MiB | Binds as unknown at its attribute path |
+| All entity strings and map keys | 16 MiB | Later strings bind as unknown; a map key over a string bound is an error |
+| Bound entity values (maps, lists, scalars) | 500,000 | Error |
+| Entity attribute-path depth | 32 | Error |
+| Event JSON encoding | 512 KiB | Event rejected |
+| Predicate source | 16,384 code points | Predicate rejected |
+| Predicate parser nesting | 100 levels | Predicate rejected |
+| Compiled predicate AST, after macro expansion | 10,000 nodes | Predicate rejected |
+| Operator work (member comparisons and copies) | 10,000,000 units | Error |
+| Wall-clock time of one evaluation | 5 seconds | Error |
+
+The resource rationale for each value:
+
+- The collection bounds cover every member a GitHub, GitLab, or Jira read can
+  return for one collection (GitHub caps a pull request's files at 3,000) and
+  the default acquisition read budget.
+- The string bound is four times the largest forge comment body.
+- The value bound caps the bound CEL data at about 50 MB.
+- The event bound is twice the largest comment body.
+- The predicate bounds keep compilation, which cannot be interrupted, to about
+  two seconds for an adversarial predicate. Realistic predicates have a few
+  hundred AST nodes.
+- One unit of operator work costs well under a microsecond.
+
+Dropping members and binding oversized strings as unknown follow the rules a
+producer already obeys for page limits and size bounds (see
+[Partial collections](#partial-collections) and
+[Filtered text](#filtered-text)): truncated data never reads as an empty,
+complete, or false collection or value. Every other exceeded bound, an
+exhausted work or time budget, and cancellation stop the evaluation with an
+error and no result. None of these outcomes can make a candidate eligible or
+record it as a non-match. The entity-source eligibility decision defers the
+candidate when the entity or its evaluation exceeds the envelope, keeping it
+retryable under the caller's backoff because entity data changes between
+revisions. It denies an invalid or oversized event, which cannot change on
+retry, before the authorization gate runs. An invalid or oversized predicate
+fails validation and is denied.
 
 ## Event and snapshot relationships
 

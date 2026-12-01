@@ -10,6 +10,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/entitycel"
 	"github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 // Adapter errors. An adapter wraps one of these to classify a failed read;
@@ -117,9 +118,10 @@ const DefaultMaxReads = 64
 type Request struct {
 	// Predicate is the entity-source CEL predicate.
 	Predicate string
-	// Event is the prompting event in map form, or nil for an eventless
-	// evaluation (event == null).
-	Event map[string]any
+	// Event is the prompting Normalized Event v1 event, or nil for an
+	// eventless evaluation (event == null). It is validated at the
+	// evaluator boundary ([entitycel.CheckEvent]).
+	Event *normevent.Event
 	// Adapter is the selected provider adapter for the candidate entity.
 	Adapter Adapter
 	// MaxReads bounds collection page reads; zero means DefaultMaxReads.
@@ -198,15 +200,22 @@ type collState struct {
 // read until the predicate settles or the reads end.
 //
 // It returns an error for a predicate that does not compile or evaluate, for
-// a malformed entity from the adapter (wrapping
-// [entitycel.ErrMalformedEntity]), for a failed base read, and when ctx is
+// an invalid event (wrapping [entitycel.ErrInvalidEvent]), for a malformed
+// entity from the adapter (wrapping [entitycel.ErrMalformedEntity]), for an
+// entity or evaluation over the CEL resource envelope (wrapping
+// [entitycel.ErrLimitExceeded]), for a failed base read, and when ctx is
 // done. Evidence problems are not errors: they leave the result unsettled.
+// Collection members beyond the CEL member bounds stay out of the
+// evaluation, which then sees the collection as partial.
 func Acquire(ctx context.Context, req Request) (*Result, error) {
 	if req.Adapter == nil {
 		return nil, errors.New("entityacquire: no provider adapter")
 	}
 	plan, err := DerivePlan(req.Predicate)
 	if err != nil {
+		return nil, err
+	}
+	if err := entitycel.CheckEvent(req.Event); err != nil {
 		return nil, err
 	}
 	maxReads := req.MaxReads
