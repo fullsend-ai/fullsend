@@ -652,6 +652,17 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
 	}
+	return j.ValidatePollLimits()
+}
+
+// ValidatePollLimits checks poll.max_dispatches_per_cycle and
+// poll.backfill_window_hours. It is part of ValidateConnection. The
+// jira-poll driver also calls it directly, because the driver reads both
+// from tracker.jira whichever entity source it polls, and an explicit
+// source that replaces the translated one is resolved without
+// ValidateConnection: the project and query checks do not apply to it, and
+// these still do.
+func (j *JiraTrackingConfig) ValidatePollLimits() error {
 	if limit := j.PollMaxDispatchesPerCycle(); limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
 		return fmt.Errorf("tracker.jira: poll.max_dispatches_per_cycle must be a whole number from %d to %d (got %d)", MinJiraPollMaxDispatchesPerCycle, MaxJiraPollMaxDispatchesPerCycle, limit)
 	}

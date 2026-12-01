@@ -457,7 +457,7 @@ entity_sources:
 // The per-cycle limit comes from tracker.jira.poll whichever source the
 // poller reads. An explicit source that replaces the one translated from
 // tracker.jira is resolved without validating tracker.jira, so the loader
-// validates it: an out-of-range limit is an error on that path too.
+// checks the limit itself: out of range, it is an error on that path too.
 func TestLoadJiraPollSettings_ExplicitSourceKeepsLimitValidation(t *testing.T) {
 	_, err := loadJiraPollSettings(writeJiraPollConfig(t, `tracker:
   jira:
@@ -498,6 +498,33 @@ agents:
       source: [legacy_tracker]
 `), "", "", "")
 	require.ErrorContains(t, err, "poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got -3)")
+}
+
+// An explicit source replaces the lookup scope translated from tracker.jira,
+// so the project and query errors of tracker.jira do not apply to it
+// (config.translateLegacyTracker). The loader checks only the poller's own
+// limits on that path, and such a config still polls.
+func TestLoadJiraPollSettings_ExplicitSourceIgnoresTrackerScopeErrors(t *testing.T) {
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t, `tracker:
+  jira:
+    base_url: https://example.atlassian.net
+    poll:
+      enabled: true
+      query: 'labels = a)'
+entity_sources:
+  legacy_tracker:
+    projects: [PROJ1, PROJ2]
+    query: 'statusCategory != Done'
+agents:
+  - name: triage
+    entities:
+      source: [legacy_tracker]
+`), "", "", "")
+	require.NoError(t, err)
+	assert.True(t, got.enabled)
+	assert.Equal(t, []string{"PROJ1", "PROJ2"}, got.projects)
+	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
 }
 
 func TestLoadJiraPollSettings_ShadowDiagnostics(t *testing.T) {
