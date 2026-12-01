@@ -137,6 +137,59 @@ func TestExtractSafeContext(t *testing.T) {
 	}
 }
 
+func TestExtractSafeContextRedactsBeforeCutting(t *testing.T) {
+	// The redaction-before-truncation invariant applies to the tool summary
+	// exactly as to every other cut: a credential straddling the display
+	// limit must be redacted before the tail is discarded. Cutting first
+	// leaves a prefix too short for ghp_[A-Za-z0-9_]{36,} to match, and the
+	// fragment reaches the terminal and the CI annotation.
+	secret := "ghp_" + strings.Repeat("g", 36)
+
+	tests := []struct {
+		name     string
+		toolName string
+		input    map[string]interface{}
+	}{
+		{
+			name:     "bash command straddling the command limit",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": strings.Repeat("a", maxCommandDisplay-20) + " " + secret},
+		},
+		{
+			name:     "agent prompt straddling the command limit",
+			toolName: "Agent",
+			input:    map[string]interface{}{"prompt": strings.Repeat("a", maxCommandDisplay-20) + " " + secret},
+		},
+		{
+			name:     "grep pattern straddling the pattern limit",
+			toolName: "Grep",
+			input:    map[string]interface{}{"pattern": strings.Repeat("a", maxPatternDisplay-20) + " " + secret},
+		},
+		{
+			name:     "read path straddling the path limit",
+			toolName: "Read",
+			input:    map[string]interface{}{"file_path": "/tmp/" + strings.Repeat("a", maxPathDisplay-25) + "/" + secret},
+		},
+		{
+			// Stripping ANSI rejoins the token, so the raw pass cannot see
+			// it and only the post-normalization pass can.
+			name:     "a command whose secret is interrupted by an ANSI escape",
+			toolName: "Bash",
+			input:    map[string]interface{}{"command": "echo " + secret[:22] + "\x1b[0m" + secret[22:]},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, _ := json.Marshal(tt.input)
+			got := extractSafeContext(tt.toolName, raw)
+			if strings.Contains(got, strings.Repeat("g", 10)) {
+				t.Errorf("no fragment of a limit-straddling secret may survive: extractSafeContext(%q) = %q",
+					tt.toolName, got)
+			}
+		})
+	}
+}
+
 func TestProgressParser(t *testing.T) {
 	lines := []string{
 		`{"type":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/src/main.go"}}]}`,
