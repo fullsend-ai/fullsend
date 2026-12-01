@@ -173,10 +173,11 @@ const fixStopConfirmation = "Fix agent disabled for this merge request. Remove t
 
 // applyFixStop implements the /fs-fix-stop control command: add the
 // project label to the merge request. GitLab creates the label if it does
-// not exist, so no separate create call is needed. Future bot-triggered
-// fix dispatch for the MR is suppressed by the router's NoFixLabel gate.
-// Human /fs-fix commands are unaffected, matching the GitHub stop-fix job
-// (docs/agents/fix.md).
+// not exist and the credential may create labels; AddMergeRequestLabels
+// fails when the label did not land, so no confirmation is posted on a
+// silent drop. Future bot-triggered fix dispatch for the MR is suppressed
+// by the router's NoFixLabel gate. Human /fs-fix commands are unaffected,
+// matching the GitHub stop-fix job (docs/agents/fix.md).
 func (p *Poller) applyFixStop(ctx context.Context, owner, repo string, event RoutableEvent) error {
 	if !strings.HasPrefix(event.Type, "mr_") {
 		// The router already refuses non-MR entities; keep the dispatch

@@ -1012,7 +1012,7 @@ func TestAddMergeRequestLabels(t *testing.T) {
 		var body map[string]string
 		readJSONBody(t, r, &body)
 		assert.Equal(t, "fullsend-no-fix", body["add_labels"])
-		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5})
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": []string{"fullsend-no-fix"}})
 	})
 
 	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
@@ -1034,10 +1034,95 @@ func TestAddMergeRequestLabels_MultipleLabels(t *testing.T) {
 		var body map[string]string
 		readJSONBody(t, r, &body)
 		assert.Equal(t, "bug,new", body["add_labels"])
-		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5})
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": []string{"bug", "new"}})
 	})
 
 	require.NoError(t, client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "bug", "new"))
+}
+
+func TestAddMergeRequestLabels_DroppedLabel(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// GitLab answers 200 but omits a label the credential may not create.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": []string{}})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `label "fullsend-no-fix" was not applied`)
+}
+
+func TestAddMergeRequestLabels_NoContent(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// A 204 leaves no body to verify against, so the apply cannot be
+	// confirmed and must not report success.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
+func TestAddMergeRequestLabels_EmptyBody(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
+func TestAddMergeRequestLabels_MalformedResponse(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not json"))
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "decode labels for merge request !5")
+}
+
+func TestAddIssueLabels_IgnoresUnreadableResponse(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// Issue-label adds do not inspect the body, so a non-JSON 2xx cannot
+	// turn an applied label into an error.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not json"))
+	})
+
+	require.NoError(t, client.AddIssueLabels(ctx, "myorg", "myrepo", 5, "ready-for-triage"))
+}
+
+func TestAddMergeRequestLabels_ObjectLabelFormat(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// Older GitLab responses carry labels as objects with a title field.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{
+			"iid":    5,
+			"labels": []map[string]string{{"title": "fullsend-no-fix"}},
+		})
+	})
+
+	require.NoError(t, client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix"))
 }
 
 func TestAddMergeRequestLabels_APIError(t *testing.T) {

@@ -86,7 +86,8 @@ type GitLabClient interface {
 	GetMemberAccessLevel(ctx context.Context, owner, repo string, userID int) (int, error)
 	// AddMergeRequestLabels atomically appends labels to a merge request,
 	// using GitLab's add_labels parameter. Applying a label the MR already
-	// carries is a no-op, and a label that does not exist yet is created.
+	// carries is a no-op; a missing label is created when the credential
+	// may create labels, and is reported as an error otherwise.
 	AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error
 	GetProjectPath(ctx context.Context, projectID int) (string, error)
 	// CreatePipelineWithInputs creates a new pipeline on the given ref
