@@ -1650,7 +1650,8 @@ matches it. Use `labels: allowlist` if that group is broader than you want.
 ## Upgrading the Jira poller
 
 Fullsend v0.58.0 changes which issues the poller serves in a cycle and how
-two cycles are kept apart (ADR 0085). It affects every repository that polls
+two cycles are kept apart
+([ADR 0085](../../ADRs/0085-serve-every-changed-jira-issue.md)). It affects every repository that polls
 Jira, on GitHub and on GitLab. The Jira credential and the permissions the
 poller needs do not change.
 
