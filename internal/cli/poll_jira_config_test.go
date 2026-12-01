@@ -311,9 +311,9 @@ func TestLoadJiraPollSettings_InvalidRunLabelDoesNotBlockPolling(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, settings.enabled)
 	require.Equal(t, []string{"PROJ"}, settings.projects)
-	tracking, err := loadJiraTrackingSettings(dir, nil)
+	conn, _, err := loadJiraConnection(dir, nil)
 	require.NoError(t, err)
-	require.Equal(t, "my label", tracking.RunLabel)
+	require.Equal(t, "my label", conn.JiraAgentStartLabel)
 }
 
 func TestLoadJiraPollSettings_TranslatedSourceBinding(t *testing.T) {

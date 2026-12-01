@@ -29,9 +29,9 @@ var reconcileNewTrackerClient = func(fc forge.Client) tracker.Client {
 }
 
 // reconcileNewJiraTrackerClient creates a tracker.Client backed by Jira
-// from the effective tracker config. Extracted as a package-level var so
+// from the resolved connections.jira. Extracted as a package-level var so
 // tests can replace it.
-var reconcileNewJiraTrackerClient = newJiraTrackerClientFromConfig
+var reconcileNewJiraTrackerClient = newJiraTrackerClientFromConn
 
 func newReconcileStatusCmd() *cobra.Command {
 	var (
@@ -124,12 +124,8 @@ finalized, this is a no-op.`,
 			}
 
 			if trackerSource == "jira" {
-				var tracking *config.TrackingConfig
-				if orgCfg != nil {
-					tracking = orgCfg.IssueTracking()
-				}
 				var jErr error
-				tc, jErr = reconcileNewJiraTrackerClient(tracking)
+				tc, jErr = reconcileNewJiraTrackerClient(lookupJiraConn(orgCfg))
 				if jErr != nil {
 					return fmt.Errorf("creating Jira tracker client: %w", jErr)
 				}
