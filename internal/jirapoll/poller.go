@@ -533,6 +533,10 @@ func (p *Poller) filterLocked(ctx context.Context, issues []jira.Issue) ([]jira.
 // hasNewActivity reports whether issue has activity after its lastCheck:
 // its updated value from the search row is after its lastCheck, clamped
 // exactly as processIssue's read clamps it (ADR 0160, Decision item 1).
+// So a lastCheck older than the backfill window, clamped to the window's
+// start, leaves the issue idle unless updated is inside the window. ADR
+// 0160's Option B and Consequences say a floored lastCheck makes the issue
+// active; Decision item 1 governs here, and #9956 tracks the correction.
 // It fails open: an issue whose lastCheck cannot be read or parsed, has no
 // usable lastCheck, or has no usable updated value is active, so neither a
 // broken read nor an editor writing garbage can hide an issue. A read
