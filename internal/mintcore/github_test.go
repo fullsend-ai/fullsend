@@ -417,6 +417,8 @@ func TestIsOptionalRolePermission(t *testing.T) {
 		{"coder", "contents", false},
 		{"fix", "packages", true},
 		{"fix", "contents", false},
+		{"review", "contents", true},
+		{"review", "pull_requests", false},
 		{"triage", "packages", false},
 		{"nosuchrole", "packages", false},
 		{"", "", false},
@@ -463,6 +465,42 @@ func TestEffectiveInstallationPermissions_OnlyOptionalDropped(t *testing.T) {
 	assert.Equal(t, "write", effective["contents"])
 	_, hasPackages := effective["packages"]
 	assert.False(t, hasPackages)
+}
+
+func TestEffectiveInstallationPermissions_OptionalDowngradedToGrantedLevel(t *testing.T) {
+	// An installation that has not accepted review's contents:write keeps
+	// minting with the contents:read it already grants.
+	requested, err := RolePermissionsForLevel("review", LevelWrite)
+	require.NoError(t, err)
+	effective, dropped, err := effectiveInstallationPermissions("review", requested,
+		map[string]string{"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"contents:write (granted read)"}, dropped)
+	assert.Equal(t, map[string]string{
+		"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read",
+	}, effective)
+}
+
+func TestEffectiveInstallationPermissions_OptionalGrantedAtRequestedLevel(t *testing.T) {
+	requested, err := RolePermissionsForLevel("review", LevelWrite)
+	require.NoError(t, err)
+	effective, dropped, err := effectiveInstallationPermissions("review", requested,
+		map[string]string{"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"})
+	require.NoError(t, err)
+	assert.Empty(t, dropped)
+	assert.Equal(t, requested, effective)
+}
+
+func TestEffectiveInstallationPermissions_OptionalUnknownLevelDropped(t *testing.T) {
+	// A level outside read/write/admin is not granted, so it is dropped
+	// rather than passed through.
+	effective, dropped, err := effectiveInstallationPermissions("review",
+		map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"},
+		map[string]string{"contents": "none", "pull_requests": "write", "metadata": "read"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"contents:write"}, dropped)
+	_, hasContents := effective["contents"]
+	assert.False(t, hasContents)
 }
 
 func TestEffectiveInstallationPermissions_NonOptionalMissingFails(t *testing.T) {
@@ -670,6 +708,21 @@ func TestRolePermissionsForLevel_Prioritize(t *testing.T) {
 	assert.Equal(t, "write", perms["organization_projects"])
 	assert.Equal(t, "read", perms["metadata"])
 	assert.Len(t, perms, 4, "prioritize role should have exactly 4 permissions")
+}
+
+func TestRolePermissionsForLevel_Review(t *testing.T) {
+	// contents:write is needed to resolve review threads (#9992).
+	write, err := RolePermissionsForLevel("review", LevelWrite)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read",
+	}, write)
+
+	read, err := RolePermissionsForLevel("review", LevelRead)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read",
+	}, read)
 }
 
 func TestRolePermissions_CoderAndFixIncludePackagesRead(t *testing.T) {

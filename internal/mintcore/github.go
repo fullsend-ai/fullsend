@@ -101,7 +101,10 @@ var canonicalRolePermissions = map[string]map[string]map[string]string{
 		LevelRead:  {"contents": "read", "packages": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"review": {
-		LevelWrite: {"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
+		// contents:write is required for the resolveReviewThread and
+		// unresolveReviewThread GraphQL mutations; pull_requests:write alone
+		// is rejected with FORBIDDEN for installation tokens (#9992).
+		LevelWrite: {"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
 		LevelRead:  {"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"fix": {
@@ -908,10 +911,16 @@ func InstallationAcceptHint(githubBaseURL, org string, installationID int64) str
 // rollout while installations catch up with an App permission update. Only
 // permissions in this map are dropped when ungranted; everything else in the
 // role's set is required and fails hard if missing — preserving the pre-PR
-// behavior where GitHub's 422 surfaced immediately.
+// behavior where GitHub's 422 surfaced immediately. An optional permission
+// the installation grants at a lower level (for example contents:read when
+// contents:write is requested) is kept at the granted level instead of being
+// dropped.
 var optionalRolePermissions = map[string]map[string]bool{
 	"coder": {"packages": true},
 	"fix":   {"packages": true},
+	// review's contents upgrade from read to write (#9992): installations
+	// that have not accepted it keep minting with contents:read.
+	"review": {"contents": true},
 }
 
 // IsOptionalRolePermission reports whether the given permission may be omitted
@@ -953,7 +962,8 @@ func GrantedPermissionLevel(granted map[string]string, permission string) string
 
 // effectiveInstallationPermissions builds the permission map for a token POST.
 // Only permissions listed in optionalRolePermissions for the role may be
-// omitted when the installation has not yet granted them. All other permissions
+// omitted when the installation has not yet granted them, or downgraded to the
+// level the installation grants when that level is lower. All other permissions
 // are required: if any required permission is ungranted, the function returns
 // ErrRequiredPermissionsMissing. A nil or empty granted map means the lookup
 // response did not provide permission information, so the full requested set is
@@ -978,6 +988,11 @@ func effectiveInstallationPermissions(role string, requested, granted map[string
 			continue
 		}
 		if optional[perm] {
+			if g := GrantedPermissionLevel(granted, perm); permRank[g] > 0 {
+				effective[perm] = g
+				dropped = append(dropped, fmt.Sprintf("%s:%s (granted %s)", perm, level, g))
+				continue
+			}
 			dropped = append(dropped, fmt.Sprintf("%s:%s", perm, level))
 			continue
 		}
