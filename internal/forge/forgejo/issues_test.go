@@ -498,6 +498,21 @@ func stubServer(t *testing.T, handler http.HandlerFunc) *LiveClient {
 	return c
 }
 
+func TestIssues_AddMergeRequestLabels(t *testing.T) {
+	ctx := context.Background()
+	f, c := newFakeIssues(t, "")
+
+	issue, err := c.CreateIssue(ctx, "o", "r", "Fix", "body")
+	require.NoError(t, err)
+
+	require.NoError(t, c.AddMergeRequestLabels(ctx, "o", "r", issue.Number, "fullsend-no-fix"))
+	assert.Equal(t, 1, f.count("POST /api/v1/repos/o/r/issues/1/labels"))
+
+	got, err := c.GetIssue(ctx, "o", "r", issue.Number)
+	require.NoError(t, err)
+	assert.Contains(t, got.Labels, "fullsend-no-fix")
+}
+
 func TestIssues_APIErrorsOmitToken(t *testing.T) {
 	ctx := context.Background()
 	c := stubServer(t, func(w http.ResponseWriter, _ *http.Request) {

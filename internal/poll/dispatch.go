@@ -54,6 +54,10 @@ func resourceKey(event RoutableEvent) string {
 // dispatcher credential even when that setting is
 // forge.PipelineVarOverrideNoOneAllowed. It logs a clickable URL to the
 // created pipeline and appends a Dispatch record for tracking.
+//
+// The /fs-fix-stop control stage returns early: the router has already
+// authorized the actor, and applyFixStop applies the fullsend-no-fix
+// label and posts a confirmation note instead of creating a pipeline.
 func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event RoutableEvent, ne *dispatch.NormalizedEvent) error {
 	// /fs-fix-stop routes to a control stage, not an agent. Applying the
 	// label here (rather than launching a pipeline) is what gives GitLab
