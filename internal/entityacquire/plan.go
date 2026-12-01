@@ -50,7 +50,12 @@ const (
 	NeedExtensions     Need = "extensions"
 	NeedWorkItem       Need = "work_item"
 	NeedChangeProposal Need = "change_proposal"
-	NeedConversation   Need = "conversation"
+	// NeedApprovalGate is change_proposal.approval: the forge-native approval
+	// gate. It needs review-policy reads beyond the change proposal's own
+	// facts, so only a predicate that uses it requests it. It implies
+	// NeedChangeProposal.
+	NeedApprovalGate Need = "change_proposal.approval"
+	NeedConversation Need = "conversation"
 	// NeedText is the text and command members of the body, comment, and
 	// review records that are read. It qualifies NeedBody, NeedComments,
 	// and NeedReviews rather than naming an entity member: without it those
@@ -80,7 +85,7 @@ const (
 var factNeeds = []Need{
 	NeedState, NeedTitle, NeedAuthor, NeedCreatedAt, NeedUpdatedAt,
 	NeedLifecycle, NeedBody, NeedText, NeedExtensions,
-	NeedWorkItem, NeedChangeProposal, NeedConversation,
+	NeedWorkItem, NeedChangeProposal, NeedApprovalGate, NeedConversation,
 }
 
 // collectionNeeds lists every collection in canonical (read) order.
@@ -111,7 +116,7 @@ func (n Need) AppliesTo(k normentity.Kind) bool {
 		return k == normentity.KindWorkItem
 	case NeedConversation:
 		return k == normentity.KindConversation
-	case NeedChangeProposal, NeedReviews, NeedReviewers, NeedCurrentApprovals,
+	case NeedChangeProposal, NeedApprovalGate, NeedReviews, NeedReviewers, NeedCurrentApprovals,
 		NeedChecks, NeedChangedFiles, NeedCommits:
 		return k == normentity.KindChangeProposal
 	}
@@ -227,12 +232,15 @@ func (a *analysis) plan() *Plan {
 			a.collections[n] = ProofComplete
 		}
 	}
-	// changed_files and commits live inside change_proposal, so reading
-	// them needs the change proposal itself.
+	// changed_files, commits, and approval live inside change_proposal, so
+	// reading them needs the change proposal itself.
 	if _, ok := a.collections[NeedChangedFiles]; ok {
 		a.facts[NeedChangeProposal] = true
 	}
 	if _, ok := a.collections[NeedCommits]; ok {
+		a.facts[NeedChangeProposal] = true
+	}
+	if a.facts[NeedApprovalGate] {
 		a.facts[NeedChangeProposal] = true
 	}
 	out := &Plan{Collections: a.collections, Conservative: a.conservative}
@@ -344,6 +352,7 @@ func (a *analysis) record(path []string, ctx useContext) {
 	if head == string(NeedChangeProposal) {
 		if len(path) == 1 {
 			a.facts[NeedChangeProposal] = true
+			a.facts[NeedApprovalGate] = true
 			a.addCollection(NeedChangedFiles, useOther)
 			a.addCollection(NeedCommits, useOther)
 			return
@@ -355,6 +364,8 @@ func (a *analysis) record(path []string, ctx useContext) {
 			}
 			a.addCollection(sub, ctx)
 			return
+		case NeedApprovalGate:
+			a.facts[NeedApprovalGate] = true
 		}
 		a.facts[NeedChangeProposal] = true
 		return

@@ -18,21 +18,13 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
-func TestLoadJiraPollSettings_ExplicitSourceKeepsURLValidation(t *testing.T) {
+func TestLoadJiraPollSettings_TrackerURLValidation(t *testing.T) {
 	dir := writeJiraPollConfig(t, `tracker:
   jira:
     base_url: http://127.0.0.1:8080
     project: PROJ
     poll:
       enabled: true
-entity_sources:
-  legacy_tracker:
-    projects: [PROJ]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
 `)
 	_, err := loadJiraPollSettings(dir, "", "", "")
 	require.Error(t, err)
@@ -73,7 +65,7 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 		projects: []string{"PROJ"},
 		query:    `labels = "fullsend" ORDER BY updated DESC`,
 		enabled:  true,
-		sources:  []string{config.LegacyTrackerName},
+		sources:  []string{config.ConnectionKindJira},
 	}, got)
 
 	// The poller gets the project as a one-item set and the query before
@@ -324,39 +316,31 @@ func TestLoadJiraPollSettings_InvalidRunLabelDoesNotBlockPolling(t *testing.T) {
 	require.Equal(t, "my label", tracking.RunLabel)
 }
 
-func TestLoadJiraPollSettings_EntitySourceProjects(t *testing.T) {
-	// An explicit source on the connection translated from tracker.jira keeps
-	// the existing credential lookup, so it may poll.
-	dir := writeJiraPollConfig(t, `tracker:
-  jira:
-    base_url: https://example.atlassian.net
-    api_url: https://gateway.example.com
-    project: PROJ
-    poll:
-      enabled: true
-entity_sources:
-  legacy_tracker:
-    projects: [PROJ1, PROJ2]
-    query: 'statusCategory != Done'
-agents:
+func TestLoadJiraPollSettings_TranslatedSourceBinding(t *testing.T) {
+	// The source translated from tracker.jira is named jira and keeps the
+	// existing credential lookup, so binding it still polls the one project.
+	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`agents:
   - name: triage
     entities:
-      source: [legacy_tracker]
+      source: [jira]
 `)
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
-	assert.Equal(t, jiraPollSettings{
-		baseURL:  "https://example.atlassian.net",
-		apiURL:   "https://gateway.example.com",
-		projects: []string{"PROJ1", "PROJ2"},
-		query:    "statusCategory != Done",
-		enabled:  true,
-		sources:  []string{"legacy_tracker"},
-	}, got, "the entity source's projects list is the poller's whole set")
-	opts := jiraPollOptions(jiraPollArgs{jira: got}, &celMatcher{}, noJiraEnv)
-	assert.Equal(t, []string{"PROJ1", "PROJ2"}, opts.JiraProjects)
-	assert.Equal(t, `project in ("PROJ1", "PROJ2") AND (statusCategory != Done)`,
-		config.ScopeJQLToProjects(opts.JiraProjects, opts.JQL))
+	assert.True(t, got.enabled)
+	assert.Equal(t, []string{"PROJ"}, got.projects)
+	assert.Equal(t, []string{"jira"}, got.sources)
+}
+
+func TestLoadJiraPollSettings_RejectsMixedTrackerAndEntitySources(t *testing.T) {
+	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`entity_sources:
+  work:
+    connection: jira
+    projects: [PROJ1, PROJ2]
+    query: ''
+`)
+	_, err := loadJiraPollSettings(dir, "", "", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "tracker.jira cannot be combined with entity-source configuration (entity_sources.work)")
 }
 
 func TestLoadJiraPollSettings_EntitySourceErrors(t *testing.T) {
@@ -395,15 +379,7 @@ agents:
     entities:
       source: [sa]
 `
-	differingBindings := enabledJiraPollConfig + `entity_sources:
-  legacy_tracker:
-    projects: [PROJ, OTHER]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-  - name: code
+	differingBindings := explicitConnection + `  - name: code
     entities:
       source: []
 `
@@ -419,28 +395,4 @@ agents:
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
-}
-
-func TestLoadJiraPollSettings_ShadowDiagnostics(t *testing.T) {
-	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`entity_sources:
-  legacy_tracker:
-    projects: [PROJ, OTHER]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-`)
-	var diags []string
-	got, err := loadJiraPollSettings(dir, "", "", "", func(s string) { diags = append(diags, s) })
-	require.NoError(t, err)
-	assert.Equal(t, []string{"PROJ", "OTHER"}, got.projects)
-	require.Len(t, diags, 1)
-	assert.Contains(t, diags[0], "entity_sources.legacy_tracker replaces")
-
-	cmd := &cobra.Command{}
-	var stderr strings.Builder
-	cmd.SetErr(&stderr)
-	stderrDiag(cmd)("hello")
-	assert.Equal(t, "WARNING: hello\n", stderr.String())
 }
