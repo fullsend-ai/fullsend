@@ -63,7 +63,9 @@ for workflow in reusable-poll-jira.yml jira-poll-batch-check-poll.yml; do
 done
 
 # The caller hands the matrix on under the managed caller's condition.
-condition() { grep -F 'fromJSON(needs.poll.outputs.matrix)' "$1" | sed 's/^[[:space:]]*//'; }
+# A file without the line gives an empty condition, so the checks below
+# report it; under pipefail a bare grep miss would end the script first.
+condition() { grep -F 'fromJSON(needs.poll.outputs.matrix)' "$1" | sed 's/^[[:space:]]*//' || true; }
 real_condition="$(condition "${TEMPLATE}")"
 [[ -n "${real_condition}" ]] || fail "jira-poll-per-repo.yaml has no dispatch condition"
 [[ "$(condition "${WORKFLOWS}/jira-poll-batch-check.yml")" == "${real_condition}" ]] ||
