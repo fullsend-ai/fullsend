@@ -709,11 +709,15 @@ func TestRunIssueTimeLimit(t *testing.T) {
 // that honours its context.
 type slowMatcher struct {
 	stubMatcher
-	slow  string
-	calls int
+	slow    string
+	failing string // entity ID whose events fail matching
+	calls   int
 }
 
 func (m *slowMatcher) Match(ctx context.Context, event *normevent.Event) ([]DispatchRecord, error) {
+	if fmt.Sprintf("%d", event.Entity.ID) == m.failing {
+		return nil, errors.New("match failed")
+	}
 	if fmt.Sprintf("%d", event.Entity.ID) == m.slow {
 		if m.calls++; m.calls > 1 {
 			<-ctx.Done()
@@ -748,6 +752,30 @@ func TestRunIssueTimeLimitInsideTheMatcher(t *testing.T) {
 	}
 	if want := "WARNING: reading PROJ-1 took longer than 50ms"; !strings.Contains(logs.String(), want) {
 		t.Errorf("log lacks %q:\n%s", want, logs)
+	}
+}
+
+// A discarded issue's events do not count toward the cycle's all-dropped
+// guard. PROJ-1 matches one event and then runs out of time, so none of its
+// records are taken; the one event of PROJ-2 fails matching. If PROJ-1's
+// matched event still counted, the guard would not fire and PROJ-2's
+// lastCheck would advance past a request that was never dispatched.
+func TestRunTimedOutIssueDoesNotCountTowardAllDroppedGuard(t *testing.T) {
+	mc := newMockClient()
+	p := timeLimitPoller(t, mc, nil, time.Hour, 50*time.Millisecond)
+	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	p.matcher = &slowMatcher{stubMatcher: stubMatcher{agents: []string{"triage"}}, slow: "10001", failing: "10002"}
+	err := p.Run(context.Background())
+	if want := "all 1 events this cycle were dropped before dispatch (0 failed normalized-event validation, 1 failed matching)"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Run() error = %v, want %q", err, want)
+	}
+	if got := dispatchedKeys(p); len(got) != 0 {
+		t.Errorf("dispatched for %v, want nothing", got)
+	}
+	for _, key := range []string{"PROJ-1", "PROJ-2"} {
+		if !storedLastCheckAt(t, mc, key).IsZero() {
+			t.Errorf("the lastCheck of %s advanced", key)
+		}
 	}
 }
 
