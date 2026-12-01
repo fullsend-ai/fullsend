@@ -123,7 +123,11 @@ new fields; until then the schema remains the normative stricter check for
 those fields. The relationship is per rule, not uniform: for one rule the Go
 validator is stricter — the jira-scoped `entity.key` work-item-key pattern
 (see [Scope (v1)](#scope-v1)) accepts fewer keys than the schema's
-cross-system `entity.key` pattern.
+cross-system `entity.key` pattern. For the required enum fields
+`entity.kind`, `transition.kind`, `actor.kind`, `actor.role`, and
+`source.system`, `normevent.Validate()` matches the schema: a missing value
+or a value outside the schema's enum is rejected, so a new enum value must be
+added to the schema and the Go validator together.
 
 Adding a new `transition.kind` is **non-breaking** — CEL triggers use boolean
 expressions, not exhaustive enum matching.
@@ -196,7 +200,7 @@ Transition-specific fields are present only when required by `transition.kind`:
 | `transition.kind` | Required sub-object | Forbidden otherwise |
 |-------------------|---------------------|---------------------|
 | `label_changed` | `label` | `comment`, `review` |
-| `comment_added` | `comment` | `label`, `review` |
+| `comment_added`, `comment_edited`, `comment_deleted` | `comment` | `label`, `review` |
 | `review_submitted` | `review` | `label`, `comment` |
 | all other kinds | none | `label`, `comment`, `review` |
 
@@ -215,6 +219,7 @@ cross-field equality.
 | `synchronized` | Head branch received new commits (GitHub `synchronize`) |
 | `updated` | Legacy umbrella; prefer `edited` or `synchronized` for new adapters |
 | `merged` | Change proposal merged into target branch |
+| `comment_edited`, `comment_deleted` | Existing comment edited or deleted (GitHub and Forgejo `issue_comment` `edited` / `deleted`) |
 | `closed`, `marked_ready`, `label_changed`, `comment_added`, `review_submitted` | As named |
 
 ### Comment extraction

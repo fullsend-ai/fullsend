@@ -10,6 +10,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	ne "github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 // eligibilityEntity returns an open GitHub issue labeled "bug" whose labels
@@ -116,6 +117,46 @@ func TestDecideEntityEligibility(t *testing.T) {
 			}
 			assert.Equal(t, tt.resolve, resolved, "entity resolution runs only after the authorization gate passes")
 			assert.Equal(t, tt.want == EntityEligible, got.Outcome.MayStartSandbox())
+		})
+	}
+}
+
+// TestDecideEntityEligibility_InvalidEventDenied pins that an in-process
+// event outside the Normalized Event v1 contract is denied before the
+// authorization gate (which selects actor-specific checks from the event) and
+// entity resolution run.
+func TestDecideEntityEligibility_InvalidEventDenied(t *testing.T) {
+	for name, mutate := range map[string]func(*normevent.Event){
+		"missing actor.kind":     func(e *normevent.Event) { e.Actor.Kind = "" },
+		"unknown actor.kind":     func(e *normevent.Event) { e.Actor.Kind = "service" },
+		"unknown entity.kind":    func(e *normevent.Event) { e.Entity.Kind = "thread" },
+		"unknown transition":     func(e *normevent.Event) { e.Transition.Kind = "assigned" },
+		"unknown actor.role":     func(e *normevent.Event) { e.Actor.Role = "owner" },
+		"unknown source.system":  func(e *normevent.Event) { e.Source.System = "bitbucket" },
+		"missing required field": func(e *normevent.Event) { e.Repo = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ev := mustEvent(t, "issue-opened.json")
+			mutate(ev)
+			authorized, resolved := false, false
+			got := DecideEntityEligibility(context.Background(), EntityEvaluation{
+				Harness:       "h",
+				Trigger:       `entity.state == "open"`,
+				EntitySources: true,
+				Event:         ev,
+				Authorize: func(context.Context) error {
+					authorized = true
+					return nil
+				},
+				ResolveEntity: func(context.Context) (*ne.Entity, error) {
+					resolved = true
+					return eligibilityEntity(t, ne.CoverageComplete), nil
+				},
+			})
+			assert.Equal(t, EntityDenied, got.Outcome, got.Reason)
+			assert.Contains(t, got.Reason, "invalid event")
+			assert.False(t, authorized, "Authorize must not run for an invalid event")
+			assert.False(t, resolved, "ResolveEntity must not run for an invalid event")
 		})
 	}
 }

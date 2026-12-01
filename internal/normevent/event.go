@@ -225,8 +225,8 @@ func (e *Event) Validate() error {
 	if strings.Contains(e.Repo, "..") {
 		return fmt.Errorf("normalized event: repo path must not contain '..'")
 	}
-	if e.Entity.Kind == "" {
-		return fmt.Errorf("normalized event: entity.kind is required")
+	if err := checkEnum("entity.kind", e.Entity.Kind, validEntityKinds); err != nil {
+		return err
 	}
 	if e.Entity.ID < 1 {
 		return fmt.Errorf("normalized event: entity.id must be >= 1")
@@ -234,20 +234,23 @@ func (e *Event) Validate() error {
 	if strings.TrimSpace(e.Entity.URL) == "" {
 		return fmt.Errorf("normalized event: entity.url is required")
 	}
-	if e.Source.System == "" {
-		return fmt.Errorf("normalized event: source.system is required")
+	if err := checkEnum("source.system", e.Source.System, validSourceSystems); err != nil {
+		return err
 	}
 	if strings.TrimSpace(e.Source.RawType) == "" {
 		return fmt.Errorf("normalized event: source.raw_type is required")
 	}
-	if e.Transition.Kind == "" {
-		return fmt.Errorf("normalized event: transition.kind is required")
+	if err := checkEnum("transition.kind", e.Transition.Kind, validTransitionKinds); err != nil {
+		return err
 	}
 	if e.Actor.ID == "" {
 		return fmt.Errorf("normalized event: actor.id is required")
 	}
-	if e.Actor.Role == "" {
-		return fmt.Errorf("normalized event: actor.role is required")
+	if err := checkEnum("actor.kind", e.Actor.Kind, validActorKinds); err != nil {
+		return err
+	}
+	if err := checkEnum("actor.role", e.Actor.Role, validActorRoles); err != nil {
+		return err
 	}
 	if e.Actor.BotRole != "" {
 		if e.Actor.Kind != ActorBot {
@@ -318,6 +321,44 @@ func (e *Event) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+// The allowed values of the Normalized Event v1 enum fields. Each set must
+// match the corresponding enum in
+// docs/normative/normalized-event/v1/normalized-event.schema.json, so that an
+// event passing Validate also satisfies the schema's enums.
+var (
+	validEntityKinds = map[EntityKind]bool{
+		EntityWorkItem: true, EntityChangeProposal: true, EntityConversation: true,
+	}
+	validTransitionKinds = map[TransitionKind]bool{
+		TransitionOpened: true, TransitionReopened: true, TransitionEdited: true,
+		TransitionSynchronized: true, TransitionUpdated: true, TransitionClosed: true,
+		TransitionMerged: true, TransitionMarkedReady: true, TransitionLabelChanged: true,
+		TransitionCommentAdded: true, TransitionCommentEdited: true,
+		TransitionCommentDeleted: true, TransitionReviewSubmitted: true,
+	}
+	validActorKinds = map[ActorKind]bool{ActorHuman: true, ActorBot: true}
+	validActorRoles = map[ActorRole]bool{
+		RoleAdmin: true, RoleMaintain: true, RoleWrite: true, RoleTriage: true,
+		RoleRead: true, RoleNone: true, RoleExternal: true,
+	}
+	validSourceSystems = map[SourceSystem]bool{
+		SystemGitHub: true, SystemGitLab: true, SystemForgejo: true,
+		SystemJira: true, SystemManual: true, SystemSchedule: true,
+	}
+)
+
+// checkEnum reports an error naming field when value is empty or is not one
+// of the allowed v1 values.
+func checkEnum[T ~string](field string, value T, allowed map[T]bool) error {
+	if value == "" {
+		return fmt.Errorf("normalized event: %s is required", field)
+	}
+	if !allowed[value] {
+		return fmt.Errorf("normalized event: %s %q is not a valid v1 value", field, string(value))
+	}
 	return nil
 }
 
