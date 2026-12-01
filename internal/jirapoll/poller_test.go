@@ -1038,7 +1038,7 @@ func TestReadLastCheck_ClampsUntrustedValues(t *testing.T) {
 }
 
 // TestPropertyKey_DottedSlugsDoNotCollide: distinct target repos with dots
-// must not collapse to the same lock/lastCheck property key.
+// must not collapse to the same writeCheck/lastCheck property key.
 func TestPropertyKey_DottedSlugsDoNotCollide(t *testing.T) {
 	o1, r1 := splitOwnerRepo("a.b/c")
 	o2, r2 := splitOwnerRepo("a/b.c")
