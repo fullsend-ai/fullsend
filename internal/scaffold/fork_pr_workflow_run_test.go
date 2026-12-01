@@ -895,11 +895,11 @@ func TestBuildEventPayloadFailsClosedWithCLIError(t *testing.T) {
 }
 
 // The failure annotation sanitizes the CLI's stderr the way the CEL route
-// steps do (gha_text: control characters dropped, % encoded, :: broken up):
-// the captured stderr can echo untrusted event fields — an actor login, a
-// repo or title — and the route job holds id-token: write, so a %0A that
-// survives the CR/LF fold must not terminate the workflow command and forge
-// further commands or annotations.
+// steps do (gha_text: control characters dropped, % encoded, :: and the
+// legacy ##[ command prefix broken up): the captured stderr can echo
+// untrusted event fields — an actor login, a repo or title — and the route
+// job holds id-token: write, so a %0A that survives the CR/LF fold must not
+// terminate the workflow command and forge further commands or annotations.
 func TestBuildEventPayloadSanitizesCLIErrorAnnotation(t *testing.T) {
 	dir := t.TempDir()
 	prEvent := `{"action":"opened","pull_request":{"number":7,"html_url":"https://github.com/acme/widgets/pull/7",` +
@@ -911,11 +911,12 @@ func TestBuildEventPayloadSanitizesCLIErrorAnnotation(t *testing.T) {
 	bin := filepath.Join(dir, "bin")
 	require.NoError(t, os.MkdirAll(bin, 0o755))
 	// stderr carries a %0A sequence, a ::workflow-command:: lookalike, a
-	// control byte and a line that itself starts with a workflow command:
-	// none may reach the annotation as-is, and no replayed line may forge
-	// a command on stderr, where the runner parses them too.
+	// control byte, a line that itself starts with a workflow command and
+	// legacy ##[ lookalikes (mid-line and line-start): none may reach the
+	// annotation as-is, and no replayed line may forge a command on
+	// stderr, where the runner parses them too.
 	stub := "#!/bin/sh\n" +
-		"printf 'Error: line1\\nline2 %%0A ::error::forged\\001\\n::error::replay-forged\\n' >&2\n" +
+		"printf 'Error: line1\\nline2 %%0A ::error::forged\\001\\n::error::replay-forged\\nx ##[stop-commands]tok\\n##[add-mask]legacy-forged\\n' >&2\n" +
 		"exit 1\n"
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(stub), 0o755))
 	out := filepath.Join(dir, "output")
@@ -936,7 +937,7 @@ func TestBuildEventPayloadSanitizesCLIErrorAnnotation(t *testing.T) {
 	// control byte, encodes % and breaks :: up.
 	assert.Contains(t, string(b),
 		"::error::Failed to normalize the event for the routed stage: Error: line1 line2 %250A : :error: :forged",
-		"the annotation must carry the CLI's stderr sanitized like the CEL route steps: control characters dropped, % encoded, :: broken up")
+		"the annotation must carry the CLI's stderr sanitized like the CEL route steps: control characters dropped, % encoded, :: and the legacy ##[ prefix broken up")
 	assert.NotContains(t, string(b),
 		"routed stage: Error: line1 line2 %0A",
 		"an unsanitized %0A must not reach the annotation: it decodes into a newline on the runner and could forge workflow commands in the id-token-holding job")
@@ -953,6 +954,22 @@ func TestBuildEventPayloadSanitizesCLIErrorAnnotation(t *testing.T) {
 	assert.NotContains(t, string(b),
 		"::error::replay-forged",
 		"no replayed line may carry a workflow command unsanitized: the runner parses stderr for commands in the id-token-holding job")
+	// The legacy ##[ prefix is broken up too: the runner's command
+	// manager falls back from the :: form to the legacy parser, which
+	// finds ##[ anywhere in the line, so a mid-line prefix forges a
+	// command just as well as a line-start one.
+	assert.Contains(t, string(b),
+		"x #\\#[stop-commands]tok",
+		"the replayed mid-line legacy prefix must stay visible but broken up")
+	assert.Contains(t, string(b),
+		"#\\#[add-mask]legacy-forged",
+		"the replayed line-start legacy prefix must stay visible but broken up")
+	assert.NotContains(t, string(b),
+		"##[stop-commands]",
+		"no replayed line may carry an intact legacy command prefix: the runner's legacy parser finds ##[ anywhere in the line")
+	assert.NotContains(t, string(b),
+		"##[add-mask]",
+		"no replayed line may carry an intact legacy command prefix")
 	assert.Equal(t, 2, strings.Count(script, "gha_replay \"${PAYLOAD_NORM_ERR}\" || true"),
 		"both stderr replays (failure and success path) must sanitize each line through gha_text so no replayed line can forge a workflow command")
 }
