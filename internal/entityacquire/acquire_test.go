@@ -12,6 +12,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/entitycel"
 	ne "github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 const rev1 = "2026-11-24T10:00:00Z"
@@ -529,15 +530,36 @@ func TestAcquireErrors(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
+// commentEvent returns a valid Normalized Event v1 comment_added event.
+func commentEvent() *normevent.Event {
+	return &normevent.Event{
+		Repo:       "o/r",
+		Entity:     normevent.Entity{Kind: normevent.EntityWorkItem, ID: 7, URL: "https://github.com/o/r/issues/7"},
+		Transition: normevent.Transition{Kind: normevent.TransitionCommentAdded, Comment: &normevent.Comment{Body: "/fs-fix"}},
+		Actor:      normevent.Actor{ID: "1", Kind: normevent.ActorHuman, Role: normevent.RoleWrite},
+		State:      normevent.State{Labels: []string{}},
+		Source:     normevent.Source{System: normevent.SystemGitHub, RawType: "issue_comment"},
+	}
+}
+
 func TestAcquireWithEvent(t *testing.T) {
 	a := &fakeAdapter{base: workItem(), rev: rev1}
 	res, err := Acquire(context.Background(), Request{
-		Predicate: `event != null && event.kind == "comment" && entity.state == "open"`,
-		Event:     map[string]any{"kind": "comment"},
+		Predicate: `event != null && event.transition.kind == "comment_added" && entity.state == "open"`,
+		Event:     commentEvent(),
 		Adapter:   a,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, entitycel.True, res.Value)
+}
+
+func TestAcquireRejectsInvalidEventBeforeReading(t *testing.T) {
+	ev := commentEvent()
+	ev.Repo = ""
+	a := &fakeAdapter{base: workItem(), rev: rev1}
+	_, err := Acquire(context.Background(), Request{Predicate: `true`, Event: ev, Adapter: a})
+	require.ErrorIs(t, err, entitycel.ErrInvalidEvent)
+	assert.Empty(t, a.baseFacts, "an invalid event is rejected before any adapter read")
 }
 
 func TestResolvedEntityWithoutEntity(t *testing.T) {
