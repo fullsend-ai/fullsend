@@ -438,6 +438,23 @@ func TestLoadJiraPollSettings_ExplicitDefaultConnection(t *testing.T) {
 	assert.Equal(t, []string{"jira"}, got.sources)
 }
 
+func TestLoadJiraPollSettings_ExplicitDefaultConnectionRejectsUnsafeEndpoints(t *testing.T) {
+	// The explicit default connection's endpoints are checked before any
+	// credential is read, and the error never repeats the raw URL.
+	for name, tc := range map[string]struct{ baseURL, apiURL string }{
+		"plain http base_url":  {"http://example.atlassian.net", ""},
+		"embedded credentials": {"https://example.atlassian.net", "https://user:pass@gateway.example.com"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadJiraPollSettings(writeJiraPollConfig(t,
+				explicitDefaultJiraConnection(tc.baseURL, tc.apiURL)), "", "", "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "connections.jira")
+			assert.NotContains(t, err.Error(), "pass@")
+		})
+	}
+}
+
 func TestLoadJiraPollSettings_ExplicitDefaultConnectionVerifiesTenant(t *testing.T) {
 	// The default credentials reach only the gateway path of the tenant
 	// that the explicit connection's own site reports; when that lookup
