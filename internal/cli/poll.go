@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -353,6 +354,9 @@ type jiraPollSettings struct {
 	// maxDispatches is tracker.jira.poll.max_dispatches_per_cycle, or its
 	// default. It is a setting of the poller, not of a source.
 	maxDispatches int
+	// backfillWindow is tracker.jira.poll.backfill_window_hours, or its
+	// default, as a duration. It is a setting of the poller too.
+	backfillWindow time.Duration
 }
 
 // loadJiraPollSettings resolves the Jira site, API gateway, project set, and
@@ -400,9 +404,10 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 			return jiraPollSettings{}, err
 		}
 	}
-	// The per-cycle limit is read from tracker.jira.poll. It is validated
-	// with the rest of the block, and JiraDiscoveryScope above returns that
-	// error. A config with no tracker block gets the default.
+	// The per-cycle limit and the backfill window are read from
+	// tracker.jira.poll. They are validated with the rest of the block, and
+	// JiraDiscoveryScope above returns that error. A config with no tracker
+	// block gets the defaults.
 	var tracker *config.JiraTrackingConfig
 	if tracking := cfg.IssueTracking(); tracking != nil {
 		tracker = tracking.Jira
@@ -415,7 +420,8 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
 
-		maxDispatches: tracker.PollMaxDispatchesPerCycle(),
+		maxDispatches:  tracker.PollMaxDispatchesPerCycle(),
+		backfillWindow: time.Duration(tracker.PollBackfillWindowHours()) * time.Hour,
 	}, nil
 }
 
@@ -718,7 +724,8 @@ func jiraPollOptions(args jiraPollArgs, matcher *celMatcher, getenv func(string)
 		JQL:          args.jira.query,
 		OutputPath:   args.outputPath,
 
-		MaxDispatchesPerCycle: args.jira.maxDispatches,
+		MaxDispatchesPerCycle:   args.jira.maxDispatches,
+		FirstPollBackfillWindow: args.jira.backfillWindow,
 
 		Authorization: jiraPollAuthorization(matcher.jiraAuth, getenv),
 	}
