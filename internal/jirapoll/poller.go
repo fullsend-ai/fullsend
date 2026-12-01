@@ -193,7 +193,6 @@ func (p *Poller) Run(ctx context.Context) error {
 			break
 		}
 		issueCtx, cancelIssue := context.WithTimeout(readCtx, p.opts.IssueTimeLimit)
-		seen, invalid, matchErrors := p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors
 		pc, err := p.processIssue(issueCtx, issue)
 		issueTimedOut := errors.Is(issueCtx.Err(), context.DeadlineExceeded)
 		cancelIssue()
@@ -206,12 +205,6 @@ func (p *Poller) Run(ctx context.Context) error {
 			err = context.DeadlineExceeded
 		}
 		if err != nil {
-			// An issue whose result is not taken leaves the cycle's event
-			// counts as they were, so the all-dropped guard below judges
-			// only the events of the issues it commits. Otherwise an event
-			// this issue matched before it timed out would keep the guard
-			// from firing for another issue whose events were all dropped.
-			p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = seen, invalid, matchErrors
 			var rle *roleLoadError
 			switch {
 			case ctx.Err() != nil:
