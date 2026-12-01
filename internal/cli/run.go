@@ -1048,7 +1048,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var forgejoHost string
 	var forgejoPort int
 	switch forgePlatform {
-	case "gitlab":
+	case repos.ForgeGitLab:
 		mintCleanup = func() {}
 		if roleErr := applyGitLabAgentCredentials(agentName, h.Role, os.Getenv, setFlagEnv, printer); roleErr != nil {
 			return roleErr
@@ -2720,7 +2720,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// calls are deterministic env-var reads.
 	var forgeEgressEntry string
 	switch forgePlatform {
-	case "gitlab":
+	case repos.ForgeGitLab:
 		if host, port := gl.ResolveForgeHostPort(); host != "" {
 			forgeEgressEntry = host + ":" + port
 		}
@@ -7580,7 +7580,7 @@ func setupStatusNotifier(fullsendDir string, role string, forgePlatform string, 
 	owner, repo := parts[0], parts[1]
 
 	switch forgePlatform {
-	case "gitlab":
+	case repos.ForgeGitLab:
 		return setupStatusNotifierGitLab(notifyCfg, owner, repo, sOpts, printer)
 	case repos.ForgeForgejo:
 		return nil, errForgejoStatusUnsupported
