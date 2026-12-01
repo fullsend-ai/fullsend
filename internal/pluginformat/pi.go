@@ -40,6 +40,7 @@ var PiReservedExtensionNames = []string{"fullsend-hooks", "fullsend-agent", "ful
 // such option (fullsend's own CLI does), so an extension may register it.
 var piReservedOptions = map[string]bool{
 	"--fullsend-child-active-tools": true,
+	"--fullsend-selected-tools":     true,
 	"--extension":                   true, "--no-extensions": true, "--approve": true, "--no-approve": true,
 	"--tools": true, "--no-tools": true, "--no-builtin-tools": true, "--exclude-tools": true,
 	"--model": true, "--models": true, "--provider": true, "--thinking": true, "--api-key": true,
