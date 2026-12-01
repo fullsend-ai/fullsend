@@ -307,7 +307,7 @@ What a local pi run needs, beyond the guide:
 | `MultiEdit` | `edit` | pi has one edit tool |
 | `Glob` | `find` | `find` takes a **glob pattern**, not a bare directory. A model that means "list this directory" and sends `{"path": "docs/"}` gets a validation error and has to retry |
 | `LS` | `ls` | The tool to grant for directory listing. Claude Code itself dropped `LS`, so the entry does nothing on that runtime, and codex lists through the shell — it is pi where it counts |
-| anything else | — | A persona naming a Claude-only tool (`WebFetch`, `TodoWrite`, ...) fails rather than silently losing it; see [Sub-agents troubleshooting](#troubleshooting-sub-agents) |
+| Exact native extension name | unchanged | Must resolve to one tool supplied by a vetted harness extension before inference; for example `inspect_record` |
 
 So an agent that browses the tree wants `Glob` **and** `LS`: `Glob` to match a pattern, `LS` to see
 what is in a directory. With `Glob` alone the model tends to reach for a listing it cannot make.
@@ -383,10 +383,39 @@ runtime, an interpreter, a proxy or a credential are refused; the deny-list is i
 
 ### Extension tools and `tools:`
 
-An agent that declares `tools:` keeps its strict `--tools` allowlist and pi hides extension tools
-under it — that is what a declared `tools:` means. An agent whose `tools:` maps to nothing pi
-provides gets `--no-builtin-tools`, and its extensions still load: `-e` is independent of `--tools`.
-An agent without `tools:` gets pi's default set plus whatever its extensions register.
+An agent that declares `tools:` gets an explicit selection across built-in and
+extension tools. Select a native tool by its exact registered name, for example
+`tools: [inspect_record]`. Native names begin with an ASCII letter or underscore
+and contain only ASCII letters, digits, underscores and hyphens; wildcards are
+reserved for supported MCP selectors. The tool must come from the declared,
+vetted harness extensions. Missing, hidden, ambiguous or non-vetted native
+selections fail before inference. Selecting one tool exposes neither its
+siblings nor built-in shell or editing tools.
+
+An explicit `tools: []` exposes no built-in or extension tools. An agent without
+`tools:` retains pi's default tools plus its extensions. Skills still require
+`read`, which the runner adds when the harness includes skills or the agent
+selects `Skill`.
+
+Exact extension names in agent `tools:` are Pi-specific. Use a separate agent
+definition for runtimes that do not load the extension. Adding `Bash` to a
+shared declaration also grants the Pi agent access to its shell tool. Persona
+`tools:` supports mapped tools and MCP selectors. Exact extension names in
+persona declarations prevent registration. Setup fails if the repo config
+references that persona.
+
+An explicit agent tool list or a child tool selector requires `Bootstrap` and
+`Run` in the same process so the selector can verify the manifest digest. This
+includes default-mode parents with sub-agent dispatch enabled. See the [tool selection requirements](https://github.com/fullsend-ai/fullsend/issues/9254).
+
+**Migration:** previously ignored unknown names now request exact native tools.
+Pi treats an unmapped exact name such as `WebFetch` as an extension request
+and checks the registry for a matching tool from a vetted extension.
+Remove stale Claude-only names such as `WebFetch` unless a vetted extension
+registers them. Correct typos and declare the extension that supplies each
+requested tool. Invalid native patterns now fail setup instead of being dropped.
+Tool selection does not grant shell, network or publication authority; sandbox
+policy and hooks continue to apply, using each native tool's unchanged name.
 
 MCP tool names such as `mcp__docs__search` and patterns such as
 `mcp__docs__*` pass through the pi tool mapping. A bare server selector
@@ -394,7 +423,7 @@ MCP tool names such as `mcp__docs__search` and patterns such as
 tool names and existing patterns are unchanged. Selectors must start with
 `mcp__` and contain only ASCII letters, digits, underscores, hyphens and `*`,
 with a nonempty suffix. Invalid selectors (including commas and whitespace)
-are reported as unsupported rather than passed to pi's comma-delimited CLI.
+fail setup rather than being passed to pi's comma-delimited CLI.
 Names must match what the declared harness extension registers. Fullsend does
 not normalize server or tool names: Claude-style hyphenated names are preserved.
 Pi's built-in MCP naming rules do not apply automatically, because fullsend
@@ -418,28 +447,28 @@ is `codemode` or `deferred`. Pi permits nested calls to those tools even when
 inactive. Inactive direct tools (including `defaultActive: false` direct tools)
 and other inactive registrations are not added. Explicit parent selections
 and persona patterns still restrict this union; registration alone is not a grant.
-The child registration allowlist retains the callable union, but a child-only
-loadout guard restores the inherited active subset before the first model
-request and again at agent/turn boundaries after MCP startup handlers. Inherited
-names not yet registered may remain pending; any active name outside the
-inherited subset terminates the child, as do parse, validation or setter
-failures. A thrown extension error alone would let pi continue. Inactive
-codemode/deferred tools remain nested-call permissions rather than becoming
-directly available to the model. The guard script is digest-checked before
-dispatch. An empty child allowlist hides both built-in and extension tools. Explicit
+The child registration allowlist retains the callable union. The dispatcher
+loads `-e /sandbox/pi-config/fullsend-tools.js --fullsend-selected-tools` with
+the resolved callable and active tool lists. The selector verifies the manifest
+digest, restores the active subset at session start, and reapplies it at agent
+and turn boundaries. An unregistered non-MCP selection or invalid activation
+exits 99 before inference. MCP tools may register late. Inactive codemode and
+deferred tools keep their nested-call permissions without becoming directly
+available to the model. The dispatcher checks the selector digest before launch. An empty child allowlist hides both built-in and extension tools. Explicit
 nonempty parent and child selections without `mcp__` entries also get
 `--exclude-tools`: `mcp__*` plus each unselected MCP resource tool
 (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`).
 Selected resource names/patterns remain available. Pi otherwise retains these
 registrations, which can leave tools callable through codemode or deferred
 exposure even when inactive. Parents without `tools:` keep their defaults.
-Parents whose tools map to an empty list still use `--no-builtin-tools`, but
-cannot dispatch children: they have no `Agent` or `Task` tool.
+Parents whose tools map to an empty list use `--tools ''`, which filters out
+both built-in and extension tools, including `Agent` and `Task`.
 Direct-exposure MCP tools can reach the model through these tool lists.
 `codemode` and `deferred` tools need a separately reachable executor for nested
 calls. Fullsend uses `--no-extensions`, so pi's built-in MCP, codemode, and
-search extensions do not load automatically. The tool mapper does not accept
-`codemode` or `tool_search` in explicit frontmatter. The nested-call fixtures
+search extensions do not load automatically. Explicit frontmatter uses Claude spellings such as
+`Read` and `Bash` for mapped built-ins. The reserved Pi names `powershell`,
+`codemode`, and `tool_search` are rejected during Bootstrap. The nested-call fixtures
 exercise pi's execution API; they are not examples of supported frontmatter.
 
 Parent and child resource exclusions originate from `mcp-resource-tools.json`.
@@ -925,6 +954,13 @@ pi; the plan block's `Runtime:` line and stderr's `runtime: selected ...` show w
 
 **`--debug "..."` fails with `accepts 1 arg(s)`.** `--debug` takes an optional value: write
 `--debug='*'` (with `=`).
+
+**`pi strict tool selection failed or selector changed` (exit 99).** Read the
+`[fullsend-tools]` error in the Pi output for the invalid selection or manifest
+failure. The shell guard emits `fullsend: pi tool selector missing or modified; refusing to run`
+if the selector file fails its digest check. Check that selected non-MCP tools
+are registered by the runtime or a vetted extension, and rerun Bootstrap if
+the selector file is missing or changed.
 
 **`fullsend: pi edit-repair extension missing or modified; refusing to run` (exit 93).** The
 runner-owned `/sandbox/pi-config/fullsend-edit-repair.js` is not the copy bootstrap wrote. Treat it

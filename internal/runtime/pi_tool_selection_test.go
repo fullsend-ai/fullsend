@@ -1,0 +1,184 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fullsend-ai/fullsend/internal/ui"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPiExactNativeTools(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                  string
+		input, tools, invalid []string
+	}{
+		{name: "native, builtin alias and MCP", input: []string{"inspect_record", "Read", "inspect_record", "mcp__docs__*"}, tools: []string{"inspect_record", "read", "mcp__docs__*"}},
+		{name: "reserved Pi names", input: []string{"read", "bash", "powershell", "codemode", "tool_search"}, tools: []string{}, invalid: []string{"read", "bash", "powershell", "codemode", "tool_search"}},
+		{name: "malformed names", input: []string{"native*", "bad,name", "bad/name", "0bad", "-bad", "", "mcp__", "list_mcp_unknown"}, tools: []string{}, invalid: []string{"native*", "bad,name", "bad/name", "0bad", "-bad", "", "mcp__", "list_mcp_unknown"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tools, invalid := piToolsFor(tc.input)
+			assert.Equal(t, tc.tools, tools)
+			assert.Equal(t, tc.invalid, invalid)
+		})
+	}
+	assert.Equal(t, []string{"inspect_record"}, piNativeToolsFor([]string{"Bash", "Skill", "Agent", "inspect_record", "inspect_record", "native*"}))
+	child, unsupported := piPersonaTools([]string{"Read", "inspect_record"})
+	assert.Equal(t, []string{"read"}, child)
+	assert.Equal(t, []string{"inspect_record"}, unsupported)
+}
+
+func TestPiToolSelectorBootstrap(t *testing.T) {
+	work := t.TempDir()
+	store := filepath.Join(work, "store")
+	fakeOpenshellPi(t, filepath.Join(work, "openshell.log"), store, "/dev/null")
+	input := bootstrapInput{sandboxName: "native-tools-test", agentName: "assess", agentPath: writeAgentFile(t, "---\nname: assess\ntools: [inspect_record]\n---\nAssess the admitted target.")}
+	require.NoError(t, PiRuntime{}.Bootstrap(input))
+	var manifest piManifest
+	require.NoError(t, json.Unmarshal(storedUpload(t, store, PiRuntime{}.piManifestPath()), &manifest))
+	assert.True(t, manifest.StrictTools)
+	selector := PiRuntime{}.ConfigDir() + "/" + piToolSelectionExtensionFile
+	assert.Equal(t, []string{"inspect_record"}, manifest.NativeTools)
+	assert.Equal(t, []string{"inspect_record"}, manifest.Tools)
+	assert.Equal(t, piToolSelectionExtensionJS, storedUpload(t, store, selector))
+	input.agentPath = writeAgentFile(t, "---\nname: assess\ntools: ['native*']\n---\nAssess.")
+	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), "exact names")
+	input.agentPath = writeAgentFile(t, "---\nname: assess\ntools: [powershell]\n---\nAssess.")
+	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), `reserved Pi tool name "powershell" has no supported Claude spelling`)
+	input.agentPath = writeAgentFile(t, "---\nname: assess\ntools: [read]\n---\nAssess.")
+	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), `reserved Pi tool name "read": use Claude spelling "Read"`)
+}
+
+func TestPiToolSelectorGuard(t *testing.T) {
+	t.Parallel()
+	if err := exec.Command("sh", "-c", "command -p sha256sum /dev/null && command -p cut -d' ' -f1 /dev/null").Run(); err != nil {
+		t.Skip("shell guard requires sha256sum and cut on the standard utility path")
+	}
+	file := filepath.Join(t.TempDir(), "selector.js")
+	guard := piToolSelectionGuard(file)
+	for _, bytes := range [][]byte{[]byte("modified"), piToolSelectionExtensionJS} {
+		require.NoError(t, os.WriteFile(file, bytes, 0o600))
+		err := exec.Command("sh", "-c", guard).Run()
+		if string(bytes) == string(piToolSelectionExtensionJS) {
+			require.NoError(t, err)
+		} else {
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			assert.Equal(t, piToolSelectionExit, exit.ExitCode())
+		}
+	}
+	require.NoError(t, os.Remove(file))
+	require.Error(t, exec.Command("sh", "-c", guard).Run())
+}
+
+func TestBuildPiRunCommand_StrictNativeSelection(t *testing.T) {
+	// Activation derives from the explicit list, not an editable boolean.
+	m := &piManifest{NativeTools: []string{"inspect_record"}, Tools: []string{"inspect_record"}}
+	ext := piManifestExtension{Name: "native", Path: "/sandbox/pi-config/extensions/native"}
+	cmd := buildPiRunCommand(piTestParams(), m, []piManifestExtension{ext}, "manifest-digest")
+	assert.Contains(t, cmd, "--tools 'inspect_record'")
+	assert.Contains(t, cmd, piToolSelectionGuard(PiRuntime{}.ConfigDir()+"/"+piToolSelectionExtensionFile))
+	assert.Greater(t, strings.Index(cmd, "-e '/sandbox/pi-config/fullsend-tools.js'"), strings.Index(cmd, "-e '/sandbox/pi-config/extensions/native'"))
+	assert.NotContains(t, cmd, "--no-builtin-tools")
+}
+
+func TestPiRuntimeRun_TamperedToolSelectorFailsClosed(t *testing.T) {
+	t.Setenv("FULLSEND_PI_MODEL", "")
+	forgetPiManifestHash(t, "sb")
+	work := t.TempDir()
+	store := filepath.Join(work, "store")
+	fakeOpenshellPi(t, filepath.Join(work, "openshell.log"), store, "/dev/null")
+	// A selector failure must end the run rather than trigger model fallback.
+	require.NoError(t, PiRuntime{}.Bootstrap(bootstrapInput{
+		sandboxName: "sb", agentPath: writeAgentFile(t, "---\nname: review\nmodel: opus\ntools: [inspect_record]\n---\nReview the PR."), agentName: "review",
+	}))
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+if [ "$2" = "exec" ]; then
+  for last; do :; done
+  case "$last" in
+    cat\ *) f=$(printf '%s' "${last#cat }" | tr -d "'" | tr '/' '_'); cat '` + store + `'/"$f"; exit $? ;;
+    *"exit 99"*) echo 'fullsend: pi tool selector missing or modified' >&2; exit 99 ;;
+  esac
+fi
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	exit, err := PiRuntime{}.Run(context.Background(), RunParams{
+		SandboxName: "sb", RepoDir: "/r", Timeout: 30 * time.Second,
+		OnEvent: func(AgentEvent) {},
+	}, ui.New(os.Stderr), time.Now(), &RunMetrics{})
+	assert.Equal(t, piToolSelectionExit, exit)
+	require.ErrorContains(t, err, "strict tool selection failed")
+	assert.NotContains(t, err.Error(), "Agent extension")
+
+	forgetPiManifestHash(t, "sb")
+	exit, err = PiRuntime{}.Run(context.Background(), RunParams{
+		SandboxName: "sb", RepoDir: "/r", Timeout: 30 * time.Second,
+	}, ui.New(os.Stderr), time.Now(), &RunMetrics{})
+	assert.Equal(t, -1, exit)
+	require.ErrorContains(t, err, "run Bootstrap in the same process")
+}
+
+func TestPiGatewayGuardWithExplicitTools(t *testing.T) {
+	params := piTestParams()
+	SetPiGatewayRun(params.SandboxName, &PiGatewayRun{})
+	t.Cleanup(func() { SetPiGatewayRun(params.SandboxName, nil) })
+	binDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte("#!/bin/sh\nexit 92\n"), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	result := (PiRuntime{}).piExecModel(context.Background(), params, &piManifest{Tools: []string{"read"}}, nil,
+		"manifest-digest", "gateway/test", time.Second, false, io.Discard, func(AgentEvent) {}, ui.New(io.Discard))
+	assert.Equal(t, piGatewayConfigTamperedExit, result.exitCode)
+	require.ErrorContains(t, result.guardErr, PiInferenceGatewayLocalConfigFile)
+}
+
+func TestPiExecModel_SelectorExitWithoutExplicitTools(t *testing.T) {
+	binDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte("#!/bin/sh\nexit 99\n"), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	result := (PiRuntime{}).piExecModel(context.Background(), piTestParams(), &piManifest{}, nil,
+		"", "openai/gpt-5", time.Second, false, io.Discard, func(AgentEvent) {}, ui.New(io.Discard))
+	assert.Equal(t, piToolSelectionExit, result.exitCode)
+	assert.NoError(t, result.guardErr)
+}
+
+func TestPiRuntimeRun_DefaultAgentRequiresManifestDigest(t *testing.T) {
+	t.Setenv("FULLSEND_PI_MODEL", "")
+	params := piTestParams()
+	forgetPiManifestHash(t, params.SandboxName)
+	work := t.TempDir()
+	store := filepath.Join(work, "store")
+	fakeOpenshellPi(t, filepath.Join(work, "openshell.log"), store, "/dev/null")
+	runtime := PiRuntime{}
+	require.NoError(t, runtime.Bootstrap(bootstrapInput{
+		sandboxName: params.SandboxName,
+		agentPath:   writeAgentFile(t, "---\nname: review\nmodel: opus\n---\nReview."),
+		agentName:   "review",
+	}))
+	var manifest piManifest
+	require.NoError(t, json.Unmarshal(storedUpload(t, store, runtime.piManifestPath()), &manifest))
+	require.Nil(t, manifest.Tools)
+	require.NotNil(t, manifest.Agent)
+	require.NotEmpty(t, manifest.Agent.ToolSelector)
+
+	forgetPiManifestHash(t, params.SandboxName)
+	exit, err := runtime.Run(context.Background(), params, ui.New(io.Discard), time.Now(), &RunMetrics{})
+	assert.Equal(t, -1, exit)
+	require.ErrorContains(t, err, "run Bootstrap in the same process")
+}

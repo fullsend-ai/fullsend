@@ -1121,18 +1121,15 @@ uses that loaded snapshot, not a mutable sidecar file. Changing the manifest
 resource names after load refuses the next dispatch.
 
 Child launch keeps registration permissions separate from activation. The
-registration allowlist retains the callable union, while a child-only mode of
-`fullsend-agent.js` restores only the inherited active subset at `session_start`,
-before any model request. Parse, validation or activation failures terminate the
-child nonzero: throwing alone is unsafe because pi logs extension-handler errors
-and continues. The guard reads back the active set and refuses any name outside
-the requested subset. Unregistered inherited names remain pending rather than
-killing the child. It reapplies the subset at `before_agent_start`,
-`agent_start` (after MCP startup handlers), and `turn_start`, so late
-registrations can become active without activating nested-only tools. Inactive
-codemode/deferred tools stay callable through an executor without being declared
-directly to the model. The dispatcher script is included in `extensionDigests`
-because children now load this guard too. The resource list is embedded in the
+registration allowlist retains the callable union. The dispatcher loads
+`-e /sandbox/pi-config/fullsend-tools.js --fullsend-selected-tools` with the
+resolved callable and active lists. The selector checks the runner-exported
+manifest digest and restores the active subset at `session_start`,
+`before_agent_start`, `agent_start`, and `turn_start`. An unregistered non-MCP
+selection, invalid payload, or activation mismatch exits 99 before inference.
+MCP tools may register late. Inactive codemode and deferred tools retain their
+nested-call permissions without becoming directly available to the model.
+The resource list is embedded in the
 binary and copied into the digest-covered manifest, not uploaded as a sidecar.
 The pinned-pi parity test reads the complete upstream resource category, so
 additions fail the test.
@@ -1142,26 +1139,34 @@ additions fail the test.
 | `enabled` | The tool is registered. `Run` also gates the `-e` and the integrity guard on it |
 | `piBin` | The `pi` binary the `Bootstrap` probe found (`command -v pi`); `pi` when it found nothing. Children do not start through it: the launch exports the `pi` and `node` it pinned before `.env` as `FULLSEND_PI_CHILD_BIN` and `FULLSEND_PI_CHILD_NODE`, and the extension starts children with those |
 | `sessionsDir` | Parent's session dir; child `<seq>` gets `--session-dir <sessionsDir>/agent-<seq>` |
-| `extensions` | The `-e` list every child gets, in order: the vendored provider extensions actually present in the image (`test -d` at `Bootstrap`) then the hook adapter when security is on. `childArgs` separately adds `fullsend-agent.js` in child-only mode when it must restore the inherited active-tool subset |
+| `extensions` | The `-e` list every child gets, in order: the vendored provider extensions actually present in the image (`test -d` at `Bootstrap`) then the hook adapter when security is on. `childArgs` adds the strict selector from `toolSelector` separately |
 | `mcpResourceTools` | Required list of MCP resource names copied from the embedded shared data into the digest-covered manifest. The dispatcher uses the loaded snapshot rather than a mutable sidecar. Missing or malformed data rejects dispatch before launch |
 | `declaredExtensions` | Host-vetted harness pi plugins: name, sandbox path, tree SHA-256, arguments and environment metadata. Children append these paths and arguments with `-e`, inheriting the parent's extension environment. The dispatcher asynchronously re-hashes every tree before each launch and fallback retry; changed, missing or non-regular content refuses dispatch. No metadata-only cache is used |
-| `extensionDigests` | SHA-256 (hex) of each child `-e` entry `Bootstrap` itself wrote under the config dir — always `fullsend-agent.js`, plus the hook adapter and edit-repair extension when used, with the same bytes their launch guards check. Re-hashed before every dispatch; a mismatch refuses the dispatch naming the file. The vendored provider extensions are absent on purpose: root-owned and read-only in the image, outside anything the agent can write. Present for every enabled Agent manifest, including runs with hooks off and no `edit` tool |
+| `extensionDigests` | SHA-256 (hex) of runner-written files checked before child dispatch. Includes the dispatcher (`fullsend-agent.js`) and strict selector (`fullsend-tools.js`), plus the hook adapter and edit-repair extension when used, with the same bytes their launch guards check. Re-hashed before every dispatch; a mismatch refuses the dispatch naming the file. The vendored provider extensions are absent on purpose: root-owned and read-only in the image, outside anything the agent can write. Present for every enabled Agent manifest, including runs with hooks off and no `edit` tool |
 | `gatewayConfigDigest` | SHA-256 (hex) of the `inference-gateway.json` the runner rendered, the same digest `piGatewayConfigGuard` checks at launch. Present only when a gateway run is registered for the sandbox (`SetPiGatewayRun`); absent otherwise, and then nothing below applies. The Agent extension reads that file once, when it loads (just after the launch guard), and refuses every gateway dispatch unless it is a regular file (not a symlink) with this digest. It keeps those bytes and gives each child its own copy in a new `mkdtemp` directory (file mode 0400), named by `INFERENCE_GATEWAY_CONFIG_FILE` and removed when the child exits, so a child never reads the agent-writable file and a file swapped there after load cannot reach it. Parent and children run as one sandbox user, so the copy is not a permission boundary against a concurrent writer with that uid; it removes the shared, predictable path between verification and the child's read. Before every dispatch the extension also still refuses when `inference-gateway.json` no longer has this digest or an `inference-gateway.local.json` entry exists, which signals an agent writing there (#8280) |
 | `editRepairExtension` | The edit-repair extension's path, when the children's tool set has `edit`. Kept out of `extensions` because it registers the edit tool: the Agent extension adds it only for a child whose `--tools` names `edit`, and empty child selections use `--tools ''` to filter extension tools too |
 | `models` | `default` (the agent's model, translated) plus the Claude aliases on the Anthropic Vertex provider. The extension resolves a call's `model` through this table and **rejects** anything it cannot serve |
 | `providerModels` | Per provider a run can serve with no `models` entry, the model ids it can serve: `google-vertex` verbatim from the catalog the pinned pi bundles (`@earendil-works/pi-ai` `dist/providers/data/google-vertex.json`), and `xai-vertex` from the ids the vendored extension registers (`xai/grok-4.6`, the publisher-qualified wire form). `openai` is present only when the run-scoped OpenAI provider is attached, listing the ids that configured children resolve to (`subagents.<persona>`, `subagents.default`, a persona's frontmatter `model:`; `runtime.OpenAIChildren`), and its presence is what lets a non-openai parent dispatch to `openai` and turns on the OpenAI launch safeguards for the children (#7981). `gateway` is present only when a gateway run is registered, listing the ids of the rendered `inference-gateway.json`; it admits the `gateway` provider under any parent, since the extension's `-e` directory (`inference-gateway`) does not name the provider id (#8280). A `provider/id` call is accepted only when the full spec is in `models`, is the parent's own spec, or is listed here — a provider prefix alone is not enough, or an invented id would reach the API. A Grok spec is normalized to `xai-vertex/xai/<id>` first, exactly as `normalizeXaiVertexModel` does for the parent, and then goes through this same set |
 | `thinking` | Children's `--thinking`; `FULLSEND_PI_SUBAGENT_THINKING` (validated) else `medium` |
-| `tools` / `toolMode` / `exploreTools` | Parent selection and launch mode (`default` or `explicit`). Each launch and fallback retry queries `pi.getActiveTools()` and `pi.getAllTools()` for active names plus registered `codemode`/`deferred` tools: pi permits nested calls to the latter even when inactive. Inactive direct tools (including `defaultActive: false` direct tools) and other inactive registrations are not added. Default mode retains that callable set; explicit lists restrict names/patterns further. No built-in classification list is needed. Patterns are resolved against concrete callable names, then intersected with the persona's selection or Explore's read-only built-ins, always excluding `Agent`/`Task`. Missing `toolMode` retains explicit-list selection only; it does not guarantee compatibility with older manifests. Missing or malformed `mcpResourceTools` returns a structured `rejected` result before acquiring a child slot. An empty child selection becomes `--tools ''`, filtering both built-in and extension tools. For explicit nonempty parent and child selections without `mcp__` entries, `--exclude-tools` denies `mcp__*` plus each unselected resource tool (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), preserving selected resource names/patterns. The Go tool mapper translates Claude's `ListMcpResourcesTool` to both list resource tools and `ReadMcpResourceTool` to `read_mcp_resource`. It also accepts the three pi-native resource names and scoped `list_mcp_*`/`read_mcp_*` patterns in parent and persona configuration; those spellings are pi-only. Pi otherwise retains these registrations callable through codemode/deferred exposure even when inactive. Parents without `tools:` keep default behavior. Parents whose translated tools are empty still use `--no-builtin-tools`, but have no `Agent`/`Task`, so Bootstrap writes no child manifest |
+| `toolSelector` | Child extension path for the strict selector. The dispatcher loads it with the resolved child permissions before inference |
+| `strictTools` | Top-level manifest flag for explicit agent tool selection. The selector requires the runner-held manifest digest and enforces the selection at activation and on tool calls |
+| `nativeTools` | Top-level list of exact extension tool names. Each selected name must resolve to one visible registration supplied by a vetted harness extension |
+| `tools` / `toolMode` / `exploreTools` | Parent selection and launch mode (`default` or `explicit`). Each launch and fallback retry queries `pi.getActiveTools()` and `pi.getAllTools()` for active names plus registered `codemode`/`deferred` tools: pi permits nested calls to the latter even when inactive. Inactive direct tools (including `defaultActive: false` direct tools) and other inactive registrations are not added. Default mode retains that callable set; explicit lists restrict names/patterns further. No built-in classification list is needed. Patterns are resolved against concrete callable names, then intersected with the persona's selection or Explore's read-only built-ins, always excluding `Agent`/`Task`. Missing `toolMode` retains explicit-list selection only; it does not guarantee compatibility with older manifests. Missing or malformed `mcpResourceTools` returns a structured `rejected` result before acquiring a child slot. An empty child selection becomes `--tools ''`, filtering both built-in and extension tools. For explicit nonempty parent and child selections without `mcp__` entries, `--exclude-tools` denies `mcp__*` plus each unselected resource tool (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), preserving selected resource names/patterns. The Go tool mapper translates Claude's `ListMcpResourcesTool` to both list resource tools and `ReadMcpResourceTool` to `read_mcp_resource`. It also accepts the three pi-native resource names and scoped `list_mcp_*`/`read_mcp_*` patterns in parent and persona configuration; those spellings are pi-only. Pi can retain inactive registrations for codemode/deferred calls. The strict selector blocks calls outside the selected names and MCP selectors. Parents without `tools:` keep default behavior. Parents whose translated tools are empty use `--tools ''`; both parent and child selections exclude unselected extension tools |
 | `personas` | Per-persona model/tools table, keyed by persona name. Present when `sub-agents/*.md` files were discovered under skill roots. The extension dispatches a `subagent_type` that names a persona using its resolved model and tool set; an unknown non-empty type is rejected when personas are registered. Model resolution: repo `subagents.<persona>` > frontmatter `model:` > `subagents.default` > the parent's live model. An entry carries **no** `model` for that last case, so the extension inherits the parent the same way an anonymous child does — writing the agent definition's model here instead would split the two apart whenever config or a flag overrode the parent. A persona's `tools` are intersected with the parent's at dispatch; a present-but-empty array means no tools, and Bootstrap refuses such a persona rather than letting it fall back to the parent's set. Each spec is canonicalised and checked against the trusted set before it enters the manifest, so a persona never widens the set that admits it (#7031) |
 | `subagentDefault` | The canonicalised `agents[].subagents.default` spec, carried separately from `personas` because it applies to children that name **no** persona — `retro` dispatches nothing else. It fills an empty `model` argument and outranks the parent's live model; an explicit argument still wins. A registered persona never reads it: its own frontmatter model comes first (#7031) |
 | `skippedPersonas` | Persona files that did not register, by name, with the reason. A dispatch naming one is rejected with that reason rather than run as an anonymous child (#7031) |
 | `maxConcurrent`, `timeoutSeconds` | Semaphore and per-child deadline (4, 900 s) |
 | `usageFile` | Where the extension appends one line per child; `Run` folds it into `RunMetrics` and `ExtractTranscripts` downloads it. A persona dispatch's line carries `persona`; aggregation stays keyed by model (#7031) |
 
-- Children conditionally load `fullsend-agent.js` in child-only mode to restore
-  active tools. That branch returns before registering Agent. Children also run
-  with `FULLSEND_SUBAGENT_DEPTH=1`; the normal branch refuses to register Agent
-  when that variable is set, providing a recursion backstop.
+- Children run the strict selector without registering Agent.
+  `FULLSEND_SUBAGENT_DEPTH=1` prevents Agent registration if the dispatcher
+  extension is loaded. A child selector requires the Bootstrap digest even
+  when the parent runs in default tool mode.
+- The selector uses exit 99 for integrity and selection failures. The shell
+  guard reports `fullsend: pi tool selector missing or modified; refusing to run`.
+  Selector startup logs the specific `[fullsend-tools]` error, and Run reports
+  `pi strict tool selection failed or selector changed; refusing inference` for
+  a strict parent launch.
 - The extension's code is SHA-256-checked against the embedded copy in the same pre-`.env` guard
   block as the hook adapter, under its own exit 94 so `Run` can name the artifact that actually
   failed, and **the manifest it reads is checked the same way**
@@ -1179,9 +1184,8 @@ additions fail the test.
   The launch guard checks it once; a parent with `write` can replace it mid-iteration, and a
   rewritten adapter simply drops its own `FULLSEND_PI_MANIFEST_SHA256` check, so verifying only
   the manifest would leave the adapter unprotected and every later child unhooked. `Bootstrap`
-  therefore records digests for every child extension file it writes under the
-  config dir: always `fullsend-agent.js`, plus the hook adapter and edit-repair
-  extension when used. This includes files outside `agent.extensions`. The
+  therefore records digests for the dispatcher and strict selector, along with
+  the hook adapter and edit-repair extension when used. This includes files outside `agent.extensions`. The
   dispatcher re-hashes them alongside the manifest before every dispatch,
   inside the slot the dispatch holds, and refuses changed files. The map is
   part of the manifest, so the manifest digest covers it. The vendored provider
@@ -1192,13 +1196,11 @@ additions fail the test.
   reopens the verified paths. A same-user background writer can race that load, as with the
   [hook and extension launch guards](#pi-extensions-adr-0094). Closing this TOCTOU requires a
   stronger filesystem isolation boundary, not just another hash or an owner-writable copy.
-- **`Bootstrap` and `Run` must run in one process** for any of the manifest guards to exist. The
-  digest lives in a package-level map keyed by sandbox name (`piManifestHashes`), recorded by
-  `Bootstrap` and read by `Run`; the CLI's `run` path does both in one process. A caller that
-  bootstrapped elsewhere gets no entry, and then neither the shell guard nor the
-  `FULLSEND_PI_MANIFEST_SHA256` export is emitted — silently, because failing closed there would
-  break every such caller. The per-dispatch checks above are unaffected: they compare against
-  bytes the extension read itself.
+- **`Bootstrap` and `Run` share a process for manifest verification.** Bootstrap
+  records the digest in `piManifestHashes` by sandbox name. Run requires that
+  entry when the parent declares tools or the Agent manifest configures a child
+  selector. Other runs may bootstrap in a separate process, in which case Run
+  omits the manifest guard and `FULLSEND_PI_MANIFEST_SHA256` export.
 - The hook adapter's `*` PreToolUse groups therefore see `Agent` calls, and the manifest's
   `hooks.toolNames` carries `Agent`/`Task` verbatim (they are already Claude vocabulary). Claude
   Code runs the same hooks on its own `Agent` tool.
@@ -1742,3 +1744,24 @@ Two artefacts of the run are worth knowing about:
 | The `enabled`, `disable_direct_message`, `max_wait_timeout_ms`, `expose_spawn_agent_model_overrides` and `max_concurrent_threads_per_session` keys of the `[features.multi_agent_v2]` table (codex parses it with `deny_unknown_fields`) and how codex derives the V2 child cap: the table's own key, else `[agents] max_concurrent_threads_per_session + 1`, else 4, minus one at reservation | ADR 0159 keeps the four-child cap under `[agents]`; a changed derivation silently gives a V2 parent three or five children, and the runner renders the table on every run (`enabled`, plus `disable_direct_message`, `max_wait_timeout_ms` and `expose_spawn_agent_model_overrides` for an admitted V2 parent), so a renamed key fails the config of every run that renders it; a changed `collab_tools_enabled` changes which children of a V2 parent get the multi-agent tools (at 0.170.0 only a child whose own model selects V2), and the V2 spawn's backstop, a V2 parent delegating only while no child model selects V2 (`codexV2ChildModelReason`), rests on it | `codex-rs/core/src/config/mod.rs` (`resolve_multi_agent_v2_config`, `effective_agent_max_threads`), `codex-rs/features/src/feature_configs.rs` (`MultiAgentV2ConfigToml`), `codex-rs/core/src/tools/spec_plan.rs` (`collab_tools_enabled`), codex's test `multi_agent_v2_uses_agents_max_concurrent_threads_per_session` in `codex-rs/core/src/config/config_tests.rs` |
 | The wait cap (`codexWaitTimeoutMaxMS`, 120000, #9657): the `max_wait_timeout_ms` key of `[features.multi_agent_v2]` (the table is `deny_unknown_fields`, so a renamed key fails config parsing), the V2 wait's check of `timeout_ms` against that max and the schema max it feeds, and V1's wait limits, which are constants with a max of 3600000 | on V2 the cap is Codex's own: the wait schema the parent reads carries the configured max and the wait returns an error to the model for a longer `timeout_ms`, so the parent waits again; the spawn guard passes a wait through unread (ADR 0126, ADR 0159). A renamed key fails the config of every run that renders the table with `disable_direct_message`; a V2 wait that stopped checking the max leaves only the dispatch note. V1 has no setting, its schema asks for longer waits, and the dispatch note's rule is the only cap there, so a changed V1 limit or wait default changes nothing the runner enforces | `codex-rs/core/src/config/mod.rs` (`max_wait_timeout_ms`, read in `resolve_multi_agent_v2_config` and validated in `load_config_with_layer_stack`), `codex-rs/core/src/tools/spec_plan.rs` (the V2 wait schema's max), `codex-rs/core/src/tools/handlers/multi_agents_v2/wait.rs` (the `timeout_ms` max check), `codex-rs/core/src/tools/handlers/multi_agents_common.rs` (V1's wait constants) |
 | The V2 child-result path: `SubagentStop` runs in a thread-spawned child with `last_assistant_message`, the text that becomes its result, before the turn completes and `notify_parent_of_terminal_turn` queues the result to the parent; exit 2 with a non-empty stderr makes the child continue with that stderr as its prompt (an empty one is ignored and the message delivered), `continue: false` ends the child and delivers the message, and the result reaches the parent's next model request as an `agent_message` item, which codex sends only from a thread on V2: the feature table must keep putting every thread of the run on V2, whatever the child's model | the child-result gate (ADR 0159 decision 4) rests on it: re-check on every bump that `SubagentStop` still runs before the result is delivered, that a block still continues the child, and that the hook runs after a block still carry `stop_hook_active: true` for the rest of the turn; if either of the first two changes, a flagged result reaches the parent unchecked, and if the third does, a blocked child can retry through the chain | `codex-rs/core/src/session/turn.rs` (the stop-hook block), `codex-rs/core/src/hook_runtime.rs` (`run_turn_stop_hooks`), `codex-rs/hooks/src/events/stop.rs`, `codex-rs/core/src/agent/control/completion.rs`, `codex-rs/core/src/session/mod.rs` (`record_inter_agent_communication`); run `go test ./internal/runtime/ -run 'TestCodexAdapter_SubagentStopGate'` |
+
+
+### Exact native Pi tool selections
+
+`piToolsFor` preserves exact native tool names alongside built-in translation
+and existing MCP selectors. Bootstrap installs `fullsend-tools.js`, records
+native selections in the pinned manifest and includes the selector digest in
+child integrity checks. Run checks the selector before and after environment
+loading and before each retry. The selector loads after vetted extensions,
+verifies native names and their source paths, restores the explicit active set
+at session, agent and turn boundaries, and blocks calls outside the selection.
+MCP patterns retain asynchronous registration and callable/active separation.
+Children receive concrete callable and active intersections through the
+runner-owned selector flag, alongside the same verified extension code.
+
+Run the offline pinned-Pi acceptance tests with `FULLSEND_TEST_PI_BIN` pointing
+to Pi at `PI_VERSION` from `images/sandbox/Containerfile`:
+
+```bash
+node --test internal/runtime/pi_extension/fullsend-tools.test.mjs
+```
