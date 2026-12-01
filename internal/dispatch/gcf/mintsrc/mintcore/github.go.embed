@@ -914,7 +914,8 @@ func InstallationAcceptHint(githubBaseURL, org string, installationID int64) str
 // behavior where GitHub's 422 surfaced immediately. An optional permission
 // the installation grants at a lower level (for example contents:read when
 // contents:write is requested) is kept at the granted level instead of being
-// dropped.
+// dropped. Permissions also listed in downgradeOnlyRolePermissions are never
+// dropped entirely: an installation with no grant at all still fails.
 var optionalRolePermissions = map[string]map[string]bool{
 	"coder": {"packages": true},
 	"fix":   {"packages": true},
@@ -923,12 +924,27 @@ var optionalRolePermissions = map[string]map[string]bool{
 	"review": {"contents": true},
 }
 
+// downgradeOnlyRolePermissions marks optional permissions that may be kept at a
+// lower granted level but never dropped entirely. review's contents is read
+// at every level, so an installation with no contents grant at all stays a
+// hard failure; only the write upgrade is a rollout aid.
+var downgradeOnlyRolePermissions = map[string]map[string]bool{
+	"review": {"contents": true},
+}
+
 // IsOptionalRolePermission reports whether the given permission may be omitted
 // from the role's requested set — and therefore only warned about — while
-// installations catch up with an App permission update. Every other permission
-// the role requests is required.
-func IsOptionalRolePermission(role, permission string) bool {
-	return optionalRolePermissions[role][permission]
+// installations catch up with an App permission update, when the installation
+// currently grants it at grantedLevel ("" when it grants nothing). Every other
+// permission the role requests is required.
+func IsOptionalRolePermission(role, permission, grantedLevel string) bool {
+	if !optionalRolePermissions[role][permission] {
+		return false
+	}
+	if downgradeOnlyRolePermissions[role][permission] {
+		return permRank[grantedLevel] > 0
+	}
+	return true
 }
 
 // ErrRequiredPermissionsMissing is returned by effectiveInstallationPermissions
@@ -978,7 +994,6 @@ func effectiveInstallationPermissions(role string, requested, granted map[string
 		return effective, nil, nil
 	}
 
-	optional := optionalRolePermissions[role]
 	effective := make(map[string]string, len(requested))
 	var dropped []string
 	var missingRequired []string
@@ -987,7 +1002,7 @@ func effectiveInstallationPermissions(role string, requested, granted map[string
 			effective[perm] = level
 			continue
 		}
-		if optional[perm] {
+		if IsOptionalRolePermission(role, perm, GrantedPermissionLevel(granted, perm)) {
 			if g := GrantedPermissionLevel(granted, perm); permRank[g] > 0 {
 				effective[perm] = g
 				dropped = append(dropped, fmt.Sprintf("%s:%s (granted %s)", perm, level, g))
