@@ -254,6 +254,13 @@ func reviewHashAndHead(body string) (string, string) {
 // review comment, so a matching marker on the latest review comment is the
 // approval of head. A dismissal while head is still the PR head cannot come
 // from a push, so it fails open.
+//
+// Known limitation: a DISMISSED review carries no dismissal metadata here
+// (forge.Client does not expose the review_dismissed timeline event), so an
+// automatic stale dismissal cannot be told apart from a manual one made after
+// a push. A manual dismissal followed by an unchanged-diff push is therefore
+// also treated as approved and its synchronize review is skipped; a manual
+// review trigger still forces a review.
 func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head, currentHead string) bool {
 	logins := reviewBotLogins(owner, appSet)
 	var latest *forge.PullRequestReview
