@@ -83,6 +83,7 @@ tracker:                             # Issue tracker. At most one provider block
   #     enabled: true                # Managed poll workflow switch (see the tracker.jira section)
   #     query: 'labels = "fullsend"'  # JQL; always scoped to project
   #     max_dispatches_per_cycle: 100 # Dispatch records at which a poll cycle stops reading issues (1-250)
+  #     backfill_window_hours: 24    # Hours of changes the poller searches and can replay (1 or more)
 
 # ── Authorization ────────────────────────────────────────────
 authorization:                       # Extra sources of permission for triggering agents
@@ -514,6 +515,7 @@ tracker:
       enabled: true
       query: 'labels = "fullsend" AND statusCategory != Done'
       max_dispatches_per_cycle: 100
+      backfill_window_hours: 24
 ```
 
 - **`tracker.jira.base_url`** — The Jira site URL. It must be an `https` URL
@@ -570,8 +572,8 @@ tracker:
   [Jira polling](../cli/repos.md#jira-polling).
 - **`tracker.jira.poll.query`** — The JQL the poller runs. It defaults to
   `statusCategory != Done`. The query is always scoped to `project` and to
-  the 24-hour backfill window: the poller runs
-  `(project = "<project>" AND (<query>)) AND updated >= "-24h"` and keeps a
+  the backfill window, 24 hours by default: the poller runs
+  `(project = "<project>" AND (<query>)) AND updated >= "-<hours>h"` and keeps a
   trailing `ORDER BY` at the end. The parentheses in the query must be
   balanced. For example, the query above runs as
   `(project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`.
@@ -587,10 +589,25 @@ tracker:
   and takes all of an issue's records or none, so an issue that does not fit
   in the room left waits for the next cycle, and an issue with more records
   than the limit is dispatched alone. The limit sets how fast a backlog
-  drains: a request that waits longer than the 24-hour backfill window is
+  drains: a request that waits longer than the backfill window is
   lost. 250 is GitHub's limit of 256 jobs in a matrix less a small margin.
   New in fullsend v0.58.0: an older CLI or reusable workflow rejects a
   config that sets it, and stops polling, so set it after the upgrade. See
+  [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
+- **`tracker.jira.poll.backfill_window_hours`** — The length of the poller's
+  backfill window, in hours. A whole number, 1 or more; it defaults to 24.
+  The window is how far back the search reaches, how far back the first poll
+  of an issue reads, and where a `lastCheck` older than the window is clamped
+  to. A request that waits longer than the window is lost, and so is activity
+  from a stop of the poller that lasts longer. Set it to the longest stop the
+  deployment must survive. A longer window has three costs: a missing or
+  rewound `lastCheck` replays requests as old as the window; an issue the
+  poller cannot write to, or cannot read in time, is retried every cycle for
+  as long as the window; and every cycle lists every issue that changed
+  within the window, so a window that holds more issues than a cycle can
+  list makes the poller fall behind while its runs still succeed, with only
+  a WARNING in the run log. New in fullsend v0.58.0, with the same caution
+  as `max_dispatches_per_cycle`: set it after the upgrade. See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
