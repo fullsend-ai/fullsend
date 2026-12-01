@@ -25,7 +25,7 @@ forge: github                        # Hosting platform: github, gitlab (auto-de
 
 # ── Operations ───────────────────────────────────────────────
 kill_switch: false                   # Emergency stop — disables all agent dispatch when true
-keep_history: true                   # Append previous sticky-comment content as collapsed "Previous run" blocks
+keep_history: true                   # Deprecated: no effect (every result is posted as a new comment)
 
 # ── Runtime ──────────────────────────────────────────────────
 runtime: claude                      # Default agent runtime: claude, pi, codex, opencode
@@ -48,7 +48,7 @@ agents:                              # Registered agent sources and per-agent tu
     runtime: claude                  # Per-agent runtime override
     model: opus                      # Per-agent model override (model id or provider/id)
     effort: high                     # Per-agent reasoning effort: low, medium, high, xhigh, max
-    subagents:                       # Per-agent sub-agent model map (pi and codex)
+    subagents:                       # Per-agent sub-agent model map (pi, codex and Claude Code)
       default: sonnet                # Fallback model for personas without an explicit entry
       code-reviewer: opus            # Model for a specific persona
     # trigger: <CEL expression>      # When the built-in review agent runs (review entry only)
@@ -89,9 +89,9 @@ authorization:                       # Extra sources of permission for triggerin
   - provider: jira                   # Jira (jira-poll): who may trigger agents from Jira events
     write:                           # Fullsend role write
       groups: [example-team-developers]  # Jira group names (or group IDs)
-      accounts: ["5f7c012e0b2a4c001f3d9876"]  # Jira account IDs
+      accounts: ["712020:00000000-0000-0000-0000-000000000000"]  # Jira account IDs
     triage:                          # Fullsend role triage
-      groups: [example-team]
+      groups_from: FULLSEND_JIRA_TRIAGE_GROUPS  # Or read a list from an environment variable (GitLab: use a name without the FULLSEND_ prefix)
       accounts: []
     labels: jira_editors             # Label-added events: jira_editors (default), allowlist, project_roles
 
@@ -134,6 +134,35 @@ models:
     sonnet: claude-sonnet-5
     haiku: claude-haiku-3-5
     fable: claude-fable-5-1
+
+# ── Runner secret sources (ADR 0155) ─────────────────────────
+connections:                         # Named connections to secret services
+  vault:                             # Arbitrary alias; "native" is reserved
+    kind: vault                      # Required; v1 supports only vault
+    vault_address: https://vault.example.com  # Required, HTTPS Vault API base URL
+    vault_namespace: ""              # Optional Vault Enterprise namespace
+    vault_auth_path: jwt             # JWT auth mount path, without auth/ (default jwt)
+    vault_role: fullsend-runner      # JWT role (default fullsend-runner)
+    vault_audience: https://fullsend.sh/vault  # Job OIDC token audience (default)
+secrets:                             # Source selection for eligible runner secrets
+  JIRA_TOKEN:
+    connection: vault                # A connections entry, or native (default when omitted)
+    vault_secrets:                   # Ordered KV v2 read paths, relative to /v1/
+      - kv/data/fullsend/repositories/{{repo.host}}/{{repo.full_name}}/jira
+      - kv/data/fullsend/organizations/{{repo.host}}/{{org}}/shared/jira
+
+# ── Entity sources (ADR 0079) ────────────────────────────────
+# connections also holds entity provider connections:
+#   jira1: {kind: jira, base_url: https://example.atlassian.net}
+entity_sources:                      # Named entity scopes on entity connections
+  jira_work:
+    connection: jira1                # Defaults to the connection named like the source
+    projects: [PROJ1, PROJ2]         # Jira: required, nonempty
+    query: 'statusCategory != Done'  # Required; '' adds no filter (GitHub, Jira)
+    discovery: true                  # Default true
+# agents[].entities binds harness slots to source lists, for example
+#   - name: triage
+#     entities: {source: [native, jira_work]}
 
 # ── Run artifacts ────────────────────────────────────────────
 artifacts:
@@ -181,11 +210,11 @@ that does not fall through.
 
 ### `keep_history`
 
-Controls whether sticky comment updates (from post-review, post-comment, and
-issues post-comment) append the previous comment body as a collapsed "Previous
-run" `<details>` block. Default is `true` (history appended). Set to `false`
-when accumulated "Previous run" blocks add unwanted noise — for example, when
-comments are synced to Jira where `<details>` does not render as collapsible.
+Deprecated: no effect. Sticky comments were removed, so every result from
+post-review, post-comment, and issues post-comment is posted as a new
+comment at the end of the thread and nothing is folded into "Previous
+run" blocks. The field stays accepted (and `--keep-history` with it) so
+existing configs keep working until a cleanup removes it.
 
 ### `runtime`
 
@@ -245,7 +274,10 @@ effort, sub-agent models, the trigger and harness settings.
   segments joined by hyphens (max 64 chars). On codex, for an agent that
   delegates, the values must be OpenAI ids and a key must name a registered
   persona or `default`; see
-  [Codex › Child models](../runtimes/codex.md#child-models).
+  [Codex › Child models](../runtimes/codex.md#child-models). On Claude Code,
+  a block with a live entry registers each persona as a Claude Code agent
+  with the runner-resolved model; see
+  [Claude Code › Models](../runtimes/claude.md#models).
 - **`trigger`** — A [CEL trigger](../guides/user/cel-triggers-reference.md)
   (a boolean over the normalized `event`). It decides routing for the
   built-in review, retro, triage and prioritize agents only: on one of those
@@ -390,6 +422,11 @@ include the raw-content prefixes for the same two repositories on that host:
 `https://<host>/fullsend-ai/agents/raw/`. GitHub Actions sets this variable on
 every runner. No other path on that host is added.
 
+A Forgejo agent-definition source (`FULLSEND_FORGEJO_URL`) is never added to
+the defaults. To resolve built-in agents from it, list
+`<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/` here (see
+[Agent definitions from a Forgejo instance](../cli/run.md#agent-definitions-from-a-forgejo-instance)).
+
 In the layered config system, this field uses union-with-deny-all semantics:
 omitted inherits from parent; explicit empty (`[]`) denies all remote
 resources; a non-empty list is unioned with the parent's list. See
@@ -414,6 +451,25 @@ The rendered effective config (`EffectiveYAML`) shows the accessor-level
 list, which may omit the ensured defaults.
 
 ### `tracker`
+
+The target replacement is specified in
+[ADR 0079](../ADRs/0079-bind-entity-execution-through-named-sources.md) and the
+[entity-source configuration contract](../normative/entity-source-configuration/v1/):
+named `connections`, `entity_sources`, and `agents[].entities` slot bindings,
+with connection-scoped creation policy, in-memory legacy translation, and
+deprecation warnings.
+The configuration clone selects the native entity provider independently of the
+execution platform. Provider-default connections (`github`, `gitlab`, `forgejo`)
+can override its instance, including GitHub.com to GitHub Enterprise. Reserved
+provider source names select queries and repository scopes and can be explicitly
+bound; defining a source named `native` is forbidden.
+The configuration model is implemented: see [`connections`](#connections),
+[`entity_sources`](#entity_sources), and `agents[].entities` (under
+`entity_sources`). Fullsend translates the effective
+`tracker` setting in memory into the same canonical model (see
+[Legacy `tracker` translation](#legacy-tracker-translation)), so `tracker`
+keeps working. The Jira poller reads the canonical model; other `tracker`
+consumers still read `tracker` directly until they are ported.
 
 The issue tracker, as a single provider-discriminated mapping. `tracker` holds
 at most one provider block — `github`, `gitlab`, or `jira` — and the block that
@@ -546,8 +602,24 @@ expires. Other unknown keys under
 rejected too.
 
 `fullsend poll --input-driver jira-poll` reads the Jira site, API gateway,
-project, and query only from the effective `tracker.jira` config, so it
-requires `base_url` and `project`. The removed `--jira-url`,
+project set, and query only from the effective entity-source configuration.
+A `tracker.jira` block with `base_url` and `project` becomes a one-project
+scope, and its `poll.enabled` decides whether the poller runs. Alternatively,
+the poller polls each Jira [entity source](#entity_sources) with `discovery`
+enabled that an enabled agent binds in its `entities.source` list, and passes
+the source's whole `projects` list to the search. Sources bound only to other
+slots are not polled. The selected sources must share one Jira connection
+and one query, and their projects are combined. Sources with different
+connections or queries fail as unsupported. The poller reuses the job's Jira
+credentials only for the connection translated from `tracker.jira`, so a
+selected source on an explicit Jira connection is refused. Because `tracker`
+cannot be combined with entity sources, keep using `tracker.jira` for
+polling until explicit Jira connections have their own credential binding.
+The translated source is named `jira`. Because the poller
+applies one merged scope and does not yet apply each agent's own
+`entities.source` binding, every enabled agent must bind the same
+`entities.source` list when explicit sources are selected. Agents whose lists
+differ, or that have no `entities.source` list, fail as unsupported. The removed `--jira-url`,
 `--jira-project`, and `--jql` flags are rejected, and environment variables
 such as `JIRA_BASE_URL` are not read. The poller authenticates with the
 shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
@@ -692,6 +764,7 @@ GitLab authorization
 |---|---|
 | `write.groups`, `write.accounts` | Jira groups (by name or group ID) and Jira account IDs granted the fullsend `write` role |
 | `triage.groups`, `triage.accounts` | Jira groups and account IDs granted the fullsend `triage` role |
+| `write.groups_from`, `write.accounts_from`, `triage.groups_from`, `triage.accounts_from` | The name of an environment variable that holds that list as comma-separated values, instead of the inline list |
 | `labels` | How a label-added event is authorized: `jira_editors` (default once the entry is present), `allowlist`, or `project_roles` |
 
 - **Slash commands and other non-label events:** when the entry sets a
@@ -718,14 +791,31 @@ GitLab authorization
   resolution calls the same API for an actor when a project role is granted
   to a group.
 
+- **Lists from the environment:** on a public repository, anyone can read
+  `config.yaml`, including the lists. `groups_from` and `accounts_from` name
+  an environment variable instead, such as a GitHub repository secret. The
+  poller reads it on every poll, splits it on commas and newlines, trims each
+  entry, and drops empty ones. It never prints the values. An unset or empty variable grants
+  no one, the list still counts as set, and the poller logs a warning that
+  names the variable. A role cannot set both `groups`
+  and `groups_from`, or both `accounts` and `accounts_from`. The variable
+  name must use letters, digits, and underscores, and must not start with a
+  digit. The managed GitHub poll workflow passes only
+  `FULLSEND_JIRA_WRITE_GROUPS`, `FULLSEND_JIRA_WRITE_ACCOUNTS`,
+  `FULLSEND_JIRA_TRIAGE_GROUPS`, and `FULLSEND_JIRA_TRIAGE_ACCOUNTS`. On
+  GitLab, use a name without the `FULLSEND_` prefix, such as
+  `JIRA_TRIAGE_GROUPS`
+  ([GitLab: CI/CD variables](../guides/user/jira-integration.md#gitlab-cicd-variables)). See
+  [Keeping the lists out of the repository](../guides/user/jira-integration.md#keeping-the-lists-out-of-the-repository).
+
 To keep today's behavior explicitly, use the two-line entry
 `- provider: jira` with `labels: project_roles` and no lists.
 
 The provider is opt-in. Without a `jira` entry, every Jira event, including
 label-added events, resolves through the project role lookup and takes the
 per-harness role threshold, which needs Administer Projects. Unknown keys in a `jira` entry, an
-unknown `labels` value, and empty group or account entries fail config
-loading. See
+unknown `labels` value, empty group or account entries, and an empty or
+invalid `*_from` variable name fail config loading. See
 [Jira integration](../guides/user/jira-integration.md#actor-role-resolution)
 for the permissions each setting needs.
 
@@ -773,6 +863,43 @@ In `enabled` mode, a hard crash or cancellation that happens before the agent
 could post anything at all is also surfaced after the fact: a post-job cleanup
 step synthesizes an "Interrupted" comment so the run doesn't silently vanish.
 
+If workflow setup fails before the agent process starts, the dispatch workflow
+posts a separate "Fullsend agent did not run" comment with the failure category
+and workflow-run link. This startup-failure comment is emitted only for
+GitHub-originated events. Pre-agent failures from Jira- and GitLab-originated
+events are currently not reported by this fallback; tracker-specific
+startup-failure reporting is tracked in [#9256](https://github.com/fullsend-ai/fullsend/issues/9256).
+Retries of the same workflow run update the existing startup-failure comment
+instead of creating duplicates. A later workflow run normally posts a new
+comment so the historical failure and its workflow-run link are preserved; a
+later successful run does not remove that historical comment. Harness-dispatch
+failures are the exception: because they can recur on every forwarded event
+before any agent is selected, they update one stable comment per issue or PR
+with neutral wording that agents may not have run.
+
+The standalone prioritize workflow also supplies the status target and, for
+GitHub-originated calls targeting a different repository, mints a
+prioritize-scoped GitHub token only for the startup-failure reporter.
+Same-repository calls use the workflow token and non-GitHub calls do not mint this
+reporting token. The normal `github_token` input remains the workflow token for
+installation, cloning, provider credentials, and `fullsend run`. This enables
+the same startup-failure reporting for cross-repository prioritize calls; if
+minting fails and the target is a different repository, the workflow emits an
+explicit warning because the caller's `GITHUB_TOKEN` cannot write to that
+repository.
+
+Because this fallback runs specifically when the Fullsend CLI may not have been
+installed, it uses the workflow's GitHub comment API directly and does not read
+`status_notifications`. Therefore, a startup-failure comment can still be
+posted when status comments are disabled; this is intentional because the
+comment reports that the requested agent did not run at all.
+
+When the startup-failure fallback has successfully posted, the action skips
+orphaned-status reconciliation. No Fullsend run was started in that case, so
+there is no start comment to reconcile; skipping it also prevents a second,
+misleading "Interrupted" comment. Other status side effects are consequently
+not run for that pre-agent failure.
+
 **Reactions.** Emoji reactions don't generate a GitHub notification, so they
 are a lower-noise way to show that an agent is working and how the run turned
 out. Unlike comments, they default to `disabled`. When `reaction.start` is
@@ -814,6 +941,10 @@ credentials to agents based on their role. Default:
 set this to their own URL. See
 [Standalone Mint](../guides/infrastructure/standalone-mint.md) and
 [Mint Administration](../guides/infrastructure/mint-administration.md).
+
+The URL must use `https`. Plain `http` is accepted only for `localhost` or
+`127.0.0.1`, for a mint that runs on the same machine as the CLI or runner,
+such as in a test. A URL with userinfo (`user:pass@`) is rejected.
 
 For GitHub repositories managed with `fullsend repos install`, a `mint_url`
 declared in the managed configuration (`config.mint_url` in `repos.yaml`) or
@@ -1042,6 +1173,242 @@ Model configuration, currently containing only `aliases`.
   config system, aliases merge per key across layers. See
   [Layered Config Reference](../guides/infrastructure/layered-config-reference.md).
 
+### `connections`
+
+Named connections to secret services that runner secrets can select
+([ADR 0155](../ADRs/0155-configure-vault-backed-runner-secrets.md)), and to
+entity providers that [`entity_sources`](#entity_sources) use
+([ADR 0079](../ADRs/0079-bind-entity-execution-through-named-sources.md)).
+Each key is an arbitrary alias of letters, digits, `_`, `.`, and `-`. `native`
+is a reserved built-in name and cannot be declared.
+
+- **`kind`** — Required. One of `vault`, `github`, `gitlab`, or `jira`. A
+  missing or unknown kind is a validation error. The reserved
+  provider-default names `github`, `gitlab`, and `forgejo` imply their kind,
+  and an explicit `kind` must match. `forgejo` is reserved, but its entity
+  adapter is not enabled. A secret cannot select an entity connection, and an
+  entity source cannot use a `vault` connection.
+- **`vault_address`** — Required for `kind: vault`. The Vault API base URL. It
+  must use `https` and must not contain user information, a query, or a
+  fragment.
+- **`vault_namespace`** — Optional Vault Enterprise namespace, sent as
+  `X-Vault-Namespace`.
+- **`vault_auth_path`** — JWT auth method mount path, without the `auth/`
+  prefix. Defaults to `jwt`.
+- **`vault_role`** — JWT auth role. Defaults to `fullsend-runner`.
+- **`vault_audience`** — Audience of the job OIDC token Fullsend submits to
+  Vault. Defaults to `https://fullsend.sh/vault`. It must match a
+  `bound_audiences` value on the Vault role.
+
+The defaults do not grant access. The Vault role must bind the expected issuer
+and the trusted repository and workflow identity, and its policy must limit the
+short-lived token to the required paths. There is no static `VAULT_TOKEN` or
+AppRole fallback.
+
+Entity connections (`github`, `gitlab`, `jira`) accept these fields instead
+of the `vault_*` fields:
+
+- **`base_url`** — The provider instance URL, or the Jira site URL. It must
+  use `https` and must not contain credentials, a query, or a fragment.
+  Required for `kind: jira`. The configuration origin's provider-default
+  connection uses the clone host when `base_url` is omitted.
+- **`api_url`** — Jira only. The Jira API gateway. Defaults to
+  `https://api.atlassian.com`.
+- **`allowed_targets`** — The connection's work-item creation policy:
+  `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
+  `projects` for Jira. If you omit it, the connection grants no extra
+  destinations.
+- **`jira_agent_start_label`** — Jira only. The label added at the start of
+  Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not
+  contain whitespace or control characters. Runtime consumers still read
+  `tracker.jira.run_label` until they are ported to the canonical model.
+
+### `entity_sources`
+
+Named entity scopes on entity connections, as defined by the
+[entity-source configuration contract](../normative/entity-source-configuration/v1/).
+Entries merge by name across layers, and a more-specific layer replaces the
+whole entry. `native` cannot be defined. An entry must not declare `kind`,
+because each consuming harness slot supplies the kind. Unknown fields are
+rejected.
+
+- **`connection`** — A `connections` entry with an entity kind. If you omit
+  it, the source uses the connection with the source's own name. The reserved
+  sources `github`, `gitlab`, and `forgejo` can use only their same-named
+  connection.
+- **`projects`** — Jira only. A required, nonempty list of distinct project
+  keys.
+- **`repositories`** — Forge sources only. Canonical repository paths. You
+  can omit it only when the source resolves to the configuration origin's
+  provider-default connection, in which case the scope is the clone's
+  repository.
+- **`query`** — Required. GitHub accepts the contract's issue/PR search subset
+  (for example `is:open -label:blocked`), and `''` adds no filter. GitLab
+  accepts `open`, `closed`, or `all`. Jira accepts JQL with balanced
+  parentheses, which is always scoped to the source's projects.
+- **`discovery`** — Defaults to `true`. It permits polling only when an agent
+  binds the source in its primary `source` slot.
+
+An unbound reserved entry for a provider other than the configuration
+origin's is an inert preset. Unsupported providers or kinds are reported as
+errors and are never treated as empty discovery.
+
+#### `agents[].entities`
+
+Binds an agent's harness entity slots to lists of scope names: an
+`entity_sources` entry, a reserved provider name, or `native`, which resolves
+to the configuration origin's provider source. Every value must be a list,
+even for one name. Bindings compose by slot name across layers: an explicit
+list replaces that slot's inherited list, and omitted slots inherit. After
+composition, a missing `source` becomes `[native]` and a missing `target`
+copies the effective source list. Additional slots need an explicit,
+nonempty list. Every name must support the slot's kind, so a Jira source used
+with a change-proposal target needs an explicit `target: [native]`. Only the
+`source` slot schedules work.
+
+#### Legacy `tracker` translation
+
+The effective `tracker` block, after its whole-block layering, is translated
+in memory into provider-named entries. Nothing is rewritten on disk:
+
+- The provider block becomes the connection named after its provider
+  (`github`, `gitlab`, or `jira`), carrying the block's `allowed_targets`.
+  GitHub and GitLab blocks create no entity source. A Jira block also carries
+  its `base_url` and `api_url`, its primary `project` stays an implicit
+  creation grant, and its `run_label` becomes `jira_agent_start_label`. A
+  Jira `base_url` or `api_url` that is not an https URL without credentials
+  fails translation.
+- A complete `tracker.jira` block also becomes the `jira` source on
+  `connections.jira` with `projects: [<project>]`, the poll query (or its
+  default), and `discovery` set from `poll.enabled`. A provider-only block
+  creates no source, and an incomplete Jira block keeps its existing use-time
+  error.
+- Because a more-specific `tracker` block replaces the whole inherited block,
+  switching provider in a layer leaves no grants from the replaced provider.
+- An effective configuration that combines `tracker` with an entity
+  connection (including `github`, `gitlab`, or `forgejo`) or any
+  `entity_sources` entry fails validation, even when they are set in
+  different layers. Move the `tracker` settings to provider-named connections
+  and sources in every layer, or remove the entity configuration. Connections
+  of kind `vault` can stay alongside `tracker`, but a non-entity connection
+  must not share the name of the translated provider connection (`jira`,
+  `github`, or `gitlab` for the configured provider). Rename any existing
+  connection that does.
+- Translation adds no agent bindings and does not change event-only
+  behavior.
+- The effective configuration view (`EffectiveYAML`) shows the translated
+  entries under `normalized_tracker`, with the layer that set the effective
+  `tracker` block (`0` is the most specific layer) and the compatibility-only
+  command default.
+
+**Compatibility.** `entity_sources`, entity connection kinds, and
+`agents[].entities` need a Fullsend release that reads managed configuration
+schema 4. `fullsend repos` refuses to render them for a repository whose
+`fullsend_ref` reads an older schema.
+
+### `secrets`
+
+Selects the source of each eligible runner secret. Only these names are
+accepted: `JIRA_TOKEN`, `OTEL_EXPORTER_OTLP_HEADERS`,
+`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, and `FULLSEND_GITHUB_RUNNER_SECRETS`.
+
+- **`connection`** — A `connections` entry, or `native`. If you omit it, the
+  secret uses its forge-native source as before. Referencing an undeclared
+  connection is a validation error.
+- **`vault_secrets`** — Required when the connection has `kind: vault`, and
+  only valid then. A non-empty ordered list of KV v2 API read paths, relative
+  to `/v1/` and including the mount's `/data/` segment.
+
+Fullsend reads the latest version of each path in order and takes the field
+named for the secret (for example `JIRA_TOKEN`) from `data.data`. A missing
+path, a path the Vault policy denies, or a record without a non-empty string
+field moves on to the next path. A Vault authentication, transport, or server
+error fails the run immediately. If no path supplies a value, the run fails.
+Fullsend never falls back to the native value for an explicit Vault selection.
+
+Paths may use `{{forge}}`, `{{repo.host}}`, `{{repo.owner}}`, `{{repo.name}}`,
+`{{repo.full_name}}`, and `{{org}}`. Values come from the CI job's own
+identity (`GITHUB_REPOSITORY` and `GITHUB_SERVER_URL` on GitHub Actions; on
+GitLab CI the pinned job identity the scaffolded job script records,
+`FULLSEND_PINNED_PROJECT_PATH` and `FULLSEND_PINNED_GITLAB_URL`, not the
+overridable `CI_PROJECT_PATH`, `CI_SERVER_HOST`, or
+`CI_PROJECT_ROOT_NAMESPACE` pipeline variables), never from PR-head files or
+event-supplied repository names. A GitLab run without the pinned identity
+fails closed.
+`{{repo.full_name}}` keeps every nested GitLab group. On GitHub, `{{org}}` is
+available only when the repository owner is an organization. On GitLab it is
+the project's top-level namespace, available only when the project belongs to
+a group: Fullsend asks the GitLab Projects API with the job token, and a
+personal-namespace project, or a lookup that fails, leaves it unavailable. Each value is validated (no empty, `.`, or
+`..` component, and no `/`, `\`, or control characters) and path-segment
+encoded. The expanded path must be relative and must not contain a scheme,
+authority, query, fragment, or empty, `.`, or `..` component. An unknown or
+unavailable variable fails the run before Fullsend contacts Vault. The `{{…}}`
+syntax is not shell expansion.
+
+`connections` merge by connection name and `secrets` merge by secret name
+across layers. A more-specific layer replaces the whole entry, including the
+`vault_secrets` list.
+
+**Authorization and trust boundary.** Fullsend does not restrict Vault
+resolution by event type, workflow type, pipeline source, or ref, and the CLI
+does not compare the configuration against a Git revision. The trust boundary
+is in two places:
+
+- Fullsend's supported workflows load `.fullsend` config from the PR base
+  commit for pull request and review events and from the default-branch event
+  commit for issue and comment events, the same trust boundary used by other
+  sensitive config. Connection definitions and secret selections come from
+  that configuration. Callers control their own workflows and checkout
+  choices.
+- The Vault JWT role's bound claims and policy authorize which workflow
+  identities may authenticate and read which paths, just as the token mint does
+  for its own credentials. The role must admit only trusted Fullsend workflows.
+
+The job's OIDC token is sent to the connection's `vault_address`, and
+Vault-side bound claims cannot prevent that, so keep Vault connection settings
+in reviewed base or default-branch configuration and allow-list the Vault
+address in your deployment's egress policy.
+
+**Compatibility.** The top-level `connections` and `secrets` keys need a
+Fullsend CLI that supports them. An older CLI that decodes the managed
+configuration strictly rejects a config that contains either key, so upgrade
+the CLI before adding them. Configs that use neither key are unaffected.
+
+**Forge support.** On GitHub Actions, Fullsend requests the job's OIDC token
+for `vault_audience`, so the job needs `id-token: write`. On GitLab CI, the
+agent job must declare an ID token named `FULLSEND_VAULT_ID_TOKEN` whose `aud`
+is the connection's `vault_audience`. The scaffolded agent job
+(`.gitlab/ci/fullsend-agent.yml`) declares it with the default audience
+`https://fullsend.sh/vault`, so GitLab connections must keep the default
+`vault_audience`. A hand-edited `aud` differs from the shipped job, so
+`repos status` reports it as drift and `repos install` restores the default.
+Fullsend cannot change the audience of a token GitLab has already issued.
+Forgejo and local runs have no supported job OIDC integration, so an explicit
+Vault selection fails there. Secrets that omit
+`connection` or select `native` keep working on every forge.
+
+**Trace correlation.** Every Vault request (login, read, and token revocation)
+carries the run's inbound W3C trace context as `traceparent` and `tracestate`
+headers, taken from `TRACEPARENT` and `TRACESTATE`. Nothing is sent when no
+valid trace context is set. Vault resolution runs before the run's own tracer
+starts, because the OTLP headers it resolves configure that tracer. To match
+Vault requests to the run's trace, configure your Vault audit device to record
+these headers, for example with
+`vault write sys/config/auditing/request-headers/traceparent hmac=false`.
+
+**Consumers.** Resolved OTLP header values are handed to the same consumer as
+their native values: Fullsend's trace exporter. A resolved `JIRA_TOKEN` reaches
+only host-side scripts that declare it in a harness `env.runner` entry.
+Fullsend's own Jira client does not read `JIRA_TOKEN`; it keeps using
+`FULLSEND_JIRA_TOKEN` or the OAuth client credentials. Host-side scripts
+receive resolved values only through a harness `env.runner` declaration. A Vault-resolved `FULLSEND_GITHUB_RUNNER_SECRETS` bundle replaces
+any native bundle and follows the same host-side-only rules. Values are masked
+and registered for log redaction; each OTLP header entry value is registered
+too, and an entry whose value is too short to redact is rejected unless its key
+is a known routing label (`tenant` or `x-scope-orgid`). They are never written to config files or
+placed in the agent sandbox.
+
 ### `artifacts`
 
 Limits what the CI run artifact publishes: the `fullsend-<agent>` artifact on
@@ -1086,7 +1453,7 @@ Under `metadata`:
 - **`content`** — The level for every run. Unset means `all`.
 - **`by_source`** — Levels for runs started from one source. Keys are the
   normalized event's `source.system`, the same value CEL triggers see as
-  `event.source.system`. Today's adapters emit `github`, `gitlab` and `jira`.
+  `event.source.system`. Today's adapters emit `github`, `gitlab`, `forgejo` and `jira`.
   `manual` and `schedule` are reserved source names that no adapter emits
   yet; an entry for them is accepted but matches no run. A later adapter's
   source name works as a key with no schema change: validation rejects

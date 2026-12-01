@@ -41,6 +41,15 @@ func EffectiveYAML(r PerRepoConfigReader) ([]byte, error) {
 	}
 	if t := r.IssueTracking(); t != nil {
 		out["tracker"] = t
+		// The provider-named entries the tracker block translates to, with
+		// the layer that set it. A configuration that does not resolve (for
+		// example tracker mixed with entity_sources) shows only the raw
+		// settings; validation reports the error.
+		if ec, err := ResolveEntityConfig(r, nil); err == nil {
+			if v := ec.normalizedTracker(); v != nil {
+				out["normalized_tracker"] = v
+			}
+		}
 	}
 	if agents := r.AgentEntries(); len(agents) > 0 {
 		rendered, err := effectiveAgents(agents)
@@ -76,6 +85,20 @@ func EffectiveYAML(r PerRepoConfigReader) ([]byte, error) {
 			progress["by_source"] = progressBySource
 		}
 		out["progress"] = progress
+	}
+	// Vault addresses, selected connections and ordered secret paths decide
+	// where runner secrets come from, so a change must show in the view.
+	if conns := r.ConfigConnections(); len(conns) > 0 {
+		out["connections"] = conns
+	}
+	if secrets := r.ConfigSecrets(); len(secrets) > 0 {
+		out["secrets"] = secrets
+	}
+	// Entity sources decide what the Jira poller and entity bindings select;
+	// the view shows the explicit entries (sources translated from tracker
+	// are shown under normalized_tracker).
+	if sources := r.ConfigEntitySources(); len(sources) > 0 {
+		out["entity_sources"] = sources
 	}
 	if tc := r.TraceContext(); tc != nil {
 		out["trace_context"] = tc

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 // Native child accounting for the Codex runtime. A child's tokens never reach
@@ -218,6 +219,7 @@ const codexDroppedNotification = "dropping in-process server notification (queue
 var codexBackfillFailedMarkers = []string{
 	"thread/items/list failed during turn completion",
 	"thread/items/list returned a repeated cursor during turn completion",
+	"thread/items/list returned an incomplete item during turn completion",
 	"thread/read failed while backfilling turn items",
 }
 
@@ -485,6 +487,13 @@ const codexSpawnAdmitFinding = "codex_spawn_guard_admit"
 // codexFindingsLogPath is the adapter's FINDINGS_PATH.
 const codexFindingsLogPath = sandbox.SandboxWorkspace + "/.security/findings.jsonl"
 
+// codexSpawnDenyFinding is the adapter's SPAWN_DENY_FINDING.
+const codexSpawnDenyFinding = "codex_spawn_guard_block"
+
+// codexSpawnDenialsPrinted bounds the denials printed per iteration; the
+// rest are counted in one line.
+const codexSpawnDenialsPrinted = 20
+
 // codexSpawnWithoutAdmission starts the cross-check's error.
 const codexSpawnWithoutAdmission = "codex_spawn_without_admission"
 
@@ -502,7 +511,7 @@ const codexChildRolloutsMarker = "fullsend-rollout-heads"
 // Codex names a rollout rollout-<ts>-<thread id>.jsonl (with _<rollout id>
 // after a revert), creates it, and then writes its session_meta as the first
 // line, carrying parent_thread_id for a child; a root carries none (codex
-// rust-v0.166.0). So a child's file can be empty while that line waits, or
+// rust-v0.170.0). So a child's file can be empty while that line waits, or
 // start for good with a fragment a failed write left (codex closes it with a
 // newline and writes session_meta on the next line). Every field before
 // parent_thread_id is a scalar, so a line cut before its parent cannot end
@@ -718,4 +727,73 @@ func checkCodexSpawnAdmissions(sandboxName, primary string, senders []string, co
 		return fmt.Errorf("%w; the admissions read was cut at %d bytes", err, codexChildUsageMaxBytes)
 	}
 	return err
+}
+
+// The denials report. The hook logs every denied multi-agent call, not only
+// a spawn: a root resume_agent or send_message and a child's wait_agent too.
+// Codex shows the guard's deny reason to the parent
+// only; the stream carries no item for a denied spawn, so without this a
+// selected sub-agent that never ran leaves no trace in the run's own output
+// (#9073). The findings log is agent-writable, so this is visibility, not
+// policy: a planted line only adds a warning, and a truncated log hides
+// denials from it.
+
+// codexSpawnDenialsReadCommand prints the findings log's lines that name a
+// spawn-guard deny, bounded like the admissions read.
+func codexSpawnDenialsReadCommand(findingsLog string) string {
+	return fmt.Sprintf(`command -p grep -a -e %s -- %s 2>/dev/null | command -p head -c %d`,
+		shellQuote(`"`+codexSpawnDenyFinding+`"`), shellQuote(findingsLog), codexChildUsageMaxBytes)
+}
+
+// parseCodexSpawnDenials returns the detail of each line that decodes as a
+// finding named codexSpawnDenyFinding, in log order.
+func parseCodexSpawnDenials(data []byte) []string {
+	var details []string
+	for line := range bytes.Lines(data) {
+		var finding struct {
+			Name   string `json:"name"`
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal(line, &finding) == nil && finding.Name == codexSpawnDenyFinding {
+			details = append(details, finding.Detail)
+		}
+	}
+	return details
+}
+
+// reportCodexSpawnDenials prints, as warnings, the spawn denials the
+// findings log gained since the run's earlier iterations (reported of them
+// were printed already), and returns the log's denial count. The log
+// persists across iterations. A failed read is a warning, and returns
+// reported unchanged. Each warning goes through detailWarning: at the quiet
+// progress level (ADR 0163) a denial prints without its reason, because the
+// reason comes from a file the agent can write.
+func reportCodexSpawnDenials(sandboxName string, printer *ui.Printer, reported int, progressVerbosity string) int {
+	stdout, stderr, exitCode, err := sandbox.Exec(sandboxName, codexSpawnDenialsReadCommand(codexFindingsLogPath), 10*time.Second)
+	if err == nil && exitCode != 0 {
+		err = fmt.Errorf("exited %d: %s", exitCode, strings.TrimSpace(sanitizeOutput(stderr)))
+	}
+	if err != nil {
+		printer.StepWarn(detailWarning("Could not read the spawn guard's denials", redactSummary(sanitizeOutput(err.Error())), progressVerbosity))
+		return reported
+	}
+	// Past the cap every iteration reads the same first bytes, so a later
+	// denial would print nothing; name the cut like the other reads do. The
+	// line carries no agent text, so it prints at every progress level.
+	if len(stdout) >= codexChildUsageMaxBytes {
+		printer.StepWarn(fmt.Sprintf("The spawn guard's denials read was cut at %d bytes; denials past the cut are not reported", codexChildUsageMaxBytes))
+	}
+	denials := parseCodexSpawnDenials([]byte(stdout))
+	if len(denials) <= reported {
+		return len(denials)
+	}
+	fresh := denials[reported:]
+	for i, detail := range fresh {
+		if i == codexSpawnDenialsPrinted {
+			printer.StepWarn(fmt.Sprintf("%d more multi-agent call(s) denied; see %s", len(fresh)-i, codexFindingsLogPath))
+			break
+		}
+		printer.StepWarn(detailWarning("Multi-agent call denied by the runner's spawn guard", redactSummary(sanitizeOutput(detail)), progressVerbosity))
+	}
+	return len(denials)
 }

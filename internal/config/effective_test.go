@@ -107,7 +107,7 @@ func TestEffectiveYAML_InheritsInferenceGateway(t *testing.T) {
 }
 
 func TestEffectiveYAML_ListsJiraAuthorizationProvider(t *testing.T) {
-	overlay, err := ParsePerRepoConfigWriter([]byte("authorization:\n  - provider: jira\n    write:\n      accounts: [acct]\n"))
+	overlay, err := ParsePerRepoConfigWriter([]byte("authorization:\n  - provider: jira\n    write:\n      accounts: [acct]\n    triage:\n      groups_from: TRIAGE_GROUPS\n"))
 	require.NoError(t, err)
 	layered, err := LayerOnBase(overlay, nil)
 	require.NoError(t, err)
@@ -118,6 +118,7 @@ func TestEffectiveYAML_ListsJiraAuthorizationProvider(t *testing.T) {
 	assert.Equal(t, []any{map[string]any{
 		"provider": "jira",
 		"write":    map[string]any{"accounts": []any{"acct"}},
+		"triage":   map[string]any{"groups_from": "TRIAGE_GROUPS"},
 		"labels":   JiraLabelsEditors,
 	}}, got["authorization"])
 }
@@ -142,12 +143,43 @@ func TestEffectiveYAML_JiraPolicyChangesChangeOutput(t *testing.T) {
 		"a set but empty list differs from an unset one")
 }
 
+func TestEffectiveYAML_SecretSourceChangesChangeOutput(t *testing.T) {
+	render := func(doc string) string {
+		overlay, err := ParsePerRepoConfigWriter([]byte(doc))
+		require.NoError(t, err)
+		layered, err := LayerOnBase(overlay, nil)
+		require.NoError(t, err)
+		data, err := EffectiveYAML(layered)
+		require.NoError(t, err)
+		return string(data)
+	}
+	doc := func(addr, path string) string {
+		return "connections:\n  corp:\n    kind: vault\n    vault_address: " + addr + "\n" +
+			"secrets:\n  JIRA_TOKEN:\n    connection: corp\n    vault_secrets:\n      - " + path + "\n"
+	}
+	const addr = "https://vault.example.com"
+	const path = "secret/data/{{repo.host}}/{{repo.full_name}}"
+	got := render(doc(addr, path))
+	assert.Contains(t, got, "connections:")
+	assert.Contains(t, got, addr)
+	assert.Contains(t, got, "secrets:")
+	assert.Contains(t, got, path)
+	assert.NotEqual(t, got, render(doc("https://other.example.com", path)), "a changed Vault address renders differently")
+	assert.NotEqual(t, got, render(doc(addr, "secret/data/other")), "a changed secret path renders differently")
+	assert.NotEqual(t, got, render(""), "removing the sources renders differently")
+	assert.NotContains(t, render(""), "connections:")
+	assert.NotContains(t, render(""), "secrets:")
+}
+
 func TestCloneAuthorizationSlice_DeepCopiesJiraLists(t *testing.T) {
 	in := []AuthorizationProvider{{Provider: AuthProviderJira, Write: &JiraActorList{Groups: []string{"g"}}}}
 	out := cloneAuthorizationSlice(in)
 	out[0].Write.Groups[0] = "changed"
 	assert.Equal(t, "g", in[0].Write.Groups[0])
 	assert.Nil(t, out[0].Triage)
+
+	fromEnv := []AuthorizationProvider{{Provider: AuthProviderJira, Write: &JiraActorList{GroupsFrom: "G", AccountsFrom: "A"}}}
+	assert.Equal(t, &JiraActorList{GroupsFrom: "G", AccountsFrom: "A"}, cloneAuthorizationSlice(fromEnv)[0].Write)
 }
 
 func TestEffectiveYAML_CodeDefaultsAndNil(t *testing.T) {

@@ -446,21 +446,38 @@ When the lock entry is current (the SHA256 of the harness and its `harness:`
 block matches), dependencies are resolved from the local cache without network
 access. If the harness or the block has changed, or a cached artifact is
 missing, `fullsend run` falls back to normal network resolution and prints a
-warning suggesting you re-run `fullsend lock`.
+warning suggesting you re-run `fullsend lock <agent>` — a plain lock re-composes
+the changed entry from the URL index's cached copies, so it needs no `--update`
+(which would re-resolve every un-pinned base file from its source). When a
+cached artifact is missing, the fallback fetches the pinned content and fails if
+it no longer matches the lock; the error names `fullsend lock <agent> --update`
+only as the way to re-pin to what the source now serves, and rerunning without
+`--offline` fetches the pinned content and checks it against the lock.
 
 A current lock entry also pins the files a URL `base:` (or an agent fetched from
 a URL) names by relative path: agent, policy, skills, skill file overrides,
 scripts, plugins and the rest. They resolve to the locked content even when the
 cache has since fetched newer content for the same URL. `fullsend run` prints
 `Pinning N dependencies from lock file` when it applies these pins. If locked
-content is missing from the cache, an `--offline` run fails and asks you to run
-`fullsend lock --update`, and an online run re-fetches it and fails if it no
-longer matches the lock (`fullsend lock --update` re-pins it). A lock entry for
+content is missing from the cache, an `--offline` run fails and its error
+suggests rerunning without `--offline` to fetch the pinned content, naming
+`fullsend lock <agent> --update` (with `--fullsend-dir` when the directory is
+not the default, and `--forge <platform>` when the run composed forge-specific
+files for a child with no `forge:` block) only as the way to re-pin to what the
+source now serves, and an online run re-fetches it and fails if it no longer
+matches the lock (the same command re-pins it). A lock entry for
 an agent fetched from a URL that was written before fullsend recorded these
-files does not pin them; run `fullsend lock --update` to add them. `fullsend run`
-warns when a current lock entry leaves any of these files unpinned.
+files does not pin them; run `fullsend lock <agent> --update` to add them.
+`fullsend run` warns when a current lock entry leaves any of these files
+unpinned.
 
 Use `--update` to force re-resolution even if the lock entry appears current.
+It re-resolves the URLs the lock entry records, and the files the base names
+by relative path, from their sources, so a file that changed upstream is
+recorded even on the cache that wrote the lock (the URL cache index is not
+consulted for `--update`). With `--offline`, `--update` re-pins from the cache
+and does not see upstream changes. A base's own `#sha256=` pin still wins: to move a
+base itself, change the pinned SHA in the harness file.
 A current entry is also not composed, so `fullsend lock` does not check it for
 reserved `env.sandbox` keys; see
 [Reserved `env.sandbox` keys](../../cli/run.md#reserved-envsandbox-keys).
@@ -497,6 +514,25 @@ For GitLab repositories, use `--forge gitlab` instead of `--mint-url`. The agent
 
 Status comment behavior is configured via `status_notifications` in
 `config.yaml`. See [`status_notifications`](../../reference/config-reference.md#status_notifications).
+
+### Preparing before parallel runs
+
+When you start many runs of one agent at once, for example from an evaluation
+harness, run [`fullsend prepare`](../../cli/prepare.md) first. It resolves the
+agent's sandbox image as `fullsend run` does. Then it starts and deletes a test
+sandbox, which makes the gateway pull the image once. It runs no agent and no inference. If the
+environment cannot start a sandbox, for example because the disk is full or
+the registry refuses the pull, it fails once and names the cause:
+
+```bash
+fullsend prepare triage \
+  --fullsend-dir /tmp/fullsend-agents/ \
+  --env-file fullsend-triage.env \
+  --json
+```
+
+Pass the same `--fullsend-dir`, `--forge`, and environment files that the runs
+use, because the image can depend on them.
 
 ## Using an inference gateway (experimental)
 

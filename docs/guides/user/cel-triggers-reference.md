@@ -82,12 +82,12 @@ The `event` variable has the following top-level fields:
 | `event.actor.bot_role` | string or null | Optional provider-resolved canonical bot role such as `review`; absent/null for humans and unrecognized bots |
 | `event.actor.role_verified` | boolean | Optional lookup status. For humans, true means `actor.role` is a trusted forge permission; for bots, true means bot-role lookup completed, including a successful no-match result |
 | `event.actor.is_entity_author` | boolean | True when the actor is the author of the work item, change proposal, or conversation |
-| `event.actor.is_entity_assignee` | boolean | True when the actor is one of the entity's current assignees on GitHub, GitLab or Jira; false when it is unassigned, the actor is not an assignee, or the assignees are unknown. Reviewers are not assignees |
+| `event.actor.is_entity_assignee` | boolean | True when the actor is one of the entity's current assignees on GitHub, GitLab, Forgejo or Jira; false when it is unassigned, the actor is not an assignee, or the assignees are unknown. Reviewers are not assignees |
 | `event.state.issue_type` | object | Optional current Jira issue type: `id` (string), `name` (string), `is_subtask` (boolean). Guard access with `has(event.state.issue_type)` |
 | `event.state.labels` | list | Label names on the entity at event time. On the GitLab and Jira dispatch transports the carried list is bounded to a 1024-byte JSON prefix (entries past the bound dropped, except fullsend's control labels `fullsend-fix` and `fullsend-no-fix`, which are kept) — see the caveat below |
 | `event.state.change_proposal` | object | Present when a change proposal is involved (includes `is_fork`, `head_ref`, `base_ref`) |
 | `event.state.conversation` | object | Required when `entity.kind == "conversation"` (includes `category.name`; optional `category.id` / `slug` / `format`) |
-| `event.source.system` | string | `"github"`, `"gitlab"`, `"jira"`, `"manual"`, or `"schedule"` |
+| `event.source.system` | string | `"github"`, `"gitlab"`, `"forgejo"`, `"jira"`, `"manual"`, or `"schedule"` |
 
 > `actor.bot_role` and `actor.role_verified` are ADR 0107 fields. On GitHub,
 > `fullsend dispatch` sets them for bot actors (with `actor.role: "none"`)
@@ -299,8 +299,8 @@ agent, see
 ### Choosing when review runs
 
 By default, the dispatch workflow decides when the review agent runs: when a
-pull request is opened, pushed to or marked ready, when the
-`ready-for-review` label is added, and on a `/fs-review` comment. To decide it
+same-repository pull request is opened, pushed to, marked ready or labeled
+`ready-for-review`, and on a `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](#writing-cel-triggers) over the event. The review still
 runs in the same `Review` job; the trigger only decides whether that job
@@ -350,6 +350,17 @@ to CEL:
 | `trigger` on the `review` entry | The trigger |
 | A `review` entry with `source:` whose harness sets or inherits `trigger:` | The dispatch workflow, as before |
 
+Neither path routes Dependabot pull request events on `pull_request`; review
+on those pull requests starts from a `/fs-review` comment (see
+[Required upgrade](../getting-started/repo-management.md#required-upgrade-shim-moves-from-pull_request_target-to-pull_request)).
+On GitHub, fork pull request events reach both paths through the managed
+`fullsend-fork-pr.yaml` workflow (see
+[Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)).
+The trigger then sees the pull request event rebuilt from the API: the
+action (`opened`, `synchronize`, `ready_for_review` or `closed`) and, as
+the actor, the pull request author or the closer. Labels on a fork pull
+request never reach a trigger this way.
+
 A harness `trigger:` field never changes when a built-in agent runs, whether
 your own harness writes it, inherits it through `base:`, or the entry's
 `harness:` block sets it. To route review by
@@ -372,7 +383,7 @@ the dispatch workflow's built-in rules:
 | Pull request opened or pushed by a bot without a registered fullsend role | Reviewed | Not reviewed |
 | Pull request pushed by the fix agent | Reviewed | Not reviewed until [#8329](https://github.com/fullsend-ai/fullsend/issues/8329) ships, so the review → fix → re-review loop stops |
 | Who is checked when a pull request is opened, pushed to or marked ready | The pull request author | The user who sent the event |
-| A maintainer's push to an outside contributor's fork pull request | Not reviewed | Reviewed |
+| A push by a user with triage access or higher to an outside contributor's fork pull request | Not reviewed (the pull request author is checked) | The actor is the pull request author, since the fork's event is rebuilt from the API: not reviewed unless the trigger ignores the actor's role |
 
 > [!WARNING]
 > Opt in only after
@@ -413,9 +424,9 @@ the review entry is disabled.
 
 ### Choosing when retro runs
 
-By default, the dispatch workflow starts the retro agent when a pull request
-is closed, merged or not, and on a `/fs-retro` comment on an issue or a pull
-request. To decide it yourself, give the `retro` entry in
+By default, the dispatch workflow starts the retro agent when a
+same-repository pull request is closed, merged or not, and on a `/fs-retro`
+comment on an issue or a pull request (on GitHub a fork pull request also gets it on close, through `fullsend-fork-pr.yaml`). To decide it yourself, give the `retro` entry in
 `.fullsend/config.yaml` a `trigger`. The retro still runs in the same `Retro`
 job; the trigger only decides whether that job starts. What opts a repository
 in, and how to check the decision, work as for review: see
@@ -451,13 +462,15 @@ and a bot's `/fs-retro` comment never starts a retro.
 
 A trigger decides which events start a retro, not who may start one:
 
-- **Closing a pull request:** the closing actor needs write access. If the
+- **Closing a pull request:** applies to same-repository pull requests, and
+  on GitHub to fork pull requests through `fullsend-fork-pr.yaml`. The
+  closing actor needs write access. If the
   permission lookup or CEL routing fails, the close event does not start retro.
   A custom retro harness role cannot lower this write requirement.
   Merge-queue events follow the same rule: the event sender needs write access.
   Other automated senders without write access are denied; a write user can
   run `/fs-retro` afterward. See the
-  [authorization contract](../../normative/authorization/v1/README.md#closed-pull-request-retro-pull_request_targetclosed).
+  [authorization contract](../../normative/authorization/v1/README.md#closed-pull-request-retro-pull_request-and-pull_request_target-closed).
 - **`/fs-retro`:** users with write access or above. A custom retro harness
   role cannot lower this fixed floor, and CEL cannot start retro when the Bash
   route denied the actor.

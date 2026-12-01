@@ -438,6 +438,10 @@ func IsTreeTruncated(err error) bool {
 // entries.
 var ErrDiffListingTruncated = errors.New("pull request file diff listing truncated")
 
+// ErrPaginationLimit indicates that a listing reached its safety page cap
+// before the complete result could be retrieved.
+var ErrPaginationLimit = errors.New("pagination limit reached")
+
 // ErrNoChanges indicates that a change proposal could not be created
 // because there are no differences between the head and base branches.
 var ErrNoChanges = errors.New("no changes between branches")
@@ -606,8 +610,12 @@ type PullRequestInfo struct {
 	HeadRef  string
 	BaseRef  string
 	HeadSHA  string
-	AuthorID string
-	IsFork   bool
+	BaseSHA  string
+	// ChangedFiles is the forge-reported total used to prove that a paginated
+	// file-diff listing is complete. Zero means the forge did not report it.
+	ChangedFiles int
+	AuthorID     string
+	IsFork       bool
 }
 
 // WorkflowRun represents a CI/CD workflow execution.
@@ -720,12 +728,15 @@ type GitHubCollaboratorPermissionDetail struct {
 
 // IssueComment represents a comment on an issue.
 type IssueComment struct {
-	ID        int
-	NodeID    string
-	HTMLURL   string
-	Body      string
-	Author    string
-	CreatedAt string
+	ID      int
+	NodeID  string
+	HTMLURL string
+	Body    string
+	Author  string
+	// AppClientID is populated when the forge identifies the GitHub App that
+	// authored the comment. It is empty for other forges or ordinary users.
+	AppClientID string
+	CreatedAt   string
 }
 
 // Reaction represents an emoji reaction on an issue, pull request,
@@ -744,6 +755,9 @@ type PullRequestReview struct {
 	State       string // "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"
 	Body        string
 	SubmittedAt string
+	// CommitID is the commit the review was submitted against, when the forge
+	// reports it.
+	CommitID string
 }
 
 // ReviewComment represents an inline comment on a specific line of a
@@ -1382,6 +1396,10 @@ type Client interface {
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)
+	// ListIssueComments returns all comments, or an error wrapping
+	// ErrPaginationLimit if the implementation reaches its pagination safety
+	// cap before the listing is complete. Callers that require a complete
+	// listing must fail open on that error.
 	ListIssueComments(ctx context.Context, owner, repo string, number int) ([]IssueComment, error)
 	CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*IssueComment, error)
 	// GetIssueComment fetches a single comment by ID. Returns ErrNotFound if
@@ -1461,6 +1479,10 @@ type Client interface {
 	// GitHub rejects the request if the commit is not the PR's current HEAD.
 	// comments, when non-nil, attaches inline diff comments to the review.
 	CreatePullRequestReview(ctx context.Context, owner, repo string, number int, event, body, commitSHA string, comments []ReviewComment) error
+	// ListPullRequestReviews returns all reviews, or an error wrapping
+	// ErrPaginationLimit if the implementation reaches its pagination safety
+	// cap before the listing is complete. Callers that require a complete
+	// listing must fail open on that error.
 	ListPullRequestReviews(ctx context.Context, owner, repo string, number int) ([]PullRequestReview, error)
 	// ListPullRequestReviewThreads returns review threads, including their
 	// resolution state and comments. It returns ErrNotSupported when the forge
@@ -1862,6 +1884,26 @@ type OrgMembership struct {
 	Role  string // "admin" or "member"
 }
 
+// CommentActor is a comment's current-revision actor and the issue or pull
+// request it is on (#9602). ActorType is the actor's type (Bot, User, …)
+// and ActorLogin its login as the forge spells it (a GitHub Bot without
+// the REST "[bot]" suffix); both are empty for a deleted account.
+type CommentActor struct {
+	OnPullRequest bool
+	EntityNodeID  string
+	ActorType     string
+	ActorLogin    string
+}
+
+// IssueOrPullRequestNode is the GraphQL type ("Issue" or "PullRequest") and
+// node ID of an issue or pull request: the value type the fake records for
+// GetIssueOrPullRequestNodeID lookups. The interface method itself returns the
+// typename and node ID as strings.
+type IssueOrPullRequestNode struct {
+	Typename string
+	NodeID   string
+}
+
 // GitHubExtensions provides GitHub-specific operations that are not
 // part of the cross-forge Client interface. Callers should type-assert
 // to this interface when they need GitHub App installation features.
@@ -1870,6 +1912,28 @@ type GitHubExtensions interface {
 	ListOrgInstallations(ctx context.Context, org string) ([]Installation, error)
 	// GetAppClientID returns the OAuth client ID for the named GitHub App.
 	GetAppClientID(ctx context.Context, slug string) (string, error)
+
+	// GetIssueOrPullRequestNodeID returns the GraphQL type ("Issue" or
+	// "PullRequest") and node ID of issue or pull request number in
+	// owner/repo. The node ID is in GitHub's new global-ID format, which
+	// GitHub documents for github.com — on GitHub Enterprise Server the
+	// ID format follows the server — so on github.com long-lived issues
+	// and pull requests report the same ID from this
+	// lookup as newly created ones. REST honours the header too (observed
+	// on github.com, not documented), so a REST producer can request the
+	// new format by sending it; without the header a REST response on an
+	// older object still returns the legacy format, and webhook payloads,
+	// which cannot carry a request header, are fixed to whatever format
+	// GitHub sends. Which canonical format every producer can emit is not
+	// settled (see the normalized-entity spec,
+	// docs/normative/normalized-entity/v1/README.md).
+	// Returns forge.ErrNotFound when no such issue or pull request exists.
+	GetIssueOrPullRequestNodeID(ctx context.Context, owner, repo string, number int) (typename, nodeID string, err error)
+
+	// GetCommentActor reads a comment's current-revision actor and the
+	// issue or pull request it is on, failing closed when the actor cannot
+	// be attributed. Returns forge.ErrNotFound when no such comment exists.
+	GetCommentActor(ctx context.Context, commentID string) (CommentActor, error)
 
 	// GetCollaboratorPermission returns the effective GitHub base role
 	// (admin, maintain, write, triage, read or none) for username on

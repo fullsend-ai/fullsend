@@ -73,7 +73,29 @@ as recorded; do not include the repository or project path or ID. For example,
 `github`, `github.com`, `work_item`, and `I_kwDOExample53` yield
 `fullsend:entity:v1:github:github.com:work_item:I_kwDOExample53`. GitLab
 record IDs are unique across projects within a kind; Jira issue IDs are
-site-wide; GitHub node IDs are host-wide. Including the system, host, and
+site-wide; GitHub node IDs are host-wide. A GitHub `source_id` producer on
+github.com that needs new-format node IDs sends the
+`X-Github-Next-Global-ID: 1` header on its GraphQL queries, so node IDs
+come back in the new global format on old and new entities alike; sending
+the header is the producer's choice, not a property of querying GraphQL —
+the snapshot's `EntityAdapter` producer does not send it. GitHub's
+migration guide documents the header's GraphQL behaviour for github.com
+only, and on GitHub Enterprise Server the ID format follows the server, so
+a producer must take the entity ID and the comment IDs from the same API.
+GraphQL `node()` accepts either input format, so a legacy-format node ID
+still resolves. REST honours the header too — observed on github.com, not
+documented — so a REST producer can join the new-format convention by
+sending it, and a REST response without it still returns the legacy format
+on older objects; only webhook payloads, which cannot carry a request
+header, are fixed to whatever format GitHub sends. Entity IDs are compared
+as the recorded strings, so a legacy-format ID and a GraphQL-derived ID for
+the same entity do not match, and a comparison that cannot resolve both
+sides to one format must refuse rather than answer. The unsettled gap is
+webhook-sourced IDs — every producer that makes API requests can send the
+header — so an `EntityAdapter`-derived `entity.id`
+is not yet guaranteed to match the new-format ID of a producer that sends
+the header for the same entity; that equivalence is provisional until the
+canonical format is settled. Including the system, host, and
 kind prevents cross-source and cross-kind collisions while preserving identity
 through a repository or Jira project move. A source migrated to a different
 host is a different identity unless a separate migration mapping relates it.
@@ -424,20 +446,34 @@ partial list can prove existence without proving the total count. There is no
 separate `has_current_approval` field: CEL can test the approval list with
 ordinary `exists`, subject to its coverage. A known `approval.gate` is scoped
 to the current proposal revision and applicable target-branch rules. It may
-remain unknown while the lists are known, or vice versa. `not_required` means
-no mandatory approval rule; an optional approval can still be present.
-`satisfied` means the approval requirement is met after the selected harness's
-actor admission. Raw forge approval summaries may support conservative
-`unsatisfied` or `not_required` results, but cannot turn an unauthorized
-approval into a positive CEL signal under Authorization Contract v2. If the
-producer cannot establish the current head, rule state, or relevant actor
-admission, the dependent field or collection coverage remains unknown.
+remain unknown while the lists are known, or vice versa. The gate is the
+forge-native approval-policy result: the forge evaluates its effective review
+requirements for this proposal revision and decides which reviews count.
+`not_required` means no mandatory approval rule applies; an optional approval
+can still be present. `satisfied` means the forge reports the applicable
+approval requirement met; `unsatisfied` means it reports it unmet. The gate is
+independent of the selected harness's `human_min_role`: it is neither a
+fullsend trust verdict nor overall mergeability, and Authorization Contract v2
+keeps it in each harness's CEL view without recomputing it from admitted
+actors. A harness that needs a fullsend role condition tests the admitted
+`current_approvals` or `reviewers`, subject to their coverage. A producer
+never infers `not_required` from a review summary alone; it must establish
+that no mandatory approval rule applies. If the producer cannot establish the
+current head, the applicable rules, or the forge's result, or does not
+recognize a rule that may require approval, the gate remains unknown.
 
 GitHub maps current requests and latest per-user review standing into
 `reviewers`; team requests remain team subjects. It derives
 `current_approvals` from current, nondismissed approving reviews, checking
 revision and policy validity rather than treating every historical approval
-as current. GitLab maps its MR
+as current. It maps the gate from the pull request's review decision and the
+base branch's classic branch protection and active ruleset approval
+requirements, read at the same proposal revision: no approval rule maps to
+`not_required`, and an approval rule maps the review decision to `satisfied`
+or `unsatisfied`. Classic protection whose review settings are unreadable
+with the producer's existing permissions, an unrecognized rule, or a review
+decision that disagrees with the rules leaves the gate unknown. GitLab maps
+its MR
 [`/reviewers`](https://docs.gitlab.com/api/merge_requests/#retrieve-merge-request-reviewers)
 response and
 [`/approvals`](https://docs.gitlab.com/api/merge_request_approvals/#retrieve-approval-state-for-a-merge-request)
@@ -786,7 +822,7 @@ snapshot fetches separate model-facing context.
 | `reactions` | Entity-level issue or pull-request reactions; the current login-only adapter requires immutable actor enrichment |
 | `reviews` | Submitted pull-request reviews; pending reviews are not actions |
 | `reviewers` | Current `reviewRequests` plus latest per-user submitted review standing; a team request is a team subject |
-| `current_approvals`, `change_proposal.approval.gate` | Current valid approving reviews and current review decision plus applicable approval rules; unresolved rule or actor evidence leaves the gate unknown |
+| `current_approvals`, `change_proposal.approval.gate` | Current valid approving reviews; the gate from the current review decision plus applicable classic branch protection and ruleset approval rules, at the same head; unresolved or unrecognized rule evidence leaves the gate unknown |
 | `label_applications` | Most recent attributable `LabeledEvent` for each applied label |
 | `checks` | Current-head check runs, with status, conclusion, times, check-run output and annotations, and optional line views of logs |
 | `checks[].url`, `.run_attempt`, `.trigger_event` | Workflow-run URL, attempt and event only when the check can be source-bound to that run; otherwise null or unknown |

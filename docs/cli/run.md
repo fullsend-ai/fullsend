@@ -33,7 +33,7 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--model` | Override the harness/agent model for this run (alias, model id, or `provider/id` on pi, codex, and opencode — codex takes OpenAI ids and `gateway/<model>` only); also `FULLSEND_MODEL` |
 | `--effort` | Override the harness effort level for this run (`low`…`max`); also `FULLSEND_EFFORT` |
 | `--output-dir` | Base directory for run output (default: `/tmp/fullsend`) |
-| `--target-repo` | Path to the target repository |
+| `--target-repo` | Path to the target repository; see the layout and setting restrictions below |
 | `--fullsend-binary` | Path to a Linux fullsend binary to copy into the sandbox |
 | `--env-file` | Load environment variables from a dotenv file (repeatable) |
 | `--no-post-script` | Skip post-script execution |
@@ -44,11 +44,41 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--max-depth` | Maximum dependency depth for transitive resolution (0 disables) |
 
 `--target-repo` accepts a plain directory or a valid checkout with a real root
-`.git` directory. `.git` files (linked worktrees and submodules), symlinked
-`.git` entries, and bare repositories are unsupported. Fullsend validates the
-target after the pre-script and before upload, and sanitizes and validates the
-returned tree before publication; a plain directory may come back as a plain
-directory or a valid checkout, while a checkout must come back as a checkout.
+`.git` directory. A root `.git` file (for example a linked worktree), a
+symlinked `.git` entry, a bare repository, and a checkout with registered
+worktrees are unsupported; normal submodules inside the checkout are supported
+through their in-tree gitfiles. A plain directory that already contains a
+nested Git checkout is rejected. So is a checkout containing a nested `.git`
+directory of its own (a vendored clone or an unabsorbed embedded repository),
+and any Git-shaped subdirectory — one holding `HEAD` plus `objects` and
+`refs`, such as a committed `testdata/x.git` fixture: absorb the clone as a
+registered submodule, or keep the fixture outside the downloaded target
+tree — a Git-shaped directory the target carries at upload is rejected
+before the run, and a bare-shaped directory the sandbox creates is rejected
+at download; a fixture extracted in the sandbox must be removed before the
+repository is returned. Destinations naming the `ext` transport helper are
+rejected, and so is a shallow submodule initialization inside the sandbox: a
+module store that returns a shallow boundary the host never captured fails
+the download. Fullsend validates the target after the
+pre-script and before upload, and sanitizes and validates the returned tree
+before publication; a plain directory may come back as a plain directory or a
+valid checkout, while a checkout must come back as a checkout. Fullsend
+discards downloaded Git configuration and restores selected settings from the
+host checkout, including identity, remote destinations, submodule activation,
+sparse-checkout settings, and the `http.<url>.sslCAInfo` and `.sslCAPath`
+certificate authority paths CI runners write for private-CA instances.
+Settings outside the restored list, including `filter.lfs.*` and
+`core.sshCommand`, are discarded; an LFS checkout therefore comes back with
+its filters unset. Partial clones are rejected in both their forms, as is a
+relative local submodule destination in the target checkout that does not
+resolve on the host (a relative destination in a module store's own config
+is rejected regardless); re-apply dropped settings such as LFS filters in a
+post-script if a workflow needs them. To migrate a rejected layout, replace a
+linked-worktree
+target with a fresh normal checkout of the same commit — commit or stash its
+local changes first, since `git worktree remove` deletes a worktree rather
+than converting it — use absolute submodule URLs, and replace a bare or
+nested-checkout target with a normal `.git` checkout or a plain directory.
 Reftable ref storage requires Git 2.53 or newer on the host running Fullsend.
 Fullsend rejects a downloaded `.git/packed-refs` larger than 32 MiB and a
 downloaded `.git/shallow` larger than 4 MiB.
@@ -68,6 +98,30 @@ Image:     fullsend-sandbox:latest
 ```
 
 The **Runtime** line shows which runtime was selected and the config source it was read from. When no `config.yaml` exists, the source reads `default (config not found)`.
+
+## Input source
+
+Every run prints one line before the pre-script. It names the input source and the defaults it changed:
+
+```
+input_source: external (harness); dry run default: on; forge write: github-ro; durable host files: none
+```
+
+The value comes from the harness `input_source` field, then the `FULLSEND_INPUT_SOURCE` environment variable (`external` or `maintainer`; empty counts as unset), then `maintainer`. Any other value stops the run before the pre-script and before the sandbox is created.
+
+The line has four parts:
+
+- `(harness)`, `(env)` or `(default)`: where the value came from.
+- `dry run default`: `on` when the run set `FULLSEND_DRY_RUN=1`, `off (FULLSEND_DRY_RUN is set)` when an external run found a non-empty value already set, and `off` otherwise.
+- `forge write`: the names of the attached forge providers, read-only ones included, or `none`.
+- `durable host files`: the `dest` of each attached durable credential, or `none`.
+
+When the input source is `external`:
+
+- **Dry run is the default.** Unless the host process environment or `env.runner` sets `FULLSEND_DRY_RUN` to a non-empty value, the run sets `FULLSEND_DRY_RUN=1` for the pre-script, post-script and validation script. Scripts that honour it print what they would write instead of writing. Set `FULLSEND_DRY_RUN=0` to write for real.
+- **Forge write needs `allow_forge_write: true`.** Without it, the run stops before the pre-script when it attaches a provider that can write to the forge (type `fullsend-github`, `fullsend-gitlab-rw` or `fullsend-gitlab-forge`), or a declared provider with no definition, whose type cannot be checked.
+
+See [Harness Field Reference § `input_source`](../reference/harness-reference.md#field-details).
 
 ## Runtime selection
 
@@ -109,9 +163,11 @@ fullsend run triage --fullsend-dir . --target-repo ../repo \
   --runtime pi --model google-vertex/gemini-2.5-flash --effort medium
 ```
 
-On pi, when the agent's skills ship sub-agent personas, Bootstrap prints the resolved
+On pi, and on Claude Code when the agent's `subagents` block has a live entry, when the agent's
+skills ship sub-agent personas, Bootstrap prints the resolved
 per-persona table just after this block — one line per persona with the model it resolved to
-and which entry decided, plus the blanket `default` used by children that name no persona:
+and which entry decided, plus the `default` line (on pi, also used by children that name no
+persona; on Claude Code it covers only personas that name no model):
 
 ```console
 subagents: challenger → xai-vertex/xai/grok-4.6 (from subagents.challenger)
@@ -137,7 +193,8 @@ cases fail earlier:
   ([pi § Vertex sub-agents under an OpenAI parent](../runtimes/pi.md#vertex-sub-agents-under-an-openai-parent)).
 
 See
-[pi § Per-persona model configuration](../runtimes/pi.md#per-persona-model-configuration).
+[pi § Per-persona model configuration](../runtimes/pi.md#per-persona-model-configuration) and
+[Claude Code § Per-persona models](../runtimes/claude.md#per-persona-models).
 
 ## Live progress
 
@@ -569,6 +626,31 @@ The run stops before setup when:
 
 For the exact errors and fixes, see [Self-Hosted GitLab Instances](../guides/getting-started/configuring-gitlab.md#self-hosted-gitlab-instances). For the credential contract, see [GitLab Role-Credential Contract](../contributing/gitlab-role-credentials.md).
 
+## GitHub servers other than github.com
+
+When `GITHUB_SERVER_URL` names a GitHub server other than github.com, such as GitHub Enterprise Server or a GitHub-compatible API, `fullsend run` points the sandbox's GitHub access at that server. The Actions runner sets `GITHUB_SERVER_URL` for every job, so no configuration is required. On github.com or when the variable is unset, nothing changes.
+
+- **Provider profiles.** Every imported provider profile that issues `GH_TOKEN` also gets an endpoint for the server's host and port. Each one is cloned from one of the profile's `api.github.com` or `github.com` endpoints, keeping its protocol, access and enforcement. GraphQL moves to `/api/graphql`, where GitHub Enterprise Server serves it. The clones leave out the github.com endpoint's `ports` and `allowed_ips`. If `api.github.com` and `github.com` specify different access for the same protocol and path, the clone takes the read-only one. Endpoints the profile already names for the server are not added again, and source files are never modified. As with GitLab, the run stops if an imported provider profile uses YAML merge keys, alias keys, duplicate keys or more than one document.
+- **Sandbox `.env`.** The runner writes `GH_HOST` (the server's host, plus `:port` when it is not 443) and `GH_ENTERPRISE_TOKEN="${GH_TOKEN}"`. On such a host, `gh` reads its token from `GH_ENTERPRISE_TOKEN`, not `GH_TOKEN`. `GH_ENTERPRISE_TOKEN` holds the same OpenShell placeholder as `GH_TOKEN`, so the real token still never enters the sandbox. Both are runner-owned, so `env.sandbox` cannot override them.
+- **OIDC.** The gateway and OpenAI WIF routes also accept the server's own host and port as the Actions token service (`ACTIONS_ID_TOKEN_REQUEST_URL`). An inference gateway reached this way must trust that server's OIDC issuer.
+
+The server URL follows the rule the GitHub API client uses: `https`, no userinfo, path, query or fragment. A URL that breaks this rule leaves the run on github.com. GHE.com (`*.ghe.com`) is not bound: `gh` calls `api.<host>` there and reads `GH_TOKEN`.
+
+## Agent definitions from a Forgejo instance
+
+By default a built-in agent that `config.yaml` does not register with a `source:` (triage, code, review, …) is fetched from `fullsend-ai/agents` on GitHub. A Forgejo installation can instead host these agent definitions in a repository on its own Forgejo instance. Set these environment variables:
+
+| Variable | Meaning |
+|----------|---------|
+| `FULLSEND_FORGEJO_URL` | Base URL of the Forgejo instance. It may include a path prefix. Must use `https`; plain `http` is accepted only for a loopback host such as the local development stack. |
+| `FULLSEND_FORGEJO_AGENTS_REPO` | `owner/repo` of the agent-definition repository on that instance. Default: `fullsend-ai/agents`. |
+| `FULLSEND_FORGEJO_AGENTS_REF` | Full commit SHA (40 or 64 lowercase hex characters) the definitions are pinned to. Branches, tags and abbreviated SHAs are rejected. |
+| `FORGEJO_TOKEN` | Optional API token for the instance. Without it, the repository is read anonymously, which is enough for a public repository. |
+
+Once any of the first three variables is set, built-in agents resolve only from this source. If the configuration is incomplete or invalid, or the file cannot be read, the run fails with an error. It never falls back to GitHub. The harness, its relative companion files (agent prompt, policy, scripts) and its skill and plugin directories are all read at the pinned commit. Forgejo's git data API addresses them by object ID, so a branch named like the commit cannot stand in for it, and every file is checked against its git object ID. Symlinks and submodules are refused, and directories are bounded like git sparse checkout. The token is sent only to the configured instance, and the client does not follow redirects.
+
+Source checks still apply. Files are recorded under Forgejo raw URLs: `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/commit/<sha>/<path>`. These URLs must be admitted by `allowed_remote_resources`. The Forgejo host is not one of the default prefixes, so add `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/` to `config.yaml`. Content is cached by SHA-256 and recorded in the fetch audit log. In offline mode, the pinned URLs resolve from the cache. `fullsend lint`, `fullsend dispatch --route` and the eval measurement manifest lookup use the same source.
+
 ## GitHub Packages credentials
 
 On GitHub Actions, `fullsend run` copies the pre-mint `GH_TOKEN` (the job's workflow token) to
@@ -587,8 +669,10 @@ temporary directory, removed after the pull), so the image can be a private pack
 shipped code and fix workflows grant `packages: read`, so a private image works on code and fix
 harnesses; on other agents a private image is denied and sandbox creation fails. The package must also
 allow Actions access from the repository. If the pull fails, the runner logs a warning and the
-OpenShell gateway attempts its own unauthenticated pull, so public images keep working. For images
-on other registries the runner adds no credentials. See
+OpenShell gateway attempts its own unauthenticated pull, so public images keep working. On GitLab CI
+the runner pulls an image on the instance's container registry (`CI_REGISTRY`) the same way, with the
+job's `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`. For images on other registries the runner adds
+no credentials. See
 [Extending the sandbox image](../guides/user/customizing-agents.md#extending-the-sandbox-image).
 
 Every mint sets `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
@@ -609,6 +693,17 @@ collector headers (`OTEL_EXPORTER_OTLP_HEADERS` and
 `OTEL_EXPORTER_OTLP_*_HEADERS`) from the `fullsend run` process environment. A script
 receives one only when the harness declares it under `env.runner`; see
 [`env.runner`](../reference/harness-reference.md#field-details) in the harness reference.
+The bot-role helper settings `FULLSEND_BOT_ROLE_URL`,
+`FULLSEND_BOT_ROLE_TOKEN` and `FULLSEND_ENTITY_ID` are denied the same way,
+with one difference: `fullsend run` exports them directly to pre- and
+post-scripts when the bot-role helper runs — a run with no mint URL or no
+Actions OIDC environment exports none of the three, and a run with both but
+no resolvable GitHub entity exports the URL and token without
+`FULLSEND_ENTITY_ID` — and harness-supplied `env.runner` values for them
+are dropped, so a script never receives a caller-chosen helper endpoint,
+token or entity
+(see [Resolving a comment's bot role](../guides/user/bring-your-own-agent.md#resolving-a-comments-bot-role)
+and the delivery rules in the [harness field reference](../reference/harness-reference.md#field-details)).
 `FULLSEND_JIRA_EMAIL` is optional: an `env.runner` reference to it does not fail when it is
 unset, and the entry is omitted rather than passed empty. The OAuth client credentials
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are optional the same way, and
@@ -634,7 +729,7 @@ instead, in `env.runner` as well as in `env.sandbox`.
 `fullsend lint` also reports the load-time warning, and
 `fullsend lint --strict` exits non-zero on it. `fullsend lock` prints the
 load-time warning when it composes a harness. A current lock entry is not
-composed; run `fullsend lock --update` to check its keys. `lock` composes
+composed; run `fullsend lock <agent> --update` to check its keys. `lock` composes
 without event context, so a key added by an overlay
 guarded on `event` is reported only by `fullsend run`. The reserved names are
 listed in [Harness Field Reference § Reserved `env.sandbox`
@@ -653,7 +748,11 @@ settings](../reference/harness-reference.md#migrating-proxy-and-certificate-sett
 | `FULLSEND_GITHUB_RUNNER_SECRETS_FILE` | Path to a file holding the object. The composite action writes the `FULLSEND_GITHUB_RUNNER_SECRETS` secret to a mode 0600 file and passes only this path. `fullsend run` deletes the file as soon as it has read it, even when the content is invalid, so for a local run point it at a copy. An empty value means no bundle. |
 | `FULLSEND_GITHUB_RUNNER_SECRETS` | The object inline. Use it for local runs only: in CI the value would stay readable in `/proc/<pid>/environ` for the life of the process. |
 
-Set one or the other; both set is an error. `fullsend run` removes both variables from its environment before it starts any child process. Rules and setup: [harness reference § `env.runner`](../reference/harness-reference.md#field-details).
+Set one or the other; both set is an error. `fullsend run` removes both variables from its environment before it starts any child process.
+
+The bundle, and the standalone `JIRA_TOKEN` and OTLP header secrets, can instead be resolved from Vault when the layered config selects a Vault connection through `connections` and `secrets` ([ADR 0155](../ADRs/0155-configure-vault-backed-runner-secrets.md); see [config reference § `connections`](../reference/config-reference.md#connections)). A Vault-supplied bundle replaces the native one, so `fullsend run` does not require the native bundle to be valid then. An explicit Vault selection fails closed rather than falling back to the native value.
+
+Rules and setup: [harness reference § `env.runner`](../reference/harness-reference.md#field-details).
 
 ## Related
 

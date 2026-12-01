@@ -15,6 +15,10 @@ description: One-line summary       # Human-readable description
 doc: docs/agents/my-agent.md        # Source-repo-only; not resolved at runtime
 trigger: "event.entity.kind == 'work_item'"  # Optional CEL expression over NormalizedEvent (see CEL Triggers Reference)
 
+# ── Input source ──────────────────────────────────────────────
+input_source: external              # Who wrote the text the agent reads: external or maintainer; absent = FULLSEND_INPUT_SOURCE, else maintainer
+# allow_forge_write: true           # Let an external-input run attach a forge-write provider (type fullsend-github, fullsend-gitlab-rw or fullsend-gitlab-forge)
+
 # ── Composition ───────────────────────────────────────────────
 base: harness/common-base.yaml      # Inherit from another harness (local or URL)
 
@@ -149,7 +153,7 @@ security:
 
 Most fields are self-explanatory from the inline comments above. This section expands on fields where additional context helps.
 
-**`image`** — The sandbox container image. On GitHub Actions a private `ghcr.io` package works on code and fix harnesses, whose shipped workflows grant `packages: read`; see [GitHub Packages credentials](../cli/run.md#github-packages-credentials).
+**`image`** — The sandbox container image. On GitHub Actions a private `ghcr.io` package works on code and fix harnesses, whose shipped workflows grant `packages: read`; see [GitHub Packages credentials](../cli/run.md#github-packages-credentials). On GitLab CI, an image on the instance's container registry (`CI_REGISTRY`) is pulled with the job's `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`.
 
 **`readonly_repo`** — When `true`, the runner makes the checkout read-only in the sandbox before the agent starts: it removes write permission (`chmod a-w`) from every file and directory in the checkout except `.git/`. A harness that leaves the field out inherits it from its `base:`, and gets a writable checkout when no base sets it. An explicit `false` keeps the checkout writable, even when the base sets `true`. **Top level only** — a `readonly_repo` key placed under `overlays:`/`forge:` is silently ignored. The step also runs `chown -R sandbox:sandbox` on `.git/`. If the step fails, for example on an image that has no `sandbox` user, the run stops with `read-only repo enforcement failed`. That applies to a harness that inherits `true` as well. To fix it, build the image on the fullsend sandbox image, which has that user (see [Extending the sandbox image](../guides/user/customizing-agents.md#extending-the-sandbox-image)), or set `readonly_repo: false` in the harness to keep a writable checkout.
 
@@ -202,7 +206,7 @@ See [ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md).
 
 **`validation_loop.max_iterations`** — The maximum number of agent runs in one invocation (default 1). An unsuccessful iteration may be retried; an iteration the runner killed at `timeout_minutes` is not retried. See [`fullsend run` § Budget and deadline](../cli/run.md#budget-and-deadline) and [ADR 0105](../ADRs/0105-timed-out-iteration-ends-the-run.md).
 
-**`validation_loop.preflight_check`** — A host-dependency probe run before sandbox creation as a literal `sh -c` command ([ADR 0128](../ADRs/0128-preflight-check-literal-command.md)). It uses the host process's working directory and is not resolved through the resource-fetch pipeline. Prefer a self-contained probe such as `python3 -c "import jsonschema"`; a relative script command works only if its file is present in that host working directory. The probe runs in a minimal allowlisted environment: the host `PATH`, `HOME`, and `TMPDIR` (when set), the runner-forced `FULLSEND_DIR` and `PYTHONDONTWRITEBYTECODE`, and non-credential variables declared under `env.runner`/`runner_env` — nothing else is inherited from the process environment. Credential names (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`, the minted role tokens `PUSH_TOKEN` and `REVIEW_TOKEN`, `FULLSEND_FORGE_TOKEN`, `FULLSEND_FETCH_TOKEN`, `FULLSEND_GITLAB_*` role tokens, `OPENAI_API_KEY`, `GH_WORKFLOW_TOKEN`, and the OIDC/trigger/runner-secret names) are excluded even when declared under `env.runner`. Plain `${VAR}` references are validated and expanded before the command runs: a plain reference to a name outside the allowlisted environment fails the run before any shell executes, naming the variable (never its value) and pointing to the allowlist and the `env.runner` declaration channel. Non-plain brace forms such as `${VAR:-default}` are not validated and silently expand to empty rather than failing the run. On failure or timeout, diagnostics carry only redacted command text and output. When the command contains no `${...}` reference, bare `$VAR` references are left to the shell, where every non-allowlisted name is unset; once a brace reference is present, bare references are also resolved against the preflight environment before the shell runs, and a bare reference to a name outside it expands to empty, matching the shell's unset semantics.
+**`validation_loop.preflight_check`** — A host-dependency probe run before sandbox creation as a literal `sh -c` command ([ADR 0128](../ADRs/0128-preflight-check-literal-command.md)). It uses the host process's working directory and is not resolved through the resource-fetch pipeline. Prefer a self-contained probe such as `python3 -c "import jsonschema"`; a relative script command works only if its file is present in that host working directory. The probe runs in a minimal allowlisted environment: the host `PATH`, `HOME`, and `TMPDIR` (when set), the runner-forced `FULLSEND_DIR` and `PYTHONDONTWRITEBYTECODE`, and non-credential variables declared under `env.runner`/`runner_env` — nothing else is inherited from the process environment. Credential names (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`, the minted role tokens `PUSH_TOKEN` and `REVIEW_TOKEN`, `FULLSEND_FORGE_TOKEN`, `FULLSEND_FETCH_TOKEN`, `FULLSEND_GITLAB_*` role tokens, `OPENAI_API_KEY`, `GH_WORKFLOW_TOKEN`, and the OIDC/trigger/runner-secret names) are excluded even when declared under `env.runner`. The runner-owned bot-role helper names `FULLSEND_BOT_ROLE_URL`, `FULLSEND_BOT_ROLE_TOKEN` and `FULLSEND_ENTITY_ID` are excluded the same way even though they are not all credentials: a harness-declared value for them must not reach a preflight command (see [Bring your own agent](../guides/user/bring-your-own-agent.md#resolving-a-comments-bot-role)). Plain `${VAR}` references are validated and expanded before the command runs: a plain reference to a name outside the allowlisted environment fails the run before any shell executes, naming the variable (never its value) and pointing to the allowlist and the `env.runner` declaration channel. Non-plain brace forms such as `${VAR:-default}` are not validated and silently expand to empty rather than failing the run. On failure or timeout, diagnostics carry only redacted command text and output. When the command contains no `${...}` reference, bare `$VAR` references are left to the shell, where every non-allowlisted name is unset; once a brace reference is present, bare references are also resolved against the preflight environment before the shell runs, and a bare reference to a name outside it expands to empty, matching the shell's unset semantics.
 
 **`env.runner`** — Variables passed to host-side scripts (`pre_script`, `post_script`,
 and `validation_loop.script`), layered over the `fullsend run`
@@ -214,10 +218,22 @@ process environment.) These names are **not** inherited from that environment:
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`;
 - the reserved names `JIRA_TOKEN` and `JIRA_USER_EMAIL`;
 - the OTLP collector headers `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_*_HEADERS`
-  (for example `OTEL_EXPORTER_OTLP_TRACES_HEADERS`).
+  (for example `OTEL_EXPORTER_OTLP_TRACES_HEADERS`);
+- the runner-owned bot-role helper names `FULLSEND_BOT_ROLE_URL`,
+  `FULLSEND_BOT_ROLE_TOKEN` and `FULLSEND_ENTITY_ID`, which only `fullsend run`
+  itself sets, when it starts the helper for a `pre_script`/`post_script` (see
+  [Bring your own agent](../guides/user/bring-your-own-agent.md#resolving-a-comments-bot-role)):
+  an inherited value — an outer run's helper, or a workflow-level environment
+  variable — must not answer lookups for a run whose own helper did not start.
 
-A script receives one only when the harness declares it under `env.runner`, for example
-`FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. A script that reads the `JIRA_*` names gets them
+A script receives the Jira secrets, the reserved Jira names and the OTLP headers only when the
+harness declares them under `env.runner`, for example
+`FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The bot-role helper names are the exception: an
+`env.runner` entry with a literal value for one is dropped, and `fullsend run` injects the names
+itself when it starts the helper, so declaring one delivers nothing. A `${...}` reference to
+`FULLSEND_BOT_ROLE_URL` or `FULLSEND_BOT_ROLE_TOKEN` also fails run validation (and
+`fullsend lint`) instead of resolving, because the pair is denied at every harness expansion
+site. A script that reads the `JIRA_*` names gets them
 mapped from the Jira repository secrets: `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`,
 `JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"`. `fullsend run` itself still reads these names for its
 own Jira client and trace export. Earlier releases passed them to every script. See
@@ -237,6 +253,18 @@ Outside `env.runner`, the Jira repository secrets expand as follows:
 - **Provider credential values:** `${FULLSEND_JIRA_TOKEN}` expands, because credential values
   reach only the provider proxy and never the sandbox. `FULLSEND_JIRA_EMAIL`,
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` expand empty.
+
+The runner-owned bot-role helper names `FULLSEND_BOT_ROLE_URL` and
+`FULLSEND_BOT_ROLE_TOKEN` expand empty at the same sandbox-bound sites
+(`env.sandbox` values, expanded `host_files` content, `FULLSEND_OUTPUT_FILE`),
+in provider values, and in `env.runner` and `runner_env` values: a nested
+`fullsend run` started by a pre- or post-script inherits the outer run's
+helper variables in its process environment, and the alias path — a different
+`env.sandbox` key, staged host-file content, or an `env.runner`/`runner_env`
+entry referencing them — must not carry the outer run's helper credential to
+the inner agent. At the `env.runner` and `runner_env` sites the reference
+fails run validation (and `fullsend lint`) instead of resolving to an empty
+string, the same fail-closed refusal the OIDC credential names get.
 
 For a Jira-sourced run, `fullsend run` sets three connection variables before env expansion,
 replacing any inherited value:
@@ -438,6 +466,92 @@ runtimes.
 
 **`security.fail_mode`** — Determines what happens when a pre-run security scan finds issues or fails to complete. `closed` (default): the run aborts on scan failure or critical findings. `open`: the run continues with a warning. Omitting the `security` block is equivalent to `fail_mode: closed`.
 
+**`input_source`** — Records who wrote the text the agent reads. `external`
+means someone outside the repository's maintainers wrote it, such as the body
+of an issue, a pull request or a comment. `maintainer` means a maintainer
+wrote it. Any other value fails harness validation with
+`input_source "<value>" is not valid (allowed: external, maintainer)`.
+`fullsend run` resolves the value in this order:
+
+1. The harness field, when set.
+2. The `FULLSEND_INPUT_SOURCE` environment variable (`external` or
+   `maintainer`), so a workflow can pass a value it knows. An empty variable
+   counts as unset. Any other value fails the run before the pre-script
+   and before the sandbox is created, even when the harness sets the field.
+3. Otherwise `maintainer`, which keeps the behaviour of a run without the
+   field.
+
+When the value is `external`, `fullsend run` changes two defaults.
+`maintainer` changes nothing.
+
+- **Dry run by default.** When neither the host process environment nor
+  `env.runner` sets `FULLSEND_DRY_RUN` to a non-empty value, `fullsend run`
+  sets `FULLSEND_DRY_RUN=1` for the host-side scripts: the pre-script, the
+  post-script and the validation script. An empty value counts as unset, so
+  a blank workflow input cannot turn the default off. A non-empty value,
+  such as an explicit `FULLSEND_DRY_RUN=0`, is left as is. A post-script
+  generated by `fullsend agent new` treats `FULLSEND_DRY_RUN=1` as a dry run
+  when its own `POST_<AGENT>_DRY_RUN` variable is unset or empty. When the
+  per-agent variable is set and not empty, it wins, even when it is `0`. A hand-written
+  post-script opts in by reading `FULLSEND_DRY_RUN` itself: when it is `1`,
+  print what the script would write and write nothing.
+- **Forge write needs `allow_forge_write: true`.** When the run attaches a
+  provider that can write to the forge, the run fails before the pre-script
+  and before the sandbox is created. These provider types can write:
+
+  | Type | Read-only alternative named in the error |
+  |------|------------------------------------------|
+  | `fullsend-github` | `github-ro` (type `fullsend-github-ro`) |
+  | `fullsend-gitlab-rw` | `gitlab-ro` (type `fullsend-gitlab-ro`) |
+  | `fullsend-gitlab-forge` | none: remove the provider |
+
+  ```
+  Error: input_source is external (harness), but these providers can write to the forge:
+      provider "github" (type fullsend-github): switch to github-ro (type fullsend-github-ro), or set allow_forge_write: true in the harness
+  ```
+
+  A declared provider with no definition (a bare name that resolves to no
+  file under `providers/` and no shipped definition) also fails the run,
+  because its type cannot be checked. Add a definition, or set
+  `allow_forge_write: true`. Other provider types are unaffected.
+
+The `allow_durable` check for `host_files` applies the same way whether
+`input_source` is `external` or `maintainer`.
+
+Every run prints one line before the pre-script that records the result:
+
+```
+input_source: external (harness); dry run default: on; forge write: github-ro; durable host files: none
+```
+
+The parenthesis says where the value came from: `harness`, `env` or
+`default`. `dry run default` is `on` when the run set `FULLSEND_DRY_RUN=1`,
+`off (FULLSEND_DRY_RUN is set)` when an external run found it already set,
+and `off` otherwise. `forge write` lists the names of the attached
+forge providers, read-only ones included, so you can see them all: the
+three write types above plus `fullsend-github-ro`,
+`fullsend-github-public-ro`, `fullsend-github-code`, `fullsend-gitlab-ro`
+and `fullsend-gitlab-code`. Only the write types need
+`allow_forge_write: true`. It shows `none` when no such provider is
+attached. `durable host files` lists the `dest` of each `host_files` entry
+whose source is a durable credential (see `host_files[].allow_durable`), or
+`none`.
+
+**Top level only.** An `input_source` key under `overlays:`/`forge:` is
+silently ignored. A child harness that leaves it out inherits `external`
+from its `base:`. A base that declares `maintainer` is not inherited, so a
+child without the field still reads `FULLSEND_INPUT_SOURCE`.
+
+**`allow_forge_write`** — Lets a run whose input source is `external` attach
+a provider that can write to the forge (see the table above), or a declared
+provider with no definition. Set it only when an agent that reads external
+text must write back to the forge, for example to push a branch or open a
+pull request, or when it needs a provider that has no definition. It has no effect when the
+input source is `maintainer`. **Top level only** (a key under
+`overlays:`/`forge:` is silently ignored), and not inherited from a
+`base:`, so a base cannot grant it to a child: the harness that runs
+declares it.
+
 **`allow_runtime_fetch`** — When `true`, the agent can fetch remote resources (skills, plugins, profiles) at runtime rather than only at harness resolution time. Fetched URLs must still be covered by `allowed_remote_resources`. The subset check runs for URL-referencing harnesses (as before) and whenever the runtime fetch service can start (`allow_runtime_fetch: true`, URL-sourced skill or plugin directories, or a bare, deprecated `allowed_remote_resources` declaration): every `allowed_remote_resources` prefix must be covered by the config-level allowlist — `config.yaml`'s `allowed_remote_resources` plus the built-in default prefixes (the defaults are included when the list is omitted or non-empty; an explicit `allowed_remote_resources: []` stays deny-all and excludes them) — and `fullsend run`, `fullsend lint` and `fullsend lock` fail naming the uncovered entry; without a repository config (`config.yaml` or `config.base.yaml`) they fail closed rather than fall back to the built-in defaults.
 
 **`skills`** — Skill directories to upload. Each entry is a source string (a
@@ -520,8 +634,12 @@ sandbox environment, case-insensitively:
   `FULLSEND_WEBHOOK_SECRET`, the trace-context signing key
   `FULLSEND_TRACE_SIGNING_KEY`, `FULLSEND_INFERENCE_GATEWAY_API_KEY`,
   `FULLSEND_OPENAI_API_KEY`, `OPENAI_API_KEY`, `GH_WORKFLOW_TOKEN`, the
+  bot-role helper's loopback address and bearer token
+  (`FULLSEND_BOT_ROLE_URL`, `FULLSEND_BOT_ROLE_TOKEN`, which go to host-side
+  scripts, never the sandbox), the
   runner-secret bundle and its staging path (`FULLSEND_GITHUB_RUNNER_SECRETS`,
-  `FULLSEND_GITHUB_RUNNER_SECRETS_FILE`), and the GitHub Actions OpenID Connect
+  `FULLSEND_GITHUB_RUNNER_SECRETS_FILE`), the GitLab CI ID token a Vault
+  connection authenticates with (`FULLSEND_VAULT_ID_TOKEN`), and the GitHub Actions OpenID Connect
   (OIDC) request pair `ACTIONS_ID_TOKEN_REQUEST_URL` /
   `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. The runner uses this pair to request a
   token proving the job's identity.
@@ -683,6 +801,8 @@ More-specific entries go last so they override broader defaults.
 | `privilege_levels` | Merged; child keys win. Omitted entirely defaults every stage to `write`. Top-level only — this merge applies only to `base:` composition; an `overlays:`/`forge:` entry is silently ignored |
 | `validation_loop` | Field-level merge; child/overlay non-zero values win, omitted fields inherit |
 | `security` | Child replaces entirely |
+| `input_source` | Child wins if set; inherited when absent only if the base sets `external`. Top-level only — an `input_source` key under `overlays:`/`forge:` is silently ignored |
+| `allow_forge_write` | NOT inherited (the child must declare its own). Top-level only — a key under `overlays:`/`forge:` is silently ignored |
 | `allow_ci_variable_credential` | NOT inherited (child must declare its own). Top-level only — a key under `overlays:`/`forge:` is silently ignored |
 | `allowed_remote_resources`, `allow_runtime_fetch`, `max_runtime_fetches` | NOT inherited (child must declare its own); however, the config-level `allowed_remote_resources` from repository-local configuration acts as a fallback for URL resolution and as the ceiling every harness-level `allowed_remote_resources` is validated against (see `allow_runtime_fetch` above) |
 

@@ -30,6 +30,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/binary"
+	"github.com/fullsend-ai/fullsend/internal/botidentity"
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/envfile"
 	"github.com/fullsend-ai/fullsend/internal/evalmeasure"
@@ -529,13 +530,18 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}
 
-	// Unpack the runner secrets bundle (ADR 0136) before any child process
-	// starts: loadRunnerSecrets deletes the bundle file and removes both
-	// bundle variables from the environment.
-	runnerSecrets, err := loadRunnerSecrets()
-	if err != nil {
-		printer.StepFail("Invalid runner secrets bundle")
-		return err
+	// Take the runner secrets bundle (ADR 0136) out of the environment
+	// before any child process starts: takeRunnerSecretsBundle deletes the
+	// bundle file and removes both bundle variables from the environment.
+	// The native contents are read and validated only once the source is
+	// known, because a Vault connection (ADR 0155) may supply the bundle.
+	nativeBundle := takeRunnerSecretsBundle()
+	// A bundle that could not be removed from the environment or deleted
+	// from disk stays readable by child processes, so fail closed whether
+	// or not Vault supplies the bundle.
+	if nativeBundle.cleanupErr != nil {
+		printer.StepFail("Could not remove the runner secrets bundle")
+		return nativeBundle.cleanupErr
 	}
 
 	absFullsendDir, err := filepath.Abs(fullsendDir)
@@ -571,7 +577,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	orgCfg, err := loadLockConfig(orgConfigPath)
 	if err != nil {
 		printer.StepFail("Failed to load fullsend config")
-		reportConfigLoadFailure(ctx, agentName, absFullsendDir, forgeFlag, eventFile, sOpts, runnerSecrets, err, printer)
+		// Best effort: the native bundle only feeds redaction here.
+		failureSecrets, _ := nativeBundle.parse()
+		reportConfigLoadFailure(ctx, agentName, absFullsendDir, forgeFlag, eventFile, sOpts, failureSecrets, err, printer)
 		return err
 	}
 
@@ -585,6 +593,37 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if err != nil {
 		printer.StepFail("Invalid --forge flag")
 		return err
+	}
+
+	// Resolve runner secrets the trusted config selects from Vault
+	// (ADR 0155) before any consumer reads them. With no Vault selection
+	// this makes no network request and native delivery is unchanged.
+	var secretCfg config.ConfigReader
+	if orgCfg != nil {
+		secretCfg = orgCfg
+	}
+	vaultValues, err := resolveVaultRunnerSecrets(ctx, secretCfg, forgePlatform)
+	if err != nil {
+		printer.StepFail("Failed to resolve Vault-backed runner secrets")
+		return err
+	}
+	// A Vault-supplied bundle replaces the native one, so the native
+	// contents are neither parsed nor required to be valid then.
+	var runnerSecrets map[string]string
+	if _, vaultBundle := vaultValues[forge.SecretGitHubRunnerSecrets]; !vaultBundle {
+		runnerSecrets, err = nativeBundle.parse()
+		if err != nil {
+			printer.StepFail("Invalid runner secrets bundle")
+			return err
+		}
+	}
+	if len(vaultValues) > 0 {
+		runnerSecrets, err = applyVaultRunnerSecrets(vaultValues, runnerSecrets)
+		if err != nil {
+			printer.StepFail("Invalid Vault-backed runner secret")
+			return err
+		}
+		printer.StepDone("Resolved runner secrets from Vault: " + strings.Join(sortedStringKeys(vaultValues), ", "))
 	}
 	// Fallback for absent config; EnsureDefaultAllowedRemoteResources
 	// handles the omitted-field case when a config is present.
@@ -610,19 +649,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// run, before resolveRunProgressVerbosity runs below; that function
 	// still fails closed on its own when it cannot read the file.
 	if eventFile != "" {
-		eventData, readErr := os.ReadFile(eventFile)
-		if readErr != nil {
-			return fmt.Errorf("reading event file %s: %w", eventFile, readErr)
+		ev, evMap, evErr := readRunEventFile(eventFile)
+		if evErr != nil {
+			return evErr
 		}
-		ev, parseErr := normevent.ParseJSON(eventData)
-		if parseErr != nil {
-			return fmt.Errorf("parsing event file %s: %w", eventFile, parseErr)
-		}
-		var mapErr error
-		eventMap, mapErr = ev.ToMap()
-		if mapErr != nil {
-			return fmt.Errorf("converting event to map: %w", mapErr)
-		}
+		eventMap = evMap
 
 		// Extract tracker provenance for status routing (ADR 0093).
 		// When the event originated from Jira, status notifications
@@ -683,115 +714,32 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		return err
 	}
 
-	composeOpts := harness.ComposeOpts{
-		WorkspaceRoot: absFullsendDir,
-		FetchPolicy:   policy,
-		AuditLogPath:  filepath.Join(absFullsendDir, ".fullsend-cache", "fetch-audit.jsonl"),
-		ForgePlatform: forgePlatform,
-		OrgAllowlist:  orgAllowlist,
-		TreeFetcher:   rFlags.treeFetcher,
-		GitToken:      composeGitToken,
-		GitHubURL:     forge.ConfiguredGitHubURL(),
-		Event:         eventMap,
-		Config:        harness.BuildConfigMap(orgCfg),
+	composeOpts := newRunComposeOpts(absFullsendDir, policy, forgePlatform, orgAllowlist, rFlags.treeFetcher, composeGitToken, eventMap, orgCfg)
+	composeOpts.RunnerSecretNames = runnerSecretNameSet(runnerSecrets)
 
-		RunnerSecretNames: runnerSecretNameSet(runnerSecrets),
-	}
+	// Pin-mismatch and offline-miss errors advise this command, which
+	// names the harness and succeeds as written. The harness is not
+	// resolved yet, so the hint cannot carry --forge; it is rebuilt
+	// once the harness path is known.
+	composeOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, "", forgePlatform, true)
 
-	// Resolve agent source: config agents take precedence, then agents repo
-	// fallback. Always create a GitHub client for the agents-repo fallback —
-	// fullsend-ai/agents is public, so unauthenticated requests work when no
-	// GitHub token is available (e.g., on GitLab pipelines). The client
-	// stays on api.github.com unless GITHUB_API_URL is the API of the
-	// GITHUB_SERVER_URL instance; then the fallback resolves and reads the
-	// agents repo there (agentsRepoHostURLPrefix). GITHUB_API_URL alone
-	// never receives the compose token or picks the fallback commit.
-	fallbackForgeClient := newConfiguredHostGitHubClient(composeGitToken)
-	// The configured host serves raw content from itself, so allow it in the
-	// fetch policy too; the default policy names only github.com hosts.
-	composeOpts.FetchPolicy = withAgentsRepoHostAllowed(composeOpts.FetchPolicy, fallbackForgeClient)
-	harnessPath, fetchDeps, err := resolveAgentSource(ctx, absFullsendDir, agentName, fallbackForgeClient, orgCfg, composeOpts, printer)
+	// Resolve the agent source and compose the harness. fullsend prepare
+	// composes through the same function, so the image it warms is the one
+	// this run creates its sandbox from.
+	composed, err := composeRunHarness(ctx, runHarnessInput{
+		agentName:      agentName,
+		fullsendDir:    fullsendDir,
+		absFullsendDir: absFullsendDir,
+		orgConfigPath:  orgConfigPath,
+		orgCfg:         orgCfg,
+		composeOpts:    composeOpts,
+	}, printer)
 	if err != nil {
 		return err
 	}
-
-	printer.StepStart("Loading harness: " + harnessPath)
-
-	// If the agent was fetched from a URL, forward the source URL so
-	// LoadWithBase can resolve relative resources even without a base:
-	// field (ADR-0045 resource resolution for config-registered agents).
-	if len(fetchDeps) > 0 && fetchDeps[0].URL != "" {
-		composeOpts.SourceURL = fetchDeps[0].URL
-		useAgentsRepoHostFetch(&composeOpts, fallbackForgeClient)
-	}
-
-	// If the harness has a URL base and org config failed to load,
-	// load it strictly now so LoadWithBase gets a proper error path
-	// rather than an unhelpful "URL base requires allowed_remote_resources".
-	if orgCfg == nil {
-		if rawH, rawErr := harness.LoadRaw(harnessPath); rawErr == nil && rawH.Base != "" && harness.IsURL(rawH.Base) {
-			var err error
-			orgCfg, err = requireOrgConfig(orgConfigPath, printer)
-			if err != nil {
-				return err
-			}
-			composeOpts.OrgAllowlist = orgCfg.AllowedResources()
-		}
-	}
-
-	// The agent's agents: entry may carry harness: blocks, composed on the
-	// harness as child layers (ADR 0162).
-	if orgCfg != nil {
-		composeOpts.Blocks = config.HarnessBlocksFor(orgCfg.AgentEntries(), agentName)
-		composeOpts.Agent = agentName
-	}
-
-	// A current lock entry pins the relative files of a URL base, so pass
-	// its pins in before composition fetches them (#8979).
-	lockState, err := readRunLock(absFullsendDir, agentName, harnessPath, composeOpts.Blocks)
-	if err != nil {
-		return err
-	}
-	switch {
-	case lockState.loadErr != nil:
-		printer.StepWarn("Could not load lock file: " + lockState.loadErr.Error())
-	case lockState.stale:
-		printer.StepWarn(fmt.Sprintf("Harness has changed since lock file was generated. Run 'fullsend lock %s%s' to update.", agentName, fullsendDirArg(fullsendDir)))
-	case len(lockState.pins) > 0:
-		noun := "dependency"
-		if len(lockState.pins) > 1 {
-			noun = "dependencies"
-		}
-		printer.StepInfo(fmt.Sprintf("Pinning %d %s from lock file", len(lockState.pins), noun))
-	}
-	composeOpts.LockedPins = lockState.pins
-
-	h, baseDeps, err := harness.LoadWithBase(ctx, harnessPath, composeOpts)
-	if err != nil {
-		printer.StepFail("Failed to load harness")
-		return fmt.Errorf("loading harness: %w", err)
-	}
-	// An entry written before these files were locked is still current but
-	// leaves them to the URL index (#8979).
-	if lockState.entry != nil && !lockState.stale {
-		if unpinned := unpinnedDeps(baseDeps, lockState.pins); len(unpinned) > 0 {
-			noun := "dependency"
-			if len(unpinned) > 1 {
-				noun = "dependencies"
-			}
-			// Without --forge, lock reads forge keys from the child only
-			// (#8988), so a child with no forge: block needs the platform
-			// named. A child with forge keys is locked for all of them.
-			forgeArg := ""
-			if composeOpts.ForgePlatform != "" {
-				if rawH, rawErr := harness.LoadRaw(harnessPath); rawErr == nil && len(rawH.Forge) == 0 {
-					forgeArg = " --forge " + composeOpts.ForgePlatform
-				}
-			}
-			printer.StepWarn(fmt.Sprintf("Lock entry for %s does not pin %d %s (%s…); run 'fullsend lock --update%s %s%s' to pin them",
-				agentName, len(unpinned), noun, unpinned[0], forgeArg, agentName, fullsendDirArg(fullsendDir)))
-		}
-	}
+	h, harnessPath, fetchDeps, baseDeps, lockState := composed.h, composed.harnessPath, composed.fetchDeps, composed.baseDeps, composed.lockState
+	orgCfg, composeOpts = composed.orgCfg, composed.composeOpts
+	fallbackForgeClient := composed.fallbackForgeClient
 
 	// Emit the harness-resolved role as a step output so the finalize step
 	// in action.yml can pass it to reconcile-status --role instead of using
@@ -870,7 +818,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 		if entry := lockState.entry; entry != nil && !lockState.stale {
 			printer.StepStart("Using pinned dependencies from lock file")
-			lockResult, lockResolveErr := resolveFromLock(h, entry, absFullsendDir, orgAllowlist, printer)
+			lockResult, lockResolveErr := resolveFromLock(h, entry, composeOpts.LockUpdateCommand, absFullsendDir, orgAllowlist, policy.Offline, printer)
 			if lockResolveErr != nil {
 				printer.StepFail("Lock file resolution failed: " + lockResolveErr.Error())
 				printer.StepWarn("Falling back to normal resolution")
@@ -1431,6 +1379,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// (runner_env + env.runner), not just the declared runner_env entries.
 	h.RunnerEnv = effectiveRunnerEnv
 
+	// Resolve where the agent's input text comes from (#9509). An external
+	// source turns on the FULLSEND_DRY_RUN default for host-side scripts and
+	// needs allow_forge_write for a forge-write provider. Decided here, on
+	// the merged runner env, before any gateway change or the pre-script.
+	inputSourceReport, err := applyInputSource(h, absFullsendDir, result.Providers, os.LookupEnv)
+	if err != nil {
+		printer.StepFail("Input source check failed")
+		return err
+	}
+	printer.StepInfo(inputSourceReport)
+
 	// provider/id is pi's model form; Claude Code takes an alias or an
 	// Anthropic model id. The syntax is accepted for every runtime (ids are
 	// not a closed set), so flag the likely mismatch instead of rejecting it.
@@ -1729,6 +1688,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if err != nil {
 			printer.StepFail("Failed to bind GitLab provider profiles to the forge host")
 			return fmt.Errorf("binding GitLab forge host to provider profiles: %w", err)
+		}
+		defer cleanupBound()
+		result.Profiles = boundProfiles
+	} else if ghHost, ghPort := githubForgeHostPort(os.Getenv); ghHost != "" {
+		// The same for a GitHub server other than github.com: the stock
+		// GitHub profiles' GH_TOKEN placeholder resolves only at
+		// api.github.com and github.com.
+		boundProfiles, cleanupBound, err := bindGitHubForgeHost(result.Profiles, ghHost, ghPort)
+		if err != nil {
+			printer.StepFail("Failed to add the GitHub server to provider profiles")
+			return fmt.Errorf("binding GitHub server to provider profiles: %w", err)
 		}
 		defer cleanupBound()
 		result.Profiles = boundProfiles
@@ -2208,6 +2178,39 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		tracingCleanup(flushCtx)
 	}()
 
+	// 3c. Start the runner-side bot-role helper service (#9602, ADR 0107)
+	// so host-side pre- and post-scripts can resolve the registered role of
+	// a comment's actor on the entity the run handles, for the run's target
+	// repository, through the mint with the runner's own OIDC token. The
+	// helper holds the OIDC credential, the target and the entity; scripts
+	// get only its loopback URL, a bearer token and the entity's canonical
+	// ID (FULLSEND_BOT_ROLE_URL / FULLSEND_BOT_ROLE_TOKEN /
+	// FULLSEND_ENTITY_ID, the same shape as the runtime fetch service's
+	// env), never the ACTIONS_ID_TOKEN_*
+	// variables child scripts are stripped of (#5832). A lookup that
+	// cannot be completed is reported to the script as a failure, kept
+	// apart from a no-match, so callers fail closed. The deferred shutdown
+	// is registered before the post-script's defer, so under LIFO the
+	// post-script still runs with the helper up. The helper starts only
+	// when a lookup could ever be answered (botRoleLookupPossible): a run
+	// with no mint URL or no Actions OIDC environment skips the run-start
+	// entity call and exports no helper env, so its scripts fail closed at
+	// the first ask instead of every such run paying a blocking GraphQL
+	// call nothing can answer.
+	var botRoleEnv botRoleHelperEnv
+	if (h.PreScript != "" || h.PostScript != "") && botRoleLookupPossible(mintURL) {
+		entityID, comments := botRoleCommentLookup(ctx, forgePlatform, sOpts.trackerSource, printer)
+		helperEnv, botRoleShutdown, helperErr := startBotRoleHelperService(
+			&botidentity.MintResolver{MintURL: mintURL, OIDCToken: actionsMintOIDCToken},
+			os.Getenv("REPO_FULL_NAME"), entityID, comments)
+		if helperErr != nil {
+			printer.StepWarn("Bot-role helper service failed to start: " + helperErr.Error())
+		} else {
+			defer botRoleShutdown()
+			botRoleEnv = helperEnv
+		}
+	}
+
 	// 4. Run pre-script on the host (if configured). The pre-script may
 	// request a skip via the pre-script output protocol
 	// (FULLSEND_PRESCRIPT_OUTPUT, issue #4718), in which case the run
@@ -2241,7 +2244,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if remintErr != nil {
 			return fmt.Errorf("agent token minting for pre-script failed: %w", remintErr)
 		}
-		preResult, err = runPreScript(h, runDir, traceparent, printer)
+		preResult, err = runPreScript(h, runDir, traceparent, printer, botRoleEnv.exports()...)
 		for _, stop := range stopOpenAIRefreshers {
 			stop()
 		}
@@ -2306,9 +2309,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// After the pre-script, which may write a host file source.
 	warnDurableCredentialWriteProviders(h, providerProfiles, printer)
 
-	// 4a. Create sandbox. A private ghcr.io harness image is pulled first
-	// with the workflow token; the gateway's own pull is anonymous (#9019).
-	prePullGHCRImage(ctx, h.Image, printer)
+	// 4a. Create sandbox. A private harness image (ghcr.io on GitHub
+	// Actions, CI_REGISTRY on GitLab CI) is pulled first with the job's
+	// registry credential; the gateway's own pull is anonymous (#9019).
+	prePullSandboxImage(ctx, h.Image, printer)
 
 	createStart := time.Now()
 	printer.StepStart("Creating sandbox: " + sandboxName)
@@ -2469,7 +2473,8 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			defer remintCleanup()
 			postCmd := exec.Command(h.PostScript)
 			postCmd.Dir = runDir
-			postCmd.Env = withPersonasFile(postScriptEnv(h, traceparent), runDir)
+			postEnv := append(postScriptEnv(h, traceparent), botRoleEnv.exports()...)
+			postCmd.Env = withPersonasFile(postEnv, runDir)
 			// Override REPO_DIR from childScriptEnv: the harness value points to a fixed
 			// location, but sandbox output is now extracted to a temp dir. exec uses
 			// last-value-wins so this append takes precedence. TODO(fullsend-ai/agents#191):
@@ -2723,7 +2728,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// (which may unshallow the checkout) and immediately before the only
 	// upload. Every later download and validation iteration is reconciled
 	// to it.
-	hostRepositorySnapshot, err := captureRepositorySnapshot(hostRepositoryDir)
+	hostRepositorySnapshot, err := sandbox.CaptureRepositorySnapshot(hostRepositoryDir, uploadExcludes...)
 	if err != nil {
 		printer.StepFail("Failed to copy project code")
 		return fmt.Errorf("validating target repository before upload: %w", err)
@@ -3256,8 +3261,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			}
 		}
 
-		// 9d. Extract target repo back to host. SafeDownload removes dangerous
-		// symlinks (absolute or repo-escaping) and .git/hooks/ to prevent sandbox escape.
+		// 9d. Extract target repo back to host. SafeDownload sanitizes the
+		// downloaded tree: dangerous symlinks, Git hooks and per-worktree
+		// config, and ancestry overrides are removed, and the Git
+		// configuration is rebuilt from the trusted host snapshot.
 		//
 		// SafeDownload is a security boundary: it combines Download with
 		// sanitizeDownload, which strips dangerous symlinks. If either step
@@ -3689,6 +3696,10 @@ var oidcDenyKeys = map[string]bool{
 	// same way: no harness expansion may copy it, and pre/post scripts
 	// never see it.
 	gatewayAPIKeyEnv: true,
+	// The GitLab job ID token a Vault connection authenticates with
+	// (ADR 0155). It is a bearer credential for Vault login; only the
+	// runner's Vault resolution reads it.
+	vaultIDTokenEnv: true,
 	// The GitLab webhook fast-path credentials `fullsend repos install`
 	// provisions as protected, wildcard-scoped CI/CD variables. The trigger
 	// tokens are bearer credentials that start protected-branch pipelines;
@@ -3731,12 +3742,16 @@ var providerOnlyKeys = map[string]bool{
 
 // inheritedScriptDenyKeys are named workflow secrets that host-side scripts
 // (pre/post, preflight, validation) must not inherit from the `fullsend run`
-// process environment (#8154). Unlike oidcDenyKeys they stay expandable at
-// harness ${VAR} sites, so a harness that declares one in env.runner (e.g.
-// `JIRA_TOKEN: "${JIRA_TOKEN}"`) still passes it to its scripts; one that
-// does not declare it no longer receives it. The parent process keeps them
-// for its own Jira client and trace exporter. The OTLP *_HEADERS variants
-// are matched by isInheritedScriptDenyKey.
+// process environment (#8154). Unlike oidcDenyKeys the Jira and OTLP names
+// stay expandable at harness ${VAR} sites, so a harness that declares one in
+// env.runner (e.g. `JIRA_TOKEN: "${JIRA_TOKEN}"`) still passes it to its
+// scripts; one that does not declare it no longer receives it. The parent
+// process keeps them for its own Jira client and trace exporter. The OTLP
+// *_HEADERS variants are matched by isInheritedScriptDenyKey. The bot-role
+// helper names below are the exception: a runnerEnv entry for one of them is
+// dropped in childScriptEnv (isBotRoleHelperEnvKey), pinned like the GitLab
+// role-routing keys, so env.runner cannot supply them; the run's own export,
+// appended after childScriptEnv, is the only source (#9602).
 //
 // FULLSEND_JIRA_TOKEN, FULLSEND_JIRA_EMAIL, FULLSEND_JIRA_CLIENT_ID and
 // FULLSEND_JIRA_CLIENT_SECRET are the Jira repository secrets the composite
@@ -3751,6 +3766,14 @@ var inheritedScriptDenyKeys = map[string]bool{
 	jira.EmailEnvVar:        true,
 	jira.ClientIDEnvVar:     true,
 	jira.ClientSecretEnvVar: true,
+	// The bot-role helper's address, credential and entity ID are
+	// runner-owned too (#9602): an inherited value (an outer run's helper,
+	// or a workflow-level env) must not answer lookups, or name the entity,
+	// for a run whose own helper failed to start. The run's own export is
+	// appended after childScriptEnv, so a running helper still wins.
+	botRoleHelperURLEnvKey:   true,
+	botRoleHelperTokenEnvKey: true,
+	botRoleEntityIDEnvKey:    true,
 }
 
 // optionalHarnessEnvKeys are host variables a harness ${VAR} reference may
@@ -3825,7 +3848,18 @@ func inheritedScriptEnv() []string {
 // env.sandbox, host_files, validation_loop.schema) and stripped from
 // pre/post/validation child environments.
 func harnessExpansionDenied(key string) bool {
-	return oidcDenyKeys[key] || providerOnlyKeys[key]
+	return oidcDenyKeys[key] || providerOnlyKeys[key] || isBotRoleHelperSecretKey(key)
+}
+
+// isBotRoleHelperSecretKey reports whether key is the bot-role helper's
+// runner-owned address or credential (#9602). The pair is refused at every
+// harness-controlled expansion site, not only the sandbox-bound ones: a
+// pre- or post-script that starts a nested `fullsend run` leaves the outer
+// helper URL and token in the nested process's environment, and without
+// this refusal the nested harness could copy the outer token into its own
+// env.runner or runner_env entry under a different name.
+func isBotRoleHelperSecretKey(key string) bool {
+	return key == botRoleHelperURLEnvKey || key == botRoleHelperTokenEnvKey
 }
 
 // harnessEnvExpand is the expander used for harness YAML ${VAR} sites.
@@ -3839,14 +3873,35 @@ func harnessEnvExpand(key string) string {
 // sandboxDeniedKeys are host-only credentials that env.runner may declare
 // but no sandbox-bound site (env.sandbox values, expanded host_files content)
 // may expand: the Jira repository secrets the
-// composite action passes to the fullsend run step (#9079). They stay out of
+// composite action passes to the fullsend run step (#9079), and the
+// bot-role helper's runner-owned pair (#9602). The Jira secrets stay out of
 // harnessExpansionDenied because that map also gates env.runner, where a
-// harness declares them on purpose.
+// harness declares them on purpose; the bot-role pair is denied there too
+// (isBotRoleHelperSecretKey), so a nested run's env.runner entry cannot
+// copy an outer helper token under a different name.
+//
+// The standalone runner secrets that ADR 0155 lets a Vault connection
+// supply (JIRA_TOKEN and the OTLP header variables) are listed too, so a
+// fetched value never reaches the sandbox through a ${VAR} reference.
 var sandboxDeniedKeys = map[string]bool{
-	jira.TokenEnvVar:        true,
-	jira.EmailEnvVar:        true,
-	jira.ClientIDEnvVar:     true,
-	jira.ClientSecretEnvVar: true,
+	jira.TokenEnvVar:                    true,
+	jira.EmailEnvVar:                    true,
+	jira.ClientIDEnvVar:                 true,
+	jira.ClientSecretEnvVar:             true,
+	"JIRA_TOKEN":                        true,
+	"OTEL_EXPORTER_OTLP_HEADERS":        true,
+	"OTEL_EXPORTER_OTLP_TRACES_HEADERS": true,
+	// The bot-role helper's address and credential are runner-owned and
+	// host-side only (#9602): reservedSandboxKeys blocks the literal
+	// env.sandbox names, and these entries close the alias path — a ${VAR}
+	// reference in a sandbox-bound value (an env.sandbox entry under
+	// another key, expanded host_files content, FULLSEND_OUTPUT_FILE)
+	// expands empty, so a nested run cannot leak the outer run's inherited
+	// helper token to its agent. The runner-side export to pre- and
+	// post-scripts (botRoleHelperEnv.exports through childScriptEnv) never
+	// goes through ${VAR} expansion and is unaffected.
+	botRoleHelperURLEnvKey:   true,
+	botRoleHelperTokenEnvKey: true,
 }
 
 // providerCredentialJiraKeys are the sandboxDeniedKeys that provider
@@ -3904,15 +3959,20 @@ func harnessEnvLookup(key string) (string, bool) {
 // Entries are matched case-insensitively; every name in the map is uppercase.
 // NOTE: keep in sync with bootstrapEnv exports below for FULLSEND_* keys.
 var reservedSandboxKeys = map[string]bool{
-	"PATH":                        true,
-	"HOME":                        true,
-	"SHELL":                       true,
-	"LD_PRELOAD":                  true,
-	"LD_LIBRARY_PATH":             true,
-	"BASH_ENV":                    true,
-	"ENV":                         true,
-	"FULLSEND_FETCH_URL":          true,
-	"FULLSEND_FETCH_TOKEN":        true,
+	"PATH":                 true,
+	"HOME":                 true,
+	"SHELL":                true,
+	"LD_PRELOAD":           true,
+	"LD_LIBRARY_PATH":      true,
+	"BASH_ENV":             true,
+	"ENV":                  true,
+	"FULLSEND_FETCH_URL":   true,
+	"FULLSEND_FETCH_TOKEN": true,
+	// The bot-role helper's address and credential are runner-owned and
+	// host-side only (#9602): the sandbox never receives a genuine value,
+	// so an env.sandbox entry can only impersonate the helper.
+	botRoleHelperURLEnvKey:        true,
+	botRoleHelperTokenEnvKey:      true,
 	"FULLSEND_OUTPUT_DIR":         true,
 	"FULLSEND_OUTPUT_SCHEMA":      true,
 	"FULLSEND_OUTPUT_FILE":        true,
@@ -3941,7 +4001,7 @@ func init() {
 	for k := range oidcDenyKeys {
 		reservedSandboxKeys[k] = true
 	}
-	// The Jira repository secrets are host-script-only (#9079): provider
+	// The sandboxDeniedKeys are host-script-only (#9079, #9602): provider
 	// definitions may not expand them in config values (argv) or credential
 	// values, the same as the sandbox-bound harness sites above. The one
 	// exception is FULLSEND_JIRA_TOKEN in provider credential values: they
@@ -4159,6 +4219,11 @@ func harnessEnvLines(h *harness.Harness) []string {
 	// The runner's PATH goes back in front after every harness-controlled
 	// entry, the same ordering rule as iteration.env below.
 	lines = append(lines, runnerPathRestoreLine())
+
+	// On a GitHub server other than github.com, gh needs GH_HOST and reads
+	// its token from GH_ENTERPRISE_TOKEN. Runner-owned, after the harness
+	// entries, so env.sandbox cannot point gh at another host.
+	lines = append(lines, githubForgeSandboxEnvLines(os.Getenv)...)
 
 	// Runner-owned budget, deadline, and TRACEPARENT come after every
 	// harness-controlled entry so none of them can shadow the values (#7042).
@@ -6120,7 +6185,10 @@ func otherGCPCredentialMounted(h *harness.Harness) bool {
 //
 // A malformed output file on exit 0 is a hard failure so a mistyped skip
 // cannot silently proceed.
-func runPreScript(h *harness.Harness, runDir, traceparent string, printer *ui.Printer) (prescript.Result, error) {
+//
+// extraEnv is appended to the script's environment after the runner env;
+// the run passes the bot-role helper's exports here (#9602).
+func runPreScript(h *harness.Harness, runDir, traceparent string, printer *ui.Printer, extraEnv ...string) (prescript.Result, error) {
 	preStart := time.Now()
 	printer.StepStart("Running pre-script: " + h.PreScript)
 	outPath, cleanup, err := prescript.Prepare(runDir)
@@ -6130,7 +6198,9 @@ func runPreScript(h *harness.Harness, runDir, traceparent string, printer *ui.Pr
 	}
 	defer cleanup()
 	preCmd := exec.Command(h.PreScript)
-	preCmd.Env = withPersonasFile(append(childScriptEnv(h.RunnerEnv, traceparent), prescript.EnvVar+"="+outPath), runDir)
+	scriptEnv := append(childScriptEnv(h.RunnerEnv, traceparent), prescript.EnvVar+"="+outPath)
+	scriptEnv = append(scriptEnv, extraEnv...)
+	preCmd.Env = withPersonasFile(scriptEnv, runDir)
 
 	// Tee stdout and stderr so skip-reason fallback (exit 78) and
 	// hard-failure diagnostics can recover the script's own message
@@ -6310,6 +6380,9 @@ func stripControlChars(s string) string {
 // OTEL_EXPORTER_OTLP_*HEADERS) are dropped from the
 // inherited process environment only; a runnerEnv entry for one of them is
 // kept, so a harness that declares it in env.runner still gets it (#8154).
+// The bot-role helper names (isBotRoleHelperEnvKey) are dropped from
+// runnerEnv too, like the GitLab role-routing keys below: env.runner cannot
+// supply them, and the run's own export is appended after this (#9602).
 //
 // GitLab role-routing vars (isPinnedGitLabRoleRoutingKey) are pinned to the
 // process environment: a runnerEnv entry for one of those keys is dropped
@@ -6323,7 +6396,7 @@ func stripControlChars(s string) string {
 func childScriptEnv(runnerEnv map[string]string, traceparent string) []string {
 	merged := inheritedScriptEnv()
 	for _, e := range envToList(runnerEnv) {
-		if i := strings.IndexByte(e, '='); i > 0 && isPinnedGitLabRoleRoutingKey(e[:i]) {
+		if i := strings.IndexByte(e, '='); i > 0 && (isPinnedGitLabRoleRoutingKey(e[:i]) || isBotRoleHelperEnvKey(e[:i])) {
 			continue
 		}
 		merged = append(merged, e)
@@ -6390,6 +6463,64 @@ func isPinnedGitLabRoleRoutingKey(key string) bool {
 	return strings.HasPrefix(key, gitlabRoleRoutingKeyPrefix)
 }
 
+// botRoleLookupPossible reports whether a bot-role lookup could ever be
+// answered in this run: the resolver needs a mint URL and the Actions OIDC
+// request environment its credential comes from. Without either, the
+// helper would refuse every lookup, so the run-start entity call is not
+// made and no helper env reaches a script — it fails closed at the first
+// ask instead of every pre-/post-script run paying a blocking GraphQL call
+// on the critical path before its script (#9602).
+func botRoleLookupPossible(mintURL string) bool {
+	return mintURL != "" && hasActionsOIDCEnv(os.Getenv)
+}
+
+// botRoleCommentLookup returns the canonical entity ID of the GitHub issue
+// or pull request the run handles and the comment lookup the bot-role
+// helper answers through (#9602). Only a GitHub run handling a GitHub issue
+// or pull request (REPO_FULL_NAME with ISSUE_NUMBER or PR_NUMBER) has one:
+// GitLab, Jira-tracked runs and a run whose entity cannot be resolved get
+// none, and the helper then refuses every lookup so a caller fails closed.
+// The entity call runs under botRoleEntityTimeout, tighter than the
+// helper's own per-request lookups: it sits on the critical path before a
+// pre-script, so a slow GitHub API delays the run by at most that much and
+// the run continues without the helper.
+func botRoleCommentLookup(ctx context.Context, forgePlatform, trackerSource string, printer *ui.Printer) (string, commentActorLookup) {
+	if forgePlatform != repos.ForgeGitHub || trackerSource == "jira" {
+		return "", nil
+	}
+	number := strings.TrimSpace(os.Getenv("ISSUE_NUMBER"))
+	if number == "" {
+		number = strings.TrimSpace(os.Getenv("PR_NUMBER"))
+	}
+	repo := strings.TrimSpace(os.Getenv("REPO_FULL_NAME"))
+	if repo == "" || number == "" {
+		return "", nil
+	}
+	g := newGitHubCommentActors()
+	lookupCtx, cancel := context.WithTimeout(ctx, botRoleEntityTimeout)
+	defer cancel()
+	entityID, err := g.EntityID(lookupCtx, repo, number)
+	if err != nil {
+		printer.StepWarn("Bot-role helper: could not resolve the run's entity, so it will refuse lookups: " + err.Error())
+		return "", nil
+	}
+	return entityID, g
+}
+
+// isBotRoleHelperEnvKey reports whether key is one of the bot-role helper
+// address, credential and entity vars the runner owns (#9602). A harness
+// runner_env/env.runner entry for one of them is dropped everywhere
+// RunnerEnv reaches a script (childScriptEnv, validationEnv, preflight):
+// the helper's own export, appended by runAgent, must be the only source
+// of the helper address a script can see, so a harness-supplied value
+// cannot impersonate the helper — least of all on the path where the
+// helper failed to start and no genuine export follows. Same
+// last-value-wins reasoning as the GitLab role-routing pin above
+// (#7499).
+func isBotRoleHelperEnvKey(key string) bool {
+	return key == botRoleHelperURLEnvKey || key == botRoleHelperTokenEnvKey || key == botRoleEntityIDEnvKey
+}
+
 // postScriptEnv builds the environment for post-script execution.
 // It starts with childScriptEnv and conditionally appends
 // FULLSEND_OUTPUT_SCHEMA when the harness specifies a validation loop schema.
@@ -6424,7 +6555,16 @@ func validationScriptEnv(h *harness.Harness, hostRepoDir, runDir string) []strin
 // when the harness specifies a validation_loop.schema — FULLSEND_OUTPUT_SCHEMA
 // pointing to the host-side cached schema path.
 func validationEnv(h *harness.Harness, hostRepoDir, runDir string) []string {
-	env := append(envToList(h.RunnerEnv),
+	env := make([]string, 0, len(h.RunnerEnv)+2)
+	for _, e := range envToList(h.RunnerEnv) {
+		// The bot-role helper vars are runner-owned (#9602): a harness
+		// entry for one of them must not reach a validation script.
+		if i := strings.IndexByte(e, '='); i > 0 && isBotRoleHelperEnvKey(e[:i]) {
+			continue
+		}
+		env = append(env, e)
+	}
+	env = append(env,
 		fmt.Sprintf("TARGET_REPO_DIR=%s", hostRepoDir),
 		fmt.Sprintf("FULLSEND_RUN_DIR=%s", runDir),
 	)
@@ -8195,8 +8335,8 @@ func validateRepoNames(repos []string) error {
 // and any fetch dependencies from URL-based agent resolution.
 func resolveAgentSource(ctx context.Context, fullsendDir, agentName string, forgeClient forge.Client, orgCfg config.ConfigReader, composeOpts harness.ComposeOpts, printer *ui.Printer) (string, []harness.Dependency, error) {
 	if orgCfg == nil || len(orgCfg.AgentEntries()) == 0 {
-		if path, deps, ok := tryAgentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); ok {
-			return path, deps, nil
+		if path, deps, ok, err := agentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); err != nil || ok {
+			return path, deps, wrapAgentsRepoFallbackErr(agentName, err)
 		}
 		return "", nil, fmt.Errorf("resolving agent %q: no config and agents-repo fallback unavailable", agentName)
 	}
@@ -8216,8 +8356,8 @@ func resolveAgentSource(ctx context.Context, fullsendDir, agentName string, forg
 
 	entry := findConfigAgentEntry(orgCfg.AgentEntries(), agentName)
 	if entry == nil {
-		if path, deps, ok := tryAgentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); ok {
-			return path, deps, nil
+		if path, deps, ok, err := agentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); err != nil || ok {
+			return path, deps, wrapAgentsRepoFallbackErr(agentName, err)
 		}
 		return "", nil, fmt.Errorf("resolving agent %q: not in config and agents-repo fallback unavailable", agentName)
 	}
@@ -8225,8 +8365,8 @@ func resolveAgentSource(ctx context.Context, fullsendDir, agentName string, forg
 		// An override-only entry tunes a built-in agent (any setting
 		// HasSettings counts) but registers no harness: the built-in still
 		// comes from the agents repo, exactly as if the entry were absent.
-		if path, deps, ok := tryAgentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); ok {
-			return path, deps, nil
+		if path, deps, ok, err := agentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); err != nil || ok {
+			return path, deps, wrapAgentsRepoFallbackErr(agentName, err)
 		}
 		return "", nil, fmt.Errorf("resolving agent %q: config entry has no source (it only tunes the built-in agent) and agents-repo fallback unavailable", agentName)
 	}
@@ -8247,6 +8387,15 @@ func resolveAgentSource(ctx context.Context, fullsendDir, agentName string, forg
 	}
 	printer.StepDone(fmt.Sprintf("Agent %s resolved from config (local path)", agentName))
 	return resolved.Path, nil, nil
+}
+
+// wrapAgentsRepoFallbackErr names agentName in an agentsRepoFallback error,
+// and returns nil for a nil error.
+func wrapAgentsRepoFallbackErr(agentName string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("resolving agent %q: %w", agentName, err)
 }
 
 func findConfigAgentEntry(agents []config.AgentEntry, name string) *config.AgentEntry {
@@ -8300,6 +8449,13 @@ func tryAgentsRepoMeasurementManifest(ctx context.Context, agentName string, for
 	normalizedName := strings.ToLower(agentName)
 	if !defaultAgentsRepoKnownAgents[normalizedName] {
 		return "", false
+	}
+	// A configured Forgejo source replaces fullsend-ai/agents on GitHub.
+	if src, err := forgejoAgentsSourceFn(); err != nil {
+		printer.StepWarn(fmt.Sprintf("Forgejo agent definitions: %v", err))
+		return "", false
+	} else if src != nil {
+		return forgejoMeasurementManifest(ctx, src, agentName, composeOpts, printer)
 	}
 	path, _, ok := fetchPinnedAgentsRepoFile(ctx, "eval/measurements/"+normalizedName+".yaml", forgeClient, composeOpts, printer, "eval measurement manifest for "+agentName)
 	return path, ok
@@ -8496,6 +8652,9 @@ func readAgentsRepoFileAtRef(ctx context.Context, forgeClient forge.Client, relP
 // host through that host (see agentsRepoHostFileFetcher and
 // agentsRepoHostTreeFetcher). It leaves opts unchanged otherwise.
 func useAgentsRepoHostFetch(opts *harness.ComposeOpts, forgeClient forge.Client) {
+	if useConfiguredForgejoAgentsRepoFetch(opts) {
+		return
+	}
 	hostPrefix := agentsRepoHostURLPrefix(forgeClient)
 	if hostPrefix != "" && strings.HasPrefix(opts.SourceURL, hostPrefix) {
 		opts.FetchFile = agentsRepoHostFileFetcher(forgeClient, hostPrefix, opts.FetchPolicy)
@@ -9122,45 +9281,6 @@ func forceRemoveAll(path string) error {
 		return nil
 	})
 	return os.RemoveAll(path)
-}
-
-// captureRepositorySnapshot validates and captures the trusted shallow state
-// after the pre-script and before the only upload, so every later download is
-// reconciled to it. A plain input returns a zero snapshot without Git
-// discovery, so a parent checkout is never captured. A materialized checkout
-// records IsCheckout so the downloaded root must remain a checkout.
-func captureRepositorySnapshot(repoDir string) (sandbox.RepositorySnapshot, error) {
-	plain, err := sandbox.ValidateRepositoryRoot(repoDir)
-	if err != nil {
-		return sandbox.RepositorySnapshot{}, fmt.Errorf("validating target repository: %w", err)
-	}
-	if plain {
-		return sandbox.RepositorySnapshot{}, nil
-	}
-	snapshot := sandbox.RepositorySnapshot{IsCheckout: true}
-
-	// Validation proved .git is a real directory that resolves as itself, so
-	// the boundary lives directly there. Resolving it with a Git query would
-	// honor inherited selectors such as GIT_DIR or GIT_COMMON_DIR and could
-	// capture another repository's boundary.
-	shallowPath := filepath.Join(repoDir, ".git", "shallow")
-
-	info, err := os.Stat(shallowPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return snapshot, nil
-	}
-	if err != nil {
-		return sandbox.RepositorySnapshot{}, fmt.Errorf("inspecting git shallow metadata: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return sandbox.RepositorySnapshot{}, fmt.Errorf("git shallow metadata %s is not a regular file", shallowPath)
-	}
-	data, err := os.ReadFile(shallowPath)
-	if err != nil {
-		return sandbox.RepositorySnapshot{}, fmt.Errorf("reading git shallow metadata %s: %w", shallowPath, err)
-	}
-	snapshot.Shallow = sandbox.ShallowState{Present: true, Data: data}
-	return snapshot, nil
 }
 
 // checkProviderProfileIntegrity validates that every provider references a

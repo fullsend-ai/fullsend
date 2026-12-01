@@ -448,6 +448,36 @@ func clonePerRepo(src *perRepoConfig) *perRepoConfig {
 	out.Artifacts = cloneArtifacts(src.Artifacts)
 	out.Progress = cloneProgress(src.Progress)
 	out.TraceContextBlock = cloneTraceContext(src.TraceContextBlock)
+	out.Connections = cloneSecretConnections(src.Connections)
+	out.Secrets = cloneSecretSources(src.Secrets)
+	out.EntitySources = cloneEntitySources(src.EntitySources)
+	return out
+}
+
+// cloneSecretConnections copies a connections mapping, preserving nil.
+func cloneSecretConnections(in map[string]SecretConnection) map[string]SecretConnection {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]SecretConnection, len(in))
+	for k, v := range in {
+		v.AllowedTargets = v.AllowedTargets.clone()
+		out[k] = v
+	}
+	return out
+}
+
+// cloneSecretSources copies a secrets mapping, including each entry's
+// vault_secrets list, preserving nil.
+func cloneSecretSources(in map[string]SecretSource) map[string]SecretSource {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]SecretSource, len(in))
+	for k, v := range in {
+		v.VaultSecrets = cloneStringSlice(v.VaultSecrets)
+		out[k] = v
+	}
 	return out
 }
 
@@ -566,6 +596,33 @@ func applyManagedLayer(out, child *perRepoConfig) {
 	if child.TraceContextBlock != nil {
 		out.TraceContextBlock = cloneTraceContext(child.TraceContextBlock)
 	}
+	// Connections and secrets merge by name; a more-specific layer replaces
+	// a whole entry, matching ConfigConnections and ConfigSecrets.
+	if len(child.Connections) > 0 {
+		if out.Connections == nil {
+			out.Connections = make(map[string]SecretConnection, len(child.Connections))
+		}
+		for k, v := range cloneSecretConnections(child.Connections) {
+			out.Connections[k] = v
+		}
+	}
+	if len(child.Secrets) > 0 {
+		if out.Secrets == nil {
+			out.Secrets = make(map[string]SecretSource, len(child.Secrets))
+		}
+		for k, v := range cloneSecretSources(child.Secrets) {
+			out.Secrets[k] = v
+		}
+	}
+	// Entity sources merge by name like connections.
+	if len(child.EntitySources) > 0 {
+		if out.EntitySources == nil {
+			out.EntitySources = make(map[string]EntitySource, len(child.EntitySources))
+		}
+		for k, v := range cloneEntitySources(child.EntitySources) {
+			out.EntitySources[k] = v
+		}
+	}
 }
 
 func cloneStringSlice(in []string) []string {
@@ -600,10 +657,10 @@ func cloneAuthorizationProvider(p AuthorizationProvider) AuthorizationProvider {
 		if l == nil {
 			return nil
 		}
-		return &JiraActorList{
-			Groups:   slices.Clone(l.Groups),
-			Accounts: slices.Clone(l.Accounts),
-		}
+		out := *l
+		out.Groups = slices.Clone(l.Groups)
+		out.Accounts = slices.Clone(l.Accounts)
+		return &out
 	}
 	p.Write = cloneList(p.Write)
 	p.Triage = cloneList(p.Triage)
@@ -634,6 +691,7 @@ func cloneAgentEntries(in []AgentEntry) []AgentEntry {
 			out[i].Subagents = m
 		}
 		out[i].Harness = a.Harness.clone()
+		out[i].Entities = a.Entities.clone()
 		out[i].inheritedHarness = cloneAgentHarnesses(a.inheritedHarness)
 	}
 	return out

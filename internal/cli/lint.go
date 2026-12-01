@@ -339,9 +339,19 @@ func runLint(cmd *cobra.Command, fullsendDir, forgeFlag, only string, strict, of
 		agentOpts := composeOpts
 		if len(fetchDeps) > 0 && fetchDeps[0].URL != "" {
 			agentOpts.SourceURL = fetchDeps[0].URL
+			// A harness from the configured Forgejo source reads its
+			// companion files through that source, as in fullsend run.
+			// lint has no forge client and never had the GHES host fetch
+			// hooks, so it applies the Forgejo helper directly instead of
+			// useAgentsRepoHostFetch.
+			useConfiguredForgejoAgentsRepoFetch(&agentOpts)
 		}
 		agentOpts.Blocks = config.HarnessBlocksFor(entries, agentName)
 		agentOpts.Agent = agentName
+		// Offline-miss errors advise the named command, same as run,
+		// including --forge for a forge-less child composed under a forge
+		// platform (#8988).
+		agentOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, harnessPath, forgePlatform, true)
 		h, _, err := harness.LoadWithBase(cmd.Context(), harnessPath, agentOpts)
 		if err != nil {
 			wrapped := fmt.Errorf("loading harness for agent %q: %w", agentName, err)

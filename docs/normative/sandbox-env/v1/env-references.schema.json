@@ -281,6 +281,14 @@
           "description": "trace-ID injection succeeds; the run warns and continues when it fails"
         },
         {
+          "const": "GH_ENTERPRISE_TOKEN",
+          "description": "GITHUB_SERVER_URL points to a GitHub server other than github.com; it carries the same GH_TOKEN placeholder, since gh reads only GH_ENTERPRISE_TOKEN on such a host"
+        },
+        {
+          "const": "GH_HOST",
+          "description": "GITHUB_SERVER_URL points to a GitHub server other than github.com (GitHub Enterprise Server or a GitHub-compatible API)"
+        },
+        {
           "const": "TIRITH_FAIL_ON",
           "description": "security.sandbox_hooks.tirith.fail_on is set; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode"
         },
@@ -386,6 +394,8 @@
         "CURL_CA_BUNDLE",
         "DYLD_INSERT_LIBRARIES",
         "ENV",
+        "FULLSEND_BOT_ROLE_TOKEN",
+        "FULLSEND_BOT_ROLE_URL",
         "FULLSEND_FETCH_TOKEN",
         "FULLSEND_FETCH_URL",
         "FULLSEND_GCP_OIDC_AUTH_FILE",
@@ -412,6 +422,7 @@
         "FULLSEND_TIMEOUT_MINUTES",
         "FULLSEND_TRACE_SIGNING_KEY",
         "FULLSEND_TRIGGER_TOKEN",
+        "FULLSEND_VAULT_ID_TOKEN",
         "FULLSEND_WEBHOOK_SECRET",
         "GH_WORKFLOW_TOKEN",
         "GIT_ASKPASS",
