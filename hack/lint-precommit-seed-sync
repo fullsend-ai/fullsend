@@ -85,8 +85,7 @@ def main() -> int:
 
     if rc == 0:
         print(
-            f"OK: pre-commit seed covers {len(root)} external "
-            f"repo(s) from .pre-commit-config.yaml"
+            f"OK: pre-commit seed covers {len(root)} external repo(s) from .pre-commit-config.yaml"
         )
     return rc
 

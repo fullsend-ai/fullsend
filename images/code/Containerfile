@@ -255,10 +255,13 @@ RUN go install "golang.org/x/tools/gopls@v${GOPLS_VERSION}" && gopls version
 # venv or Go binary into PRE_COMMIT_HOME. A throwaway git repo is required
 # because pre-commit asserts it is running inside a git working tree.
 # The seed config and temp repo are deleted after the cache is populated;
-# pip's download cache is dropped so it is not baked into the image.
+# pip's download cache and the Go build cache (from language:golang hooks
+# like gitleaks/actionlint, which leave GOCACHE under ~/.cache/go-build)
+# are dropped so they are not baked into the image.
 RUN git init /tmp/pre-commit-seed-repo \
     && cd /tmp/pre-commit-seed-repo \
     && pre-commit install-hooks -c /tmp/pre-commit-seed.yaml \
     && cd / \
+    && go clean -cache \
     && rm -rf /tmp/pre-commit-seed-repo /tmp/pre-commit-seed.yaml \
         /sandbox/.cache/pip

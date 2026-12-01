@@ -300,6 +300,16 @@ jobs:
             [ -n "$(ls -A "$PRE_COMMIT_HOME" 2>/dev/null)" ] || { echo "FAIL: PRE_COMMIT_HOME ($PRE_COMMIT_HOME) is empty — hook pre-population failed"; exit 1; }
           '
 
+      # Prove the baked PRE_COMMIT_HOME is actually usable offline: replaying
+      # install-hooks with --network none fails if any seeded repo/rev is
+      # missing or invalid (the HTTP 403 path this image change removes).
+      - name: Validate pre-commit cache offline
+        run: |
+          docker run --rm --network none \
+            -v "${PWD}/images/code/pre-commit-seed.yaml:/tmp/seed.yaml:ro" \
+            --entrypoint '' fullsend-code:ci-smoke \
+            sh -c 'git init -q /tmp/r && cd /tmp/r && pre-commit install-hooks -c /tmp/seed.yaml'
+
       - name: Export digest
         if: github.event_name != 'pull_request'
         env:
