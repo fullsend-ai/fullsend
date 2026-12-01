@@ -827,17 +827,15 @@ func TestBuildOpenCodeRunCommand_CommandSize(t *testing.T) {
 func TestOpenCodePromptGuard(t *testing.T) {
 	requirePinnedSha256sum(t)
 	prompt := "retry '$HOME' $(touch must-not-execute)\n\n"
-	promptPath := filepath.Join(t.TempDir(), "prompt.txt")
 	for _, state := range []string{"valid", "modified", "missing"} {
 		t.Run(state, func(t *testing.T) {
+			promptPath := filepath.Join(t.TempDir(), "prompt.txt")
 			if state != "missing" {
 				content := prompt
 				if state == "modified" {
 					content += "tampered"
 				}
 				require.NoError(t, os.WriteFile(promptPath, []byte(content), 0o600))
-			} else {
-				require.NoError(t, os.Remove(promptPath))
 			}
 			cmd := exec.Command("/bin/sh", "-c", openCodeUtilityPin()+" && "+openCodePromptGuard(promptPath, prompt)+" && \"$"+openCodeCatVar+"\" <"+shellQuote(promptPath))
 			out, err := cmd.Output()
