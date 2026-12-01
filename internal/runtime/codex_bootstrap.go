@@ -522,7 +522,10 @@ func codexSubagentNote(roles []codexRole, version string) string {
 			"sub-agents the skill selected; a role being registered is not a reason to spawn it.\n\n" +
 			"`wait_agent` takes only `timeout_ms` and never a target. A child's result arrives as a " +
 			"message in your conversation, one per finished child, through the runner's checked delivery " +
-			"path, not in the wait's result. At most four children can run at once: a fifth spawn is " +
+			"path, not in the wait's result. A `wait_agent` that returns `timed_out: true` means no " +
+			"child has finished yet, not that one failed: call it again. Keep calling it until every " +
+			"child you spawned has sent its result or been interrupted. At most four children can run " +
+			"at once: a fifth spawn is " +
 			"refused while four are running, and Codex evicts an idle finished child when a new spawn " +
 			"needs its slot. There is no close or follow-up call: never resume, message or follow up a " +
 			"child. Interrupt a child that is over its budget with `interrupt_agent`. An interrupted " +
