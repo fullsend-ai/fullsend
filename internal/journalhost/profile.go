@@ -22,13 +22,14 @@ const ProfileEnv = "FULLSEND_JOURNAL_PROFILE"
 
 // Profile is protected host installation state, never source or tracker content.
 type Profile struct {
-	Forge   string `json:"forge"`
-	BaseURL string `json:"base_url"`
-	Owner   string `json:"owner"`
-	Repo    string `json:"repo"`
-	Branch  string `json:"branch"`
-	Path    string `json:"path"`
-	Role    string `json:"role"`
+	Forge              string `json:"forge"`
+	BaseURL            string `json:"base_url"`
+	Owner              string `json:"owner"`
+	Repo               string `json:"repo"`
+	Branch             string `json:"branch"`
+	Path               string `json:"path"`
+	Role               string `json:"role"`
+	ExperimentalGitLab bool   `json:"experimental_gitlab"`
 }
 
 func Load(getenv func(string) string) (Profile, error) {
@@ -105,6 +106,9 @@ func Open(getenv func(string) string) (*journal.Engine, *journal.ForgeBackend, e
 	if err != nil {
 		return nil, nil, err
 	}
+	if !p.ExperimentalGitLab {
+		return nil, nil, errors.New("journal requires experimental_gitlab opt-in")
+	}
 	token, err := p.Credential(getenv)
 	if err != nil {
 		return nil, nil, err
@@ -123,7 +127,7 @@ func Open(getenv func(string) string) (*journal.Engine, *journal.ForgeBackend, e
 // verifyWriterIsolation checks every matching rule: GitLab combines overlapping
 // protections permissively, so an exact rule cannot neutralize a broad wildcard.
 func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client) error {
-	denied := errors.New("journal requires writer-only branch push and merge grants")
+	denied := errors.New("journal requires writer-only branch push, merge and unprotect grants")
 	identity, ok := client.(interface {
 		GetAuthenticatedUserID(context.Context) (int, error)
 	})
@@ -150,12 +154,12 @@ func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client)
 		}
 		matched = true
 		// Missing grant metadata cannot establish isolation.
-		if len(rule.PushAccessLevels) == 0 || len(rule.MergeAccessLevels) == 0 {
+		if len(rule.PushAccessLevels) == 0 || len(rule.MergeAccessLevels) == 0 || len(rule.UnprotectAccessLevels) == 0 {
 			return denied
 		}
 		for _, grants := range [][]forge.ProtectedBranchAccess{rule.PushAccessLevels, rule.MergeAccessLevels} {
 			for _, grant := range grants {
-				if grant.GroupID != 0 || grant.DeployKeyID != 0 || grant.UserID < 0 || grant.AccessLevel < 0 {
+				if grant.GroupID != 0 || grant.DeployKeyID != 0 || grant.MemberRoleID != 0 || grant.UserID < 0 || grant.AccessLevel < 0 {
 					return denied
 				}
 				if grant.UserID == writer {
@@ -164,6 +168,11 @@ func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client)
 				if grant.UserID != 0 || grant.AccessLevel != 0 {
 					return denied
 				}
+			}
+		}
+		for _, grant := range rule.UnprotectAccessLevels {
+			if grant.UserID != writer || grant.GroupID != 0 || grant.DeployKeyID != 0 || grant.MemberRoleID != 0 || grant.AccessLevel < 0 {
+				return denied
 			}
 		}
 		for _, grant := range rule.PushAccessLevels {

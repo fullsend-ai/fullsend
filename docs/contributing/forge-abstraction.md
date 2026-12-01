@@ -59,8 +59,9 @@ When the resource can be reached from more than one repo (for example fork-based
 `forge.Client.ReadVersionedFile` reads the complete file and its last-modifying
 revision. `WriteFileIfRevision` replaces that file once only if the supplied
 revision still matches. An empty revision permits creation only when the file
-is absent. GitLab implements the pair using its file `last_commit_id` guard;
-GitHub control-journal storage returns `ErrNotSupported` until conformance is
+is absent. The experimental GitLab adapter sends the file `last_commit_id` guard,
+which alone does not establish atomic replacement under concurrency. Trials
+require explicit opt-in and external single-writer serialization. GitHub control-journal storage returns `ErrNotSupported` until conformance is
 implemented. This does not restrict source repositories to GitLab.
 
 The journal keeps all ownership, budgets and effect receipts in one JSON file,

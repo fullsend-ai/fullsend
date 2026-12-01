@@ -240,11 +240,13 @@ that lets a workflow resume after interruption.
 
 ### Prerequisites
 
-Provision a protected journal branch, a trusted `FULLSEND_JOURNAL_PROFILE`,
+Provision a protected journal branch, a trusted `FULLSEND_JOURNAL_PROFILE` with
+`experimental_gitlab` set to `true`,
 and a separately registered GitLab role with its own `write_repository`
 credential. Restrict every matching branch rule's push and merge grants to the
-journal writer's user ID (or no access). Role-level, group and deploy-key grants
-are refused. Follow the
+journal writer's user ID (or no access), and grant unprotect permission only
+to that user. Role-level, group and deploy-key grants are refused. Limit use to
+a controlled trial and serialize all mutations with a shared lock per journal. Follow the
 [journal command reference](../../cli/journal.md#protected-host-profile) to
 configure these prerequisites.
 

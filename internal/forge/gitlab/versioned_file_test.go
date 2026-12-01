@@ -34,7 +34,7 @@ func TestReadVersionedFileRequiresLastCommit(t *testing.T) {
 		})
 	}
 }
-func TestWriteVersionedFileUsesAtomicLastCommitGuard(t *testing.T) {
+func TestWriteVersionedFileSendsLastCommitGuard(t *testing.T) {
 	c, mux := setupTest(t)
 	var put atomic.Int32
 	mux.HandleFunc("PUT /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +98,9 @@ func TestVersionedWriteRecognizesOnlyExactReferenceRaceRejection(t *testing.T) {
 		{"unrelated existing branch", http.StatusBadRequest, "Branch already exists", false},
 		{"file revision mismatch", http.StatusBadRequest, "You are attempting to update a file that has changed since you started editing it.", true},
 		{"reference CAS rejected", http.StatusBadRequest, rejection, true},
+		{"named reference rejected", http.StatusBadRequest, "Could not update refs/heads/state. Please refresh and try again.", true},
+		{"different reference", http.StatusBadRequest, "Could not update refs/heads/other. Please refresh and try again.", false},
+		{"localized rejection", http.StatusBadRequest, "Der Branch konnte nicht aktualisiert werden.", false},
 		{"unknown bad request", http.StatusBadRequest, "reference update failed", false},
 		{"same text in server failure", http.StatusInternalServerError, rejection, false},
 		{"same text in permission failure", http.StatusForbidden, rejection, false},

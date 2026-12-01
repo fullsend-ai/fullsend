@@ -60,7 +60,8 @@ func (c *LiveClient) WriteFileIfRevision(ctx context.Context, owner, repo, branc
 		// check passed. This exact failed-precondition response proves that
 		// the reference update was rejected, rather than its ACK being lost.
 		referenceCASRejected := apiErr.StatusCode == http.StatusBadRequest &&
-			apiErr.Message == "9:reference update: reference does not point to expected object."
+			(apiErr.Message == "9:reference update: reference does not point to expected object." ||
+				apiErr.Message == fmt.Sprintf("Could not update refs/heads/%s. Please refresh and try again.", branch))
 		fileRejected := apiErr.StatusCode == http.StatusBadRequest && ((method == http.MethodPost && apiErr.Message == "A file with this name already exists") ||
 			(method == http.MethodPut && apiErr.Message == "You are attempting to update a file that has changed since you started editing it."))
 		if referenceCASRejected || fileRejected || apiErr.StatusCode == http.StatusConflict {

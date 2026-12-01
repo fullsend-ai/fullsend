@@ -2694,6 +2694,9 @@ func cloneProtectedBranchRule(rule *ProtectedBranchRule) *ProtectedBranchRule {
 	if rule.MergeAccessLevels != nil {
 		out.MergeAccessLevels = append([]ProtectedBranchAccess(nil), rule.MergeAccessLevels...)
 	}
+	if rule.UnprotectAccessLevels != nil {
+		out.UnprotectAccessLevels = append([]ProtectedBranchAccess(nil), rule.UnprotectAccessLevels...)
+	}
 	return &out
 }
 

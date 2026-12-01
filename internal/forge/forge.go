@@ -1800,19 +1800,21 @@ func (v PipelineInputValue) MarshalJSON() ([]byte, error) {
 // GitLab access levels: 0 (No one), 30 (Developer), 40 (Maintainer),
 // 60 (Admin). A role-based grant of N allows identities at N or above.
 type ProtectedBranchAccess struct {
-	ID          int
-	AccessLevel int
-	UserID      int
-	GroupID     int
-	DeployKeyID int
+	ID           int
+	AccessLevel  int
+	UserID       int
+	GroupID      int
+	DeployKeyID  int
+	MemberRoleID int
 }
 
 // ProtectedBranchRule is the protection configuration for a branch.
 // A nil value from GetProtectedBranch means the branch is not protected.
 type ProtectedBranchRule struct {
-	Name              string
-	PushAccessLevels  []ProtectedBranchAccess
-	MergeAccessLevels []ProtectedBranchAccess
+	Name                  string
+	PushAccessLevels      []ProtectedBranchAccess
+	MergeAccessLevels     []ProtectedBranchAccess
+	UnprotectAccessLevels []ProtectedBranchAccess
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.

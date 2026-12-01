@@ -4,7 +4,7 @@ title: fullsend journal
 
 # fullsend journal
 
-Read and conditionally update the saga journal in the GitLab control repository.
+Experimentally read and conditionally update the saga journal in the GitLab control repository.
 It provides the storage and host-operation primitives described in
 [ADR 0165](../ADRs/0165-recover-work-through-repository-owned-operation-journals.md).
 It performs no inference. The JSON output is durable state only after the remote
@@ -15,17 +15,27 @@ an external action.
 
 Set `FULLSEND_JOURNAL_PROFILE` in trusted host installation state. Its strict JSON
 fields are `forge` (`gitlab`), `base_url` (HTTPS site origin), `owner` (namespace),
-`repo`, `branch`, `path` (relative JSON file), and `role`. Source checkouts, tracker
+`repo`, `branch`, `path` (relative JSON file), `role`, and
+`experimental_gitlab` (boolean, defaults to false). Source checkouts, tracker
 properties and model output cannot supply this profile. The journal branch must
 already exist and be protected. Every exact or wildcard rule matching the
 branch must allow push and merge only to the journal writer's numeric user ID
 (or nobody), with at least one push grant for the writer. Role-level, group
 and deploy-key grants are refused, including
-Maintainer grants; an overlapping permissive rule also blocks access. The
+Maintainer grants. Every matching rule must explicitly grant unprotect access
+only to that writer. GitLab treats an empty unprotect list as its default
+policy, so the journal refuses missing or empty lists. It also refuses custom
+member-role grants. An overlapping permissive rule blocks access. The
 credential must be able to list protection rules and identify its user.
 Named-user protection grants require
 [GitLab Premium or Ultimate](https://docs.gitlab.com/user/project/repository/branches/protected/#in-a-project).
 Instances without these grants cannot host this journal backend.
+Set `experimental_gitlab` to `true` only for a controlled trial. Serialize all
+journal mutations externally under one shared lock per journal, for example a
+single GitLab CI resource group when all writers run in the same project. The
+Files API checks `last_commit_id` separately from the branch update, so
+concurrent writers can lose updates. Hosted conformance remains pending.
+
 The profile selects its exact scope; there are no command flags to redirect
 writes elsewhere.
 
@@ -76,19 +86,21 @@ replayed. Exhausted conflicts still require caller recovery; do not force-push o
 merge competing JSON claims. These retries do not invoke an agent or repeat an
 external action.
 
-GitLab can report a branch-reference race as HTTP 400 with the exact message
-`9:reference update: reference does not point to expected object.` The versioned
-file adapter classifies this rejected reference update as a revision conflict,
-so the same bounded fresh-transaction retry applies. Recognition of this
-additional response is exact; similar messages or other HTTP statuses do not
-gain retry authority from this rule.
+The GitLab Files API adapter recognizes HTTP 409 and exact HTTP 400 rejection
+messages. The recognized reference-update messages are
+`9:reference update: reference does not point to expected object.` and
+`Could not update refs/heads/<branch>. Please refresh and try again.` for the
+requested branch. File-revision and file-exists recognition also depends on
+exact English text. Localized or unrecognized HTTP 400 responses are treated
+as uncertain. Use an English response locale for trials that require these
+automatic retries. Hosted verification across GitLab versions is pending.
 
 A lost acknowledgement or failed checkpoint verification returns
 `journal checkpoint outcome uncertain` and is never automatically retried. Mixed
 conflict/unknown errors, invalid readback, and changes to the target record stay
 uncertain. Ownership, binding, integrity and budget failures do not retry either.
 The backend keeps all authority in one bounded document, using GitLab's file
-revision precondition for the complete transition. After an acknowledged Engine
+revision guard in deployments that serialize writers. After an acknowledged Engine
 write, it validates the readback document and its exact intended record; unrelated
 records may advance. Direct backend callers retain whole-document verification.
 
