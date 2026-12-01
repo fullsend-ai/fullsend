@@ -446,6 +446,30 @@ entity_sources:
 	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
 }
 
+// The per-cycle limit comes from tracker.jira.poll whichever source the
+// poller reads. An explicit source that replaces the one translated from
+// tracker.jira is resolved without validating tracker.jira, so the loader
+// validates it: an out-of-range limit is an error on that path too.
+func TestLoadJiraPollSettings_ExplicitSourceKeepsLimitValidation(t *testing.T) {
+	_, err := loadJiraPollSettings(writeJiraPollConfig(t, `tracker:
+  jira:
+    base_url: https://example.atlassian.net
+    project: PROJ
+    poll:
+      enabled: true
+      max_dispatches_per_cycle: 9999
+entity_sources:
+  legacy_tracker:
+    projects: [PROJ1, PROJ2]
+    query: 'statusCategory != Done'
+agents:
+  - name: triage
+    entities:
+      source: [legacy_tracker]
+`), "", "", "")
+	require.ErrorContains(t, err, "poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)")
+}
+
 func TestLoadJiraPollSettings_ShadowDiagnostics(t *testing.T) {
 	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`entity_sources:
   legacy_tracker:
