@@ -9,13 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/rand/v2"
 	"os"
-	"regexp"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 
 	"github.com/google/uuid"
 )
@@ -31,27 +34,20 @@ type EventMatcher interface {
 // evaluation. It mirrors harnessdispatch.ExecutionRef but is defined here to
 // keep the jirapoll package decoupled from harness internals.
 type DispatchRecord struct {
-	Agent         string `json:"agent"`
-	Role          string `json:"role"`
-	SourceRepo    string `json:"source_repo"`
-	EventType     string `json:"event_type"`
-	EventPayload  string `json:"event_payload"`
-	TriggerSource string `json:"trigger_source,omitempty"`
-	StatusRepo    string `json:"status_repo"`
-	StatusNumber  string `json:"status_number"`
+	Agent         string          `json:"agent"`
+	Role          string          `json:"role"`
+	SourceRepo    string          `json:"source_repo"`
+	EventType     string          `json:"event_type"`
+	EventPayload  json.RawMessage `json:"event_payload"`
+	TriggerSource string          `json:"trigger_source,omitempty"`
+	StatusRepo    string          `json:"status_repo"`
+	StatusNumber  string          `json:"status_number"`
 }
 
 // maxEventsPerIssue bounds how many routable events one issue can dispatch
 // in a single cycle (see the cap in processIssue). Set well above any
 // normal per-cycle volume so it only trips on a flood.
 const maxEventsPerIssue = 100
-
-// validProjectKey matches Jira Cloud project keys: 2–10 uppercase
-// alphanumeric characters, starting with a letter. Jira Cloud only allows
-// uppercase letters and digits in project keys (the driver is Cloud-only;
-// Data Center's jira.projectkey.pattern is admin-customizable and not
-// supported here). Validated before interpolation into JQL.
-var validProjectKey = regexp.MustCompile(`^[A-Z][A-Z0-9]{1,9}$`)
 
 // Poller discovers Jira events and dispatches agent stages.
 type Poller struct {
@@ -60,13 +56,13 @@ type Poller struct {
 	opts                Options
 	dispatches          []DispatchRecord
 	sleepFn             func(context.Context, time.Duration) // overridable for testing
-	roleMembership      map[string]string                    // accountID → Jira project role name
-	roleGroups          map[string][]string                  // Jira role name → group IDs for per-actor resolution
-	roleGroupsChecked   map[string]bool                      // accountID → group membership already fetched this cycle
-	rolesLoaded         bool                                 // project role roster loaded (or skipped for a missing project key) this cycle
+	rosters             map[string]*projectRoster            // project key → role roster loaded this cycle
 	userGroups          map[string][]jira.UserGroupInfo      // accountID → GetUserGroups result, cached per cycle
 	statusCategoryCache map[string]string                    // status name → statusCategory key, reset each cycle
 	selfAccountID       string                               // authenticated Jira account from GetMyself; used to classify self-authored events as bot
+	eventsSeen          int                                  // events converted this cycle
+	eventsInvalid       int                                  // events skipped this cycle because they failed validation
+	eventsMatchErrors   int                                  // events dropped this cycle because matcher.Match errored
 }
 
 // ctxSleep sleeps for d or until ctx is cancelled, whichever comes first,
@@ -106,12 +102,18 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 func (p *Poller) Run(ctx context.Context) error {
 	cycleID := uuid.New().String()
 	p.dispatches = nil
+	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
 	p.statusCategoryCache = make(map[string]string)
-	p.roleMembership = make(map[string]string)
-	p.roleGroups = make(map[string][]string)
-	p.roleGroupsChecked = make(map[string]bool)
-	p.rolesLoaded = false
+	p.rosters = make(map[string]*projectRoster)
 	p.userGroups = make(map[string][]jira.UserGroupInfo)
+
+	// Validate the project set and build the scoped search before the
+	// first Jira request, so an empty or malformed set (or a predicate that
+	// could escape the scope) never reaches Jira.
+	jql, err := p.searchJQL()
+	if err != nil {
+		return fmt.Errorf("invalid poll scope: %w", err)
+	}
 
 	// Auth preflight: verify credentials before any discovery, lock, or
 	// checkpoint operations. Without this, bad credentials cause Jira to
@@ -132,7 +134,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	p.selfAccountID = userID(*myself)
 
 	// Step 1: Execute JQL to get candidate issues.
-	candidates, err := p.searchCandidates(ctx)
+	candidates, err := p.searchCandidates(ctx, jql)
 	if err != nil {
 		return fmt.Errorf("search candidates: %w", err)
 	}
@@ -146,14 +148,15 @@ func (p *Poller) Run(ctx context.Context) error {
 	// Step 3: Randomly select min(N, len(unlocked)) candidates.
 	selected := selectRandom(unlocked, p.opts.N)
 
-	// The project role roster (GET /project/{key}/role, which Jira Cloud
-	// serves only with the Administer Projects permission) is not loaded
-	// here. processIssue loads it on first use, only when an event needs
-	// project-role resolution (see roleSourceFor), so a setup whose jira
-	// authorization entry uses the lists, or only label triggers under
-	// the jira_editors rule, never calls it. A load FAILURE fails the whole
-	// cycle (see ensureRoleStructure), leaving checkpoints untouched so
-	// the next cron run retries.
+	// The project role rosters (GET /project/{key}/role, which Jira Cloud
+	// serves only with the Administer Projects permission) are not loaded
+	// here. processIssue loads an issue project's roster on first use,
+	// only when an event needs project-role resolution (see roleSourceFor),
+	// so a setup whose jira authorization entry uses the lists, or only
+	// label triggers under the jira_editors rule, never calls it. A load
+	// FAILURE for any project fails the whole cycle (see
+	// ensureRoleStructure), leaving checkpoints untouched so the next cron
+	// run retries.
 
 	// Step 4: Process each selected issue. Checkpoint advances are not
 	// committed to Jira here — detectChanges/routing only compute the
@@ -171,7 +174,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		if err != nil {
 			var rle *roleLoadError
 			if errors.As(err, &rle) {
-				return fmt.Errorf("load project roles for %s: %w", p.opts.JiraProject, rle.err)
+				return fmt.Errorf("load project roles for %s: %w", rle.project, rle.err)
 			}
 			log.Printf("WARNING: processing %s: %v", issue.Key, err)
 			processErrors++
@@ -211,6 +214,21 @@ func (p *Poller) Run(ctx context.Context) error {
 		for i := range pending {
 			for _, record := range pending[i].records {
 				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
+					if errors.Is(err, dispatch.ErrTransportBudget) {
+						// The refusal is deterministic — the same
+						// record re-marshals to the same oversized
+						// payload — so a retry can never succeed: the
+						// refused record never holds the issue's
+						// checkpoint back. The checkpoint still waits
+						// for the issue's other records: a sibling
+						// record that fails ordinarily keeps the
+						// checkpoint (see dispatchFailed below), and
+						// the next cycle re-detects — and re-refuses —
+						// the refused record until that sibling
+						// succeeds.
+						log.Printf("WARNING: dispatching %s for %s: %v (the refused record never holds back lastCheck, which advances once the issue's other records dispatch; the transport-budget refusal is permanent)", record.Agent, pending[i].issueKey, err)
+						continue
+					}
 					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)
 					pending[i].dispatchFailed = true
 					dispatchErrors++
@@ -223,6 +241,36 @@ func (p *Poller) Run(ctx context.Context) error {
 		}
 	} else if len(p.dispatches) > 0 {
 		log.Printf("WARNING: committing checkpoints for %d dispatch(es) not yet confirmed as scheduled downstream; see KNOWN LIMITATION note in Run", len(p.dispatches))
+	}
+
+	// A bad issue can skip several of its events — the guard counts
+	// events, not issues, so one bad issue alone in a cycle is "every
+	// event" — while a setting that breaks every event skips them all,
+	// which these lines show. Logged once here — before the
+	// all-invalid guard's early return below — so the guard needs no copy
+	// of its own and the two sites cannot drift apart.
+	if p.eventsInvalid > 0 {
+		log.Printf("WARNING: skipped %d of %d events this cycle because they failed normalized-event validation", p.eventsInvalid, p.eventsSeen)
+	}
+	if p.eventsMatchErrors > 0 {
+		log.Printf("WARNING: dropped %d of %d events this cycle because matching them failed", p.eventsMatchErrors, p.eventsSeen)
+	}
+
+	// A cycle in which every event was dropped before dispatch is a
+	// systemic problem — a Jira response-shape change, an adapter gap or
+	// a trigger matcher that errors on every event, not one bad issue
+	// among good ones. Advancing the checkpoints would drop those events
+	// for good behind a green run, so the cycle fails and holds every
+	// checkpoint, as a dispatch failure does; the next cycle retries them
+	// and the operator sees the error. Matcher errors count beside
+	// validation failures because an event whose Match call errors is
+	// dropped just as silently.
+	dropped := p.eventsInvalid + p.eventsMatchErrors
+	if dropped > 0 && dropped == p.eventsSeen {
+		if p.eventsMatchErrors == 0 {
+			return fmt.Errorf("all %d events this cycle failed normalized-event validation; no checkpoint was advanced, so they are retried next cycle", p.eventsInvalid)
+		}
+		return fmt.Errorf("all %d events this cycle were dropped before dispatch (%d failed normalized-event validation, %d failed matching); no checkpoint was advanced, so they are retried next cycle", dropped, p.eventsInvalid, p.eventsMatchErrors)
 	}
 
 	// Step 6: Commit checkpoints now that the dispatch file is durably
@@ -271,52 +319,61 @@ type pendingCheckpoint struct {
 // for them.
 const maxRolePriority = 2
 
-// loadRoleStructure loads the project role structure (direct users and
-// group assignments) without enumerating group members. Direct user
-// actors are added to roleMembership immediately; group IDs are stored
-// in roleGroups for lazy per-actor resolution in resolveActorRoles.
-func (p *Poller) loadRoleStructure(ctx context.Context, projectKey string) error {
+// projectRoster is one Jira project's role roster for the current cycle.
+// Each project in Options.JiraProjects has its own, so a role granted in
+// one project never applies to an issue in another.
+type projectRoster struct {
+	membership    map[string]string   // accountID → Jira project role name
+	groups        map[string][]string // Jira role name → group IDs for per-actor resolution
+	groupsChecked map[string]bool     // accountID → group-based roles already resolved this cycle
+}
+
+// loadRoleStructure loads the role structure of projectKey (direct users
+// and group assignments) without enumerating group members. Direct user
+// actors go into the roster's membership immediately; group IDs are stored
+// in its groups for lazy per-actor resolution in resolveActorRoles.
+func (p *Poller) loadRoleStructure(ctx context.Context, projectKey string) (*projectRoster, error) {
 	actors, err := p.client.GetProjectRoleActors(ctx, projectKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if p.roleMembership == nil {
-		p.roleMembership = make(map[string]string)
-	}
-	if p.roleGroups == nil {
-		p.roleGroups = make(map[string][]string)
+	roster := &projectRoster{
+		membership:    make(map[string]string),
+		groups:        make(map[string][]string),
+		groupsChecked: make(map[string]bool),
 	}
 	for roleName, ra := range actors {
 		for aid := range ra.DirectUsers {
-			existing, ok := p.roleMembership[aid]
+			existing, ok := roster.membership[aid]
 			if !ok || jira.RolePriority(roleName) > jira.RolePriority(existing) {
-				p.roleMembership[aid] = roleName
+				roster.membership[aid] = roleName
 			}
 		}
 		if len(ra.GroupIDs) > 0 {
-			p.roleGroups[roleName] = ra.GroupIDs
+			roster.groups[roleName] = ra.GroupIDs
 		}
 	}
-	return nil
+	return roster, nil
 }
 
-// resolveActorRoles resolves group-based role membership for the given
-// actors, each of whom is below maxRolePriority (the caller filters).
-// A direct role assignment doesn't rule out also belonging to a
+// resolveActorRoles resolves group-based role membership in roster for
+// the given actors, each of whom is below maxRolePriority (the caller
+// filters). A direct role assignment doesn't rule out also belonging to a
 // higher-priority group, so this always fetches and checks group
 // membership rather than skipping actors who already have some role.
-// For each actor, it calls GetUserGroups to retrieve the actor's group
-// memberships and cross-references them with the groups assigned to
-// each project role (stored in roleGroups), upgrading roleMembership
-// only if a higher-priority match is found.
+// For each actor, it calls GetUserGroups (cached per cycle across
+// projects) to retrieve the actor's group memberships and cross-references
+// them with the groups assigned to each of the project's roles (stored in
+// roster.groups), upgrading roster.membership only if a higher-priority
+// match is found.
 //
 // Any lookup failure — partial or total — propagates an error so the
 // issue is retried next cycle, rather than silently leaving the failed
 // actor's role unresolved (defaulting to "external" in resolveRole) and
 // dispatching their event anyway with a possibly-wrong, unrecoverable
 // privilege downgrade for this cycle.
-func (p *Poller) resolveActorRoles(ctx context.Context, actorIDs []string) error {
-	if len(p.roleGroups) == 0 || len(actorIDs) == 0 {
+func (p *Poller) resolveActorRoles(ctx context.Context, roster *projectRoster, actorIDs []string) error {
+	if len(roster.groups) == 0 || len(actorIDs) == 0 {
 		return nil
 	}
 	var lastErr error
@@ -329,16 +386,16 @@ func (p *Poller) resolveActorRoles(ctx context.Context, actorIDs []string) error
 			errorCount++
 			continue
 		}
-		p.roleGroupsChecked[aid] = true
+		roster.groupsChecked[aid] = true
 		userGroupIDs := make(map[string]bool, len(groups))
 		for _, g := range groups {
 			userGroupIDs[g.GroupID] = true
 		}
-		for roleName, groupIDs := range p.roleGroups {
+		for roleName, groupIDs := range roster.groups {
 			for _, gid := range groupIDs {
 				if userGroupIDs[gid] {
-					if existing := p.roleMembership[aid]; jira.RolePriority(roleName) > jira.RolePriority(existing) {
-						p.roleMembership[aid] = roleName
+					if existing := roster.membership[aid]; jira.RolePriority(roleName) > jira.RolePriority(existing) {
+						roster.membership[aid] = roleName
 					}
 					break
 				}
@@ -351,17 +408,77 @@ func (p *Poller) resolveActorRoles(ctx context.Context, actorIDs []string) error
 	return nil
 }
 
-// searchCandidates executes JQL and collects up to M results.
-func (p *Poller) searchCandidates(ctx context.Context) ([]jira.Issue, error) {
-	jql := p.opts.JQL
-	if jql == "" {
-		if !validProjectKey.MatchString(p.opts.JiraProject) {
-			return nil, fmt.Errorf("invalid Jira project key %q: must match %s", p.opts.JiraProject, validProjectKey.String())
-		}
-		jql = fmt.Sprintf("project = %q AND statusCategory != Done ORDER BY updated DESC", p.opts.JiraProject)
+// validateProjectSet checks that projects is a non-empty set of distinct
+// Jira project keys, each in the form tracker.jira.project accepts. Keys
+// are validated before they are interpolated into JQL.
+func validateProjectSet(projects []string) error {
+	if len(projects) == 0 {
+		return errors.New("no Jira project keys: the poller needs at least one project to scope its search to")
 	}
+	for i, key := range projects {
+		if !config.ValidJiraProjectKey(key) {
+			return fmt.Errorf("invalid Jira project key %q: must be an uppercase letter followed by uppercase letters, digits, or underscores", key)
+		}
+		if slices.Contains(projects[:i], key) {
+			return fmt.Errorf("duplicate Jira project key %q", key)
+		}
+	}
+	return nil
+}
 
-	return p.client.SearchIssues(ctx, jql, p.opts.M)
+// searchJQL returns the JQL every search runs: the configured predicate
+// (or config.DefaultJiraPollQuery) scoped to exactly Options.JiraProjects,
+// with a trailing ORDER BY kept last (see config.ScopeJQLToProjects). The
+// scoping clause is applied outside the predicate's parentheses, and a
+// predicate whose parentheses do not balance is rejected, so no predicate
+// (an OR, or its own project clause) can widen the search beyond the set.
+// It makes no Jira request.
+func (p *Poller) searchJQL() (string, error) {
+	if err := validateProjectSet(p.opts.JiraProjects); err != nil {
+		return "", err
+	}
+	query := p.opts.JQL
+	if strings.TrimSpace(query) == "" {
+		query = config.DefaultJiraPollQuery
+	}
+	if !config.JQLParensBalanced(query) {
+		return "", errors.New("the JQL predicate has unbalanced parentheses: it is wrapped in parentheses to scope it to the project set")
+	}
+	return config.ScopeJQLToProjects(p.opts.JiraProjects, query), nil
+}
+
+// searchCandidates runs the scoped search jql once, so the M limit and the
+// client's pagination budget apply across the whole project set, and
+// drops repeated rows of the same canonical issue (see uniqueIssues).
+func (p *Poller) searchCandidates(ctx context.Context, jql string) ([]jira.Issue, error) {
+	issues, err := p.client.SearchIssues(ctx, jql, p.opts.M)
+	if err != nil {
+		return nil, err
+	}
+	return uniqueIssues(issues), nil
+}
+
+// uniqueIssues keeps the first row of each canonical issue: its numeric
+// ID, which stays the same when an issue moves between projects of the
+// set, or its key when Jira serves no ID. Jira can return the same issue
+// twice when results shift between the pages of one search; processing it
+// once per cycle keeps its lock, checkpoint and dispatches single.
+func uniqueIssues(issues []jira.Issue) []jira.Issue {
+	seen := make(map[string]bool, len(issues))
+	unique := issues[:0:0]
+	for _, issue := range issues {
+		id := "id:" + issue.ID
+		if issue.ID == "" {
+			id = "key:" + issue.Key
+		}
+		if seen[id] {
+			log.Printf("WARNING: search returned %s more than once; processing it once this cycle", issue.Key)
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, issue)
+	}
+	return unique
 }
 
 // filterLocked removes locked issues and cleans up stale locks. If every
@@ -405,7 +522,7 @@ func selectRandom(items []jira.Issue, n int) []jira.Issue {
 	if len(items) <= n {
 		return items
 	}
-	rand.Shuffle(len(items), func(i, j int) {
+	randutil.Shuffle(len(items), func(i, j int) {
 		items[i], items[j] = items[j], items[i]
 	})
 	return items[:n]
@@ -491,7 +608,14 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID str
 	// number of agent workflow runs, and thus Actions minutes / model
 	// spend / actions:write rate-limit pressure — an attacker or accident
 	// can trigger from one issue. The checkpoint still advances past all
-	// inspected entries, so overflow is not re-processed next cycle.
+	// inspected entries, so overflow is not re-processed next cycle. The
+	// cap applies before event validation, so an issue whose capped prefix
+	// is all invalid while events beyond the cap would have validated
+	// fires Run's all-invalid guard and holds the checkpoint; that failure
+	// is loud (this WARNING names the truncation) and bounded —
+	// readLastCheck clamps a lastCheck older than the backfill window
+	// forward, so the cycle retires within a day rather than looping
+	// forever.
 	if len(events) > maxEventsPerIssue {
 		log.Printf("WARNING: %s produced %d routable events this cycle; capping dispatch at %d (possible lastCheck rewind or bulk change)", issue.Key, len(events), maxEventsPerIssue)
 		events = events[:maxEventsPerIssue]
@@ -513,17 +637,49 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID str
 		return time.Time{}, fmt.Errorf("resolve actor roles for %s: %w", issue.Key, err)
 	}
 
-	// Convert, match harness triggers, dispatch. A transiently failing
-	// event is skipped rather than retried: the checkpoint advances past
-	// all inspected entries regardless, which prevents the poller from
-	// stalling when a routing error persists across cycles.
+	// Convert, match harness triggers, dispatch. An event that fails
+	// validation is skipped rather than retried, so one issue's bad event
+	// cannot stall the other issues: the checkpoint advances past all
+	// inspected entries once at least one event of the cycle validated.
+	// A cycle in which every event fails validation fails the whole
+	// cycle in Run instead, holding the checkpoints so those events
+	// are retried.
 	for _, event := range events {
 		ne := p.toNormalizedEvent(event)
+		p.eventsSeen++
+		// fullsend run cannot use an invalid embedded event, so an event
+		// that fails validation is skipped here rather than dispatched.
+		// An issue served without a labels array never reaches this skip:
+		// toNormalizedEvent maps nil labels to an empty list.
+		if err := ne.Validate(); err != nil {
+			log.Printf("WARNING: skipping event %s for issue %s: %v (Jira issue id %q)", event.Key(), event.IssueKey, err, event.IssueID)
+			p.eventsInvalid++
+			continue
+		}
+
+		// On the GitLab target, bound state.labels before trigger
+		// matching with the same bound the dispatch door applies when
+		// encoding (dispatch.LogBoundTransportLabels): a trigger keyed on a
+		// label past the bound must not launch an agent whose
+		// transported event lacks that label — the silent
+		// trigger/payload mismatch the transport bounds exist to
+		// prevent. The GitHub target is unchanged: its transport
+		// carries the event unbounded, so matching on the full label
+		// set stays correct there.
+		if p.opts.TargetForge == TargetForgeGitLab {
+			where := fmt.Sprintf("%s event on %s", event.Type, event.IssueKey)
+			ne.State.Labels = dispatch.LogBoundTransportLabels(where, ne.State.Labels)
+		}
 
 		if p.matcher != nil {
 			records, matchErr := p.matcher.Match(ctx, &ne)
 			if matchErr != nil {
+				// Counted beside validation failures so an
+				// all-matcher-error cycle fails the run at the
+				// guard above instead of advancing behind a
+				// green Run.
 				log.Printf("WARNING: matching event %s: %v", event.Key(), matchErr)
+				p.eventsMatchErrors++
 				continue
 			}
 			p.dispatches = append(p.dispatches, records...)

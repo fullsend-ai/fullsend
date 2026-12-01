@@ -2,8 +2,8 @@
 
 Read and write issue content across GitHub, GitLab, and Jira from
 custom agent scripts using `fullsend issues get`,
-`fullsend issues create`, `fullsend issues post-comment`, and
-`fullsend issues link`.
+`fullsend issues create`, `fullsend issues post-comment`,
+`fullsend issues link`, and `fullsend issues transition`.
 
 ## When to use
 
@@ -11,15 +11,59 @@ The built-in agent pipeline handles comment posting automatically for
 GitHub-sourced events and for Jira-sourced triage and code runs. Use these
 commands when:
 
+- An agent needs to **close an issue** or execute a configured Jira workflow transition.
+
 - A custom agent needs to post results back to **Jira** or **GitLab**.
 - An agent script needs to **read** issue content (title, body, labels,
   comments) from any tracker as structured JSON.
-- You need **sticky comments** (find-and-update-by-marker) on a
-  non-GitHub tracker.
+- An agent needs to **post a marked comment** (findable by its hidden
+  marker) on a non-GitHub tracker.
 - A workflow depends on **typed issue links** in Jira (for example, a
   bug that blocks a task).
 - A planning or decomposition script needs to **create** issues,
   including Jira sub-tasks under a parent issue.
+
+## Jira connection settings
+
+The Jira commands take every non-secret setting from the
+[`tracker.jira`](../../reference/config-reference.md#trackerjira-connection-and-polling-settings)
+mapping in the config.yaml under `--fullsend-dir`. There are no Jira URL or
+email flags and no `JIRA_*` environment variables:
+
+```yaml
+tracker:
+  jira:
+    base_url: https://myteam.atlassian.net
+    project: PROJ
+    # api_url: https://api.atlassian.com  # default
+    allowed_targets:
+      projects: [OPS]
+```
+
+- `base_url` and `project` are required. A config that only selects Jira
+  (`jira: {}`) is rejected for Jira API calls.
+- Requests go through the API gateway at `api_url`, which defaults to
+  `https://api.atlassian.com`. Issue links in the output use `base_url`.
+- `project` is the repository's primary project and the default
+  `--project`.
+- `issues create` and `issues transition` may target only `project` or a project listed in
+  `allowed_targets.projects`. Any other project is refused before Jira is
+  called.
+
+Credentials come only from the environment:
+
+- `FULLSEND_JIRA_TOKEN` (required unless client credentials are set) is a
+  scoped Jira API token.
+- `FULLSEND_JIRA_EMAIL` (optional) is the bot user's account email. When it
+  is set, the token is sent with Basic auth. When it is unset, the token is a
+  service-account token sent as a Bearer token.
+- `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are a service
+  account's OAuth 2.0 credential, used instead of the token and email. The
+  client exchanges them for a short-lived Bearer access token. Setting them
+  together with `FULLSEND_JIRA_TOKEN`, or only one of them, is an error.
+
+`--token` is rejected with `--tracker jira`, so the token never appears on
+the command line.
 
 ## `fullsend issues get`
 
@@ -34,15 +78,14 @@ fullsend issues get \
 ```
 
 For Jira, `--project` is the project key and `--number` is the numeric
-issue ID (not the human-readable key):
+issue ID (not the human-readable key). `--project` defaults to
+`tracker.jira.project`:
 
 ```bash
 fullsend issues get \
+  --fullsend-dir .fullsend \
   --tracker jira \
-  --project PROJ \
-  --number 101 \
-  --jira-url https://myteam.atlassian.net \
-  --jira-email you@example.com
+  --number 101
 ```
 
 The output JSON has `number`, `title`, `body`, `url`, `labels`, and
@@ -55,6 +98,7 @@ requested field that is unset or missing from the issue is `null`:
 
 ```bash
 fullsend issues get \
+  --fullsend-dir .fullsend \
   --tracker jira \
   --project PROJ \
   --number 101 \
@@ -87,24 +131,25 @@ otherwise ignored.
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--project` | Yes | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira) |
+| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`) |
 | `--number` | Yes | Issue number (must be a positive integer) |
-| `--token` | No | API token (default: env var per tracker) |
-| `--jira-url` | Jira only | Jira instance URL (default: `$JIRA_BASE_URL`) |
-| `--jira-email` | Jira only | Jira user email for auth (default: `$JIRA_USER_EMAIL`) |
+| `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fields` | Jira only | Comma-separated Jira custom field IDs (`customfield_<digits>`) to include under `custom_fields`. Repeatable. |
-| `--fullsend-dir` | No | Path to `.fullsend` config directory (sources defaults from its `config.yaml` when flags are omitted) |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
 
 ## `fullsend issues create`
 
 ### Prerequisites
 
-You need permission to create issues in the target project, its identifier
-(`owner/repo` for GitHub or GitLab, or a project key for Jira), and a tracker
-API token. Supply the token with `--token` or the relevant
-[environment variable](#environment-variables). For Jira Cloud, also supply
-the instance URL and user email with `--jira-url` and `--jira-email`, or set
-`JIRA_BASE_URL` and `JIRA_USER_EMAIL`. Jira also requires an issue type;
+You need permission to create issues in the target project and a tracker
+API token. For GitHub or GitLab, pass the project as `owner/repo` and supply
+the token with `--token` or the relevant
+[environment variable](#environment-variables). For Jira, configure the
+[Jira connection settings](#jira-connection-settings), set
+`FULLSEND_JIRA_TOKEN` (or the OAuth client credentials), and pass
+`--fullsend-dir`. `--project` defaults to
+`tracker.jira.project`. Another project must be listed in
+`tracker.jira.allowed_targets.projects`. Jira also requires an issue type;
 use the issue type's name or ID with `--type`.
 
 Creates a new issue and prints its number, URL, and (for Jira) key as
@@ -120,10 +165,12 @@ JSON:
 ```
 
 `key` is only present for Jira. `--body` is the issue description as
-Markdown, or `-` to read it from stdin (capped at 2 MiB). Jira issue
-descriptions are limited to 32 KiB of Markdown, whether supplied directly
-or through stdin. Fullsend converts that Markdown to Atlassian Document
-Format (ADF), Jira's structured format for rich text. Whitespace-only
+Markdown, or `-` to read it from stdin (capped at 2 MiB). Fullsend caps
+Jira issue descriptions at 32 KiB of Markdown — the limit its
+Markdown-to-ADF conversion enforces, not a verified Jira Cloud limit —
+whether supplied directly or through stdin. Fullsend converts that
+Markdown to Atlassian Document Format (ADF), Jira's structured format
+for rich text. Whitespace-only
 `--body` input (including whitespace read from stdin) is treated as empty
 and omitted from the Jira request rather than triggering an ADF conversion
 error.
@@ -141,14 +188,12 @@ parent issue, which is how Jira sub-tasks are created:
 
 ```bash
 cat plan.md | fullsend issues create \
+  --fullsend-dir .fullsend \
   --tracker jira \
-  --project PROJ \
   --type 10003 \
   --parent PROJ-42 \
   --title "Sub-task title" \
-  --body - \
-  --jira-url https://myteam.atlassian.net \
-  --jira-email you@example.com
+  --body -
 ```
 
 `--type` and `--parent` are only implemented for Jira so far. GitHub
@@ -162,37 +207,30 @@ an error rather than being silently ignored.
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--project` | Yes | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira) |
+| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`; any other key must be in `tracker.jira.allowed_targets.projects`) |
 | `--title` | Yes | Issue title |
 | `--body` | No | Issue description as Markdown, or `-` to read from stdin (default: empty) |
 | `--type` | Jira only (required) | Jira issue type: an all-digit value is an issue type ID (e.g. `10003`), anything else an issue type name (e.g. `Sub-task`) |
 | `--parent` | Jira only | Parent issue key (e.g. `PROJ-42`) for sub-task creation |
-| `--token` | No | API token (default: env var per tracker) |
-| `--jira-url` | Jira only | Jira instance URL (default: `$JIRA_BASE_URL`) |
-| `--jira-email` | Jira only | Jira user email for auth (default: `$JIRA_USER_EMAIL`) |
-| `--fullsend-dir` | No | Path to `.fullsend` config directory (sources a default `--tracker` from its `config.yaml` when the flag is omitted) |
+| `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
 
 ## `fullsend issues post-comment`
 
-Posts a comment with a sticky marker on an issue. On re-runs, finds
-the existing comment by its marker and its own author (see
-[Trust model](#trust-model)) and edits in-place. By default,
-old content is collapsed into `<details>` blocks to preserve history;
-set `keep_history: false` in config.yaml (or pass `--keep-history=false`)
-to replace the body with no history.
-This prevents comment flooding on re-runs. For GitHub and GitLab, the marker is embedded as an invisible
+Posts a comment carrying a hidden marker on an issue. Every run adds
+a new comment at the end of the thread: nothing is edited in place and
+there are no collapsed "Previous run" sections — the thread itself is
+the history. For GitHub and GitLab, the marker is embedded as an invisible
 HTML comment in the body. For Jira, the marker is stored as a comment
 entity property (Jira has no HTML comments, so a body-embedded marker
 would be visible to users).
 
 ```bash
 echo "Triage complete. See PR #99." | fullsend issues post-comment \
+  --fullsend-dir .fullsend \
   --tracker jira \
-  --project PROJ \
   --number 101 \
-  --marker "<!-- fullsend:triage-agent -->" \
-  --jira-url https://myteam.atlassian.net \
-  --jira-email you@example.com
+  --marker "<!-- fullsend:triage-agent -->"
 ```
 
 ### Flags
@@ -200,17 +238,15 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--project` | Yes | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira) |
+| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`) |
 | `--number` | Yes | Issue number (must be a positive integer) |
-| `--marker` | Yes | Sticky marker for idempotent updates (e.g. `<!-- fullsend:my-agent -->`). GitHub/GitLab: hidden HTML comment in body. Jira: comment entity property. |
+| `--marker` | Yes | Marker identifying this agent's comments (e.g. `<!-- fullsend:my-agent -->`). GitHub/GitLab: hidden HTML comment in body. Jira: comment entity property. |
 | `--result` | No | Path to comment body file, or `-` for stdin (default: `-`) |
-| `--token` | No | API token (default: env var per tracker) |
-| `--jira-url` | Jira only | Jira instance URL (default: `$JIRA_BASE_URL`) |
-| `--jira-email` | Jira only | Jira user email for auth (default: `$JIRA_USER_EMAIL`) |
-| `--dry-run` | No | Print what would be posted without posting or editing anything |
-| `--keep-history` | No | Append previous content as collapsed history blocks (default: `true`; set `false` to replace in-place) |
-| `--only-if-exists` | No | Update an existing comment with this marker but never create one. Use it for an all-clear result, so a findings comment from an earlier run is updated in place (the old findings are kept as collapsed history unless `--keep-history=false`) while a clean first run posts nothing. Only a comment whose author is exactly the identity posting matches; if that identity cannot be resolved, the command fails without posting. |
-| `--fullsend-dir` | No | Path to `.fullsend` config directory (sources defaults from its `config.yaml` when flags are omitted) |
+| `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
+| `--dry-run` | No | Print what would be posted without posting anything |
+| `--keep-history` | No | Deprecated: no effect. Every result is posted as a new comment; the flag stays accepted so existing callers keep working |
+| `--only-if-exists` | No | Post only when an earlier comment with this marker exists, so a run with no earlier comment posts nothing. Use it for an all-clear result, so it follows earlier findings at the end of the thread while a clean first run posts nothing. Only a comment whose author is exactly the identity posting matches; if that identity cannot be resolved, the command fails without posting. |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies defaults from its `config.yaml` when flags are omitted, including the [Jira connection settings](#jira-connection-settings) |
 
 ### Jira marker storage
 
@@ -230,12 +266,11 @@ equivalent, so `--tracker github` and `--tracker gitlab` fail with a
 
 ```bash
 fullsend issues link \
+  --fullsend-dir .fullsend \
   --tracker jira \
   --from PROJ-123 \
   --to PROJ-456 \
-  --type Blocks \
-  --jira-url https://myteam.atlassian.net \
-  --jira-email you@example.com
+  --type Blocks
 ```
 
 `--from` and `--to` are Jira issue keys (`PROJECT-NUMBER`); the two
@@ -254,10 +289,73 @@ created in the type's outward direction: the example above records that
 | `--from` | Yes | Source issue key (e.g. `PROJ-123`) |
 | `--to` | Yes | Target issue key (e.g. `PROJ-456`) |
 | `--type` | Yes | Link type name (e.g. `Blocks`), passed through verbatim |
-| `--token` | No | API token (default: env var per tracker) |
-| `--jira-url` | If env var unset | Jira instance URL (default: `$JIRA_BASE_URL`) |
-| `--jira-email` | If env var unset | Jira user email for auth (default: `$JIRA_USER_EMAIL`) |
-| `--fullsend-dir` | No | Path to `.fullsend` config directory (sources a default `--tracker` from its `config.yaml` when the flag is omitted) |
+| `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues transition`
+
+Close an issue through its tracker, or execute a named Jira workflow action:
+
+```bash
+fullsend issues transition --tracker github --project owner/repo \
+  --number 42 --state closed --comment "Triage complete."
+
+fullsend issues transition --fullsend-dir .fullsend --tracker jira \
+  --project PROJ --number 42 --transition "Review"
+
+fullsend issues transition --fullsend-dir .fullsend --tracker jira \
+  --number 42 --state closed --resolution "Fixed" --comment "Completed."
+```
+
+### Flags
+
+Exactly one of `--state`, `--transition`, or `--status` is required:
+
+| Flag | Meaning |
+|------|---------|
+| `--state closed` | Portable closure on GitHub, GitLab, and Jira. Jira selects a unique available transition whose destination has status category `done`. |
+| `--transition NAME` | Exact, case-sensitive Jira transition name, such as `Review`. This names an action, not its destination status. |
+| `--status NAME` | Exact Jira destination status name. Requires one available transition to that status. |
+| `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value. |
+| `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
+
+`--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token`
+follow the connection and authentication rules above. Jira rejects `--token`;
+credentials remain in the existing environment variables. `--number` must be
+positive. GitHub pull request numbers are rejected before any write. Jira requires
+its connection settings in the configuration directory. The target project must be
+`tracker.jira.project` or listed in `tracker.jira.allowed_targets.projects`;
+other projects are rejected before a client is built.
+
+The command prints JSON with `changed`, and, where available, `transition` and
+`status`. Portable closure of an already closed issue returns `changed: false`,
+but still posts a requested comment. For Jira, supplying `--resolution` on an
+already closed issue instead returns an error before posting a comment: no
+transition would run to apply that resolution. Explicit named transitions always execute,
+including self-transitions. The command does not infer that an unavailable action
+means the issue is already at the desired destination.
+
+Jira controls allowed source states and account permissions. The account needs
+issue visibility and Transition Issues permission (and permission to add a comment
+when one is requested). Zero or multiple matching actions fail without a write.
+When Jira requires a resolution without a default, the command selects it
+automatically only if the allowed-values list contains exactly one valid ID.
+Otherwise, supply `--resolution`; the command never chooses among different
+resolution meanings. A supplied `--comment` satisfies a required comment on the
+transition screen. Jira validates other required fields against the existing
+issue values. If a required field is missing, Jira rejects the transition and
+the command reports the API error. Complete those fields in Jira before retrying.
+
+A failure is nonzero. On GitHub/GitLab, a comment failure can leave the issue
+closed; the error reports that partial result. Network/server failures on the
+Jira transition POST are not automatically retried because the action may have
+already occurred. Inspect the issue before retrying any uncertain result; reruns
+can repeat comments or self-transition side effects. Normal rejected-request
+handling for rate limits and expired OAuth credentials remains in effect.
+
+The command runs only when invoked. It does not install event handlers or
+change the built-in code or triage harnesses. It updates issue lifecycle state,
+not GitHub Projects fields.
 
 ## Config-based default tracker
 
@@ -266,10 +364,14 @@ Set a default tracker in `.fullsend/config.yaml` to avoid passing
 
 ```yaml
 tracker:
-  jira: {}
+  jira:
+    base_url: https://myteam.atlassian.net
+    project: PROJ
 ```
 
 The provider block that is present under `tracker` selects the default.
+For Jira the same block also supplies the
+[connection settings](#jira-connection-settings).
 Existing configs that use the scalar form (`tracker: jira`) must be migrated
 to this form; the scalar is rejected.
 
@@ -280,21 +382,20 @@ for how the `tracker` field resolves through the config overlay chain.
 
 ## Trust model
 
-An existing comment is edited only when it carries the marker **and**
-its author is exactly the identity the command posts as: the login on
-GitHub and GitLab, where markers are hidden HTML comments in the body,
-and the account ID (from `GET /myself`) on Jira, where markers are
-comment entity properties. Display names and login shapes are never
-trusted. A comment anyone else wrote with the same marker, as body text
-or as a comment property on their own comment, is ignored, never edited.
-Anyone who can edit the command's own comments (a repository maintainer,
-or a Jira user with Edit All Comments) is still trusted: their edits are
-kept as history when the comment is next updated.
+A comment counts as this command's own only when it carries the marker
+**and** its author is exactly the identity the command posts as: the
+login on GitHub and GitLab, where markers are hidden HTML comments in
+the body, and the account ID (from `GET /myself`) on Jira, where
+markers are comment entity properties. Display names and login shapes
+are never trusted. A comment anyone else wrote with the same marker, as
+body text or as a comment property on their own comment, never counts,
+so it cannot gate `--only-if-exists` and it is never edited.
 
-If that identity cannot be resolved after a short retry, the command
-fails with an error naming the cause and posts or edits nothing, with or
-without `--only-if-exists`. Posting a new comment instead would leave the
-earlier one behind with content no later run updates. To recover:
+Every run posts a new comment, so a plain post resolves no identity.
+With `--only-if-exists`, if that identity cannot be resolved after a
+short retry the command fails with an error naming the cause and posts
+nothing — otherwise a planted marker could decide whether the comment
+is posted. To recover:
 
 1. Rerun the command. A transient API failure clears on its own.
 2. If it fails again, check that the token can read its own identity:
@@ -307,9 +408,12 @@ earlier one behind with content no later run updates. To recover:
 |----------|---------|-------------|
 | `GH_TOKEN` or `GITHUB_TOKEN` | GitHub | GitHub API token |
 | `GITLAB_TOKEN` | GitLab | GitLab API token |
-| `JIRA_TOKEN` | Jira | Jira API token |
-| `JIRA_BASE_URL` | Jira | Jira instance URL |
-| `JIRA_USER_EMAIL` | Jira | Email for Jira Cloud Basic auth |
+| `FULLSEND_JIRA_TOKEN` | Jira | Scoped Jira API token (required unless the OAuth client credentials are set) |
+| `FULLSEND_JIRA_EMAIL` | Jira | Bot user account email. When it is set, the token is sent with Basic auth. When it is unset, the token is a service-account token sent as a Bearer token |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Jira | A service account's OAuth 2.0 client credentials, used instead of `FULLSEND_JIRA_TOKEN` |
+
+Jira site and project settings are never read from the environment; see
+[Jira connection settings](#jira-connection-settings).
 
 ## See also
 

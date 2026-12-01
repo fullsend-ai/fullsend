@@ -1,9 +1,11 @@
 package jirapoll
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,6 +95,14 @@ func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int) ([]j
 	m.lastLimit = limit
 	if m.searchErr != nil {
 		return nil, m.searchErr
+	}
+	// The default mock serves an issue without labels with "labels": []
+	// (one shape Jira serves); rawSearchClient serves the raw nil shape
+	// instead, so tests pin both.
+	for i := range m.searchResult {
+		if m.searchResult[i].Fields.Labels == nil {
+			m.searchResult[i].Fields.Labels = []string{}
+		}
 	}
 	if limit > 0 && len(m.searchResult) > limit {
 		return m.searchResult[:limit], nil
@@ -264,9 +274,9 @@ func (m *stubMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispat
 func TestNew(t *testing.T) {
 	mc := newMockClient()
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	if p.opts.M != 50 {
 		t.Errorf("M = %d, want default 50", p.opts.M)
@@ -286,10 +296,10 @@ func TestRunEmptyPoll(t *testing.T) {
 	outputPath := filepath.Join(dir, "dispatches.json")
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	err := p.Run(context.Background())
@@ -318,10 +328,10 @@ func TestRun_AuthPreflightFailure(t *testing.T) {
 	outputPath := filepath.Join(dir, "dispatches.json")
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	err := p.Run(context.Background())
@@ -354,9 +364,9 @@ func TestRun_AuthPreflightInactiveAccount(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	err := p.Run(context.Background())
@@ -381,10 +391,10 @@ func TestRun_AuthPreflightSuccess(t *testing.T) {
 	outputPath := filepath.Join(dir, "dispatches.json")
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	err := p.Run(context.Background())
@@ -444,10 +454,10 @@ func TestRunHappyPath_CommentWithSlashCommand(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -471,6 +481,95 @@ func TestRunHappyPath_CommentWithSlashCommand(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected triage dispatch, got dispatches: %+v", dispatches)
+	}
+}
+
+// captureLog sends the standard logger's output to the returned buffer for
+// the rest of the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
+}
+
+// An event that fails normalized-event validation (here an issue id that
+// does not parse as an int, which becomes entity.id 0) is skipped instead of
+// dispatched: fullsend run would stop on it. strconv.Atoi returns the max int
+// with ErrRange for an out-of-range numeric id, so that row pins that
+// parseIssueID returns 0 on every parse error. A cycle in which every event
+// failed validation fails and holds the checkpoint (criterion 1 as amended
+// on PR #9191's review): the events are retried next cycle instead of being
+// dropped for good behind a green run.
+func TestRun_InvalidEventNotDispatched(t *testing.T) {
+	for _, id := range []string{"not-a-number", "99999999999999999999"} {
+		t.Run(id, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			mc.roleMembership = map[string]string{"557058:abc123def456": "Developers"}
+			mc.searchResult = []jira.Issue{{
+				ID:   id,
+				Key:  "PROJ-123",
+				Self: "https://acme.atlassian.net/rest/api/3/issue/" + id,
+				Fields: jira.IssueFields{
+					Summary:  "Test issue",
+					Labels:   []string{"bug"},
+					Status:   jira.Status{Name: "Open", StatusCategory: jira.StatusCategory{Key: "new"}},
+					Reporter: jira.User{AccountID: "reporter-id", AccountType: "atlassian"},
+					Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
+					Updated:  now.Format("2006-01-02T15:04:05.000-0700"),
+				},
+			}}
+			mc.comments["PROJ-123"] = []jira.Comment{{
+				ID:      "50001",
+				Body:    "/fs-triage check acceptance criteria",
+				Created: now.Format("2006-01-02T15:04:05.000-0700"),
+				Author:  jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"},
+			}}
+
+			outputPath := filepath.Join(t.TempDir(), "dispatches.json")
+			p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
+				TargetRepo:   "acme/platform",
+				JiraBaseURL:  "https://acme.atlassian.net",
+				JiraProjects: []string{"PROJ"},
+				OutputPath:   outputPath,
+			})
+			logBuf := captureLog(t)
+			err := p.Run(context.Background())
+			if err == nil {
+				t.Fatalf("Run() = nil error, want the all-invalid cycle to fail")
+			}
+			const wantErr = "failed normalized-event validation"
+			if !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("Run() error = %q, want it to name %q", err.Error(), wantErr)
+			}
+			// A comment event's key is comment-<id>, so the warning also
+			// names the issue the operator has to comment on again.
+			const want = "WARNING: skipping event comment-50001 for issue PROJ-123: normalized event: "
+			if !strings.Contains(logBuf.String(), want) {
+				t.Errorf("poll log lacks %q:\n%s", want, logBuf.String())
+			}
+			const summary = "WARNING: skipped 2 of 2 events this cycle because they failed normalized-event validation"
+			if !strings.Contains(logBuf.String(), summary) {
+				t.Errorf("poll log lacks %q:\n%s", summary, logBuf.String())
+			}
+			data, err := os.ReadFile(outputPath)
+			if err != nil {
+				t.Fatalf("read output: %v", err)
+			}
+			var dispatches []DispatchRecord
+			if err := json.Unmarshal(data, &dispatches); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if len(dispatches) != 0 {
+				t.Errorf("expected no dispatches for an invalid event, got %+v", dispatches)
+			}
+			if got, err := p.readLastCheck(context.Background(), "PROJ-123"); err != nil || !got.IsZero() {
+				t.Errorf("PROJ-123 lastCheck = %v (err %v), want held at zero so the cycle retries the events", got, err)
+			}
+		})
 	}
 }
 
@@ -507,9 +606,9 @@ func TestRunDispatchWriteFailure_NoCheckpointCommitted(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 		// A path under a nonexistent directory: os.WriteFile fails.
 		OutputPath: filepath.Join(t.TempDir(), "no-such-dir", "dispatches.json"),
 	})
@@ -559,10 +658,10 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -600,9 +699,9 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	if err := p.advanceLastCheck(context.Background(), "PROJ-123", storedLastCheck); err != nil {
 		t.Fatalf("seed lastCheck: %v", err)
@@ -612,6 +711,7 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 		ID:  "10042",
 		Key: "PROJ-123",
 		Fields: jira.IssueFields{
+			Labels:   []string{},
 			Reporter: jira.User{AccountID: "reporter-id"},
 			Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
@@ -628,6 +728,54 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 	}
 	if len(p.dispatches) == 0 {
 		t.Error("expected the comment after lastCheck to still dispatch")
+	}
+}
+
+// TestRun_NoActorEventSkippedWithoutRoster: an event with no actor fails
+// validation and is skipped, so it must not load the project-role roster;
+// a roster failure would otherwise fail the cycle and hold the checkpoint.
+// With every event of the cycle invalid, Run fails and holds the checkpoint
+// (criterion 1 as amended on PR #9191's review).
+func TestRun_NoActorEventSkippedWithoutRoster(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	mc.roleErr = fmt.Errorf("jira api: 503 service unavailable")
+	mc.searchResult = []jira.Issue{
+		{
+			ID:  "10042",
+			Key: "PROJ-123",
+			Fields: jira.IssueFields{
+				Reporter: jira.User{},
+				Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
+			},
+		},
+	}
+	mc.comments["PROJ-123"] = []jira.Comment{
+		{
+			ID:      "1",
+			Body:    "/fs-code fix it",
+			Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
+			Author:  jira.User{},
+		},
+	}
+
+	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+	})
+	logBuf := captureLog(t)
+	if err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "failed normalized-event validation") {
+		t.Fatalf("Run() error = %v, want the all-invalid cycle to fail", err)
+	}
+	if mc.roleActorsCalls != 0 {
+		t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
+	}
+	if !strings.Contains(logBuf.String(), "WARNING: skipping event comment-1 for issue PROJ-123") {
+		t.Errorf("poll log lacks the skip warning:\n%s", logBuf.String())
+	}
+	if got, err := p.readLastCheck(context.Background(), "PROJ-123"); err != nil || !got.IsZero() {
+		t.Errorf("PROJ-123 lastCheck = %v (err %v), want held at zero so the cycle retries the events", got, err)
 	}
 }
 
@@ -660,9 +808,9 @@ func TestRunRoleLoadFailure_FailsCycle(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	if err := p.Run(context.Background()); err == nil {
@@ -698,7 +846,7 @@ func TestDetectChanges_EditedCommentAttributedToEditor(t *testing.T) {
 		},
 	}
 
-	p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProject: "PROJ"})
+	p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProjects: []string{"PROJ"}})
 	issue := jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
@@ -722,6 +870,118 @@ func TestDetectChanges_EditedCommentAttributedToEditor(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("expected the edited comment to surface")
+	}
+}
+
+// TestEditedComment_IsEntityAssigneeFollowsEditor checks that an edited
+// comment is judged by its editor: the assignee editing someone else's
+// comment yields true, and another user editing the assignee's comment
+// yields false.
+func TestEditedComment_IsEntityAssigneeFollowsEditor(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lastCheck := now.Add(-1 * time.Hour)
+	created := now.Add(-48 * time.Hour).Format("2006-01-02T15:04:05.000-0700")
+	updated := now.Add(-10 * time.Minute).Format("2006-01-02T15:04:05.000-0700")
+
+	tests := []struct {
+		name         string
+		author       string
+		editor       string
+		wantAssignee bool
+	}{
+		{"assignee edits another user's comment", "other-b", "assignee-a", true},
+		{"another user edits the assignee's comment", "assignee-a", "other-b", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := newMockClient()
+			mc.comments["PROJ-123"] = []jira.Comment{{
+				ID:           "1",
+				Body:         "/fs-code",
+				Created:      created,
+				Updated:      updated,
+				Author:       jira.User{AccountID: tc.author, AccountType: "atlassian"},
+				UpdateAuthor: jira.User{AccountID: tc.editor, AccountType: "atlassian"},
+			}}
+			p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProjects: []string{"PROJ"}})
+			issue := jira.Issue{
+				ID:  "10042",
+				Key: "PROJ-123",
+				Fields: jira.IssueFields{
+					Reporter: jira.User{AccountID: "reporter-r"},
+					Assignee: jira.User{AccountID: "assignee-a"},
+					Created:  created,
+				},
+			}
+			result, err := p.detectChanges(context.Background(), issue, lastCheck)
+			if err != nil {
+				t.Fatalf("detectChanges() error: %v", err)
+			}
+			var found bool
+			for _, e := range result.events {
+				if e.Type != "comment_added" || e.CommentID != "1" {
+					continue
+				}
+				found = true
+				ne := p.toNormalizedEvent(e)
+				if ne.Actor.ID != tc.editor {
+					t.Errorf("actor.id = %q, want the editor %q", ne.Actor.ID, tc.editor)
+				}
+				if ne.Actor.IsEntityAssignee != tc.wantAssignee {
+					t.Errorf("actor.is_entity_assignee = %v, want %v", ne.Actor.IsEntityAssignee, tc.wantAssignee)
+				}
+			}
+			if !found {
+				t.Fatal("expected the edited comment to surface")
+			}
+		})
+	}
+}
+
+// TestDetectChanges_CarriesAssignee checks that opened, comment and
+// changelog events carry the issue's assignee for the
+// actor.is_entity_assignee check.
+func TestDetectChanges_CarriesAssignee(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ts := now.Add(-time.Minute).Format("2006-01-02T15:04:05.000-0700")
+	mc := newMockClient()
+	mc.comments["PROJ-123"] = []jira.Comment{
+		{ID: "1", Body: "/fs-code", Created: ts, Author: jira.User{AccountID: "assignee-a"}},
+	}
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		{
+			ID:      "100",
+			Created: ts,
+			Author:  jira.User{AccountID: "assignee-a"},
+			Items:   []jira.ChangeItem{{Field: "labels", ToString: "ready-to-code"}},
+		},
+	}
+
+	p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProjects: []string{"PROJ"}})
+	issue := jira.Issue{
+		ID:  "10042",
+		Key: "PROJ-123",
+		Fields: jira.IssueFields{
+			Reporter: jira.User{AccountID: "reporter-r"},
+			Assignee: jira.User{AccountID: "assignee-a"},
+			Created:  ts,
+		},
+	}
+	result, err := p.detectChanges(context.Background(), issue, time.Time{})
+	if err != nil {
+		t.Fatalf("detectChanges() error: %v", err)
+	}
+	types := map[string]bool{}
+	for _, e := range result.events {
+		types[e.Type] = true
+		if e.Assignee.AccountID != "assignee-a" {
+			t.Errorf("%s event Assignee = %q, want assignee-a", e.Type, e.Assignee.AccountID)
+		}
+	}
+	for _, want := range []string{"opened", "comment_added", "label_changed"} {
+		if !types[want] {
+			t.Errorf("expected a %s event, got %v", want, types)
+		}
 	}
 }
 
@@ -808,14 +1068,15 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	if _, err := p.processIssue(context.Background(), jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
 		Fields: jira.IssueFields{
+			Labels:   []string{},
 			Reporter: jira.User{AccountID: "reporter-id"},
 			Created:  now.Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
@@ -824,7 +1085,7 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 		_ = lastCheck
 		t.Fatalf("processIssue() error: %v", err)
 	}
-	if len(p.dispatches) > maxEventsPerIssue {
+	if len(p.dispatches) != maxEventsPerIssue {
 		t.Errorf("dispatched %d records, want capped at %d", len(p.dispatches), maxEventsPerIssue)
 	}
 }
@@ -874,10 +1135,10 @@ func TestRunLabelChange(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"code"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -942,10 +1203,10 @@ func TestRunBotFiltering(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1025,10 +1286,10 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1137,10 +1398,10 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1248,10 +1509,10 @@ func TestRunLockContention(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1316,7 +1577,7 @@ func TestRunStaleLock(t *testing.T) {
 	p := newTestPoller(mc, router, Options{
 		TargetRepo:     "acme/platform",
 		JiraBaseURL:    "https://acme.atlassian.net",
-		JiraProject:    "PROJ",
+		JiraProjects:   []string{"PROJ"},
 		OutputPath:     outputPath,
 		StaleThreshold: 15 * time.Minute,
 	})
@@ -1424,13 +1685,19 @@ func TestFilterLockedErrorsWhenAllLockReadsFail(t *testing.T) {
 // against JQL injection even though the key is already validated upstream.
 func TestSearchCandidatesQuotesProjectKey(t *testing.T) {
 	mc := newMockClient()
-	p := newTestPoller(mc, nil, Options{JiraProject: "PROJ"})
+	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}})
 
-	if _, err := p.searchCandidates(context.Background()); err != nil {
+	jql, err := p.searchJQL()
+	if err != nil {
+		t.Fatalf("searchJQL() error: %v", err)
+	}
+	if _, err := p.searchCandidates(context.Background(), jql); err != nil {
 		t.Fatalf("searchCandidates() error: %v", err)
 	}
 
-	want := `project = "PROJ" AND statusCategory != Done ORDER BY updated DESC`
+	// The default predicate is config.DefaultJiraPollQuery, scoped exactly
+	// as the CLI's tracker.jira.poll default is.
+	want := `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`
 	if mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
@@ -1445,9 +1712,9 @@ func TestSearchCandidatesBoundsBySettingM(t *testing.T) {
 	for i := range mc.searchResult {
 		mc.searchResult[i] = jira.Issue{ID: fmt.Sprintf("%d", i+1), Key: fmt.Sprintf("PROJ-%d", i+1)}
 	}
-	p := newTestPoller(mc, nil, Options{JiraProject: "PROJ", M: 50})
+	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}, M: 50})
 
-	candidates, err := p.searchCandidates(context.Background())
+	candidates, err := p.searchCandidates(context.Background(), `project = "PROJ"`)
 	if err != nil {
 		t.Fatalf("searchCandidates() error: %v", err)
 	}
@@ -1497,10 +1764,10 @@ func TestRunNoChangesSinceLastCheck(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1569,10 +1836,10 @@ func TestRunMultipleEvents(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1741,9 +2008,9 @@ func TestDetectChanges_FirstPoll(t *testing.T) {
 	mc := newMockClient()
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -1794,9 +2061,9 @@ func TestDetectChanges_FirstPoll_BackfillWindow(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -1872,9 +2139,9 @@ func TestDetectChanges_EditedComment(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -1921,9 +2188,9 @@ func TestDetectChanges_FirstPoll_UnparseableCreated(t *testing.T) {
 	mc := newMockClient()
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -1982,9 +2249,9 @@ func TestDetectChanges_CommentTimestampFallbacks(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2054,9 +2321,9 @@ func TestDetectChanges_StatusChange(t *testing.T) {
 	mc.statuses["Open"] = jira.Status{Name: "Open", StatusCategory: jira.StatusCategory{Key: "new"}}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2254,9 +2521,9 @@ func TestDetectChanges_UnsupportedFieldAdvancesMaxSeen(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2408,10 +2675,10 @@ func TestRunFirstPoll_NoLockProperty(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -2476,10 +2743,10 @@ func TestRunUnsupportedChangelogField_AdvancesLastCheck(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -2565,10 +2832,10 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -2576,7 +2843,7 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 	}
 
 	// Verify the actor was resolved to "write" (Developers role) via group.
-	if role, ok := p.roleMembership["group-member-user"]; !ok {
+	if role, ok := membershipOf(p, "PROJ")["group-member-user"]; !ok {
 		t.Error("expected group-member-user to be in roleMembership")
 	} else if role != "Developers" {
 		t.Errorf("roleMembership[group-member-user] = %q, want %q", role, "Developers")
@@ -2656,17 +2923,17 @@ func TestRunPerActorGroupResolution_HighestPriorityWins(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
 
-	if role := p.roleMembership["dual-group-user"]; role != "Administrators" {
+	if role := membershipOf(p, "PROJ")["dual-group-user"]; role != "Administrators" {
 		t.Errorf("roleMembership[dual-group-user] = %q, want %q (highest priority)", role, "Administrators")
 	}
 }
@@ -2717,17 +2984,17 @@ func TestRunPerActorGroupResolution_DirectPlusGroupPriority(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
 
-	if role := p.roleMembership["dev-and-admin-user"]; role != "Administrators" {
+	if role := membershipOf(p, "PROJ")["dev-and-admin-user"]; role != "Administrators" {
 		t.Errorf("roleMembership[dev-and-admin-user] = %q, want %q (direct Developers + group Administrators should upgrade)", role, "Administrators")
 	}
 }
@@ -2772,17 +3039,17 @@ func TestRunPerActorGroupResolution_NoGroupMatch(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
 
-	if _, ok := p.roleMembership["outsider-user"]; ok {
+	if _, ok := membershipOf(p, "PROJ")["outsider-user"]; ok {
 		t.Error("expected outsider-user to NOT be in roleMembership")
 	}
 }
@@ -2854,10 +3121,10 @@ func TestRunPerActorGroupResolution_APIError(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	// Should fail closed: even one actor's lookup failure fails this
@@ -2868,7 +3135,7 @@ func TestRunPerActorGroupResolution_APIError(t *testing.T) {
 	}
 
 	// group-user-fail should NOT be in roleMembership (API failed).
-	if _, ok := p.roleMembership["group-user-fail"]; ok {
+	if _, ok := membershipOf(p, "PROJ")["group-user-fail"]; ok {
 		t.Error("expected group-user-fail to NOT be in roleMembership after API error")
 	}
 }
@@ -2909,14 +3176,74 @@ func TestRunPerActorGroupResolution_AllActorsAPIError(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	// Should fail because ALL actors have errors and only 1 issue → all failed.
 	if err := p.Run(context.Background()); err == nil {
 		t.Fatal("expected Run() to fail when all actor group lookups fail for all issues")
+	}
+}
+
+func TestPoller_DispatchesStructuredEventPayload(t *testing.T) {
+	dir := t.TempDir()
+	outputPath := filepath.Join(dir, "dispatches.json")
+	p := &Poller{
+		dispatches: []DispatchRecord{
+			{
+				Agent:        "code",
+				Role:         "code",
+				SourceRepo:   "acme/platform",
+				EventType:    "comment_added",
+				EventPayload: json.RawMessage(`{"entity":{"key":"PROJ-123"},"comment":{"id":"comment-456"},"pull_request":{"head":{"sha":"abc1234"}}}`),
+				StatusRepo:   "acme/platform",
+				StatusNumber: "100",
+			},
+		},
+	}
+
+	if err := p.writeDispatches(outputPath); err != nil {
+		t.Fatalf("writeDispatches: %v", err)
+	}
+
+	content, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("read dispatches: %v", err)
+	}
+
+	// Ensure event_payload was marshaled as an unescaped object, not a JSON string literal.
+	if strings.Contains(string(content), `"event_payload": "{\`) {
+		t.Errorf("event_payload is string-escaped, want structured JSON object:\n%s", string(content))
+	}
+	if !strings.Contains(string(content), `"event_payload": {`) {
+		t.Errorf("event_payload missing structured object format:\n%s", string(content))
+	}
+
+	// Verify unmarshaling into a matrix slice of maps (matching GitHub Actions strategy matrix)
+	var matrix []map[string]any
+	if err := json.Unmarshal(content, &matrix); err != nil {
+		t.Fatalf("unmarshal into matrix: %v", err)
+	}
+	if len(matrix) != 1 {
+		t.Fatalf("matrix len = %d, want 1", len(matrix))
+	}
+	payloadMap, ok := matrix[0]["event_payload"].(map[string]any)
+	if !ok {
+		t.Fatalf("event_payload is type %T, want map[string]any", matrix[0]["event_payload"])
+	}
+	commentMap, ok := payloadMap["comment"].(map[string]any)
+	if !ok || commentMap["id"] != "comment-456" {
+		t.Errorf("payloadMap[comment][id] = %v, want comment-456", payloadMap["comment"])
+	}
+	prMap, ok := payloadMap["pull_request"].(map[string]any)
+	if !ok {
+		t.Fatalf("payloadMap[pull_request] is type %T, want map[string]any", payloadMap["pull_request"])
+	}
+	headMap, ok := prMap["head"].(map[string]any)
+	if !ok || headMap["sha"] != "abc1234" {
+		t.Errorf("payloadMap[pull_request][head][sha] = %v, want abc1234", headMap["sha"])
 	}
 }

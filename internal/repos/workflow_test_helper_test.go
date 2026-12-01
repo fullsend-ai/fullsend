@@ -8,6 +8,41 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
+// jiraOAuthWorkflowFixture stands in for a reusable workflow that declares
+// the Jira OAuth client credential secrets. jiraPreOAuthWorkflowFixture is
+// a pre-OAuth workflow that exists but lacks those declarations.
+// jiraAuthListsWorkflowFixture also declares the jira authorization list
+// secrets, like the current release.
+const (
+	jiraOAuthWorkflowFixture = `name: Jira poll
+on:
+  workflow_call:
+    secrets:
+      FULLSEND_JIRA_TOKEN:
+        required: false
+      FULLSEND_JIRA_CLIENT_ID:
+        required: false
+      FULLSEND_JIRA_CLIENT_SECRET:
+        required: false
+`
+	jiraPreOAuthWorkflowFixture = `name: Jira poll
+on:
+  workflow_call:
+    secrets:
+      FULLSEND_JIRA_TOKEN:
+        required: false
+`
+	jiraAuthListsWorkflowFixture = jiraOAuthWorkflowFixture + `      FULLSEND_JIRA_WRITE_GROUPS:
+        required: false
+      FULLSEND_JIRA_WRITE_ACCOUNTS:
+        required: false
+      FULLSEND_JIRA_TRIAGE_GROUPS:
+        required: false
+      FULLSEND_JIRA_TRIAGE_ACCOUNTS:
+        required: false
+`
+)
+
 func makeWorkflow(ref string) []byte {
 	return []byte(fmt.Sprintf(`name: fullsend
 on:
@@ -42,6 +77,9 @@ func newFakeClientForBatch(repos ...string) *forge.FakeClient {
 			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+path.repoPath+"@"+ref] = content
 		}
 	}
+	// v1.0.0 is the current-release fixture for tests that enable GitHub
+	// Jira polling. Older pins intentionally lack this file in the fixture.
+	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@v1.0.0"] = []byte(jiraAuthListsWorkflowFixture)
 	// A GitHub OpenAI install that cannot fetch its explicit pin's scaffold
 	// fails closed, so the default test pin serves the embedded per-repo
 	// shim and thin callers, which forward the key and match what the
@@ -51,6 +89,11 @@ func newFakeClientForBatch(repos ...string) *forge.FakeClient {
 		panic(err)
 	}
 	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@v1.0.0"] = shim
+	stub, err := scaffold.FullsendRepoFile(scaffold.ForkPRStubTemplate)
+	if err != nil {
+		panic(err)
+	}
+	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubForkPRStubPath+"@v1.0.0"] = stub
 	for _, path := range scaffold.PerRepoThinCallerPaths() {
 		raw, err := scaffold.FullsendRepoFile(path)
 		if err != nil {
@@ -83,6 +126,10 @@ func reusableWorkflowFixture(forward, gcpRequired bool) []byte {
 	fmt.Fprintf(&b, "name: reusable\non:\n  workflow_call:\n    secrets:\n")
 	for _, name := range openAIWIFGCPSecrets {
 		fmt.Fprintf(&b, "      %s:\n        required: %t\n", name, gcpRequired)
+	}
+	// Current releases also declare the optional Jira OAuth credentials.
+	for _, name := range jiraOAuthSecrets {
+		fmt.Fprintf(&b, "      %s:\n        required: false\n", name)
 	}
 	b.WriteString("jobs:\n  agent:\n    runs-on: ubuntu-latest\n    permissions:\n      id-token: write\n    steps:\n      - name: Run agent\n        uses: ./.defaults/\n        env:\n          REPO_FULL_NAME: ${{ github.repository }}\n")
 	if forward {

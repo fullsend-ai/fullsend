@@ -24,6 +24,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/netutil"
+	"github.com/fullsend-ai/fullsend/internal/urlutil"
 	"gopkg.in/yaml.v3"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -71,15 +72,97 @@ func ValidInferenceAuths() []string {
 	return []string{InferenceAuthVertexWIF, InferenceAuthOpenAIAPIKey, InferenceAuthOpenAIWIF}
 }
 
-// ValidateInferenceAuth accepts an empty value (inherit) or one of
-// ValidInferenceAuths. The key names the offending field or flag in the
+// ValidateInferenceAuth accepts an empty value (inherit), one of
+// ValidInferenceAuths, or a mix of them (see InferenceAuthSelection),
+// each listed once. The key names the offending field or flag in the
 // error message.
 func ValidateInferenceAuth(key, value string) error {
-	if value == "" || slices.Contains(ValidInferenceAuths(), value) {
+	if value == "" {
 		return nil
 	}
-	return fmt.Errorf("%s %q is not a valid inference authentication method; valid values: %s",
-		key, value, strings.Join(ValidInferenceAuths(), ", "))
+	seen := make(map[string]bool)
+	for _, method := range strings.Split(value, ",") {
+		method = strings.TrimSpace(method)
+		if !slices.Contains(ValidInferenceAuths(), method) {
+			return fmt.Errorf("%s %q is not a valid inference authentication method; valid values: %s",
+				key, method, strings.Join(ValidInferenceAuths(), ", "))
+		}
+		if seen[method] {
+			return fmt.Errorf("%s lists inference authentication method %q more than once", key, method)
+		}
+		seen[method] = true
+	}
+	return nil
+}
+
+// inferenceAuthMethods returns the methods an effective inference.auth
+// selects, in the order they are listed. Empty entries are skipped; an
+// empty selection (gateway-only past RequireInferenceAuth) returns nil.
+func inferenceAuthMethods(auth string) []string {
+	var methods []string
+	for _, method := range strings.Split(auth, ",") {
+		if method = strings.TrimSpace(method); method != "" {
+			methods = append(methods, method)
+		}
+	}
+	return methods
+}
+
+// inferenceAuthHas reports whether the effective inference.auth selects
+// method, alone or as part of a mix.
+func inferenceAuthHas(auth, method string) bool {
+	return slices.Contains(inferenceAuthMethods(auth), method)
+}
+
+// InferenceAuthSelection is the inference.auth value in repos.yaml. It
+// selects one method (a scalar, for example "vertex-wif") or a mix of
+// methods (a list, for example [openai-api-key, vertex-wif]), so a
+// repository can keep the fullsend-managed credentials of more than one
+// method. A mix is held as the methods joined by commas, and a scalar may
+// spell a mix the same way ("openai-api-key,vertex-wif"). The scalar is
+// the one form fullsend writes, both from `fullsend repos set` and when it
+// rewrites the whole manifest, so a selection has one on-disk spelling; a
+// list is still accepted on load.
+type InferenceAuthSelection string
+
+// UnmarshalYAML accepts a scalar or a list of scalars. Entries are trimmed.
+// An empty list and an empty list entry are rejected: an empty selection
+// would otherwise silently inherit the parent level's selection.
+func (s *InferenceAuthSelection) UnmarshalYAML(n *yaml.Node) error {
+	badForm := fmt.Errorf("line %d: inference.auth must be an inference authentication method or a list of methods", n.Line)
+	switch n.Kind {
+	case yaml.ScalarNode:
+		var v string
+		if err := n.Decode(&v); err != nil {
+			return badForm
+		}
+		if strings.Contains(v, ",") {
+			parts := strings.Split(v, ",")
+			for i := range parts {
+				parts[i] = strings.TrimSpace(parts[i])
+			}
+			v = strings.Join(parts, ",")
+		}
+		*s = InferenceAuthSelection(v)
+		return nil
+	case yaml.SequenceNode:
+		var vs []string
+		if err := n.Decode(&vs); err != nil {
+			return badForm
+		}
+		if len(vs) == 0 {
+			return fmt.Errorf("line %d: inference.auth list must name at least one method", n.Line)
+		}
+		for i := range vs {
+			vs[i] = strings.TrimSpace(vs[i])
+			if vs[i] == "" {
+				return fmt.Errorf("line %d: inference.auth list must not contain an empty entry", n.Line)
+			}
+		}
+		*s = InferenceAuthSelection(strings.Join(vs, ","))
+		return nil
+	}
+	return badForm
 }
 
 // InferenceSettings is the nested inference block in repos.yaml. It may
@@ -88,9 +171,11 @@ func ValidateInferenceAuth(key, value string) error {
 // values are supplied on the command line and never stored here.
 type InferenceSettings struct {
 	// Auth selects which managed inference credentials the repository
-	// needs: "vertex-wif", "openai-api-key" or "openai-wif". Empty
-	// inherits from the next level (entry → forge section → defaults).
-	Auth string `yaml:"auth,omitempty"`
+	// needs: "vertex-wif", "openai-api-key" or "openai-wif", or a list
+	// mixing them. Empty inherits from the next level (entry → forge
+	// section → defaults); a narrower level replaces the inherited
+	// selection rather than adding to it.
+	Auth InferenceAuthSelection `yaml:"auth,omitempty"`
 }
 
 // validForges is the set of accepted forge values.
@@ -113,6 +198,9 @@ type Manifest struct {
 	Defaults DefaultsConfig  `yaml:"defaults,omitempty"`
 	GitHub   *PlatformConfig `yaml:"github,omitempty"`
 	GitLab   *PlatformConfig `yaml:"gitlab,omitempty"`
+	// Forgejo declares named Forgejo instances and the repositories each
+	// one manages (see ForgejoConfig).
+	Forgejo *ForgejoConfig `yaml:"forgejo,omitempty"`
 
 	// sourceRemote and sourceDir are set only when the manifest is loaded
 	// through LoadManifest. They keep config preset paths tied to the
@@ -127,6 +215,8 @@ type Manifest struct {
 	// legacyTrackingMigrations lists the config layers whose legacy
 	// tracker/create_issues keys were converted on parse (#9075).
 	legacyTrackingMigrations []LegacyTrackingMigration
+	// sourceData is the content LoadManifest parsed.
+	sourceData []byte
 }
 
 // PlatformConfig holds per-platform infrastructure settings and the
@@ -229,8 +319,14 @@ type RepoEntry struct {
 	// Config is a sparse managed .fullsend/config.yaml for this
 	// repository (ADR 0122). It accepts every per-repo config field,
 	// including runtime and allowed_remote_resources, and overrides the
-	// forge section's config and defaults.config.
+	// forge section's config and defaults.config. A glob entry refuses
+	// trace_context, which only a concrete entry may declare.
 	Config config.ManagedConfig `yaml:"config,omitempty"`
+	// AllowInsecurePipelineVariables is the ADR 0175 opt-in: fullsend
+	// accepts a ci_pipeline_variables_minimum_override_role weaker than
+	// no_one_allowed for this repository and warns on every run. GitLab
+	// only, and only on a concrete entry, never a glob.
+	AllowInsecurePipelineVariables bool `yaml:"allow_insecure_pipeline_variables,omitempty"`
 }
 
 // DefaultsConfig holds default field values applied to every repo
@@ -254,9 +350,10 @@ type DefaultsConfig struct {
 	// SHA256 is an optional digest verified against the fetched preset.
 	ConfigBase ConfigBase `yaml:"config_base,omitempty"`
 	// Config is a fleet-wide sparse managed .fullsend/config.yaml layer
-	// (ADR 0122). It accepts every per-repo config field, including
-	// runtime and allowed_remote_resources, and is overridden by the forge
-	// section's config and each repository entry's config.
+	// (ADR 0122). It accepts every per-repo config field except
+	// trace_context, including runtime and allowed_remote_resources, and is
+	// overridden by the forge section's config and each repository entry's
+	// config.
 	Config config.ManagedConfig `yaml:"config,omitempty"`
 }
 
@@ -278,6 +375,12 @@ type ResolvedRepo struct {
 	Repo  string
 	Forge string
 	Entry RepoEntry
+	// glob names the glob entry that selected the repository in glob
+	// expansion, such as "acme/api*", and is empty otherwise. For a concrete
+	// selection that expansion missed, lookupManifestEntry finds the
+	// covering glob the way carveOutForForge does: ignoring case, the first
+	// in its forge section.
+	glob string
 }
 
 // ResolvedConfig is the fully resolved configuration for a single
@@ -315,7 +418,9 @@ type ResolvedConfig struct {
 	// InferenceAuth is the resolved inference authentication method
 	// (entry, then forge section, then defaults). Empty means no level
 	// declared one; RequireInferenceAuth turns that into an actionable
-	// error for install, convergence, and status.
+	// error for install, convergence, and status unless the effective
+	// configuration routes inference through the inference gateway
+	// (gateway-only: no provider credentials are provisioned).
 	InferenceAuth string
 	// Vendor is true when the fullsend binary and content should be
 	// vendored into the repo for offline CI.
@@ -377,6 +482,11 @@ type ResolvedConfig struct {
 	// order. Nil when ConfigManaged is false. It does not bake in code
 	// defaults or config.base.yaml.
 	Managed config.PerRepoConfigWriter
+	// ConfigSchema is the per-repo configuration schema the repository's
+	// effective fullsend_ref reads (#9292). Install, convergence and status
+	// set it from resolveManagedConfigSchema before rendering Managed; the
+	// zero value renders the running binary's schema.
+	ConfigSchema managedConfigSchema
 	// ManifestSource is the sanitized HTTPS URL of the repos.yaml manifest
 	// this configuration was resolved from, written after the ownership
 	// marker in the managed .fullsend/config.yaml. Empty when the manifest
@@ -545,11 +655,19 @@ func LoadManifest(ctx context.Context, pathOrURL string) (*Manifest, error) {
 	}
 	m.sourceRemote = sourceRemote
 	m.sourceDir = sourceDir
+	m.sourceData = data
 	if sourceRemote {
 		m.sourceURL = sanitizeManifestSource(pathOrURL)
 	}
 
 	return &m, nil
+}
+
+// LoadedBytes returns the content LoadManifest parsed, so a caller that
+// rewrites the file can refuse one that changed since. It is nil for a
+// manifest built in memory.
+func (m *Manifest) LoadedBytes() []byte {
+	return m.sourceData
 }
 
 // SafeDialContext wraps a net.Dialer to reject connections to
@@ -747,7 +865,7 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		return fmt.Errorf("unsupported manifest version %d (expected 1)", m.Version)
 	}
 
-	if err := checkInferenceAuth("defaults.inference.auth", m.Defaults.Inference.Auth); err != nil {
+	if err := checkInferenceAuth("defaults.inference.auth", string(m.Defaults.Inference.Auth)); err != nil {
 		return err
 	}
 	var err error
@@ -772,12 +890,12 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		if p.cfg == nil {
 			continue
 		}
-		if err := checkInferenceAuth(p.name+".inference.auth", p.cfg.Inference.Auth); err != nil {
+		if err := checkInferenceAuth(p.name+".inference.auth", string(p.cfg.Inference.Auth)); err != nil {
 			return err
 		}
 		for i := range p.cfg.Repos {
 			e := &p.cfg.Repos[i]
-			if err := checkInferenceAuth(fmt.Sprintf("%s.repos[%s].inference.auth", p.name, e.Name), e.Inference.Auth); err != nil {
+			if err := checkInferenceAuth(fmt.Sprintf("%s.repos[%s].inference.auth", p.name, e.Name), string(e.Inference.Auth)); err != nil {
 				return err
 			}
 			if e.ConfigBase.resolvedSource, err = m.validateConfigSource(fmt.Sprintf("%s.repos[%d].config_base.source", p.name, i), e.ConfigBase.Source); err != nil {
@@ -824,11 +942,8 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		if mintURL == "" && mintMode == MintModePublic {
 			mintURL = DefaultPublicMintURL
 		}
-		if mintURL != "" {
-			mu, err := url.Parse(mintURL)
-			if err != nil || mu.Scheme != "https" || mu.Host == "" {
-				return fmt.Errorf("github.mint_url must be a valid HTTPS URL, got %q", mintURL)
-			}
+		if mintURL != "" && !urlutil.IsMintURL(mintURL) {
+			return fmt.Errorf("github.mint_url must be a valid HTTPS URL, or http on localhost/127.0.0.1, got %q", mintURL)
 		}
 		if m.GitHub.FullsendRef != "" && !IsValidRef(m.GitHub.FullsendRef) {
 			return fmt.Errorf("github.fullsend_ref %q contains invalid characters; only alphanumeric, dot, underscore, and hyphen are allowed", m.GitHub.FullsendRef)
@@ -885,6 +1000,10 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		if err := m.validatePlatformRepos(ForgeGitLab, m.GitLab, allSeen); err != nil {
 			return err
 		}
+	}
+
+	if err := m.Forgejo.validate(); err != nil {
+		return err
 	}
 
 	if err := validateManifestManaged(m); err != nil {
@@ -945,6 +1064,14 @@ func (m *Manifest) validatePlatformRepos(forgeName string, platform *PlatformCon
 				return fmt.Errorf("%s.repos[%d]: app_set is only supported for GitHub repos", forgeName, i)
 			}
 		}
+		if entry.AllowInsecurePipelineVariables {
+			if forgeName != ForgeGitLab {
+				return fmt.Errorf("%s.repos[%d]: allow_insecure_pipeline_variables is only supported for GitLab repos", forgeName, i)
+			}
+			if strings.ContainsAny(parts[1], "*?[") {
+				return fmt.Errorf("%s.repos[%d]: allow_insecure_pipeline_variables needs a concrete owner/repo entry, not the glob %q", forgeName, i, entry.Name)
+			}
+		}
 
 		// Validate per-repo app_set override (GitHub). The "none" sentinel
 		// resets to the built-in default and skips format validation.
@@ -955,11 +1082,8 @@ func (m *Manifest) validatePlatformRepos(forgeName string, platform *PlatformCon
 		}
 
 		// Validate per-repo mint_url override.
-		if entry.MintURL != "" && entry.MintURL != NoneSentinel {
-			mu, muErr := url.Parse(entry.MintURL)
-			if muErr != nil || mu.Scheme != "https" || mu.Host == "" {
-				return fmt.Errorf("%s.repos[%d]: per-repo mint_url must be a valid HTTPS URL, got %q", forgeName, i, entry.MintURL)
-			}
+		if entry.MintURL != "" && entry.MintURL != NoneSentinel && !urlutil.IsMintURL(entry.MintURL) {
+			return fmt.Errorf("%s.repos[%d]: per-repo mint_url must be a valid HTTPS URL, or http on localhost/127.0.0.1, got %q", forgeName, i, entry.MintURL)
 		}
 
 		// Validate per-repo mint_mode override.
@@ -1186,6 +1310,7 @@ func (m *Manifest) ExpandGlobsFor(ctx context.Context, clients ForgeClientFactor
 					Repo:  repo.Name,
 					Forge: p.name,
 					Entry: entry,
+					glob:  g.entry.Name,
 				}
 			}
 		}
@@ -1289,7 +1414,7 @@ func (m *Manifest) resolveWithEntry(owner, repo, forgeName string, platform *Pla
 	cfg.Runtime = firstNonEmpty(entry.Config.ExplicitRuntime(), platform.Config.ExplicitRuntime(), m.Defaults.Config.ExplicitRuntime())
 	// InferenceAuth: entry, then forge section, then defaults. There is
 	// deliberately no built-in fallback (see RequireInferenceAuth).
-	cfg.InferenceAuth = firstNonEmpty(entry.Inference.Auth, platform.Inference.Auth, m.Defaults.Inference.Auth)
+	cfg.InferenceAuth = firstNonEmpty(string(entry.Inference.Auth), string(platform.Inference.Auth), string(m.Defaults.Inference.Auth))
 	// Vendor: per-repo *bool overrides defaults *bool; default is false.
 	cfg.Vendor = resolveBoolField(entry.Vendor, m.Defaults.Vendor, false)
 	// Signoff: entry, then forge section, then defaults; default false.
@@ -1352,10 +1477,20 @@ func (m *Manifest) resolveWithEntry(owner, repo, forgeName string, platform *Pla
 
 // RequireInferenceAuth returns an actionable configuration error when no
 // manifest level (entry, forge section, defaults) selects an inference
-// authentication method for this repository, or when the effective
-// selection is not a valid method. Install, convergence, and status call
-// it before any dependent forge reads or writes; uninstall deliberately
-// does not, so incomplete or older installations can still be cleaned up.
+// authentication method for this repository and its effective
+// configuration does not route inference through the inference gateway,
+// or when the effective selection is not a valid method. Install,
+// convergence, and status call it before any dependent forge reads or
+// writes; uninstall deliberately does not, so incomplete or older
+// installations can still be cleaned up.
+//
+// A complete inference.gateway block (ADR 0137) in the effective
+// configuration — the managed configuration layered over the declared
+// preset in ProposedBase — authenticates on its own, so with no
+// inference.auth the repository is gateway-only: an empty InferenceAuth
+// past this check means convergence provisions no provider credentials.
+// Callers load the declared preset into ProposedBase first, so a gateway
+// the preset supplies counts too.
 func (c ResolvedConfig) RequireInferenceAuth() error {
 	if c.InferenceAuth != "" {
 		if err := ValidateInferenceAuth("inference.auth", c.InferenceAuth); err != nil {
@@ -1366,16 +1501,53 @@ func (c ResolvedConfig) RequireInferenceAuth() error {
 		}
 		return nil
 	}
+	gateway := c.effectiveInferenceGateway()
+	if !gateway.IsZero() {
+		if missing := gateway.Missing(); len(missing) > 0 {
+			return fmt.Errorf("no inference authentication selected for %s/%s: the effective inference.gateway is partial (missing %s), so it cannot route inference; complete it, or set inference.auth (%s) on the repository entry, in the %s section, or under defaults in repos.yaml",
+				c.Owner, c.Repo, strings.Join(missing, " and "), strings.Join(ValidInferenceAuths(), " or "), c.Forge)
+		}
+		if err := gateway.ValidateEffective(); err != nil {
+			return fmt.Errorf("no inference authentication selected for %s/%s: the effective inference.gateway is invalid, so it cannot route inference: %w", c.Owner, c.Repo, err)
+		}
+		if c.Forge == ForgeGitLab && !gateway.IsAPIKey() {
+			return fmt.Errorf("no inference authentication selected for %s/%s: an oidc inference.gateway route is supported on GitHub only (the runtime fetches its assertion from the GitHub Actions OIDC endpoint, so no route applies on GitLab); set inference.gateway.auth to %s, or set inference.auth (%s) on the repository entry, in the %s section, or under defaults in repos.yaml",
+				c.Owner, c.Repo, config.GatewayAuthAPIKey, strings.Join(ValidInferenceAuths(), " or "), c.Forge)
+		}
+		return nil
+	}
 	return fmt.Errorf("no inference authentication selected for %s/%s: set inference.auth (%s) on the repository entry, in the %s section, or under defaults in repos.yaml (for example: fullsend repos set defaults.inference.auth %s)",
 		c.Owner, c.Repo, strings.Join(ValidInferenceAuths(), " or "), c.Forge, InferenceAuthVertexWIF)
 }
 
+// requiresGatewayAPIKey reports whether the repository is gateway-only
+// (no inference.auth) and its effective inference.gateway block uses the
+// api-key mode, so FULLSEND_INFERENCE_GATEWAY_API_KEY must exist for its
+// runs to authenticate. Setup never writes that secret; the repository
+// admin sets it, so install and status only check that it is present.
+func (c ResolvedConfig) requiresGatewayAPIKey() bool {
+	return c.InferenceAuth == "" && c.effectiveInferenceGateway().IsAPIKey()
+}
+
+// effectiveInferenceGateway returns the inference.gateway block of the
+// effective configuration: the managed configuration layered over the
+// declared preset in ProposedBase. It is zero when no layer declares one
+// or when the layers cannot be read (the callers that read them report
+// that error).
+func (c ResolvedConfig) effectiveInferenceGateway() config.InferenceGatewayConfig {
+	declared, err := config.DeclaredInfrastructureValues(c.Managed, c.ProposedBase)
+	if err != nil {
+		return config.InferenceGatewayConfig{}
+	}
+	return declared.InferenceGateway
+}
+
 // ValidateInferenceAuthForForge rejects an inference.auth selection the
 // forge cannot satisfy. OpenAI Workload Identity Federation exchanges a
-// GitHub Actions OIDC token, so it is GitHub only; a GitLab repository
-// must use openai-api-key (or vertex-wif) instead.
+// GitHub Actions OIDC token, so it is GitHub only, alone or in a mix; a
+// GitLab repository must use openai-api-key (or vertex-wif) instead.
 func ValidateInferenceAuthForForge(forgeName, auth string) error {
-	if auth == InferenceAuthOpenAIWIF && forgeName == ForgeGitLab {
+	if inferenceAuthHas(auth, InferenceAuthOpenAIWIF) && forgeName == ForgeGitLab {
 		return fmt.Errorf("inference.auth %s is supported on GitHub only (the exchange needs a GitHub Actions OIDC token); use %s or %s for GitLab repositories",
 			InferenceAuthOpenAIWIF, InferenceAuthOpenAIAPIKey, InferenceAuthVertexWIF)
 	}
@@ -1682,7 +1854,28 @@ func (m *Manifest) VendorSelected(filter []string) (bool, error) {
 // up needing a trailer. Even so, a glob entry that an earlier glob entry
 // fully covers can never win resolution, so it is ignored (see
 // globShadowedByEarlier).
-func (m *Manifest) SignoffForgesFor(filter []string) ([]string, error) {
+//
+// skip names repositories (owner/repo, any case) that get no scaffold
+// commit, such as those install skips: an explicit entry or a concrete
+// filter pattern in skip needs no trailer. A glob entry still counts, as it
+// may select other repositories.
+func (m *Manifest) SignoffForgesFor(filter, skip []string) ([]string, error) {
+	skipped := make(map[string]bool, len(skip))
+	for _, name := range skip {
+		skipped[strings.ToLower(name)] = true
+	}
+	if len(filter) > 0 {
+		var kept []string
+		for _, pattern := range filter {
+			if isGlob(pattern) || !skipped[strings.ToLower(pattern)] {
+				kept = append(kept, pattern)
+			}
+		}
+		if len(kept) == 0 {
+			return nil, nil
+		}
+		filter = kept
+	}
 	var forges []string
 	for _, forgeName := range []string{ForgeGitHub, ForgeGitLab} {
 		platform := m.PlatformFor(forgeName)
@@ -1690,7 +1883,7 @@ func (m *Manifest) SignoffForgesFor(filter []string) ([]string, error) {
 			continue
 		}
 		for i, e := range platform.Repos {
-			if globShadowedByEarlier(platform.Repos[:i], e) {
+			if globShadowedByEarlier(platform.Repos[:i], e) || (!isGlob(e.Name) && skipped[strings.ToLower(e.Name)]) {
 				continue
 			}
 			needed, err := m.entryNeedsSignoff(forgeName, e, filter)

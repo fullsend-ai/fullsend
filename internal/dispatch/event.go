@@ -58,10 +58,11 @@ type TransitionReview struct {
 
 // Actor identifies who triggered the event.
 type Actor struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind"`
-	Role           string `json:"role"`
-	IsEntityAuthor bool   `json:"is_entity_author"`
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	Role             string `json:"role"`
+	IsEntityAuthor   bool   `json:"is_entity_author"`
+	IsEntityAssignee bool   `json:"is_entity_assignee"`
 }
 
 // RoleLevel returns the numeric level for a normalized role string.
@@ -126,4 +127,13 @@ type Source struct {
 // EventRouter routes a NormalizedEvent to zero or more stage names.
 type EventRouter interface {
 	Route(event *NormalizedEvent) ([]string, error)
+}
+
+// ReasonRouter is optionally implemented by an EventRouter that can say
+// why an event routed to no stages. RouteWithReason returns the same
+// stages and error as Route, plus a short human-readable reason that is
+// non-empty only when no stage was selected. Callers use it for logging
+// only; it must not change the routing decision.
+type ReasonRouter interface {
+	RouteWithReason(event *NormalizedEvent) (stages []string, reason string, err error)
 }

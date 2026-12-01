@@ -71,7 +71,8 @@ Those blocks are not `config_base` presets: `config` is a sparse overlay
 written to `.fullsend/config.yaml`, while `config_base` copies a preset
 byte-for-byte to `.fullsend/config.base.yaml`. Managed blocks use this
 same schema (every field, including `runtime` and
-`allowed_remote_resources`) and the per-field merge rules below. The former
+`allowed_remote_resources`, except `trace_context`, which only a concrete
+repository entry accepts) and the per-field merge rules below. The former
 sibling `runtime` / `allowed_remote_resources` keys under `defaults` and
 repository entries are rejected. Managed configuration is
 not an opt-in: every repository selected from the manifest has a managed
@@ -92,7 +93,7 @@ the proposed overlay on the proposed (declared) preset rather than the
 installed base; an absent base is an empty layer, so adding a preset is
 compared too. A pristine first install (no installation, no overlay and no
 base) has nothing to compare against and inherits the preset. See
-[Repo Management — Managed configuration](../getting-started/repo-management.md#managed-configuration).
+[fullsend repos — Managed configuration](../../cli/repos.md#managed-configuration).
 
 ### Marshal behavior
 
@@ -134,7 +135,7 @@ the overlay → base → code defaults chain.
 | `version` | `string` | Scalar override | `"1"` |
 | `runtime` | `string` | Scalar override | `"claude"` |
 | `kill_switch` | `*bool` | Scalar override | `false` (inactive) |
-| `keep_history` | `*bool` | Scalar override | `true` (history appended) |
+| `keep_history` | `*bool` | Scalar override | `true` (deprecated: no effect) |
 | `roles` | `[]string` | Replace if set | `PerRepoDefaultRoles()` |
 | `agents` | `[]AgentEntry` | Keyed merge by `DerivedName()` | `nil` (none) |
 | `allowed_remote_resources` | `[]string` | Union with deny-all | `DefaultAllowedRemoteResources()` |
@@ -155,20 +156,33 @@ the overlay → base → code defaults chain.
 | `inference.gateway.messages_auth_header` | `string` (nested) | Scalar override | `""` (empty; means `authorization`) |
 | `inference.gateway.models` / `inference.gateway.models_file` | `map` / `string` (nested) | Model list replaced as one unit | `nil` (none) |
 | `models.aliases` | `map[string]string` (nested) | Per-key merge | `nil` (fleet defaults) |
+| `connections` | `map[string]SecretConnection` | Per-name merge; a layer replaces a whole entry ([details](../../reference/config-reference.md#connections)) | `nil` (none) |
+| `secrets` | `map[string]SecretSource` | Per-name merge; a layer replaces a whole entry, including `vault_secrets` ([details](../../reference/config-reference.md#connections)) | `nil` (native sources) |
+| `entity_sources` | `map[string]EntitySource` | Per-name merge; a layer replaces a whole entry | `nil` (none) |
+| `artifacts.content` | `string` (nested) | Scalar override | `"all"` |
+| `artifacts.by_source` | `map[string]string` (nested) | Per-key merge | `nil` (no per-source levels) |
+| `progress.verbosity` | `string` (nested) | Scalar override | `"full"` |
+| `progress.by_source` | `map[string]string` (nested) | Per-key merge | `nil` (no per-source levels) |
 | `tracker` | `*TrackingConfig` | Replace whole object if set | `nil` |
 | `status_notifications` | `*StatusNotificationConfig` | Replace whole object if set | `nil` |
 | `authorization` | `[]AuthorizationProvider` | Overlay only (not layered) | `nil` |
+| `trace_context` | `*TraceContextConfig` | Overlay only (not layered) | `nil` |
 
 `authorization` is overlay-only: setting it in `config.base.yaml` has no
 effect, so each repo must opt in explicitly.
 
-### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger` on `agents:` entries
+`trace_context` is overlay-only too: `config.base.yaml` never supplies it. The
+repository's concrete `repos.yaml` entry is the only managed layer that may
+declare it, and install renders the whole block into the managed overlay. See
+[Config Reference — `trace_context`](../../reference/config-reference.md#trace_context).
 
-An `agents:` entry may set `runtime`, `model`, `effort`, `subagents` and
-`trigger` for that agent. The `ref` field records the branch or tag that was resolved when
-the agent was adopted via `agent add`; `agent update` re-resolves against
-this ref instead of the default branch when it is present (empty for
-SHA-pinned or legacy entries).
+### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `harness` on `agents:` entries
+
+An `agents:` entry may set `runtime`, `model`, `effort`, `subagents`,
+`trigger` and a `harness:` block for that agent. The `ref` field records the
+branch or tag that was resolved when the agent was adopted via `agent add`;
+`agent update` re-resolves against this ref instead of the default branch
+when it is present (empty for SHA-pinned or legacy entries).
 
 An enabled entry without `source:` is an *override-only* entry that tunes a
 built-in agent by name (or, in an overlay, a custom agent registered in the
@@ -179,6 +193,17 @@ parent's. `subagents` uses
 per-key merge: overlay entries override or tombstone (`~`) individual
 persona keys while unstated keys inherit from the parent. There is no way to
 unset a parent's scalar value from the overlay short of restating the entry.
+
+The `harness:` block does not merge field by field like the other settings.
+Each layer's block stays a layer of the harness chain. The chain is the
+agent's harness, then the `config.base.yaml` block, then the `config.yaml`
+block, composed by the `base:` rules. The overlay can replace a base value
+but not remove it. An overlay entry with no block, an empty one
+(`harness: {}`) or a null one keeps the base block
+([ADR 0162](../../ADRs/0162-agent-entries-may-carry-harness-overrides.md);
+see the [`harness` field](../../reference/config-reference.md#agents)).
+`repos.yaml` managed blocks render into one `config.yaml`, so only one of the
+`defaults`, forge and repository `config` layers may set an agent's block.
 
 ```yaml
 # config.base.yaml (preset)
@@ -195,6 +220,14 @@ agents:
 
 Precedence at run time: flag > env var > the agent's entry > repo-wide
 `runtime:` / harness default.
+
+An entry's `entities:` field (`AgentEntry.Entities`, an `EntityBindings` map
+from slot name to a list of entity source names) composes by slot name. An
+overlay that lists a slot replaces that slot's inherited list, including with
+an explicitly empty list. Slots the overlay does not list inherit from the
+parent, and an overlay entry with no `entities:` keeps the parent's bindings.
+The names refer to `native`, a reserved provider name, or an effective
+`entity_sources` entry.
 
 ### Scalar override fields
 
@@ -213,20 +246,14 @@ unset, the accessor falls through to the base layer, then to code defaults.
   - `*false` (explicit `kill_switch: false`) — locally set to inactive.
     Does **not** fall through.
   - `*true` (explicit `kill_switch: true`) — locally set to active.
-- **`keep_history`**: Pointer to bool (`*bool`). Controls whether sticky
-  comment updates (from `post-review`, `post-comment`, and
-  `issues post-comment`) append the previous body as a collapsed
-  "Previous run" `<details>` block. Uses the same three-state pointer
-  semantics as `kill_switch`:
-  - `nil` (key omitted) — unset, falls through to parent.
-    Code default is `true` (history appended, preserving existing
-    behavior).
-  - `*true` (explicit `keep_history: true`) — updates collapse old
-    content into history blocks.
-  - `*false` (explicit `keep_history: false`) — updates replace the
-    comment body in-place with no history. Useful when accumulated
-    "Previous run" blocks add unwanted noise (e.g., when comments are
-    synced to Jira where `<details>` does not render as collapsible).
+- **`keep_history`**: Pointer to bool (`*bool`). Deprecated: no effect.
+  Sticky comments were removed, so every result from `post-review`,
+  `post-comment`, and `issues post-comment` is posted as a new comment
+  and nothing is folded into "Previous run" blocks. The field keeps the
+  same three-state pointer semantics as `kill_switch` (`nil` falls
+  through to parent, an explicit value is a local decision) and stays
+  accepted so existing layered configs keep resolving until a cleanup
+  removes it.
 
 ### `mint_url` and `inference` — scalar override
 
@@ -434,12 +461,29 @@ composition). It uses special three-way semantics:
 | Non-empty list | **Union** of overlay entries ∪ parent entries |
 
 When the overlay provides a non-empty list and a parent exists, the
-effective value is the union of both lists (overlay entries first, then
-any parent entries not already present). Code defaults are provided
+accessor-level value is the union of both lists (overlay entries first,
+then any parent entries not already present). A Forgejo agent-definition
+source (`FULLSEND_FORGEJO_URL`) is never added to the code defaults, so a
+repository that resolves built-in agents from it must list
+`<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/` explicitly (see
+[Agent definitions from a Forgejo instance](../../cli/run.md#agent-definitions-from-a-forgejo-instance)). Code defaults are provided
 solely by the terminal `perRepoDefaults` parent — intermediate parents
 may return whatever allowlist they want, including omitting the built-in
 prefixes. The union does **not** force-append code defaults after the
 parent union.
+
+Command loaders then resolve the effective command-level list from that
+accessor-level value: every command family ensures fullsend's default
+prefixes on top of a non-empty result (see the rule paragraph in
+[Harness Field Reference](../../contributing/harness-fields.md)). An
+explicit `[]` as the resolved effective value stays deny-all, but a
+non-empty overlay list over a base layer's `allowed_remote_resources: []`
+(or over any parent whose list lacks the built-in prefixes, in which case
+that parent's own entries are kept too) resolves to the overlay entries
+plus the built-in prefixes. Managed `repos.yaml` layers are the one
+exception: they reject a non-empty list declared below an explicit `[]`,
+so that shape fails validation there instead of resolving (the error tells
+you to declare the full list in a single layer).
 
 Example:
 
@@ -472,7 +516,7 @@ The `tracker` field is the single, provider-discriminated issue-tracker
 mapping (`github`, `gitlab`, or `jira`; at most one). It replaces the former
 scalar `tracker` field, which is no longer accepted. The provider block that
 is present is the default for `--tracker` on `fullsend issues get`,
-`create`, `post-comment`, and `link` (`link` supports only Jira, so a `github`
+`create`, `post-comment`, `transition`, and `link` (`link` supports only Jira, so a `github`
 or `gitlab` provider makes it fail with a not-supported error unless
 `--tracker jira` is passed); an explicit `--tracker` flag overrides it. When
 no provider block is set, `--tracker` is required on every `fullsend issues`
@@ -553,10 +597,10 @@ compiled-in defaults apply:
 | `version` | `"1"` |
 | `runtime` | `"claude"` |
 | `kill_switch` | `false` (inactive) |
-| `keep_history` | `true` (history appended) |
+| `keep_history` | `true` (deprecated: no effect) |
 | `roles` | `["triage", "coder", "review", "fix", "retro", "prioritize"]` |
 | `agents` | `nil` (none configured) |
-| `allowed_remote_resources` | `["https://raw.githubusercontent.com/fullsend-ai/fullsend/", "https://raw.githubusercontent.com/fullsend-ai/agents/"]` |
+| `allowed_remote_resources` | `["https://raw.githubusercontent.com/fullsend-ai/fullsend/", "https://raw.githubusercontent.com/fullsend-ai/agents/"]`, plus `https://<host>/fullsend-ai/fullsend/raw/` and `https://<host>/fullsend-ai/agents/raw/` when `GITHUB_SERVER_URL` names a host other than `github.com`. A Forgejo agent source (`FULLSEND_FORGEJO_URL`) is never added; list `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/` explicitly |
 | `forge` | `""` (GitHub) |
 | `mint_url` | `"https://mint.fullsend.sh"` (hosted public mint) |
 | `inference.provider` | `"vertex"` |
@@ -569,6 +613,7 @@ compiled-in defaults apply:
 | `tracker` | `nil` (no provider — `--tracker` is required unless set) |
 | `status_notifications` | `nil` |
 | `authorization` | `nil` |
+| `trace_context` | `nil` (no trace-context keys) |
 
 ## Related
 

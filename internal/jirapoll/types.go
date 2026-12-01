@@ -60,8 +60,8 @@ type Options struct {
 	GitLabURL               string           // GitLab instance URL when TargetForge is TargetForgeGitLab; part of the coordination namespace
 	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab)
 	JiraBaseURL             string           // Jira instance base URL
-	JiraProject             string           // Jira project key for default JQL
-	JQL                     string           // Custom JQL override
+	JiraProjects            []string         // Jira project keys every search is scoped to; required, non-empty, no duplicates
+	JQL                     string           // JQL predicate (optionally with a trailing ORDER BY) scoped to JiraProjects; empty means config.DefaultJiraPollQuery
 	OutputPath              string           // Path to write dispatch records JSON
 	M                       int              // Max candidate issues per cycle (default: 50)
 	N                       int              // Max issues to process per cycle (default: 5)
@@ -128,12 +128,13 @@ func (a Authorization) labelMode() string {
 
 // JiraEvent is the intermediate event representation, analogous to poll.RoutableEvent.
 type JiraEvent struct {
-	Type      string    // "comment_added", "label_changed", "opened", "reopened", "edited", "closed"
-	IssueID   string    // Jira numeric issue ID
-	IssueKey  string    // e.g., "PROJ-123"
-	IssueURL  string    // Browse URL
-	UpdatedAt time.Time // When this event occurred
-	Labels    []string  // Current labels at event time
+	IssueType *jira.IssueType // Current issue type; nil when Jira omits it
+	Type      string          // "comment_added", "label_changed", "opened", "reopened", "edited", "closed"
+	IssueID   string          // Jira numeric issue ID
+	IssueKey  string          // e.g., "PROJ-123"
+	IssueURL  string          // Browse URL
+	UpdatedAt time.Time       // When this event occurred
+	Labels    []string        // Current labels at event time
 
 	// Comment fields (when Type == "comment_added")
 	CommentID     string
@@ -150,6 +151,10 @@ type JiraEvent struct {
 
 	// Issue reporter (for is_entity_author check)
 	Reporter jira.User
+
+	// Issue assignee (for is_entity_assignee check); zero value when
+	// the issue is unassigned.
+	Assignee jira.User
 }
 
 // Key returns a deduplication key for the event.

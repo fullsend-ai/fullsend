@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
+	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/poll"
@@ -161,10 +163,17 @@ func newPollCmd() *cobra.Command {
 	cmd.Flags().StringVar(&outputPath, "output", "", "Path to write dispatches JSON (jira-poll only; required for --target-forge github, optional for --target-forge gitlab; ignored by --forge gitlab)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", "", "path to the .fullsend configuration directory")
 	_ = cmd.MarkFlagRequired("fullsend-dir")
-	cmd.Flags().StringVar(&jiraURL, "jira-url", "", "Jira instance base URL (default: $JIRA_BASE_URL)")
-	cmd.Flags().StringVar(&jiraProject, "jira-project", "", "Jira project key for JQL scoping")
-	cmd.Flags().StringVar(&jqlOverride, "jql", "", "Custom JQL override")
-	cmd.Flags().StringVar(&targetRepo, "target-repo", "", "GitHub repo slug where agents run (default: $GITHUB_REPOSITORY; jira-poll with --target-forge github only)")
+	// --jira-url, --jira-project, and --jql are no longer supported: the
+	// jira-poll driver reads these settings from tracker.jira (#9077). The
+	// flags stay registered, hidden, so a stale invocation fails with a
+	// migration hint instead of a bare "unknown flag" error.
+	cmd.Flags().StringVar(&jiraURL, "jira-url", "", "Removed: set tracker.jira.base_url in config.yaml")
+	cmd.Flags().StringVar(&jiraProject, "jira-project", "", "Removed: set tracker.jira.project in config.yaml")
+	cmd.Flags().StringVar(&jqlOverride, "jql", "", "Removed: set tracker.jira.poll.query in config.yaml")
+	for _, name := range []string{"jira-url", "jira-project", "jql"} {
+		_ = cmd.Flags().MarkHidden(name)
+	}
+	cmd.Flags().StringVar(&targetRepo, "target-repo", "", "GitHub owner/repo slug where agents run, without '..' (default: $GITHUB_REPOSITORY; jira-poll with --target-forge github only)")
 	cmd.Flags().StringVar(&targetForge, "target-forge", jirapoll.TargetForgeGitHub, "Forge the jira-poll driver dispatches agents to: 'github' (write --output for reusable-dispatch.yml) or 'gitlab' (start the project's protected agent pipelines; uses --project and --gitlab-url)")
 	cmd.Flags().StringVar(&modeFlag, "mode", "", "Poll mode: 'slash' (slash commands only) or 'events' (labels, merges, non-slash notes)")
 	cmd.MarkFlagsOneRequired("forge", "input-driver")
@@ -174,12 +183,19 @@ func newPollCmd() *cobra.Command {
 }
 
 func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir string) error {
-	args, err := validateJiraPollArgs(jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir)
+	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride)
 	if err != nil {
 		return err
 	}
+	args, err := validateJiraPollArgs(settings, targetRepo, outputPath, fullsendDir)
+	if err != nil {
+		return err
+	}
+	if !settings.enabled {
+		return skipDisabledJiraPoll(cmd, args.outputPath)
+	}
 
-	jiraClient, err := buildJiraClient(args.jiraURL)
+	jiraClient, err := buildJiraClient(args.jira, os.Getenv)
 	if err != nil {
 		return fmt.Errorf("create Jira client: %w", err)
 	}
@@ -189,7 +205,7 @@ func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRe
 		return fmt.Errorf("build CEL matcher: %w", err)
 	}
 
-	poller := jirapoll.New(jiraClient, matcher, jiraPollOptions(args, matcher))
+	poller := jirapoll.New(jiraClient, matcher, jiraPollOptions(args, matcher, os.Getenv))
 	return poller.Run(cmd.Context())
 }
 
@@ -321,11 +337,102 @@ func gitlabChildDispatchJobToken(getenv func(string) string) (string, error) {
 	}
 }
 
+// jiraPollSettings are the Jira connection and poll settings the jira-poll
+// driver reads from the canonical entity-source configuration
+// (config.ResolveEntityConfig): either the lookup scope translated from
+// tracker.jira, or explicit Jira entity sources bound to an agent's primary
+// source slot (#9884).
+type jiraPollSettings struct {
+	baseURL  string   // the Jira connection's base_url: the Jira site URL
+	apiURL   string   // the Jira connection's api_url, or its default
+	projects []string // the selected sources' projects; the poller scopes the query to exactly this set
+	query    string   // the selected sources' query; for tracker.jira, poll.query or the default
+	enabled  bool     // a selected source permits discovery (tracker.jira.poll.enabled is true)
+	sources  []string // the selected entity source names, for diagnostics
+}
+
+// loadJiraPollSettings resolves the Jira site, API gateway, project set, and
+// query from the effective entity-source configuration (see
+// config.EntityConfig.JiraDiscoveryScope). The config is the only source of
+// these settings; legacy tracker.jira settings reach the poller through the
+// canonical model as a one-project scope, and an explicit Jira source's
+// projects list supplies the whole set. The poller always scopes the query
+// to the project set, with any ORDER BY last. The removed --jira-url,
+// --jira-project, and --jql flags are rejected with a pointer to the config
+// fields, and environment variables such as JIRA_BASE_URL are not read.
+func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPollSettings, error) {
+	var removed []string
+	for _, f := range []struct{ flag, value string }{
+		{"--jira-url", jiraURL}, {"--jira-project", jiraProject}, {"--jql", jql},
+	} {
+		if f.value != "" {
+			removed = append(removed, f.flag)
+		}
+	}
+	if len(removed) > 0 {
+		return jiraPollSettings{}, fmt.Errorf("%s no longer supported: the jira-poll driver reads the Jira site, project, and query "+
+			"from tracker.jira.base_url, tracker.jira.project, and tracker.jira.poll.query (or a Jira entity source) in config.yaml", strings.Join(removed, ", "))
+	}
+	cfg, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
+	if err != nil {
+		return jiraPollSettings{}, fmt.Errorf("load config: %w", err)
+	}
+	pr, ok := cfg.(config.PerRepoConfigReader)
+	if !ok {
+		return jiraPollSettings{}, fmt.Errorf("the jira-poll driver requires a per-repo config.yaml")
+	}
+	// The poller needs only Jira sources, which do not depend on the
+	// configuration origin, so none is guessed from the runner.
+	ec, err := config.ResolveEntityConfig(pr, nil)
+	if err != nil {
+		return jiraPollSettings{}, fmt.Errorf("invalid entity-source configuration: %w", err)
+	}
+	scope, err := ec.JiraDiscoveryScope()
+	if err != nil {
+		return jiraPollSettings{}, err
+	}
+	if scope.Enabled {
+		// buildJiraClient reuses the job's existing Jira credentials for any
+		// endpoint, which the entity-source contract allows only for the
+		// connection translated from tracker.jira. An explicit connection
+		// needs its own provisioned host binding, which does not exist yet.
+		if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
+			return jiraPollSettings{}, err
+		}
+		for _, name := range scope.Sources {
+			if c := ec.Sources[name].Connection; c.Origin != config.EntryTranslated {
+				return jiraPollSettings{}, fmt.Errorf("entity source %q uses explicit connection %q: the jira-poll driver has no separately provisioned credential binding for explicit Jira connections, so it supports only the connection translated from tracker.jira", name, c.Name)
+			}
+		}
+	}
+	return jiraPollSettings{
+		baseURL:  scope.Connection.BaseURL,
+		apiURL:   scope.Connection.EffectiveAPIURL(),
+		projects: scope.Projects,
+		query:    scope.Query,
+		enabled:  scope.Enabled,
+		sources:  scope.Sources,
+	}, nil
+}
+
+// skipDisabledJiraPoll ends a jira-poll run without contacting Jira when
+// tracker.jira.poll.enabled is not true. When an output path is set it
+// writes an empty dispatch list, as a cycle with no dispatches does, so a
+// downstream dispatch step sees no work rather than a missing file.
+func skipDisabledJiraPoll(cmd *cobra.Command, outputPath string) error {
+	fmt.Fprintln(cmd.ErrOrStderr(), "Jira polling is disabled (tracker.jira.poll.enabled is not true in config.yaml, and no Jira entity source with discovery is bound to an agent's source slot); skipping the poll cycle")
+	if outputPath == "" {
+		return nil
+	}
+	if err := os.WriteFile(outputPath, []byte("[]\n"), 0o644); err != nil {
+		return fmt.Errorf("write dispatches: %w", err)
+	}
+	return nil
+}
+
 // jiraPollArgs holds resolved arguments for runJiraPoll after env-var fallbacks.
 type jiraPollArgs struct {
-	jiraURL     string
-	jiraProject string
-	jqlOverride string
+	jira        jiraPollSettings
 	targetRepo  string
 	outputPath  string
 	fullsendDir string
@@ -337,17 +444,10 @@ type jiraPollArgs struct {
 // namespace and into NormalizedEvent.Repo.
 var validTargetRepo = regexp.MustCompile(`^[^/\s]+(/[^/\s]+)+$`)
 
-// validateJiraPollArgs resolves env-var fallbacks and validates required
-// arguments for the jira-poll input driver. It returns the resolved args
-// or a validation error.
-func validateJiraPollArgs(jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir string) (jiraPollArgs, error) {
-	if jiraURL == "" {
-		jiraURL = os.Getenv("JIRA_BASE_URL")
-	}
-	if jiraURL == "" {
-		return jiraPollArgs{}, fmt.Errorf("--jira-url or JIRA_BASE_URL is required")
-	}
-
+// validateJiraPollArgs resolves the GITHUB_REPOSITORY fallback and
+// validates the operational arguments of the jira-poll input driver for a
+// GitHub target. It returns the resolved args or a validation error.
+func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, fullsendDir string) (jiraPollArgs, error) {
 	if targetRepo == "" {
 		targetRepo = os.Getenv("GITHUB_REPOSITORY")
 	}
@@ -357,9 +457,11 @@ func validateJiraPollArgs(jiraURL, jiraProject, jqlOverride, targetRepo, outputP
 	if !validTargetRepo.MatchString(targetRepo) {
 		return jiraPollArgs{}, fmt.Errorf("--target-repo %q must be an owner/repo slug", targetRepo)
 	}
-
-	if jiraProject == "" && jqlOverride == "" {
-		return jiraPollArgs{}, fmt.Errorf("--jira-project or --jql is required")
+	// The repo becomes every event's normalized repo, which may not contain
+	// "..": every event of the cycle would fail validation, so the poll
+	// fails each cycle and never advances a checkpoint.
+	if strings.Contains(targetRepo, "..") {
+		return jiraPollArgs{}, fmt.Errorf("--target-repo %q must not contain '..'", targetRepo)
 	}
 
 	if outputPath == "" {
@@ -367,31 +469,26 @@ func validateJiraPollArgs(jiraURL, jiraProject, jqlOverride, targetRepo, outputP
 	}
 
 	return jiraPollArgs{
-		jiraURL:     jiraURL,
-		jiraProject: jiraProject,
-		jqlOverride: jqlOverride,
+		jira:        settings,
 		targetRepo:  targetRepo,
 		outputPath:  outputPath,
 		fullsendDir: fullsendDir,
 	}, nil
 }
 
-// buildJiraClient creates a Jira client using Basic (email+token) auth.
-// JIRA_USER_EMAIL is required: this driver only targets Jira Cloud, and
-// Cloud does not accept a bare API token via Bearer auth the way Data
-// Center/Server PATs do — omitting the email would silently send a scheme
-// Cloud rejects, surfacing as a generic 401 rather than a clear
-// configuration error.
-func buildJiraClient(jiraURL string) (*jira.LiveClient, error) {
-	jiraToken := os.Getenv("JIRA_TOKEN")
-	if jiraToken == "" {
-		return nil, fmt.Errorf("JIRA_TOKEN environment variable is required")
+// buildJiraClient creates the poller's Jira client with the shared scoped
+// constructor (jira.NewScoped): requests go through the configured API
+// gateway. Either FULLSEND_JIRA_TOKEN is required, with FULLSEND_JIRA_EMAIL
+// selecting bot-user Basic auth when set and service-account Bearer auth
+// when absent, or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET
+// supply a service account's OAuth 2.0 client credentials. opts are passed
+// to jira.NewScoped; production callers pass none.
+func buildJiraClient(settings jiraPollSettings, getenv func(string) string, opts ...jira.Option) (*jira.LiveClient, error) {
+	creds, err := jira.CredentialsFromEnv(getenv)
+	if err != nil {
+		return nil, err
 	}
-	email := os.Getenv("JIRA_USER_EMAIL")
-	if email == "" {
-		return nil, fmt.Errorf("JIRA_USER_EMAIL environment variable is required (Jira Cloud auth is email+token, not a bare token)")
-	}
-	return jira.New(jiraToken, jira.WithBaseURL(jiraURL), jira.WithEmail(email))
+	return jira.NewScoped(jira.ScopedConfig{BaseURL: settings.baseURL, APIURL: settings.apiURL}, creds, opts...)
 }
 
 // buildRouter constructs a HarnessRouter from config-registered agents
@@ -429,14 +526,27 @@ func buildRouter(fullsendDir string) (*dispatch.HarnessRouter, error) {
 }
 
 // celMatcher evaluates events against harness CEL triggers, replacing
-// the hardcoded HarnessRouter for the Jira poll path. Candidates are
-// loaded once at construction and reused for every event in the cycle.
+// the hardcoded HarnessRouter for the Jira poll path: the shared
+// jiradispatch.Matcher over the config directory's triggered harnesses,
+// with the dispatch gate policy the configured jira authorization
+// provider implies. Candidates are loaded once at construction and
+// reused for every event in the cycle.
 type celMatcher struct {
-	candidates []harnessdispatch.TriggeredHarness
+	*jiradispatch.Matcher
 	// jiraAuth is the jira authorization provider from config.yaml, or
 	// nil when none is listed. It configures the poller's actor role
 	// resolution and the gate's Jira label rule.
 	jiraAuth *config.AuthorizationProvider
+}
+
+// Match applies the dispatch gate policy the configured jira
+// authorization provider implies and delegates to the shared
+// jiradispatch.Matcher. The jira poll cycle calls Match serially, so
+// refreshing the policy here keeps a directly-constructed matcher (a
+// test, or a caller with its own provider) consistent with its jiraAuth.
+func (m *celMatcher) Match(ctx context.Context, event *normevent.Event) ([]jirapoll.DispatchRecord, error) {
+	m.Matcher.Auth = jiraAuthOptions(m.jiraAuth)
+	return m.Matcher.Match(ctx, event)
 }
 
 // newCELMatcher loads harness files with CEL triggers from the config
@@ -456,94 +566,83 @@ func newCELMatcher(ctx context.Context, fullsendDir string) (*celMatcher, error)
 	if cfg.IsKillSwitchActive() {
 		// Kill switch active: return a matcher with no candidates so all
 		// events are silently dropped (no dispatches).
-		return &celMatcher{jiraAuth: jiraAuth}, nil
+		return &celMatcher{Matcher: &jiradispatch.Matcher{Auth: jiraAuthOptions(jiraAuth)}, jiraAuth: jiraAuth}, nil
 	}
 	candidates, err := harnessdispatch.ListTriggeredHarnesses(ctx, fullsendDir, cfg, nil)
 	if err != nil {
 		return nil, fmt.Errorf("list triggered harnesses: %w", err)
 	}
-	return &celMatcher{candidates: candidates, jiraAuth: jiraAuth}, nil
+	return &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates, Auth: jiraAuthOptions(jiraAuth)}, jiraAuth: jiraAuth}, nil
 }
 
-// authOptions returns the dispatch gate policy for the configured jira
-// provider: with no jira entry, Jira label-added events take the
+// jiraAuthOptions returns the dispatch gate policy for the configured
+// jira provider: with no jira entry, Jira label-added events take the
 // per-harness role threshold as before; with an entry, they are authorized
 // by Jira's Edit Issues permission under labels: jira_editors (the default)
 // and take the role threshold under allowlist or project_roles, where the
 // poller resolves the label author's role from that source.
-func (m *celMatcher) authOptions() harnessdispatch.AuthOptions {
+func jiraAuthOptions(p *config.AuthorizationProvider) harnessdispatch.AuthOptions {
 	return harnessdispatch.AuthOptions{
-		JiraLabelsByEditPermission: m.jiraAuth != nil &&
-			m.jiraAuth.EffectiveJiraLabels() == config.JiraLabelsEditors,
+		JiraLabelsByEditPermission: p != nil &&
+			p.EffectiveJiraLabels() == config.JiraLabelsEditors,
 	}
 }
 
 // jiraPollOptions builds the poller options every jira-poll target forge
 // shares: the Jira connection, the query, the output path and the jira
-// authorization provider the matcher loaded. Forge-specific callers set
+// authorization provider the matcher loaded, with any groups_from and
+// accounts_from list read through getenv. Forge-specific callers set
 // their own TargetForge, GitLabURL and Dispatcher on the result, so the
 // authorization lists reach the poller on every target.
-func jiraPollOptions(args jiraPollArgs, matcher *celMatcher) jirapoll.Options {
+func jiraPollOptions(args jiraPollArgs, matcher *celMatcher, getenv func(string) string) jirapoll.Options {
 	return jirapoll.Options{
 		TargetRepo:  args.targetRepo,
-		JiraBaseURL: args.jiraURL,
-		JiraProject: args.jiraProject,
-		JQL:         args.jqlOverride,
-		OutputPath:  args.outputPath,
+		JiraBaseURL: args.jira.baseURL,
+		// The resolved entity source's project set: a one-item set for
+		// tracker.jira.project, so the search JQL is
+		// config.JiraTrackingConfig.PollJQL's, or the explicit source's
+		// whole projects list.
+		JiraProjects: args.jira.projects,
+		JQL:          args.jira.query,
+		OutputPath:   args.outputPath,
 
-		Authorization: jiraPollAuthorization(matcher.jiraAuth),
+		Authorization: jiraPollAuthorization(matcher.jiraAuth, getenv),
 	}
 }
 
 // jiraPollAuthorization converts the jira authorization provider to the
-// poller's option type. A nil provider is the zero value.
-func jiraPollAuthorization(p *config.AuthorizationProvider) jirapoll.Authorization {
+// poller's option type, reading each groups_from and accounts_from list
+// through getenv on every poll. An unset or empty variable leaves that list
+// empty, which denies everyone it would have named, and logs a warning. A
+// nil provider is the zero value. The resolved lists can identify people,
+// so they are never logged.
+func jiraPollAuthorization(p *config.AuthorizationProvider, getenv func(string) string) jirapoll.Authorization {
 	if p == nil {
 		return jirapoll.Authorization{}
 	}
-	list := func(l *config.JiraActorList) jirapoll.ActorList {
-		if l == nil {
-			return jirapoll.ActorList{}
+	list := func(role string, l *config.JiraActorList) jirapoll.ActorList {
+		groups, accounts := l.Resolved(getenv)
+		if l != nil {
+			warnEmptyJiraEnvList(role+".groups_from", l.GroupsFrom, groups)
+			warnEmptyJiraEnvList(role+".accounts_from", l.AccountsFrom, accounts)
 		}
-		return jirapoll.ActorList{Groups: l.Groups, Accounts: l.Accounts}
+		return jirapoll.ActorList{Groups: groups, Accounts: accounts}
 	}
 	return jirapoll.Authorization{
 		Configured:      true,
-		Write:           list(p.Write),
-		Triage:          list(p.Triage),
+		Write:           list("write", p.Write),
+		Triage:          list("triage", p.Triage),
 		ListsConfigured: p.Write != nil || p.Triage != nil,
 		Labels:          p.EffectiveJiraLabels(),
 	}
 }
 
-// Match evaluates the event against all CEL trigger candidates and returns
-// dispatch records for each matching harness.
-func (m *celMatcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.DispatchRecord, error) {
-	opts := m.authOptions()
-	if !harnessdispatch.IsEventAuthorizedWith(event, opts) {
-		return nil, nil
+// warnEmptyJiraEnvList logs when the variable a groups_from or accounts_from
+// key names grants no one, so a missing secret does not stop every agent
+// without a sign. It prints the variable's name, which config.yaml already
+// shows, never its value.
+func warnEmptyJiraEnvList(key, name string, entries []string) {
+	if name != "" && len(entries) == 0 {
+		log.Printf("WARNING: jira authorization %s: %s is unset or empty, so it grants no one", key, name)
 	}
-	candidates := harnessdispatch.FilterAuthorizedHarnessesWith(m.candidates, event, opts)
-	matched, err := harnessdispatch.MatchHarnesses(candidates, event)
-	if err != nil {
-		return nil, err
-	}
-	var records []jirapoll.DispatchRecord
-	for _, h := range matched {
-		ref, err := harnessdispatch.ProjectExecutionRef(h.Name, h.Harness.Role, event)
-		if err != nil {
-			return nil, fmt.Errorf("build execution ref for %s: %w", h.Name, err)
-		}
-		records = append(records, jirapoll.DispatchRecord{
-			Agent:         ref.Agent,
-			Role:          ref.Role,
-			SourceRepo:    ref.SourceRepo,
-			EventType:     ref.EventType,
-			EventPayload:  ref.EventPayload,
-			TriggerSource: ref.TriggerSource,
-			StatusRepo:    ref.StatusRepo,
-			StatusNumber:  ref.StatusNumber,
-		})
-	}
-	return records, nil
 }

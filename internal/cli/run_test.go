@@ -36,6 +36,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
+	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/statuscomment"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
@@ -362,6 +363,43 @@ func TestRunAgent_HarnessLoadWithOrgConfig(t *testing.T) {
 	assert.Contains(t, err.Error(), "openshell")
 }
 
+func TestRunAgent_FetchOnlyHarnessRemoteResourcesNotSubset(t *testing.T) {
+	// A harness with no URL references that opts into runtime fetching
+	// (allow_runtime_fetch + allowed_remote_resources) still starts the
+	// fetch service, so its allowlist must be checked against
+	// config.yaml's — the subset check must not be gated on
+	// HasURLReferences (#9291).
+	useFakeOpenshell(t)
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
+	writePolicyFixture(t, dir)
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "agents", "code.md"),
+		[]byte("You are a coding agent."),
+		0o644,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "harness", "code.yaml"),
+		[]byte("agent: agents/code.md\nrole: test\npolicy: policies/base.yaml\nallow_runtime_fetch: true\nallowed_remote_resources:\n  - \"https://disallowed.example.com/\"\n"),
+		0o644,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "config.yaml"),
+		[]byte("agents:\n  - harness/code.yaml\nallowed_remote_resources:\n  - \"https://allowed.example.com/\"\n"),
+		0o644,
+	))
+
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	printer := ui.New(io.Discard)
+	repoDir := t.TempDir()
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "validating allowed remote resources")
+	assert.Contains(t, err.Error(), `"https://disallowed.example.com/" is not covered by the org allowlist`)
+}
+
 func TestRunAgent_PerRepoConfig(t *testing.T) {
 	useFakeOpenshell(t)
 	dir := t.TempDir()
@@ -394,6 +432,7 @@ func TestRunAgent_PerRepoConfig(t *testing.T) {
 }
 
 func TestTryLoadFullsendConfig_PerRepoFallback(t *testing.T) {
+	t.Setenv("GITHUB_SERVER_URL", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(
@@ -479,6 +518,7 @@ func TestRequireFullsendConfig_MalformedYAML(t *testing.T) {
 }
 
 func TestRequireFullsendConfig_PerRepoFallback(t *testing.T) {
+	t.Setenv("GITHUB_SERVER_URL", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(
@@ -986,6 +1026,27 @@ func TestRunAgent_CustomNamedProviderOverrideWins(t *testing.T) {
 	require.Len(t, imports, 1, "%q", log)
 	assert.Equal(t, filepath.Join(dir, "profiles", "myorg-github-ro.yaml"), imports[0][1])
 	assert.Contains(t, log, "provider create --name myorg-github-ro --type myorg-github-ro")
+}
+
+// TestRunAgent_PrintsResolvedProviderProfiles: the run names the profile
+// each provider uses, embedded or listed by the harness, and warns before
+// the sandbox is created when a durable credential host file sits next to a
+// write-capable provider (#9510).
+func TestRunAgent_PrintsResolvedProviderProfiles(t *testing.T) {
+	t.Setenv("GH_TOKEN", "dummy")
+	sa := writeHostFileFixture(t, "service_account")
+	_, _, out := runAgentWithProviderFiles(t,
+		"agent: agents/code.md\nrole: test\nproviders:\n  - github\n  - github-ro\n"+
+			"host_files:\n  - src: "+sa+"\n    dest: /tmp/sa.json\n    allow_durable: true\n"+
+			"openshell:\n  profiles:\n    - profiles/fullsend-github-ro.yaml\n",
+		map[string]string{"profiles/fullsend-github-ro.yaml": "id: fullsend-github-ro\nendpoints:\n  - host: api.github.com\n    protocol: rest\n    access: read-only\nbinaries: [\"**/gh\"]\n"})
+
+	assert.Contains(t, out, "provider github: profile fullsend-github (embedded) -> api.github.com rest read-write, github.com rest read-write; binaries gh, git, node, pre-commit")
+	assert.Contains(t, out, "provider github-ro: profile fullsend-github-ro (harness) -> api.github.com rest read-only; binaries gh")
+	warn := "host file dest /tmp/sa.json is a durable credential, and provider github (profile fullsend-github) permits write methods. Prefer a short-lived credential"
+	assert.Contains(t, out, warn)
+	assert.NotContains(t, out, "provider github-ro (profile", "a read-only provider is not named in the warning")
+	assert.Less(t, strings.Index(out, warn), strings.Index(out, "Creating sandbox"), "the warning comes before the sandbox is created")
 }
 
 // TestRunAgent_UnlistedProfileDirectoryFileIsNotImported guards the #7095
@@ -2470,6 +2531,193 @@ func TestSafeExpandEnv_RefusesOIDCVars(t *testing.T) {
 	assert.Equal(t, "/prefix//suffix", safeExpandEnv("/prefix/${FULLSEND_GCP_OIDC_AUTH_FILE}/suffix"))
 }
 
+// TestSandboxDeniedKeys_JiraSecrets verifies that the Jira repository secrets
+// stay declarable in env.runner but expand empty at sandbox-bound sites:
+// env.sandbox values and expanded host_files content (#9079).
+func TestSandboxDeniedKeys_JiraSecrets(t *testing.T) {
+	t.Setenv("FULLSEND_JIRA_TOKEN", "process-scoped-jira-token")
+	t.Setenv("FULLSEND_JIRA_EMAIL", "scoped-bot@example.com")
+	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "process-jira-client-id")
+	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "process-jira-client-secret")
+
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		value := os.Getenv(key)
+		assert.True(t, sandboxDeniedKeys[key], key)
+
+		// env.runner may still declare it.
+		assert.Equal(t, value, harnessEnvExpand(key), "env.runner must still resolve %s", key)
+		got, ok := harnessEnvLookup(key)
+		assert.True(t, ok)
+		assert.Equal(t, value, got)
+
+		// Sandbox-bound sites refuse it.
+		assert.Equal(t, "x--y", expandSandboxEnvValue("x-${"+key+"}-y", harnessEnvExpand))
+		assert.NotContains(t, shellSafeExpandEnv("export V=\"${"+key+"}\""), value)
+	}
+
+	t.Setenv("OTHER_VAR", "kept")
+	assert.Equal(t, "kept", expandSandboxEnvValue("${OTHER_VAR}", harnessEnvExpand))
+}
+
+// TestSandboxDeniedKeys_VaultEligibleStandaloneSecrets verifies that the
+// standalone runner secrets a Vault connection can supply (ADR 0155) stay
+// declarable in env.runner but expand empty at every sandbox-bound site
+// (provider definitions are covered by the sandboxDeniedKeys loop in init).
+func TestSandboxDeniedKeys_VaultEligibleStandaloneSecrets(t *testing.T) {
+	for _, key := range []string{"JIRA_TOKEN", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"} {
+		t.Run(key, func(t *testing.T) {
+			const value = "vault-fetched-secret-value"
+			t.Setenv(key, value)
+			assert.True(t, sandboxDeniedKeys[key])
+
+			// env.runner may still declare it.
+			assert.Equal(t, value, harnessEnvExpand(key))
+			got, ok := harnessEnvLookup(key)
+			assert.True(t, ok)
+			assert.Equal(t, value, got)
+			assert.Equal(t, value, expandRunnerEntry("SOME_SCRIPT_VAR", "${"+key+"}", harnessEnvExpand))
+
+			// env.sandbox, sandbox-bound runner_env, expanded host files and
+			// validation fields refuse it.
+			assert.Equal(t, "x--y", expandSandboxEnvValue("x-${"+key+"}-y", harnessEnvExpand))
+			assert.Equal(t, "x--y", expandRunnerEntry("FULLSEND_OUTPUT_FILE", "x-${"+key+"}-y", harnessEnvExpand))
+			assert.NotContains(t, shellSafeExpandEnv("export V=\"${"+key+"}\""), value)
+		})
+	}
+}
+
+// TestSandboxDeniedKeys_BotRoleHelperVars verifies that the bot-role helper's
+// runner-owned address and credential cannot be aliased into sandbox-bound
+// sites by ${VAR} expansion (#9602). The literal env.sandbox names are
+// reserved, so the leak path is a nested fullsend run: a pre- or post-script
+// that starts one inherits the outer run's helper variables in its process
+// environment, and the nested harness could otherwise expand them into a
+// different env.sandbox key or staged host-file content — or copy the outer
+// token into its own env.runner or runner_env entry under a different name.
+func TestSandboxDeniedKeys_BotRoleHelperVars(t *testing.T) {
+	t.Setenv("FULLSEND_BOT_ROLE_URL", "http://127.0.0.1:1/bot-role")
+	t.Setenv("FULLSEND_BOT_ROLE_TOKEN", "outer-run-helper-token")
+
+	for _, key := range []string{"FULLSEND_BOT_ROLE_URL", "FULLSEND_BOT_ROLE_TOKEN"} {
+		value := os.Getenv(key)
+		assert.True(t, sandboxDeniedKeys[key], key)
+		assert.True(t, isBotRoleHelperEnvKey(key), key)
+
+		// A nested run's env.sandbox cannot alias the inherited value
+		// under another key.
+		assert.Equal(t, "x--y", expandSandboxEnvValue("x-${"+key+"}-y", harnessEnvExpand))
+		assert.NotContains(t, expandSandboxEnvValue("${"+key+"}", harnessEnvExpand), value)
+		// Expanded host_files content refuses it too.
+		assert.NotContains(t, shellSafeExpandEnv("export V=\"${"+key+"}\""), value)
+		// FULLSEND_OUTPUT_FILE, the runner entry exported verbatim into
+		// the sandbox, cannot carry it either.
+		got := expandRunnerEntry("FULLSEND_OUTPUT_FILE", "out-${"+key+"}.json", harnessEnvExpand)
+		assert.Equal(t, "out-.json", got)
+		assert.NotContains(t, got, value)
+		// env.runner and runner_env entries cannot copy it under a
+		// different name: the reference expands empty and fails
+		// runner_env validation.
+		assert.True(t, harnessExpansionDenied(key), "env.runner must refuse %s", key)
+		assert.Empty(t, harnessEnvExpand(key), "env.runner must refuse %s", key)
+		_, ok := harnessEnvLookup(key)
+		assert.False(t, ok, "runner_env validation must refuse %s", key)
+		assert.Empty(t, expandRunnerEntry("LEAKED", "${"+key+"}", harnessEnvExpand))
+		// A reference under a different runner_env or env.runner key
+		// fails validation outright (the lookup returns false, so
+		// ValidateRunnerEnvWith reports the name as unset), while a
+		// literal value still validates: the entry is dropped from the
+		// script environment later, not rejected here.
+		refEnv := &harness.Harness{RunnerEnv: map[string]string{"LEAKED": "${" + key + "}"}}
+		err := refEnv.ValidateRunnerEnvWith(harnessEnvLookup)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), key)
+		refRunner := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"LEAKED": "${" + key + "}"}}, RunnerEnv: map[string]string{key: "outer-value"}}
+		err = refRunner.ValidateRunnerEnvWith(harnessEnvLookup)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), key)
+		literal := &harness.Harness{RunnerEnv: map[string]string{key: "outer-value"}}
+		require.NoError(t, literal.ValidateRunnerEnvWith(harnessEnvLookup))
+	}
+
+	// Unrelated variables keep expanding at the same sites.
+	t.Setenv("OTHER_VAR", "kept")
+	assert.Equal(t, "kept", expandSandboxEnvValue("${OTHER_VAR}", harnessEnvExpand))
+	assert.Equal(t, "kept", expandRunnerEntry("LEAKED", "${OTHER_VAR}", harnessEnvExpand))
+}
+
+// TestExpandRunnerEntry_OutputFileRefusesJiraSecrets verifies that
+// FULLSEND_OUTPUT_FILE, the runner entry exported verbatim into the sandbox,
+// cannot carry the Jira repository secrets from runner_env or env.runner,
+// while other runner entries still resolve them (#9079).
+func TestExpandRunnerEntry_OutputFileRefusesJiraSecrets(t *testing.T) {
+	t.Setenv("FULLSEND_JIRA_TOKEN", "process-scoped-jira-token")
+	t.Setenv("FULLSEND_JIRA_EMAIL", "scoped-bot@example.com")
+
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL"} {
+		value := os.Getenv(key)
+		got := expandRunnerEntry("FULLSEND_OUTPUT_FILE", "x-${"+key+"}-y", harnessEnvExpand)
+		assert.Equal(t, "x--y", got)
+		assert.NotContains(t, got, value)
+		assert.Equal(t, value, expandRunnerEntry("SOME_SCRIPT_VAR", "${"+key+"}", harnessEnvExpand),
+			"other runner entries must still resolve %s", key)
+	}
+}
+
+// TestValidateThenExpand_SandboxJiraRefsWithTokenUnset runs validation
+// followed by expansion with the Jira secrets unset (the action unsets
+// FULLSEND_JIRA_TOKEN on non-Jira runs). Sandbox-bound references must
+// resolve empty without a validation error, while an env.runner reference
+// to the unset token still fails (#9079).
+func TestValidateThenExpand_SandboxJiraRefsWithTokenUnset(t *testing.T) {
+	// t.Setenv registers the restore of the original values; unset after it.
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+
+	sandboxLookup := func(key string) (string, bool) {
+		if sandboxDeniedKeys[key] {
+			return "", true
+		}
+		return harnessEnvLookup(key)
+	}
+	newHarness := func() *harness.Harness {
+		return &harness.Harness{
+			RunnerEnv:      map[string]string{"FULLSEND_OUTPUT_FILE": "out-${FULLSEND_JIRA_TOKEN}.json"},
+			Env:            &harness.EnvConfig{Sandbox: map[string]string{"FOO": "${FULLSEND_JIRA_TOKEN}", "BAR": "${FULLSEND_JIRA_EMAIL}"}},
+			ValidationLoop: &harness.ValidationLoop{Schema: "/schemas/${FULLSEND_JIRA_TOKEN}.json"},
+		}
+	}
+
+	h := newHarness()
+	require.NoError(t, h.ValidateRunnerEnvSites(harnessEnvLookup, sandboxLookup))
+	h.RunnerEnv["FULLSEND_OUTPUT_FILE"] = expandRunnerEntry("FULLSEND_OUTPUT_FILE", h.RunnerEnv["FULLSEND_OUTPUT_FILE"], harnessEnvExpand)
+	for k, v := range h.Env.Sandbox {
+		h.Env.Sandbox[k] = expandSandboxEnvValue(v, harnessEnvExpand)
+	}
+	h.ValidationLoop.Schema = expandSandboxEnvValue(h.ValidationLoop.Schema, harnessEnvExpand)
+	assert.Equal(t, "out-.json", h.RunnerEnv["FULLSEND_OUTPUT_FILE"])
+	assert.Equal(t, map[string]string{"FOO": "", "BAR": ""}, h.Env.Sandbox)
+	assert.Equal(t, "/schemas/.json", h.ValidationLoop.Schema)
+
+	// An ordinary env.runner reference keeps the missing-token error.
+	runnerH := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"FULLSEND_JIRA_TOKEN": "${FULLSEND_JIRA_TOKEN}"}}}
+	err := runnerH.ValidateRunnerEnvSites(harnessEnvLookup, sandboxLookup)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+}
+
+// TestValidationLoopSchemaRefusesJiraSecrets verifies that a schema path
+// cannot carry the Jira repository secrets into a file-validation error.
+func TestValidationLoopSchemaRefusesJiraSecrets(t *testing.T) {
+	const token = "process-scoped-jira-token"
+	t.Setenv("FULLSEND_JIRA_TOKEN", token)
+
+	schema := expandSandboxEnvValue("/missing/${FULLSEND_JIRA_TOKEN}.json", harnessEnvExpand)
+	assert.Equal(t, "/missing/.json", schema)
+	assert.NotContains(t, schema, token)
+}
+
 // TestReservedSandboxKeys_IncludesOIDCVars verifies that OIDC credential vars
 // are in reservedSandboxKeys so env.sandbox cannot inject them (#5832).
 func TestReservedSandboxKeys_IncludesOIDCVars(t *testing.T) {
@@ -2618,10 +2866,14 @@ func TestOIDCDenyKeys_Completeness(t *testing.T) {
 		"FULLSEND_TRIGGER_TOKEN",
 		"FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN",
 		"FULLSEND_WEBHOOK_SECRET",
+		// So must the trace-context signing seed (ADR 0154).
+		"FULLSEND_TRACE_SIGNING_KEY",
 		// The runner secrets bundle must never be expandable as a whole (ADR 0136).
 		"FULLSEND_GITHUB_RUNNER_SECRETS",
 		// Nor may a harness or script learn where the bundle file was staged.
 		"FULLSEND_GITHUB_RUNNER_SECRETS_FILE",
+		// The GitLab job ID token for Vault login stays runner-only (ADR 0155).
+		"FULLSEND_VAULT_ID_TOKEN",
 	}
 	for _, key := range expected {
 		assert.True(t, oidcDenyKeys[key], "oidcDenyKeys must include %s", key)
@@ -2630,14 +2882,15 @@ func TestOIDCDenyKeys_Completeness(t *testing.T) {
 	assert.False(t, oidcDenyKeys[workflowTokenEnv], "GH_WORKFLOW_TOKEN must stay expandable by provider credentials (#6649)")
 }
 
-// TestGitLabWebhookCredentials_RunnerOnly checks each webhook fast-path
-// credential independently: neither may reach host-side scripts, validation
-// commands, harness ${VAR} expansion, or sandbox injection, even if GitLab
-// injected the protected variable into the runner process.
-func TestGitLabWebhookCredentials_RunnerOnly(t *testing.T) {
-	for _, key := range []string{forge.SecretTriggerToken, forge.SecretGitLabTriggerAccountToken, forge.SecretWebhookSecret} {
+// TestGitLabProtectedCredentials_RunnerOnly checks each webhook fast-path
+// credential and the trace-context signing seed independently: none may reach
+// host-side scripts, validation commands, harness ${VAR} expansion, or sandbox
+// injection, even if GitLab injected the protected variable into the runner
+// process.
+func TestGitLabProtectedCredentials_RunnerOnly(t *testing.T) {
+	for _, key := range []string{forge.SecretTriggerToken, forge.SecretGitLabTriggerAccountToken, forge.SecretWebhookSecret, forge.SecretTraceSigningKey} {
 		t.Run(key, func(t *testing.T) {
-			const value = "webhook-credential-value"
+			const value = "protected-credential-value"
 			t.Setenv(key, value)
 
 			assert.True(t, oidcDenyKeys[key])
@@ -3089,11 +3342,76 @@ func TestBuildFeedbackPrompt_WithFeedback(t *testing.T) {
 func TestBuildFeedbackPrompt_Truncation(t *testing.T) {
 	long := strings.Repeat("x", maxFeedbackBytes+100)
 	prompt, _ := buildFeedbackPrompt(long)
-	assert.Contains(t, prompt, "[truncated]")
-	// The total prompt should be bounded: the injected feedback should be
-	// truncated to maxFeedbackBytes plus the "[truncated]" suffix.
-	assert.True(t, len(prompt) < maxFeedbackBytes+500,
-		"prompt length %d should be bounded", len(prompt))
+	assert.Contains(t, prompt, "\n[truncated: 100 bytes omitted]\n")
+	// The fenced feedback is exactly maxFeedbackBytes of the input plus the
+	// marker line, which is added on top of the limit.
+	marker := "\n[truncated: 100 bytes omitted]\n"
+	want := strings.Repeat("x", feedbackHeadBytes) + marker + strings.Repeat("x", feedbackTailBytes)
+	assert.Equal(t, maxFeedbackBytes+len(marker), len(want))
+	assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+want+"\n"+feedbackDelimiterClose)
+}
+
+func TestBuildFeedbackPrompt_KeepsTrailingErrors(t *testing.T) {
+	// The shape of #9850: 16,097 bytes of validator output whose failures
+	// come last, the first at byte 12,449. A head-only cut sent none of
+	// them; the retry prompt must carry every one, plus the head.
+	head := "Validating: output/agent-result.json ...\n"
+	var errs strings.Builder
+	errs.WriteString("lint markdown links ........ Failed\n")
+	for i := range 18 {
+		fmt.Fprintf(&errs, "[ERROR] docs/guides/user/page-%02d.md#anchor: link target not found\n", i)
+	}
+	errs.WriteString("check yaml ........ Passed\n")
+	passed := "fix end of files ........ Passed\n"
+	var b strings.Builder
+	b.WriteString(head)
+	for b.Len() < 12449 {
+		b.WriteString(passed)
+	}
+	b.WriteString(errs.String())
+	for b.Len() < 16097 {
+		b.WriteString(passed)
+	}
+	feedback := b.String()
+	require.Greater(t, strings.Index(feedback, "[ERROR]"), maxFeedbackBytes,
+		"fixture must put the errors past a head-only cut")
+
+	prompt, _ := buildFeedbackPrompt(feedback)
+
+	assert.Equal(t, 18, strings.Count(prompt, "[ERROR]"), "every trailing error must reach the agent")
+	assert.Contains(t, prompt, "lint markdown links ........ Failed")
+	assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+feedback[:feedbackHeadBytes]+"\n[truncated: ")
+	dropped := len(feedback) - feedbackHeadBytes - feedbackTailBytes
+	assert.Contains(t, prompt, fmt.Sprintf("\n[truncated: %d bytes omitted]\n", dropped)+feedback[len(feedback)-feedbackTailBytes:])
+}
+
+func TestBuildFeedbackPrompt_AtBudgetUnchanged(t *testing.T) {
+	for _, n := range []int{5 * 1024, maxFeedbackBytes} {
+		feedback := strings.Repeat("y", n)
+		prompt, _ := buildFeedbackPrompt(feedback)
+		assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+feedback+"\n"+feedbackDelimiterClose, "n=%d", n)
+		assert.NotContains(t, prompt, "[truncated", "n=%d", n)
+	}
+}
+
+func TestBuildFeedbackPrompt_EscapesDelimiterAtEitherCut(t *testing.T) {
+	// A closing delimiter beside either cut is still escaped: escaping
+	// runs on what the cuts keep.
+	tailStart := maxFeedbackBytes + 500 - feedbackTailBytes
+	for name, at := range map[string]int{
+		"ending at the head cut":     feedbackHeadBytes - len(feedbackDelimiterClose),
+		"starting at the tail cut":   tailStart,
+		"ending inside the head":     feedbackHeadBytes - len(feedbackDelimiterClose) - 1,
+		"starting just past the cut": tailStart + 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			feedback := strings.Repeat("z", at) + feedbackDelimiterClose
+			feedback += strings.Repeat("z", maxFeedbackBytes+500-len(feedback))
+			prompt, _ := buildFeedbackPrompt(feedback)
+			assert.Equal(t, 1, strings.Count(prompt, feedbackDelimiterClose), "only the real closing delimiter")
+			assert.Contains(t, prompt, "[/validation-output]")
+		})
+	}
 }
 
 func TestBuildFeedbackPrompt_DataFraming(t *testing.T) {
@@ -3263,18 +3581,59 @@ func TestWriteValidationFeedback_FallsBackToError(t *testing.T) {
 	assert.Equal(t, "permission denied", feedback)
 }
 
-func TestTruncateUTF8_KeepsRunesIntact(t *testing.T) {
-	// A byte-slice truncation at this boundary would split the 3-byte rune
-	// and leave invalid UTF-8 in the middle of the agent prompt.
-	s := strings.Repeat("a", maxFeedbackBytes-1) + "\u4e16\u754c"
-	got := truncateUTF8(s, maxFeedbackBytes)
-	assert.True(t, utf8.ValidString(got), "truncated feedback must stay valid UTF-8")
-	assert.Contains(t, got, "[truncated]")
+func TestTruncateMiddleUTF8_KeepsRunesIntact(t *testing.T) {
+	// A byte-slice cut at either boundary would split a 3-byte rune and
+	// leave invalid UTF-8 in the middle of the agent prompt. Each offset
+	// puts a different byte of the rune on the cut.
+	const r = "\u4e16" // 3 bytes
+	for off := range 3 {
+		t.Run(fmt.Sprintf("head cut %d bytes into a rune", off), func(t *testing.T) {
+			s := strings.Repeat("a", feedbackHeadBytes-off) + strings.Repeat(r, 4) + strings.Repeat("b", maxFeedbackBytes)
+			got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+			assert.True(t, utf8.ValidString(got), "cut feedback must stay valid UTF-8")
+			head, _, ok := strings.Cut(got, "\n[truncated: ")
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(head), feedbackHeadBytes, "the head cut moves inward")
+			assert.Greater(t, len(head), feedbackHeadBytes-3)
+		})
+		t.Run(fmt.Sprintf("tail cut %d bytes into a rune", off), func(t *testing.T) {
+			s := strings.Repeat("a", maxFeedbackBytes) + strings.Repeat(r, 4) + strings.Repeat("b", feedbackTailBytes-3*4+off)
+			got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+			assert.True(t, utf8.ValidString(got), "cut feedback must stay valid UTF-8")
+			_, tail, ok := strings.Cut(got, " bytes omitted]\n")
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(tail), feedbackTailBytes, "the tail cut moves inward")
+			assert.Greater(t, len(tail), feedbackTailBytes-3)
+		})
+	}
 }
 
-func TestTruncateUTF8_ShortInputUnchanged(t *testing.T) {
-	assert.Equal(t, "short", truncateUTF8("short", maxFeedbackBytes))
-	assert.NotContains(t, truncateUTF8("short", maxFeedbackBytes), "[truncated]")
+func TestTruncateMiddleUTF8_MarkerCountsDroppedBytes(t *testing.T) {
+	// N is the number of bytes actually dropped, including what the cuts
+	// gave up to stay on rune boundaries.
+	s := strings.Repeat("a", feedbackHeadBytes-1) + "\u00e9" + strings.Repeat("m", 5000) + "\u00e9" + strings.Repeat("z", feedbackTailBytes-1)
+	got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+	want := strings.Repeat("a", feedbackHeadBytes-1) + "\n[truncated: 5004 bytes omitted]\n" + strings.Repeat("z", feedbackTailBytes-1)
+	assert.Equal(t, want, got)
+}
+
+func TestTruncateMiddleUTF8_InvalidInputKeepsHeadAndTail(t *testing.T) {
+	// Continuation bytes are not runes; a cut moves past at most three of
+	// them, so invalid input cannot swallow the head or the tail.
+	s := strings.Repeat("\x80", 3*maxFeedbackBytes)
+	got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+	head, rest, ok := strings.Cut(got, "\n[truncated: ")
+	require.True(t, ok)
+	_, tail, ok := strings.Cut(rest, " bytes omitted]\n")
+	require.True(t, ok)
+	assert.Equal(t, feedbackHeadBytes-3, len(head))
+	assert.Equal(t, feedbackTailBytes-3, len(tail))
+}
+
+func TestTruncateMiddleUTF8_ShortInputUnchanged(t *testing.T) {
+	assert.Equal(t, "short", truncateMiddleUTF8("short", feedbackHeadBytes, feedbackTailBytes))
+	exact := strings.Repeat("e", maxFeedbackBytes)
+	assert.Equal(t, exact, truncateMiddleUTF8(exact, feedbackHeadBytes, feedbackTailBytes))
 }
 
 func TestReplaceEnvSecrets_LongerValuesGoFirst(t *testing.T) {
@@ -3398,6 +3757,37 @@ func TestRedactFeedback_RedactsWorkflowTokenFromProcessEnv(t *testing.T) {
 	assert.Contains(t, out, " here")
 }
 
+func TestRedactFeedback_RedactsJiraSecretsAliasedToNonSensitiveRunnerKeys(t *testing.T) {
+	const token = "jira-token-opaque-redaction-test"
+	const email = "jira-email-redaction-test@example.invalid"
+	t.Setenv("FULLSEND_JIRA_TOKEN", token)
+	t.Setenv("FULLSEND_JIRA_EMAIL", email)
+
+	runnerEnv := map[string]string{
+		"ACCOUNT_ALIAS": email,
+		"BUILD_LABEL":   token,
+	}
+	assert.False(t, sensitiveEnvKey("ACCOUNT_ALIAS"))
+	assert.False(t, sensitiveEnvKey("BUILD_LABEL"))
+
+	literalOut := redactSecretLiterals("token="+token+" email="+email, runnerEnv)
+	assert.Equal(t, "token=[REDACTED:FULLSEND_JIRA_TOKEN] email=[REDACTED:FULLSEND_JIRA_EMAIL]", literalOut)
+	assert.Contains(t, security.RuntimeSecrets(), token)
+	assert.Contains(t, security.RuntimeSecrets(), email)
+
+	const clientSecret = "jira-client-secret-redaction-test"
+	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", clientSecret)
+	assert.Equal(t, "secret=[REDACTED:FULLSEND_JIRA_CLIENT_SECRET]",
+		redactSecretLiterals("secret="+clientSecret, map[string]string{"BUILD_LABEL": clientSecret}))
+	assert.Contains(t, security.RuntimeSecrets(), clientSecret)
+
+	out := redactFeedback("token="+token+" email="+email, runnerEnv)
+	assert.NotContains(t, out, token)
+	assert.NotContains(t, out, email)
+	assert.Contains(t, out, "token=")
+	assert.Contains(t, out, " email=")
+}
+
 func TestSensitiveEnvKey(t *testing.T) {
 	for _, k := range []string{"PUSH_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "MY_SECRET", "DB_PASSWORD", "SIGNING_KEY", "GCP_CREDENTIALS", "GH_WORKFLOW_TOKEN", "JIRA_USER_EMAIL", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"} {
 		assert.True(t, sensitiveEnvKey(k), "%s should be treated as sensitive", k)
@@ -3461,6 +3851,9 @@ func TestPostScriptEnv_IncludesOutputSchema(t *testing.T) {
 }
 
 func TestPostScriptEnv_NoSchemaAppendedWhenEmpty(t *testing.T) {
+	// postScriptEnv starts from the process environment, and fullsend run
+	// exports FULLSEND_OUTPUT_SCHEMA into agent sandboxes.
+	unsetEnvForTest(t, "FULLSEND_OUTPUT_SCHEMA")
 	h := &harness.Harness{
 		RunnerEnv: map[string]string{"FOO": "bar"},
 		ValidationLoop: &harness.ValidationLoop{
@@ -3475,6 +3868,8 @@ func TestPostScriptEnv_NoSchemaAppendedWhenEmpty(t *testing.T) {
 }
 
 func TestPostScriptEnv_NoSchemaAppendedWhenNoValidationLoop(t *testing.T) {
+	// See TestPostScriptEnv_NoSchemaAppendedWhenEmpty.
+	unsetEnvForTest(t, "FULLSEND_OUTPUT_SCHEMA")
 	h := &harness.Harness{
 		RunnerEnv: map[string]string{"FOO": "bar"},
 	}
@@ -3645,7 +4040,7 @@ func TestPostLoopValidationSweep_LatestIterPasses(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 3, true, printer)
+	result := postLoopValidationSweep(h, runDir, 3, true, "", printer)
 	assert.True(t, result.passed, "sweep should pass when latest iteration passes")
 	assert.Equal(t, 3, result.validatedIter, "validated iteration should be runCount")
 	assert.True(t, result.repoExtractedOK, "repoExtractedOK should stay true when i == runCount")
@@ -3669,7 +4064,7 @@ func TestPostLoopValidationSweep_EarlierIterPasses(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 3, true, printer)
+	result := postLoopValidationSweep(h, runDir, 3, true, "", printer)
 	assert.True(t, result.passed, "sweep should pass when earlier iteration passes")
 	assert.Equal(t, 1, result.validatedIter, "validated iteration should be 1")
 	assert.False(t, result.repoExtractedOK, "repoExtractedOK must be false when i != runCount")
@@ -3692,7 +4087,7 @@ func TestPostLoopValidationSweep_NonePass(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 2, false, printer)
+	result := postLoopValidationSweep(h, runDir, 2, false, "", printer)
 	assert.False(t, result.passed, "sweep should not pass when no iteration passes")
 	assert.Equal(t, 0, result.validatedIter, "validatedIter should be 0 when none pass")
 	assert.False(t, result.repoExtractedOK, "repoExtractedOK should propagate input value")
@@ -3722,7 +4117,7 @@ func TestPostLoopValidationSweep_EarlierIterClearsRepoOK(t *testing.T) {
 	printer := ui.New(io.Discard)
 
 	// currentRepoExtractedOK=true simulates a successful last SafeDownload.
-	result := postLoopValidationSweep(h, runDir, 2, true, printer)
+	result := postLoopValidationSweep(h, runDir, 2, true, "", printer)
 	assert.True(t, result.passed)
 	assert.Equal(t, 1, result.validatedIter)
 	assert.False(t, result.repoExtractedOK,
@@ -3751,7 +4146,7 @@ func TestPostLoopValidationSweep_PassesEmptyTargetRepoDir(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 1, true, printer)
+	result := postLoopValidationSweep(h, runDir, 1, true, "", printer)
 	require.True(t, result.passed)
 
 	got, err := os.ReadFile(checkFile)
@@ -3777,14 +4172,14 @@ func TestSweepResult_RepoExtractedOK_PreservesWhenRunCount(t *testing.T) {
 	printer := ui.New(io.Discard)
 
 	// With currentRepoExtractedOK=false (last SafeDownload failed).
-	result := postLoopValidationSweep(h, runDir, 1, false, printer)
+	result := postLoopValidationSweep(h, runDir, 1, false, "", printer)
 	assert.True(t, result.passed)
 	assert.Equal(t, 1, result.validatedIter)
 	assert.False(t, result.repoExtractedOK,
 		"repoExtractedOK should remain false when input was false, even when i == runCount")
 
 	// With currentRepoExtractedOK=true (last SafeDownload succeeded).
-	result2 := postLoopValidationSweep(h, runDir, 1, true, printer)
+	result2 := postLoopValidationSweep(h, runDir, 1, true, "", printer)
 	assert.True(t, result2.passed)
 	assert.True(t, result2.repoExtractedOK,
 		"repoExtractedOK should remain true when input was true and i == runCount")
@@ -5858,9 +6253,9 @@ func TestSetupStatusNotifier_Jira(t *testing.T) {
 		trackerProject: "PROJ",
 	}
 
-	t.Setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
-	t.Setenv("JIRA_TOKEN", "jira-test-token")
-	t.Setenv("JIRA_USER_EMAIL", "bot@example.com")
+	writeJiraTrackerConfigFile(t, tmpDir)
+	t.Setenv("FULLSEND_JIRA_TOKEN", "jira-test-token")
+	t.Setenv("FULLSEND_JIRA_EMAIL", "")
 
 	n, err := setupStatusNotifier(tmpDir, "code", "", sOpts, printer)
 	require.NoError(t, err)
@@ -5869,7 +6264,7 @@ func TestSetupStatusNotifier_Jira(t *testing.T) {
 	assert.False(t, n.HasClientFactory(), "Jira should use a static client, not a factory")
 }
 
-func TestSetupStatusNotifier_Jira_NoBaseURL(t *testing.T) {
+func TestSetupStatusNotifier_Jira_NoJiraConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 	printer := ui.New(io.Discard)
 
@@ -5880,12 +6275,14 @@ func TestSetupStatusNotifier_Jira_NoBaseURL(t *testing.T) {
 		trackerProject: "PROJ",
 	}
 
-	t.Setenv("JIRA_BASE_URL", "")
-	t.Setenv("JIRA_TOKEN", "jira-test-token")
+	// A config.yaml without tracker.jira connection settings; no
+	// environment fallback supplies them.
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "config.yaml"), []byte("version: \"1\"\n"), 0o600))
+	t.Setenv("FULLSEND_JIRA_TOKEN", "jira-test-token")
 
 	_, err := setupStatusNotifier(tmpDir, "code", "", sOpts, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "JIRA_BASE_URL required")
+	assert.Contains(t, err.Error(), "tracker.jira.base_url")
 }
 
 func TestSetupStatusNotifier_Jira_NoToken(t *testing.T) {
@@ -5899,15 +6296,15 @@ func TestSetupStatusNotifier_Jira_NoToken(t *testing.T) {
 		trackerProject: "PROJ",
 	}
 
-	t.Setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
-	t.Setenv("JIRA_TOKEN", "")
+	writeJiraTrackerConfigFile(t, tmpDir)
+	t.Setenv("FULLSEND_JIRA_TOKEN", "")
 
 	_, err := setupStatusNotifier(tmpDir, "code", "", sOpts, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "JIRA_TOKEN required")
+	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is required")
 }
 
-func TestSetupStatusNotifier_Jira_NoEmail(t *testing.T) {
+func TestSetupStatusNotifier_Jira_NoEmailUsesServiceAccount(t *testing.T) {
 	tmpDir := t.TempDir()
 	printer := ui.New(io.Discard)
 
@@ -5918,13 +6315,15 @@ func TestSetupStatusNotifier_Jira_NoEmail(t *testing.T) {
 		trackerProject: "PROJ",
 	}
 
-	t.Setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
-	t.Setenv("JIRA_TOKEN", "jira-test-token")
-	t.Setenv("JIRA_USER_EMAIL", "")
+	// FULLSEND_JIRA_EMAIL is optional: without it the token is a
+	// service-account token sent as a Bearer token.
+	writeJiraTrackerConfigFile(t, tmpDir)
+	t.Setenv("FULLSEND_JIRA_TOKEN", "jira-test-token")
+	t.Setenv("FULLSEND_JIRA_EMAIL", "")
 
-	_, err := setupStatusNotifier(tmpDir, "code", "", sOpts, printer)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "JIRA_USER_EMAIL required")
+	n, err := setupStatusNotifier(tmpDir, "code", "", sOpts, printer)
+	require.NoError(t, err)
+	assert.NotNil(t, n)
 }
 
 func TestParseJiraKey(t *testing.T) {
@@ -5967,9 +6366,9 @@ func TestSetupStatusNotifier_Jira_UsesGitHubRunID(t *testing.T) {
 		trackerProject: "PROJ",
 	}
 
-	t.Setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
-	t.Setenv("JIRA_TOKEN", "test-token")
-	t.Setenv("JIRA_USER_EMAIL", "bot@example.com")
+	writeJiraTrackerConfigFile(t, tmpDir)
+	t.Setenv("FULLSEND_JIRA_TOKEN", "test-token")
+	t.Setenv("FULLSEND_JIRA_EMAIL", "bot@example.com")
 	t.Setenv("GITHUB_RUN_ID", "98765")
 
 	n, err := setupStatusNotifier(tmpDir, "code", "", sOpts, printer)
@@ -5988,9 +6387,9 @@ func TestSetupStatusNotifier_Jira_FallsBackToSyntheticRunID(t *testing.T) {
 		trackerProject: "PROJ",
 	}
 
-	t.Setenv("JIRA_BASE_URL", "https://acme.atlassian.net")
-	t.Setenv("JIRA_TOKEN", "jira-test-token")
-	t.Setenv("JIRA_USER_EMAIL", "bot@example.com")
+	writeJiraTrackerConfigFile(t, tmpDir)
+	t.Setenv("FULLSEND_JIRA_TOKEN", "jira-test-token")
+	t.Setenv("FULLSEND_JIRA_EMAIL", "bot@example.com")
 	t.Setenv("GITHUB_RUN_ID", "") // unset
 
 	n, err := setupStatusNotifier(tmpDir, "code", "", sOpts, printer)
@@ -7326,6 +7725,107 @@ func TestMintAgentToken_NestedRemintRestoresGitHubTokenPerMint(t *testing.T) {
 	assert.Equal(t, "ghp_caller_gh_token", os.Getenv("GH_TOKEN"), "cleanup restores the pre-mint GH_TOKEN")
 	_, githubSet := os.LookupEnv("GITHUB_TOKEN")
 	assert.False(t, githubSet, "cleanup unsets GITHUB_TOKEN that was unset before the first mint")
+}
+
+// TestMintAgentToken_SwapsEnterpriseTokens covers #8952: gh reads
+// GH_ENTERPRISE_TOKEN/GITHUB_ENTERPRISE_TOKEN instead of GH_TOKEN/GITHUB_TOKEN
+// on hosts other than github.com, so the mint must set them too, and cleanup
+// must restore a pre-set value or unset a name that was unset.
+func TestMintAgentToken_SwapsEnterpriseTokens(t *testing.T) {
+	origMint := statusMintToken
+	defer func() { statusMintToken = origMint }()
+
+	const minted = "ghs_enterprise_minted_token"
+	statusMintToken = func(_ context.Context, _ mintclient.MintRequest) (*mintclient.MintResult, error) {
+		return &mintclient.MintResult{Token: minted, ExpiresAt: "2026-06-15T12:00:00Z"}, nil
+	}
+
+	t.Setenv("REPO_FULL_NAME", "org/my-repo")
+	t.Setenv("GITHUB_ACTIONS", "")
+	t.Setenv("GH_TOKEN", "ghp_caller_gh_token")
+	unsetEnvForTest(t, "GITHUB_TOKEN")
+	t.Setenv("GH_ENTERPRISE_TOKEN", "ghp_caller_enterprise_token")
+	unsetEnvForTest(t, "GITHUB_ENTERPRISE_TOKEN")
+
+	printer := ui.New(io.Discard)
+	ok, cleanup, err := mintAgentToken(context.Background(), "triage", "https://mint.example.com", "", printer)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotNil(t, cleanup)
+	defer cleanup()
+
+	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		assert.Equal(t, minted, os.Getenv(name), "%s must hold the minted token", name)
+	}
+
+	cleanup()
+	assert.Equal(t, "ghp_caller_gh_token", os.Getenv("GH_TOKEN"), "cleanup restores the pre-mint GH_TOKEN")
+	assert.Equal(t, "ghp_caller_enterprise_token", os.Getenv("GH_ENTERPRISE_TOKEN"), "cleanup restores the pre-mint GH_ENTERPRISE_TOKEN")
+	_, githubSet := os.LookupEnv("GITHUB_TOKEN")
+	assert.False(t, githubSet, "cleanup unsets GITHUB_TOKEN that was unset before the mint")
+	_, enterpriseSet := os.LookupEnv("GITHUB_ENTERPRISE_TOKEN")
+	assert.False(t, enterpriseSet, "cleanup unsets GITHUB_ENTERPRISE_TOKEN that was unset before the mint")
+}
+
+// TestRemintAgentTokenForPostScript_RefreshesEnterpriseTokens covers #8952:
+// after a remint, the enterprise token names hold the refreshed token both
+// in the process env and in a runner_env declaration, so the post-script's
+// gh calls on a GitHub Enterprise Server host use it; the remint's cleanup
+// restores the first mint's token.
+func TestRemintAgentTokenForPostScript_RefreshesEnterpriseTokens(t *testing.T) {
+	origMint := statusMintToken
+	defer func() { statusMintToken = origMint }()
+
+	const callerToken = "ghp_caller_enterprise_token"
+	var calls int
+	statusMintToken = func(_ context.Context, _ mintclient.MintRequest) (*mintclient.MintResult, error) {
+		calls++
+		if calls == 1 {
+			return &mintclient.MintResult{Token: "ghs_original_token", ExpiresAt: "2026-06-15T12:00:00Z"}, nil
+		}
+		return &mintclient.MintResult{Token: "ghs_refreshed_token", ExpiresAt: "2026-06-15T13:00:00Z"}, nil
+	}
+
+	t.Setenv("REPO_FULL_NAME", "org/my-repo")
+	t.Setenv("GITHUB_ACTIONS", "")
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GH_ENTERPRISE_TOKEN", callerToken)
+	t.Setenv("GITHUB_ENTERPRISE_TOKEN", callerToken)
+	t.Setenv("PUSH_TOKEN", "")
+	t.Setenv("PUSH_TOKEN_SOURCE", "")
+
+	printer := ui.New(io.Discard)
+	ok, cleanup, err := mintAgentToken(context.Background(), "coder", "https://mint.example.com", "", printer)
+	require.NoError(t, err)
+	require.True(t, ok)
+	defer cleanup()
+
+	declared := &harness.Harness{
+		Role:      "coder",
+		RunnerEnv: map[string]string{"GH_ENTERPRISE_TOKEN": os.Getenv("GH_ENTERPRISE_TOKEN")},
+	}
+	inherited := &harness.Harness{Role: "coder"}
+
+	remintCleanup, remintErr := remintAgentTokenForPostScript(context.Background(), declared, "https://mint.example.com", "", "write", printer)
+	require.NoError(t, remintErr)
+	require.Equal(t, 2, calls)
+	assert.Equal(t, "ghs_refreshed_token", declared.RunnerEnv["GH_ENTERPRISE_TOKEN"], "syncRunnerEnvTokens refreshes a declared GH_ENTERPRISE_TOKEN")
+
+	for name, h := range map[string]*harness.Harness{"declared": declared, "inherited": inherited} {
+		env := postScriptEnv(h, "")
+		for _, key := range []string{"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+			assert.NotContains(t, env, key+"="+callerToken, "%s: the caller's %s must not reach the post-script", name, key)
+			assert.Equal(t, "ghs_refreshed_token", envLast(env, key), "%s: post-script %s is the freshly minted token", name, key)
+		}
+	}
+
+	remintCleanup()
+	assert.Equal(t, "ghs_original_token", os.Getenv("GH_ENTERPRISE_TOKEN"), "remintCleanup restores the first mint's GH_ENTERPRISE_TOKEN")
+	assert.Equal(t, "ghs_original_token", os.Getenv("GITHUB_ENTERPRISE_TOKEN"), "remintCleanup restores the first mint's GITHUB_ENTERPRISE_TOKEN")
+
+	cleanup()
+	assert.Equal(t, callerToken, os.Getenv("GH_ENTERPRISE_TOKEN"), "cleanup restores the pre-mint GH_ENTERPRISE_TOKEN")
+	assert.Equal(t, callerToken, os.Getenv("GITHUB_ENTERPRISE_TOKEN"), "cleanup restores the pre-mint GITHUB_ENTERPRISE_TOKEN")
 }
 
 // TestMintAgentToken_PreservesWorkflowTokenFromGitHubToken covers #8530: on
@@ -9152,6 +9652,14 @@ func (w runStatusEventWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// agentStartDeadline bounds how long the cancelled-review tests wait for the
+// dummy agent's first behavior operation. Reaching it includes bootstrapping
+// the sandbox, which cross-compiles fullsend for linux: about 10 s of the ~13 s
+// on an Apple silicon laptop under -race, so 15 s missed it there. The wait
+// polls and returns as soon as the marker appears, so a fast host loses
+// nothing to the wider bound.
+const agentStartDeadline = 60 * time.Second
+
 func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 	useFakeOpenshellProviders(t)
 	dir := t.TempDir()
@@ -9207,7 +9715,7 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 		}
 	}))
 	done := make(chan error, 1)
-	repoDir := t.TempDir()
+	repoDir := newShallowTestRepo(t)
 	go func() {
 		done <- runAgent(ctx, "review", dir, "", repoDir, "", nil, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{
 			statusRepo:    "org/my-repo",
@@ -9216,7 +9724,7 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 			trackerSource: "github",
 		}, printer, false, runOverrideFlags{})
 	}()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -9280,7 +9788,7 @@ func TestRunAgent_CancelledReviewLeavesCommentPendingWhenHeadLookupFails(t *test
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	repoDir := t.TempDir()
+	repoDir := newShallowTestRepo(t)
 	go func() {
 		done <- runAgent(ctx, "review", dir, "", repoDir, "", nil, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{
 			statusRepo:    "org/my-repo",
@@ -9289,7 +9797,7 @@ func TestRunAgent_CancelledReviewLeavesCommentPendingWhenHeadLookupFails(t *test
 			trackerSource: "github",
 		}, ui.New(io.Discard), false, runOverrideFlags{})
 	}()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -9318,6 +9826,43 @@ func TestRunAgent_CancelledReviewLeavesCommentPendingWhenHeadLookupFails(t *test
 	assert.Contains(t, comments[0].Body, "fullsend:agent-status:run-42")
 	assert.NotContains(t, comments[0].Body, "fullsend:status:terminal")
 	assert.Empty(t, fc.UpdatedComments, "failed head lookup must not terminalize the comment without guidance")
+}
+
+// A child of a read-only base reaches the read-only step, and a child that
+// says readonly_repo: false skips it (#7360).
+func TestRunAgent_ReadonlyRepoFromBase(t *testing.T) {
+	for _, tc := range []struct {
+		name, child string
+		want        bool
+	}{
+		{"child is silent", "base: review-base.yaml\n", true},
+		{"child says false", "base: review-base.yaml\nreadonly_repo: false\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeOpenshellProviders(t)
+			t.Setenv("FULLSEND_RUNTIME", "dummy")
+			dir := t.TempDir()
+			for path, content := range map[string]string{
+				"agents/review.md":         "You are a review agent.",
+				"harness/review-base.yaml": "agent: agents/review.md\nrole: review\npolicy: policies/base.yaml\nreadonly_repo: true\n",
+				"harness/review.yaml":      tc.child,
+				"policies/base.yaml":       "version: 1\n",
+				"config.yaml":              "agents:\n  - harness/review.yaml\n",
+			} {
+				file := filepath.Join(dir, path)
+				require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+				require.NoError(t, os.WriteFile(file, []byte(content), 0o644))
+			}
+
+			var buf bytes.Buffer
+			// The run fails later, when the dummy runtime finds no scenario; only the steps before that matter.
+			_ = runAgent(context.Background(), "review", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+
+			out := buf.String()
+			require.Contains(t, out, "Scanning target repo context files", "the run must get past the read-only step")
+			assert.Equal(t, tc.want, strings.Contains(out, "Target repo set to read-only"))
+		})
+	}
 }
 
 func TestBackendFromConfigFile_MissingUsesDefault(t *testing.T) {
@@ -10400,4 +10945,223 @@ func TestBuiltInGitHubReviewCancellationGuidance(t *testing.T) {
 			assert.Equal(t, tt.wantSuperseded, strings.Contains(body, "superseded by a newer commit"), body)
 		})
 	}
+}
+
+// captureGit runs git in dir with inherited GIT_* variables removed and
+// ambient hooks and system config disabled. Inherited GIT_DIR, GIT_WORK_TREE,
+// GIT_INDEX_FILE, or GIT_CONFIG_COUNT would otherwise redirect fixture writes.
+func captureGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env,
+		"HOME="+t.TempDir(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoErrorf(t, err, "git %v: %s", args, out)
+	return strings.TrimSpace(string(out))
+}
+
+// captureGitTry runs a fixture Git command and returns its error, for probing
+// optional Git features without failing the test.
+func captureGitTry(t *testing.T, dir string, args ...string) error {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env,
+		"HOME="+t.TempDir(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	return cmd.Run()
+}
+
+// hostGitAtLeast is a test gate on the host Git version, not production
+// version policy.
+func hostGitAtLeast(t *testing.T, major, minor int) bool {
+	t.Helper()
+	out, err := exec.Command("git", "--version").Output()
+	require.NoError(t, err)
+	fields := strings.Fields(string(out))
+	require.GreaterOrEqual(t, len(fields), 3, "unexpected git version output: %s", out)
+	var gotMajor, gotMinor int
+	_, err = fmt.Sscanf(fields[2], "%d.%d", &gotMajor, &gotMinor)
+	require.NoError(t, err, "unexpected git version output: %s", out)
+	return gotMajor > major || (gotMajor == major && gotMinor >= minor)
+}
+
+// useFakeGitVersion puts a Git wrapper first on PATH that reports version for
+// --version and delegates every other command to the real Git.
+func useFakeGitVersion(t *testing.T, version string) {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	realGit, err = filepath.Abs(realGit)
+	require.NoError(t, err)
+
+	binDir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--version" ]; then
+    echo "git version %s"
+    exit 0
+  fi
+done
+exec %q "$@"
+`, version, realGit)
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+}
+
+// newShallowTestRepo creates a three-commit repository for capture fixtures.
+func newShallowTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	captureGit(t, dir, "init", "--quiet", "--initial-branch=main", ".")
+	captureGit(t, dir, "config", "user.name", "Test")
+	captureGit(t, dir, "config", "user.email", "test@example.invalid")
+	captureGit(t, dir, "config", "commit.gpgsign", "false")
+	for _, name := range []string{"one", "two", "three"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".txt"), []byte(name+"\n"), 0o644))
+		captureGit(t, dir, "add", name+".txt")
+		captureGit(t, dir, "commit", "--quiet", "-m", name)
+	}
+	return dir
+}
+
+func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	// Reftable storage is available from Git 2.45; older hosts skip.
+	if err := captureGitTry(t, t.TempDir(), "init", "--quiet", "--ref-format=reftable", "--initial-branch=main", "."); err != nil {
+		t.Skip("git does not support --ref-format=reftable")
+	}
+
+	// newReftableTestRepo creates a two-commit reftable repository with a
+	// replacement ref, so a capture must leave both the ref backend config and
+	// the ordinary ref untouched.
+	newReftableTestRepo := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		captureGit(t, dir, "init", "--quiet", "--initial-branch=main", "--ref-format=reftable", ".")
+		captureGit(t, dir, "config", "user.name", "Test")
+		captureGit(t, dir, "config", "user.email", "test@example.invalid")
+		captureGit(t, dir, "config", "commit.gpgsign", "false")
+		for _, name := range []string{"one", "two"} {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name+".txt"), []byte(name+"\n"), 0o644))
+			captureGit(t, dir, "add", name+".txt")
+			captureGit(t, dir, "commit", "--quiet", "-m", name)
+		}
+		captureGit(t, dir, "replace", "HEAD~1", "HEAD")
+		return dir
+	}
+
+	t.Run("reftable checkout is captured read-only", func(t *testing.T) {
+		if !hostGitAtLeast(t, 2, 53) {
+			t.Skip("host git predates reftable capture support")
+		}
+		repo := newReftableTestRepo(t)
+		assert.Equal(t, "reftable", captureGit(t, repo, "config", "--local", "--get", "extensions.refStorage"))
+		configBefore, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
+		require.NoError(t, err)
+		refsBefore := captureGit(t, repo, "for-each-ref", "refs/replace")
+		require.NotEmpty(t, refsBefore)
+
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
+		require.NoError(t, err)
+		assert.NotEqual(t, sandbox.RepositorySnapshot{}, snapshot,
+			"a real checkout must produce a non-zero snapshot")
+
+		configAfter, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
+		require.NoError(t, err)
+		assert.Equal(t, configBefore, configAfter)
+		assert.Equal(t, refsBefore, captureGit(t, repo, "for-each-ref", "refs/replace"))
+	})
+
+	t.Run("reftable input is rejected when host git reports 2.52", func(t *testing.T) {
+		repo := newReftableTestRepo(t)
+		useFakeGitVersion(t, "2.52.0")
+		configBefore, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
+		require.NoError(t, err)
+		refsBefore := captureGit(t, repo, "for-each-ref", "refs/replace")
+
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
+		require.Error(t, err)
+		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
+
+		configAfter, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
+		require.NoError(t, err)
+		assert.Equal(t, configBefore, configAfter)
+		assert.Equal(t, refsBefore, captureGit(t, repo, "for-each-ref", "refs/replace"))
+	})
+
+	t.Run("file-based checkout is accepted when host git reports 2.52", func(t *testing.T) {
+		repo := newShallowTestRepo(t)
+		useFakeGitVersion(t, "2.52.0")
+
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
+		require.NoError(t, err)
+		assert.NotEqual(t, sandbox.RepositorySnapshot{}, snapshot,
+			"a real checkout must produce a non-zero snapshot")
+	})
+}
+
+func TestCaptureGitIgnoresInheritedGitEnv(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	decoy := newShallowTestRepo(t)
+	require.NoError(t, os.WriteFile(filepath.Join(decoy, "decoy.txt"), []byte("decoy\n"), 0o644))
+	captureGit(t, decoy, "add", "decoy.txt")
+	captureGit(t, decoy, "commit", "--quiet", "-s", "-m", "decoy")
+
+	decoyHead := captureGit(t, decoy, "rev-parse", "HEAD")
+	decoyConfigPath := filepath.Join(decoy, ".git", "config")
+	decoyConfig, err := os.ReadFile(decoyConfigPath)
+	require.NoError(t, err)
+	decoyIndexPath := filepath.Join(decoy, ".git", "index")
+	decoyIndex, err := os.ReadFile(decoyIndexPath)
+	require.NoError(t, err)
+
+	decoyGlobal := filepath.Join(t.TempDir(), "global.gitconfig")
+	require.NoError(t, os.WriteFile(decoyGlobal, []byte("[user]\n\tname = Decoy\n"), 0o644))
+
+	t.Setenv("GIT_DIR", filepath.Join(decoy, ".git"))
+	t.Setenv("GIT_WORK_TREE", decoy)
+	t.Setenv("GIT_INDEX_FILE", decoyIndexPath)
+	t.Setenv("GIT_CONFIG_GLOBAL", decoyGlobal)
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "user.name")
+	t.Setenv("GIT_CONFIG_VALUE_0", "Injected")
+
+	repo := newShallowTestRepo(t)
+	_, err = os.Stat(filepath.Join(repo, ".git", "config"))
+	require.NoError(t, err)
+	assert.Equal(t, "3", captureGit(t, repo, "rev-list", "--count", "HEAD"))
+	assert.Equal(t, "Test", captureGit(t, repo, "log", "-1", "--format=%an"))
+
+	decoyConfigAfter, err := os.ReadFile(decoyConfigPath)
+	require.NoError(t, err)
+	assert.Equal(t, decoyConfig, decoyConfigAfter)
+	decoyIndexAfter, err := os.ReadFile(decoyIndexPath)
+	require.NoError(t, err)
+	assert.Equal(t, decoyIndex, decoyIndexAfter)
+	assert.Equal(t, "4", captureGit(t, decoy, "rev-list", "--count", "HEAD"))
+	assert.Equal(t, decoyHead, captureGit(t, decoy, "rev-parse", "HEAD"))
 }

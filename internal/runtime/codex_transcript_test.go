@@ -29,7 +29,7 @@ func TestCodexExtractTranscripts_DownloadsRollouts(t *testing.T) {
 	fakeOpenshellCodex(t, logPath, storeDir, "codex-cli 0.152.1", "", rollout)
 
 	outDir := filepath.Join(t.TempDir(), "transcripts")
-	require.NoError(t, r.ExtractTranscripts("sb", "triage", outDir))
+	require.NoError(t, r.ExtractTranscripts("sb", "triage", outDir, ""))
 
 	log := readFileString(t, logPath)
 	// Only plain .jsonl, and only regular files: the sessions directory is
@@ -49,7 +49,7 @@ func TestCodexExtractTranscripts_NoSessionsIsNotAnError(t *testing.T) {
 	fakeOpenshellCodex(t, logPath, t.TempDir(), "codex-cli 0.152.1")
 
 	outDir := filepath.Join(t.TempDir(), "transcripts")
-	require.NoError(t, CodexRuntime{}.ExtractTranscripts("sb", "triage", outDir))
+	require.NoError(t, CodexRuntime{}.ExtractTranscripts("sb", "triage", outDir, ""))
 	assert.NotContains(t, readFileString(t, logPath), "download")
 }
 
@@ -110,8 +110,10 @@ func TestCodexParseTranscriptFile(t *testing.T) {
 }
 
 // TestCodexRun_StreamVerdictOverridesExitZero is the runtime half of the
-// exit-code contract: `codex exec` exits 0 on a failed turn, so a run whose
-// stream reports a failure must still be reported as failed.
+// exit-code contract: `codex exec` exits 1 on a failed turn but can exit 0
+// when its event stream closes before the turn completes, so a run whose
+// stream reports a failure must be reported as failed even when codex exits
+// 0, as the fake here does.
 func TestCodexRun_StreamVerdictOverridesExitZero(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "openshell.log")
 	storeDir := t.TempDir()
@@ -379,7 +381,7 @@ func TestCodexExtractTranscripts_DiscardsSpoofedFiles(t *testing.T) {
 	fakeOpenshellCodex(t, logPath, storeDir, "codex-cli 0.152.1", "", spoof)
 
 	outDir := filepath.Join(t.TempDir(), "transcripts")
-	require.NoError(t, r.ExtractTranscripts("sb", "smoke", outDir))
+	require.NoError(t, r.ExtractTranscripts("sb", "smoke", outDir, ""))
 
 	// The fake writes a non-rollout body for a path containing "planted", so
 	// nothing is kept.
@@ -404,7 +406,8 @@ func TestCodexIsRolloutFile(t *testing.T) {
 	require.NoError(t, codexIsRolloutFile(write("blank.jsonl",
 		"\n"+`{"type":"response_item","payload":{}}`+"\n")))
 	// The line order of a real codex-cli 0.157.0 rollout (RolloutItemWire's
-	// variant set is unchanged through 0.159.3): world_state (from 0.152.1)
+	// variant set was unchanged through 0.159.3; 0.166.0 added
+	// dynamic_tools_updated, covered below): world_state (from 0.152.1)
 	// and token_usage_record (0.157.0) appear in every run, and rejecting
 	// either used to discard the whole transcript.
 	require.NoError(t, codexIsRolloutFile(write("real-order.jsonl",
@@ -415,6 +418,7 @@ func TestCodexIsRolloutFile(t *testing.T) {
 			`{"type":"turn_context","payload":{}}`+"\n"+
 			`{"type":"response_item","payload":{}}`+"\n"+
 			`{"type":"token_usage_record","payload":{}}`+"\n"+
+			`{"type":"dynamic_tools_updated","payload":{}}`+"\n"+
 			`{"type":"event_msg","payload":{}}`+"\n")))
 
 	for name, body := range map[string]string{
@@ -429,9 +433,9 @@ func TestCodexIsRolloutFile(t *testing.T) {
 	}
 }
 
-// TestCodexRun_EmptyStreamIsAnError covers the interrupted-turn shape: codex
-// can exit 0 having emitted no terminal event, and a run with no completed
-// turn is a failure however the process exited.
+// TestCodexRun_EmptyStreamIsAnError covers a stream that ends before the turn
+// completes: codex can exit 0 when its event stream closes that way, and a run
+// with no completed turn is a failure however the process exited.
 func TestCodexRun_EmptyStreamIsAnError(t *testing.T) {
 	for name, body := range map[string]string{
 		"empty stream":     "",
@@ -489,7 +493,7 @@ func TestCodexExtractTranscripts_FailurePaths(t *testing.T) {
 		blocked := filepath.Join(t.TempDir(), "transcripts")
 		require.NoError(t, os.WriteFile(blocked, []byte("x"), 0o644))
 
-		err := r.ExtractTranscripts("sb", "smoke", blocked)
+		err := r.ExtractTranscripts("sb", "smoke", blocked, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "creating output dir")
 	})
@@ -501,7 +505,7 @@ func TestCodexExtractTranscripts_FailurePaths(t *testing.T) {
 	t.Run("an unreachable sandbox is an error", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 
-		err := r.ExtractTranscripts("sb", "smoke", filepath.Join(t.TempDir(), "out"))
+		err := r.ExtractTranscripts("sb", "smoke", filepath.Join(t.TempDir(), "out"), "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "finding transcripts")
 	})
@@ -514,7 +518,7 @@ func TestCodexExtractTranscripts_FailurePaths(t *testing.T) {
 			sandbox.SandboxWorkspace+"/.env")
 
 		outDir := filepath.Join(t.TempDir(), "out")
-		require.NoError(t, r.ExtractTranscripts("sb", "smoke", outDir))
+		require.NoError(t, r.ExtractTranscripts("sb", "smoke", outDir, ""))
 		assert.NotContains(t, readFileString(t, logPath), "download",
 			"a path outside the sessions directory must never reach a download")
 		entries, err := os.ReadDir(outDir)
@@ -529,7 +533,7 @@ func TestCodexExtractTranscripts_FailurePaths(t *testing.T) {
 		t.Setenv("FULLSEND_TEST_FAIL_MATCH", "download")
 
 		outDir := filepath.Join(t.TempDir(), "out")
-		require.NoError(t, r.ExtractTranscripts("sb", "smoke", outDir),
+		require.NoError(t, r.ExtractTranscripts("sb", "smoke", outDir, ""),
 			"one failed transcript must not fail the run")
 		entries, err := os.ReadDir(outDir)
 		require.NoError(t, err)
@@ -750,7 +754,7 @@ func TestCodexExtractTranscripts_NamesChildrenByRole(t *testing.T) {
 	})
 
 	outDir := filepath.Join(t.TempDir(), "transcripts")
-	require.NoError(t, r.ExtractTranscripts("sb", "review", outDir))
+	require.NoError(t, r.ExtractTranscripts("sb", "review", outDir, ""))
 
 	entries, err := os.ReadDir(outDir)
 	require.NoError(t, err)
@@ -793,7 +797,7 @@ func TestCodexExtractTranscripts_ChildNameRejected(t *testing.T) {
 	blocker := filepath.Join(outDir, "review-sub1-correctness.jsonl")
 	require.NoError(t, os.MkdirAll(blocker, 0o755))
 
-	require.NoError(t, r.ExtractTranscripts("sb", "review", outDir))
+	require.NoError(t, r.ExtractTranscripts("sb", "review", outDir, ""))
 
 	entries, err := os.ReadDir(outDir)
 	require.NoError(t, err)
@@ -816,7 +820,7 @@ func TestCodexExtractTranscripts_DownloadLandingNameSaved(t *testing.T) {
 		{day + "triage-sub1-correctness.jsonl", "not a rollout\n"},
 	})
 	outDir := filepath.Join(t.TempDir(), "transcripts")
-	require.NoError(t, r.ExtractTranscripts("sb", "triage", outDir))
+	require.NoError(t, r.ExtractTranscripts("sb", "triage", outDir, ""))
 
 	got, err := os.ReadFile(filepath.Join(outDir, "triage-sub1-correctness.jsonl"))
 	require.NoError(t, err, "the saved child survives a later file whose basename is its name")
