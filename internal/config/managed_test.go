@@ -144,7 +144,6 @@ func TestManagedConfig_AcceptsRuntimeAndAllowedRemoteResources(t *testing.T) {
 func TestManagedConfig_ExplicitFalseAndEmptySurviveMarshal(t *testing.T) {
 	input := `
 kill_switch: false
-keep_history: false
 roles: []
 `
 	var o ManagedConfig
@@ -152,7 +151,6 @@ roles: []
 	w := o.Writer()
 	require.NotNil(t, w)
 	assert.False(t, w.IsKillSwitchActive())
-	assert.False(t, w.ConfigKeepHistory())
 	assert.NotNil(t, w.ConfigRoles())
 	assert.Empty(t, w.ConfigRoles())
 
@@ -160,7 +158,6 @@ roles: []
 	require.NoError(t, err)
 	text := string(body)
 	assert.Contains(t, text, "kill_switch: false")
-	assert.Contains(t, text, "keep_history: false")
 	assert.Contains(t, text, "roles: []")
 }
 
@@ -491,13 +488,12 @@ func TestMergeManaged_AllFieldsAndAgentClone(t *testing.T) {
 	enabled := false
 	sub := "sonnet"
 	parent := &perRepoConfig{
-		Version:     "1",
-		Forge:       "github",
-		Runtime:     "claude",
-		MintURL:     "https://parent.example.com",
-		KillSwitch:  boolPtr(true),
-		KeepHistory: boolPtr(true),
-		Roles:       []string{"triage"},
+		Version:    "1",
+		Forge:      "github",
+		Runtime:    "claude",
+		MintURL:    "https://parent.example.com",
+		KillSwitch: boolPtr(true),
+		Roles:      []string{"triage"},
 		Agents: []AgentEntry{{
 			Name:    "code",
 			Source:  "harness/code.yaml",
@@ -526,13 +522,12 @@ func TestMergeManaged_AllFieldsAndAgentClone(t *testing.T) {
 		parent: &perRepoDefaults{},
 	}
 	child := &perRepoConfig{
-		Version:     "1",
-		Forge:       "gitlab",
-		Runtime:     "pi",
-		MintURL:     "https://child.example.com",
-		KillSwitch:  boolPtr(false),
-		KeepHistory: boolPtr(false),
-		Roles:       []string{"review"},
+		Version:    "1",
+		Forge:      "gitlab",
+		Runtime:    "pi",
+		MintURL:    "https://child.example.com",
+		KillSwitch: boolPtr(false),
+		Roles:      []string{"review"},
 		Agents: []AgentEntry{{
 			Name:    "code",
 			Enabled: &enabled,
@@ -563,7 +558,6 @@ func TestMergeManaged_AllFieldsAndAgentClone(t *testing.T) {
 	assert.Equal(t, "pi", merged.ConfigRuntime())
 	assert.Equal(t, "https://child.example.com", merged.ConfigMintURL())
 	assert.False(t, merged.IsKillSwitchActive())
-	assert.False(t, merged.ConfigKeepHistory())
 	assert.Equal(t, []string{"review"}, merged.ConfigRoles())
 	body, err := merged.Marshal()
 	require.NoError(t, err)
@@ -627,7 +621,7 @@ func TestManagedConfig_MarshalOmitsUnset(t *testing.T) {
 
 func TestManagedConfig_WithIssueTracking(t *testing.T) {
 	var base ManagedConfig
-	require.NoError(t, yaml.Unmarshal([]byte("keep_history: false\n"), &base))
+	require.NoError(t, yaml.Unmarshal([]byte("kill_switch: false\n"), &base))
 
 	tracking := &TrackingConfig{GitHub: &GitHubTrackingConfig{AllowedTargets: GitHubAllowedTargets{Repos: []string{"fullsend-ai/fullsend"}}}}
 	withIssues := base.WithIssueTracking(tracking)
@@ -635,7 +629,7 @@ func TestManagedConfig_WithIssueTracking(t *testing.T) {
 	got := withIssues.Writer().IssueTracking()
 	require.NotNil(t, got)
 	assert.Equal(t, []string{"fullsend-ai/fullsend"}, got.GitHub.AllowedTargets.Repos)
-	assert.False(t, withIssues.Writer().ConfigKeepHistory(), "existing values are kept")
+	assert.False(t, withIssues.Writer().IsKillSwitchActive(), "existing values are kept")
 	assert.Nil(t, base.Writer().IssueTracking(), "the receiver is not modified")
 	tracking.GitHub.AllowedTargets.Repos[0] = "mutated/repo"
 	assert.Equal(t, []string{"fullsend-ai/fullsend"}, got.GitHub.AllowedTargets.Repos, "the argument is copied")

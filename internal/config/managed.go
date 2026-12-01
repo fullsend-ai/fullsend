@@ -404,10 +404,6 @@ func clonePerRepo(src *perRepoConfig) *perRepoConfig {
 		v := *src.KillSwitch
 		out.KillSwitch = &v
 	}
-	if src.KeepHistory != nil {
-		v := *src.KeepHistory
-		out.KeepHistory = &v
-	}
 	if src.Roles != nil {
 		out.Roles = cloneStringSlice(src.Roles)
 	}
@@ -494,10 +490,6 @@ func applyManagedLayer(out, child *perRepoConfig) {
 	}
 	if child.Runtime != "" {
 		out.Runtime = child.Runtime
-	}
-	if child.KeepHistory != nil {
-		v := *child.KeepHistory
-		out.KeepHistory = &v
 	}
 	if child.Roles != nil {
 		out.Roles = cloneStringSlice(child.Roles)

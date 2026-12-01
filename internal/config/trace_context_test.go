@@ -434,12 +434,12 @@ func TestManagedConfig_CloneKeepsTraceContext(t *testing.T) {
 func TestManagedConfig_WithTraceContext(t *testing.T) {
 	t.Run("replaces the block with a copy", func(t *testing.T) {
 		var recv ManagedConfig
-		require.NoError(t, yaml.Unmarshal(traceContextDoc(t, "keep_history: false\n", otherTraceContext()), &recv))
+		require.NoError(t, yaml.Unmarshal(traceContextDoc(t, "kill_switch: false\n", otherTraceContext()), &recv))
 		arg := validTraceContext()
 		with := recv.WithTraceContext(arg)
 		require.True(t, with.IsSet())
 		assert.Equal(t, validTraceContext(), localTraceBlock(with.Writer()), "the new block replaces the old one")
-		assert.False(t, with.Writer().ConfigKeepHistory(), "existing values are kept")
+		assert.False(t, with.Writer().IsKillSwitchActive(), "existing values are kept")
 		assert.Equal(t, otherTraceContext(), localTraceBlock(recv.Writer()), "the receiver is not modified")
 		mutateTraceBlock(arg)
 		assert.Equal(t, validTraceContext(), localTraceBlock(with.Writer()), "the argument is copied")
@@ -460,11 +460,11 @@ func TestManagedConfig_WithTraceContext(t *testing.T) {
 
 	t.Run("nil removes the block", func(t *testing.T) {
 		var recv ManagedConfig
-		require.NoError(t, yaml.Unmarshal(traceContextDoc(t, "keep_history: false\n", validTraceContext()), &recv))
+		require.NoError(t, yaml.Unmarshal(traceContextDoc(t, "kill_switch: false\n", validTraceContext()), &recv))
 		removed := recv.WithTraceContext(nil)
 		require.True(t, removed.IsSet())
 		assert.Nil(t, localTraceBlock(removed.Writer()), "nil removes the block")
-		assert.False(t, removed.Writer().ConfigKeepHistory(), "existing values are kept")
+		assert.False(t, removed.Writer().IsKillSwitchActive(), "existing values are kept")
 		assert.Equal(t, validTraceContext(), localTraceBlock(recv.Writer()), "the receiver is not modified")
 	})
 }

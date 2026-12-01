@@ -27,7 +27,7 @@ func TestPost_NeutralizesMarkersInBody_AcrossRuns(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.AuthenticatedUser = "bot"
 	printer := ui.New(io.Discard)
-	cfg := Config{Marker: "<!-- fullsend:review-agent -->", KeepHistory: true}
+	cfg := Config{Marker: "<!-- fullsend:review-agent -->"}
 
 	agentBody := func(run string) string {
 		return "Run " + run + " <!-- fullsend:agent-status:999 --> " +
@@ -59,74 +59,6 @@ func TestPost_NeutralizesMarkersInBody_AcrossRuns(t *testing.T) {
 	assert.Nil(t, FindMarkedComment(comments, "<!-- fullsend:agent-status:999 -->", "bot"))
 	assert.Nil(t, FindMarkedComment(comments, "<!-- fullsend:triage-agent -->", "bot"))
 	assert.NotNil(t, FindMarkedComment(comments, cfg.Marker, "bot"))
-}
-
-// Marker text already present in an old body (for example one posted
-// before escaping existed) is escaped as it moves into history, while the
-// runner's own marker and footer are removed first and kept live.
-func TestBuildUpdatedBody_NeutralizesMarkersInHistory(t *testing.T) {
-	oldBody := "<!-- fullsend:test -->\nOld review <!-- fullsend:sibling --> text." +
-		"\n\n<!-- fullsend:test-footer -->\n_footer_"
-	newBody := "<!-- fullsend:test -->\nNew review."
-
-	result := BuildUpdatedBody(oldBody, newBody, testCfg)
-
-	assert.True(t, strings.HasPrefix(result, newBody))
-	assert.Contains(t, result, "Old review &lt;!-- fullsend:sibling --> text.")
-	assert.NotContains(t, result, "<!-- fullsend:sibling")
-	assert.Equal(t, 1, strings.Count(result, "<!-- fullsend:test -->"))
-	assert.Equal(t, 1, strings.Count(result, "<!-- fullsend:test-footer -->"))
-	assert.True(t, strings.HasSuffix(result, "<!-- fullsend:test-footer -->\n_footer_"))
-}
-
-// Cutting a <details> block out of the old body joins the text on either
-// side of it. A marker opener split around a block must still come out
-// inert, in both the legacy and the sentinel history formats.
-func TestBuildUpdatedBody_NeutralizesMarkerJoinedByHistoryRemoval(t *testing.T) {
-	cfg := Config{Marker: "<!-- fullsend:review-agent -->", KeepHistory: true}
-	newBody := cfg.Marker + "\nNew review."
-
-	for name, block := range map[string]string{
-		"legacy":   "<details><summary>Previous run</summary>x</details>",
-		"sentinel": "<details>\n<summary>Previous run</summary>\n\n" + historyStart + "\nx\n" + historyEnd + "\n\n</details>",
-	} {
-		t.Run(name, func(t *testing.T) {
-			oldBody := cfg.Marker + "\n<!" + block + "-- fullsend:triage-agent -->"
-
-			result := BuildUpdatedBody(oldBody, newBody, cfg)
-
-			assert.Len(t, liveMarkerRe.FindAllString(result, -1), 1, "only the runner's marker is live")
-			assert.Contains(t, result, "&lt;!-- fullsend:triage-agent -->")
-			assert.Nil(t, FindMarkedComment([]forge.IssueComment{{Author: "bot", Body: result}},
-				"<!-- fullsend:triage-agent -->", "bot"))
-		})
-	}
-}
-
-// The footer is found by its last occurrence, so a copy of the footer
-// marker inside the content does not cut the old body short.
-func TestBuildUpdatedBody_FooterFoundByLastOccurrence(t *testing.T) {
-	oldBody := "<!-- fullsend:test -->\nOld start <!-- fullsend:test-footer --> old end." +
-		"\n\n<!-- fullsend:test-footer -->\n_footer_"
-	newBody := "<!-- fullsend:test -->\nNew review."
-
-	result := BuildUpdatedBody(oldBody, newBody, testCfg)
-
-	assert.Contains(t, result, "Old start &lt;!-- fullsend:test-footer --> old end.")
-	assert.Equal(t, 1, strings.Count(result, "<!-- fullsend:test-footer -->"))
-	assert.True(t, strings.HasSuffix(result, "\n\n<!-- fullsend:test-footer -->\n_footer_"))
-}
-
-func TestBuildUpdatedBody_NoHistory_FooterFoundByLastOccurrence(t *testing.T) {
-	cfg := testCfg
-	cfg.KeepHistory = false
-	oldBody := "<!-- fullsend:test -->\nOld <!-- fullsend:test-footer --> copy." +
-		"\n\n<!-- fullsend:test-footer -->\n_footer_"
-	newBody := "<!-- fullsend:test -->\nNew review."
-
-	result := BuildUpdatedBody(oldBody, newBody, cfg)
-
-	assert.Equal(t, newBody+"\n\n<!-- fullsend:test-footer -->\n_footer_", result)
 }
 
 // trustedLineRe stands in for a caller's anchored trusted marker pattern.
@@ -220,7 +152,7 @@ func TestPost_TrustedLeadingLine_AcrossRuns(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.AuthenticatedUser = "bot"
 	printer := ui.New(io.Discard)
-	cfg := Config{Marker: "<!-- fullsend:review-agent -->", KeepHistory: true, TrustedLeadingLine: trustedLineRe}
+	cfg := Config{Marker: "<!-- fullsend:review-agent -->", TrustedLeadingLine: trustedLineRe}
 	body := trustedLine + "\n\nReview <!-- fullsend:triage-agent -->"
 
 	for i := 1; i <= 3; i++ {
