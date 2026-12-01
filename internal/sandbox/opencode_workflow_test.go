@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -11,6 +12,48 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
+
+func TestSandboxImageRelevancePathParity(t *testing.T) {
+	data, err := os.ReadFile("../../.github/workflows/sandbox-images.yml")
+	require.NoError(t, err)
+	var workflow struct {
+		On map[string]struct {
+			Paths []string `yaml:"paths"`
+		} `yaml:"on"`
+		Jobs map[string]struct {
+			Steps []struct {
+				ID  string `yaml:"id"`
+				Run string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &workflow))
+	var script string
+	for _, step := range workflow.Jobs["changes"].Steps {
+		if step.ID == "paths" {
+			script = step.Run
+		}
+	}
+	require.NotEmpty(t, script)
+	// Match the relevance command, not paths mentioned elsewhere in the script.
+	diffs := regexp.MustCompile(`(?m)^\s*if git diff [^\n]* -- ([^;\n]+); then\s*$`).FindAllStringSubmatch(script, -1)
+	require.Len(t, diffs, 1, "expected one inline git diff relevance path list")
+	inlinePaths := strings.Fields(diffs[0][1])
+	require.NotEmpty(t, inlinePaths)
+	for _, event := range []string{"push", "pull_request"} {
+		t.Run(event, func(t *testing.T) {
+			paths := workflow.On[event].Paths
+			require.NotEmpty(t, paths, "on.%s.paths must be declared", event)
+			normalized := make([]string, 0, len(paths))
+			for _, path := range paths {
+				// Git directory pathspecs recurse without GitHub's /** suffix.
+				normalized = append(normalized, strings.TrimSuffix(path, "/**"))
+			}
+			assert.ElementsMatch(t, normalized, inlinePaths,
+				"on.%s.paths and the inline git diff relevance paths must stay in sync", event)
+		})
+	}
+}
 
 func TestSandboxImageRelevanceGuard(t *testing.T) {
 	bash, err := exec.LookPath("bash")
