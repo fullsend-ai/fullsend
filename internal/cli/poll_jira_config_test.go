@@ -18,6 +18,19 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
+func TestLoadJiraPollSettings_TrackerURLValidation(t *testing.T) {
+	dir := writeJiraPollConfig(t, `tracker:
+  jira:
+    base_url: http://127.0.0.1:8080
+    project: PROJ
+    poll:
+      enabled: true
+`)
+	_, err := loadJiraPollSettings(dir, "", "", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be an https URL")
+}
+
 func writeJiraPollConfig(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -47,12 +60,20 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
 	assert.Equal(t, jiraPollSettings{
-		baseURL: "https://example.atlassian.net",
-		apiURL:  "https://gateway.example.com",
-		project: "PROJ",
-		jql:     `project = "PROJ" AND (labels = "fullsend") ORDER BY updated DESC`,
-		enabled: true,
+		baseURL:  "https://example.atlassian.net",
+		apiURL:   "https://gateway.example.com",
+		projects: []string{"PROJ"},
+		query:    `labels = "fullsend" ORDER BY updated DESC`,
+		enabled:  true,
+		sources:  []string{config.ConnectionKindJira},
 	}, got)
+
+	// The poller gets the project as a one-item set and the query before
+	// scoping, and scopes it to exactly the JQL PollJQL builds.
+	opts := jiraPollOptions(jiraPollArgs{jira: got}, &celMatcher{}, noJiraEnv)
+	assert.Equal(t, []string{"PROJ"}, opts.JiraProjects)
+	assert.Equal(t, `project = "PROJ" AND (labels = "fullsend") ORDER BY updated DESC`,
+		config.ScopeJQLToProjects(opts.JiraProjects, opts.JQL))
 }
 
 func TestLoadJiraPollSettings_Defaults(t *testing.T) {
@@ -60,7 +81,9 @@ func TestLoadJiraPollSettings_Defaults(t *testing.T) {
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
 	assert.Equal(t, config.DefaultJiraAPIURL, got.apiURL)
-	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`, got.jql)
+	assert.Equal(t, config.DefaultJiraPollQuery, got.query)
+	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`,
+		config.ScopeJQLToProjects(got.projects, got.query))
 	assert.False(t, got.enabled, "an omitted poll mapping leaves polling disabled")
 }
 
@@ -68,7 +91,9 @@ func TestLoadJiraPollSettings_QueryWithoutOrderBy(t *testing.T) {
 	dir := writeJiraPollConfig(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      enabled: false\n      query: 'labels = a OR labels = b'\n")
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
-	assert.Equal(t, `project = "PROJ" AND (labels = a OR labels = b)`, got.jql,
+	assert.Equal(t, `labels = a OR labels = b`, got.query)
+	assert.Equal(t, `project = "PROJ" AND (labels = a OR labels = b)`,
+		config.ScopeJQLToProjects(got.projects, got.query),
 		"an OR query stays inside the project scope")
 	assert.False(t, got.enabled)
 }
@@ -285,8 +310,89 @@ func TestLoadJiraPollSettings_InvalidRunLabelDoesNotBlockPolling(t *testing.T) {
 	settings, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
 	require.True(t, settings.enabled)
-	require.Equal(t, "PROJ", settings.project)
-	tracking, err := loadJiraTrackingSettings(dir, nil)
+	require.Equal(t, []string{"PROJ"}, settings.projects)
+	conn, _, err := loadJiraConnection(dir, nil)
 	require.NoError(t, err)
-	require.Equal(t, "my label", tracking.RunLabel)
+	require.Equal(t, "my label", conn.JiraAgentStartLabel)
+}
+
+func TestLoadJiraPollSettings_TranslatedSourceBinding(t *testing.T) {
+	// The source translated from tracker.jira is named jira and keeps the
+	// existing credential lookup, so binding it still polls the one project.
+	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`agents:
+  - name: triage
+    entities:
+      source: [jira]
+`)
+	got, err := loadJiraPollSettings(dir, "", "", "")
+	require.NoError(t, err)
+	assert.True(t, got.enabled)
+	assert.Equal(t, []string{"PROJ"}, got.projects)
+	assert.Equal(t, []string{"jira"}, got.sources)
+}
+
+func TestLoadJiraPollSettings_RejectsMixedTrackerAndEntitySources(t *testing.T) {
+	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`entity_sources:
+  work:
+    connection: jira
+    projects: [PROJ1, PROJ2]
+    query: ''
+`)
+	_, err := loadJiraPollSettings(dir, "", "", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "tracker.jira cannot be combined with entity-source configuration (entity_sources.work)")
+}
+
+func TestLoadJiraPollSettings_EntitySourceErrors(t *testing.T) {
+	twoConnections := `connections:
+  ja:
+    kind: jira
+    base_url: https://example.atlassian.net
+  jb:
+    kind: jira
+    base_url: https://other.example.com
+entity_sources:
+  sa:
+    connection: ja
+    projects: [A]
+    query: ''
+  sb:
+    connection: jb
+    projects: [B]
+    query: ''
+agents:
+  - name: triage
+    entities:
+      source: [sa, sb]
+`
+	explicitConnection := `connections:
+  ja:
+    kind: jira
+    base_url: https://example.atlassian.net
+entity_sources:
+  sa:
+    connection: ja
+    projects: [A]
+    query: ''
+agents:
+  - name: triage
+    entities:
+      source: [sa]
+`
+	differingBindings := explicitConnection + `  - name: code
+    entities:
+      source: []
+`
+	for name, tc := range map[string]struct{ body, wantErr string }{
+		"unknown binding":     {"agents:\n  - name: triage\n    entities:\n      source: [missing]\n", "invalid entity-source configuration"},
+		"two connections":     {twoConnections, "one Jira connection per cycle"},
+		"explicit connection": {explicitConnection, "no separately provisioned credential binding"},
+		"differing bindings":  {differingBindings, "does not yet apply per-agent source bindings"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
 }

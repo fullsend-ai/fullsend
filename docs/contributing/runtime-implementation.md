@@ -1499,8 +1499,9 @@ flowchart TB
 - **Effort** maps 1:1 — every value `config.ValidEffortLevels()` accepts (`low`, `medium`, `high`,
   `xhigh`, `max`) is also a codex `ReasoningEffort`. An unset effort omits the override so the
   model's own default applies. `FallbackModels` is warned about and ignored; codex has no chain.
-- **Exit code**: `codex exec` exits 0 on a failed turn *and* on an interrupted one, so the stream's
-  verdict overrides it, exactly as for pi. Distinct guard exits: **97** (a runner-owned file is
+- **Exit code**: `codex exec` exits 1 on a failed turn and on an interrupted one, but it can exit 0
+  when its event stream closes before the turn completes, so the stream's verdict overrides a zero
+  exit, exactly as for pi. Distinct guard exits: **97** (a runner-owned file is
   missing or no longer matches its embedded copy) and **98** (`config.toml` no longer pins the
   provider endpoint or its auth command, or trusts the project).
 - **Cost is never reported** — the stream carries no cost field, so `total_cost_usd` stays 0. The

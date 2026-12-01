@@ -68,7 +68,7 @@ fullsend
 │   │   ├── --vertex-wif-provider <path>     #   Full WIF provider resource name (else declared inference.wif_provider; skips per-repo derivation)
 │   │   ├── --openai-api-key <key>           #   FULLSEND_OPENAI_API_KEY for openai-api-key repos (CLI-only; never in repos.yaml)
 │   │   ├── --jira-token <token>             #   FULLSEND_JIRA_TOKEN when no OAuth client credentials are configured (CLI-only; never in repos.yaml)
-│   │   ├── --jira-email <email>             #   FULLSEND_JIRA_EMAIL for repos whose tracker.jira.poll.enabled is true (optional; CLI-only)
+│   │   ├── --jira-email <email>             #   FULLSEND_JIRA_EMAIL for repos whose Jira discovery is enabled (optional; CLI-only)
 │   │   ├── --jira-client-id <id>            #   FULLSEND_JIRA_CLIENT_ID instead of --jira-token (CLI-only)
 │   │   ├── --jira-client-secret <secret>    #   FULLSEND_JIRA_CLIENT_SECRET instead of --jira-token (CLI-only; never logged)
 │   │   ├── --rotate-trace-signing-key       #   New trace signing key pair for GitHub repos; the first rotation gives an existing install its keys
@@ -118,7 +118,7 @@ fullsend
 │   └── remove       <name>                   # Unregister agent from config
 ├── lint             [agent-name]              # Lint config.yaml and harness definitions
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --strict                             #   Exit non-zero on warning-level diagnostics
 │   ├── --offline                            #   Reject network fetches
 │   └── --format <text|json>                 #   Output format (default: text)
@@ -130,12 +130,19 @@ fullsend
 │   ├── --offline                            #   Reject network fetches
 │   ├── --max-depth <int>                    #   Max transitive dependency depth
 │   └── --max-resources <int>                #   Max total remote resources
+├── prepare          <agent-name>              # Pre-pull a private image and run a sandbox preflight
+│   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
+│   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
+│   ├── --event-file <path>                  #   Normalized event JSON for overlay resolution
+│   ├── --json                               #   Print the result as JSON on stdout
+│   └── --offline                            #   Reject network fetches
 ├── run                                      # Execute an agent in a sandbox
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
 │   ├── --target-repo <path>                 #   Path to the target repository
 │   ├── --output-dir <path>                  #   Base directory for run output
 │   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --no-post-script                     #   Skip post-script execution
 │   ├── --debug [filter]                     #   Enable agent runtime debug logging
 │   ├── --offline                            #   Reject network fetches
@@ -146,6 +153,9 @@ fullsend
 │   ├── --status-number <int>                #   Issue/PR number for status comments
 │   └── --mint-url <url>                     #   Mint service URL for agent and status tokens (default: layered mint_url, then $FULLSEND_MINT_URL)
 ├── fetch-skill      <url>                    # Fetch a skill at runtime (in-sandbox)
+├── bot-role                                 # Resolve the bot role of a comment's actor (pre-/post-script helper)
+│   ├── --entity <entity.id>                 #   Canonical entity ID of the entity the run handles (FULLSEND_ENTITY_ID)
+│   └── --comment <action id>                #   The comment's action ID (its GraphQL node ID on GitHub)
 ├── scan                                     # Run security scanner on input/output
 │   ├── input                                # Scan event payload for prompt injection
 │   ├── output                               # Scan agent output for leaked secrets
@@ -168,14 +178,14 @@ fullsend
 │   │   ├── --type <id-or-name>              #     Jira issue type ID or name (required for Jira; Jira only)
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml)
-│   ├── post-comment                         #   Post or update a sticky comment on an issue
+│   ├── post-comment                         #   Post a marked comment on an issue
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
 │   │   ├── --number <int>                   #     Issue number
-│   │   ├── --marker <string>                #     Sticky marker for idempotent updates (HTML comment or Jira property)
-│   │   ├── --keep-history                   #     Append previous content as collapsed history (default true)
-│   │   ├── --only-if-exists                 #     Update an existing marked comment, never create one
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory (resolves keep_history default)
+│   │   ├── --marker <string>                #     Marker identifying this agent's comments (HTML comment or Jira property)
+│   │   ├── --keep-history                   #     Deprecated: no effect (every result is a new comment)
+│   │   ├── --only-if-exists                 #     Post only when an earlier marked comment exists
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory
 │   ├── link                                 #   Create a typed link between two issues (Jira only)
 │   │   ├── --tracker <tracker>              #     Tracker backend; github/gitlab return "not supported"
 │   │   ├── --from <key>                     #     Source issue key (e.g. PROJ-123)
@@ -193,7 +203,7 @@ fullsend
 │       ├── --comment <text>                 #     Optional Markdown explanation
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
-├── post-review                              # Post sticky PR/MR review comments (formal review is best-effort)
+├── post-review                              # Post PR/MR review comments (formal review is best-effort)
 │   ├── --forge <forge>                      #   Forge backend: github (default) or gitlab
 │   ├── --base-url <url>                     #   Forge instance URL (e.g. https://gitlab.example.com)
 │   ├── --repo <owner/repo>                  #   Repository in owner/repo format
@@ -202,8 +212,8 @@ fullsend
 │   ├── --token <string>                     #   Forge token (default: $GH_TOKEN / $GITHUB_TOKEN / gh auth token, or $GITLAB_TOKEN)
 │   ├── --head-sha <sha>                     #   Expected PR HEAD SHA (skips review if HEAD moved)
 │   ├── --dry-run                            #   Print what would be posted without API calls
-│   ├── --keep-history                       #   Append previous content as collapsed history (default true)
-│   └── --fullsend-dir <path>                #   .fullsend config directory (default: $FULLSEND_DIR; resolves keep_history default)
+│   ├── --keep-history                       #   Deprecated: no effect (every result is a new comment)
+│   └── --fullsend-dir <path>                #   .fullsend config directory (default: $FULLSEND_DIR)
 ├── review-dedup                             # Skip unchanged synchronize reviews or supersede prior skip notes
 │   ├── --repo <owner/repo>                  #   Repository in owner/repo format (required)
 │   ├── --pr <int>                           #   Pull request number (required)
@@ -212,7 +222,7 @@ fullsend
 │   ├── --base-url <url>                     #   Forge instance URL
 │   ├── --app-set <name>                     #   Review bot app-set name
 │   ├── --app-client-id <id>                 #   Verified review GitHub App client ID
-│   ├── --publish                            #   Publish or update the skip note after a skip decision
+│   ├── --publish                            #   Publish a new skip note after a skip decision
 │   ├── --supersede                          #   Mark existing app-verified skip notes as superseded
 │   └── --head-sha <sha>                     #   Head commit included in a superseded skip note
 ├── fetch-review-threads                      # Fetch PR/MR review threads as JSON
@@ -241,6 +251,17 @@ fullsend
 │   ├── --mr-iid <int>                       #   Merge request IID (required)
 │   ├── --gitlab-url <url>                   #   GitLab instance URL (default: https://gitlab.com)
 │   └── --token <string>                     #   GitLab token (default: $GITLAB_TOKEN)
+├── ci                                       # Hidden workflow helpers
+│   └── check-e2e-authorization [PR] [OWNER/REPO]
+│       ├── --pr <int>                       #   Pull request number (default: positional or PR_NUMBER)
+│       ├── --repo <owner/repo>              #   Repository (default: positional or GITHUB_REPOSITORY)
+│       ├── --event-action <action>          #   GitHub event action (default: EVENT_ACTION)
+│       ├── --pr-updated-at <time>           #   Frozen pull_request.updated_at (default: PR_UPDATED_AT)
+│       ├── --pr-author-login <login>        #   PR author login (default: PR_AUTHOR_LOGIN)
+│       ├── --label-actor-login <login>      #   Who applied the label (default: LABEL_ACTOR_LOGIN)
+│       ├── --event-label <name>             #   github.event.label.name (default: EVENT_LABEL)
+│       ├── --dry-run                        #   Report label removal without calling the API
+│       └── --forge-token <token>            #   GitHub token (default: GH_TOKEN / GITHUB_TOKEN / gh auth token)
 ├── check-protected-branch                   # Fail closed unless a GitLab branch is confirmed not protected
 │   ├── --project <path>                     #   GitLab project path to check (required)
 │   ├── --branch <string>                    #   Branch name to check (required)
@@ -255,7 +276,7 @@ fullsend
     ├── --reason <string>                    #   Termination reason: terminated or cancelled (default: terminated)
     ├── --mint-url <url>                     #   Mint service URL for on-demand token (default: layered mint_url from --fullsend-dir, then $FULLSEND_MINT_URL)
     ├── --role <string>                      #   Agent role for minting (required to mint a token)
-    ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+    ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
     ├── --fullsend-dir <path>                #   Path to fullsend config directory (completion mode detection, layered mint_url resolution, and tracker routing)
     ├── --job-status <string>                #   Job outcome from CI runner (e.g. success, failure, cancelled)
     ├── --was-skipped                        #   Pre-script decided to skip the run; forces synthesis under on_failure
@@ -904,7 +925,8 @@ fullsend-repo/                      (embedded template)
 ├── scripts/                        → Layered (runtime, not installed)
 ├── env/                            → Layered (runtime, not installed)
 ├── templates/
-│   └── shim-per-repo.yaml          → Rendered to .github/workflows/fullsend.yaml
+│   ├── shim-per-repo.yaml          → Rendered to .github/workflows/fullsend.yaml
+│   └── fork-pr-per-repo.yaml       → Rendered to .github/workflows/fullsend-fork-pr.yaml (GitHub)
 └── (other files)                   → Not installed by per-repo installs
 ```
 
@@ -912,14 +934,14 @@ fullsend-repo/                      (embedded template)
 
 | Category | Installed? | Source | Purpose |
 |----------|-----------|--------|---------|
-| **Installed** | Yes | Scaffold → target repo | `fullsend.yaml` shim (from `templates/shim-per-repo.yaml`) and the `prioritize.yml` thin caller |
+| **Installed** | Yes | Scaffold → target repo | `fullsend.yaml` shim (from `templates/shim-per-repo.yaml`), the `fullsend-fork-pr.yaml` fork PR stub (from `templates/fork-pr-per-repo.yaml`) and the `prioritize.yml` thin caller |
 | **Layered** | No (runtime) or yes with `--vendor` | Upstream `@main` sparse checkout, or vendored at install | agents/, skills/, harness/, plugins/, scripts/, schemas/, env/ |
 | **Built in** | No | Embedded in the `fullsend` binary; `fullsend run` resolves a bare provider name to it | providers/, profiles/ |
 | **Upstream-only** | No (layered) or yes with `--vendor` | Referenced directly or vendored at install | .github/actions/, .github/scripts/ |
 
 Runtime skips upstream fetch when `.defaults/action.yml` is present (vendored); layered installs sparse-checkout `fullsend-ai/fullsend@main` into `.defaults/`.
 
-This repository is itself a per-repo install: its `.github/workflows/fullsend.yaml` and `.github/workflows/prioritize.yml` must be byte-for-byte what `CollectPerRepoInstallFiles` renders from the templates with the default upstream ref and runner. `TestLivePerRepoScaffoldFilesMatchInstallRender` in `internal/scaffold` enforces this, so a template change is paired with a re-render of the live file in the same PR.
+This repository is itself a per-repo install: its `.github/workflows/fullsend.yaml`, `.github/workflows/fullsend-fork-pr.yaml` and `.github/workflows/prioritize.yml` must be byte-for-byte what `CollectPerRepoInstallFiles` renders from the templates with the default upstream ref and runner. `TestLivePerRepoScaffoldFilesMatchInstallRender` in `internal/scaffold` enforces this, so a template change is paired with a re-render of the live file in the same PR.
 
 ### File Mode Tracking
 

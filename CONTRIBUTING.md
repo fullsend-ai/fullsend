@@ -83,6 +83,8 @@ Small adjustments in response to review feedback are normal iteration — this g
 
 ADRs (Architecture Decision Records) are **point-in-time records**. Once accepted, do not substantially rewrite their Context, Decision, or Consequences sections — if a decision needs to change, write a new ADR that supersedes the old one. Minor annotations are welcome: cross-references to related ADRs, short notes linking to newer decisions, and typo fixes. See the [ADR template](docs/ADRs/0000-adr-template.md) and [ADR 0001](docs/ADRs/0001-use-adrs-for-decision-making.md) for full details.
 
+ADRs establish durable rules - they document new invariants. Use the [ADR filing test](skills/writing-adrs/SKILL.md#decide-whether-to-write-a-new-adr) to figure out if you need a new ADR.
+
 ### ADRs and implementation code
 
 Human contributors may include an ADR and its implementation in the same PR when it makes sense. Bundling helps reviewers see what a decision actually means in code and avoids an extra review cycle. Use your judgment based on two factors:
