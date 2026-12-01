@@ -417,8 +417,8 @@ func (c *LiveClient) CloseChangeProposal(ctx context.Context, owner, repo string
 // AddMergeRequestLabels atomically appends labels to an existing merge
 // request using GitLab's add_labels parameter, avoiding the
 // read-modify-write race of replacing the full label set. Adding a label
-// the MR already carries is a no-op; a label that does not exist in the
-// project must be created first (EnsureLabel).
+// the MR already carries is a no-op, and a label that does not already
+// exist in the project is created automatically.
 func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
 	path := fmt.Sprintf("/projects/%s/merge_requests/%d", projectPath(owner, repo), number)
 	return c.addLabelsAtomically(ctx, path, fmt.Sprintf("merge request !%d", number), newLabels)

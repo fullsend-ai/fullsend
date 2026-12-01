@@ -144,9 +144,6 @@ type mockClient struct {
 
 	emojis []emojiCall
 
-	// ensuredLabels records EnsureLabel names in call order.
-	ensuredLabels  []string
-	ensureLabelErr error
 	// mrLabels holds labels applied by AddMergeRequestLabels, keyed by MR IID.
 	mrLabels     map[int][]string
 	mrLabelCalls int
@@ -594,16 +591,6 @@ func (m *mockClient) CreateNoteAwardEmoji(_ context.Context, _, _, _ string, not
 		NoteID:      noteID,
 		Emoji:       emoji,
 	})
-	return nil
-}
-
-func (m *mockClient) EnsureLabel(_ context.Context, _, _, name string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.ensureLabelErr != nil {
-		return m.ensureLabelErr
-	}
-	m.ensuredLabels = append(m.ensuredLabels, name)
 	return nil
 }
 

@@ -171,19 +171,17 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 const fixStopConfirmation = "Fix agent disabled for this merge request. Remove the `" +
 	dispatch.NoFixLabel + "` label or use `/fs-fix` to re-engage."
 
-// applyFixStop implements the /fs-fix-stop control command: create the
-// project label if needed, then add it to the merge request. Future
-// bot-triggered fix dispatch for the MR is suppressed by the router's
-// NoFixLabel gate. Human /fs-fix commands are unaffected, matching the
-// GitHub stop-fix job (docs/agents/fix.md).
+// applyFixStop implements the /fs-fix-stop control command: add the
+// project label to the merge request. GitLab creates the label if it does
+// not exist, so no separate create call is needed. Future bot-triggered
+// fix dispatch for the MR is suppressed by the router's NoFixLabel gate.
+// Human /fs-fix commands are unaffected, matching the GitHub stop-fix job
+// (docs/agents/fix.md).
 func (p *Poller) applyFixStop(ctx context.Context, owner, repo string, event RoutableEvent) error {
 	if !strings.HasPrefix(event.Type, "mr_") {
 		// The router already refuses non-MR entities; keep the dispatch
 		// layer fail-closed in case a future caller routes one here.
 		return fmt.Errorf("fix-stop on non-merge-request event %q", event.Type)
-	}
-	if err := p.client.EnsureLabel(ctx, owner, repo, dispatch.NoFixLabel); err != nil {
-		return fmt.Errorf("ensure %s label: %w", dispatch.NoFixLabel, err)
 	}
 	if err := p.client.AddMergeRequestLabels(ctx, owner, repo, event.IID, dispatch.NoFixLabel); err != nil {
 		return fmt.Errorf("apply %s to merge request !%d: %w", dispatch.NoFixLabel, event.IID, err)

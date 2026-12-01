@@ -84,13 +84,9 @@ type GitLabClient interface {
 	// include inherited (group-level) membership, not /members/:user_id
 	// which only returns direct members.
 	GetMemberAccessLevel(ctx context.Context, owner, repo string, userID int) (int, error)
-	// EnsureLabel creates a project label, returning nil when it already
-	// exists. The /fs-fix-stop control action uses it before applying
-	// dispatch.NoFixLabel, because add_labels ignores unknown labels.
-	EnsureLabel(ctx context.Context, owner, repo, name string) error
 	// AddMergeRequestLabels atomically appends labels to a merge request,
 	// using GitLab's add_labels parameter. Applying a label the MR already
-	// carries is a no-op.
+	// carries is a no-op, and a label that does not exist yet is created.
 	AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error
 	GetProjectPath(ctx context.Context, projectID int) (string, error)
 	// CreatePipelineWithInputs creates a new pipeline on the given ref

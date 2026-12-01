@@ -955,9 +955,6 @@ func TestRunWebhook_FixStopAppliesNoFixLabel(t *testing.T) {
 	if len(mc.pipelineCalls) != 0 {
 		t.Errorf("pipeline calls = %+v, want none for a control command", mc.pipelineCalls)
 	}
-	if len(mc.ensuredLabels) != 1 || mc.ensuredLabels[0] != dispatch.NoFixLabel {
-		t.Errorf("ensured labels = %v, want [%s]", mc.ensuredLabels, dispatch.NoFixLabel)
-	}
 	if got := mc.mrLabels[3]; len(got) != 1 || got[0] != dispatch.NoFixLabel {
 		t.Errorf("MR !3 labels = %v, want [%s]", got, dispatch.NoFixLabel)
 	}
@@ -971,12 +968,11 @@ func TestRunWebhook_FixStopAppliesNoFixLabel(t *testing.T) {
 
 	// Replayed webhook delivery must not apply the label again.
 	mc.mrLabelCalls = 0
-	mc.ensuredLabels = nil
 	if err := newWebhookPoller(mc).RunWebhook(context.Background(), payload); err != nil {
 		t.Fatalf("replayed RunWebhook: %v", err)
 	}
-	if mc.mrLabelCalls != 0 || len(mc.ensuredLabels) != 0 {
-		t.Errorf("replay applied labels again: calls=%d ensured=%v", mc.mrLabelCalls, mc.ensuredLabels)
+	if mc.mrLabelCalls != 0 {
+		t.Errorf("replay applied labels again: calls=%d", mc.mrLabelCalls)
 	}
 }
 
@@ -1027,8 +1023,8 @@ func TestRunWebhook_FixStopIgnoredBelowWriteAccess(t *testing.T) {
 	if err := newWebhookPoller(mc).RunWebhook(context.Background(), notePayload(t, "MergeRequest", bob.ID, 21, 3)); err != nil {
 		t.Fatalf("RunWebhook: %v", err)
 	}
-	if mc.mrLabelCalls != 0 || len(mc.ensuredLabels) != 0 {
-		t.Errorf("below-write actor applied labels: calls=%d ensured=%v", mc.mrLabelCalls, mc.ensuredLabels)
+	if mc.mrLabelCalls != 0 {
+		t.Errorf("below-write actor applied labels: calls=%d", mc.mrLabelCalls)
 	}
 	if len(mc.pipelineCalls) != 0 {
 		t.Errorf("pipeline calls = %+v, want none", mc.pipelineCalls)

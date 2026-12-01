@@ -142,9 +142,6 @@ func TestDispatch_FixStopAppliesNoFixLabel(t *testing.T) {
 	if mc.pipelineCounter != 0 {
 		t.Errorf("pipelines created = %d, want 0 (control stage launches no agent)", mc.pipelineCounter)
 	}
-	if got := mc.ensuredLabels; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
-		t.Errorf("ensured labels = %v, want [%s]", got, dispatch.NoFixLabel)
-	}
 	if got := mc.mrLabels[7]; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
 		t.Errorf("MR !7 labels = %v, want [%s]", got, dispatch.NoFixLabel)
 	}
@@ -164,18 +161,6 @@ func TestDispatch_FixStopFailures(t *testing.T) {
 			RoutableEvent{Type: "issue_note", IID: 7, NoteBody: "/fs-fix-stop"}, nil)
 		if err == nil || !strings.Contains(err.Error(), "non-merge-request") {
 			t.Fatalf("err = %v, want non-merge-request refusal", err)
-		}
-	})
-
-	t.Run("label creation fails", func(t *testing.T) {
-		mc := newMockClient()
-		mc.ensureLabelErr = errors.New("boom")
-		err := newTestPoller(mc, Options{}).dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage, event, nil)
-		if err == nil || !strings.Contains(err.Error(), "ensure") {
-			t.Fatalf("err = %v, want ensure-label error", err)
-		}
-		if mc.mrLabelCalls != 0 {
-			t.Errorf("label add calls = %d, want 0 after ensure failure", mc.mrLabelCalls)
 		}
 	})
 

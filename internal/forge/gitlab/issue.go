@@ -163,8 +163,8 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 
 // addLabelsAtomically appends labels to the issue or merge request at path
 // using GitLab's add_labels parameter. Adding a label the object already
-// carries is a no-op; a label that does not exist in the project must be
-// created first (EnsureLabel), because add_labels ignores unknown labels.
+// carries is a no-op, and a label that does not already exist in the
+// project is created automatically.
 func (c *LiveClient) addLabelsAtomically(ctx context.Context, path, object string, newLabels []string) error {
 	if len(newLabels) == 0 {
 		return nil

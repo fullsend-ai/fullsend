@@ -794,9 +794,6 @@ func TestRunEntityDedup_TwoFixStopNotesKeepLabelApplied(t *testing.T) {
 	if len(mc.pipelineCalls) != 0 {
 		t.Errorf("pipeline calls = %d, want 0 (control stage launches no agent)", len(mc.pipelineCalls))
 	}
-	if len(mc.ensuredLabels) != 1 || mc.ensuredLabels[0] != dispatch.NoFixLabel {
-		t.Errorf("ensured labels = %v, want [%s]", mc.ensuredLabels, dispatch.NoFixLabel)
-	}
 	if len(mc.mrLabels[3]) != 1 || mc.mrLabels[3][0] != dispatch.NoFixLabel {
 		t.Errorf("MR !3 labels = %v, want [%s]", mc.mrLabels[3], dispatch.NoFixLabel)
 	}
