@@ -186,7 +186,7 @@ func decideReviewDedup(ctx context.Context, client forge.Client, owner, repo str
 		result.Reason, result.Warning = "formal reviews are unavailable", true
 		return result
 	}
-	if !hasApprovedReview(reviews, owner, appSet, priorHead) {
+	if !hasApprovedReview(reviews, owner, appSet, priorHead, after.HeadSHA) {
 		result.Reason = "no approved bot review for the reviewed head"
 		return result
 	}
@@ -244,7 +244,17 @@ func reviewHashAndHead(body string) (string, string) {
 	return hash, head
 }
 
-func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head string) bool {
+// hasApprovedReview reports whether the bot's latest formal review is the
+// approval of head. Besides a live APPROVED review it accepts one that GitHub
+// later marked DISMISSED, because repositories that dismiss stale approvals on
+// push do so before the synchronize dispatch runs. GitHub overwrites the
+// dismissed review's state, so the original verdict comes from the caller:
+// post-review publishes the diff-hash and head markers only after a formal
+// approval of that head succeeds, and every later bot verdict posts a newer
+// review comment, so a matching marker on the latest review comment is the
+// approval of head. A dismissal while head is still the PR head cannot come
+// from a push, so it fails open.
+func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head, currentHead string) bool {
 	logins := reviewBotLogins(owner, appSet)
 	var latest *forge.PullRequestReview
 	for i := range reviews {
@@ -263,7 +273,17 @@ func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head st
 			latest = review
 		}
 	}
-	return latest != nil && latest.State == "APPROVED" && latest.CommitID != "" && strings.EqualFold(latest.CommitID, head)
+	if latest == nil || latest.CommitID == "" || !strings.EqualFold(latest.CommitID, head) {
+		return false
+	}
+	switch latest.State {
+	case "APPROVED":
+		return true
+	case "DISMISSED":
+		return currentHead != "" && !strings.EqualFold(currentHead, head)
+	default:
+		return false
+	}
 }
 
 // publishReviewSkip posts a new skip note at the end of the thread for every
