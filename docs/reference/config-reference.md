@@ -208,6 +208,18 @@ repository. Uses pointer semantics in the layered config system — `nil`
 (omitted) falls through to parent; an explicit `false` is a local decision
 that does not fall through.
 
+**Migration from `keep_history`:** the top-level `keep_history` key is
+removed. A repository's own `.fullsend/config.yaml` (and
+`config.base.yaml`) still loads with the key present — the layered loader
+ignores unknown keys — but managed `repos.yaml` `config:` blocks now reject
+it through strict validation with an `unknown field "keep_history"` error:
+delete the key from managed blocks. The key has had no effect since sticky
+comments were removed (#9334); every result is posted as a new comment. The
+`--keep-history` flag on the posting commands (`issues post-comment`,
+`fullsend post-comment`, `fullsend post-review`) stays as a hidden no-op so
+pre-cleanup post-scripts keep working; it is not listed in `--help` and no
+removal release is scheduled yet.
+
 ### `runtime`
 
 Default agent runtime for all agents in this repository. Valid values:
