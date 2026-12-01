@@ -491,9 +491,8 @@ func TestRunLastCheckReachesUpdated(t *testing.T) {
 	}
 }
 
-// Jira moves updated for changes that leave no comment or changelog entry
-// (a worklog, an attachment, a deleted comment). One look finds nothing,
-// moves lastCheck to updated, and the issue goes quiet.
+// Jira can stamp updated after every comment and changelog entry. One look
+// finds nothing, moves lastCheck to updated, and the issue goes quiet.
 func TestRunUpdatedWithoutEntryLooksOnce(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	updated := now.Add(-time.Minute)
