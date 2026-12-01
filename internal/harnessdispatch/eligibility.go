@@ -103,6 +103,11 @@ func DecideEntityEligibility(ctx context.Context, ev EntityEvaluation) EntityDec
 	}
 	var eventMap map[string]any
 	if ev.Event != nil {
+		// Authorize selects actor-specific checks from the event and CEL reads
+		// it, so an in-process event must satisfy the v1 contract first.
+		if err := ev.Event.Validate(); err != nil {
+			return denied(ev, "invalid event: %v", err)
+		}
 		m, err := ev.Event.ToMap()
 		if err != nil {
 			return denied(ev, "converting event: %v", err)

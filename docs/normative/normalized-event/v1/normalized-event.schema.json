@@ -186,6 +186,8 @@
             "marked_ready",
             "label_changed",
             "comment_added",
+            "comment_edited",
+            "comment_deleted",
             "review_submitted"
           ],
           "description": "Semantic lifecycle transition. Prefer edited/synchronized over updated; adapters MAY map reopened to opened when distinction is unnecessary."
@@ -274,7 +276,11 @@
         },
         {
           "if": {
-            "properties": { "kind": { "const": "comment_added" } },
+            "properties": {
+              "kind": {
+                "enum": ["comment_added", "comment_edited", "comment_deleted"]
+              }
+            },
             "required": ["kind"]
           },
           "then": { "required": ["comment"] },
