@@ -102,11 +102,75 @@ func TestAdoptionProposal_UnparseableAndNonMapping(t *testing.T) {
 	assert.Contains(t, got, "rendering the managed")
 }
 
-func TestAdoptionProposal_NotesSettingsTheManifestCannotHold(t *testing.T) {
+func TestAdoptionProposalDropsSettingsTheManifestCannotHold(t *testing.T) {
 	m := newConvergeManifest("acme/api")
+	m.Defaults.Config = mustManagedConfig(t, "kill_switch: true\n")
 	got := adoptionProposal(adoptionCfg(), []byte("not_a_real_setting: true\n"), desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "not_a_real_setting", "the dropped setting is named in the note")
+	assert.Contains(t, got, "repos.yaml holds no such setting")
+	assert.NotContains(t, got, "config:", "nothing the manifest cannot hold is suggested under config")
+
+	// A key an older configuration shipped and this one removed gets the
+	// same treatment, and the difference no longer points at a base layer
+	// or code default that no longer exists for it.
+	existing := []byte("keep_history: true\nkill_switch: false\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	current, err := overlayMapping(existing)
+	require.NoError(t, err)
+	entry := proposedManifestEntry(adoptionCfg(), current)
+	var parsed []map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &parsed))
+	require.Len(t, parsed, 1)
+	cfg, hasConfig := parsed[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "a live setting still moves under config")
+	assert.Equal(t, false, cfg["kill_switch"])
+	assert.NotContains(t, cfg, "keep_history", "a setting repos.yaml no longer holds is not suggested")
+	assert.Contains(t, got, "keep_history", "the dropped key is named in the note")
+	assert.Contains(t, got, "- kill_switch: false")
+	assert.Contains(t, got, "+ kill_switch: true")
+	assert.Contains(t, got, "- keep_history: true   # removed: no longer a setting")
+
+	// A live setting whose value the strict decode rejects is not a
+	// removed setting: the proposal keeps the pair and the combined-block
+	// note reports the actual error instead of claiming the setting does
+	// not exist.
+	existing = []byte("tracker:\n  github:\n    allowed_targetz: []\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "config:", "a live setting is still suggested under config")
+	assert.Contains(t, got, "tracker:", "the live setting is not dropped from the entry")
 	assert.Contains(t, got, "repos.yaml cannot hold these settings as written")
-	assert.Contains(t, got, "not_a_real_setting")
+	assert.Contains(t, got, "field allowed_targetz not found", "the note names the real problem")
+	assert.NotContains(t, got, "repos.yaml holds no such setting", "a live setting is not called removed")
+	assert.Contains(t, got, "# removed: falls back to the base layer or code default")
+
+	// A live setting is judged by the schema, not by a decode error that
+	// happens to name it: an agent entry with an unknown field sharing a
+	// top-level key's name must not drop the whole agents setting.
+	existing = []byte("agents:\n  - name: code\n    roles: x\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "config:", "a live setting is still suggested under config")
+	assert.Contains(t, got, "agents:", "the live agents setting is not dropped from the entry")
+	assert.Contains(t, got, "repos.yaml cannot hold these settings as written")
+	assert.Contains(t, got, `agents[0]: unknown field "roles"`, "the note names the real problem")
+	assert.NotContains(t, got, "repos.yaml holds no such setting", "a live setting is not called removed")
+
+	// A `<<` merge key is YAML plumbing, not a removed setting: the
+	// pair is carried into the proposed entry (the combined-block
+	// probe reports any problem with it), and the settings difference
+	// says its merged settings fall back, never that the key is no
+	// longer a setting.
+	existing = []byte("defaults: &d\n  kill_switch: false\n<<: *d\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	var mergedParse []map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig := mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "a merge key's settings still move under config")
+	assert.Equal(t, false, merged["kill_switch"], "the merged setting is carried, not dropped with its anchor key")
+	assert.Contains(t, got, "# removed: falls back to the base layer or code default")
 }
 
 func TestOverlayDifference_MultilineAndAdded(t *testing.T) {

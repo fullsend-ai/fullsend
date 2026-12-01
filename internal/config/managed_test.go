@@ -621,7 +621,7 @@ func TestManagedConfig_MarshalOmitsUnset(t *testing.T) {
 
 func TestManagedConfig_WithIssueTracking(t *testing.T) {
 	var base ManagedConfig
-	require.NoError(t, yaml.Unmarshal([]byte("kill_switch: false\n"), &base))
+	require.NoError(t, yaml.Unmarshal([]byte("kill_switch: true\n"), &base))
 
 	tracking := &TrackingConfig{GitHub: &GitHubTrackingConfig{AllowedTargets: GitHubAllowedTargets{Repos: []string{"fullsend-ai/fullsend"}}}}
 	withIssues := base.WithIssueTracking(tracking)
@@ -629,7 +629,7 @@ func TestManagedConfig_WithIssueTracking(t *testing.T) {
 	got := withIssues.Writer().IssueTracking()
 	require.NotNil(t, got)
 	assert.Equal(t, []string{"fullsend-ai/fullsend"}, got.GitHub.AllowedTargets.Repos)
-	assert.False(t, withIssues.Writer().IsKillSwitchActive(), "existing values are kept")
+	assert.True(t, withIssues.Writer().IsKillSwitchActive(), "existing values are kept")
 	assert.Nil(t, base.Writer().IssueTracking(), "the receiver is not modified")
 	tracking.GitHub.AllowedTargets.Repos[0] = "mutated/repo"
 	assert.Equal(t, []string{"fullsend-ai/fullsend"}, got.GitHub.AllowedTargets.Repos, "the argument is copied")

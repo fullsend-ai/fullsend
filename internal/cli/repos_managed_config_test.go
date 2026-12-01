@@ -506,7 +506,7 @@ github:
 func TestRunReposStatus_NoConfigKeyMarkerlessOverlayRequiresAdoption(t *testing.T) {
 	manifestPath := writeTestManifest(t, githubUnmanagedManifestYAML)
 	fc := newInstalledFakeClientCLI("acme/api")
-	fc.FileContents[overlayPath("acme/api")] = []byte("keep_history: true\n# local\n")
+	fc.FileContents[overlayPath("acme/api")] = []byte("kill_switch: true\n# local\n")
 
 	result, _ := statusJSON(t, manifestPath, fc)
 	d, found := overlayDrift(t, result, "acme/api")
