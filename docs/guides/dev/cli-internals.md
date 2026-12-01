@@ -183,7 +183,6 @@ fullsend
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
 │   │   ├── --number <int>                   #     Issue number
 │   │   ├── --marker <string>                #     Marker identifying this agent's comments (HTML comment or Jira property)
-│   │   ├── --keep-history                   #     Deprecated: no effect (every result is a new comment)
 │   │   ├── --only-if-exists                 #     Post only when an earlier marked comment exists
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory
 │   ├── link                                 #   Create a typed link between two issues (Jira only)
@@ -211,9 +210,7 @@ fullsend
 │   ├── --result <path>                      #   Path to review result file, or '-' for stdin
 │   ├── --token <string>                     #   Forge token (default: $GH_TOKEN / $GITHUB_TOKEN / gh auth token, or $GITLAB_TOKEN)
 │   ├── --head-sha <sha>                     #   Expected PR HEAD SHA (skips review if HEAD moved)
-│   ├── --dry-run                            #   Print what would be posted without API calls
-│   ├── --keep-history                       #   Deprecated: no effect (every result is a new comment)
-│   └── --fullsend-dir <path>                #   .fullsend config directory (default: $FULLSEND_DIR)
+│   └── --dry-run                            #   Print what would be posted without API calls
 ├── review-dedup                             # Skip unchanged synchronize reviews or supersede prior skip notes
 │   ├── --repo <owner/repo>                  #   Repository in owner/repo format (required)
 │   ├── --pr <int>                           #   Pull request number (required)

@@ -25,7 +25,6 @@ forge: github                        # Hosting platform: github, gitlab, forgejo
 
 # ── Operations ───────────────────────────────────────────────
 kill_switch: false                   # Emergency stop — disables all agent dispatch when true
-keep_history: true                   # Deprecated: no effect (every result is posted as a new comment)
 
 # ── Runtime ──────────────────────────────────────────────────
 runtime: claude                      # Default agent runtime: claude, pi, codex, opencode
@@ -208,14 +207,6 @@ Emergency stop. When set to `true`, all agent dispatch is disabled for the
 repository. Uses pointer semantics in the layered config system — `nil`
 (omitted) falls through to parent; an explicit `false` is a local decision
 that does not fall through.
-
-### `keep_history`
-
-Deprecated: no effect. Sticky comments were removed, so every result from
-post-review, post-comment, and issues post-comment is posted as a new
-comment at the end of the thread and nothing is folded into "Previous
-run" blocks. The field stays accepted (and `--keep-history` with it) so
-existing configs keep working until a cleanup removes it.
 
 ### `runtime`
 
