@@ -1742,7 +1742,12 @@ jobs:
           # this change (possible where job.workflow_sha is empty and
           # every ladder's key collapses to the same constant) would
           # otherwise pass and fail every stage at the payload step.
-          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help 2>&1 | grep -q -- '--print-event'; then
+          # grep reads all of the help output (no -q, output discarded):
+          # grep -q exits on the first match and closes the pipe, which
+          # can kill the CLI with SIGPIPE under pipefail and discard a
+          # valid cached binary — the same probe form action.yml's
+          # reconcile-status step uses.
+          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help 2>&1 | grep -- '--print-event' >/dev/null; then
             echo "valid=true" >> "${GITHUB_OUTPUT}"
           else
             echo "valid=false" >> "${GITHUB_OUTPUT}"
@@ -1810,8 +1815,9 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/fullsend-cache"
           cp "${RUNNER_TEMP}/fullsend/fullsend" "${RUNNER_TEMP}/fullsend-cache/fullsend"
           # Same --print-event requirement as the validate step: never
-          # cache a binary the payload step cannot use.
-          "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help 2>&1 | grep -q -- '--print-event'
+          # cache a binary the payload step cannot use. grep reads all of
+          # the help output (no -q) so the CLI cannot die from SIGPIPE.
+          "${RUNNER_TEMP}/fullsend-cache/fullsend" dispatch --help 2>&1 | grep -- '--print-event' >/dev/null
 
       - name: Save fullsend CLI cache for event payload
         continue-on-error: true
