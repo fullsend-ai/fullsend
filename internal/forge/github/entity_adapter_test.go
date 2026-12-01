@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -45,19 +46,62 @@ type fakeEntityGraphQL struct {
 	pageID string
 	// respond, when set, replaces the response to a request.
 	respond func(w http.ResponseWriter, req gqlRequest) bool
+	// approval is served as the pull request of an approval-gate query.
+	approval map[string]any
+	// rest serves REST reads by URL path: a JSON body, or a restStatus to
+	// fail with.
+	rest map[string]any
 
 	mu       sync.Mutex
 	requests []gqlRequest
+	// restReads records each REST read's path and query.
+	restReads []string
 }
 
+// restStatus is a fake REST response status without a body.
+type restStatus int
+
 func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	require.Equal(f.t, "/graphql", r.URL.Path)
+	if r.URL.Path != "/graphql" {
+		f.mu.Lock()
+		f.restReads = append(f.restReads, r.URL.RequestURI())
+		f.mu.Unlock()
+		if !assert.Equal(f.t, http.MethodGet, r.Method) {
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+			return
+		}
+		body, ok := f.rest[r.URL.Path]
+		if !assert.True(f.t, ok, "unexpected REST read: %s", r.URL.Path) {
+			http.Error(w, "unexpected REST read", http.StatusNotFound)
+			return
+		}
+		if status, isStatus := body.(restStatus); isStatus {
+			w.WriteHeader(int(status))
+			json.NewEncoder(w).Encode(map[string]any{"message": http.StatusText(int(status))})
+			return
+		}
+		json.NewEncoder(w).Encode(body)
+		return
+	}
 	var req gqlRequest
-	require.NoError(f.t, json.NewDecoder(r.Body).Decode(&req))
+	if !assert.NoError(f.t, json.NewDecoder(r.Body).Decode(&req)) {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
 	f.mu.Unlock()
 	if f.respond != nil && f.respond(w, req) {
+		return
+	}
+	if strings.Contains(req.Query, "reviewDecision") {
+		if !assert.NotNil(f.t, f.approval, "unexpected approval-gate query") {
+			http.Error(w, "unexpected approval-gate query", http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{
+			"pullRequest": f.approval,
+		}}})
 		return
 	}
 	if _, isBase := req.Variables["author"]; isBase {
@@ -78,6 +122,14 @@ func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			assert.Contains(f.t, req.Query, alias+": state")
 			base[alias] = state
+		}
+		// Honor the text @include directives, so an unrequested text is
+		// never served.
+		included := map[string]string{"title": "title", "body": "bodyText", "lastEditedAt": "body", "editor": "body", "bodyAuthor": "body"}
+		for field, v := range included {
+			if req.Variables[v] != true {
+				delete(base, field)
+			}
 		}
 		if events, ok := base["closedEvents"]; ok {
 			delete(base, "closedEvents")
@@ -109,7 +161,13 @@ func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	pages := f.conns[field]
 	require.Less(f.t, idx, len(pages))
-	conn := pages[idx]
+	conn := maps.Clone(pages[idx])
+	text := req.Variables["text"] == true
+	if !text {
+		if nodes, ok := conn["nodes"].([]any); ok {
+			conn["nodes"] = withoutText(nodes)
+		}
+	}
 	next := idx < len(pages)-1
 	// Pages are served in read order; a backward connection (newest first)
 	// continues through hasPreviousPage and startCursor.
@@ -127,11 +185,51 @@ func (f *fakeEntityGraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"__typename": f.typename, "id": id, "updatedAt": updated, "headRefOid": entityHead, "conn": conn,
 	}
 	if strings.Contains(req.Query, "extra: ") && f.extra != nil {
-		entity["extra"] = f.extra
+		extra := f.extra
+		if !text {
+			// Review threads nest their comments' text one level down.
+			extra = maps.Clone(f.extra)
+			threads := []any{}
+			if nodes, ok := f.extra["nodes"].([]any); ok {
+				for _, th := range nodes {
+					m, ok := th.(map[string]any)
+					if !ok {
+						threads = append(threads, th)
+						continue
+					}
+					m = maps.Clone(m)
+					if cm, ok := m["comments"].(map[string]any); ok {
+						cm = maps.Clone(cm)
+						if cn, ok := cm["nodes"].([]any); ok {
+							cm["nodes"] = withoutText(cn)
+						}
+						m["comments"] = cm
+					}
+					threads = append(threads, m)
+				}
+				extra["nodes"] = threads
+			}
+		}
+		entity["extra"] = extra
 	}
 	json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{
 		"issueOrPullRequest": entity,
 	}}})
+}
+
+// withoutText returns copies of nodes without their text, as GitHub serves
+// them when the query's $text variable is false.
+func withoutText(nodes []any) []any {
+	out := make([]any, len(nodes))
+	for i, n := range nodes {
+		if m, ok := n.(map[string]any); ok {
+			m = maps.Clone(m)
+			delete(m, "body")
+			n = m
+		}
+		out[i] = n
+	}
+	return out
 }
 
 func (f *fakeEntityGraphQL) pageQueries() []string {
@@ -139,7 +237,7 @@ func (f *fakeEntityGraphQL) pageQueries() []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, r := range f.requests {
-		if _, isBase := r.Variables["author"]; !isBase {
+		if _, isBase := r.Variables["author"]; !isBase && !strings.Contains(r.Query, "reviewDecision") {
 			out = append(out, r.Query)
 		}
 	}
@@ -154,6 +252,10 @@ func issueBase() map[string]any {
 		"stateReason": "NOT_PLANNED", "closedAt": "2026-11-20T12:30:00Z",
 		"closedEvents": closedEvents("2026-11-20T12:30:00Z", map[string]any{"__typename": "User", "login": "carol", "databaseId": 44}),
 		"author":       map[string]any{"__typename": "User", "login": "alice", "databaseId": 42},
+		"title":        "Fix the parser",
+		"body":         "/fs-code please\r\nThanks",
+		"lastEditedAt": nil, "editor": nil,
+		"bodyAuthor": map[string]any{"__typename": "User", "login": "alice", "databaseId": 42},
 	}
 }
 
@@ -213,7 +315,7 @@ func TestEntityAdapterReadBaseIssue(t *testing.T) {
 	facts := []entityacquire.Need{
 		entityacquire.NeedState, entityacquire.NeedTitle, entityacquire.NeedAuthor,
 		entityacquire.NeedCreatedAt, entityacquire.NeedUpdatedAt, entityacquire.NeedLifecycle,
-		entityacquire.NeedBody, entityacquire.NeedExtensions, entityacquire.NeedWorkItem,
+		entityacquire.NeedBody, entityacquire.NeedText, entityacquire.NeedExtensions, entityacquire.NeedWorkItem,
 		entityacquire.NeedChangeProposal,
 	}
 	base, err := a.ReadBase(context.Background(), facts)
@@ -225,6 +327,9 @@ func TestEntityAdapterReadBaseIssue(t *testing.T) {
 	assert.Equal(t, true, vars["lifecycle"])
 	assert.Equal(t, true, vars["workItem"])
 	assert.Equal(t, true, vars["changeProposal"])
+	assert.Equal(t, true, vars["title"])
+	assert.Equal(t, true, vars["body"])
+	assert.Equal(t, true, vars["bodyText"])
 
 	e := base.Entity
 	assert.Equal(t, ne.KindWorkItem, e.Kind)
@@ -235,12 +340,15 @@ func TestEntityAdapterReadBaseIssue(t *testing.T) {
 	assert.Equal(t, 7, e.Number)
 
 	assert.Equal(t, ne.Known(ne.StateClosed), e.State)
-	r, ok := e.Title.UnknownReason()
-	assert.True(t, ok)
-	assert.Equal(t, ne.ReasonUnsupported, r)
-	r, ok = e.Body.UnknownReason()
-	assert.True(t, ok)
-	assert.Equal(t, ne.ReasonUnsupported, r)
+	assert.Equal(t, ne.Known("Fix the parser"), e.Title)
+	body, ok := e.Body.Value()
+	require.True(t, ok)
+	assert.Equal(t, "I_kwDOExample53", body.ID, "the body action uses the entity's source ID")
+	assert.Equal(t, ne.Timestamp("2026-11-01T09:00:00.000000000Z"), body.CreatedAt, "the body is created with the entity")
+	assert.Equal(t, ne.Known(body.CreatedAt), body.RevisedAt)
+	assert.Equal(t, ne.Known("42"), body.Actor.ID, "an unedited body's actor is its author")
+	assert.Equal(t, ne.Known("/fs-code please\nThanks"), body.Text, "filtered text has LF line endings")
+	assert.Equal(t, ne.Known("/fs-code"), body.Command)
 	assert.Nil(t, e.Extensions)
 	assert.Equal(t, ne.Known(ne.Timestamp("2026-11-01T09:00:00.000000000Z")), e.CreatedAt)
 	assert.Equal(t, ne.Known(ne.Timestamp("2026-11-24T10:00:00.000000000Z")), e.UpdatedAt)
@@ -309,7 +417,10 @@ func TestEntityAdapterReadBasePullRequest(t *testing.T) {
 	assert.Equal(t, ne.Known(entityHead), cp.HeadSHA)
 	assert.Equal(t, ne.Known(true), cp.IsFork)
 	assert.Equal(t, ne.Known(false), cp.Draft)
-	assert.Equal(t, ne.Unknown[ne.Approval](ne.ReasonUnsupported), cp.Approval)
+	assert.Equal(t, ne.Unknown[ne.Approval](ne.ReasonNotLoaded), cp.Approval, "the gate is read only when requested")
+	assert.Len(t, f.requests, 1)
+	assert.NotContains(t, f.requests[0].Query, "reviewDecision")
+	assert.Empty(t, f.restReads)
 }
 
 func TestEntityAdapterReadBaseOnlyRequestedGroups(t *testing.T) {
@@ -321,7 +432,7 @@ func TestEntityAdapterReadBaseOnlyRequestedGroups(t *testing.T) {
 	base, err := a.ReadBase(context.Background(), nil)
 	require.NoError(t, err)
 	vars := f.requests[0].Variables
-	for _, k := range []string{"author", "lifecycle", "workItem", "changeProposal"} {
+	for _, k := range []string{"author", "lifecycle", "workItem", "changeProposal", "title", "body", "bodyText"} {
 		assert.Equal(t, false, vars[k], k)
 	}
 	assert.True(t, base.Entity.State.IsZero())
@@ -1422,8 +1533,8 @@ func TestEntityAdapterReadPageComments(t *testing.T) {
 	ids := make([]string, len(got))
 	for i, c := range got {
 		ids[i] = c.ID
-		assert.Equal(t, ne.Unknown[string](ne.ReasonUnsupported), c.Text, "text needs the content-safety filter")
-		assert.Equal(t, ne.Unknown[string](ne.ReasonUnsupported), c.Command)
+		assert.Equal(t, ne.Unknown[string](ne.ReasonNotLoaded), c.Text, "unrequested text is not read")
+		assert.Equal(t, ne.Unknown[string](ne.ReasonNotLoaded), c.Command)
 		assert.Equal(t, ne.Null[string](), c.ThreadID, "issue comments are unthreaded")
 		assert.Equal(t, ne.Unknown[bool](ne.ReasonNotLoaded), c.IsEntityAuthor)
 		assert.Empty(t, c.ParentID)
@@ -1457,6 +1568,9 @@ func TestEntityAdapterReadPageComments(t *testing.T) {
 	assert.Contains(t, q, "conn: comments(first: $first, after: $cursor)")
 	assert.Contains(t, q, "lastEditedAt author { __typename login")
 	assert.Contains(t, q, "editor { __typename login")
+	assert.Contains(t, q, "$text: Boolean!")
+	assert.Contains(t, q, "body @include(if: $text)")
+	assert.Equal(t, false, f.requests[1].Variables["text"])
 }
 
 func TestEntityAdapterReadPageReviews(t *testing.T) {
@@ -1492,14 +1606,15 @@ func TestEntityAdapterReadPageReviews(t *testing.T) {
 	}
 	for i, w := range want {
 		assert.Equal(t, w, row{got[i].ID, got[i].ReviewState}, "review %d", i)
-		assert.Equal(t, ne.Unknown[string](ne.ReasonUnsupported), got[i].Text)
-		assert.Equal(t, ne.Unknown[string](ne.ReasonUnsupported), got[i].Command)
+		assert.Equal(t, ne.Unknown[string](ne.ReasonNotLoaded), got[i].Text)
+		assert.Equal(t, ne.Unknown[string](ne.ReasonNotLoaded), got[i].Command)
 	}
 	assert.Equal(t, ne.Timestamp("2026-11-06T08:00:00.000000000Z"), got[4].CreatedAt, "a review is created at submission")
 	assert.Equal(t, ne.Known("42"), got[4].Actor.ID)
 	assert.Equal(t, ne.Known("46"), got[1].Actor.ID)
 	assert.Equal(t, ne.Unknown[ne.Timestamp](ne.ReasonUnsupported), got[1].RevisedAt, "an edit before submission is not a revision time")
 	assert.Contains(t, f.pageQueries()[0], "conn: reviews(states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED], first: $first, after: $cursor)")
+	assert.Contains(t, f.pageQueries()[0], "body @include(if: $text)")
 }
 
 func TestEntityAdapterReadPageActionErrors(t *testing.T) {
@@ -1609,8 +1724,8 @@ func TestEntityAdapterReadPagePullRequestComments(t *testing.T) {
 	rows := make([]row, len(got))
 	for i, c := range got {
 		rows[i] = row{c.ID, c.ThreadID}
-		assert.Equal(t, ne.Unknown[string](ne.ReasonUnsupported), c.Text, "text needs the content-safety filter")
-		assert.Equal(t, ne.Unknown[string](ne.ReasonUnsupported), c.Command)
+		assert.Equal(t, ne.Unknown[string](ne.ReasonNotLoaded), c.Text, "unrequested text is not read")
+		assert.Equal(t, ne.Unknown[string](ne.ReasonNotLoaded), c.Command)
 	}
 	assert.Equal(t, []row{
 		{"IC_1", ne.Null[string]()},
@@ -1744,12 +1859,12 @@ func TestEntityAdapterAcquireComments(t *testing.T) {
 		require.Len(t, res.Reads, 1)
 		assert.Equal(t, ne.CoveragePartial, res.Reads[0].Coverage.Status)
 	})
-	t.Run("a command predicate stays unknown", func(t *testing.T) {
+	t.Run("a command whose text the source did not return stays unknown", func(t *testing.T) {
 		f := &fakeEntityGraphQL{base: issueBase(), conns: map[string][]map[string]any{
 			"comments": {{"totalCount": 1, "nodes": []any{commentNode("IC_1", "2026-11-02T08:00:00Z", ghUser("carol", 44))}}},
 		}}
 		res := acquireGitHub(t, f, `entity.comments.exists(c, c.command == "/fs-fix")`)
-		assert.Equal(t, entityacquire.StatusIncomplete, res.Status, "unfiltered text never settles a command predicate")
+		assert.Equal(t, entityacquire.StatusIncomplete, res.Status, "missing text never settles a command predicate")
 		assert.True(t, res.Retryable())
 	})
 	t.Run("pull request review-thread comment witness settles", func(t *testing.T) {

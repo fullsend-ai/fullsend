@@ -684,6 +684,17 @@ collector headers (`OTEL_EXPORTER_OTLP_HEADERS` and
 `OTEL_EXPORTER_OTLP_*_HEADERS`) from the `fullsend run` process environment. A script
 receives one only when the harness declares it under `env.runner`; see
 [`env.runner`](../reference/harness-reference.md#field-details) in the harness reference.
+The bot-role helper settings `FULLSEND_BOT_ROLE_URL`,
+`FULLSEND_BOT_ROLE_TOKEN` and `FULLSEND_ENTITY_ID` are denied the same way,
+with one difference: `fullsend run` exports them directly to pre- and
+post-scripts when the bot-role helper runs — a run with no mint URL or no
+Actions OIDC environment exports none of the three, and a run with both but
+no resolvable GitHub entity exports the URL and token without
+`FULLSEND_ENTITY_ID` — and harness-supplied `env.runner` values for them
+are dropped, so a script never receives a caller-chosen helper endpoint,
+token or entity
+(see [Resolving a comment's bot role](../guides/user/bring-your-own-agent.md#resolving-a-comments-bot-role)
+and the delivery rules in the [harness field reference](../reference/harness-reference.md#field-details)).
 `FULLSEND_JIRA_EMAIL` is optional: an `env.runner` reference to it does not fail when it is
 unset, and the entry is omitted rather than passed empty. The OAuth client credentials
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are optional the same way, and
@@ -709,7 +720,7 @@ instead, in `env.runner` as well as in `env.sandbox`.
 `fullsend lint` also reports the load-time warning, and
 `fullsend lint --strict` exits non-zero on it. `fullsend lock` prints the
 load-time warning when it composes a harness. A current lock entry is not
-composed; run `fullsend lock --update` to check its keys. `lock` composes
+composed; run `fullsend lock <agent> --update` to check its keys. `lock` composes
 without event context, so a key added by an overlay
 guarded on `event` is reported only by `fullsend run`. The reserved names are
 listed in [Harness Field Reference § Reserved `env.sandbox`

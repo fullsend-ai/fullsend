@@ -27,6 +27,9 @@ type fakeAdapter struct {
 	errs     map[Need]map[int]error
 	cancel   context.CancelFunc
 
+	// inconsistent is reported as the base read's Inconsistent reason.
+	inconsistent string
+
 	baseFacts [][]Need
 	reads     []PageRequest
 }
@@ -37,7 +40,7 @@ func (f *fakeAdapter) ReadBase(_ context.Context, facts []Need) (*Base, error) {
 		return nil, f.baseErr
 	}
 	e := *f.base
-	return &Base{Entity: &e, Revision: f.rev}, nil
+	return &Base{Entity: &e, Revision: f.rev, Inconsistent: f.inconsistent}, nil
 }
 
 func (f *fakeAdapter) ReadPage(_ context.Context, req PageRequest) (*Page, error) {
@@ -173,7 +176,7 @@ func TestAcquireReadsOnlyRequiredCategory(t *testing.T) {
 
 	assert.Equal(t, StatusSettled, res.Status)
 	assert.Equal(t, entitycel.True, res.Value)
-	assert.Equal(t, [][]Need{nil}, a.baseFacts)
+	assert.Equal(t, [][]Need{{NeedText}}, a.baseFacts, "a command predicate reads text and no other fact")
 	assert.Equal(t, []Need{NeedComments, NeedComments}, a.readNeeds())
 	assert.Equal(t, ProofWitness, a.reads[0].Proof)
 	assert.Equal(t, ne.KindWorkItem, a.reads[0].Kind)
@@ -274,6 +277,24 @@ func TestAcquireRevisionChangeProducesNoResult(t *testing.T) {
 	assert.Equal(t, entitycel.Unknown, res.Value)
 	assert.True(t, res.Retryable())
 	assert.Contains(t, res.Reason, "source revision changed")
+	_, err := res.ResolvedEntity()
+	assert.Error(t, err)
+}
+
+func TestAcquireInconsistentBaseProducesNoResult(t *testing.T) {
+	// A base fact group confirmed at a different revision (an approval gate
+	// whose policy reads straddled a change) cannot be evaluated, even when
+	// the predicate would otherwise settle without any page read.
+	cp := ne.Known(ne.ChangeProposal{Approval: ne.Known(ne.Approval{Gate: ne.Known(ne.GateSatisfied)})})
+	a := &fakeAdapter{base: changeProposal(cp), rev: rev1, inconsistent: "source revision changed while reading the approval gate"}
+	res := acquire(t, `entity.change_proposal.approval.gate == "satisfied"`, a)
+
+	assert.Equal(t, StatusInconsistent, res.Status)
+	assert.Equal(t, entitycel.Unknown, res.Value)
+	assert.True(t, res.Retryable())
+	assert.Equal(t, "source revision changed while reading the approval gate", res.Reason)
+	assert.Empty(t, a.reads)
+	assert.Equal(t, [][]Need{{NeedChangeProposal, NeedApprovalGate}}, a.baseFacts)
 	_, err := res.ResolvedEntity()
 	assert.Error(t, err)
 }
