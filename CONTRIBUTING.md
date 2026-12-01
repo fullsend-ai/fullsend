@@ -93,7 +93,9 @@ Small adjustments in response to review feedback are normal iteration — this g
 
 ### Merging
 
-- PRs require approval from a [CODEOWNERS](CODEOWNERS) member before merging.
+- PRs require approval from a [CODEOWNERS](CODEOWNERS) member before
+  merging. ADRs also need approval from two maintainers; see
+  [Working with ADRs](#working-with-adrs).
 
 ## Working with ADRs
 
