@@ -511,3 +511,22 @@ func TestLoadJiraPollSettings_ExplicitDefaultConnectionVerifiesTenant(t *testing
 		assert.Empty(t, gotAuth, "no credential is sent before the tenant is verified")
 	})
 }
+
+func TestCheckJiraPollScope_ChecksEndpointsAtPointOfUse(t *testing.T) {
+	// Config loading rejects unsafe URLs first, so a scope that reaches the
+	// poller with one is built by hand: the poller still refuses it before
+	// any credential is read.
+	scope := &config.JiraDiscoveryScope{
+		Connection: config.ResolvedConnection{
+			Name:    config.ConnectionKindJira,
+			Kind:    config.ConnectionKindJira,
+			BaseURL: "http://example.atlassian.net",
+		},
+	}
+	err := checkJiraPollScope(&config.EntityConfig{}, scope)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "https")
+
+	scope.Connection.BaseURL = "https://example.atlassian.net"
+	require.NoError(t, checkJiraPollScope(&config.EntityConfig{}, scope))
+}

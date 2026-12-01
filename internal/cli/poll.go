@@ -393,29 +393,7 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		return jiraPollSettings{}, err
 	}
 	if scope.Enabled {
-		// buildJiraClient reads the default Jira credentials (the unsuffixed
-		// FULLSEND_JIRA_* set), which belong to the default connection named
-		// jira, declared explicitly as connections.jira or translated from
-		// tracker.jira (config.JiraCredentialSecretNamesFor). Any other Jira
-		// connection needs its own credential binding, which the poller
-		// does not select yet (#9904).
-		if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
-			return jiraPollSettings{}, err
-		}
-		for _, name := range scope.Sources {
-			if c := ec.Sources[name].Connection; c.Name != config.ConnectionKindJira {
-				return jiraPollSettings{}, fmt.Errorf("entity source %q uses Jira connection %q: the jira-poll driver uses the default Jira credentials (%s) only for the default connection named %s, and does not yet select credentials for other Jira connections; use connections.%s or tracker.jira",
-					name, c.Name, jira.TokenEnvVar, config.ConnectionKindJira, config.ConnectionKindJira)
-			}
-		}
-		// Verify the connection's endpoints before any credential is read:
-		// the default credentials are sent only to an https site and API
-		// gateway without embedded credentials. The scoped client then
-		// resolves the site's tenant (cloud ID) from base_url through the
-		// public tenant_info endpoint, without credentials, and sends the
-		// credentials only to {api_url}/ex/jira/{cloudId}; a failed lookup
-		// fails closed before any credentialed request.
-		if err := scope.Connection.ValidateJiraEndpoints(); err != nil {
+		if err := checkJiraPollScope(ec, scope); err != nil {
 			return jiraPollSettings{}, err
 		}
 	}
@@ -427,6 +405,34 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
 	}, nil
+}
+
+// checkJiraPollScope refuses an enabled discovery scope that the poller
+// cannot authenticate. buildJiraClient reads the default Jira credentials
+// (the unsuffixed FULLSEND_JIRA_* set), which belong to the default
+// connection named jira, declared explicitly as connections.jira or
+// translated from tracker.jira (config.JiraCredentialSecretNamesFor). Any
+// other Jira connection needs its own credential binding, which the poller
+// does not select yet (#9904).
+func checkJiraPollScope(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
+	if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
+		return err
+	}
+	for _, name := range scope.Sources {
+		if c := ec.Sources[name].Connection; c.Name != config.ConnectionKindJira {
+			return fmt.Errorf("entity source %q uses Jira connection %q: the jira-poll driver uses the default Jira credentials (%s) only for the default connection named %s, and does not yet select credentials for other Jira connections; use connections.%s or tracker.jira",
+				name, c.Name, jira.TokenEnvVar, config.ConnectionKindJira, config.ConnectionKindJira)
+		}
+	}
+	// Verify the connection's endpoints before any credential is read: the
+	// default credentials are sent only to an https site and API gateway
+	// without embedded credentials. The scoped client then resolves the
+	// site's tenant (cloud ID) from base_url through the public tenant_info
+	// endpoint, without credentials, and sends the credentials only to
+	// {api_url}/ex/jira/{cloudId}; a failed lookup fails closed before any
+	// credentialed request. Config loading already rejects unsafe URLs, so
+	// this is a second check at the point of use.
+	return scope.Connection.ValidateJiraEndpoints()
 }
 
 // skipDisabledJiraPoll ends a jira-poll run without contacting Jira when
