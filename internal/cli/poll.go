@@ -416,10 +416,15 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ..
 		}
 	}
 	// The per-cycle limit is read from tracker.jira.poll. A config with no
-	// tracker block gets the default.
+	// tracker block gets the default. tracker.jira is validated here because
+	// an explicit source that replaces the translated one is resolved
+	// without it, and the limit is read on that path too.
 	var tracker *config.JiraTrackingConfig
 	if tracking := cfg.IssueTracking(); tracking != nil {
 		tracker = tracking.Jira
+	}
+	if err := tracker.ValidateConnection(); err != nil {
+		return jiraPollSettings{}, err
 	}
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
