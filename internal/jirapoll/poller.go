@@ -62,6 +62,7 @@ type Poller struct {
 	eventsSeen          int                             // events converted this cycle
 	eventsInvalid       int                             // events skipped this cycle because they failed validation
 	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
+	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
 }
 
 // New creates a Jira Poller with the given options.
@@ -99,6 +100,7 @@ func (p *Poller) Run(ctx context.Context) error {
 
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
+	p.unmatched = nil
 	p.statusCategoryCache = make(map[string]string)
 	p.rosters = make(map[string]*projectRoster)
 	p.userGroups = make(map[string][]jira.UserGroupInfo)
@@ -244,6 +246,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		p.eventsSeen += pc.eventsSeen
 		p.eventsInvalid += pc.eventsInvalid
 		p.eventsMatchErrors += pc.eventsMatchErrors
+		p.unmatched = append(p.unmatched, pc.unmatched...)
 		pending = append(pending, pc)
 	}
 	// The caller's context ended, not a time limit of this cycle: stop
@@ -370,6 +373,7 @@ func (p *Poller) Run(ctx context.Context) error {
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
 		len(candidates), len(active), len(pending), len(p.dispatches))
+	p.warnNoMatch(len(pending))
 	if dispatchErrors > 0 {
 		return fmt.Errorf("failed to dispatch records for %d issue(s); their lastCheck was not advanced, so they are retried next cycle: %w", dispatchErrors, firstDispatchErr)
 	}
@@ -392,10 +396,12 @@ type pendingCheckpoint struct {
 
 	// Event counts of this look. Run adds them to the cycle's counts only
 	// when it takes the issue, so an issue left for the next cycle does not
-	// count toward this cycle's all-dropped guard.
-	eventsSeen        int // events converted
-	eventsInvalid     int // events skipped because they failed validation
-	eventsMatchErrors int // events dropped because matcher.Match errored
+	// count toward this cycle's all-dropped guard. The unmatched events
+	// reach the no-match warning the same way.
+	eventsSeen        int              // events converted
+	eventsInvalid     int              // events skipped because they failed validation
+	eventsMatchErrors int              // events dropped because matcher.Match errored
+	unmatched         []unmatchedEvent // request-like events that matched no agent
 }
 
 // maxRolePriority is the highest value jira.RolePriority can return
@@ -619,14 +625,18 @@ func (p *Poller) filterActive(issues []jira.Issue) []jira.Issue {
 // hasNewActivity reports whether issue has activity after its lastCheck:
 // its updated value from the search row is after the lastCheck the search
 // returned with it (ADR 0085, Decision item 2), clamped exactly as
-// processIssue's read clamps it (ADR 0160, Decision item 1). The search's
-// value only decides whether to skip the issue; processing reads lastCheck
-// from the issue again. It fails open: an issue whose lastCheck the search
-// did not return or that is not a timestamp, or that has no usable updated
-// value, is active, so neither a search that drops the property nor an
-// editor writing garbage can hide an issue. A clamped lastCheck is added to
-// clamped instead of logged, so a quiet project logs one line per cycle
-// rather than one per idle issue.
+// processIssue's read clamps it (ADR 0160, Decision item 1).
+// So a lastCheck older than the backfill window, clamped to the window's
+// start, leaves the issue idle unless updated is inside the window. ADR
+// 0160's Option B and Consequences say a floored lastCheck makes the issue
+// active; Decision item 1 governs here, and #9956 tracks the correction.
+// The search's value only decides whether to skip the issue; processing
+// reads lastCheck from the issue again. It fails open: an issue whose
+// lastCheck the search did not return or that is not a timestamp, or that
+// has no usable updated value, is active, so neither a search that drops
+// the property nor an editor writing garbage can hide an issue. A clamped
+// lastCheck is added to clamped instead of logged, so a quiet project logs
+// one line per cycle rather than one per idle issue.
 func (p *Poller) hasNewActivity(issue jira.Issue, clamped *clampReport) bool {
 	lc := p.parseLastCheck(issue.Properties[p.lastCheckKey()])
 	updated, updatedErr := parseJiraTimestamp(issue.Fields.Updated)
@@ -836,6 +846,12 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				log.Printf("WARNING: matching event %s: %v", event.Key(), matchErr)
 				pc.eventsMatchErrors++
 				continue
+			}
+			// Only an event that looks like a request (a /fs-* command
+			// or a label change) feeds the no-match warning; an ordinary
+			// comment is expected to match no agent.
+			if len(matched) == 0 && looksLikeRequest(&ne) {
+				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
 			for _, record := range matched {
 				records = append(records, issueRecord{record: record, at: event.UpdatedAt})

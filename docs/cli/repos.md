@@ -189,10 +189,15 @@ Before any write of a managed file, install and converge also compare the
 candidate and current effective configurations through the full runtime accessor
 chain (`kill_switch`, `roles`, `allowed_remote_resources`, agent `enabled:
 false` suppressions, the selected provider's
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`,
+`connections.<name>.allowed_targets` for an explicit connection, `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, and
-`progress.by_source.<source>`). A less-restrictive candidate is rejected unless
+`progress.by_source.<source>`; a candidate whose connections and entity sources
+do not resolve is reported under the key `connections`; a current configuration
+that does not resolve is treated as granting nothing, so every
+`allowed_targets` grant in the candidate must then be declared in `repos.yaml`).
+A less-restrictive candidate is rejected unless
 the manifest explicitly declares that relaxation; a change to either
 `inference.gateway` field, including a preset introducing a gateway where an
 established installation has none configured, must be declared in the manifest;
@@ -666,14 +671,25 @@ The validation, WIF provider derivation, and the `FULLSEND_GCP_*` secret and var
 
 ### Jira polling
 
-`repos install` converges Jira polling from each repo's effective
-`tracker.jira.poll.enabled`: the managed config from `repos.yaml` layered over
-its `config_base` preset (see
+`repos install` converges Jira polling from each repo's effective Jira
+discovery setting: the managed config from `repos.yaml` layered over its
+`config_base` preset, resolved the same way the `jira-poll` driver resolves it
+(see
 [Config Reference](../reference/config-reference.md#trackerjira-connection-and-polling-settings)).
-The Jira site, project, and query are read only from that configuration. No
-flag or environment variable supplies them.
+Discovery is enabled by `tracker.jira.poll.enabled: true`, or by a Jira entity
+source with `discovery` enabled (the default) that an enabled agent binds in
+its `entities.source` list. The Jira site, project, and query are read only
+from that configuration. No flag or environment variable supplies them.
 
-- **Enabled (`poll.enabled: true`).** Install writes `--jira-token` as
+The default Jira credential flags and secret names below belong to the
+connection translated from `tracker.jira`, named `jira`. A repo whose enabled
+discovery uses any other Jira connection, including an explicit
+`connections.jira`, fails before any write: install does not provision
+credentials for it, and the `jira-poll` driver has no separately provisioned
+credential binding for explicit Jira connections.
+
+- **Enabled (`poll.enabled: true`, or a bound Jira source with
+  discovery).** Install writes `--jira-token` as
   `FULLSEND_JIRA_TOKEN` and, when supplied, `--jira-email` as
   `FULLSEND_JIRA_EMAIL` (GitHub secrets or GitLab CI/CD variables). After that
   it ensures the Fullsend-owned Jira poll resources for the repo's forge.
@@ -706,8 +722,8 @@ flag or environment variable supplies them.
   need the flag added, for example
   `fullsend repos install --jira-token "$FULLSEND_JIRA_TOKEN"`. Setting
   `poll.enabled: false` also avoids the requirement.
-- **Disabled (`poll.enabled: false`, or `poll`/`poll.enabled` omitted).**
-  Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
+- **Disabled (`poll.enabled: false`, or `poll`/`poll.enabled` omitted; or
+  no bound Jira source with discovery).** Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
   and `FULLSEND_JIRA_EMAIL` (or the client credentials) are left in place
   because other Jira consumers may still need them. `repos uninstall` deletes
   all four.
@@ -762,7 +778,8 @@ flag or environment variable supplies them.
   the managed caller. See
   [Scheduled workflow](../guides/user/jira-integration.md#scheduled-workflow).
 - **Validation.** When polling is enabled, `tracker.jira.base_url` and
-  `tracker.jira.project` must be set, or the repo fails before any write.
+  `tracker.jira.project` (or the Jira connection's `base_url` and the
+  source's `projects`) must be set, or the repo fails before any write.
   Surrounding whitespace is trimmed from both flags. On GitLab the token must
   be storable as a masked CI/CD variable (at least 8 characters from
   `A-Z a-z 0-9 _ + = / @ : . ~ -`, no whitespace). An existing GitLab
@@ -918,9 +935,9 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | `--vertex-project` | | GCP project ID for Vertex inference, written as the `FULLSEND_GCP_PROJECT_ID` secret. Optional when the effective configuration declares `inference.project`; a different value from the declared one fails that repo. See [Effective infrastructure values](#effective-infrastructure-values) |
 | `--vertex-wif-provider` | | Full WIF provider resource name (`projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}`), written as the `FULLSEND_GCP_WIF_PROVIDER` secret instead of deriving per-repo providers. The project number is embedded in the path, so no lookup is needed. Optional when the effective configuration declares `inference.wif_provider`; a different value from the declared one fails that repo. Requires a project |
 | `--openai-api-key` | | OpenAI API key written as `FULLSEND_OPENAI_API_KEY` to selected repos whose `inference.auth` is or includes `openai-api-key` (GitHub and GitLab). Command-line only: never written to `repos.yaml` and never logged. See [Inference credentials](#inference-credentials). |
-| `--jira-token` | | Jira API token written as `FULLSEND_JIRA_TOKEN` to selected repos whose effective `tracker.jira.poll.enabled` is `true`. Required when such a repo has neither token nor client credentials; if omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
-| `--jira-email` | | Optional Jira account email written as `FULLSEND_JIRA_EMAIL` to selected repos whose effective `tracker.jira.poll.enabled` is `true`. If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
-| `--jira-client-id` | | Atlassian service account OAuth 2.0 client ID written as `FULLSEND_JIRA_CLIENT_ID`, instead of `--jira-token`, to selected repos whose effective `tracker.jira.poll.enabled` is `true`. If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
+| `--jira-token` | | Jira API token written as `FULLSEND_JIRA_TOKEN` to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a bound Jira source with discovery). Required when such a repo has neither token nor client credentials; if omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
+| `--jira-email` | | Optional Jira account email written as `FULLSEND_JIRA_EMAIL` to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a bound Jira source with discovery). If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
+| `--jira-client-id` | | Atlassian service account OAuth 2.0 client ID written as `FULLSEND_JIRA_CLIENT_ID`, instead of `--jira-token`, to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a bound Jira source with discovery). If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
 | `--jira-client-secret` | | Atlassian service account OAuth 2.0 client secret written as `FULLSEND_JIRA_CLIENT_SECRET`, instead of `--jira-token`. If omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
 | `--rotate-trace-signing-key` | `false` | Generate a new trace signing key pair for each selected GitHub repo: write the private key as `FULLSEND_TRACE_SIGNING_KEY`, record the public key as active in `repos.yaml`, and keep the previous key as retained unless the secret cannot hold it. On an existing install without `trace_context`, the first rotation provisions the keys. Needs a writable `repos.yaml`. GitLab repos get no key. See [Trace signing keys](#trace-signing-keys). |
 | `--fullsend-binary` | | Path to a pre-built Linux fullsend binary to upload when vendoring instead of auto-resolving it from the resolved `fullsend_ref`. Valid only when at least one selected repo resolves `vendor: true`; otherwise install fails and points at `fullsend repos set defaults.vendor true` |
