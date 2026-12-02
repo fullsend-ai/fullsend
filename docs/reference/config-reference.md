@@ -21,11 +21,11 @@ For initial setup, see
 version: "1"                         # Schema version (required)
 
 # ── Platform ─────────────────────────────────────────────────
-forge: github                        # Hosting platform: github, gitlab (auto-detected if omitted)
+forge: github                        # Hosting platform: github, gitlab, forgejo (auto-detected if omitted)
 
 # ── Operations ───────────────────────────────────────────────
 kill_switch: false                   # Emergency stop — disables all agent dispatch when true
-keep_history: true                   # Append previous sticky-comment content as collapsed "Previous run" blocks
+keep_history: true                   # Deprecated: no effect (every result is posted as a new comment)
 
 # ── Runtime ──────────────────────────────────────────────────
 runtime: claude                      # Default agent runtime: claude, pi, codex, opencode
@@ -151,6 +151,19 @@ secrets:                             # Source selection for eligible runner secr
       - kv/data/fullsend/repositories/{{repo.host}}/{{repo.full_name}}/jira
       - kv/data/fullsend/organizations/{{repo.host}}/{{org}}/shared/jira
 
+# ── Entity sources (ADR 0079) ────────────────────────────────
+# connections also holds entity provider connections:
+#   jira1: {kind: jira, base_url: https://example.atlassian.net}
+entity_sources:                      # Named entity scopes on entity connections
+  jira_work:
+    connection: jira1                # Defaults to the connection named like the source
+    projects: [PROJ1, PROJ2]         # Jira: required, nonempty
+    query: 'statusCategory != Done'  # Required; '' adds no filter (GitHub, Jira)
+    discovery: true                  # Default true
+# agents[].entities binds harness slots to source lists, for example
+#   - name: triage
+#     entities: {source: [native, jira_work]}
+
 # ── Run artifacts ────────────────────────────────────────────
 artifacts:
   content: all                       # Every run: all (default) | metadata | none
@@ -184,9 +197,10 @@ Schema version string. Must be `"1"`. Present in every config file.
 
 ### `forge`
 
-Hosting platform for the repository (`github` or `gitlab`). When omitted,
-fullsend auto-detects the forge from CI environment variables. Most
-installations do not need to set this explicitly.
+Hosting platform for the repository (`github`, `gitlab` or `forgejo`). When
+omitted, fullsend auto-detects the forge from CI environment variables. Most
+installations do not need to set this explicitly. For what `forgejo` changes
+in `fullsend run`, see [Forgejo runs](../cli/run.md#forgejo-runs).
 
 ### `kill_switch`
 
@@ -197,11 +211,11 @@ that does not fall through.
 
 ### `keep_history`
 
-Controls whether sticky comment updates (from post-review, post-comment, and
-issues post-comment) append the previous comment body as a collapsed "Previous
-run" `<details>` block. Default is `true` (history appended). Set to `false`
-when accumulated "Previous run" blocks add unwanted noise — for example, when
-comments are synced to Jira where `<details>` does not render as collapsible.
+Deprecated: no effect. Sticky comments were removed, so every result from
+post-review, post-comment, and issues post-comment is posted as a new
+comment at the end of the thread and nothing is folded into "Previous
+run" blocks. The field stays accepted (and `--keep-history` with it) so
+existing configs keep working until a cleanup removes it.
 
 ### `runtime`
 
@@ -235,6 +249,18 @@ overlay that sets `roles` replaces the parent list entirely (no union).
 Omitting the key inherits the parent's roles. See
 [Layered Config Reference](../guides/infrastructure/layered-config-reference.md).
 
+Roles also select which built-in agents the Jira poller considers (see
+[Jira integration](../guides/user/jira-integration.md)). The poller considers
+only the built-in triage and code agents: `triage` enables triage and `coder`
+enables code. Review, fix, retro and prioritize are never fetched or
+dispatched from Jira, whatever the roles. A built-in agent that no configured
+role enables is never fetched or dispatched from Jira. Omitting `roles` falls
+back to the parent's roles or the default roles, which select every built-in
+agent, while an explicit empty list (`roles: []`) selects none, including over
+a parent that lists roles. `roles: null` and a bare `roles:` behave like
+omitting the key, as for other list settings that inherit from the parent.
+Roles do not scope agents registered with a `source`.
+
 ### `agents`
 
 Registered agent sources and per-agent tuning. Each entry identifies an agent
@@ -251,7 +277,10 @@ effort, sub-agent models, the trigger and harness settings.
   against this ref. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
-  parent-layer agent by name.
+  parent-layer agent by name. The Jira poller evaluates the enabled,
+  role-selected built-in triage and code agents without an `agents:`
+  registration, so `- name: <agent>` with `enabled: false` is how you opt one
+  of them out of Jira dispatch (see [`roles`](#roles) for role selection).
 - **`runtime`**, **`model`**, **`effort`** — Per-agent overrides. An
   override-only entry (no source, at least one setting) tunes a built-in
   agent by name.
@@ -276,7 +305,9 @@ effort, sub-agent models, the trigger and harness settings.
   and
   [Choosing when triage and prioritize run](../guides/user/customizing-agents.md#choosing-when-triage-and-prioritize-run)).
   It does not change CEL dispatch: the harness `trigger:` keeps deciding when
-  custom agents run and what the Jira poller dispatches. A trigger alone
+  custom agents run and what the Jira poller dispatches for each agent it
+  considers (every enabled, role-selected built-in triage and code agent and
+  every registered agent). A trigger alone
   makes a valid override-only entry for a built-in agent. Validated when the
   agent list is validated: it must compile and return a boolean. Like an
   invalid `model` or `effort`, an invalid `trigger` makes every agent run in
@@ -450,8 +481,19 @@ execution platform. Provider-default connections (`github`, `gitlab`, `forgejo`)
 can override its instance, including GitHub.com to GitHub Enterprise. Reserved
 provider source names select queries and repository scopes and can be explicitly
 bound; defining a source named `native` is forbidden.
-These fields and the translation are not implemented yet; the current supported
-configuration remains the `tracker` mapping documented below.
+The configuration model is implemented: see [`connections`](#connections),
+[`entity_sources`](#entity_sources), and `agents[].entities` (under
+`entity_sources`). Fullsend translates the effective
+`tracker` setting in memory into the same canonical model (see
+[Legacy `tracker` translation](#legacy-tracker-translation)), so `tracker`
+keeps working. The Jira poller, Jira-sourced run setup (the Jira URL
+variables and the agent start label), Jira status notifications,
+`fullsend reconcile-status`, and the `fullsend issues` defaults read the
+canonical model. They use `connections.jira`, declared explicitly or
+translated from `tracker.jira`, with the `FULLSEND_JIRA_*` credentials. A Jira
+connection under another name has no credential binding and is refused. The
+`fullsend repos` lifecycle still reads `tracker` directly until it is
+ported.
 
 The issue tracker, as a single provider-discriminated mapping. `tracker` holds
 at most one provider block — `github`, `gitlab`, or `jira` — and the block that
@@ -584,8 +626,28 @@ expires. Other unknown keys under
 rejected too.
 
 `fullsend poll --input-driver jira-poll` reads the Jira site, API gateway,
-project, and query only from the effective `tracker.jira` config, so it
-requires `base_url` and `project`. The removed `--jira-url`,
+project set, and query only from the effective entity-source configuration.
+A `tracker.jira` block with `base_url` and `project` becomes a one-project
+scope, and its `poll.enabled` decides whether the poller runs. Alternatively,
+the poller polls each Jira [entity source](#entity_sources) with `discovery`
+enabled that an enabled agent binds in its `entities.source` list, and passes
+the source's whole `projects` list to the search. Sources bound only to other
+slots are not polled. The selected sources must share one Jira connection
+and one query, and their projects are combined. Sources with different
+connections or queries fail as unsupported. The poller uses the job's default
+Jira credentials (`FULLSEND_JIRA_*`) only for the default connection,
+`connections.jira`, whether it is declared explicitly or translated from
+`tracker.jira`. A selected source on a Jira connection with any other name is
+refused. Before reading the credentials, the poller checks that the
+connection's `base_url` and `api_url` are https URLs without credentials. It
+then looks up the site's cloud ID through the site's public `tenant_info`
+endpoint, without credentials, and sends the credentials only to that
+tenant's path on the `api_url` gateway. If the lookup fails, no credential is
+sent. The translated source is named `jira`. Because the poller
+applies one merged scope and does not yet apply each agent's own
+`entities.source` binding, every enabled agent must bind the same
+`entities.source` list when explicit sources are selected. Agents whose lists
+differ, or that have no `entities.source` list, fail as unsupported. The removed `--jira-url`,
 `--jira-project`, and `--jql` flags are rejected, and environment variables
 such as `JIRA_BASE_URL` are not read. The poller authenticates with the
 shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
@@ -1142,12 +1204,18 @@ Model configuration, currently containing only `aliases`.
 ### `connections`
 
 Named connections to secret services that runner secrets can select
-([ADR 0155](../ADRs/0155-configure-vault-backed-runner-secrets.md)). Each key
-is an arbitrary alias of letters, digits, `_`, `.`, and `-`. `native` is a
-reserved built-in name and cannot be declared.
+([ADR 0155](../ADRs/0155-configure-vault-backed-runner-secrets.md)), and to
+entity providers that [`entity_sources`](#entity_sources) use
+([ADR 0079](../ADRs/0079-bind-entity-execution-through-named-sources.md)).
+Each key is an arbitrary alias of letters, digits, `_`, `.`, and `-`. `native`
+is a reserved built-in name and cannot be declared.
 
-- **`kind`** — Required. The only supported value is `vault`. A missing or
-  unknown kind is a validation error.
+- **`kind`** — Required. One of `vault`, `github`, `gitlab`, or `jira`. A
+  missing or unknown kind is a validation error. The reserved
+  provider-default names `github`, `gitlab`, and `forgejo` imply their kind,
+  and an explicit `kind` must match. `forgejo` is reserved, but its entity
+  adapter is not enabled. A secret cannot select an entity connection, and an
+  entity source cannot use a `vault` connection.
 - **`vault_address`** — Required for `kind: vault`. The Vault API base URL. It
   must use `https` and must not contain user information, a query, or a
   fragment.
@@ -1164,6 +1232,134 @@ The defaults do not grant access. The Vault role must bind the expected issuer
 and the trusted repository and workflow identity, and its policy must limit the
 short-lived token to the required paths. There is no static `VAULT_TOKEN` or
 AppRole fallback.
+
+Entity connections (`github`, `gitlab`, `jira`) accept these fields instead
+of the `vault_*` fields:
+
+- **`base_url`** — The provider instance URL, or the Jira site URL. It must
+  use `https` and must not contain credentials, a query, or a fragment.
+  Required for `kind: jira`. The configuration origin's provider-default
+  connection uses the clone host when `base_url` is omitted.
+- **`api_url`** — Jira only. The Jira API gateway. Defaults to
+  `https://api.atlassian.com`.
+- **`allowed_targets`** — The connection's work-item creation policy:
+  `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
+  `projects` for Jira. If you omit it, the connection grants no extra
+  destinations.
+- **`jira_agent_start_label`** — Jira only. The label added at the start of
+  Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not
+  contain whitespace or control characters. Jira-sourced runs add it to
+  the work item before sandbox setup, on a best-effort basis, from
+  `connections.jira` (declared explicitly or translated from
+  `tracker.jira.run_label`).
+
+Each Jira connection has its own set of credential secret names. Credential
+values are repository secrets and are never written to `config.yaml`:
+
+- The default Jira connection, named `jira`, uses `FULLSEND_JIRA_TOKEN`,
+  `FULLSEND_JIRA_EMAIL`, `FULLSEND_JIRA_CLIENT_ID`, and
+  `FULLSEND_JIRA_CLIENT_SECRET`. This applies to both an explicit
+  `connections.jira` and the connection translated from `tracker.jira`.
+- Any other Jira connection uses `FULLSEND_JIRA_<CONNECTION>_TOKEN`,
+  `FULLSEND_JIRA_<CONNECTION>_EMAIL`, `FULLSEND_JIRA_<CONNECTION>_CLIENT_ID`,
+  and `FULLSEND_JIRA_<CONNECTION>_CLIENT_SECRET`. `<CONNECTION>` is the
+  connection name in upper case, with `-` and `.` replaced by `_`. For
+  example, `site-b` uses `FULLSEND_JIRA_SITE_B_TOKEN`.
+
+Each set uses either a token, with an optional email, or OAuth 2.0 client
+credentials, never both. Validation rejects Jira connections whose names map
+to the same secret names, such as `site-b` and `site_b`. A connection never
+falls back to another connection's secrets. `fullsend repos` does not yet
+provision connection-scoped sets, and the Jira poller supports only the
+default connection, `connections.jira`.
+
+### `entity_sources`
+
+Named entity scopes on entity connections, as defined by the
+[entity-source configuration contract](../normative/entity-source-configuration/v1/).
+Entries merge by name across layers, and a more-specific layer replaces the
+whole entry. `native` cannot be defined. An entry must not declare `kind`,
+because each consuming harness slot supplies the kind. Unknown fields are
+rejected.
+
+- **`connection`** — A `connections` entry with an entity kind. If you omit
+  it, the source uses the connection with the source's own name. The reserved
+  sources `github`, `gitlab`, and `forgejo` can use only their same-named
+  connection.
+- **`projects`** — Jira only. A required, nonempty list of distinct project
+  keys.
+- **`repositories`** — Forge sources only. Canonical repository paths. You
+  can omit it only when the source resolves to the configuration origin's
+  provider-default connection, in which case the scope is the clone's
+  repository.
+- **`query`** — Required. GitHub accepts the contract's issue/PR search subset
+  (for example `is:open -label:blocked`), and `''` adds no filter. GitLab
+  accepts `open`, `closed`, or `all`. Jira accepts JQL with balanced
+  parentheses, which is always scoped to the source's projects.
+- **`discovery`** — Defaults to `true`. It permits polling only when an agent
+  binds the source in its primary `source` slot. For a Jira source it also
+  decides whether `fullsend repos install` provisions the Jira poll resources
+  and credentials, as `tracker.jira.poll.enabled` does for the legacy block.
+  Install rejects an enabled Jira source on any connection other than
+  `connections.jira`, because install provisions, and the `jira-poll` driver
+  uses, only the default Jira credentials.
+
+An unbound reserved entry for a provider other than the configuration
+origin's is an inert preset. Unsupported providers or kinds are reported as
+errors and are never treated as empty discovery.
+
+#### `agents[].entities`
+
+Binds an agent's harness entity slots to lists of scope names: an
+`entity_sources` entry, a reserved provider name, or `native`, which resolves
+to the configuration origin's provider source. Every value must be a list,
+even for one name. Bindings compose by slot name across layers: an explicit
+list replaces that slot's inherited list, and omitted slots inherit. After
+composition, a missing `source` becomes `[native]` and a missing `target`
+copies the effective source list. Additional slots need an explicit,
+nonempty list. Every name must support the slot's kind, so a Jira source used
+with a change-proposal target needs an explicit `target: [native]`. Only the
+`source` slot schedules work.
+
+#### Legacy `tracker` translation
+
+The effective `tracker` block, after its whole-block layering, is translated
+in memory into provider-named entries. Nothing is rewritten on disk:
+
+- The provider block becomes the connection named after its provider
+  (`github`, `gitlab`, or `jira`), carrying the block's `allowed_targets`.
+  GitHub and GitLab blocks create no entity source. A Jira block also carries
+  its `base_url` and `api_url`, its primary `project` stays an implicit
+  creation grant, and its `run_label` becomes `jira_agent_start_label`. A
+  Jira `base_url` or `api_url` that is not an https URL without credentials
+  fails translation.
+- A complete `tracker.jira` block also becomes the `jira` source on
+  `connections.jira` with `projects: [<project>]`, the poll query (or its
+  default), and `discovery` set from `poll.enabled`. A provider-only block
+  creates no source, and an incomplete Jira block keeps its existing use-time
+  error.
+- Because a more-specific `tracker` block replaces the whole inherited block,
+  switching provider in a layer leaves no grants from the replaced provider.
+- An effective configuration that combines `tracker` with an entity
+  connection (including `github`, `gitlab`, or `forgejo`) or any
+  `entity_sources` entry fails validation, even when they are set in
+  different layers. Move the `tracker` settings to provider-named connections
+  and sources in every layer, or remove the entity configuration. Connections
+  of kind `vault` can stay alongside `tracker`, but a non-entity connection
+  must not share the name of the translated provider connection (`jira`,
+  `github`, or `gitlab` for the configured provider). Rename any existing
+  connection that does.
+- Translation adds no agent bindings and does not change event-only
+  behavior.
+- The effective configuration view (`EffectiveYAML`) shows the translated
+  entries under `normalized_tracker`, with the layer that set the effective
+  `tracker` block (`0` is the most specific layer) and the compatibility-only
+  command default.
+
+**Compatibility.** `entity_sources`, entity connection kinds, and
+`agents[].entities` need a Fullsend release that reads managed configuration
+schema 4. `fullsend repos` refuses to render them for a repository whose
+`fullsend_ref` reads an older schema.
 
 ### `secrets`
 

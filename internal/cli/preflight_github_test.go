@@ -85,7 +85,7 @@ func usePreflightGitHubExec(t *testing.T, execFn sandboxExecFunc) {
 func TestCheckSandboxGitHubConnectivity_SuccessFirstAttempt(t *testing.T) {
 	slept := useNoSleepPreflightGitHub(t)
 	usePreflightGitHubExec(t, connectivityExec(t, []fakeExecResult{{}}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.False(t, result.Skipped)
@@ -102,10 +102,10 @@ func TestCheckSandboxGitHubConnectivity_ReadsEnvAsData(t *testing.T) {
 		cmds = append(cmds, cmd)
 		return inner(name, cmd, timeout)
 	})
-	_, err := checkSandboxGitHubConnectivity("sb", nil)
+	_, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.Len(t, cmds, 2)
-	load := "{ " + agentruntime.EnvDataLoad("/sandbox/workspace/.env") + "; } 2>/dev/null"
+	load := "{ " + agentruntime.EnvDataLoad("/sandbox/workspace/.env", true) + "; } 2>/dev/null"
 	assert.True(t, strings.HasPrefix(cmds[0], load+"; "), cmds[0])
 	assert.True(t, strings.HasPrefix(cmds[1], load+` && PATH="$FULLSEND_TRUSTED_PATH" gh api /rate_limit`), cmds[1])
 	assert.Contains(t, cmds[0], `(PATH="$FULLSEND_TRUSTED_PATH"; command -v gh)`, "gh is looked up on the trusted PATH")
@@ -124,7 +124,7 @@ func TestCheckSandboxGitHubConnectivity_RetriesOnTransient403(t *testing.T) {
 		{stderr: "HTTP 403", exitCode: 1},
 		{},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", printer)
+	result, err := checkSandboxGitHubConnectivity("sb", true, printer)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -146,7 +146,7 @@ func TestCheckSandboxGitHubConnectivity_FailsAfterMaxRetriesOnPersistent403(t *t
 		{stderr: "HTTP 403", exitCode: 1},
 		{stderr: "HTTP 403", exitCode: 1},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 
 	require.Error(t, err)
 	assert.Nil(t, result)
@@ -167,7 +167,7 @@ func TestCheckSandboxGitHubConnectivity_DoesNotRetryOn401(t *testing.T) {
 	}
 
 	usePreflightGitHubExec(t, execFn)
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Equal(t, 1, calls, "401 must fail on the first connectivity check")
@@ -188,7 +188,7 @@ func TestCheckSandboxGitHubConnectivity_DoesNotRetryOn404(t *testing.T) {
 	}
 
 	usePreflightGitHubExec(t, execFn)
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Equal(t, 1, calls, "404 must fail on the first connectivity check")
@@ -201,7 +201,7 @@ func TestCheckSandboxGitHubConnectivity_RetriesOnConnectionRefused(t *testing.T)
 		{stderr: "dial tcp: Connection refused", exitCode: 1},
 		{},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, []time.Duration{2 * time.Second}, *slept)
@@ -213,7 +213,7 @@ func TestCheckSandboxGitHubConnectivity_RetriesOnEOF(t *testing.T) {
 		{stderr: `Get "https://api.github.com/rate_limit": EOF`, exitCode: 1},
 		{},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, []time.Duration{2 * time.Second}, *slept)
@@ -228,7 +228,7 @@ func TestCheckSandboxGitHubConnectivity_FailsAfterMaxRetriesOnPersistentEOF(t *t
 		{stderr: eof, exitCode: 1},
 		{stderr: eof, exitCode: 1},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 
 	require.Error(t, err)
 	assert.Nil(t, result)
@@ -251,7 +251,7 @@ func TestCheckSandboxGitHubConnectivity_RetriesUntilPolicyDNSIsPublished(t *test
 		{stdout: preflightConnectDenied, exitCode: 1},
 		{},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", ui.New(&buf))
+	result, err := checkSandboxGitHubConnectivity("sb", true, ui.New(&buf))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}, *slept)
@@ -266,7 +266,7 @@ func TestCheckSandboxGitHubConnectivity_FailsAfterMaxRetriesOnPersistentConnectD
 		{stdout: preflightConnectDenied, exitCode: 1},
 		{stdout: preflightConnectDenied, exitCode: 1},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "failed after 4 attempts")
@@ -280,7 +280,7 @@ func TestCheckSandboxGitHubConnectivity_RetriesOnConnectionReset(t *testing.T) {
 		{stderr: "read: connection reset by peer", exitCode: 1},
 		{},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, []time.Duration{2 * time.Second}, *slept)
@@ -293,7 +293,7 @@ func TestCheckSandboxGitHubConnectivity_RetriesOnTimeout(t *testing.T) {
 		{exitCode: 124, err: timeoutErr},
 		{},
 	}))
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, []time.Duration{2 * time.Second}, *slept)
@@ -311,7 +311,7 @@ func TestCheckSandboxGitHubConnectivity_DoesNotRetryOnDNSFailure(t *testing.T) {
 	}
 
 	usePreflightGitHubExec(t, execFn)
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Equal(t, 1, calls)
@@ -323,7 +323,7 @@ func TestCheckSandboxGitHubConnectivity_SkipNoToken(t *testing.T) {
 	usePreflightGitHubExec(t, func(_, _ string, _ time.Duration) (string, string, int, error) {
 		return "NOTOKEN", "", 0, nil
 	})
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.Skipped)
@@ -334,7 +334,7 @@ func TestCheckSandboxGitHubConnectivity_SkipNoGh(t *testing.T) {
 	usePreflightGitHubExec(t, func(_, _ string, _ time.Duration) (string, string, int, error) {
 		return "NOGH", "", 0, nil
 	})
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.Skipped)
@@ -345,7 +345,7 @@ func TestCheckSandboxGitHubConnectivity_SkipProbeError(t *testing.T) {
 	usePreflightGitHubExec(t, func(_, _ string, _ time.Duration) (string, string, int, error) {
 		return "", "", -1, errors.New("openshell exec failed to start")
 	})
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.Skipped)
@@ -356,7 +356,7 @@ func TestCheckSandboxGitHubConnectivity_SkipProbeNonZeroExit(t *testing.T) {
 	usePreflightGitHubExec(t, func(_, _ string, _ time.Duration) (string, string, int, error) {
 		return "", "boom", 1, nil
 	})
-	result, err := checkSandboxGitHubConnectivity("sb", nil)
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.Skipped)
