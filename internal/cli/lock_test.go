@@ -3173,7 +3173,7 @@ func TestResolveFromLock_APIServerScriptEntryReplacesURLHolder(t *testing.T) {
 	}
 
 	h := newHarness("https://example.com/scripts/api.sh#sha256=" + hash)
-	_, err := resolveFromLock(h, entry, root, nil, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.False(t, harness.IsURL(h.APIServers[0].Script), "the URL holder is replaced by the cached copy")
 	info, err := os.Stat(h.APIServers[0].Script)
@@ -3181,7 +3181,7 @@ func TestResolveFromLock_APIServerScriptEntryReplacesURLHolder(t *testing.T) {
 	assert.NotZero(t, info.Mode()&0o111, "a replaced api server script is executable")
 
 	h = newHarness("/work/scripts/api.sh")
-	_, err = resolveFromLock(h, entry, root, nil, ui.New(io.Discard))
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.Equal(t, "/work/scripts/api.sh", h.APIServers[0].Script,
 		"a local path the lock entry does not name is left alone")
