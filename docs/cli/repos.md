@@ -682,11 +682,11 @@ its `entities.source` list. The Jira site, project, and query are read only
 from that configuration. No flag or environment variable supplies them.
 
 The default Jira credential flags and secret names below belong to the
-connection translated from `tracker.jira`, named `jira`. A repo whose enabled
-discovery uses any other Jira connection, including an explicit
-`connections.jira`, fails before any write: install does not provision
-credentials for it, and the `jira-poll` driver has no separately provisioned
-credential binding for explicit Jira connections.
+default Jira connection, named `jira`. That is either an explicit
+`connections.jira` or the connection translated from `tracker.jira`. A repo
+whose enabled discovery uses any other Jira connection fails before any write.
+Install does not provision credentials for that connection, and the
+`jira-poll` driver does not yet select credentials for it.
 
 - **Enabled (`poll.enabled: true`, or a bound Jira source with
   discovery).** Install writes `--jira-token` as
