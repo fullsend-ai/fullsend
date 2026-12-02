@@ -61,6 +61,7 @@ type Poller struct {
 	eventsSeen          int                             // events converted this cycle
 	eventsInvalid       int                             // events skipped this cycle because they failed validation
 	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
+	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
 }
 
 // New creates a Jira Poller with the given options.
@@ -87,6 +88,7 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 func (p *Poller) Run(ctx context.Context) error {
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
+	p.unmatched = nil
 	p.statusCategoryCache = make(map[string]string)
 	p.rosters = make(map[string]*projectRoster)
 	p.userGroups = make(map[string][]jira.UserGroupInfo)
@@ -276,6 +278,7 @@ func (p *Poller) Run(ctx context.Context) error {
 
 	log.Printf("poll complete: %d candidates, %d active, %d selected, %d dispatches",
 		len(candidates), len(active), len(selected), len(p.dispatches))
+	p.warnNoMatch(len(selected))
 	if dispatchErrors > 0 {
 		return fmt.Errorf("failed to dispatch records for %d issue(s); their lastCheck was not advanced, so they are retried next cycle: %w", dispatchErrors, firstDispatchErr)
 	}
@@ -483,6 +486,10 @@ func (p *Poller) filterActive(ctx context.Context, issues []jira.Issue) []jira.I
 // hasNewActivity reports whether issue has activity after its lastCheck:
 // its updated value from the search row is after its lastCheck, clamped
 // exactly as processIssue's read clamps it (ADR 0160, Decision item 1).
+// So a lastCheck older than the backfill window, clamped to the window's
+// start, leaves the issue idle unless updated is inside the window. ADR
+// 0160's Option B and Consequences say a floored lastCheck makes the issue
+// active; Decision item 1 governs here, and #9956 tracks the correction.
 // It fails open: an issue whose lastCheck cannot be read or parsed, has no
 // usable lastCheck, or has no usable updated value is active, so neither a
 // broken read nor an editor writing garbage can hide an issue. A read
@@ -708,6 +715,12 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (time.Time,
 				log.Printf("WARNING: matching event %s: %v", event.Key(), matchErr)
 				p.eventsMatchErrors++
 				continue
+			}
+			// Only an event that looks like a request (a /fs-* command
+			// or a label change) feeds the no-match warning; an ordinary
+			// comment is expected to match no agent.
+			if len(records) == 0 && looksLikeRequest(&ne) {
+				p.unmatched = append(p.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
 			p.dispatches = append(p.dispatches, records...)
 		}

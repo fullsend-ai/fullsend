@@ -378,7 +378,9 @@ installed base) with the proposed one (proposed overlay over the declared
 preset). If the replacement would implicitly relax a restriction the
 overlay does not declare — `kill_switch`, `roles`,
 `allowed_remote_resources`, agent suppressions,
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`, `connections.<name>.allowed_targets`,
+`connections` (reported when the managed configuration's connections and
+entity sources do not resolve), `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, or
 `progress.by_source.<source>` — that repository fails before any write and

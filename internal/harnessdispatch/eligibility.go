@@ -22,8 +22,10 @@ const (
 	// authorization gate. Retrying with more data does not change it.
 	EntityDenied EntityOutcome = iota
 	// EntityDeferred: the entity data does not settle the predicate (unknown
-	// fields, non-complete collection coverage, or a failed read). The
-	// candidate stays retryable and is never recorded as a non-match.
+	// fields, non-complete collection coverage, or a failed read), the
+	// entity or its evaluation exceeds the resource envelope, or the
+	// evaluation was cancelled. The candidate stays retryable and is never
+	// recorded as a non-match.
 	EntityDeferred
 	// EntityNonMatch: the predicate is false for every completion of the
 	// evidence.
@@ -85,9 +87,11 @@ type EntityEvaluation struct {
 // returns exactly one of eligible, non-match, deferred, or denied.
 //
 // It never converts unresolved data to a non-match: an entity read failure,
-// a malformed entity, or a predicate that the known data does not settle
-// defers the candidate, while a missing gate, a failed authorization, or a
-// predicate that is invalid or fails to evaluate denies it.
+// a malformed entity, an entity or evaluation over the resource envelope
+// ([entitycel.ErrLimitExceeded]), cancellation, or a predicate that the
+// known data does not settle defers the candidate, while a missing gate, a
+// failed authorization, an invalid or oversized event, or a predicate that
+// is invalid (including over its size bounds) or fails to evaluate denies it.
 func DecideEntityEligibility(ctx context.Context, ev EntityEvaluation) EntityDecision {
 	if !ev.EntitySources {
 		return denied(ev, "harness declares no entity sources; it is evaluated only on the event-only path")
@@ -101,13 +105,11 @@ func DecideEntityEligibility(ctx context.Context, ev EntityEvaluation) EntityDec
 	if ev.ResolveEntity == nil {
 		return denied(ev, "no entity resolver")
 	}
-	var eventMap map[string]any
-	if ev.Event != nil {
-		m, err := ev.Event.ToMap()
-		if err != nil {
-			return denied(ev, "converting event: %v", err)
-		}
-		eventMap = m
+	// The event is fixed for this evaluation, so an invalid or oversized one
+	// is denied before any authorization or entity read: retrying cannot
+	// change it.
+	if err := entitycel.CheckEvent(ev.Event); err != nil {
+		return denied(ev, "%v", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return deferred(ev, "%v", err)
@@ -125,23 +127,31 @@ func DecideEntityEligibility(ctx context.Context, ev EntityEvaluation) EntityDec
 	if entity == nil {
 		return deferred(ev, "resolving entity: no entity")
 	}
-	// CEL interrupts fire only while comprehensions iterate, so a context
-	// cancelled during resolution must be caught here, not left to Evaluate.
+	// A context cancelled during resolution defers before any binding or
+	// compilation work.
 	if err := ctx.Err(); err != nil {
 		return deferred(ev, "interrupted after resolving entity: %v", err)
 	}
-	res, err := entitycel.Evaluate(ctx, ev.Trigger, entity, eventMap)
+	res, err := entitycel.Evaluate(ctx, ev.Trigger, entity, ev.Event)
 	if err != nil {
-		if errors.Is(err, entitycel.ErrMalformedEntity) {
+		switch {
+		case ctx.Err() != nil:
+			return deferred(ev, "evaluation interrupted: %v", err)
+		case errors.Is(err, entitycel.ErrMalformedEntity):
+			return deferred(ev, "%v", err)
+		case errors.Is(err, entitycel.ErrLimitExceeded):
+			// The entity or the work it needs exceeds the evaluation's
+			// resource envelope. Entity data changes between revisions, so
+			// the candidate stays retryable under the caller's backoff; an
+			// unevaluated predicate is never a non-match.
 			return deferred(ev, "%v", err)
 		}
-		if ctx.Err() != nil {
-			return deferred(ev, "evaluation interrupted: %v", err)
-		}
+		// An invalid event (rejected above already), a predicate error, or
+		// any other evaluation failure denies.
 		return denied(ev, "evaluating predicate: %v", err)
 	}
-	// A predicate without comprehensions completes even if ctx was cancelled
-	// mid-evaluation; never report a definite outcome for a cancelled run.
+	// Evaluate discards a result computed after cancellation; check again so
+	// a cancelled run never reports a definite outcome.
 	if err := ctx.Err(); err != nil {
 		return deferred(ev, "interrupted after evaluation: %v", err)
 	}

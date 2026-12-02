@@ -22,17 +22,22 @@ var errPartialNative = errors.New("entitycel: a partially known list has no nati
 //     stands for the unknown remainder; the comprehension macros in [NewEnv]
 //     additionally compare that with the known-only result so a remainder
 //     that might be empty is never assumed to hold a member.
+//
+// It carries the budget of the evaluation that bound it, so equality and
+// membership invoked through its ref.Val and trait methods are charged and
+// stop on cancellation like the operator overrides.
 type partialList struct {
 	known     []ref.Val
 	remainder *types.Unknown
+	work      *work
 }
 
-func newPartialList(known []any, remainder *types.Unknown) *partialList {
+func (w *work) newPartialList(known []any, remainder *types.Unknown) *partialList {
 	vals := make([]ref.Val, len(known))
 	for i, k := range known {
 		vals[i] = types.DefaultTypeAdapter.NativeToValue(k)
 	}
-	return &partialList{known: vals, remainder: remainder}
+	return &partialList{known: vals, remainder: remainder, work: w}
 }
 
 // A partial list deliberately does not implement traits.Lister (it has no
@@ -68,7 +73,7 @@ func (l *partialList) ConvertToType(t ref.Type) ref.Val {
 }
 
 // Equal implements ref.Val.
-func (l *partialList) Equal(other ref.Val) ref.Val { return equal(l, other) }
+func (l *partialList) Equal(other ref.Val) ref.Val { return l.work.equal(l, other) }
 
 // Type implements ref.Val.
 func (l *partialList) Type() ref.Type { return types.ListType }
@@ -77,7 +82,7 @@ func (l *partialList) Type() ref.Type { return types.ListType }
 func (l *partialList) Value() any { return l.known }
 
 // Contains implements traits.Container.
-func (l *partialList) Contains(elem ref.Val) ref.Val { return contains(l, elem) }
+func (l *partialList) Contains(elem ref.Val) ref.Val { return l.work.contains(l, elem) }
 
 // Get implements traits.Indexer.
 func (l *partialList) Get(index ref.Val) ref.Val {
