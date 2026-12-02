@@ -26,33 +26,56 @@ ROOT_CFG = os.path.join(REPO_ROOT, ".pre-commit-config.yaml")
 SEED_CFG = os.path.join(REPO_ROOT, "images", "code", "pre-commit-seed.yaml")
 
 
+class ConfigError(Exception):
+    """Invalid or unreadable pre-commit config."""
+
+
 def external_repo_revs(path: str) -> dict[str, str]:
-    """Map repo URL -> rev for every non-local entry."""
-    with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
+    """Map repo URL -> rev for every non-local entry.
+
+    Raises ConfigError on missing files, malformed YAML, or invalid entries.
+    Does not call sys.exit — callers own process exit decisions.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except FileNotFoundError as exc:
+        raise ConfigError(f"DESYNC: missing config file {path}") from exc
+    except OSError as exc:
+        raise ConfigError(f"DESYNC: cannot read {path}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"DESYNC: malformed YAML in {path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ConfigError(f"DESYNC: {path}: expected a mapping at the top level")
+
     out: dict[str, str] = {}
     for entry in data.get("repos") or []:
+        if not isinstance(entry, dict):
+            continue
         repo = entry.get("repo")
         rev = entry.get("rev")
         if not repo or repo == "local":
             continue
         if not rev:
-            print(f"ERROR: {path}: repo {repo!r} has no rev", file=sys.stderr)
-            sys.exit(1)
+            raise ConfigError(f"DESYNC: {path}: repo {repo!r} has no rev")
         if repo in out and out[repo] != rev:
-            print(
-                f"ERROR: {path}: duplicate repo {repo!r} with conflicting revs "
-                f"{out[repo]!r} vs {rev!r}",
-                file=sys.stderr,
+            raise ConfigError(
+                f"DESYNC: {path}: duplicate repo {repo!r} with conflicting revs "
+                f"{out[repo]!r} vs {rev!r}"
             )
-            sys.exit(1)
         out[repo] = str(rev)
     return out
 
 
 def main() -> int:
-    root = external_repo_revs(ROOT_CFG)
-    seed = external_repo_revs(SEED_CFG)
+    try:
+        root = external_repo_revs(ROOT_CFG)
+        seed = external_repo_revs(SEED_CFG)
+    except ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
     rc = 0
 
     for repo, rev in sorted(root.items()):

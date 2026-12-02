@@ -4,10 +4,14 @@
 #   - Go (compile + test target repos written in Go)
 #   - lychee (markdown link checker for pre-commit hooks)
 #   - scan-secrets (gitleaks wrapper for code-implementation skill)
+#   - golangci-lint (checksummed v2 release binary)
+#   - uv / uvx + pinact (system tools for local pre-commit hooks)
+#   - PRE_COMMIT_HOME hook cache (external repos + PyPI-backed envs)
 #
 # The base image already provides Claude Code, pi (pinned; stub runtime,
 # #6464), jq, gitleaks, tirith, pre-commit, and gitlint.
 # See images/sandbox/Containerfile in fullsend-ai/fullsend for the base definition.
+# Keep this list in sync with docs/contributing/sandbox-topology.md.
 #
 # This image is built AUTOMATICALLY by .github/workflows/sandbox-image.yml
 # (build-code job) on every push to main that touches images/code/.
@@ -260,14 +264,23 @@ RUN go install "golang.org/x/tools/gopls@v${GOPLS_VERSION}" && gopls version \
 # pre-commit install-hooks clones each external repo and builds its Python
 # venv or Go binary into PRE_COMMIT_HOME. A throwaway git repo is required
 # because pre-commit asserts it is running inside a git working tree.
-# The seed config and temp repo are deleted after the cache is populated;
-# pip's download cache and the Go build cache (from language:golang hooks
-# like gitleaks/actionlint, which leave GOCACHE under ~/.cache/go-build)
-# are dropped so they are not baked into the image.
+#
+# pre-commit uses tempfile.mkdtemp (mode 0700) for each repo checkout. OpenShell
+# seed-workspace copies /sandbox as uid 10001 and cannot read 0700 dirs (same
+# failure mode as the gopls cache above), so chmod go+rX after install-hooks.
+#
+# Also warm the uv package cache for the pinned `ty` tool used by the local
+# system hook (uvx ty@…), so agents do not need PyPI at runtime for that hook.
+#
+# Build/mod/pip caches from language:golang hooks and pip installs are dropped
+# so they are not baked into the image layer.
+ARG TY_VERSION=0.0.109
 RUN git init /tmp/pre-commit-seed-repo \
     && cd /tmp/pre-commit-seed-repo \
     && pre-commit install-hooks -c /tmp/pre-commit-seed.yaml \
     && cd / \
-    && go clean -cache \
+    && uvx "ty@${TY_VERSION}" --version \
+    && go clean -cache -modcache \
     && rm -rf /tmp/pre-commit-seed-repo /tmp/pre-commit-seed.yaml \
-        /sandbox/.cache/pip
+        /sandbox/.cache/pip \
+    && chmod -R go+rX "${PRE_COMMIT_HOME}" /sandbox/.cache
