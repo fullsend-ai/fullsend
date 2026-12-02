@@ -647,6 +647,13 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID str
 	// A cycle in which every event fails validation fails the whole
 	// cycle in Run instead, holding the checkpoints so those events
 	// are retried.
+	//
+	// Records from "opened" and label-change events are collapsed per
+	// issue per cycle (see dispatchKey): when several of them launch the
+	// same agent — e.g. the synthetic "opened" event of a new issue and
+	// the label change that made it match — the issue gets one dispatch,
+	// not one pipeline each.
+	dispatched := make(map[string]bool)
 	for _, event := range events {
 		ne := p.toNormalizedEvent(event)
 		p.eventsSeen++
@@ -691,11 +698,39 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID str
 			if len(records) == 0 && looksLikeRequest(&ne) {
 				p.unmatched = append(p.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
-			p.dispatches = append(p.dispatches, records...)
+			for _, record := range records {
+				key, collapsible := dispatchKey(record.Agent, event)
+				if collapsible && dispatched[key] {
+					log.Printf("collapsing duplicate %s dispatch for %s from %s event %s: the agent is already dispatched for this issue this cycle", record.Agent, event.IssueKey, event.Type, event.Key())
+					continue
+				}
+				if collapsible {
+					dispatched[key] = true
+				}
+				p.dispatches = append(p.dispatches, record)
+			}
 		}
 	}
 
 	return checkpoint, nil
+}
+
+// dispatchKey returns the key under which a dispatch record for agent,
+// produced by event, collapses with the other records of the same issue in
+// one cycle, and whether it collapses at all. The "opened" event and label
+// changes carry no request of their own beyond the issue's state, so every
+// one of them that launches the same agent shares one key: one dispatch,
+// whichever event came first. Every other event keeps its own dispatch: a
+// comment is an explicit request with its own author and, for a /fs-*
+// command, its own instruction, and a status transition (closed,
+// reopened) or edit is a distinct lifecycle change an agent may treat
+// differently.
+func dispatchKey(agent string, event JiraEvent) (string, bool) {
+	switch event.Type {
+	case "opened", "label_changed":
+		return agent, true
+	}
+	return "", false
 }
 
 // deduplicate removes duplicate events based on their Key().
