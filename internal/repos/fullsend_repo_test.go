@@ -155,6 +155,37 @@ func TestForgeConfigForUpstreamRepo(t *testing.T) {
 			t.Errorf("ForUpstreamRepo(%q) changed the canonical patterns", slug)
 		}
 	}
+	// A canonical slug spelled in another case renders verbatim into
+	// callers, which the canonical patterns still read and rewrite.
+	files, err := BuildScaffoldFiles(InstallConfig{
+		Owner: "acme", Repo: "api", Forge: ForgeGitHub,
+		Roles: []string{"triage"}, MintURL: "https://mint.example.com",
+		UpstreamRef: "v1.2.3", UpstreamTag: "v1.2.3", UpstreamRepo: "Fullsend-AI/Fullsend",
+		ManagedConfig: emptyManagedOverlay(t),
+	})
+	if err != nil {
+		t.Fatalf("BuildScaffoldFiles() error: %v", err)
+	}
+	mixed := base.ForUpstreamRepo(ForgeGitHub, "Fullsend-AI/Fullsend")
+	rendered := 0
+	for _, f := range files {
+		if f.Path != ".github/workflows/fullsend.yaml" {
+			continue
+		}
+		if !strings.Contains(string(f.Content), "Fullsend-AI/Fullsend/.github/workflows/") {
+			t.Fatalf("%s does not render the mixed-case slug:\n%s", f.Path, f.Content)
+		}
+		if got := extractWorkflowRef(f.Content, mixed); got != "v1.2.3" {
+			t.Errorf("extractWorkflowRef(mixed-case caller) = %q, want v1.2.3", got)
+		}
+		if _, changed := replaceShimRef(f.Content, "v2.0.0", "", mixed, ForgeGitHub); !changed {
+			t.Error("replaceShimRef did not rewrite a mixed-case canonical caller")
+		}
+		rendered++
+	}
+	if rendered != 1 {
+		t.Fatalf("checked %d shims, want 1", rendered)
+	}
 	gl := GitLabForgeConfig()
 	if got := gl.ForUpstreamRepo(ForgeGitLab, testForkRepo); got.WorkflowRefPattern != gl.WorkflowRefPattern {
 		t.Error("ForUpstreamRepo changed the GitLab patterns")
@@ -388,5 +419,64 @@ func TestConverge_FullsendRepoRewritesCanonicalCallers(t *testing.T) {
 	}
 	if len(rewritten) != 2 {
 		t.Errorf("rewrote %v, want the shim and the prioritize thin caller", rewritten)
+	}
+}
+
+func TestResolveTargetRef_ForkTagMatchingRelease(t *testing.T) {
+	const canonicalSHA = "2222222222222222222222222222222222222222"
+	const forkSHA = "5555555555555555555555555555555555555555"
+	fc := newFakeClientForBatch("acme/api")
+	fc.Refs["myorg/fullsend-fork/tags/v1.2.3"] = forkSHA
+	canonical := NewRefResolver(fc)
+	ctx := context.Background()
+
+	// On the canonical repository a pin equal to the running release is the
+	// release default: its own commit, no pin.
+	got := resolveTargetRef(ctx, "v1.2.3", canonicalSHA, "v1.2.3", canonical)
+	if got.ref != canonicalSHA || got.manifestRef != "" {
+		t.Errorf("canonical: got ref %q manifestRef %q, want %q and no pin", got.ref, got.manifestRef, canonicalSHA)
+	}
+	// On a fork the same tag is an explicit pin resolved against the fork.
+	got = resolveTargetRef(ctx, "v1.2.3", canonicalSHA, "v1.2.3", canonical.ForRepo(testForkRepo))
+	if got.ref != forkSHA || got.manifestRef != "v1.2.3" {
+		t.Errorf("fork: got ref %q manifestRef %q, want %q pinned to v1.2.3", got.ref, got.manifestRef, forkSHA)
+	}
+	if !pinnedFullsendRef(testForkRepo, "v1.2.3", canonicalSHA, "v1.2.3") || pinnedFullsendRef("", "v1.2.3", canonicalSHA, "v1.2.3") {
+		t.Error("pinnedFullsendRef must treat a fork's release-named tag as a pin and the canonical one as the release")
+	}
+}
+
+// TestConverge_FullsendRepoTagMatchingRelease installs a fork whose tag
+// has the running CLI's version but points to a different commit: callers
+// reference the fork's commit, not the CLI's canonical one.
+func TestConverge_FullsendRepoTagMatchingRelease(t *testing.T) {
+	const canonicalSHA = "2222222222222222222222222222222222222222"
+	const forkSHA = "6666666666666666666666666666666666666666"
+	fc := newFakeClientForBatch("acme/api")
+	fc.Refs["myorg/fullsend-fork/tags/v1.2.3"] = forkSHA
+	m := newConvergeManifest("acme/api")
+	m.GitHub.FullsendRef = "v1.2.3"
+	m.GitHub.FullsendRepo = testForkRepo
+
+	cfg := convergeCfgWithDefaults(m)
+	cfg.UpstreamRef, cfg.UpstreamTag = canonicalSHA, "v1.2.3"
+	spy := &spyScaffoldCommit{}
+	result, err := Converge(context.Background(), cfg, newTestClientFactory(fc), spy.fn(), noopProgress)
+	if err != nil {
+		t.Fatalf("Converge() error: %v", err)
+	}
+	if failed := result.Failed(); len(failed) != 0 {
+		t.Fatalf("Converge() failed: %v", failed[0].Error)
+	}
+	callers := 0
+	for _, f := range spy.files {
+		if !strings.HasPrefix(f.Path, ".github/workflows/") || f.Path == scaffold.ForkPRStubPath {
+			continue
+		}
+		assertCallersUse(t, f.Path, f.Content, testForkRepo, forkSHA)
+		callers++
+	}
+	if callers == 0 {
+		t.Fatal("install committed no callers")
 	}
 }

@@ -64,6 +64,15 @@ func (r *RefResolver) ForRepo(slug string) *RefResolver {
 	return other
 }
 
+// workflowRepo returns the slug the resolver is bound to, or "" (the
+// canonical repository) for a nil resolver.
+func (r *RefResolver) workflowRepo() string {
+	if r == nil {
+		return ""
+	}
+	return r.Repo()
+}
+
 // Repo returns the owner/repo slug the resolver is bound to.
 func (r *RefResolver) Repo() string {
 	return r.owner + "/" + r.repo

@@ -72,6 +72,22 @@ func upstreamOwnerRepo(slug string) (string, string) {
 	return shimOwner, shimRepo
 }
 
+// isCanonicalWorkflowRepo reports whether the reusable workflow repository
+// slug (ResolvedConfig.FullsendRepo) is the canonical fullsend-ai/fullsend.
+// An empty slug is canonical; GitHub slugs compare case-insensitively.
+func isCanonicalWorkflowRepo(slug string) bool {
+	return slug == "" || strings.EqualFold(slug, shimOwner+"/"+shimRepo)
+}
+
+// matchesRunningRelease reports whether ref names the running CLI's own
+// release (its ref or tag) on the workflow repository workflowRepo. The
+// running release is a commit of fullsend-ai/fullsend, so it identifies
+// the ref only there: a configured fork's tag of the same name may point
+// elsewhere and must be resolved against the fork.
+func matchesRunningRelease(workflowRepo, ref, upstreamRef, upstreamTag string) bool {
+	return isCanonicalWorkflowRepo(workflowRepo) && (ref == upstreamRef || ref == upstreamTag)
+}
+
 // replaceShimRef replaces the @ref (and optional trailing annotation) in all
 // fullsend-ai/fullsend uses: lines within a workflow file, using the
 // forge-specific shim ref pattern. GitHub uses YAML comment annotation

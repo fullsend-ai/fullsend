@@ -527,7 +527,7 @@ func ExpectedScaffoldContent(ctx context.Context, resolved ResolvedConfig, dcfg 
 	if resolved.FullsendRef == "" {
 		return nil, nil
 	}
-	matchingRelease := resolved.FullsendRef == dcfg.UpstreamRef || resolved.FullsendRef == dcfg.UpstreamTag
+	matchingRelease := matchesRunningRelease(resolved.FullsendRepo, resolved.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag)
 	if resolved.Forge == ForgeGitLab && (resolved.Vendor || (refResolver == nil && !matchingRelease)) {
 		return nil, fmt.Errorf("matching pinned GitLab templates require an upstream client and non-vendored runtime")
 	}

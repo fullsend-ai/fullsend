@@ -1288,7 +1288,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			// That read is kept as a snapshot the overlay gates reuse, so
 			// it adds no forge read.
 			var installedOverlay []byte
-			if pinnedFullsendRef(d.resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag) {
+			if pinnedFullsendRef(d.resolved.FullsendRepo, d.resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag) {
 				data, found, readErr := readManagedConfigOverlayFile(ctx, d.resolved)
 				if readErr != nil {
 					result.Results[i] = ConvergeResult{
@@ -3196,7 +3196,9 @@ func convergeRefFiles(ctx context.Context,
 	// UpstreamTag (its distinct version tag) differ. Applied in both the
 	// dry-run and real paths, and reused by the GitLab template-rendering
 	// decision below.
-	isExplicitPin := targetRef != cfg.UpstreamRef && targetRef != cfg.UpstreamTag
+	// Only on the canonical workflow repository: a configured fork's tag
+	// of the same name is an explicit pin resolved against the fork.
+	isExplicitPin := !matchesRunningRelease(resolved.FullsendRepo, targetRef, cfg.UpstreamRef, cfg.UpstreamTag)
 
 	// DryRun path.
 	if cfg.DryRun {
@@ -3797,6 +3799,11 @@ type resolvedRef struct {
 // Its embedded templates already match the running binary, so no
 // remote fetch or upstream client is required — see the GitLab-only
 // guard in convergeRepo and InstallConfig.Pinned.
+//
+// That shortcut applies only when the resolver is bound to the canonical
+// fullsend-ai/fullsend (or is nil): the running release is a commit of
+// that repository, so a configured fork's same-named tag is an explicit
+// pin, resolved against the fork with its templates fetched from it.
 func resolveTargetRef(ctx context.Context, fullsendRef, upstreamRef, upstreamTag string, resolver *RefResolver) resolvedRef {
 	ref := fullsendRef
 	tag := upstreamTag
@@ -3804,7 +3811,7 @@ func resolveTargetRef(ctx context.Context, fullsendRef, upstreamRef, upstreamTag
 
 	if ref == "" && upstreamRef != "" {
 		ref = upstreamRef
-	} else if ref != "" && (ref == upstreamRef || ref == upstreamTag) {
+	} else if ref != "" && matchesRunningRelease(resolver.workflowRepo(), ref, upstreamRef, upstreamTag) {
 		// The manifest's fullsendRef is the generated release-default
 		// baseline, not a differing explicit pin (see doc comment
 		// above). Resolve to upstreamRef exactly as the unpinned branch

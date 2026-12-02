@@ -9,11 +9,14 @@ import (
 )
 
 var (
+	// GitHub owner and repository names are case-insensitive, so the
+	// repository part of a uses: line matches in any case (a configured
+	// github.fullsend_repo such as Fullsend-AI/Fullsend renders verbatim).
 	ghWorkflowRefPattern = regexp.MustCompile(
-		`uses:\s+fullsend-ai/fullsend/\.github/workflows/[^@]+@(\S+)`,
+		`uses:\s+(?i:fullsend-ai/fullsend)/\.github/workflows/[^@]+@(\S+)`,
 	)
 	ghShimRefPattern = regexp.MustCompile(
-		`(uses:\s+` + shimOwner + `/` + shimRepo + `/[^@]+@)\S+([ \t]*#.*)?`,
+		`(uses:\s+(?i:` + shimOwner + `/` + shimRepo + `)/[^@]+@)\S+([ \t]*#.*)?`,
 	)
 	// \b anchors the match to a bare ref: token so it does not match a
 	// longer *_ref: key. The optional (?:\s+\(.*?\))? matches SHA
@@ -98,7 +101,7 @@ func (fc ForgeConfig) ForUpstreamRepo(forgeName, slug string) ForgeConfig {
 	}
 	p, ok := githubUpstreamPatterns.Load(slug)
 	if !ok {
-		repos := `(?:` + regexp.QuoteMeta(shimOwner+"/"+shimRepo) + `|` + regexp.QuoteMeta(slug) + `)`
+		repos := `(?i:` + regexp.QuoteMeta(shimOwner+"/"+shimRepo) + `|` + regexp.QuoteMeta(slug) + `)`
 		p, _ = githubUpstreamPatterns.LoadOrStore(slug, githubRefPatterns{
 			workflow: regexp.MustCompile(`uses:\s+` + repos + `/\.github/workflows/[^@]+@(\S+)`),
 			shim:     regexp.MustCompile(`(uses:\s+` + repos + `/[^@]+@)\S+([ \t]*#.*)?`),
