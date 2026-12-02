@@ -26,6 +26,9 @@ import (
 // or hides the flag, the probe no longer sees it and the all-clear posts
 // cleanly.
 func TestGeneratedPostScriptPassesNoKeepHistoryToCurrentCLI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("renders post.sh.tmpl and runs it under bash; skipped in -short mode")
+	}
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not installed; the generated post-script needs it")
 	}

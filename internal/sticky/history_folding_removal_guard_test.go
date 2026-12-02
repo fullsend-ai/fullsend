@@ -12,13 +12,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// historyFoldingShimMarker is the justification marker every allowlisted
+// read-side shim must carry: a comment naming itself a read-side shim.
+// The guard requires it, so deleting a shim's why-and-until-when comment
+// fails the test instead of silently keeping the exemption.
+const historyFoldingShimMarker = "Read-side shim"
+
 // historyFoldingReadSideShims lists the production Go files that may keep
 // referencing the sticky history sentinels after the cleanup (#9517). Both
 // parse comments that pre-#9334 CLIs posted and that still sit unedited on
 // old pull requests, so they read the sentinels rather than write them.
-// Each shim must carry a comment saying why it is kept and until when — a
-// person checks that on the PR; anything outside this list that references
-// a sentinel is new code reaching back into the removed machinery.
+// Each shim must carry the historyFoldingShimMarker justification comment
+// saying why it is kept and until when — the guard below requires the
+// marker, and a person checks the full comment on the PR; anything outside
+// this list that references a sentinel is new code reaching back into the
+// removed machinery.
 var historyFoldingReadSideShims = map[string]bool{
 	// reviewHashAndHead cuts a review body at the history sentinel so the
 	// diff-hash and head markers are read from the current section only.
@@ -105,7 +113,13 @@ func TestHistoryFoldingMachineryRemovedFromProductionGo(t *testing.T) {
 					hits = append(hits, rel+" references "+tok)
 				}
 			}
-			if !historyFoldingReadSideShims[rel] {
+			if historyFoldingReadSideShims[rel] {
+				// The allowlist is an exemption with a stated reason:
+				// a shim without its justification marker fails closed.
+				if !strings.Contains(text, historyFoldingShimMarker) {
+					hits = append(hits, rel+" is allowlisted as a read-side shim but carries no '"+historyFoldingShimMarker+"' justification")
+				}
+			} else {
 				for _, tok := range sentinels {
 					if strings.Contains(text, tok) {
 						hits = append(hits, rel+" references "+tok)

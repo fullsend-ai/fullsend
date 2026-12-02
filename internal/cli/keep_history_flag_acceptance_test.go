@@ -183,3 +183,43 @@ func TestPostReviewCmd_FullsendDirHiddenNoOp(t *testing.T) {
 	err, _ := runKeepHistoryDoor(t, cmd, withFullsendDir(base)...)
 	require.NoError(t, err, "--fullsend-dir x must parse on the post-review door")
 }
+
+// TestPostCommentCmd_KeepHistoryDoesNotAffectPosting pins the behaviour
+// behind the hidden flag, not only its surface: the post-comment door run
+// in dry-run (its plan captured with captureStdout from repos_test.go,
+// the doors printing to os.Stdout through ui.New) must print the same
+// plan, return the same error and write the same stderr whether
+// --keep-history is passed or not, so a regression that makes the shim
+// affect the posted body or the run fails here.
+func TestPostCommentCmd_KeepHistoryDoesNotAffectPosting(t *testing.T) {
+	t.Setenv("FULLSEND_DIR", "")
+
+	bodyFile := filepath.Join(t.TempDir(), "body.md")
+	require.NoError(t, os.WriteFile(bodyFile, []byte("comment body"), 0o644))
+	base := []string{
+		"--repo", "owner/repo",
+		"--number", "1",
+		"--marker", "<!-- fullsend:test -->",
+		"--result", bodyFile,
+		"--token", "test-token",
+		"--dry-run",
+	}
+
+	run := func(args ...string) (string, string, error) {
+		cmd := newPostCommentCmd()
+		requireLegacyNoOpFlag(t, cmd, "keep-history")
+		var runErr error
+		var stderr string
+		out := captureStdout(t, func() {
+			runErr, stderr = runKeepHistoryDoor(t, cmd, args...)
+		})
+		return out, stderr, runErr
+	}
+
+	plainOut, plainStderr, plainErr := run(base...)
+	flagOut, flagStderr, flagErr := run(withKeepHistory(base)...)
+	require.NoError(t, plainErr)
+	require.NoError(t, flagErr)
+	assert.Equal(t, plainOut, flagOut, "--keep-history must not change what the post-comment door posts")
+	assert.Equal(t, plainStderr, flagStderr, "--keep-history must not change what the post-comment door reports")
+}
