@@ -332,6 +332,16 @@ pinning only `python3`.
 | pi | `FULLSEND_PI_HOOK_PYTHON` (the launch's `envDataPin` result, #8589); exported after `.env`, on the loader drop list | `FULLSEND_PI_HOOK_PATH` (the trusted `PATH`, #8589); same export discipline | Adapter blocks each hook (fail closed) when either variable is missing or not an absolute path; pi still starts |
 | OpenCode | Not wired; installs no sandbox tool hooks (unbound-force#515) | — | — |
 
+**Agent user that owns `/` (rule 8).** When the launch user owns `/` (typically root), no directory
+can be kept out of the agent's reach. With sandbox hooks on, `envDataTrustedPath` stops the shell
+before anything is pinned, with exit 90 and
+`fullsend: sandbox hooks need a non-root agent user; no PATH directory can be protected from the agent`.
+This covers every launch, the hook interpreter probe (Claude Code and Codex Bootstrap fail with that
+reason) and the runner's probes. With hooks off, the launch prints that it uses its `PATH` as is and
+goes on: the trusted `PATH` keeps every absolute directory entry, and the `readlink`, CLI and
+`python3` lookups take their first match. Only the runner decides whether hooks are on; the
+`FULLSEND_PATH_UNPROTECTED` marker is read-only and on the loader drop list.
+
 Gaps against the rules are tracked in
 [#8763](https://github.com/fullsend-ai/fullsend/issues/8763) and
 [#8764](https://github.com/fullsend-ai/fullsend/issues/8764).
