@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -173,6 +174,68 @@ func TestMatcher_MatchCollapseKey(t *testing.T) {
 	require.Contains(t, b, "absolute")
 	assert.Empty(t, a["absolute"], "a transition-reading trigger spelled with the absolute .event root never opts in")
 	assert.Empty(t, b["absolute"], "a transition-reading trigger spelled with the absolute .event root never opts in")
+}
+
+// readTriageFixture loads the repository's default triage trigger fixture,
+// the copy of the built-in triage harness trigger.
+func readTriageFixture(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "cli", "testdata", "triage-route", "triage-trigger.cel"))
+	require.NoError(t, err)
+	var lines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// The built-in triage trigger reads the transition and the actor, yet its
+// "opened" and ready-for-triage label-addition records request one
+// operation. Through the production Matcher and the default trigger
+// fixture, a new issue's synthetic "opened" event and the label change that
+// made it match share a collapse key (issue #9930), while a customized
+// trigger, and different issue state, do not.
+func TestMatcher_MatchCollapsesDefaultTriageTrigger(t *testing.T) {
+	trigger := readTriageFixture(t)
+	require.True(t, isDefaultTriageTrigger(trigger), "the in-code copy matches the default trigger fixture")
+
+	m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
+		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: trigger}},
+	}}
+
+	opened := jiraLabelAddedEvent(normevent.RoleWrite)
+	opened.Transition = normevent.Transition{Kind: normevent.TransitionOpened}
+	opened.State.Labels = []string{"ready-for-triage"}
+	labeled := jiraLabelAddedEvent(normevent.RoleWrite)
+	labeled.Transition.Label.Name = "ready-for-triage"
+	labeled.State.Labels = []string{"ready-for-triage"}
+	other := jiraLabelAddedEvent(normevent.RoleWrite)
+	other.Transition.Label.Name = "ready-for-triage"
+	other.State.Labels = []string{"ready-for-triage", "bug"}
+
+	key := func(ev *normevent.Event) string {
+		t.Helper()
+		records, err := m.Match(context.Background(), ev)
+		require.NoError(t, err)
+		require.Len(t, records, 1, "the default trigger selects the %s event", ev.Transition.Kind)
+		return records[0].CollapseKey
+	}
+	openedKey := key(opened)
+	require.NotEmpty(t, openedKey)
+	assert.Equal(t, openedKey, key(labeled), "opened and ready-for-triage events share a key")
+	assert.NotEqual(t, openedKey, key(other), "different issue state gets its own key")
+
+	custom := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
+		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: strings.Replace(trigger, `"ready-for-triage"`, `"needs-triage"`, 1)}},
+	}}
+	labeled.Transition.Label.Name = "needs-triage"
+	records, err := custom.Match(context.Background(), labeled)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Empty(t, records[0].CollapseKey, "a customized triage trigger never opts in")
 }
 
 // The opt-in decision reads the parsed CEL AST: only static event.state.*

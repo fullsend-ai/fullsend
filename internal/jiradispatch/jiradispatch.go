@@ -72,19 +72,44 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 	return records, nil
 }
 
+// defaultTriageTrigger is the built-in triage harness trigger
+// (fullsend-ai/agents harness/triage.yaml), with whitespace normalized.
+// It reads the transition and the actor, so [stateOnlyTrigger] cannot
+// vouch for it, yet every record it produces for an "opened" or
+// label-change event requests the same operation: it selects a human
+// "opened" event and the ready-for-triage label addition, the two events a
+// new issue created with that label produces in its first poll (issue
+// #9930), and the triage agent starts from the issue's state either way.
+// TestDefaultTriageTriggerMatchesFixture keeps this copy in step with the
+// repository's default-trigger fixture.
+const defaultTriageTrigger = `(event.entity.kind == "work_item" ` +
+	`&& event.transition.kind in ["opened", "edited"] ` +
+	`&& event.actor.kind == "human") ` +
+	`|| (event.entity.kind == "work_item" ` +
+	`&& event.transition.kind == "label_changed" ` +
+	`&& event.transition.label.name == "ready-for-triage" ` +
+	`&& event.transition.label.action == "added") ` +
+	`|| (event.entity.kind in ["work_item", "change_proposal"] ` +
+	`&& event.transition.kind == "comment_added" ` +
+	`&& has(event.transition.comment.command) ` +
+	`&& event.transition.comment.command == "/fs-triage" ` +
+	`&& event.actor.kind == "human")`
+
 // collapseKey is the opt-in identity the poller uses to collapse the
 // "opened" and label-change dispatches of one issue and agent in a cycle.
-// It returns a key only for a harness whose trigger reads the event
-// solely through static event.state.* selections (see [stateOnlyTrigger]):
-// such a trigger selects the harness from the issue's state alone, so the
-// synthetic "opened" event and the label change that made the issue match
-// both request the same operation. A trigger that reads the transition
-// (which label was added, or the transition kind), the actor, or any other
-// per-event field can select the harness for different reasons on
-// different events, so its records never collapse. The key also embeds
-// the issue's labels, so events seen with different state stay separate.
+// It returns a key only for a harness whose "opened" and label-change
+// records are known to request the same operation: a trigger that reads the
+// event solely through static event.state.* selections (see
+// [stateOnlyTrigger]) selects the harness from the issue's state alone, and
+// the built-in triage trigger (see [defaultTriageTrigger]) is recognized
+// explicitly because it reads the transition and actor yet selects one
+// operation. Any other trigger that reads the transition (which label was
+// added, or the transition kind), the actor, or another per-event field can
+// select the harness for different reasons on different events, so its
+// records never collapse. The key also embeds the issue's labels, so events
+// seen with different state stay separate.
 func collapseKey(trigger string, event *normevent.Event) string {
-	if !stateOnlyTrigger(trigger) {
+	if !stateOnlyTrigger(trigger) && !isDefaultTriageTrigger(trigger) {
 		return ""
 	}
 	labels := slices.Clone(event.State.Labels)
@@ -94,6 +119,12 @@ func collapseKey(trigger string, event *normevent.Event) string {
 		return ""
 	}
 	return "state:" + string(data)
+}
+
+// isDefaultTriageTrigger reports whether trigger is the built-in triage
+// trigger, ignoring whitespace. A customized trigger does not match.
+func isDefaultTriageTrigger(trigger string) bool {
+	return strings.Join(strings.Fields(trigger), " ") == defaultTriageTrigger
 }
 
 // stateOnlyTrigger reports whether every reference to the event root
