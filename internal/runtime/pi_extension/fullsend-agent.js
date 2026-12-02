@@ -666,7 +666,9 @@ function newStreamState() {
     // call or result, or an assistant message carrying a tool call or
     // thinking. A child with activity is never retried on another model.
     activity: false,
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    // reasoning is a breakdown of output (pi counts it inside output), so
+    // it is reported alongside and never added to output.
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: 0 },
   };
 }
 
@@ -709,6 +711,7 @@ export function consumeLine(state, line) {
       state.usage.output += Number(u.output) || 0;
       state.usage.cacheRead += Number(u.cacheRead) || 0;
       state.usage.cacheWrite += Number(u.cacheWrite) || 0;
+      state.usage.reasoning += Number(u.reasoning) || 0;
       state.usage.cost += Number(u.cost?.total) || 0;
       noteAssistant(state, msg);
     }
