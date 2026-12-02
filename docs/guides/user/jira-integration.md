@@ -1767,7 +1767,21 @@ issue: 250 is GitHub's limit of 256 jobs in a matrix less a small margin, and
 768 KB is three quarters of GitHub's 1 MB limit on a job's outputs. The size
 limit does not apply on GitLab, which starts each pipeline separately.
 
-**Per-cycle limit.** The poller reads the issues with new activity one by one, in the search's order, and stops when the cycle holds `tracker.jira.poll.max_dispatches_per_cycle` dispatch records (default 100, from 1 to 250). All of an issue's records go out in the same cycle: an issue whose records do not fit in the room left waits for the next cycle, and so do the issues behind it, because the poller does not skip ahead to a smaller one. An issue is always taken when the cycle holds no records yet, so an issue with more records than the limit is dispatched alone and the cycle exceeds the limit by that one issue. On GitHub the cycle also stops before the issue whose records would take the `matrix` output past 768 KB. An issue that waits keeps its `lastCheck`, so nothing is lost by waiting unless its request leaves the 24-hour window first. The run log says how many issues wait: `the cycle holds <N> dispatch records, at its limit of <M>; <K> active issue(s) wait for the next cycle`. The limit sets how fast a backlog drains: raise it if requests wait too long, and lower it to start fewer agent runs per cycle.
+**Per-cycle limit.** The poller reads the issues with new activity one by one,
+in the search's order, and stops when the cycle holds
+`tracker.jira.poll.max_dispatches_per_cycle` dispatch records (default 100, from
+1 to 250). All of an issue's records go out in the same cycle: an issue whose
+records do not fit in the room left waits for the next cycle, and so do the
+issues behind it, because the poller does not skip ahead to a smaller one. An
+issue is always taken when the cycle holds no records yet, so an issue with more
+records than the limit is dispatched alone and the cycle exceeds the limit by
+that one issue. On GitHub the cycle also stops before the issue whose records
+would take the `matrix` output past 768 KB. An issue that waits keeps its
+`lastCheck`, so nothing is lost by waiting unless its request leaves the 24-hour
+window first. The run log says how many issues wait:
+`the cycle holds <N> dispatch records, at its limit of <M>; <K> active issue(s) wait for the next cycle`.
+The limit sets how fast a backlog drains: raise it if requests wait too long,
+and lower it to start fewer agent runs per cycle.
 
 > **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old comments. Per-issue dispatch is capped, and so is the number of dispatch records in one cycle, to bound the blast radius. A rewind does not move an issue in the line, so an editor who keeps rewinding issues near the front can hold back the requests behind them. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that the authorization gate keys on the *comment's* Jira role, so who can edit issues (and comments) matters as much as who holds `write`.
 
