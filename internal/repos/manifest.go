@@ -228,6 +228,10 @@ type PlatformConfig struct {
 	MintURL     string `yaml:"mint_url,omitempty"`
 	MintMode    string `yaml:"mint_mode,omitempty"`
 	FullsendRef string `yaml:"fullsend_ref,omitempty"`
+	// FullsendRepo is the owner/repo slug hosting the reusable workflows
+	// non-vendored GitHub callers reference (default
+	// config.DefaultUpstreamRepo). GitHub-only; rejected under gitlab.
+	FullsendRepo string `yaml:"fullsend_repo,omitempty"`
 	// AppSet is the GitHub App set prefix (apps named "{app_set}-{role}")
 	// persisted as the FULLSEND_APP_SET repo variable. GitHub-only; the
 	// sentinel "none" resets a per-repo override back to the built-in
@@ -295,8 +299,11 @@ func (c ConfigBase) configSource() string {
 type RepoEntry struct {
 	Name        string `yaml:"name"`
 	FullsendRef string `yaml:"fullsend_ref,omitempty"`
-	MintURL     string `yaml:"mint_url,omitempty"`
-	MintMode    string `yaml:"mint_mode,omitempty"`
+	// FullsendRepo overrides github.fullsend_repo for this repository.
+	// GitHub-only; the sentinel "none" resets to the built-in default.
+	FullsendRepo string `yaml:"fullsend_repo,omitempty"`
+	MintURL      string `yaml:"mint_url,omitempty"`
+	MintMode     string `yaml:"mint_mode,omitempty"`
 	// AppSet overrides the GitHub App set prefix for this repository,
 	// persisted as the FULLSEND_APP_SET repo variable. GitHub-only; the
 	// sentinel "none" resets back to the built-in default.
@@ -403,6 +410,11 @@ type ResolvedConfig struct {
 	MintURLExplicit bool
 	MintMode        string
 	FullsendRef     string
+	// FullsendRepo is the owner/repo slug hosting the reusable workflows
+	// a non-vendored GitHub repository's callers reference, and the
+	// repository fullsend_ref resolves against (entry, then forge section,
+	// then config.DefaultUpstreamRepo). Empty for GitLab.
+	FullsendRepo string
 	// AppSet is the resolved GitHub App set prefix persisted as the
 	// FULLSEND_APP_SET repo variable. GitHub-only; empty for GitLab.
 	AppSet string
@@ -948,6 +960,11 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		if m.GitHub.FullsendRef != "" && !IsValidRef(m.GitHub.FullsendRef) {
 			return fmt.Errorf("github.fullsend_ref %q contains invalid characters; only alphanumeric, dot, underscore, and hyphen are allowed", m.GitHub.FullsendRef)
 		}
+		if m.GitHub.FullsendRepo != "" {
+			if err := ValidateFullsendRepo(m.GitHub.FullsendRepo); err != nil {
+				return fmt.Errorf("github.fullsend_repo: %w", err)
+			}
+		}
 		// app_set is well-formed except for the "none" sentinel, which
 		// resets a per-repo override back to the built-in default.
 		if m.GitHub.AppSet != "" && m.GitHub.AppSet != NoneSentinel {
@@ -972,6 +989,9 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		}
 		if m.GitLab.AppSet != "" {
 			return fmt.Errorf("gitlab.app_set is not supported; app_set is a GitHub-only field")
+		}
+		if m.GitLab.FullsendRepo != "" {
+			return fmt.Errorf("gitlab.fullsend_repo is not supported; fullsend_repo is a GitHub-only field")
 		}
 
 		if len(m.GitLab.Repos) > 0 && m.GitLab.URL == "" {
@@ -1063,6 +1083,9 @@ func (m *Manifest) validatePlatformRepos(forgeName string, platform *PlatformCon
 			if entry.AppSet != "" {
 				return fmt.Errorf("%s.repos[%d]: app_set is only supported for GitHub repos", forgeName, i)
 			}
+			if entry.FullsendRepo != "" {
+				return fmt.Errorf("%s.repos[%d]: fullsend_repo is only supported for GitHub repos", forgeName, i)
+			}
 		}
 		if entry.AllowInsecurePipelineVariables {
 			if forgeName != ForgeGitLab {
@@ -1115,6 +1138,13 @@ func (m *Manifest) validatePlatformRepos(forgeName string, platform *PlatformCon
 		// Validate per-repo fullsend_ref override.
 		if entry.FullsendRef != "" && entry.FullsendRef != NoneSentinel && !IsValidRef(entry.FullsendRef) {
 			return fmt.Errorf("%s.repos[%d]: per-repo fullsend_ref %q contains invalid characters; only alphanumeric, dot, underscore, and hyphen are allowed", forgeName, i, entry.FullsendRef)
+		}
+		// Validate per-repo fullsend_repo override (GitHub). The "none"
+		// sentinel resets to the built-in default.
+		if entry.FullsendRepo != "" && entry.FullsendRepo != NoneSentinel {
+			if err := ValidateFullsendRepo(entry.FullsendRepo); err != nil {
+				return fmt.Errorf("%s.repos[%d]: per-repo fullsend_repo: %w", forgeName, i, err)
+			}
 		}
 
 		if _, err := m.validateConfigSource(fmt.Sprintf("%s.repos[%d].config_base.source", forgeName, i), entry.ConfigBase.Source); err != nil {
@@ -1459,6 +1489,12 @@ func (m *Manifest) resolveWithEntry(owner, repo, forgeName string, platform *Pla
 		cfg.MintURL = resolveField(entry.MintURL, platform.MintURL, mintURLDefault)
 		cfg.MintURLExplicit = cfg.MintURL != "" && (entry.MintURL != "" || platform.MintURL != "")
 		cfg.FullsendRef = resolveField(entry.FullsendRef, platform.FullsendRef, "")
+		// FullsendRepo: per-repo override, then the forge section, then the
+		// canonical repository. "none" resets to the canonical repository.
+		cfg.FullsendRepo = resolveField(entry.FullsendRepo, platform.FullsendRepo, config.DefaultUpstreamRepo)
+		if cfg.FullsendRepo == "" {
+			cfg.FullsendRepo = config.DefaultUpstreamRepo
+		}
 		// AppSet: per-repo override, then manifest default, then the
 		// built-in default. The "none" sentinel resolves to empty, which
 		// we then map back to the built-in default (a reset, not a disable).
