@@ -128,9 +128,11 @@ func TestMatcher_MatchPerHarnessRoleThreshold(t *testing.T) {
 func TestMatcher_MatchCollapseKey(t *testing.T) {
 	stateTrigger := `"ready-to-code" in event.state.labels`
 	transitionTrigger := `event.transition.kind == "label_changed" && event.transition.label.name in ["ready-to-code", "ready-for-review"]`
+	absoluteTrigger := `.event.transition.kind == "label_changed" && .event.transition.label.name in ["ready-to-code", "ready-for-review"]`
 	m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
 		{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: stateTrigger}},
 		{Name: "review", Harness: &harness.Harness{Role: "review", Trigger: transitionTrigger}},
+		{Name: "absolute", Harness: &harness.Harness{Role: "triage", Trigger: absoluteTrigger}},
 	}}
 
 	labelEvent := func(name string, labels ...string) *normevent.Event {
@@ -166,6 +168,11 @@ func TestMatcher_MatchCollapseKey(t *testing.T) {
 	require.Contains(t, b, "review")
 	assert.Empty(t, a["review"], "a transition-reading trigger never opts in")
 	assert.Empty(t, b["review"], "a transition-reading trigger never opts in")
+
+	require.Contains(t, a, "absolute")
+	require.Contains(t, b, "absolute")
+	assert.Empty(t, a["absolute"], "a transition-reading trigger spelled with the absolute .event root never opts in")
+	assert.Empty(t, b["absolute"], "a transition-reading trigger spelled with the absolute .event root never opts in")
 }
 
 // The opt-in decision reads the parsed CEL AST: only static event.state.*
@@ -187,6 +194,9 @@ func TestStateOnlyTrigger(t *testing.T) {
 		{name: "computed state access", trigger: `event["state"].labels.size() > 0`},
 		{name: "actor access", trigger: `event.actor.role == "write" && "x" in event.state.labels`},
 		{name: "source access", trigger: `event.source.kind == "jira"`},
+		{name: "absolute root transition access", trigger: `.event.transition.kind == "label_changed" && .event.transition.label.name in ["label-a", "label-b"]`},
+		{name: "absolute root actor access", trigger: `.event.actor.role == "write" && "x" in .event.state.labels`},
+		{name: "absolute root state labels", trigger: `"ready-to-code" in .event.state.labels`, want: true},
 		{name: "bare event reference", trigger: `has(event.state) && event != null`},
 		{name: "shadowed event variable", trigger: `["a"].exists(event, event == "a")`},
 		{name: "does not parse", trigger: `event.state.labels in [`},

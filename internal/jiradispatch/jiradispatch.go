@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/google/cel-go/common/ast"
 
@@ -119,7 +120,9 @@ func stateOnlyTrigger(trigger string) bool {
 		}
 	}
 	for _, id := range ast.MatchDescendants(root, ast.KindMatcher(ast.IdentKind)) {
-		if id.AsIdent() != eventVar {
+		// CEL's absolute root spelling (.event) parses to the identifier
+		// ".event"; it names the same root variable as event.
+		if strings.TrimPrefix(id.AsIdent(), ".") != eventVar {
 			continue
 		}
 		parent, ok := id.Parent()
