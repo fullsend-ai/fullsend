@@ -42,6 +42,16 @@ type DispatchRecord struct {
 	TriggerSource string          `json:"trigger_source,omitempty"`
 	StatusRepo    string          `json:"status_repo"`
 	StatusNumber  string          `json:"status_number"`
+
+	// CollapseKey is an opt-in identity supplied by the matching layer. A
+	// matcher sets it only when it can vouch that this record's dispatch
+	// depends on the issue's state alone, not on which event produced it.
+	// Records of one issue, agent and cycle that come from "opened" or
+	// label-change events and share a non-empty CollapseKey are one
+	// operation: the poller dispatches the first and drops the rest. An
+	// empty key (the default) never collapses. It is not part of the
+	// dispatch output.
+	CollapseKey string `json:"-"`
 }
 
 // maxEventsPerIssue bounds how many routable events one issue can dispatch
@@ -647,6 +657,13 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID str
 	// A cycle in which every event fails validation fails the whole
 	// cycle in Run instead, holding the checkpoints so those events
 	// are retried.
+	//
+	// Records from "opened" and label-change events collapse per issue
+	// per cycle (see dispatchKey), but only when the matcher opted in by
+	// setting DispatchRecord.CollapseKey: e.g. the synthetic "opened"
+	// event of a new issue and the label change that made it match yield
+	// one dispatch, not one pipeline each.
+	dispatched := make(map[string]bool)
 	for _, event := range events {
 		ne := p.toNormalizedEvent(event)
 		p.eventsSeen++
@@ -691,11 +708,43 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID str
 			if len(records) == 0 && looksLikeRequest(&ne) {
 				p.unmatched = append(p.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
-			p.dispatches = append(p.dispatches, records...)
+			for _, record := range records {
+				key, collapsible := dispatchKey(record, event)
+				if collapsible && dispatched[key] {
+					log.Printf("collapsing duplicate %s dispatch for %s from %s event %s: the matcher reports the same state-driven operation as already dispatched for this issue this cycle", record.Agent, event.IssueKey, event.Type, event.Key())
+					continue
+				}
+				if collapsible {
+					dispatched[key] = true
+				}
+				p.dispatches = append(p.dispatches, record)
+			}
 		}
 	}
 
 	return checkpoint, nil
+}
+
+// dispatchKey returns the key under which record, produced by event,
+// collapses with the other records of the same issue in one cycle, and
+// whether it collapses at all. Only records from "opened" and label-change
+// events whose matcher set a CollapseKey collapse: the matching layer
+// alone knows whether two events select the same operation, since the
+// event payload reaches the agent's harness and event-dependent behavior
+// can make two label transitions for one agent differ. Every other record
+// keeps its own dispatch: a comment is an explicit request with its own
+// author and, for a /fs-* command, its own instruction, and a status
+// transition (closed, reopened) or edit is a distinct lifecycle change an
+// agent may treat differently.
+func dispatchKey(record DispatchRecord, event JiraEvent) (string, bool) {
+	if record.CollapseKey == "" {
+		return "", false
+	}
+	switch event.Type {
+	case "opened", "label_changed":
+		return record.Agent + "\x00" + record.CollapseKey, true
+	}
+	return "", false
 }
 
 // deduplicate removes duplicate events based on their Key().
