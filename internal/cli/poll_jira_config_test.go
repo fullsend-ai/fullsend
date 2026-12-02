@@ -365,7 +365,7 @@ agents:
     entities:
       source: [sa, sb]
 `
-	explicitConnection := `connections:
+	namedConnection := `connections:
   ja:
     kind: jira
     base_url: https://example.atlassian.net
@@ -379,15 +379,15 @@ agents:
     entities:
       source: [sa]
 `
-	differingBindings := explicitConnection + `  - name: code
+	differingBindings := namedConnection + `  - name: code
     entities:
       source: []
 `
 	for name, tc := range map[string]struct{ body, wantErr string }{
-		"unknown binding":     {"agents:\n  - name: triage\n    entities:\n      source: [missing]\n", "invalid entity-source configuration"},
-		"two connections":     {twoConnections, "one Jira connection per cycle"},
-		"explicit connection": {explicitConnection, "no separately provisioned credential binding"},
-		"differing bindings":  {differingBindings, "does not yet apply per-agent source bindings"},
+		"unknown binding":    {"agents:\n  - name: triage\n    entities:\n      source: [missing]\n", "invalid entity-source configuration"},
+		"two connections":    {twoConnections, "one Jira connection per cycle"},
+		"named connection":   {namedConnection, `entity source "sa" uses Jira connection "ja"`},
+		"differing bindings": {differingBindings, "does not yet apply per-agent source bindings"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
@@ -395,4 +395,138 @@ agents:
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
+
+// explicitDefaultJiraConnection is the canonical equivalent of a
+// tracker.jira block with polling enabled: connections.jira and a Jira
+// entity source bound in an enabled agent's source slot.
+func explicitDefaultJiraConnection(baseURL, apiURL string) string {
+	body := "connections:\n  jira:\n    kind: jira\n    base_url: " + baseURL + "\n"
+	if apiURL != "" {
+		body += "    api_url: " + apiURL + "\n"
+	}
+	return body + `entity_sources:
+  jira:
+    projects: [PROJ]
+    query: 'labels = "fullsend" ORDER BY updated DESC'
+agents:
+  - name: triage
+    entities:
+      source: [jira]
+`
+}
+
+func TestLoadJiraPollSettings_ExplicitDefaultConnection(t *testing.T) {
+	// An explicit connections.jira is the default Jira connection, so it
+	// polls with the same settings as the equivalent tracker.jira block.
+	legacy, err := loadJiraPollSettings(writeJiraPollConfig(t, `tracker:
+  jira:
+    base_url: https://example.atlassian.net
+    api_url: https://gateway.example.com
+    project: PROJ
+    poll:
+      enabled: true
+      query: 'labels = "fullsend" ORDER BY updated DESC'
+`), "", "", "")
+	require.NoError(t, err)
+
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t,
+		explicitDefaultJiraConnection("https://example.atlassian.net", "https://gateway.example.com")), "", "", "")
+	require.NoError(t, err)
+	assert.Equal(t, legacy, got)
+	assert.True(t, got.enabled)
+	assert.Equal(t, []string{"jira"}, got.sources)
+}
+
+func TestLoadJiraPollSettings_ExplicitDefaultConnectionRejectsUnsafeEndpoints(t *testing.T) {
+	// The explicit default connection's endpoints are checked before any
+	// credential is read, and the error never repeats the raw URL.
+	for name, tc := range map[string]struct{ baseURL, apiURL string }{
+		"plain http base_url":  {"http://example.atlassian.net", ""},
+		"embedded credentials": {"https://example.atlassian.net", "https://user:pass@gateway.example.com"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadJiraPollSettings(writeJiraPollConfig(t,
+				explicitDefaultJiraConnection(tc.baseURL, tc.apiURL)), "", "", "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "connections.jira")
+			assert.NotContains(t, err.Error(), "pass@")
+		})
+	}
+}
+
+func TestLoadJiraPollSettings_ExplicitDefaultConnectionVerifiesTenant(t *testing.T) {
+	// The default credentials reach only the gateway path of the tenant
+	// that the explicit connection's own site reports; when that lookup
+	// fails, no credential is sent anywhere.
+	const cloudID = "11111111-2222-3333-4444-555555555555"
+	newServer := func(t *testing.T, tenantStatus int, gotAuth *[]string) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if auth := r.Header.Get("Authorization"); auth != "" {
+				*gotAuth = append(*gotAuth, r.URL.Path+" "+auth)
+			}
+			switch r.URL.Path {
+			case "/site/_edge/tenant_info":
+				w.WriteHeader(tenantStatus)
+				_, _ = w.Write([]byte(`{"cloudId":"` + cloudID + `"}`))
+			case "/gw/ex/jira/" + cloudID + "/rest/api/3/myself":
+				_, _ = w.Write([]byte(`{"accountId":"acct-1","active":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	env := func(k string) string {
+		return map[string]string{"FULLSEND_JIRA_TOKEN": "scoped-token"}[k]
+	}
+	settingsFor := func(t *testing.T, srv *httptest.Server) jiraPollSettings {
+		t.Helper()
+		settings, err := loadJiraPollSettings(writeJiraPollConfig(t,
+			explicitDefaultJiraConnection(srv.URL+"/site", srv.URL+"/gw")), "", "", "")
+		require.NoError(t, err)
+		return settings
+	}
+
+	t.Run("tenant resolved", func(t *testing.T) {
+		var gotAuth []string
+		srv := newServer(t, http.StatusOK, &gotAuth)
+		c, err := buildJiraClient(settingsFor(t, srv), env, jira.WithHTTPClient(srv.Client()))
+		require.NoError(t, err)
+		_, err = c.GetMyself(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"/gw/ex/jira/" + cloudID + "/rest/api/3/myself Bearer scoped-token"}, gotAuth)
+	})
+
+	t.Run("tenant lookup fails closed", func(t *testing.T) {
+		var gotAuth []string
+		srv := newServer(t, http.StatusNotFound, &gotAuth)
+		c, err := buildJiraClient(settingsFor(t, srv), env, jira.WithHTTPClient(srv.Client()))
+		require.NoError(t, err)
+		_, err = c.GetMyself(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "discover cloud ID")
+		assert.Empty(t, gotAuth, "no credential is sent before the tenant is verified")
+	})
+}
+
+func TestCheckJiraPollScope_ChecksEndpointsAtPointOfUse(t *testing.T) {
+	// Config loading rejects unsafe URLs first, so a scope that reaches the
+	// poller with one is built by hand: the poller still refuses it before
+	// any credential is read.
+	scope := &config.JiraDiscoveryScope{
+		Connection: config.ResolvedConnection{
+			Name:    config.ConnectionKindJira,
+			Kind:    config.ConnectionKindJira,
+			BaseURL: "http://example.atlassian.net",
+		},
+	}
+	err := checkJiraPollScope(&config.EntityConfig{}, scope)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "https")
+
+	scope.Connection.BaseURL = "https://example.atlassian.net"
+	require.NoError(t, checkJiraPollScope(&config.EntityConfig{}, scope))
 }

@@ -107,9 +107,10 @@ func AgentAppConfig(org, role, appSet string) AppConfig {
 		base.Description = fmt.Sprintf("Fullsend review agent for %s", org)
 		base.Permissions = AppPermissions{
 			PullRequests: "write",
-			Contents:     "read",
-			Checks:       "read",
-			Issues:       "write",
+			// write is required to resolve review threads (#9992).
+			Contents: "write",
+			Checks:   "read",
+			Issues:   "write",
 		}
 		base.Events = []string{"pull_request"}
 
