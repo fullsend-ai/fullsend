@@ -43,8 +43,14 @@ _validate_resolved_mint_url() {
 
   local scheme rest authority host
   local invalid_url="::error::mint_url must be a valid HTTPS URL, or HTTP on localhost/127.0.0.1"
+  # Reject characters and ports that net/url.Parse rejects before checking
+  # the scheme. Keep this gate aligned with internal/urlutil.TestIsMintURL.
+  if [[ "${url}" == *[[:cntrl:]]* ]]; then
+    echo "${invalid_url}" >&2
+    return 1
+  fi
   if [[ "${url}" =~ ^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$ ]]; then
-    scheme="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+    scheme="${BASH_REMATCH[1]}"
     rest="${BASH_REMATCH[2]}"
   else
     echo "${invalid_url}" >&2
@@ -57,6 +63,12 @@ _validate_resolved_mint_url() {
   fi
   if [[ "${authority}" == *@* ]]; then
     echo "::error::mint_url must not contain userinfo" >&2
+    return 1
+  fi
+  if [[ "${authority}" == *[[:space:]]* ||
+        ( "${authority}" != \[* && ! "${authority}" =~ ^[^:]+(:[0-9]*)?$ ) ||
+        ( "${authority}" == \[* && ! "${authority}" =~ ^\[[^][]+\](:[0-9]*)?$ ) ]]; then
+    echo "${invalid_url}" >&2
     return 1
   fi
   if [[ "${scheme}" == "https" ]]; then

@@ -1267,18 +1267,22 @@ func TestReusableDispatchJobsReceiveMintOIDC(t *testing.T) {
 		"the workflow must not copy the OIDC request token into logs or matrix data")
 }
 
-// TestReusableDispatchStageJobsResolvedMintURL ensures inline stage jobs use the
-// route-resolved mint URL, not the workflow-call input snapshot (#8672).
+// TestReusableDispatchStageJobsResolvedMintURL ensures inline stage jobs use
+// resolved mint URLs. Review must resolve locally: its route skip-note token
+// masks the URL, which GitHub then omits from route's job outputs (#8672).
 func TestReusableDispatchStageJobsResolvedMintURL(t *testing.T) {
 	type workflowStep struct {
-		Name string            `yaml:"name"`
-		If   string            `yaml:"if"`
-		Uses string            `yaml:"uses"`
-		With map[string]string `yaml:"with"`
-		Env  map[string]string `yaml:"env"`
+		Name            string            `yaml:"name"`
+		ID              string            `yaml:"id"`
+		If              string            `yaml:"if"`
+		Uses            string            `yaml:"uses"`
+		With            map[string]string `yaml:"with"`
+		Env             map[string]string `yaml:"env"`
+		ContinueOnError bool              `yaml:"continue-on-error"`
 	}
 	type workflowJob struct {
-		Steps []workflowStep `yaml:"steps"`
+		Outputs map[string]string `yaml:"outputs"`
+		Steps   []workflowStep    `yaml:"steps"`
 	}
 	var workflow struct {
 		Jobs map[string]workflowJob `yaml:"jobs"`
@@ -1293,6 +1297,7 @@ func TestReusableDispatchStageJobsResolvedMintURL(t *testing.T) {
 	require.True(t, ok, "route job must exist")
 	resolverIndex := -1
 	var routeMintTokens int
+	var sawSkipPublish bool
 	for i, step := range route.Steps {
 		if step.Name == "Resolve effective mint URL" {
 			resolverIndex = i
@@ -1300,17 +1305,25 @@ func TestReusableDispatchStageJobsResolvedMintURL(t *testing.T) {
 		if step.Uses == "./.defaults/.github/actions/mint-token" ||
 			step.Uses == "./.fullsend/.defaults/.github/actions/mint-token" {
 			routeMintTokens++
+			assert.True(t, step.ContinueOnError, "skip-note token failure must fall back to review")
 			require.GreaterOrEqual(t, resolverIndex, 0, "route must resolve before minting %q", step.Name)
 			assert.Less(t, resolverIndex, i, "route must resolve before minting %q", step.Name)
 			assert.Equal(t, wantLocal, step.With["mint_url"], "route mint-token %q must use resolved URL", step.Name)
 			assert.Contains(t, step.If, "steps.resolve-mint.outcome == 'success'",
 				"route mint-token %q must not run when resolution fails", step.Name)
 		}
+		if step.ID == "review-skip-publish" {
+			sawSkipPublish = true
+			assert.True(t, step.ContinueOnError, "skip-note publication failure must fall back to review")
+		}
 	}
 	assert.Equal(t, 2, routeMintTokens, "route must check both review skip-note mint paths")
+	assert.True(t, sawSkipPublish, "route must attempt skip-note publication")
+	assert.Contains(t, route.Outputs["stage"], "steps.review-skip-publish.outputs.skipped != 'true'",
+		"review must run when skip-note minting or publication fails")
 
 	wantRoute := "${{ needs.route.outputs.mint_url }}"
-	for _, jobName := range []string{"triage", "code", "review", "fix", "retro", "prioritize"} {
+	for _, jobName := range []string{"triage", "code", "fix", "retro", "prioritize"} {
 		t.Run(jobName, func(t *testing.T) {
 			job, ok := workflow.Jobs[jobName]
 			require.True(t, ok, "job %q must exist", jobName)
@@ -1343,6 +1356,32 @@ func TestReusableDispatchStageJobsResolvedMintURL(t *testing.T) {
 			assert.True(t, sawFailureReporter, "job %q must include its launch-failure reporter", jobName)
 		})
 	}
+
+	review, ok := workflow.Jobs["review"]
+	require.True(t, ok, "review job must exist")
+	resolvedAt := -1
+	var reviewMint, reviewAgent bool
+	for i, step := range review.Steps {
+		if step.ID == "resolve-mint" {
+			resolvedAt = i
+			assert.Equal(t, "${{ inputs.mint_url }}", step.Env["FALLBACK_MINT_URL"])
+		}
+		if step.Uses == "./.defaults/.github/actions/mint-token" {
+			reviewMint = true
+			assert.GreaterOrEqual(t, resolvedAt, 0, "review must resolve before mint-token")
+			assert.Less(t, resolvedAt, i)
+			assert.Equal(t, wantLocal, step.With["mint_url"],
+				"review must not use a route output masked by skip-note minting")
+		}
+		if step.Uses == "./.defaults/" {
+			reviewAgent = true
+			assert.GreaterOrEqual(t, resolvedAt, 0, "review must resolve before agent")
+			assert.Less(t, resolvedAt, i)
+			assert.Equal(t, wantLocal, step.With["mint-url"])
+		}
+	}
+	assert.True(t, reviewMint, "review must mint an app token")
+	assert.True(t, reviewAgent, "review must run the agent composite")
 
 	harnessRun, ok := workflow.Jobs["harness-run"]
 	require.True(t, ok, "harness-run job must exist")
@@ -1407,8 +1446,10 @@ func TestReusableDispatchStageJobsResolvedMintURL(t *testing.T) {
 // job.workflow_repository (#9104).
 func TestReusableDispatchMintResolverFetchesFromWorkflow(t *testing.T) {
 	type workflowStep struct {
-		Name string `yaml:"name"`
-		If   string `yaml:"if"`
+		Name string            `yaml:"name"`
+		If   string            `yaml:"if"`
+		Env  map[string]string `yaml:"env"`
+		Uses string            `yaml:"uses"`
 	}
 	type workflowJob struct {
 		Steps []workflowStep `yaml:"steps"`
@@ -1432,7 +1473,7 @@ func TestReusableDispatchMintResolverFetchesFromWorkflow(t *testing.T) {
 		return -1
 	}
 
-	for _, jobName := range []string{"route", "harness-dispatch", "harness-run"} {
+	for _, jobName := range []string{"route", "review", "harness-dispatch", "harness-run"} {
 		t.Run(jobName, func(t *testing.T) {
 			job, ok := workflow.Jobs[jobName]
 			require.True(t, ok, "job %q must exist", jobName)
@@ -1451,6 +1492,8 @@ func TestReusableDispatchMintResolverFetchesFromWorkflow(t *testing.T) {
 			assert.Contains(t, names, "Checkout workflow mint URL resolver")
 			assert.Contains(t, names, "Resolve effective mint URL")
 			assert.Contains(t, checkoutStep.If, "mint-resolver-script.outputs.fetched")
+			assert.Equal(t, "${{ inputs.mint_url }}", resolveStep.Env["FALLBACK_MINT_URL"],
+				"job %q must pass the variable snapshot to the resolver", jobName)
 			switch jobName {
 			case "route":
 				assert.Less(t, stepIndex(names, "Check kill switch"),
@@ -1470,6 +1513,16 @@ func TestReusableDispatchMintResolverFetchesFromWorkflow(t *testing.T) {
 				assert.Less(t, stepIndex(names, "Checkout upstream defaults"),
 					stepIndex(names, "Resolve effective mint URL"),
 					"harness-run must resolve mint URL only after upstream defaults are available")
+			}
+			if jobName == "review" || jobName == "harness-run" || jobName == "harness-dispatch" {
+				resolveIndex := stepIndex(names, "Resolve effective mint URL")
+				for i, step := range job.Steps {
+					if step.Uses == "./.defaults/.github/actions/mint-token" ||
+						step.Uses == "./.defaults/" ||
+						step.Name == "Run fullsend dispatch" {
+						assert.Less(t, resolveIndex, i, "job %q must resolve before %q", jobName, step.Name)
+					}
+				}
 			}
 		})
 	}
@@ -1495,6 +1548,10 @@ func TestReusableDispatchMintResolverFetchesFromWorkflow(t *testing.T) {
 		names := make([]string, 0, len(job.Steps))
 		for _, step := range job.Steps {
 			names = append(names, step.Name)
+			if step.Name == "Resolve effective mint URL" {
+				assert.Equal(t, "${{ inputs.mint_url }}", step.Env["FALLBACK_MINT_URL"],
+					"reusable-prioritize job %q must pass the variable snapshot", jobName)
+			}
 		}
 		assert.Less(t, stepIndex(names, "Checkout upstream defaults"),
 			stepIndex(names, "Resolve effective mint URL"),
@@ -1502,6 +1559,12 @@ func TestReusableDispatchMintResolverFetchesFromWorkflow(t *testing.T) {
 		assert.Less(t, stepIndex(names, "Resolve effective mint URL"),
 			stepIndex(names, "Validate enrollment and extract repository metadata"),
 			"reusable-prioritize job %q must resolve mint URL before composite actions", jobName)
+		resolveIndex := stepIndex(names, "Resolve effective mint URL")
+		for i, step := range job.Steps {
+			if step.Uses == "./.defaults/.github/actions/mint-token" || step.Uses == "./.defaults/" {
+				assert.Less(t, resolveIndex, i, "reusable-prioritize job %q must resolve before %q", jobName, step.Name)
+			}
+		}
 	}
 
 	w := string(content)

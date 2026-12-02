@@ -155,6 +155,15 @@ printf 'version: "1"\nmint_url: https://base.example\n' >.fullsend/config.base.y
 assert_eq "null overlay uses base" "https://base.example" "$(run_resolve "https://fallback.example")"
 
 setup_repo
+printf 'version: "1"\nmint_url: ""\n' >.fullsend/config.yaml
+printf 'version: "1"\nmint_url: https://base.example\n' >.fullsend/config.base.yaml
+assert_eq "empty overlay uses base" "https://base.example" "$(run_resolve "https://fallback.example")"
+
+setup_repo
+printf 'version: "1"\nmint_url: ""\n' >.fullsend/config.base.yaml
+assert_eq "empty base uses fallback" "https://fallback.example" "$(run_resolve "https://fallback.example")"
+
+setup_repo
 printf 'version: "1"\nmint_url: null\n' >.fullsend/config.yaml
 assert_eq "null overlay uses fallback" "https://fallback.example" "$(run_resolve "https://fallback.example")"
 
@@ -179,7 +188,7 @@ assert_eq "at-sign in path is not userinfo" "https://mint.example/a@b" "$(run_re
 
 setup_repo
 printf 'version: "1"\nmint_url: HTTPS://mint.example\n' >.fullsend/config.yaml
-assert_eq "uppercase scheme" "HTTPS://mint.example" "$(run_resolve "")"
+run_resolve_expect_fail "" "reject uppercase scheme (Go parity)" "::error::mint_url must be a valid HTTPS URL"
 
 setup_repo
 assert_eq "localhost http fallback" "http://localhost:8080" "$(run_resolve "http://localhost:8080")"
@@ -200,6 +209,33 @@ run_resolve_expect_fail "http://evil.example" "reject non-loopback http fallback
 
 setup_repo
 run_resolve_expect_fail "https://u:p@host" "reject userinfo fallback" "::error::mint_url must not contain userinfo" "u:p"
+
+setup_repo
+run_resolve_expect_fail "http://user@127.0.0.1" "Go rejects loopback userinfo" "::error::mint_url must not contain userinfo" "user@"
+
+# Mirror the URL cases in internal/urlutil.TestIsMintURL. The resolver
+# deliberately permits an empty value: mint-token reports that separately.
+for valid_url in \
+  "https://mint.example.com" \
+  "https://mint.example.com/v1/token" \
+  "http://127.0.0.1:18502" \
+  "http://localhost"; do
+  setup_repo
+  assert_eq "Go accepts ${valid_url}" "${valid_url}" "$(run_resolve "${valid_url}")"
+done
+
+for invalid_url in \
+  "http://10.0.0.1" \
+  "http://example.com" \
+  "https://" \
+  "http:///path" \
+  "ftp://127.0.0.1" \
+  "https://mint.example " \
+  "https://host:abc" \
+  $'https://mint.example\t/path'; do
+  setup_repo
+  run_resolve_expect_fail "${invalid_url}" "Go rejects ${invalid_url}" "::error::mint_url must be a valid HTTPS URL"
+done
 
 setup_repo
 run_resolve_expect_fail $'https://mint.example\nsmuggled' "reject LF in fallback" "::error::mint_url must not contain CR or LF"

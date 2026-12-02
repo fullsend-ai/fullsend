@@ -49,9 +49,9 @@ If `.fullsend/config.yaml` or `config.base.yaml` declares `mint_url`,
 dispatch uses that endpoint instead of `FULLSEND_MINT_URL`. To retarget a
 repo, change or remove the config field (removing it restores the variable
 fallback). When config declares a value that differs from the workflow
-`FULLSEND_MINT_URL` snapshot (including when that variable is unset),
-dispatch follows config and emits a workflow notice that config overrides
-the variable (no URL or host in the notice).
+`FULLSEND_MINT_URL` snapshot, dispatch follows config. The same applies
+when the variable is unset. Dispatch emits a workflow notice that config
+overrides the variable. The notice omits the URL and host.
 
 Dispatch validates the resolved URL on every run. Both config and the
 variable fallback accept HTTPS or HTTP on `localhost` or `127.0.0.1`,
