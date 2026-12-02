@@ -1726,7 +1726,20 @@ The poller uses Jira entity properties for checkpoint tracking. It keeps no per-
 
 These properties are namespaced per target repo, so multiple repos can poll the same Jira project without interference. GitLab targets use a separate `fullsend.poll.gitlab.*` namespace that also includes the GitLab instance (see [GitLab runtime](#gitlab-runtime)). The properties are visible in Jira's issue properties API but do not appear in the issue UI.
 
-**Time limits.** A cycle stops reading from Jira five minutes after it starts: the authentication check, the search, the activity filter and the selected issues all count. Reading one issue stops after two minutes. An issue that takes longer is skipped with `WARNING: reading <KEY> took longer than 2m0s; ...`: none of its records are dispatched and its `lastCheck` stays where it was, so it is tried again next cycle. When the five minutes run out, the poller dispatches what it finished, commits those checkpoints and exits normally; the issue it was reading and any it had not reached wait for the next cycle, and the run log names them or says how many. Dispatching and committing are not counted against the five minutes. Running into the five minutes is not a failure by itself, so a cycle whose search used them up reads no issue and still exits normally, with a WARNING. A cycle in which every issue it read failed or took longer than two minutes does fail, so a poller blocked by slow issues shows as a failed run. The limits are not configurable.
+**Time limits.** A cycle stops reading from Jira five minutes after it starts:
+the authentication check, the search, the activity filter and the selected
+issues all count. Reading one issue stops after two minutes. An issue that takes
+longer is skipped with `WARNING: reading <KEY> took longer than 2m0s; ...`: none
+of its records are dispatched and its `lastCheck` stays where it was, so it is
+tried again next cycle. When the five minutes run out, the poller dispatches
+what it finished, commits those checkpoints and exits normally; the issue it was
+reading and any it had not reached wait for the next cycle, and the run log
+names them or says how many. Dispatching and committing are not counted against
+the five minutes. Running into the five minutes is not a failure by itself, so a
+cycle whose search used them up reads no issue and still exits normally, with a
+WARNING. A cycle in which every issue it read failed or took longer than two
+minutes does fail, so a poller blocked by slow issues shows as a failed run. The
+limits are not configurable.
 
 > **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old comments. Per-issue dispatch is capped to bound the blast radius. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that the authorization gate keys on the *comment's* Jira role, so who can edit issues (and comments) matters as much as who holds `write`.
 
@@ -1766,7 +1779,14 @@ Two more scaling limits:
 
 - **Issues beyond the top M candidates can be starved.** Each cycle's JQL search returns at most M (default 50) candidates, ordered by `updated DESC`. If a project has more than M issues with in-scope activity at once, whichever issues aren't in that top-M window this cycle are simply never selected — there's no rotation across cycles to eventually reach them. Issues with nothing new still take rows of the top M, because the activity filter runs on the rows the search returned. This is expected to self-resolve for most projects (an issue with new activity moves toward the front of `updated DESC` on its own), but a project that consistently has more than M simultaneously-active issues will have some starved indefinitely. Narrow the default `--jql` (e.g. scope to a label or a subset of issue types) if this applies to you.
 - **Comments are re-listed in full, oldest-first, every cycle.** The Jira REST API has no way to filter comments server-side by date, so `ListComments` always paginates from the start of an issue's comment history; the poller then filters client-side by timestamp. For issues with very long comment histories, this means re-fetching (and re-decoding) old comments every cycle just to discard them. Listings are capped at 10,000 entries per issue; an issue beyond that cap has its newest activity invisible to the poller (a WARNING is logged when the cap is hit). Each API response is bounded to 10MB, but the accumulated per-issue comment history is bounded only by the page cap — a per-issue byte budget is a tracked follow-up; against real Jira Cloud (which caps individual comments) the realistic worst case is tens of MB per issue.
-- **Sustained Jira errors slow a cycle down.** Each Jira call retries up to 5 times with exponential backoff, honoring `Retry-After` (capped at 5 minutes). While the poller is reading, those waits count against the time limits above, so retries cannot hold one issue for more than two minutes or the reading for more than five. Committing checkpoints is not limited and can still run long under a sustained 429 or outage; the workflow's concurrency group queues subsequent cron runs rather than stacking them, and a failed cycle simply retries from its checkpoints on the next run.
+- **Sustained Jira errors slow a cycle down.** Each Jira call retries up to 5
+  times with exponential backoff, honoring `Retry-After` (capped at 5 minutes).
+  While the poller is reading, those waits count against the time limits above,
+  so retries cannot hold one issue for more than two minutes or the reading for
+  more than five. Committing checkpoints is not limited and can still run long
+  under a sustained 429 or outage; the workflow's concurrency group queues
+  subsequent cron runs rather than stacking them, and a failed cycle simply
+  retries from its checkpoints on the next run.
 
 ## Multi-repo polling
 
