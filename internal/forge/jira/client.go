@@ -630,6 +630,28 @@ func (c *LiveClient) AddIssueLabel(ctx context.Context, issueIDOrKey, label stri
 	return nil
 }
 
+// RemoveIssueLabel removes one label and keeps the others. If the issue does
+// not have it, no update is sent (and no changelog entry is created).
+func (c *LiveClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	issue, err := c.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(issue.Fields.Labels, label) {
+		return nil
+	}
+	body, err := json.Marshal(map[string]any{
+		"update": map[string]any{"labels": []map[string]string{{"remove": label}}},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal label update: %w", err)
+	}
+	if err := c.do(ctx, http.MethodPut, "/issue/"+url.PathEscape(issueIDOrKey), bytes.NewReader(body), nil); err != nil {
+		return fmt.Errorf("remove label from issue %s: %w", issueIDOrKey, err)
+	}
+	return nil
+}
+
 // CreateIssueInput describes a new Jira issue for CreateIssue.
 type CreateIssueInput struct {
 	// ProjectKey is the key of the project the issue is created in (e.g. "PROJ").

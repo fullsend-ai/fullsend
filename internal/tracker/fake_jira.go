@@ -297,3 +297,13 @@ func (f *FakeJiraClient) AddIssueLabel(ctx context.Context, issueIDOrKey, label 
 	}
 	return nil
 }
+
+// RemoveIssueLabel mirrors Jira's label removal: the other labels stay.
+func (f *FakeJiraClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	issue.Fields.Labels = slices.DeleteFunc(issue.Fields.Labels, func(l string) bool { return l == label })
+	return nil
+}
