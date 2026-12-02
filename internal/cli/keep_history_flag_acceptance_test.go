@@ -1,9 +1,14 @@
 package cli
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -222,4 +227,79 @@ func TestPostCommentCmd_KeepHistoryDoesNotAffectPosting(t *testing.T) {
 	require.NoError(t, flagErr)
 	assert.Equal(t, plainOut, flagOut, "--keep-history must not change what the post-comment door posts")
 	assert.Equal(t, plainStderr, flagStderr, "--keep-history must not change what the post-comment door reports")
+}
+
+// TestPostCommentCmd_KeepHistoryPostsTheSamePayload pins the posting
+// equivalence at the payload level, one step behind the dry-run
+// comparison above: the post-comment door runs twice without --dry-run
+// against a recording test endpoint (GITHUB_API_URL, the test fallback
+// newGitHubLiveClient honours), and the create-comment request — method,
+// path and JSON body — and the call count are identical with and without
+// --keep-history. A regression that only matters on a real post (a
+// changed payload, a second call, a different endpoint) fails here even
+// when the dry-run plan is unchanged.
+func TestPostCommentCmd_KeepHistoryPostsTheSamePayload(t *testing.T) {
+	type recordedRequest struct {
+		Method string
+		Path   string
+		Body   string
+	}
+	var mu sync.Mutex
+	var recorded []recordedRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		recorded = append(recorded, recordedRequest{Method: r.Method, Path: r.URL.Path, Body: string(body)})
+		mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/repos/owner/repo/issues/1/comments" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       1,
+				"html_url": "https://github.com/owner/repo/issues/1#issuecomment-1",
+				"body":     "comment body",
+				"user":     map[string]string{"login": "octocat"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	t.Setenv("GITHUB_API_URL", srv.URL)
+	t.Setenv("FULLSEND_DIR", "")
+
+	bodyFile := filepath.Join(t.TempDir(), "body.md")
+	require.NoError(t, os.WriteFile(bodyFile, []byte("comment body"), 0o644))
+	base := []string{
+		"--repo", "owner/repo",
+		"--number", "1",
+		"--marker", "<!-- fullsend:test -->",
+		"--result", bodyFile,
+		"--token", "test-token",
+	}
+
+	run := func(args ...string) error {
+		cmd := newPostCommentCmd()
+		requireLegacyNoOpFlag(t, cmd, "keep-history")
+		var runErr error
+		_ = captureStdout(t, func() {
+			runErr, _ = runKeepHistoryDoor(t, cmd, args...)
+		})
+		return runErr
+	}
+
+	require.NoError(t, run(base...), "the plain run must post its comment")
+	require.NoError(t, run(withKeepHistory(base)...), "the --keep-history run must post its comment")
+
+	require.Len(t, recorded, 2, "each run must make exactly one create-comment request")
+	for _, req := range recorded {
+		assert.Equal(t, http.MethodPost, req.Method, "the comment must be created with a POST")
+		assert.Equal(t, "/repos/owner/repo/issues/1/comments", req.Path, "the comment must go to the issue's comments endpoint")
+	}
+	assert.NotEmpty(t, recorded[0].Body, "the create-comment payload must carry a body")
+	assert.Equal(t, recorded[0].Body, recorded[1].Body,
+		"--keep-history must not change the create-comment payload")
 }

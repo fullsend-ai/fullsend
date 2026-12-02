@@ -29,6 +29,9 @@ func TestGeneratedPostScriptPassesNoKeepHistoryToCurrentCLI(t *testing.T) {
 	if testing.Short() {
 		t.Skip("renders post.sh.tmpl and runs it under bash; skipped in -short mode")
 	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed; the generated post-script runs under it")
+	}
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not installed; the generated post-script needs it")
 	}
