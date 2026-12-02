@@ -1,12 +1,31 @@
-# These users have approval access to all resources (wildcard)
-* @fullsend-ai/maintainers
+# Maintainers and Writers have approval access to all resources
+# (wildcard). See LADDER.md for the roles.
+* @fullsend-ai/maintainers @fullsend-ai/fullsend-writers
 
 # Submodule paths — no code-owner review required so Renovate
 # digest bumps can auto-merge after CI passes.
 # GitHub CODEOWNERS uses last-match-wins, so these blank-owner
-# entries after the wildcard override @fullsend-ai/maintainers for
+# entries after the wildcard override the wildcard owners for
 # these paths only. Entries are root-anchored so the exemption
 # cannot leak to same-named paths at other depths.
-# .gitmodules is deliberately excluded: it maps submodule fetch
-# URLs, so URL swaps must keep @fullsend-ai/maintainers review (#6082).
 /experiments
+
+# Files reserved for maintainers. These set out the roles and the code
+# owners, so a Writer's approval does not count on them (LADDER.md,
+# "Files reserved for maintainers"). They come after the wildcard
+# because the last matching entry wins.
+# .gitmodules maps submodule fetch URLs, so URL swaps must keep
+# @fullsend-ai/maintainers review (#6082).
+#
+# GitHub reads CODEOWNERS from .github/, the root, then docs/, and uses
+# only the first file it finds. All three locations are reserved, so a
+# new file in a location that is read first needs a maintainer's
+# approval too. The test that guards these entries is reserved for the
+# same reason.
+/CODEOWNERS @fullsend-ai/maintainers
+/.github/CODEOWNERS @fullsend-ai/maintainers
+/docs/CODEOWNERS @fullsend-ai/maintainers
+/internal/owners/codeowners_repo_test.go @fullsend-ai/maintainers
+/LADDER.md @fullsend-ai/maintainers
+/MAINTAINERS.md @fullsend-ai/maintainers
+/.gitmodules @fullsend-ai/maintainers

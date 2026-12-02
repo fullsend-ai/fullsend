@@ -4,12 +4,12 @@ Thank you for your interest in contributing! This document covers the social nor
 
 ## First-Time Contributors
 
-This project uses a **vouch system**. AI tools make it trivial to generate plausible-looking but low-quality contributions, so we require first-time contributors to be vouched by a maintainer before submitting pull requests.
+This project uses a **vouch system**. AI tools make it trivial to generate plausible-looking but low-quality contributions, so we require first-time contributors to be vouched by a Writer or a maintainer before submitting pull requests.
 
 1. Open a [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request) discussion.
 2. Describe what you want to change and why.
 3. Write in your own words — do not have an AI generate the request. Requests that read like LLM output will be denied.
-4. A maintainer will comment `/vouch` if approved.
+4. A Writer or a maintainer will comment `/vouch` if approved.
 5. Once vouched, you can submit pull requests.
 
 **If you are not vouched, any pull request you open will be automatically closed.** Org members and collaborators with write access bypass this check.
@@ -217,12 +217,14 @@ The [`filing-issues`](skills/filing-issues/SKILL.md) skill encodes this split fo
 
 ## Contributor ladder
 
-This project defines five contributor roles — Vouched, Triage, Write,
-Maintainer, and Admin — each granting additional capabilities. See
-[LADDER.md](LADDER.md) for the full ladder and how to request each role.
+This project defines five contributor roles. Vouched, Triage, Write,
+and Maintainer form a ladder, and each one grants additional
+capabilities. Admin is a separate role for administrative work. See
+[LADDER.md](LADDER.md) for the criteria for every role and how to
+request each one.
 
-For the Maintainer role specifically, see
-[MAINTAINERS.md](MAINTAINERS.md).
+[MAINTAINERS.md](MAINTAINERS.md) describes what maintainers do and the
+time commitment.
 
 ## License
 

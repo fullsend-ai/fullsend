@@ -1,56 +1,42 @@
-# Becoming a Maintainer
+# Maintainers
 
-Maintainers have merge and approval rights on this repository. They are
+Maintainers are the stewards of the project as a whole. They are
 members of the [@fullsend-ai/maintainers](https://github.com/orgs/fullsend-ai/teams/maintainers)
 team referenced in [CODEOWNERS](CODEOWNERS).
 
 Maintainer is a role on the [contributor ladder](LADDER.md), above
-Write and below Admin. See that document for the full path from
-first-time contributor to admin, including the other roles (Vouched,
-Triage, Write, and Admin).
+Write. That document holds the criteria and the request process for
+every role, including this one.
 
-## What maintainers do that contributors do not
+## What maintainers do
 
-Contributors submit pull requests and participate in discussions.
-Maintainers carry additional responsibilities:
+People with the Write role can approve and merge pull requests, so
+day-to-day review does not depend on maintainers. Maintainers carry
+these additional responsibilities:
 
-- **Review and approve PRs.** Maintainers provide the CODEOWNERS approval
-  required to merge. This means understanding not just whether code works,
-  but whether it fits the project's direction and conventions.
-- **Triage issues.** Help prioritize incoming issues, label them, and
-  identify duplicates.
-- **Maintain project health.** Keep the backlog healthy, close stale
-  issues, and ensure CI stays green.
-- **Uphold standards.** Enforce the project's
+- **Decide who holds each role.** Approve or object to role requests at
+  every level above Vouched, with reasons. See
+  [Requesting a role](LADDER.md#requesting-a-role).
+- **Approve changes to how the project is governed.** That means the
+  [files reserved for maintainers](LADDER.md#files-reserved-for-maintainers)
+  in this repository, and every file in
+  [fullsend-ai/org](https://github.com/fullsend-ai/org).
+- **Steward the project's direction.** Take part in architecture
+  decisions and roadmap discussions.
+- **Review work outside your own area.** Pick up cross-cutting changes
+  and changes that no one else is placed to judge.
+- **Uphold standards and handle disputes.** Enforce the project's
   [contributing guidelines](CONTRIBUTING.md),
-  [commit conventions](COMMITS.md), and review etiquette.
+  [commit conventions](COMMITS.md), and review etiquette. Contributors
+  turn to maintainers when a review is stuck or a norm is in question.
+- **Stay active.** See [Time commitment](#time-commitment) and
+  [Inactivity and removal](#inactivity-and-removal).
 
-## Eligibility
+## Becoming a maintainer
 
-You should have a demonstrated track record of contributions — merged
-PRs, substantive PR reviews, or both — in
-[this repository](https://github.com/fullsend-ai/fullsend) or other
-public repositories of the
-[fullsend-ai](https://github.com/fullsend-ai) organization. At least
-one merged change or substantive review must be in this repository.
-Drive-by fixes are appreciated but do not on their own establish the
-familiarity needed for a maintainer role.
-
-## Process
-
-1. **File a nomination issue** using the
-   [Maintainer Nomination](https://github.com/fullsend-ai/org/issues/new?template=maintainer-request.yml)
-   template in [fullsend-ai/org](https://github.com/fullsend-ai/org).
-   In the issue, link to merged PRs you have authored or
-   substantive reviews you have provided that demonstrate your
-   familiarity with the project.
-2. **Current maintainers discuss.** The maintainers will review your
-   contributions and reach a group consensus. Approval is not a single
-   maintainer's decision — it requires agreement among the existing
-   maintainer team.
-3. **Decision within one week.** A maintainer will follow up on the
-   issue with the outcome. If approved, you will be added to the
-   `@fullsend-ai/maintainers` team and gain merge permissions.
+The criteria are in [LADDER.md § Maintainer](LADDER.md#maintainer).
+The request process, including who approves and how objections work,
+is in [LADDER.md § Requesting a role](LADDER.md#requesting-a-role).
 
 ## Time commitment
 
@@ -116,27 +102,37 @@ removal goes ahead.
 
 ### Removal
 
-Removal uses the same GitHub team structure as onboarding:
+Removal follows the steps in
+[LADDER.md § Revoking access](LADDER.md#revoking-access), with the
+notification issue as the removal issue:
 
-1. A maintainer opens a pull request against
+1. Two maintainers approve the removal by commenting on the
+   notification issue. The maintainer who opened the issue may be one
+   of them.
+2. Once the grace period has passed with no response, a maintainer
+   comments `/fs-code` on the issue. The code agent checks the
+   approvals and the grace period, and opens a pull request against
    [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
-   in [fullsend-ai/org](https://github.com/fullsend-ai/org) that removes
-   the username from the maintainer team. The pull request links the
-   notification issue.
-2. An admin approves and merges it. Team membership changes in
-   fullsend-ai/org need an admin's approval, so a maintainer cannot
-   complete a removal alone. The notification issue is then closed.
+   in [fullsend-ai/org](https://github.com/fullsend-ai/org). It removes
+   the username from the maintainers team, from the Write and Triage
+   teams, and from the admins team if they are on it. Inactivity
+   removes every role above Vouched and the Admin role, because the
+   6-month threshold applies to each of them.
+3. A maintainer or an admin approves and merges the pull request. The
+   notification issue is then closed.
 
 Code ownership follows team membership. [CODEOWNERS](CODEOWNERS) names
-the maintainer team, not individual users, so removing someone from the
-team also removes their code owner approval. No per-user CODEOWNERS
-edit is needed. If CODEOWNERS ever lists individual maintainers, the
-removal pull request must also remove the username there.
+the maintainers team and the Write team, not individual users, so
+removing someone from those teams also removes their code owner
+approval. No per-user CODEOWNERS edit is needed. If CODEOWNERS ever
+lists individual users, the removal pull request must also remove the
+username there.
 
 ### Returning
 
-A former maintainer removed for inactivity is welcome to return. File a
-new nomination through the normal [Process](#process).
+A former maintainer removed for inactivity is welcome to return. Open a
+new request through the normal
+[request process](LADDER.md#requesting-a-role).
 
 ## Team meetings and communication
 
@@ -148,7 +144,13 @@ maintainer coordination — but that infrastructure is not yet in place.
 
 ## Stepping down
 
-If you no longer wish to serve as a maintainer, open an issue or let an
-existing maintainer know. You will be removed from the `@fullsend-ai/maintainers`
-team. Stepping down is normal and carries no stigma — contributions are
-always welcome regardless of maintainer status.
+If you no longer wish to serve as a maintainer, open an issue in
+[fullsend-ai/org](https://github.com/fullsend-ai/org) that says so, as
+[Revoking access](LADDER.md#revoking-access) describes. A maintainer
+can open it for you if you confirm in a comment on it. You will be
+removed from the `@fullsend-ai/maintainers` team. You keep the Write
+role, and the code owner approval that comes with it, unless you ask to
+give that up too. If you are not yet on the Write teams, the same pull
+request adds you to them. Stepping down is normal
+and carries no stigma. Contributions are always welcome regardless of
+maintainer status.

@@ -72,13 +72,39 @@ func codeownerTokenValid(token string) bool {
 //     surfaced via the repos code-owners-errors API, so a bracketed
 //     rule can neither revoke nor grant review.
 //
-// Whole-path matching only: directory-containment rules ("docs/") over
-// their contents are not modeled, which is sound because the guarded
-// target is a root-level file with no ancestor directories.
+// Directory containment is modeled too, because some guarded files sit
+// below the root (".github/CODEOWNERS", this test file): a rule that
+// matches a directory owns everything beneath it. That covers
+// directory-only rules ("docs/", "/internal/") and rules without a
+// trailing slash that name an ancestor directory ("/internal", "docs").
 func codeownersPatternMatches(pattern, relPath string) bool {
+	if pattern == "" {
+		return false
+	}
+	if !strings.HasSuffix(pattern, "/") && codeownersPatternMatchesPath(pattern, relPath) {
+		return true
+	}
+	// Try the rule against each ancestor directory of relPath.
+	dirPattern := strings.TrimSuffix(pattern, "/")
+	if dirPattern == "" || dirPattern == "*" || strings.HasSuffix(dirPattern, "/*") {
+		// A final "*" segment matches files only: GitHub documents
+		// that "docs/*" does not own files nested deeper.
+		return false
+	}
+	for i, r := range relPath {
+		if r == '/' && codeownersPatternMatchesPath(dirPattern, relPath[:i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// codeownersPatternMatchesPath reports whether pattern, which carries no
+// trailing slash, matches relPath as a whole path (a file, or a
+// directory when the caller passes an ancestor).
+func codeownersPatternMatchesPath(pattern, relPath string) bool {
 	p := pattern
-	if p == "" || strings.HasSuffix(p, "/") {
-		// Empty or directory-only rule: cannot match a file.
+	if p == "" {
 		return false
 	}
 	if strings.Contains(p, "[") {
@@ -189,7 +215,7 @@ func codeownersOwners(content, relPath string) []string {
 // merely move commit pointers inside trusted repos — it maps submodule
 // names to fetch URLs. GitHub CODEOWNERS is last-match-wins, so a
 // blank-owner rule matching ".gitmodules" after the
-// "* @fullsend-ai/maintainers" wildcard removes the human-review gate for
+// wildcard rule removes the human-review gate for
 // submodule URL swaps.
 //
 // The effective owner list must equal exactly @fullsend-ai/maintainers,
@@ -211,6 +237,39 @@ func TestRepoCodeownersRetainsOwnerForGitmodules(t *testing.T) {
 			"[@fullsend-ai/maintainers] (got %v): an extra co-owner can approve "+
 			"submodule fetch URL swaps alone, and a blank or invalid list "+
 			"removes the review gate entirely (issue #6082)", loc, owners)
+}
+
+// TestRepoCodeownersReservesGovernanceFiles guards the files that
+// LADDER.md reserves for maintainers ("Files reserved for maintainers").
+// The CODEOWNERS wildcard also names @fullsend-ai/fullsend-writers, so
+// each reserved path needs its own later rule that resolves to exactly
+// @fullsend-ai/maintainers. Without that rule a Writer's approval would
+// allow a change to the file.
+//
+// All three locations GitHub reads CODEOWNERS from are covered. GitHub
+// uses only the first file it finds (.github/, the root, then docs/),
+// so an unreserved location that is read before the current file would
+// let a Writer-approved pull request replace every rule here. This
+// test file is on the list for the same reason: it is the guard.
+func TestRepoCodeownersReservesGovernanceFiles(t *testing.T) {
+	content, loc := repoCodeowners(t)
+
+	for _, relPath := range []string{
+		"CODEOWNERS",
+		".github/CODEOWNERS",
+		"docs/CODEOWNERS",
+		"internal/owners/codeowners_repo_test.go",
+		"LADDER.md",
+		"MAINTAINERS.md",
+	} {
+		t.Run(relPath, func(t *testing.T) {
+			owners := codeownersOwners(content, relPath)
+			require.Equal(t, []string{"@fullsend-ai/maintainers"}, owners,
+				"effective CODEOWNERS (%s) must resolve %s to exactly "+
+					"[@fullsend-ai/maintainers] (got %v): LADDER.md "+
+					"reserves this file for maintainers", loc, relPath, owners)
+		})
+	}
 }
 
 // TestCodeownersOwnersMatchesGitignoreVariants proves the guard resolves
@@ -254,6 +313,13 @@ func TestCodeownersOwnersMatchesGitignoreVariants(t *testing.T) {
 		{"interior globstar needs the named dir", "a/**/b", "a", core},
 		{"trailing globstar matches inside", "a/**", "a/b/c/x", revoked},
 		{"trailing globstar misses the dir itself", "a/**", "a", core},
+		{"dir-only docs/ owns files beneath it", "docs/", "docs/CODEOWNERS", revoked},
+		{"anchored dir /internal/ owns nested files", "/internal/", "internal/owners/x_test.go", revoked},
+		{"anchored /internal without slash owns nested files", "/internal", "internal/owners/x_test.go", revoked},
+		{"bare dir name owns files beneath it at depth", "owners", "internal/owners/x_test.go", revoked},
+		{"anchored dir /owners/ misses a nested dir", "/owners/", "internal/owners/x_test.go", core},
+		{"single star dir/* misses deeper files", "internal/*", "internal/owners/x_test.go", core},
+		{"dir rule for another dir keeps owner", ".github/", "docs/CODEOWNERS", core},
 		{"invalid owner token line is skipped like GitHub", ".gitmodules core-team", ".gitmodules", core},
 		{"blank revokes when later invalid co-owner line is skipped", ".gitmodules\n.gitmodules @fullsend-ai/core core-team", ".gitmodules", revoked},
 		{"invalid co-owner falls back to wildcard without false red", ".gitmodules @fullsend-ai/core core-team", ".gitmodules", core},
