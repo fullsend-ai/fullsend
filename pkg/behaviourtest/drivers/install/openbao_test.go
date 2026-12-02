@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -142,6 +143,10 @@ func TestNewOpenBao_Defaults(t *testing.T) {
 	assert.NotNil(t, b.now)
 	assert.Positive(t, b.readyTimeout)
 	assert.Positive(t, b.pollInterval)
+	assert.Equal(t, openBaoTunnelAttempts, b.tunnelAttempts)
+	assert.Equal(t, openBaoTunnelTimeout, b.tunnelTimeout)
+	assert.LessOrEqual(t, b.readyTimeout+time.Duration(b.tunnelAttempts)*b.tunnelTimeout, openBaoStartTimeout,
+		"the API wait and every tunnel attempt fit in the start budget")
 	assert.Empty(t, b.Address())
 }
 
@@ -277,9 +282,11 @@ func newTestOpenBao(t *testing.T, f *fakeBao, p *fakePodman) (*openBao, *[]strin
 			ports = ports[1:]
 			return port, nil
 		},
-		readyTimeout: 5 * time.Second,
-		pollInterval: 10 * time.Millisecond,
-		now:          time.Now,
+		readyTimeout:   5 * time.Second,
+		pollInterval:   10 * time.Millisecond,
+		now:            time.Now,
+		tunnelAttempts: openBaoTunnelAttempts,
+		tunnelTimeout:  5 * time.Second,
 	}
 	return b, &logs
 }
@@ -425,6 +432,7 @@ func TestOpenBaoStart_FailureCleansUp(t *testing.T) {
 		err := b.Start(context.Background())
 		require.ErrorContains(t, err, "unexpected tunnel hostname")
 		cmds := p.joined()
+		assert.Equal(t, 1, countContaining(cmds, cloudflaredImage), "an unexpected hostname is not retried")
 		assert.Contains(t, cmds, "podman rm -f "+b.tunnelName)
 		assert.Contains(t, cmds, "podman rm -f "+b.containerName)
 		assert.Empty(t, b.Address())
@@ -475,15 +483,118 @@ func TestOpenBaoStop_MissingContainerIsNotAnError(t *testing.T) {
 }
 
 func TestOpenBaoPoll_Timeout(t *testing.T) {
-	b := &openBao{readyTimeout: 30 * time.Millisecond, pollInterval: 5 * time.Millisecond}
-	err := b.poll(context.Background(), "thing", func() (bool, error) { return false, nil })
-	require.ErrorContains(t, err, "timed out")
+	b := &openBao{pollInterval: 5 * time.Millisecond}
+	err := b.poll(context.Background(), "thing", 30*time.Millisecond, func() (bool, error) { return false, nil })
+	require.ErrorIs(t, err, errOpenBaoPollTimeout)
+	require.EqualError(t, err, "timed out after 30ms waiting for thing")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	b.readyTimeout = time.Minute
-	err = b.poll(ctx, "thing", func() (bool, error) { return false, nil })
+	err = b.poll(ctx, "thing", time.Minute, func() (bool, error) { return false, nil })
 	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, errOpenBaoPollTimeout)
+}
+
+// countContaining counts the commands that contain sub.
+func countContaining(cmds []string, sub string) int {
+	n := 0
+	for _, c := range cmds {
+		if strings.Contains(c, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+// newStalledTunnelBao returns a server whose quick tunnels report no
+// hostname until the readyOn-th tunnel container starts (never when
+// readyOn is 0). Reading a tunnel's output returns a line naming the
+// tunnel container that last started.
+func newStalledTunnelBao(t *testing.T, readyOn int) (*openBao, *fakePodman, *[]string) {
+	t.Helper()
+	f := newFakeBao(t)
+	f.tunnelHost = ""
+	p := &fakePodman{}
+	b, logs := newTestOpenBao(t, f, p)
+	b.tunnelTimeout = 100 * time.Millisecond
+	tunnels := 0
+	b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+		out, err := p.run(ctx, env, name, args...)
+		joined := strings.Join(args, " ")
+		switch {
+		case err == nil && strings.Contains(joined, cloudflaredImage):
+			tunnels++
+			if tunnels == readyOn {
+				f.mu.Lock()
+				f.tunnelHost = fmt.Sprintf("bao-try%d.trycloudflare.com", tunnels)
+				f.mu.Unlock()
+			}
+		case err == nil && strings.HasPrefix(joined, "logs --tail"):
+			return fmt.Appendf(nil, "ERR failed to request quick tunnel (tunnel %d)\n", tunnels), nil
+		}
+		return out, err
+	}
+	return b, p, logs
+}
+
+func TestOpenBaoStart_RetriesStalledTunnel(t *testing.T) {
+	b, p, logs := newStalledTunnelBao(t, 2)
+	require.NoError(t, b.Start(context.Background()))
+	t.Cleanup(func() { _ = b.Stop(context.Background()) })
+	assert.Equal(t, "https://bao-try2.trycloudflare.com", b.Address(), "the address uses the second tunnel")
+	assert.True(t, b.tunnelUp)
+
+	cmds := p.joined()
+	assert.Equal(t, 2, countContaining(cmds, cloudflaredImage))
+	logIdx := slices.Index(cmds, "podman logs --tail 50 "+b.tunnelName)
+	rmIdx := slices.Index(cmds, "podman rm -f "+b.tunnelName)
+	secondIdx := slices.IndexFunc(cmds[rmIdx+1:], func(c string) bool { return strings.Contains(c, cloudflaredImage) })
+	require.NotEqual(t, -1, logIdx)
+	require.NotEqual(t, -1, rmIdx)
+	assert.Less(t, logIdx, rmIdx, "the stalled tunnel's output is read before it is removed")
+	assert.NotEqual(t, -1, secondIdx, "the new tunnel starts after the stalled one is removed")
+
+	joined := strings.Join(*logs, "\n")
+	assert.Contains(t, joined, b.tunnelName+" output after attempt 1 of 3:\nERR failed to request quick tunnel (tunnel 1)")
+	assert.Contains(t, joined, "attempt 1 of 3 failed: timed out after 100ms waiting for cloudflared quick tunnel; retrying with a new tunnel")
+	assert.NotContains(t, joined, b.rootToken)
+}
+
+func TestOpenBaoStart_TunnelAttemptsExhausted(t *testing.T) {
+	b, p, logs := newStalledTunnelBao(t, 0)
+	b.tunnelAttempts = 2
+	p.failOn = "logs --tail"
+	p.failOut = "storage busy"
+	err := b.Start(context.Background())
+	require.ErrorIs(t, err, errOpenBaoPollTimeout)
+	require.EqualError(t, err, "timed out after 100ms waiting for cloudflared quick tunnel (2 attempts)")
+
+	cmds := p.joined()
+	assert.Equal(t, 2, countContaining(cmds, cloudflaredImage))
+	assert.Equal(t, 2, countContaining(cmds, "podman logs --tail 50 "+b.tunnelName))
+	assert.Equal(t, 2, countContaining(cmds, "podman rm -f "+b.tunnelName), "removed between attempts and at cleanup")
+	assert.Contains(t, cmds, "podman rm -f "+b.containerName)
+	assert.False(t, b.tunnelUp)
+	assert.False(t, b.containerUp)
+	assert.Empty(t, b.Address())
+
+	joined := strings.Join(*logs, "\n")
+	assert.Contains(t, joined, "reading "+b.tunnelName+" output after attempt 1 of 2: exit status 125")
+	assert.Contains(t, joined, b.tunnelName+" output after attempt 2 of 2:\nERR failed to request quick tunnel (tunnel 2)")
+}
+
+func TestOpenBaoStart_StalledTunnelRemovalFailure(t *testing.T) {
+	b, p, _ := newStalledTunnelBao(t, 2)
+	p.failOn = "rm -f bt-openbao-tunnel-"
+	p.failOut = "storage busy"
+	err := b.Start(context.Background())
+	require.ErrorContains(t, err, "removing stalled tunnel container "+b.tunnelName)
+	require.ErrorContains(t, err, "storage busy")
+
+	cmds := p.joined()
+	assert.Equal(t, 1, countContaining(cmds, cloudflaredImage), "no new tunnel while the stalled one remains")
+	assert.False(t, b.tunnelUp, "Start's cleanup removes the stalled tunnel")
+	assert.False(t, b.containerUp)
 }
 
 func TestOpenBaoMemoryUsage_Unknown(t *testing.T) {

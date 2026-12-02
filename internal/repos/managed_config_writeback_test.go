@@ -233,6 +233,9 @@ func TestEnsureManagedConfigDefaults_DoesNotOverrideDeclaredValues(t *testing.T)
 			for name, declaration := range map[string]string{
 				"explicit custom repository": "tracker:\n  github:\n    allowed_targets:\n      repos: [acme/custom-agents]\n",
 				"explicit empty targets":     "tracker:\n  github:\n    allowed_targets:\n      repos: []\n",
+				// A canonical connection declares the creation policy, and a
+				// tracker default would conflict with it.
+				"explicit canonical connection": "connections:\n  github:\n    allowed_targets:\n      repos: [acme/custom-agents]\n",
 			} {
 				t.Run(name, func(t *testing.T) {
 					m := newManifest()

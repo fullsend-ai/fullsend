@@ -197,7 +197,6 @@ const (
 	ReasonNotAPerson            = "actor_not_a_person"
 	ReasonStaleSourceRevision   = "stale_source_revision"
 	ReasonUnboundRevision       = "source_revision_unbound"
-	ReasonApprovalNotRecomputed = "approval_not_recomputed_for_harness"
 	// ReasonUpdatedAtNotAttributed marks an update timestamp that cannot be
 	// attributed to an admitted actor.
 	ReasonUpdatedAtNotAttributed = "updated_at_not_attributed"

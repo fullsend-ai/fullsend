@@ -214,7 +214,14 @@ instead, and its result did not say so ([#9073](https://github.com/fullsend-ai/f
 Unlike a denied spawn, a refused wait is not final. On V2 Codex refuses a `wait_agent` whose
 `timeout_ms` is over 120000, a max the runner sets in Codex's own config, and the parent waits
 again with a shorter timeout; on V1 Codex has no such setting, and the runtime note asks for the
-same cap. A spawn the hook did not admit fails the run after the fact, within
+same cap. The deny reason for an `agent_type` that names no registered role lists the
+registered roles and the closest one (`did you mean 'intent-coherence'?` for `intent`). After each
+iteration the runner prints each denied multi-agent call, not only a spawn, in the run's output
+(`Multi-agent call denied by the runner's spawn guard: ...`), without its reason at the quiet
+progress level. The runner reads at most 1 MiB of the log, and warns when that read is cut. The lines come from the
+hook's `codex_spawn_guard_block` entries in `/sandbox/workspace/.security/findings.jsonl`, which
+the agent can write, so they are a report, not a check.
+A spawn the hook did not admit fails the run after the fact, within
 the limits named in [Troubleshooting](#troubleshooting): per iteration the runner counts the
 spawns seen in the event stream or in the children's rollouts on disk, each child once, and
 compares the run's total with the admissions the hook recorded. Every child's rollout is saved and redacted like the
