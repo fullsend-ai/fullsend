@@ -572,10 +572,13 @@ tracker:
   (disabled, with a skip log). Use a nonempty name without whitespace or control
   characters, for example `fs-code-agent`; no product-branded label is supplied.
   Configuration validation rejects invalid names. At runtime, an invalid name
-  produces a warning and skips labeling without blocking Jira runs or polling.
-  Existing labels are preserved, and an issue that already has the label is not
-  updated. This runs independently of status-comment settings. API failures
-  warn without failing the run. The label remains after cancellation or failure.
+  produces a warning and skips the run label without blocking Jira runs or
+  polling. Other labels are preserved, except the label that asked for the run,
+  which fullsend removes (see
+  [the Jira guide](../guides/user/jira-integration.md#the-label-that-asks-for-a-run-comes-off)).
+  Adding the run label sends no update when the issue already has it. This
+  runs independently of status-comment settings. API failures warn without
+  failing the run. The label remains after cancellation or failure.
   Choose a name that does not collide with your poll query's trigger/exclusion
   labels. See [Tracking runs in Jira](../guides/user/jira-integration.md#tracking-runs-with-an-optional-label).
 - **`tracker.jira.poll.enabled`** — Controls the managed poll workflow. `true`

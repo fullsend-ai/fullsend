@@ -338,6 +338,39 @@ another account dispatch agents again. If the token belongs to a person:
 - The poller runs with every Jira permission the person holds, not only the
   ones it needs, and stops working if the person leaves or loses access.
 
+### The label that asks for a run comes off
+
+When a person adds a label that starts an agent, fullsend removes that label
+from the issue as the run starts, before the agent works
+([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). To ask
+for the agent again, add the label again.
+
+- Only that label comes off. Other labels stay, and so does the
+  [run label](#tracking-runs-with-an-optional-label), even when it has the
+  same name.
+- A run started by a comment, or by opening or editing an issue, removes no
+  label.
+- The label comes off even when the run then stops without changes, for
+  example when the code agent [skips the run](#if-the-code-agent-skips-the-run).
+  Fix the cause, then add the label again.
+- If fullsend cannot remove the label, the run logs a warning and carries on.
+  A label left on the issue starts no second run: the poller reacts to a label
+  being added, not to a label being present.
+
+> **Upgrading:** Fullsend now removes the label that started a Jira run.
+>
+> - **Who is affected:** repositories that start Jira agents by adding a
+>   label.
+> - **Before you upgrade fullsend:** if a harness registered with `source:`
+>   or composed with `base:` pins a fullsend-ai/agents commit, re-pin the code
+>   agent with `fullsend agent update code` to a version whose code skill
+>   accepts a label-started Jira run without the `ready-to-code` label. If you
+>   skip this, label-started Jira code runs stop without changes.
+> - **Queries:** a poll query or JQL filter that selects issues by the label
+>   that starts a run no longer finds an issue once its run starts. To find
+>   issues an agent has worked on, use the
+>   [run label](#tracking-runs-with-an-optional-label).
+
 ### Labels present when an issue is created
 
 A label-added trigger, such as the code agent's `ready-to-code`, does not fire
@@ -429,7 +462,8 @@ the pipeline in GitLab.
    /fs-code
    ```
 
-   Removing the `ready-to-code` label and adding it again starts a run too.
+   Adding the `ready-to-code` label starts a run too. If the issue still has
+   it, remove it first.
 4. Wait for the code agent's comment on the Jira issue. It now carries the URL
    of the new pull request.
 
@@ -522,19 +556,21 @@ With a [`connections.jira`](../../reference/config-reference.md#connections)
 entry instead of `tracker.jira`, set the label as
 `connections.jira.jira_agent_start_label`. It behaves the same way.
 
-`tracker.jira.run_label` has no default. Omit it or set it to `""` to disable
-label writes; Jira-sourced runs log that labeling was skipped. A configured
-name must not contain whitespace or control characters. Configuration validation
-rejects invalid names. If an invalid name reaches runtime, labeling logs a
-warning and is skipped; Jira runs and polling continue. The setting applies to
+`tracker.jira.run_label` has no default. Omit it or set it to `""` to turn off
+the run label; Jira-sourced runs log that it was skipped. A configured name
+must not contain whitespace or control characters. Configuration validation
+rejects invalid names. If an invalid name reaches runtime, the run label is
+skipped with a warning; Jira runs and polling continue. The setting applies to
 all Jira-sourced agents, so choose a role-appropriate name for your repository.
 
 The runner adds the label alongside the start-status notification, before
 sandbox setup, even when status comments are disabled. It remains on failed
-or cancelled runs. Existing labels are preserved, and an issue already carrying
-it receives no label update. A failed label read or write produces a warning
-and does not fail the run. **Edit Issues**, already in the bot's minimum
-permission set, covers the write.
+or cancelled runs. Other labels stay, except the label that asked for the run
+(see [The label that asks for a run comes
+off](#the-label-that-asks-for-a-run-comes-off)). Adding the run label sends no
+update when the issue already has it. A failed label read or write produces a
+warning and does not fail the run. **Edit Issues**, already in the bot's
+minimum permission set, covers the write.
 
 Use `labels = "fs-code-agent"` in JQL to find these issues. Choose a label
 that does not collide with your poll query's trigger or exclusion labels.
@@ -626,7 +662,7 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
 
 When the code agent makes no PR or MR, or the run fails, no code-stage result
 is written to Jira. Run-status updates and a configured run label may already
-have been applied.
+have been applied, and the label that asked for the run may already be gone.
 
 Custom agents can use `fullsend issues post-comment --tracker jira` to post
 results back to Jira, and `fullsend issues create --tracker jira` to create
