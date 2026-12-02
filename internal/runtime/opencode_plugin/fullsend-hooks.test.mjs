@@ -4,7 +4,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const plugin = (await import(pathToFileURL(process.env.FULLSEND_TEST_ADAPTER))).default;
@@ -806,11 +807,27 @@ test("unchanged historical errors reuse only successful sanitization", async (t)
 });
 
 test("historical-error cache retains 512 entries and evicts the oldest on entry 513", async (t) => {
-  const source = "import json,os,sys\np=json.load(sys.stdin)\nwith open(os.path.join(p['cwd'],'scans'),'a') as f: f.write('scan\\n')\nv=p['tool_response']; v['output']=v['output'].replace('secret','masked')\nprint(json.dumps({'hookSpecificOutput':{'updatedToolOutput':v}}))\n";
-  const h = await setup(t, { groups: [{ Phase: "PostToolUse", Tools: ["*"], Scripts: ["post.py"] }] }, { "post.py": source });
+  const h = await setup(t, { groups: [{ Phase: "PostToolUse", Tools: ["*"], Scripts: ["post.py"] }] }, { "post.py": "# cache test hook\n" });
+  // Exercise the real cache without launching hundreds of Python processes.
+  // The adjacent history tests cover actual hook execution and failures.
+  let scanCount = 0;
+  const scan = t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+    assert.equal(command, h.cfg.python);
+    assert.equal(args[args.length - 2], path.join(h.dir, "post.py"));
+    const payload = JSON.parse(options.input);
+    assert.equal(payload.hook_event_name, "PostToolUse");
+    scanCount++;
+    const output = { ...payload.tool_response, output: payload.tool_response.output.replace("secret", "masked") };
+    return { status: 0, stdout: JSON.stringify({ hookSpecificOutput: { updatedToolOutput: output } }) };
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    scan.mock.restore();
+    syncBuiltinESMExports();
+  });
   const part = (id, error = "safe error") => ({ id, type: "tool", tool: "read",
     state: { status: "error", input: {}, error } });
-  const scans = () => readFileSync(path.join(h.workspace, "scans"), "utf8").trim().split("\n").length;
+  const scans = () => scanCount;
   // Unchanged output uses one key; the rewritten error uses raw and sanitized keys.
   await h.messages(Array.from({ length: 510 }, (_, i) => part(`part-${i}`)));
   const recent = part("recent", "secret");
