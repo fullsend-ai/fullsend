@@ -633,7 +633,8 @@ tracker:
   within the window, so a window that holds more issues than a cycle can
   list makes the poller fall behind while its runs still succeed, with only
   a WARNING in the run log. New in fullsend v0.58.0, with the same caution
-  as `max_dispatches_per_cycle`: set it after the upgrade. See
+  as `max_dispatches_per_cycle`: set it after the upgrade. A config that
+  declares `connections.jira` directly polls with the default window too. See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
