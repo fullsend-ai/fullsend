@@ -133,7 +133,7 @@ func (r OpenCodeRuntime) installOpenCodeHooks(input BootstrapInput, def *piAgent
 // readOpenCodeTraceID captures the runner-injected value before an agent can
 // edit .env. It is not a hook setting shared by the other runtime adapters.
 func readOpenCodeTraceID(sandboxName string) (string, error) {
-	cmd := EnvDataLoad(sandbox.SandboxWorkspace+"/.env") + ` && printf '%s' "${FULLSEND_TRACE_ID:-}"`
+	cmd := EnvDataLoad(sandbox.SandboxWorkspace+"/.env", true) + ` && printf '%s' "${FULLSEND_TRACE_ID:-}"`
 	stdout, stderr, exitCode, err := sandbox.Exec(sandboxName, cmd, 10*time.Second)
 	if err != nil {
 		return "", fmt.Errorf("reading OpenCode trace ID: %w", err)

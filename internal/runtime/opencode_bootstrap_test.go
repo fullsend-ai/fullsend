@@ -114,7 +114,7 @@ func TestOpenCodeRuntimeBootstrap_WritesAgentDefinition(t *testing.T) {
 	assert.Contains(t, logStr, "mkdir -p '"+cfg+"/agent' '"+cfg+"/skills' '"+cfg+"/plugins'")
 	assert.Contains(t, logStr, openCodePinnedCommand("", " --version"))
 	assert.Contains(t, logStr, openCodePinnedCommand("OPENCODE_CONFIG_DIR="+shellQuote(cfg)+" ", " debug agent 'triage' 2>/dev/null"))
-	assert.Equal(t, 2, strings.Count(logStr, openCodeBinaryPin()), "Bootstrap preflight and agent verification must each pin OpenCode")
+	assert.Equal(t, 2, strings.Count(logStr, openCodeBinaryPin(false)), "Bootstrap preflight and agent verification must each pin OpenCode")
 	assert.NotContains(t, logStr, "/usr/local/bin/opencode --version")
 	// Skills go through the upload/tar path; the archive lands under skills/.
 	assert.Contains(t, logStr, cfg+"/skills/")
