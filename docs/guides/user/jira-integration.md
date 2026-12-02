@@ -105,7 +105,13 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
      [GitLab requirements](#requirements)). With no token, the lookup is
      anonymous and shares GitHub's unauthenticated API rate limit with other
      jobs using the same public IP address. A refused lookup fails the poll
-     before checkpoints advance.
+     before checkpoints advance. When a Forgejo agent-definition source is
+     configured (`FULLSEND_FORGEJO_URL`, `FULLSEND_FORGEJO_AGENTS_REPO` and
+     `FULLSEND_FORGEJO_AGENTS_REF`), the poller instead reads the built-in
+     agents from that repository at its pinned commit, as `fullsend run`
+     does. An invalid or unreadable source fails the poll and never falls
+     back to GitHub (see
+     [Agent definitions from a Forgejo instance](../../cli/run.md#agent-definitions-from-a-forgejo-instance)).
    - Every agent registered under `agents:` with a `source:` harness. An
      entry with a `source:` that has a built-in agent's name replaces that
      built-in.

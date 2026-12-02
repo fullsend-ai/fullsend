@@ -49,8 +49,11 @@ func ListTriggeredHarnesses(ctx context.Context, configDir string, cfg config.Co
 // receives the compose options ListEffectiveTriggeredHarnesses loads
 // harnesses with and returns the options to load this harness with (for
 // example with SourceURL set when it was fetched from a URL). ok is false
-// when the harness could not be resolved; the resolver reports why.
-type BuiltinResolver func(ctx context.Context, name string, opts harness.ComposeOpts) (path string, loadOpts harness.ComposeOpts, ok bool)
+// when the harness could not be resolved; the resolver reports why. A
+// non-nil err carries that reason (for example an invalid agent-definition
+// source configuration) into the error ListEffectiveTriggeredHarnesses
+// returns.
+type BuiltinResolver func(ctx context.Context, name string, opts harness.ComposeOpts) (path string, loadOpts harness.ComposeOpts, ok bool, err error)
 
 // ListEffectiveTriggeredHarnesses returns the triggered harnesses of every
 // agent the config makes effective, for a dispatcher with no stage routing
@@ -196,7 +199,12 @@ func listTriggeredHarnesses(ctx context.Context, configDir string, cfg config.Co
 		load(agent.Name, resolved.Path, loadOpts)
 	}
 	for _, name := range builtins {
-		path, loadOpts, ok := builtin(ctx, name, composeOpts)
+		path, loadOpts, ok, err := builtin(ctx, name, composeOpts)
+		if err != nil {
+			fmt.Fprintf(annotationWriter, "::error::harness dispatch: skipping built-in agent %s: resolve failed: %s\n", workflowcmd.SanitizeAnnotation(name), workflowcmd.SanitizeAnnotation(err.Error()))
+			loadErrs = append(loadErrs, fmt.Errorf("built-in agent %s: resolve failed: %w", name, err))
+			continue
+		}
 		if !ok {
 			fmt.Fprintf(annotationWriter, "::error::harness dispatch: skipping built-in agent %s: its harness could not be resolved\n", workflowcmd.SanitizeAnnotation(name))
 			loadErrs = append(loadErrs, fmt.Errorf("built-in agent %s: harness could not be resolved (check access to fullsend-ai/agents and allowed_remote_resources, or register the agent with a source:)", name))

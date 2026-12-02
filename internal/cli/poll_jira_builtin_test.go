@@ -75,17 +75,17 @@ func stubJiraBuiltins(t *testing.T, triggers map[string]string, unavailable ...s
 	requested := &[]string{}
 	orig := newJiraBuiltinResolverFn
 	newJiraBuiltinResolverFn = func() harnessdispatch.BuiltinResolver {
-		return func(_ context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool) {
+		return func(_ context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool, error) {
 			*requested = append(*requested, name)
 			if slices.Contains(unavailable, name) {
-				return "", opts, false
+				return "", opts, false, nil
 			}
 			path := filepath.Join(dir, name+".yaml")
 			if err := os.WriteFile(path, []byte(jiraBuiltinTestHarness(name, triggers[name])), 0o644); err != nil {
 				t.Errorf("write %s: %v", path, err)
-				return "", opts, false
+				return "", opts, false, nil
 			}
-			return path, opts, true
+			return path, opts, true, nil
 		}
 	}
 	t.Cleanup(func() { newJiraBuiltinResolverFn = orig })
@@ -347,6 +347,10 @@ func (c *countingRefClient) GetRef(ctx context.Context, owner, repo, refPath str
 // the one commit the ref resolves to.
 func TestAgentsRepoBuiltinResolver_VersionPinned(t *testing.T) {
 	const sha = "abcdef1234567890abcdef1234567890abcdef12"
+	// The default path: no Forgejo agent-definition source is configured.
+	t.Setenv(forgejoURLEnv, "")
+	t.Setenv(forgejoAgentsRepoEnv, "")
+	t.Setenv(forgejoAgentsRefEnv, "")
 	var served atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served.Add(1)
@@ -413,10 +417,12 @@ func TestAgentsRepoBuiltinResolver_Unresolvable(t *testing.T) {
 
 	t.Run("unknown agent or no client", func(t *testing.T) {
 		client := &countingRefClient{FakeClient: forge.NewFakeClient()}
-		_, _, ok := agentsRepoBuiltinResolver(client, ui.New(io.Discard))(context.Background(), "custom", opts)
+		_, _, ok, err := agentsRepoBuiltinResolver(client, ui.New(io.Discard))(context.Background(), "custom", opts)
+		require.NoError(t, err)
 		assert.False(t, ok)
 		assert.Zero(t, client.getRef.Load())
-		_, _, ok = agentsRepoBuiltinResolver(nil, ui.New(io.Discard))(context.Background(), "triage", opts)
+		_, _, ok, err = agentsRepoBuiltinResolver(nil, ui.New(io.Discard))(context.Background(), "triage", opts)
+		require.NoError(t, err)
 		assert.False(t, ok)
 	})
 
@@ -424,7 +430,8 @@ func TestAgentsRepoBuiltinResolver_Unresolvable(t *testing.T) {
 		client := &countingRefClient{FakeClient: forge.NewFakeClient()}
 		resolve := agentsRepoBuiltinResolver(client, ui.New(io.Discard))
 		for _, name := range []string{"triage", "code"} {
-			_, _, ok := resolve(context.Background(), name, opts)
+			_, _, ok, err := resolve(context.Background(), name, opts)
+			require.NoError(t, err)
 			assert.False(t, ok)
 		}
 		assert.Equal(t, int32(1), client.getRef.Load())
@@ -623,7 +630,8 @@ func TestNewJiraBuiltinResolver_TokenAuth(t *testing.T) {
 		auth.Store("")
 		requests.Store(0)
 		opts := harness.ComposeOpts{WorkspaceRoot: t.TempDir()}
-		_, _, ok := newJiraBuiltinResolverFn()(context.Background(), "triage", opts)
+		_, _, ok, err := newJiraBuiltinResolverFn()(context.Background(), "triage", opts)
+		require.NoError(t, err)
 		assert.False(t, ok, "the fixture server has no agents repository")
 		assert.Positive(t, requests.Load(), "the resolver must attempt the ref lookup")
 		got, _ := auth.Load().(string)
