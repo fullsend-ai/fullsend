@@ -169,7 +169,13 @@ allowed to ask for that agent. See
      git's protocol is the fallback, for example when the rate limit is
      exhausted. Both lookups share a 30-second budget and never wait for a
      rate limit to reset. If neither resolves the ref in that time, the poll
-     fails before checkpoints advance.
+     fails before checkpoints advance. When a Forgejo agent-definition source
+     is configured (`FULLSEND_FORGEJO_URL`, `FULLSEND_FORGEJO_AGENTS_REPO` and
+     `FULLSEND_FORGEJO_AGENTS_REF`), the poller instead reads the built-in
+     agents from that repository at its pinned commit, as `fullsend run`
+     does. An invalid or unreadable source fails the poll and never falls
+     back to GitHub (see
+     [Agent definitions from a Forgejo instance](../../cli/run.md#agent-definitions-from-a-forgejo-instance)).
    - Every agent registered under `agents:` with a `source:` harness. An
      entry with a `source:` that has a built-in agent's name replaces that
      built-in.
