@@ -162,6 +162,14 @@ func (r *HarnessRouter) routeSlashCommand(event *NormalizedEvent, cmd string) ([
 		if event.Entity.Kind != "change_proposal" {
 			return nil, fmt.Sprintf("%q applies only to merge requests", cmd)
 		}
+		// Match GitHub's stop-fix job, which requires the comment body to
+		// be exactly the command. The shared parser trims trailing
+		// punctuation and ignores text after the first token, so without
+		// this a question such as "/fs-fix-stop? should we?" would engage
+		// the kill switch.
+		if body := strings.TrimSpace(event.Transition.Comment.Body); body != cmd {
+			return nil, fmt.Sprintf("%q: fix-stop must be the only text in the comment", cmd)
+		}
 		// GitHub's stop-fix job requires comment.user.type != 'Bot'; mirror
 		// that so bot-authored notes (including prompt-injected MR content
 		// that a review bot echoes) cannot engage the kill switch.

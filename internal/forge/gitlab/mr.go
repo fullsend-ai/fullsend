@@ -430,11 +430,11 @@ func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo stri
 	object := fmt.Sprintf("merge request !%d", number)
 	path := fmt.Sprintf("/projects/%s/merge_requests/%d", projectPath(owner, repo), number)
 
-	applied, known, err := c.addLabels(ctx, path, object, newLabels, true)
+	applied, err := c.addLabels(ctx, path, object, newLabels, true)
 	if err != nil {
 		return err
 	}
-	if !known {
+	if applied == nil {
 		// Treat an unverifiable response as a failure: reporting success
 		// without seeing the label is how a kill switch silently no-ops.
 		return fmt.Errorf("cannot verify label application on %s: response carried no labels", object)

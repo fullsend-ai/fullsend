@@ -606,6 +606,24 @@ func (m *mockClient) AddMergeRequestLabels(_ context.Context, _, _ string, mrIID
 			m.mrLabels[mrIID] = append(m.mrLabels[mrIID], label)
 		}
 	}
+	// Mirror the label onto the stored merge request so a later poll cycle
+	// sees it in the MR state, as GitLab would.
+	addUnique := func(current []string) []string {
+		for _, label := range labels {
+			if !slices.Contains(current, label) {
+				current = append(current, label)
+			}
+		}
+		return current
+	}
+	if mr := m.mr[mrIID]; mr != nil {
+		mr.Labels = addUnique(mr.Labels)
+	}
+	for i := range m.mrs {
+		if m.mrs[i].IID == mrIID {
+			m.mrs[i].Labels = addUnique(m.mrs[i].Labels)
+		}
+	}
 	return nil
 }
 

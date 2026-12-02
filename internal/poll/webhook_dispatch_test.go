@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -936,10 +937,10 @@ func TestRunWebhook_FixCommandCarriesRefetchedBodyAtCanonicalPath(t *testing.T) 
 }
 
 // TestRunWebhook_FixStopAppliesNoFixLabel is the end-to-end case for the
-// GitLab /fs-fix-stop command: a webhook-delivered note creates and
-// applies fullsend-no-fix to the MR, launches no pipeline, acknowledges
-// the command with an eyes reaction, and a replayed delivery applies
-// nothing further.
+// GitLab /fs-fix-stop command: a webhook-delivered note applies
+// fullsend-no-fix to the MR, launches no pipeline, acknowledges the
+// command with an eyes reaction, and a replayed delivery applies nothing
+// further.
 func TestRunWebhook_FixStopAppliesNoFixLabel(t *testing.T) {
 	mc := newMockClient()
 	mc.memberLevel[alice.ID] = 30 // Developer → write
@@ -1005,6 +1006,105 @@ func TestRun_SlashPollFixStopAppliesNoFixLabel(t *testing.T) {
 	slashState, _ := mc.getSlashState()
 	if _, ok := slashState.DispatchedKeysFast[dispatch.FixStopStage+":note-21"]; !ok {
 		t.Errorf("slash DispatchedKeysFast = %v, want %s:note-21", slashState.DispatchedKeysFast, dispatch.FixStopStage)
+	}
+}
+
+// TestFixStopSuppressesLaterBotFixRun is the end-to-end #9968 regression:
+// /fs-fix-stop applies fullsend-no-fix on one cycle, and a later cycle
+// must not dispatch fix for the Analyst's changes-requested marker. The
+// control case proves the marker path dispatches fix without the label.
+func TestFixStopSuppressesLaterBotFixRun(t *testing.T) {
+	newMockAndRouter := func() (*mockClient, *dispatch.HarnessRouter) {
+		mc := newMockClient()
+		mc.memberLevel[alice.ID] = 30
+		mc.projectPaths[7] = "group/project"
+		mc.mr[3] = sameProjectMR(3, "opened")
+		return mc, dispatch.NewHarnessRouter([]string{"triage", "code", "review", "fix", "retro"})
+	}
+
+	// seedMarker queues the Analyst's changes-requested note for an
+	// events-mode cycle, with the MR itself opened long before the cycle.
+	seedMarker := func(mc *mockClient) {
+		mc.mrs = []MergeRequest{*mc.mr[3]}
+		mc.mrs[0].CreatedAt = recent.Add(-time.Hour)
+		mc.mrNotes[3] = []Note{{
+			ID:        99,
+			Body:      "Please address this.\n\n" + forge.ChangesRequestedMarker,
+			Author:    UserRef{ID: 100, Username: "review-bot", Bot: true},
+			CreatedAt: recent,
+		}}
+		mc.setPollState(persistedPollState{LastPollAtFull: beforeRecent})
+	}
+
+	runEvents := func(t *testing.T, mc *mockClient, router *dispatch.HarnessRouter) {
+		t.Helper()
+		p := New(mc, router, "group/project", withTestSecret(Options{
+			Mode: "events", BotUserID: 100, AnalystUserID: 100,
+			PipelineRef: "main", GitLabURL: "https://gitlab.example.com",
+		}))
+		if err := p.Run(context.Background()); err != nil {
+			t.Fatalf("events poll Run: %v", err)
+		}
+	}
+
+	t.Run("control: marker dispatches fix without the label", func(t *testing.T) {
+		mc, router := newMockAndRouter()
+		seedMarker(mc)
+		runEvents(t, mc, router)
+
+		if len(mc.pipelineCalls) != 1 || mc.pipelineCalls[0].Variables["STAGE"] != "fix" {
+			t.Errorf("pipeline calls = %+v, want one fix dispatch", mc.pipelineCalls)
+		}
+	})
+
+	t.Run("after /fs-fix-stop", func(t *testing.T) {
+		mc, router := newMockAndRouter()
+		mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+		mc.events = []ProjectEvent{{
+			ID:        1,
+			Author:    alice,
+			CreatedAt: recent,
+			Note:      EventNote{ID: 21, NoteableType: "MergeRequest", NoteableIID: 3, Body: "/fs-fix-stop"},
+		}}
+		slash := New(mc, router, "group/project", withTestSecret(Options{
+			Mode: "slash", PipelineRef: "main", GitLabURL: "https://gitlab.example.com",
+		}))
+		if err := slash.Run(context.Background()); err != nil {
+			t.Fatalf("slash poll Run: %v", err)
+		}
+		if !slices.Contains(mc.mr[3].Labels, dispatch.NoFixLabel) {
+			t.Fatalf("MR !3 labels = %v, want %s applied", mc.mr[3].Labels, dispatch.NoFixLabel)
+		}
+
+		seedMarker(mc)
+		runEvents(t, mc, router)
+
+		if len(mc.pipelineCalls) != 0 {
+			t.Errorf("pipeline calls = %+v, want none: the no-fix label must suppress the bot fix", mc.pipelineCalls)
+		}
+	})
+}
+
+// TestRunWebhook_FixStopAllowedForMRAuthor checks the author escape
+// hatch: the MR author can stop fix without any project membership, so
+// the poller must resolve entity authorship and not fall back to role.
+func TestRunWebhook_FixStopAllowedForMRAuthor(t *testing.T) {
+	mc := newMockClient()
+	// sameProjectMR is authored by alice; no memberLevel entry means the
+	// role resolves to none.
+	mc.mr[3] = sameProjectMR(3, "opened")
+	mc.projectPaths[7] = "group/project"
+	mc.mrNotes[3] = []Note{{ID: 21, Body: "/fs-fix-stop", Author: alice, CreatedAt: recent}}
+	mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+
+	if err := newWebhookPoller(mc).RunWebhook(context.Background(), notePayload(t, "MergeRequest", alice.ID, 21, 3)); err != nil {
+		t.Fatalf("RunWebhook: %v", err)
+	}
+	if got := mc.mrLabels[3]; len(got) != 1 || got[0] != dispatch.NoFixLabel {
+		t.Errorf("MR !3 labels = %v, want [%s] from the MR author", got, dispatch.NoFixLabel)
+	}
+	if len(mc.pipelineCalls) != 0 {
+		t.Errorf("pipeline calls = %+v, want none for a control command", mc.pipelineCalls)
 	}
 }
 

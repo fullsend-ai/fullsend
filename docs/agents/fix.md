@@ -137,7 +137,10 @@ The fix agent enforces iteration caps to prevent infinite review-fix loops:
 | `/fs-fix` | PR comment | Triggers the fix agent on the PR |
 | `/fs-fix-stop` | PR comment | Disables the fix agent for this PR |
 
-Requires write-level repository permission (admin, maintain, or write).
+`/fs-fix` requires write-level repository permission (admin, maintain, or
+write). The PR/MR author may always run `/fs-fix-stop` on their own PR/MR;
+anyone else needs write-level permission or higher, and bot-authored
+comments cannot use it.
 
 The `/fs-fix` command accepts optional free-text instructions after the
 command. The text is passed to the agent as a human instruction, giving you

@@ -1069,6 +1069,33 @@ func TestAddMergeRequestLabels_NoContent(t *testing.T) {
 	assert.Contains(t, err.Error(), "cannot verify label application")
 }
 
+func TestAddMergeRequestLabels_MissingLabelsField(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// A 200 whose body omits labels cannot confirm the apply.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
+func TestAddMergeRequestLabels_NullLabels(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": nil})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
 func TestAddMergeRequestLabels_EmptyBody(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()

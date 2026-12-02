@@ -161,51 +161,47 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 // unreadable 2xx body cannot turn an applied label into an error.
 func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
 	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
-	_, _, err := c.addLabels(ctx, path, fmt.Sprintf("issue #%d", number), newLabels, false)
+	_, err := c.addLabels(ctx, path, fmt.Sprintf("issue #%d", number), newLabels, false)
 	return err
 }
 
 // addLabels sends GitLab's add_labels parameter to path and owns the
 // response body. When verify is false the body is closed unread. When it
-// is true, addLabels reports the object's labels and whether the response
-// actually carried them: a 204, an empty body, or a missing/null labels
-// field leaves the application unverified (known=false). A label that
-// does not already exist in the project is created automatically when
-// the caller may create labels.
-func (c *LiveClient) addLabels(ctx context.Context, path, object string, newLabels []string, verify bool) (labels []string, known bool, err error) {
+// is true, addLabels returns the object's labels from the response; a nil
+// result means the response carried no labels to verify against (204,
+// empty body, missing or null field). An empty non-nil result means the
+// response reported that no labels are on the object. A label that does
+// not already exist in the project is created automatically when the
+// caller may create labels.
+func (c *LiveClient) addLabels(ctx context.Context, path, object string, newLabels []string, verify bool) ([]string, error) {
 	if len(newLabels) == 0 {
-		return nil, false, nil
+		return nil, nil
 	}
 
 	resp, err := c.put(ctx, path, map[string]string{
 		"add_labels": strings.Join(newLabels, ","),
 	})
 	if err != nil {
-		return nil, false, fmt.Errorf("add labels to %s: %w", object, err)
+		return nil, fmt.Errorf("add labels to %s: %w", object, err)
 	}
 	if !verify || resp.StatusCode == http.StatusNoContent {
 		resp.Body.Close()
-		return nil, false, nil
+		return nil, nil
 	}
 
 	var result struct {
-		Labels json.RawMessage `json:"labels"`
+		Labels *gitlabLabels `json:"labels"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil, false, nil
+			return nil, nil
 		}
-		return nil, false, fmt.Errorf("decode labels for %s: %w", object, err)
+		return nil, fmt.Errorf("decode labels for %s: %w", object, err)
 	}
-	if len(result.Labels) == 0 || string(result.Labels) == "null" {
-		return nil, false, nil
+	if result.Labels == nil {
+		return nil, nil
 	}
-
-	var reported gitlabLabels
-	if err := json.Unmarshal(result.Labels, &reported); err != nil {
-		return nil, false, fmt.Errorf("decode labels for %s: %w", object, err)
-	}
-	return reported.strings(), true, nil
+	return result.Labels.strings(), nil
 }
 
 // newLabelColor is the color EnsureLabel gives a label it creates. GitLab

@@ -121,8 +121,8 @@ func TestDispatch_CreatesAPIpipelineAndAppendsRecord(t *testing.T) {
 }
 
 // TestDispatch_FixStopAppliesNoFixLabel covers the /fs-fix-stop control
-// stage: it creates the project label if needed, adds it to the merge
-// request, and launches no pipeline.
+// stage: it applies fullsend-no-fix to the merge request (GitLab creates
+// the label when it does not exist) and launches no pipeline.
 func TestDispatch_FixStopAppliesNoFixLabel(t *testing.T) {
 	mc := newMockClient()
 	p := newTestPoller(mc, Options{})
