@@ -155,13 +155,16 @@ func TestAdoptionProposalDropsSettingsTheManifestCannotHold(t *testing.T) {
 	assert.Contains(t, got, `agents[0]: unknown field "roles"`, "the note names the real problem")
 	assert.NotContains(t, got, "repos.yaml holds no such setting", "a live setting is not called removed")
 
-	// A `<<` merge key is YAML plumbing, not a removed setting: the
-	// pair is carried into the proposed entry (the combined-block
-	// probe reports any problem with it), and the settings difference
-	// says its merged settings fall back, never that the key is no
-	// longer a setting.
+	// A `<<` merge key is YAML plumbing, not a removed setting: its
+	// pairs are flattened into the proposed entry as plain top-level
+	// settings (so the proposal never carries a key the managed
+	// validator rejects as unknown), and the settings difference says
+	// its merged settings fall back, never that the key is no longer a
+	// setting.
 	existing = []byte("defaults: &d\n  kill_switch: false\n<<: *d\n")
 	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`,
+		"the merge key must not make the proposal fail managed validation")
 	current, err = overlayMapping(existing)
 	require.NoError(t, err)
 	entry = proposedManifestEntry(adoptionCfg(), current)
@@ -171,7 +174,64 @@ func TestAdoptionProposalDropsSettingsTheManifestCannotHold(t *testing.T) {
 	merged, hasConfig := mergedParse[0]["config"].(map[string]any)
 	require.True(t, hasConfig, "a merge key's settings still move under config")
 	assert.Equal(t, false, merged["kill_switch"], "the merged setting is carried, not dropped with its anchor key")
+	assert.NotContains(t, merged, "<<", "the merge key itself is never carried into the entry")
 	assert.Contains(t, got, "# removed: falls back to the base layer or code default")
+
+	// Explicit keys win over merged ones: the merge key cannot override
+	// a setting the file sets directly, and the first merge of a
+	// sequence to name a key wins over a later one.
+	existing = []byte("first: &f\n  kill_switch: true\n  roles: [triage]\nsecond: &s\n  kill_switch: false\n<<: [*f, *s]\nkill_switch: false\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`)
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	mergedParse = nil
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig = mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "the flattened settings still move under config")
+	assert.Equal(t, false, merged["kill_switch"], "an explicit key beats the merged ones")
+	assert.Equal(t, []any{"triage"}, merged["roles"], "a merged setting the file does not set is carried")
+	assert.NotContains(t, merged, "<<")
+
+	// Without an explicit key, the first merge of the sequence to name
+	// a key wins.
+	existing = []byte("first: &f\n  kill_switch: true\nsecond: &s\n  kill_switch: false\n<<: [*f, *s]\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`)
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	mergedParse = nil
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig = mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig)
+	assert.Equal(t, true, merged["kill_switch"], "the first merge to name a key wins")
+	assert.NotContains(t, merged, "<<")
+
+	// A merge key nested inside an anchor that is itself merged is
+	// flattened too: go-yaml resolves the doubly-merged setting as live,
+	// so the proposal carries it as a plain top-level setting and never
+	// leaves a literal `<<` pair behind to be dropped with a bogus
+	// "no such setting" note.
+	existing = []byte("inner: &i\n  kill_switch: false\nouter: &o\n  <<: *i\n<<: *o\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`,
+		"a nested merge key must not make the proposal fail managed validation")
+	assert.NotContains(t, got, `repos.yaml holds no such setting: "<<"`,
+		"a nested merge key is plumbing, not a dropped setting")
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	mergedParse = nil
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig = mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "the doubly-merged settings still move under config")
+	assert.Equal(t, false, merged["kill_switch"], "a setting merged through a nested merge key is carried")
+	assert.NotContains(t, merged, "<<")
 
 	// A key with a dedicated migration error is not dropped like an
 	// unknown key: the proposal keeps the pair so the combined-block
