@@ -181,6 +181,95 @@ func manifestHoldsKey(key *yaml.Node) bool {
 	return ok
 }
 
+// settingPair is one top-level key/value candidate of the proposed entry.
+type settingPair struct {
+	key *yaml.Node
+	val *yaml.Node
+}
+
+// flattenedPairs lists the top-level pairs of the existing file with `<<`
+// merge keys resolved to the settings they merge in: a merge key is YAML
+// plumbing, not a setting name, and a pair carried into the proposed block
+// as-is would fail the managed validator's unknown-field check. Explicit
+// keys win over merged ones, and the first merge to name a key wins, per
+// the YAML merge-key rules; every alias is expanded first (a relocated
+// alias could otherwise precede the anchor it names). Each flattened pair
+// then goes through the same drop filter and combined-block probe as an
+// explicit one, so a merged setting the manifest no longer holds is
+// dropped with a note and one it holds is carried.
+func flattenedPairs(current *yaml.Node) []settingPair {
+	var explicit, merged []settingPair
+	for i := 0; i+1 < len(current.Content); i += 2 {
+		key, val := expandYAMLAliases(current.Content[i]), expandYAMLAliases(current.Content[i+1])
+		if key.ShortTag() == "!!merge" {
+			merged = append(merged, mergePairs(val)...)
+			continue
+		}
+		explicit = append(explicit, settingPair{key: key, val: val})
+	}
+	pairs := explicit
+	seen := make(map[string]bool, len(explicit)+len(merged))
+	for _, p := range explicit {
+		seen[p.key.Value] = true
+	}
+	for _, p := range merged {
+		if seen[p.key.Value] {
+			continue
+		}
+		seen[p.key.Value] = true
+		pairs = append(pairs, p)
+	}
+	return pairs
+}
+
+// mergePairs lists the pairs a `<<` merge key's value merges in: a mapping,
+// or a sequence of mappings with the first naming a key winning. A merge
+// key nested inside those mappings is flattened the same way, with the
+// same precedence, so a setting merged through an anchor that is itself
+// merged is carried as a plain pair instead of being left behind a
+// literal `<<` key the drop filter would misreport. A value of any other
+// shape merges nothing (the file's own decode would have rejected it as
+// a map-merge error).
+func mergePairs(val *yaml.Node) []settingPair {
+	var out []settingPair
+	seen := make(map[string]bool)
+	add := func(m *yaml.Node) {
+		if m == nil || m.Kind != yaml.MappingNode {
+			return
+		}
+		var explicit, merged []settingPair
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			key, v := m.Content[i], m.Content[i+1]
+			if key.ShortTag() == "!!merge" {
+				merged = append(merged, mergePairs(v)...)
+				continue
+			}
+			explicit = append(explicit, settingPair{key: key, val: v})
+		}
+		for _, p := range explicit {
+			seen[p.key.Value] = true
+			out = append(out, p)
+		}
+		for _, p := range merged {
+			if seen[p.key.Value] {
+				continue
+			}
+			seen[p.key.Value] = true
+			out = append(out, p)
+		}
+	}
+	switch {
+	case val == nil:
+	case val.Kind == yaml.SequenceNode:
+		for _, item := range val.Content {
+			add(item)
+		}
+	default:
+		add(val)
+	}
+	return out
+}
+
 // proposedManifestEntry renders the repos.yaml entry that carries every
 // top-level setting of the existing file under the entry's config.
 func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
@@ -189,17 +278,12 @@ func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
 	scalar := func(v string) *yaml.Node { return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v} }
 	entry.Content = append(entry.Content, scalar("name"), scalar(cfg.Owner+"/"+cfg.Repo))
 	var dropped []string
-	for i := 0; i+1 < len(current.Content); i += 2 {
-		// Aliases are expanded before settings move under config: a
-		// relocated alias could otherwise precede the anchor it names.
-		key, val := expandYAMLAliases(current.Content[i]), expandYAMLAliases(current.Content[i+1])
-		// A `<<` merge key is YAML plumbing, not a setting name: the
-		// settings it merges in are live, so the pair is carried and the
-		// combined-block probe below reports any problem with them.
-		// A key with a dedicated migration error is carried the same way:
-		// the probe then reports where the setting moved, which a plain
-		// dropped-key note would lose.
-		if key.ShortTag() != "!!merge" && !manifestHoldsKey(key) && config.ManagedRemovedKeyError(key.Value) == nil {
+	for _, pair := range flattenedPairs(current) {
+		key, val := pair.key, pair.val
+		// A key with a dedicated migration error is carried rather than
+		// dropped: the combined-block probe below then reports where the
+		// setting moved, which a plain dropped-key note would lose.
+		if !manifestHoldsKey(key) && config.ManagedRemovedKeyError(key.Value) == nil {
 			dropped = append(dropped, key.Value)
 			continue
 		}
