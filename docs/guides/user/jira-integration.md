@@ -65,27 +65,60 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    `.fullsend/config.yaml`: set `base_url`, `project`, and
    `poll.enabled: true`, plus `poll.query` if you want a narrower candidate
    set. The poller reads these settings only from the config. See
-   [Custom JQL](#custom-jql). To poll several Jira projects, keep the
-   `tracker.jira` block (its `base_url` supplies the Jira site) and add an
-   [`entity_sources`](../../reference/config-reference.md#entity_sources)
-   entry named `legacy_tracker` with a `projects` list, then bind
-   `legacy_tracker` in every enabled agent's `entities.source` list. The
-   poller then searches all of that source's projects in one query. Do not
-   declare a separate `jira` connection: the poller refuses sources on
-   explicit Jira connections because it reuses the job's Jira credentials
-   only for the connection translated from `tracker.jira`.
-   `fullsend repos install` still manages the scheduled workflow from
-   `tracker.jira.poll.enabled`.
+   [Custom JQL](#custom-jql). Fullsend translates this block in memory into
+   `connections.jira` and the `jira` entity source. Do not add
+   [`entity_sources`](../../reference/config-reference.md#entity_sources) or
+   entity connections alongside `tracker`: a configuration that combines
+   them fails validation, and the poller refuses sources on explicit Jira
+   connections because it reuses the job's Jira credentials only for the
+   connection translated from `tracker.jira`.
+   `fullsend repos install` manages the scheduled workflow from effective Jira
+   discovery: `tracker.jira.poll.enabled`, or a Jira entity source with
+   `discovery` enabled that an agent binds. Install rejects discovery through
+   an explicit Jira connection before any write.
 5. **Run `fullsend repos install`** with either `--jira-token` (and optional
    `--jira-email`) or `--jira-client-id` and `--jira-client-secret`. On GitHub,
    install writes the scheduled workflow; on GitLab, it creates the pipeline
    schedule. See [Scheduled workflow](#scheduled-workflow) and
    [GitLab runtime](#gitlab-runtime).
-6. **Check which agents handle Jira events.** The poller dispatches an agent
-   only when its harness `trigger:` CEL expression matches the Jira event, and
-   produces zero dispatches for a harness with no trigger, its own or
-   inherited. The built-in triage and code harnesses ship triggers that match
-   Jira events, so they need no extra configuration:
+6. **Check which agents handle Jira events.** A fresh install needs no
+   `agents:` entries. Each poll run considers the following agents:
+
+   - The built-in triage and code agents, unless `agents:` in
+     `.fullsend/config.yaml` disables one with `enabled: false`. Review, fix,
+     retro and prioritize are never dispatched from Jira, so the poller does
+     not fetch them and one that is unavailable cannot fail a poll run. When
+     the config sets `roles:` (or setup ran with `--agents`), only the
+     built-in agents those roles select are considered: for example
+     `roles: [triage]` leaves out code, `coder` selects code, and an explicit
+     `roles: []` selects no built-in agent. An agent a role does not select is
+     never fetched.
+     The poller resolves it the same way
+     `fullsend run` does: from the `fullsend-ai/agents` release tag that
+     matches the fullsend release you run, or from `main` for a development
+     build. It reads the commit that ref points to at the start of the run.
+     Authentication uses the same token sources as `fullsend run`, in order:
+     `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth`. The shipped GitHub workflow
+     passes its read-only job token to the poll step as `GH_TOKEN`. On GitLab,
+     supply `GITHUB_TOKEN` as a CI/CD variable (see
+     [GitLab requirements](#requirements)). With no token, the lookup is
+     anonymous and shares GitHub's unauthenticated API rate limit with other
+     jobs using the same public IP address. A refused lookup fails the poll
+     before checkpoints advance.
+   - Every agent registered under `agents:` with a `source:` harness. An
+     entry with a `source:` that has a built-in agent's name replaces that
+     built-in.
+
+   An `agents:` entry without a `source:` only tunes a built-in agent. Two
+   examples are `- name: triage` with `runtime: claude`, and an entry with a
+   `harness:` block. The built-in agent still dispatches from Jira, and the
+   entry's settings apply. Each agent is considered once.
+
+   The poller dispatches an agent only when its harness `trigger:` CEL
+   expression matches the Jira event, and produces zero dispatches for a
+   harness with no trigger, its own or inherited. The built-in triage and
+   code harnesses ship triggers that match Jira events, so they need no
+   extra configuration:
 
    | Built-in agent | Jira events its trigger matches | From |
    |---|---|---|
@@ -93,11 +126,31 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    | code | A `/fs-code` comment from a human, or the `ready-to-code` label being added | The agents release that follows v0.52.0 ([agents#1842](https://github.com/fullsend-ai/agents/pull/1842)) |
 
    The actor still needs the role the agent requires. See
-   [Actor role resolution](#actor-role-resolution). The default prioritize
-   trigger also matches a `/fs-prioritize` comment on a Jira issue, but
-   prioritize has no Jira support yet
+   [Actor role resolution](#actor-role-resolution). The built-in prioritize
+   agent is not dispatched from Jira: a `/fs-prioritize` comment on a Jira
+   issue produces no dispatch, because prioritize has no Jira support yet
    ([#2266](https://github.com/fullsend-ai/fullsend/issues/2266)). Review,
-   fix and retro do not run from Jira events: see [How it works](#how-it-works).
+   fix and retro do not run from Jira events either: see
+   [How it works](#how-it-works). An agent you register with a `source:` is
+   considered whatever its name, so a custom harness with a valid Jira
+   `trigger:` still dispatches.
+
+   To stop a built-in agent from dispatching, add an `agents:` entry with
+   its name and `enabled: false`. This disables the agent on the code host
+   as well, not only for Jira. If the poller cannot fetch the triage or code
+   built-in harness, for example because `allowed_remote_resources` leaves out
+   the agents repository or the lookup is refused, it logs an error for that
+   agent and the poll run fails. To poll with no access to the agents
+   repository, register triage and code with a `source:` (a custom source
+   replaces the built-in, which is then not fetched). The
+   same holds when it cannot resolve or load any other selected, enabled
+   agent. The failure happens before any checkpoint advances, so the next
+   run tries again. When a cycle selects issues but no agent matches a
+   `/fs-*` command or a label change on them, it logs a
+   `jira-poll: selected N issue(s) but no agent matched` warning. Ordinary
+   comments never trigger it. That
+   warning names each event and the agents considered. See
+   [Troubleshooting](#troubleshooting).
 
    If your built-in agents are pinned to an earlier agents release, or for a
    custom agent, add a `trigger:` to a harness YAML file registered via
@@ -462,6 +515,10 @@ tracker:
     run_label: fs-code-agent
 ```
 
+With a [`connections.jira`](../../reference/config-reference.md#connections)
+entry instead of `tracker.jira`, set the label as
+`connections.jira.jira_agent_start_label`. It behaves the same way.
+
 `tracker.jira.run_label` has no default. Omit it or set it to `""` to disable
 label writes; Jira-sourced runs log that labeling was skipped. A configured
 name must not contain whitespace or control characters. Configuration validation
@@ -488,8 +545,8 @@ For a Jira-sourced run, `fullsend run` also sets two Jira URLs and the Jira acco
 
 | Variable | Value |
 |---|---|
-| `JIRA_BASE_URL` | `tracker.jira.base_url`. It replaces any inherited value, such as the `JIRA_BASE_URL` repository variable or the `jira_base_url` dispatch input, so config is the only source. |
-| `JIRA_API_URL` | The per-site API gateway base `{api_url}/ex/jira/{cloudId}`, with no trailing slash, where `api_url` is `tracker.jira.api_url` (default `https://api.atlassian.com`). It is the same base fullsend's own Jira client uses, and the cloud ID is discovered the same way, from `{base_url}/_edge/tenant_info`. |
+| `JIRA_BASE_URL` | The `base_url` of `connections.jira` (or `tracker.jira.base_url`). It replaces any inherited value, such as the `JIRA_BASE_URL` repository variable or the `jira_base_url` dispatch input, so config is the only source. |
+| `JIRA_API_URL` | The per-site API gateway base `{api_url}/ex/jira/{cloudId}`, with no trailing slash, where `api_url` is `connections.jira.api_url` (or `tracker.jira.api_url`; default `https://api.atlassian.com`). It is the same base fullsend's own Jira client uses, and the cloud ID is discovered the same way, from `{base_url}/_edge/tenant_info`. |
 | `JIRA_USER_EMAIL` | The trimmed `FULLSEND_JIRA_EMAIL`, or empty when that secret is unset or blank. A set value selects Basic auth for a bot account's token; an empty value selects Bearer auth for a service account's token. It replaces any inherited value. |
 
 The built-in agents send Jira REST calls to `${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/...`. Because `fullsend run` always sets `JIRA_API_URL` for a Jira-sourced run that starts, those calls go through the gateway, which accepts a service account's scoped token and an OAuth 2.0 access token; a bot user's classic token has been observed to work there too, though Atlassian does not promise it.
@@ -501,7 +558,7 @@ A Jira-sourced run fails closed. It stops before the sandbox starts, rather than
 | Discovery succeeds | The variables are set; the run continues |
 | Discovery fails or times out (10-second limit) | The run stops; the error names the site URL |
 | `fullsend run --offline` | The run stops: the gateway address needs a network lookup |
-| `tracker.jira` connection settings missing or invalid (for example `base_url` or `api_url` not `https`, or with credentials, a query, or a fragment) | The run stops; the URL is never printed |
+| `connections.jira` (or `tracker.jira`) connection settings missing or invalid (for example `base_url` or `api_url` not `https`, or with credentials, a query, or a fragment) | The run stops; the URL is never printed |
 
 Reference these variables only in a harness overlay that applies to Jira runs (`when: 'has(event.source) && event.source.system == "jira"'`). On a GitHub- or GitLab-sourced run, fullsend leaves them as they are, and an unset reference fails the run. The URLs and the email identify the site and the account; they are not authentication secrets. A [runner secret](../../cli/run.md#runner-secrets) (a key in `FULLSEND_GITHUB_RUNNER_SECRETS`) cannot override `JIRA_API_URL`, `JIRA_BASE_URL` or `JIRA_USER_EMAIL`.
 
@@ -542,11 +599,15 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
   a label not used anywhere on the Jira site (triage does not create new
   labels), and component changes skipped because the issue's current
   components could not be read.
-- **Retries:** comments are not duplicated. The code-stage update and the
-  sticky triage comments use fixed markers. Other triage comments use a marker
-  scoped to the CI run (`GITHUB_RUN_ID` or `CI_PIPELINE_ID`). A re-run of the
-  same workflow or pipeline edits its earlier comment, while a new triage run
-  posts a new one.
+- **Retries:** on GitHub and Jira a re-run posts a new comment at the end of
+  the thread instead of editing the earlier one (sticky comments were
+  removed), so a retried job posts a second copy of the comments its first
+  attempt already posted. The code-stage update and the triage comments use
+  fixed or run-scoped markers (`GITHUB_RUN_ID` or `CI_PIPELINE_ID`); the
+  run-scoped ones exist so a retried run can recognize its own earlier
+  comment, which find-and-edit turned into an update instead of a
+  duplicate. On GitLab, the triage scripts from the agents repo keep their
+  find-and-edit behaviour on a re-run of the same pipeline.
 - **Write failures:** a failed Jira write fails the step, so it is never
   reported as a success. For triage this covers label adds and removals,
   component updates, comments, and transitions. For code the step fails even
@@ -596,7 +657,7 @@ implementation
 | `FULLSEND_JIRA_TOKEN` | Scoped Jira API token for the poller and agent run-status updates; use instead of the client credentials below |
 | `FULLSEND_JIRA_EMAIL` | Bot account's email. Set it when the token belongs to a bot account; omit it for a service account's token. It selects Basic auth (email set) or Bearer auth (unset) everywhere, including the agents' sandbox Jira reads |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Alternative to `FULLSEND_JIRA_TOKEN`: a service account's OAuth 2.0 credential (see [Use OAuth 2.0 client credentials](#use-oauth-20-client-credentials-for-a-service-account)). The sandbox `jira` provider supports it; the built-in triage and code agents do not yet ([fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926)) |
-| `JIRA_BASE_URL` | Jira site URL used by built-in agent result-write scripts. For Jira-sourced runs, `fullsend run` replaces it with `tracker.jira.base_url` and also sets `JIRA_API_URL` (see [Jira connection variables in agent runs](#jira-connection-variables-in-agent-runs)) |
+| `JIRA_BASE_URL` | Jira site URL used by built-in agent result-write scripts. For Jira-sourced runs, `fullsend run` replaces it with `connections.jira.base_url` (or `tracker.jira.base_url`) and also sets `JIRA_API_URL` (see [Jira connection variables in agent runs](#jira-connection-variables-in-agent-runs)) |
 
 > **Upgrading:** Fullsend and the built-in agents no longer read the
 > `JIRA_TOKEN` and `JIRA_USER_EMAIL` repository secrets.
@@ -632,8 +693,9 @@ The poller and Jira-originated agent workflows use either the token and
 optional email or the OAuth client ID and secret. They take the Jira site and
 API gateway from `tracker.jira` in `.fullsend/config.yaml`. `fullsend repos
 install --jira-token --jira-email` or `--jira-client-id --jira-client-secret`
-writes the selected credentials for repositories whose
-`tracker.jira.poll.enabled` is `true`.
+writes the selected credentials for repositories whose effective Jira
+discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a bound Jira
+entity source has `discovery` enabled).
 
 `fullsend run` uses the `FULLSEND_JIRA_*` credentials for Jira status updates.
 It does not pass them to host-side pre/post/validation scripts by default. A
@@ -1042,7 +1104,8 @@ slash commands and label events.
 ## GitLab runtime
 
 Jira work items can also dispatch agents in a GitLab project. When
-`tracker.jira.poll.enabled` is true, `repos install` provisions the
+Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a bound Jira
+entity source has `discovery` enabled), `repos install` provisions the
 `fullsend jira poll` schedule, and the managed poll job runs the poller with
 `--target-forge gitlab`. The poller does
 not write a matrix for a downstream step. It starts each matched agent
@@ -1065,6 +1128,20 @@ for issues and merge requests.
   dispatches.
 - The effective config sets `tracker.jira.base_url`, `tracker.jira.project`,
   and `tracker.jira.poll.enabled: true` (see [Custom JQL](#custom-jql)).
+- When using built-in agents, the poll job needs HTTPS access to github.com,
+  including `api.github.com` and `raw.githubusercontent.com`, to resolve and
+  fetch `fullsend-ai/agents`. Set a GitHub token as a **masked, protected
+  `GITHUB_TOKEN` CI/CD variable** in the GitLab project. This is the same
+  variable `install-fullsend-cli.sh` accepts; the poll job inherits it and
+  the CLI uses it for the ref lookup. GitLab does not supply a GitHub token
+  automatically. `GH_TOKEN`, if also set, takes precedence for the poller.
+  GitLab job/role tokens and Jira credentials cannot replace this token.
+  Without a GitHub token or `gh auth`, the lookup is anonymous: GitHub allows
+  [60 unauthenticated API requests per hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users)
+  per public IP address, shared by every repository polling from that address.
+  Five repositories polling every five minutes can consume all 60 requests
+  with one ref lookup per cycle, before retries or other API calls. A
+  rate-limited lookup fails the poll without advancing checkpoints.
 - The poll job receives `FULLSEND_JIRA_TOKEN` and, for a bot user,
   `FULLSEND_JIRA_EMAIL`. A service account can use
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` instead (see
@@ -1078,8 +1155,9 @@ for issues and merge requests.
 - `JIRA_BASE_URL` is set as a protected CI/CD variable for the triage and
   code result-write scripts.
 
-For projects whose effective `tracker.jira.poll.enabled` is `true`,
-`repos install` writes the `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`
+For projects whose effective Jira discovery is enabled
+(`tracker.jira.poll.enabled` is `true`, or a bound Jira entity source has
+`discovery` enabled), `repos install` writes the `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`
 variables from `--jira-token` and `--jira-email`, or
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` from
 `--jira-client-id` and `--jira-client-secret`. It also creates the
@@ -1738,6 +1816,8 @@ However, more pollers against the same Jira project means more API calls per cyc
 | `jira: OAuth token request to "https://auth.atlassian.com/oauth/token" with FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET: unexpected status 401 (invalid_client)` | The service account's OAuth 2.0 client ID or secret is wrong, expired, or revoked | Create a new OAuth 2.0 credential for the service account and update `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` with `repos install --jira-client-id --jira-client-secret` |
 | `jira: set either FULLSEND_JIRA_TOKEN or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both` | Both credential types are set | Keep one. `repos install` removes the other set when you supply new credentials |
 | 200 on `/myself` but 403 on issue search | Org restricts personal API tokens for project data | Ask your Atlassian org admin to allow API token access for project data |
+| `::warning::jira-poll: selected N issue(s) but no agent matched any of their events` | The poller evaluated a `/fs-*` command or label change on the selected issues, but none matched an agent (ordinary comments are not counted). The warning lists each issue key and event, for example `PROJ-1 (comment_added /fs-code)`, and the agents considered | If the agent is missing from the list, check that it is not disabled under `agents:`. Otherwise, compare the event with the agent's harness `trigger:`, and check that the actor has the role the agent requires. See [Actor role resolution](#actor-role-resolution) |
+| `list triggered harnesses: no agents could be loaded` or `list triggered harnesses: some agents could not be loaded` | The poller could not fetch or load the harness of every agent it considers (`no agents`) or of at least one of them (`some agents`). The poller fails in both cases, so an event only the unavailable agent could match is not dropped. One cause is a network failure reaching the `fullsend-ai/agents` repository. Another is an `allowed_remote_resources` list that leaves it out | Check the `::error::harness dispatch: skipping` lines for each agent. No checkpoint advances, so the next poll run retries the same events |
 | No dispatches produced | No changes since last poll | Check the `lastCheck` entity property on the issue — the poller only dispatches for changes newer than this timestamp |
 | Agent comments or label changes re-dispatch in a loop | A different Jira account posted the agent output than the one the poller authenticates as | The poller classifies its own `/myself` account as `actor.kind: bot` and filters those events. The built-in agents post with the poller's own `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`. Confirm that a custom agent which posts comments or labels uses the same credential, not another account's token. Human follow-up, including `/fs-triage`, still dispatches |
 | Your own comments or label changes never dispatch | The poller's `FULLSEND_JIRA_TOKEN` belongs to your own Jira account | The poller classifies its own `/myself` account as `actor.kind: bot`, so that account's comments (including `/fs-triage`) and label changes are filtered with no error. Give the poller a dedicated account; see [Use a dedicated account for the poller](#use-a-dedicated-account-for-the-poller) |
@@ -1766,7 +1846,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | Triage or code results do not appear on the Jira issue | The built-in agents are pinned to a release that predates Jira result writes | Use built-in agents from the agents release that follows v0.52.0, or later. Re-pin a harness registered with `source:` or composed with `base:` with `fullsend agent update <name>`. See [Where built-in agent results appear](#where-built-in-agent-results-appear) |
 | Code run skipped; the Jira issue has a comment starting `An open pull request already addresses <KEY> — skipping automated implementation.` | An open pull request written by a person names the issue key in its title or description. Bot pull requests do not count | GitHub: comment `/fs-code --force` on the Jira issue. GitLab: close the merge request, then comment `/fs-code`. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
 | Code run skipped; the Jira issue has a comment starting `<KEY> has child issues — skipping automated implementation.` | The issue has child issues, open or closed. Subtasks do not count | Run the code agent on the child issues. On GitHub you can also comment `/fs-code --force` to implement the parent issue. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
-| Code step fails after the PR or MR was created | The Jira write of the code-stage update failed | Check the step log for the Jira error, and confirm the Jira credentials reach the agent job, that `tracker.jira.base_url` is set (a missing or invalid setting stops a Jira-sourced run before the sandbox, with a `jira-sourced run:` error in the run log), and that the account can comment on the issue. A re-run edits the existing update rather than posting a second one |
+| Code step fails after the PR or MR was created | The Jira write of the code-stage update failed | Check the step log for the Jira error, and confirm the Jira credentials reach the agent job, that `tracker.jira.base_url` is set (a missing or invalid setting stops a Jira-sourced run before the sandbox, with a `jira-sourced run:` error in the run log), and that the account can comment on the issue. A re-run posts a new update comment rather than editing the earlier one |
 
 ## See also
 
