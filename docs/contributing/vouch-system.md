@@ -5,7 +5,7 @@
 - To preview a sweep without closing or commenting, run `scripts/vouch-sweep.sh --dry-run fullsend-ai/fullsend` with a `GH_TOKEN` that can read the repository.
 - Org members and collaborators with write access bypass the vouch gate automatically.
 - Maintainers vouch users by commenting `/vouch` on a Vouch Request discussion. The `vouch-command` workflow appends the username to `.github/VOUCHED.td` on the `vouched` branch.
-- After a successful `/vouch`, the `vouch-command` workflow closes the Vouch Request discussion automatically with the `RESOLVED` reason. This includes the already-vouched case (the request is complete either way); maintainers do not need to close the discussion by hand.
+- After a successful `/vouch`, the `vouch-command` workflow closes the Vouch Request discussion automatically with the `RESOLVED` reason. This includes the already-vouched case (the request is complete either way); maintainers do not need to close the discussion by hand. If the automatic close fails, the workflow run logs a warning annotation; close the discussion by hand in that case.
 - Agent bot identities (`fullsend-ai-*[bot]`, `renovate-fullsend[bot]`, `github-actions[bot]`) are skipped automatically because they have `user.type: 'Bot'`.
 - The `vouched` branch is protected — only the `vouch-command` workflow (via `GITHUB_TOKEN`) can push to it. Do not push to, rebase, or target PRs at the `vouched` branch.
 - The vouch gate is separate from the e2e authorization gate. Vouch determines whether a PR stays open; e2e authorization determines whether tests run.
