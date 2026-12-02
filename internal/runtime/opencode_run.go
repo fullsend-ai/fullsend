@@ -193,7 +193,7 @@ func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv open
 	prelude := []string{
 		"cd " + shellQuote(params.RepoDir),
 		"&& mkdir -p " + shellQuote(sandboxTranscriptDir) + " " + shellQuote(sandbox.SandboxWorkspace+"/output"),
-		"&& " + openCodeBinaryPin(),
+		"&& " + openCodeBinaryPin(hooksEnabled),
 		"&& " + openCodeUtilityPin(),
 		"&& " + openCodeTrustedEnvPin(trustedEnv),
 	}
@@ -296,8 +296,8 @@ func openCodeExitPipeline(invocation []string, rcFile, transcript string) string
 // openCodeBinaryPin is the POSIX sh fragment that records where opencode is,
 // held to the trusted-PATH rule; see binaryPin. In the sandbox image opencode
 // is an ELF binary, so openCodeNodeVar is pinned empty there.
-func openCodeBinaryPin() string {
-	return binaryPin(openCodeBinaryVar, openCodeNodeVar, "opencode")
+func openCodeBinaryPin(hooksEnabled bool) string {
+	return binaryPin(openCodeBinaryVar, openCodeNodeVar, "opencode", hooksEnabled)
 }
 
 // openCodeCloudLocationExport exports GOOGLE_CLOUD_LOCATION only when

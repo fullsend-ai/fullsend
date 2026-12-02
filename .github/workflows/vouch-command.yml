@@ -60,6 +60,20 @@ jobs:
               }
             }
 
+            async function closeDiscussion() {
+              try {
+                const discussionId = await getDiscussionId();
+                const mutation = `mutation($discussionId: ID!) {
+                  closeDiscussion(input: {discussionId: $discussionId, reason: RESOLVED}) {
+                    discussion { number }
+                  }
+                }`;
+                await github.graphql(mutation, { discussionId });
+              } catch (e) {
+                console.log(`Warning: Could not close discussion: ${e.message}`);
+              }
+            }
+
             // --- Authorization ---
 
             let isMaintainer = false;
@@ -163,6 +177,7 @@ jobs:
               await postDiscussionComment(
                 `@${discussionAuthor} is already vouched. They can submit pull requests.`
               );
+              await closeDiscussion();
               return;
             }
 
@@ -214,5 +229,12 @@ jobs:
               '',
               'Please read [CONTRIBUTING.md](https://github.com/fullsend-ai/fullsend/blob/main/CONTRIBUTING.md) before submitting.',
             ].join('\n'));
+
+            // --- Close the request discussion ---
+
+            // The vouch is already recorded in VOUCHED.td, so a close
+            // failure must not fail the run — log it like the comment
+            // helper does.
+            await closeDiscussion();
 
             console.log(`Vouched ${discussionAuthor} (approved by ${commenter}).`);

@@ -112,7 +112,7 @@ Each role defines named privilege levels as keys. Built-in roles define **write*
 | **scribe** | read | — | — | write | — | — | — | — | — | read |
 | **coder** | write | read | write | write | — | read | — | — | — | read |
 | **fix** *(direct callers only)* | write | read | write | write | — | — | — | — | — | read |
-| **review** | read | — | write | write | — | read | — | — | — | read |
+| **review** | write | — | write | write | — | read | — | — | — | read |
 | **retro** | read | — | write | write | read | — | — | — | — | read |
 | **prioritize** | read | — | — | write | — | — | — | — | write | read |
 | **e2e** | write | — | write | write | write | — | write | write | — | read |
@@ -122,6 +122,13 @@ The **e2e** role also grants: `administration` (write), `members` (write), `secr
 The `fix` row is retained for direct callers that request the canonical `fix`
 role. The built-in fix dispatch stage uses `coder`, so the `coder` row and coder
 App registration control the code/fix rollout for normal dispatches.
+
+The **review** role needs `contents: write` because GitHub rejects the
+`resolveReviewThread` and `unresolveReviewThread` GraphQL mutations with
+`FORBIDDEN` for installation tokens that have `contents: read` and
+`pull_requests: write`. This gives review-role tokens repository write access,
+which widens the role's least-privilege scope. The `read` level stays
+read-only.
 
 ### Roll Out a GitHub App Permission
 
@@ -143,9 +150,14 @@ embedded mint source, and `AgentAppConfig` together; have mint intersect the
 requested role map with the installation's granted `permissions`; and have CLI
 `checkPermissions` warn with the installing org's Accept URL instead of failing
 **for optional permissions only**. Only permissions explicitly listed in `optionalRolePermissions`
-(currently `packages` for `coder` and direct `fix`-role callers) may be omitted when ungranted — all
+(currently `packages` for `coder` and direct `fix`-role callers, and `contents`
+for `review`) may be omitted when ungranted — all
 other permissions remain required and fail before the token POST, preserving
-the pre-existing behavior where GitHub's `422` surfaced immediately. Dropped
+the pre-existing behavior where GitHub's `422` surfaced immediately. An optional
+permission the installation grants at a lower level is kept at that level
+instead of being omitted: a `review` installation that has not accepted
+`contents: write` keeps minting with `contents: read`, and its review threads
+must be resolved by hand until it accepts. Dropped or downgraded
 optional permissions are logged with `org=` and `installation_id=`. The
 preflight avoids the two token-creation POSTs that the earlier
 packages-specific retry would incur for each lagging installation.
