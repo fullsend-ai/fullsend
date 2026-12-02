@@ -682,19 +682,21 @@ masking free text and enum values, which loses the review, and keeping a fragmen
 too short to be recognized as key material. Because one member holds only one line
 of a body, the values between the boundary members are also decided on their
 joined text: consecutive base64-only values are concatenated, and if the result
-looks like a body line — upper case, lower case and a base64-only character —
-every value in that run is masked. That catches a body split into short or
-digit-free chunks. An object key never joins the run — a key is structure, and
+looks like a body line — upper case, lower case and a base64-only character, plus
+a digit or a run of adjacent capitals — every value in that run is masked. That
+catches a body split into short or digit-free chunks, while a run of schema values
+such as `critical` + `ssrf` + `Makefile` reads as concatenated words and keeps its
+content. An object key never joins the run — a key is structure, and
 letting one join a group that also holds body material renames required schema
 keys such as `severity` and `file` — but it does not break the run either: the
 values on either side of a key are still consecutive body chunks once the key
 names are ignored, so a body stored in separate object members is reconstructed
-and masked. A value with punctuation or whitespace, or one shorter than four
-characters, breaks the run: those are free text or a short token rather than a
-body line. A hex-only value joined to base64 body material is masked with it; an
-isolated hex-only run is kept, because a PEM body is base64 while a hex run is
-more likely a commit SHA or a finding id. A single isolated fragment below the
-floor, with no neighbour to join it to, is still kept.
+and masked. A value with punctuation or whitespace breaks the run: those are free
+text or a structural token rather than a body line, while a short base64-only
+value joins it at any length. A hex-only value joined to base64 body material is
+masked with it; an isolated hex-only run is kept, because a PEM body is base64
+while a hex run is more likely a commit SHA or a finding id. A single isolated
+fragment below the floor, with no neighbour to join it to, is still kept.
 `.jsonl`/`.ndjson` files are sanitized one record at a time to preserve the
 record framing; a secret that spans records cannot be redacted without
 rewriting that framing, so only the records that carry it are replaced, and a
@@ -730,7 +732,9 @@ as findings in `security/findings.jsonl`. Because a replaced file or record lose
 everything the agent wrote into it, and because the run still exits 0, the reason
 a marker states is also emitted as a `::error::` workflow command whenever the
 job sets `GITHUB_ACTIONS=true`: one line for a file replaced whole, and one per
-distinct reason for a JSONL file whose records were replaced. GitHub Actions
+distinct reason for a JSONL file whose records were replaced. A leading UTF-8 BOM
+does not hide a marker: the comparison strips it, so a BOM-prefixed file or record
+that lost everything is still reported as removed. GitHub Actions
 renders these as error annotations. Forgejo Actions also sets `GITHUB_ACTIONS=true`,
 so its runner writes the same lines, but Forgejo has no annotation view: the
 runner prints them in the step log and the exit status stays 0.

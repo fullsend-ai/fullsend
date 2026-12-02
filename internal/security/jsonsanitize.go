@@ -68,8 +68,13 @@ var outputRemovalMarkers = []struct {
 // returns the reason it states. A replaced file loses the content the agent
 // wrote into it, so callers alert operators rather than let that loss pass
 // silently (#5705).
+//
+// A leading UTF-8 BOM is framing, not content. SanitizeJSONDocument restores the
+// mark on its fail-closed returns and a replaced JSONL record keeps the mark its
+// line carried, so the comparison strips it: otherwise a BOM-prefixed file or
+// record that lost everything would read as ordinary content and raise no alert.
 func OutputRemoval(sanitized []byte) (string, bool) {
-	trimmed := string(bytes.TrimSpace(sanitized))
+	trimmed := string(bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(sanitized), utf8BOM)))
 	for _, marker := range outputRemovalMarkers {
 		if trimmed == marker.document {
 			return marker.reason, true
@@ -217,14 +222,10 @@ var privateKeyMaterialRe = regexp.MustCompile(`[A-Za-z0-9+/]{16,}=*`)
 // pemChunkCandidateRe matches a string value that could be one segment of a PEM
 // body: every byte is in the base64 alphabet. A value with whitespace, a hyphen,
 // a period or any other punctuation is free text or a structural token, so it
-// breaks a run of segments rather than joining one.
+// breaks a run of segments rather than joining one. Short segments are candidates
+// too: a body can be split so that every member holds only a few characters, and
+// the run is judged on its joined text rather than on any one segment.
 var pemChunkCandidateRe = regexp.MustCompile(`^[A-Za-z0-9+/]+=*$`)
-
-// minPEMChunkLen is the shortest value treated as a candidate PEM body segment
-// in a joined run. A one- to three-character value between markers is more
-// likely a free-text note or a short token than a body line, so it breaks the
-// run rather than dragging its neighbours into a mask.
-const minPEMChunkLen = 4
 
 // jsonProvenance accumulates an order-preserving view of the decoded strings
 // in a document so a private-key block that spans members can be detected after
@@ -343,8 +344,10 @@ func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
 // is short or digit-free; a per-member test then accepts none of them and writes
 // the body back after the markers are masked, where the written-bytes rescan can
 // no longer see the block (#5705). Consecutive candidate segments are therefore
-// decided together. An object key never joins the run — a key is structure, and
-// letting one into the joined text renames required schema keys (severity,
+// decided together, whatever their individual length: a segment is a candidate
+// when it is made only of base64 characters, and the joined run is what has to
+// look like a body line. An object key never joins the run — a key is structure,
+// and letting one into the joined text renames required schema keys (severity,
 // category, file) — but it does not break the run either: the values on either
 // side of a key are still consecutive body chunks once the key names are ignored,
 // so a body stored in separate object members is reconstructed and masked. A key
@@ -385,7 +388,7 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			flush()
 			continue
 		}
-		if len(chunk) < minPEMChunkLen || !pemChunkCandidateRe.Match(chunk) {
+		if len(chunk) == 0 || !pemChunkCandidateRe.Match(chunk) {
 			flush()
 			continue
 		}
@@ -454,15 +457,27 @@ func pemBodyRun(run []byte) bool {
 // segments looks like PEM body material. It is the check maskSpanBody applies to
 // a body split across members: a chunk on its own may be shorter than the
 // material floor or carry no digit, but the joined body reconstructs both. It
-// does not require a digit, because a single chunk can legitimately be digit-free
-// and a body split so that every digit lands in another chunk would otherwise be
-// written back. It still requires upper case, lower case and a base64-only
-// character, which a hex SHA, a lowercase word, a path and free text do not have.
+// still requires upper case, lower case and a base64-only character, which a hex
+// SHA, a lowercase word, a path and free text do not have.
+//
+// A joined run is not automatically a body, though: consecutive schema values
+// read as concatenated words — a finding's "critical", "ssrf" and "Makefile" join
+// to "criticalssrfMakefile", which carries the case and base64 mix on its own. A
+// body line is base64 of binary key material, so it scatters digits and runs of
+// adjacent upper-case letters through the text, while the enum and path values
+// the schema constrains are lowercase words with one leading capital at most. A
+// digit anywhere in the run settles it; without one, the run must carry at least
+// two adjacent upper-case letters to be body material. A body split so that every
+// digit landed in a segment that broke the run, and that also has no adjacent
+// capitals, is not recognized here; such a body is still caught member by member
+// when a member is a whole body line (pemBodyRun), and the alternative — joining
+// every value between quoted markers — masked required schema fields and lost the
+// review (#5705).
 func pemBodyJoined(joined []byte) bool {
 	if len(joined) < 16 {
 		return false
 	}
-	var upper, lower, base64Only bool
+	var upper, lower, digit, base64Only bool
 	for _, b := range joined {
 		switch {
 		case b >= 'a' && b <= 'z':
@@ -471,11 +486,35 @@ func pemBodyJoined(joined []byte) bool {
 		case b >= 'A' && b <= 'Z':
 			upper = true
 			base64Only = base64Only || b > 'F'
+		case b >= '0' && b <= '9':
+			digit = true
 		case b == '+' || b == '/' || b == '=':
 			base64Only = true
 		}
 	}
-	return upper && lower && base64Only
+	if !upper || !lower || !base64Only {
+		return false
+	}
+	return digit || hasUpperRun(joined, 2)
+}
+
+// hasUpperRun reports whether text contains min consecutive upper-case letters.
+// Base64 of binary material produces those runs often; a concatenation of schema
+// words ("critical", "ssrf", "Makefile") produces none, and free text does not
+// reach the joined-run test because whitespace and punctuation break the run.
+func hasUpperRun(text []byte, min int) bool {
+	run := 0
+	for _, b := range text {
+		if b < 'A' || b > 'Z' {
+			run = 0
+			continue
+		}
+		run++
+		if run >= min {
+			return true
+		}
+	}
+	return false
 }
 
 // leafContaining returns the index of the leaf that fully contains [start, end),
@@ -756,12 +795,13 @@ func (v *jsonLineView) spanningRecordPrivateKeys() ([]bool, []Finding) {
 // records when their leaves carry key material. It is the record-level counterpart
 // of maskSpanBody: consecutive candidate leaves are decided together, because a
 // body split so that every line is short or digit-free is only recognizable once
-// the lines are joined. An object key never joins the run, since a key is
-// structure rather than body, but it does not break the run either: a body stored
-// in separate object members of one record is still reconstructed. A value with
-// punctuation or whitespace breaks the run: those are structural tokens and free
-// text, not body lines. A key whose own name is a body line carries key material,
-// so its record is covered on its own.
+// the lines are joined. A leaf joins a run at any length, since the joined text is
+// what has to look like a body line. An object key never joins the run, since a key
+// is structure rather than body, but it does not break the run either: a body
+// stored in separate object members of one record is still reconstructed. A value
+// with punctuation or whitespace breaks the run: those are structural tokens and
+// free text, not body lines. A key whose own name is a body line carries key
+// material, so its record is covered on its own.
 func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 	first, last := hit[0], hit[len(hit)-1]
 	var group []int
@@ -804,7 +844,7 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			flush()
 			continue
 		}
-		if len(text) < minPEMChunkLen || !pemChunkCandidateRe.Match(text) {
+		if len(text) == 0 || !pemChunkCandidateRe.Match(text) {
 			flush()
 			continue
 		}

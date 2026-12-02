@@ -418,6 +418,34 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 	}
 }
 
+// TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval pins that the UTF-8
+// BOM a replaced file keeps does not hide the loss. The mark is framing, not
+// content, so a BOM-prefixed document that was replaced whole is still announced;
+// before this the marker read as ordinary content and the run stayed silent
+// (#5705).
+func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
+	const secret = `"v1","k2"`
+	security.ResetRuntimeSecretsForTest()
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	t.Cleanup(security.ResetRuntimeSecretsForTest)
+	t.Setenv("GITHUB_ACTIONS", "true")
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-result.json")
+	content := append([]byte("\ufeff"), []byte(`{"k1":"v1","k2":"v2"}`)...)
+	require.NoError(t, os.WriteFile(path, content, 0o644))
+
+	var output bytes.Buffer
+	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&output)))
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.True(t, bytes.HasPrefix(got, []byte("\ufeff")), "the encoding mark must survive: %q", got)
+	assert.True(t, json.Valid(bytes.TrimPrefix(got, []byte("\ufeff"))), "a replaced file must still be valid JSON: %s", got)
+	assert.NotContains(t, string(got), secret)
+	assert.Contains(t, output.String(), "::error::Output file replaced with a fail-closed marker")
+}
+
 func TestScanOutputFiles_QuietJSONFallbackDoesNotPrintPath(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-chosen-secret-name.json")

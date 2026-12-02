@@ -271,6 +271,56 @@ func TestSanitizeJSONDocument_MarkerSplitAcrossMembersMasked(t *testing.T) {
 	assert.NotContains(t, string(out), "PRIVATE KEY-----")
 }
 
+// TestSanitizeJSONDocument_SchemaFieldsBetweenQuotedMarkersKept pins the other
+// side of the joined-run rule: the values between a quoted header and footer are
+// not body material just because they are consecutive. A finding's severity,
+// category and file join into "criticalssrfMakefile", which carries the case and
+// base64 mix a body line has, and masking them failed the review schema and lost
+// the review — the outcome this change exists to prevent (#5705).
+func TestSanitizeJSONDocument_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"action":"comment","repo":"acme/widgets","pr_number":12,` +
+		`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"quotes a key",` +
+		`"findings":[` +
+		`{"severity":"high","category":"logic-error","file":"a.go","description":"quotes the ` + pemBegin + ` header"},` +
+		`{"severity":"critical","category":"ssrf","file":"Makefile","description":"quotes the ` + pemEnd + ` footer"}]}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers themselves are masked")
+	assert.Contains(t, string(out), `"severity":"critical"`, "a schema value is not body material")
+	assert.Contains(t, string(out), `"category":"ssrf"`, "a schema value is not body material")
+	assert.Contains(t, string(out), `"file":"Makefile"`, "a schema value is not body material")
+	assertReviewResultSchemaValid(t, out)
+}
+
+// TestSanitizeJSONDocument_ShortBodyChunksMasked pins that a body split into
+// chunks shorter than the material floor is still masked. Each chunk is too short
+// for the per-value test, so the run is decided on its joined text and every
+// contributing chunk is covered; a length floor per chunk let the body survive
+// once the boundary markers were masked (#5705).
+func TestSanitizeJSONDocument_ShortBodyChunksMasked(t *testing.T) {
+	p := OutputPipeline()
+	chunks := []string{"MII", "Eow", "IB", "AAK", "CAQ", "EA"}
+	quoted := []string{`"` + pemBegin + `"`}
+	for _, chunk := range chunks {
+		quoted = append(quoted, `"`+chunk+`"`)
+	}
+	quoted = append(quoted, `"`+pemEnd+`"`)
+	doc := []byte(`{"lines":[` + strings.Join(quoted, ",") + `]}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	for _, chunk := range chunks {
+		assert.NotContains(t, string(out), chunk, "a short body chunk must not survive")
+	}
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+}
+
 // TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersMasked pins the regression a
 // reviewer found: a body split across members into chunks that are each short,
 // digit-free, or hex-looking was written back after the boundary markers were
@@ -680,6 +730,8 @@ func TestOutputRemoval(t *testing.T) {
 		"invalid json":  {failClosedInvalidJSON + "\n", "redaction would invalidate JSON", true},
 		"cross-record":  {failClosedCrossRecordJSON, "a secret spanned multiple records", true},
 		"spans members": {failClosedSpansMembersJSON, "a private key block spans JSON framing", true},
+		"bom prefixed":  {"\ufeff" + failClosedSpansMembersJSON, "a private key block spans JSON framing", true},
+		"bom and space": {"\ufeff " + failClosedInvalidJSON + "\r\n", "redaction would invalidate JSON", true},
 		"ordinary doc":  {`{"error":"not a removal marker"}`, "", false},
 		"not json":      {"plain prose", "", false},
 		"empty":         {"", "", false},
@@ -706,6 +758,16 @@ func TestOutputRecordRemovals(t *testing.T) {
 		[]string{"a secret spanned multiple records", "a private key block spans JSON framing"},
 		OutputRecordRemovals(stream))
 	assert.Empty(t, OutputRecordRemovals([]byte(`{"event":"clean"}`+"\n")))
+}
+
+// TestOutputRecordRemovals_BOMFirstRecord pins that a replaced first record keeps
+// the BOM its line carried, and that the mark does not hide the loss: the record
+// is still reported, so the operator alert is not skipped (#5705).
+func TestOutputRecordRemovals_BOMFirstRecord(t *testing.T) {
+	stream := []byte("\ufeff" + failClosedCrossRecordJSON + "\n" + `{"event":"clean"}` + "\n")
+	assert.Equal(t,
+		[]string{"a secret spanned multiple records"},
+		OutputRecordRemovals(stream))
 }
 
 // TestJSONProvenance_UnmappableBlock pins the defensive fallback: a block that no
@@ -1775,6 +1837,54 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysMasked(t *testing.T
 	}
 	assert.NotContains(t, string(out), "BEGIN RSA")
 	assert.NotContains(t, string(out), "END RSA")
+}
+
+// TestSanitizeJSONLines_SchemaFieldsBetweenQuotedMarkersKept is the record-level
+// half of the joined-run rule: a middle record whose values are schema fields
+// joins into "criticalssrfMakefile" and must keep its content, so the review the
+// transcript describes is not discarded (#5705).
+func TestSanitizeJSONLines_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
+	p := OutputPipeline()
+	content := []byte(
+		`{"note":"quotes the ` + pemBegin + ` header"}` + "\n" +
+			`{"severity":"critical","category":"ssrf","file":"Makefile"}` + "\n" +
+			`{"note":"quotes the ` + pemEnd + ` footer"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 3, "record count must not change")
+	assert.Contains(t, lines[1], `"category":"ssrf"`, "a schema value is not body material")
+	assert.Contains(t, lines[1], `"file":"Makefile"`, "a schema value is not body material")
+	assert.NotContains(t, lines[0], "PRIVATE KEY-----")
+	assert.NotContains(t, lines[2], "PRIVATE KEY-----")
+	for _, line := range lines {
+		assert.True(t, json.Valid([]byte(line)), "every record must stay valid JSON: %s", line)
+	}
+}
+
+// TestSanitizeJSONLines_ShortBodyChunksCovered pins that a middle record holding
+// a body in chunks shorter than the material floor is replaced, not written back
+// with its body intact (#5705).
+func TestSanitizeJSONLines_ShortBodyChunksCovered(t *testing.T) {
+	p := OutputPipeline()
+	content := []byte(
+		`{"note":"` + pemBegin + `"}` + "\n" +
+			`["MII","Eow","IB","AAK","CAQ","EA"]` + "\n" +
+			`{"note":"` + pemEnd + `"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	for _, chunk := range []string{"MII", "Eow", "IB", "AAK", "CAQ", "EA"} {
+		assert.NotContains(t, string(out), `"`+chunk+`"`, "a short body chunk must not survive")
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 3, "record count must not change")
+	for _, line := range lines {
+		assert.True(t, json.Valid([]byte(line)), "each replaced record must stay valid JSON: %s", line)
+	}
 }
 
 // TestSanitizeJSONLines_BodyChunksSplitAcrossObjectKeysCovered is the JSONL half:
