@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,6 +69,15 @@ func TestParseLocalCommits(t *testing.T) {
 		commits, err := parseLocalCommits([]byte(""))
 		require.NoError(t, err)
 		assert.Empty(t, commits)
+	})
+
+	t.Run("record with empty SHA is skipped", func(t *testing.T) {
+		out := []byte("\x00A <a@x>\x00orphan record\x00sha2\x00B <b@x>\x00real commit\x00")
+		commits, err := parseLocalCommits(out)
+		require.NoError(t, err)
+		require.Len(t, commits, 1)
+		assert.Equal(t, "sha2", commits[0].SHA)
+		assert.Equal(t, "real commit", commits[0].Message)
 	})
 
 	t.Run("trailing newline ignored", func(t *testing.T) {
@@ -177,6 +188,37 @@ func TestParseDiffTreeNUL(t *testing.T) {
 		out := []byte(":100644 100644 abc\x00file.go\x00")
 		_, err := parseDiffTreeNUL(out)
 		assert.Error(t, err)
+	})
+
+	t.Run("non-metadata field is skipped", func(t *testing.T) {
+		// A stray field that does not begin with ":" is not a record
+		// header and must be skipped rather than parsed as one.
+		out := []byte("stray\x00:000000 100644 0000000 abcdef1 A\x00real.go\x00")
+		changes, err := parseDiffTreeNUL(out)
+		require.NoError(t, err)
+		require.Len(t, changes, 1)
+		assert.Equal(t, "real.go", changes[0].Path)
+	})
+
+	t.Run("rename record missing new path", func(t *testing.T) {
+		out := []byte(":100644 100644 abcdef1 abcdef1 R100\x00only/old.go")
+		_, err := parseDiffTreeNUL(out)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "rename record missing paths")
+	})
+
+	t.Run("copy record missing new path", func(t *testing.T) {
+		out := []byte(":100644 100644 abcdef1 abcdef1 C100\x00only/orig.go")
+		_, err := parseDiffTreeNUL(out)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "copy record missing paths")
+	})
+
+	t.Run("record missing path", func(t *testing.T) {
+		out := []byte(":100644 100644 abcdef1 1234567 M")
+		_, err := parseDiffTreeNUL(out)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing path")
 	})
 }
 
@@ -648,6 +690,310 @@ func TestNewPushSignedCmd_requiredFlags(t *testing.T) {
 	})
 }
 
+// errInjected is a sentinel for FakeClient error injection.
+var errInjected = errors.New("injected failure")
+
+// getBranchRefFailer wraps a forge.Client and fails the Nth GetBranchRef
+// call, so tests can target the second lookup (the existing-branch ref)
+// while letting the first (the base ref) succeed.
+type getBranchRefFailer struct {
+	forge.Client
+	calls  int
+	failOn int
+}
+
+func (g *getBranchRefFailer) GetBranchRef(ctx context.Context, owner, repo, branch string) (string, error) {
+	g.calls++
+	if g.calls == g.failOn {
+		return "", errInjected
+	}
+	return g.Client.GetBranchRef(ctx, owner, repo, branch)
+}
+
+// newBaseRepo creates a temp repo with one commit on main, then checks
+// out branch and returns the repo dir plus the base (main) SHA.
+func newBaseRepo(t *testing.T, branch string) (repoDir, baseSHA string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	gitInit(t, repoDir)
+	writeFile(t, repoDir, "base.txt", "base\n")
+	gitAddCommit(t, repoDir, "initial")
+	baseSHA = gitHeadSHA(t, repoDir)
+	gitCheckoutBranch(t, repoDir, branch)
+	return repoDir, baseSHA
+}
+
+func TestPushSignedCommits_listLocalCommitsError(t *testing.T) {
+	// A directory that is not a git repository makes `git log` fail.
+	err := pushSignedCommits(context.Background(), &forge.FakeClient{}, "org", "repo", "feature", "main", t.TempDir())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "listing local commits")
+}
+
+func TestPushSignedCommits_remoteBaseRefError(t *testing.T) {
+	repoDir, _ := newBaseRepo(t, "feature")
+	writeFile(t, repoDir, "new.go", "package new\n")
+	gitAddCommit(t, repoDir, "feature commit")
+
+	fc := &forge.FakeClient{Errors: map[string]error{"GetBranchRef": errInjected}}
+
+	err := pushSignedCommits(context.Background(), fc, "org", "repo", "feature", "main", repoDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "getting remote base branch")
+	assert.ErrorIs(t, err, errInjected)
+}
+
+func TestPushSignedCommits_skipsEmptyCommit(t *testing.T) {
+	repoDir, baseSHA := newBaseRepo(t, "feature")
+	gitEmptyCommit(t, repoDir, "empty commit")
+	writeFile(t, repoDir, "real.go", "package real\n")
+	gitAddCommit(t, repoDir, "real commit")
+
+	fc := &forge.FakeClient{BranchRefs: map[string]string{"org/repo/main": baseSHA}}
+
+	err := pushSignedCommits(context.Background(), fc, "org", "repo", "feature", "main", repoDir)
+	require.NoError(t, err)
+
+	// Only the non-empty commit is replayed.
+	require.Len(t, fc.CommittedFilesToBranch, 1)
+	assert.Contains(t, fc.CommittedFilesToBranch[0].Message, "real commit")
+}
+
+func TestPushSignedCommits_allCommitsEmpty(t *testing.T) {
+	repoDir, baseSHA := newBaseRepo(t, "feature")
+	gitEmptyCommit(t, repoDir, "empty one")
+	gitEmptyCommit(t, repoDir, "empty two")
+
+	fc := &forge.FakeClient{BranchRefs: map[string]string{"org/repo/main": baseSHA}}
+
+	err := pushSignedCommits(context.Background(), fc, "org", "repo", "feature", "main", repoDir)
+	require.NoError(t, err)
+
+	// No branch is created when there is nothing to replay.
+	assert.Empty(t, fc.CreatedBranchSHAs)
+	assert.Empty(t, fc.CommittedFilesToBranch)
+}
+
+func TestPushSignedCommits_buildTreeFilesError(t *testing.T) {
+	repoDir, baseSHA := newBaseRepo(t, "feature")
+	// A symlink has mode 120000, which buildTreeFiles rejects.
+	require.NoError(t, os.Symlink("base.txt", filepath.Join(repoDir, "link.txt")))
+	gitAddCommit(t, repoDir, "add symlink")
+
+	fc := &forge.FakeClient{BranchRefs: map[string]string{"org/repo/main": baseSHA}}
+
+	err := pushSignedCommits(context.Background(), fc, "org", "repo", "feature", "main", repoDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "building tree files for commit")
+	assert.Contains(t, err.Error(), "unsupported mode 120000")
+
+	// Validation happens before branch creation, so no stray branch is left.
+	assert.Empty(t, fc.CreatedBranchSHAs)
+}
+
+func TestPushSignedCommits_createBranchError(t *testing.T) {
+	repoDir, baseSHA := newBaseRepo(t, "feature")
+	writeFile(t, repoDir, "new.go", "package new\n")
+	gitAddCommit(t, repoDir, "feature commit")
+
+	fc := &forge.FakeClient{
+		BranchRefs: map[string]string{"org/repo/main": baseSHA},
+		Errors:     map[string]error{"CreateBranchFromSHA": errInjected},
+	}
+
+	err := pushSignedCommits(context.Background(), fc, "org", "repo", "feature", "main", repoDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `creating remote branch "feature"`)
+	assert.ErrorIs(t, err, errInjected)
+	assert.Empty(t, fc.CommittedFilesToBranch)
+}
+
+func TestPushSignedCommits_existingBranchRefError(t *testing.T) {
+	repoDir, baseSHA := newBaseRepo(t, "feature")
+	writeFile(t, repoDir, "new.go", "package new\n")
+	gitAddCommit(t, repoDir, "feature commit")
+
+	fc := &forge.FakeClient{
+		BranchRefs:       map[string]string{"org/repo/main": baseSHA},
+		ExistingBranches: map[string]bool{"org/repo/feature": true},
+	}
+	// The base lookup succeeds; the existing-branch lookup fails.
+	client := &getBranchRefFailer{Client: fc, failOn: 2}
+
+	err := pushSignedCommits(context.Background(), client, "org", "repo", "feature", "main", repoDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `getting existing branch "feature" ref`)
+	assert.ErrorIs(t, err, errInjected)
+}
+
+func TestPushSignedCommits_commitFilesError(t *testing.T) {
+	repoDir, baseSHA := newBaseRepo(t, "feature")
+	writeFile(t, repoDir, "new.go", "package new\n")
+	gitAddCommit(t, repoDir, "feature commit")
+
+	fc := &forge.FakeClient{
+		BranchRefs: map[string]string{"org/repo/main": baseSHA},
+		Errors:     map[string]error{"CommitFilesToBranch": errInjected},
+	}
+
+	err := pushSignedCommits(context.Background(), fc, "org", "repo", "feature", "main", repoDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pushing commit")
+	assert.ErrorIs(t, err, errInjected)
+}
+
+func TestPushSignedCommits_commitReportedUnchanged(t *testing.T) {
+	repoDir, baseSHA := newBaseRepo(t, "feature")
+	writeFile(t, repoDir, "new.go", "package new\n")
+	gitAddCommit(t, repoDir, "feature commit")
+
+	unchanged := false
+	fc := &forge.FakeClient{
+		BranchRefs:         map[string]string{"org/repo/main": baseSHA},
+		CommitFilesChanged: &unchanged,
+	}
+
+	// A commit the API reports as a no-op is logged as skipped, not an error.
+	err := pushSignedCommits(context.Background(), fc, "org", "repo", "feature", "main", repoDir)
+	require.NoError(t, err)
+	require.Len(t, fc.CommittedFilesToBranch, 1)
+}
+
+func TestBuildTreeFiles_readFileError(t *testing.T) {
+	repoDir := t.TempDir()
+	gitInit(t, repoDir)
+	writeFile(t, repoDir, "present.txt", "content\n")
+	gitAddCommit(t, repoDir, "initial")
+	sha := gitHeadSHA(t, repoDir)
+
+	// The path does not exist at this commit, so `git show sha:path` fails.
+	changes := []localFileChange{{Status: "A", Mode: "100644", Path: "absent.txt"}}
+	_, err := buildTreeFiles(repoDir, sha, changes)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reading absent.txt at")
+}
+
+func TestListLocalCommits_gitError(t *testing.T) {
+	_, err := listLocalCommits(t.TempDir(), "main")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "git log main..HEAD")
+}
+
+func TestListCommitChanges_gitError(t *testing.T) {
+	_, err := listCommitChanges(t.TempDir(), "deadbeef")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "git diff-tree deadbeef")
+}
+
+func TestGitRevParseVerify(t *testing.T) {
+	repoDir := t.TempDir()
+	gitInit(t, repoDir)
+	writeFile(t, repoDir, "f.txt", "x\n")
+	gitAddCommit(t, repoDir, "initial")
+
+	t.Run("resolves HEAD", func(t *testing.T) {
+		sha, err := gitRevParseVerify(repoDir, "HEAD")
+		require.NoError(t, err)
+		assert.Equal(t, gitHeadSHA(t, repoDir), sha)
+	})
+
+	t.Run("unknown ref errors", func(t *testing.T) {
+		_, err := gitRevParseVerify(repoDir, "no-such-ref")
+		require.Error(t, err)
+	})
+}
+
+func TestGitMergeBaseIsAncestor_gitError(t *testing.T) {
+	repoDir := t.TempDir()
+	gitInit(t, repoDir)
+	writeFile(t, repoDir, "f.txt", "x\n")
+	gitAddCommit(t, repoDir, "initial")
+
+	// An unknown ref makes git exit non-zero with a code other than 1,
+	// which must surface as an error rather than a false "not ancestor".
+	_, err := gitMergeBaseIsAncestor(repoDir, "no-such-ref")
+	require.Error(t, err)
+}
+
+func TestCmdOutputWithStderr(t *testing.T) {
+	repoDir := t.TempDir()
+	gitInit(t, repoDir)
+
+	t.Run("failure includes git stderr", func(t *testing.T) {
+		cmd := exec.Command("git", "rev-parse", "--verify", "no-such-ref")
+		cmd.Dir = repoDir
+		_, err := cmdOutputWithStderr(cmd)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exit status", "the exec error should be preserved")
+		assert.Contains(t, err.Error(), "fatal:", "git's stderr should be preserved")
+	})
+
+	t.Run("failure with no stderr returns bare error", func(t *testing.T) {
+		// The command never starts, so nothing is written to stderr.
+		cmd := exec.Command("git", "status")
+		cmd.Dir = filepath.Join(t.TempDir(), "does-not-exist")
+		_, err := cmdOutputWithStderr(cmd)
+		require.Error(t, err)
+	})
+
+	t.Run("success returns stdout", func(t *testing.T) {
+		cmd := exec.Command("git", "rev-parse", "--is-inside-work-tree")
+		cmd.Dir = repoDir
+		out, err := cmdOutputWithStderr(cmd)
+		require.NoError(t, err)
+		assert.Equal(t, "true", strings.TrimSpace(string(out)))
+	})
+}
+
+func TestNewPushSignedCmd_missingToken(t *testing.T) {
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	old := ghAuthTokenFn
+	t.Cleanup(func() { ghAuthTokenFn = old })
+	ghAuthTokenFn = func() ([]byte, error) { return nil, errInjected }
+
+	cmd := newPushSignedCmd()
+	cmd.SetArgs([]string{"--repo", "org/repo", "--branch", "feature", "--base", "main", "--repo-dir", t.TempDir()})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errGitHubTokenMissing)
+	assert.Contains(t, err.Error(), "--token", "the message should name the command's token flag")
+}
+
+func TestNewPushSignedCmd_runsAgainstRepoDir(t *testing.T) {
+	// HEAD is main and --base is main, so there is nothing to push and
+	// the command returns before making any API call.
+	repoDir := t.TempDir()
+	gitInit(t, repoDir)
+	writeFile(t, repoDir, "f.txt", "x\n")
+	gitAddCommit(t, repoDir, "initial")
+
+	cmd := newPushSignedCmd()
+	cmd.SetArgs([]string{
+		"--repo", "org/repo", "--branch", "feature", "--base", "main",
+		"--repo-dir", repoDir, "--token", "fake-token",
+	})
+	require.NoError(t, cmd.Execute())
+}
+
+func TestNewPushSignedCmd_defaultsRepoDirToWorkingDirectory(t *testing.T) {
+	repoDir := t.TempDir()
+	gitInit(t, repoDir)
+	writeFile(t, repoDir, "f.txt", "x\n")
+	gitAddCommit(t, repoDir, "initial")
+
+	t.Setenv("REPO_DIR", "")
+	t.Chdir(repoDir)
+
+	// With no --repo-dir, the command operates on the current directory.
+	cmd := newPushSignedCmd()
+	cmd.SetArgs([]string{
+		"--repo", "org/repo", "--branch", "feature", "--base", "main",
+		"--token", "fake-token",
+	})
+	require.NoError(t, cmd.Execute())
+}
+
 // Test helpers for local git operations.
 
 func gitInit(t *testing.T, dir string) {
@@ -666,6 +1012,11 @@ func gitAddCommit(t *testing.T, dir, message string) {
 func gitCommit(t *testing.T, dir, message string) {
 	t.Helper()
 	run(t, dir, "git", "commit", "-m", message)
+}
+
+func gitEmptyCommit(t *testing.T, dir, message string) {
+	t.Helper()
+	run(t, dir, "git", "commit", "--allow-empty", "-m", message)
 }
 
 func gitCheckoutBranch(t *testing.T, dir, branch string) {
