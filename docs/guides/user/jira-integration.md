@@ -69,13 +69,14 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    `connections.jira` and the `jira` entity source. Do not add
    [`entity_sources`](../../reference/config-reference.md#entity_sources) or
    entity connections alongside `tracker`: a configuration that combines
-   them fails validation, and the poller refuses sources on explicit Jira
-   connections because it reuses the job's Jira credentials only for the
-   connection translated from `tracker.jira`.
+   them fails validation. You can instead declare `connections.jira` and a
+   Jira entity source directly, without `tracker`. The poller uses the job's
+   default Jira credentials for `connections.jira`, whether it is declared or
+   translated, and refuses sources on Jira connections with any other name.
    `fullsend repos install` manages the scheduled workflow from effective Jira
    discovery: `tracker.jira.poll.enabled`, or a Jira entity source with
    `discovery` enabled that an agent binds. Install rejects discovery through
-   an explicit Jira connection before any write.
+   a Jira connection other than `connections.jira` before any write.
 5. **Run `fullsend repos install`** with either `--jira-token` (and optional
    `--jira-email`) or `--jira-client-id` and `--jira-client-secret`. On GitHub,
    install writes the scheduled workflow; on GitLab, it creates the pipeline
