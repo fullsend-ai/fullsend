@@ -381,6 +381,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends rustc \
 Use `ghcr.io/fullsend-ai/fullsend-code:latest` as the parent instead when you
 also need the Go toolchain. Pin the parent tag to a digest before CI use.
 
+The published images run as the non-root `sandbox` user. If your image
+switches to `USER root` to install packages, switch back with `USER sandbox`
+at the end. With sandbox hooks on, a run whose agent user owns `/` stops with
+`fullsend: sandbox hooks need a non-root agent user; no PATH directory can be
+protected from the agent`.
+
 The image can be a **private** package on `ghcr.io` for the code and fix
 agents, whose shipped workflows grant `packages: read`. On GitHub Actions,
 `fullsend run` pulls the image with the job's workflow token

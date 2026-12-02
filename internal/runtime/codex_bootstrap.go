@@ -522,7 +522,10 @@ func codexSubagentNote(roles []codexRole, version string) string {
 			"sub-agents the skill selected; a role being registered is not a reason to spawn it.\n\n" +
 			"`wait_agent` takes only `timeout_ms` and never a target. A child's result arrives as a " +
 			"message in your conversation, one per finished child, through the runner's checked delivery " +
-			"path, not in the wait's result. At most four children can run at once: a fifth spawn is " +
+			"path, not in the wait's result. A `wait_agent` that returns `timed_out: true` means no " +
+			"child has finished yet, not that one failed: call it again. Keep calling it until every " +
+			"child you spawned has sent its result or been interrupted. At most four children can run " +
+			"at once: a fifth spawn is " +
 			"refused while four are running, and Codex evicts an idle finished child when a new spawn " +
 			"needs its slot. There is no close or follow-up call: never resume, message or follow up a " +
 			"child. Interrupt a child that is over its budget with `interrupt_agent`. An interrupted " +
@@ -674,11 +677,15 @@ func hookInterpreterProbe() string {
 // before it reads .env (envDataPin) on a shell the agent has not touched,
 // rather than leaving a bare `python3` in hooks.json or taking the sandbox
 // PATH as is: an image can put a directory the agent owns (a virtualenv's
-// bin) first on PATH.
+// bin) first on PATH. When the sandbox user owns /, the probe stops
+// (envDataTrustedPath) and Bootstrap fails with that reason.
 func hookPreflightInterpreter(sandboxName string) (python, path string, err error) {
 	stdout, stderr, exitCode, err := sandbox.Exec(sandboxName, hookInterpreterProbe(), 10*time.Second)
 	if err != nil {
 		return "", "", fmt.Errorf("resolving python3 for the hooks: %w", err)
+	}
+	if exitCode == envDataAgentOwnsRootExit {
+		return "", "", fmt.Errorf("resolving python3 for the hooks: %s", strings.TrimPrefix(envDataAgentOwnsRootMessage, "fullsend: "))
 	}
 	line := strings.TrimSpace(stdout)
 	if i := strings.LastIndexByte(line, '\n'); i >= 0 {

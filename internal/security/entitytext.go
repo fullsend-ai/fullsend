@@ -9,7 +9,7 @@ import (
 // [FilterEntityText] applies. A normalized-entity document records it as its
 // host-only `view.filter_version`. Any change to the pipeline's steps, their
 // order, or the detectors' patterns and output requires a new version.
-const EntityTextFilterVersion = "fullsend-entity-text/v1"
+const EntityTextFilterVersion = "fullsend-entity-text/v2"
 
 // Byte bounds for filtered entity text, applied after the complete source has
 // been filtered.

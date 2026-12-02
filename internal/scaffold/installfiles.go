@@ -87,10 +87,16 @@ func ShimReferencesForkPRStub(shim []byte) bool {
 	return slices.Contains(trigger.Workflows, ForkPRStubWorkflowName)
 }
 
-// CollectPerRepoInstallFiles gathers files for per-repo installation.
+// CollectPerRepoInstallFiles gathers files for per-repo installation whose
+// non-vendored callers reference config.DefaultUpstreamRepo.
 func CollectPerRepoInstallFiles(vendored bool, upstreamRef, upstreamTag string) (InstallFiles, error) {
-	opts := RenderOptionsForInstall(vendored, upstreamRef, upstreamTag)
+	return CollectPerRepoInstallFilesWith(RenderOptionsForInstall(vendored, upstreamRef, upstreamTag))
+}
 
+// CollectPerRepoInstallFilesWith gathers files for per-repo installation
+// rendered with opts, including the reusable workflow repository
+// (opts.UpstreamRepo) non-vendored callers reference.
+func CollectPerRepoInstallFilesWith(opts RenderOptions) (InstallFiles, error) {
 	shimRaw, err := PerRepoShimTemplate()
 	if err != nil {
 		return nil, fmt.Errorf("loading per-repo shim template: %w", err)

@@ -175,6 +175,64 @@ rather than reverting it to the built-in default, and repair the variable
 when it has drifted (when `app_set` is declared) or is missing (older
 installs). The implementation does not weaken exact bot-identity matching.
 
+#### Reusable workflow source
+
+`github.fullsend_repo` names the GitHub repository (`owner/repo`) that
+hosts the reusable workflows a non-vendored GitHub repository calls. Use
+it to run from a fork or mirror of Fullsend that you maintain. It defaults
+to `fullsend-ai/fullsend`, so manifests that do not set it keep their
+current behavior. Like `fullsend_ref`, set it in the `github` section and
+override it on an entry. On an entry, `none` resets it to
+`fullsend-ai/fullsend`:
+
+```yaml
+github:
+  fullsend_repo: myorg/fullsend-fork
+  fullsend_ref: v2.5.0
+  repos:
+    - name: acme/api            # myorg/fullsend-fork@v2.5.0
+    - name: acme/canary
+      fullsend_repo: myorg/fullsend-canary
+    - name: acme/upstream
+      fullsend_repo: none       # fullsend-ai/fullsend@v2.5.0
+```
+
+```bash
+fullsend repos set github.fullsend_repo myorg/fullsend-fork
+```
+
+- **Callers.** `repos install` writes every Fullsend-managed caller with
+  `<fullsend_repo>/.github/workflows/<name>@<ref>`. Managed callers are the
+  dispatch shim (`.github/workflows/fullsend.yaml`), the `prioritize.yml`
+  thin caller and the Jira poll caller. A vendored repository
+  (`vendor: true`) calls its local copies and ignores `fullsend_repo`.
+- **Ref.** `fullsend_ref` is resolved against `fullsend_repo`: a
+  semver tag pins to that tag's commit in the configured repository. When
+  `fullsend_ref` pins a release other than the running CLI's, install
+  and status read the scaffold templates from `fullsend_repo` at that
+  ref. The ref must exist in the configured repository. Without
+  `fullsend_ref`, callers pin the running CLI's release commit, which a
+  fork must also contain.
+- **Install, upgrade and status.** Status reads the installed callers'
+  ref whether they name `fullsend-ai/fullsend` or `fullsend_repo`. A
+  caller that names a different repository from `fullsend_repo` is
+  reported as content drift. `repos install` rewrites it, so setting,
+  changing or removing `fullsend_repo` moves existing callers on the next
+  install instead of leaving or resetting them.
+- **Validation.** The value must be a GitHub `owner/repo`. Owners may use
+  letters, digits and hyphens; repository names may also use dots and
+  underscores. `fullsend_repo` is GitHub-only: setting it under `gitlab`
+  or on a GitLab entry is a validation error.
+- **Mint credentials.** The token mint always accepts token requests from
+  workflows hosted in `fullsend-ai/fullsend`. Workflows hosted anywhere
+  else must be in the mint's workflow-host allow-list
+  (`WORKFLOW_HOST_REPOS`), which is managed separately from `repos.yaml`.
+  When the workflows in a custom `fullsend_repo` request mint-issued
+  credentials, add that repository to the allow-list before installing,
+  for example with
+  `fullsend mint workflow-host add myorg/fullsend-fork --project <GCP_PROJECT>`.
+  See [`mint workflow-host`](../../cli/mint.md#mint-workflow-host).
+
 For GitLab repos, set the `GITLAB_TOKEN` environment variable or pass
 `--gitlab-token` to `fullsend repos` subcommands. Manifest-driven commands
 (`repos install` and `repos status`) require `gitlab.url` whenever GitLab
@@ -218,7 +276,8 @@ The `none` sentinel works for string fields (`fullsend_ref`,
 inside `config`, such as `allowed_remote_resources`, follow their own merge
 rules instead; see [Managed configuration](#managed-configuration). For `app_set`, `none` resets the effective
 value to the built-in default `fullsend-ai` rather than disabling the
-field (an app set is always required to resolve App slugs).
+field (an app set is always required to resolve App slugs). Likewise, an
+entry's `fullsend_repo: none` resets it to `fullsend-ai/fullsend`.
 
 ### Inference authentication
 
@@ -879,8 +938,8 @@ Edits to the glob entry apply only to repositories that have no entry of their
 own.
 
 Per-repo settings live on the entry, never in install flags:
-`fullsend_ref`, `mint_url`, `app_set`, `inference.auth`, `vendor`,
-`signoff`, `config_base`, and every per-repo config field under `config`
+`fullsend_ref`, `fullsend_repo`, `mint_url`, `app_set`, `inference.auth`,
+`vendor`, `signoff`, `config_base`, and every per-repo config field under `config`
 (for example `config.roles`, `config.runtime`, or
 `config.inference.region`). For example:
 
