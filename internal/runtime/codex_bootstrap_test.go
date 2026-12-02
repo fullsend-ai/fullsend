@@ -1300,6 +1300,8 @@ func TestCodexSubagentNote_V2CarriesTheDispatchContract(t *testing.T) {
 		"Spawn only the sub-agents the skill selected",
 		"`wait_agent` takes only `timeout_ms` and never a target",
 		"one per finished child", "checked delivery path",
+		"A `wait_agent` that returns `timed_out: true` means no child has finished yet, not that one failed: call it again.",
+		"Keep calling it until every child you spawned has sent its result or been interrupted.",
 		"At most four children can run at once", "a fifth spawn is refused while four are running",
 		"evicts an idle finished child", "no close or follow-up call",
 		"Interrupt a child that is over its budget with `interrupt_agent`",
