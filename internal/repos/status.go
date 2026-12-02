@@ -294,8 +294,10 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 				}
 				return
 			}
-			cfg.ForgeConfig = fc
-			status := checkRepoStatus(ctx, cfg, dcfg, refResolver, store)
+			cfg.ForgeConfig = fc.ForUpstreamRepo(cfg.Forge, cfg.FullsendRepo)
+			// Resolve refs against, and fetch templates from, the
+			// repository's configured github.fullsend_repo, as install does.
+			status := checkRepoStatus(ctx, cfg, dcfg, refResolver.ForRepo(cfg.FullsendRepo), store)
 			results[idx] = status
 		}(i, rr)
 	}

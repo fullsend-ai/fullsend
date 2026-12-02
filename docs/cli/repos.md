@@ -267,7 +267,8 @@ repository's effective `fullsend_ref`, which can be older than the CLI that
 renders it. For an explicitly pinned `fullsend_ref` (one that differs from the
 running release), install, converge and `repos status` use the configuration
 schema that ref declares in `internal/config/managed-config-schema` in
-fullsend-ai/fullsend. A ref without that file uses the legacy schema unless it
+fullsend-ai/fullsend (or the repository's
+[`github.fullsend_repo`](#reusable-workflow-source)). A ref without that file uses the legacy schema unless it
 contains the commit that introduced the `tracker` mapping. In the legacy schema
 the managed `tracker` mapping is rendered as the scalar `tracker: <provider>`
 key plus `create_issues.allow_targets`. A setting that schema cannot express
@@ -966,11 +967,22 @@ When a GitHub repository resolves `vendor: false`, install removes the assets an
 - **Neither present.** If there is no manifest and no binary, install removes nothing.
 - **Errors.** A malformed or untrusted vendor manifest, a failed read, or a repository tree too large to list fails the repository before anything is written.
 
-Vendored callers run fullsend's reusable workflows from local `./.github/workflows/reusable-*.yml` targets. Before deleting those files, install rewrites fullsend's own callers (the shim and the thin callers) in the same commit so they reference `fullsend-ai/fullsend/.github/workflows/<name>@<ref>`. Install then checks every resulting workflow in `.github/workflows/`, including workflows you wrote. If any of them still calls a local reusable workflow that would be removed, install keeps all the stale assets and reports a `pending` action that names the workflow. This happens with a custom caller. It also happens when neither the manifest's `fullsend_ref` nor a release build supplies a ref to render fullsend's callers. To clear it, set `fullsend_ref`, use a release build, or point the custom caller at the upstream reusable workflow, then re-run install.
+Vendored callers run fullsend's reusable workflows from local `./.github/workflows/reusable-*.yml` targets. Before deleting those files, install rewrites fullsend's own callers (the shim and the thin callers) in the same commit so they reference `<fullsend_repo>/.github/workflows/<name>@<ref>` (`fullsend-ai/fullsend` unless [`github.fullsend_repo`](#reusable-workflow-source) is set). Install then checks every resulting workflow in `.github/workflows/`, including workflows you wrote. If any of them still calls a local reusable workflow that would be removed, install keeps all the stale assets and reports a `pending` action that names the workflow. This happens with a custom caller. It also happens when neither the manifest's `fullsend_ref` nor a release build supplies a ref to render fullsend's callers. To clear it, set `fullsend_ref`, use a release build, or point the custom caller at the upstream reusable workflow, then re-run install.
 
 On an established installation, install reads the stale assets, reads the workflows that might call the local targets, renders fullsend's callers and plans the cleanup before it writes any variable or secret. If any of those steps fails, the repository fails with no variable, secret, or scaffold writes. The same plan is then used for the scaffold commit, so a live install, `--dry-run` and `repos status` reach the same decision. This ordering applies to repositories with stale vendored assets. Install still stops a repository before any write to it when it needs adoption of a managed configuration or rejects a configuration for safety.
 
 `--dry-run` previews the exact files to remove and rewrite without writing anything. [`repos status`](#repos-status) reports the same pending cleanup as drift on `vendored-assets`, including for partial installations. After the cleanup lands, a repeat install and `repos status` report nothing for vendored assets. GitLab repositories are not affected.
+
+### Reusable workflow source
+
+`github.fullsend_repo` (in the `github` section, or on a GitHub entry, where `none` resets it) names the `owner/repo` that hosts the reusable workflows non-vendored GitHub callers reference. It defaults to `fullsend-ai/fullsend`. Set it with, for example, `fullsend repos set github.fullsend_repo myorg/fullsend-fork`. It is GitHub-only and must be a GitHub `owner/repo`.
+
+- Install writes the shim, the thin callers and the Jira poll caller as `<fullsend_repo>/.github/workflows/<name>@<ref>`. Vendored callers keep their local targets.
+- `fullsend_ref` is resolved against `fullsend_repo`, and a pinned ref's scaffold templates (and the [configuration schema](#configuration-schema-of-a-pinned-ref) it declares) are read from it. The ref must exist there.
+- Install, `--dry-run` and `repos status` read the installed callers' ref whether they name `fullsend-ai/fullsend` or `fullsend_repo`. A caller that names a different repository is content drift, and install rewrites it to `fullsend_repo`.
+- The mint accepts token requests from workflows outside `fullsend-ai/fullsend` only when their repository is in its workflow-host allow-list, which `repos.yaml` does not manage. Add a custom source with [`fullsend mint workflow-host add`](mint.md#mint-workflow-host) when its workflows request mint-issued credentials.
+
+See [Reusable workflow source](../guides/getting-started/repo-management.md#reusable-workflow-source) in the repository management guide.
 
 ### GitLab role credentials
 
@@ -2030,7 +2042,7 @@ A manifest loaded from an HTTPS URL, read from a pipe or FIFO (as `-f <(cmd)` gi
 
 The selector is a double-quoted string with Go/JSON escapes, so entry names may contain dots, `*`, `?`, brackets, and other path characters without ambiguity. Selectors match entry names exactly, including case; a case-only mismatch is reported with the existing spelling. Quote the whole path in your shell, for example `'github.repos["acme/api"].config.runtime'`.
 
-The path identifies the forge, so there is no `--forge` flag. Platform-specific fields are checked against the forge: `gitlab.mint_url`, `gitlab.app_set`, and `github.agent_runner_tags` are rejected with an error that names the field.
+The path identifies the forge, so there is no `--forge` flag. Platform-specific fields are checked against the forge: `gitlab.mint_url`, `gitlab.app_set`, `gitlab.fullsend_repo`, and `github.agent_runner_tags` are rejected with an error that names the field.
 
 ### Repository entries
 

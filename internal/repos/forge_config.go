@@ -2,6 +2,8 @@ package repos
 
 import (
 	"regexp"
+	"strings"
+	"sync"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
@@ -43,6 +45,11 @@ type ForgeConfig struct {
 	// ShimRefPattern matches all @ref occurrences in fullsend uses: lines
 	// within a workflow file, used by upgrade to rewrite refs.
 	ShimRefPattern *regexp.Regexp
+
+	// UpstreamRepo is the configured reusable workflow repository
+	// (github.fullsend_repo) set by ForUpstreamRepo when it differs from
+	// fullsend-ai/fullsend; empty otherwise.
+	UpstreamRepo string
 }
 
 // ForgeClientFactory creates ForgeConfig instances with a live Client.
@@ -66,6 +73,42 @@ func GitHubForgeConfig() ForgeConfig {
 		WorkflowRefPattern: ghWorkflowRefPattern,
 		ShimRefPattern:     ghShimRefPattern,
 	}
+}
+
+// githubUpstreamPatterns caches the compiled patterns of
+// ForUpstreamRepo, keyed by owner/repo slug.
+var githubUpstreamPatterns sync.Map
+
+type githubRefPatterns struct {
+	workflow *regexp.Regexp
+	shim     *regexp.Regexp
+}
+
+// ForUpstreamRepo returns fc with GitHub ref patterns that match uses:
+// lines naming either fullsend-ai/fullsend or the configured reusable
+// workflow repository slug (github.fullsend_repo), so status and upgrade
+// read and rewrite the refs of callers that use the configured repository
+// as well as those installed before it was configured. Content drift then
+// rewrites callers that still name the previous repository. fc is
+// returned unchanged for GitLab, or when slug is empty or names
+// fullsend-ai/fullsend.
+func (fc ForgeConfig) ForUpstreamRepo(forgeName, slug string) ForgeConfig {
+	if forgeName == ForgeGitLab || slug == "" || strings.EqualFold(slug, shimOwner+"/"+shimRepo) || ValidateFullsendRepo(slug) != nil {
+		return fc
+	}
+	p, ok := githubUpstreamPatterns.Load(slug)
+	if !ok {
+		repos := `(?:` + regexp.QuoteMeta(shimOwner+"/"+shimRepo) + `|` + regexp.QuoteMeta(slug) + `)`
+		p, _ = githubUpstreamPatterns.LoadOrStore(slug, githubRefPatterns{
+			workflow: regexp.MustCompile(`uses:\s+` + repos + `/\.github/workflows/[^@]+@(\S+)`),
+			shim:     regexp.MustCompile(`(uses:\s+` + repos + `/[^@]+@)\S+([ \t]*#.*)?`),
+		})
+	}
+	patterns := p.(githubRefPatterns)
+	fc.WorkflowRefPattern = patterns.workflow
+	fc.ShimRefPattern = patterns.shim
+	fc.UpstreamRepo = slug
+	return fc
 }
 
 // GitLabForgeConfig returns the ForgeConfig for GitLab repositories.

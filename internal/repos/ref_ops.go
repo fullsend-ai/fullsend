@@ -44,6 +44,34 @@ func IsValidRef(ref string) bool {
 	return ref != "" && safeRefPattern.MatchString(ref)
 }
 
+// fullsendRepoPattern matches a GitHub owner/repo slug: an owner of
+// alphanumerics and hyphens (not leading) and a repository name of
+// alphanumerics, dot, underscore, and hyphen. Only these characters are
+// safe to render into GitHub Actions uses: lines.
+var fullsendRepoPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
+
+// ValidateFullsendRepo reports whether slug is a well-formed GitHub
+// owner/repo reference for fullsend_repo.
+func ValidateFullsendRepo(slug string) error {
+	_, name, _ := strings.Cut(slug, "/")
+	if !fullsendRepoPattern.MatchString(slug) || name == "." || name == ".." {
+		return fmt.Errorf("%q must be a GitHub owner/repo (owner: alphanumeric and hyphen; repo: alphanumeric, dot, underscore, and hyphen)", slug)
+	}
+	return nil
+}
+
+// upstreamOwnerRepo splits the reusable workflow repository a GitHub
+// repository's callers reference (ResolvedConfig.FullsendRepo) into owner
+// and name, falling back to the canonical repository when it is unset or
+// malformed (manifest validation rejects malformed values).
+func upstreamOwnerRepo(slug string) (string, string) {
+	if slug != "" && ValidateFullsendRepo(slug) == nil {
+		owner, name, _ := strings.Cut(slug, "/")
+		return owner, name
+	}
+	return shimOwner, shimRepo
+}
+
 // replaceShimRef replaces the @ref (and optional trailing annotation) in all
 // fullsend-ai/fullsend uses: lines within a workflow file, using the
 // forge-specific shim ref pattern. GitHub uses YAML comment annotation

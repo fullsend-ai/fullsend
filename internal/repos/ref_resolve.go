@@ -3,31 +3,73 @@ package repos
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 // RefResolver resolves symbolic fullsend_ref values (tags, branches) to
-// commit SHAs on the fullsend-ai/fullsend repository. Results are cached
-// so repeated calls for the same ref avoid redundant API calls.
+// commit SHAs on the reusable workflow repository it is bound to:
+// fullsend-ai/fullsend for NewRefResolver, or a configured
+// github.fullsend_repo for ForRepo. Results are cached so repeated calls
+// for the same ref avoid redundant API calls.
 type RefResolver struct {
 	client forge.Client
+	owner  string
+	repo   string
 	mu     sync.Mutex
 	cache  map[string]string
+	// others holds the resolvers ForRepo derived from this one, keyed by
+	// lower-cased owner/repo, so repositories sharing a source share a
+	// cache. Only set on a resolver created by NewRefResolver.
+	others map[string]*RefResolver
 }
 
-// NewRefResolver creates a resolver that uses the given GitHub client.
-// The client must target GitHub's API since fullsend-ai/fullsend is
-// always a GitHub repository.
+// NewRefResolver creates a resolver bound to fullsend-ai/fullsend that
+// uses the given GitHub client. The client must target GitHub's API since
+// reusable workflow repositories are always GitHub repositories.
 func NewRefResolver(client forge.Client) *RefResolver {
 	return &RefResolver{
 		client: client,
+		owner:  shimOwner,
+		repo:   shimRepo,
 		cache:  make(map[string]string),
+		others: make(map[string]*RefResolver),
 	}
 }
 
-// Resolve resolves ref to a commit SHA on fullsend-ai/fullsend. If ref
+// ForRepo returns a resolver bound to the owner/repo slug that shares r's
+// client: r itself when slug is empty or names r's repository, otherwise a
+// resolver cached on r. A nil r returns nil.
+func (r *RefResolver) ForRepo(slug string) *RefResolver {
+	if r == nil || slug == "" {
+		return r
+	}
+	owner, repo := upstreamOwnerRepo(slug)
+	if strings.EqualFold(owner, r.owner) && strings.EqualFold(repo, r.repo) {
+		return r
+	}
+	key := strings.ToLower(owner + "/" + repo)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.others == nil {
+		r.others = make(map[string]*RefResolver)
+	}
+	if other, ok := r.others[key]; ok {
+		return other
+	}
+	other := &RefResolver{client: r.client, owner: owner, repo: repo, cache: make(map[string]string)}
+	r.others[key] = other
+	return other
+}
+
+// Repo returns the owner/repo slug the resolver is bound to.
+func (r *RefResolver) Repo() string {
+	return r.owner + "/" + r.repo
+}
+
+// Resolve resolves ref to a commit SHA on the bound repository. If ref
 // is already a SHA it is returned unchanged. Tags are tried first, then
 // branches. If resolution fails, ref is returned as-is (graceful
 // degradation to string comparison).
@@ -43,9 +85,9 @@ func (r *RefResolver) Resolve(ctx context.Context, ref string) string {
 	}
 	r.mu.Unlock()
 
-	sha, err := r.client.GetRef(ctx, shimOwner, shimRepo, "tags/"+ref)
+	sha, err := r.client.GetRef(ctx, r.owner, r.repo, "tags/"+ref)
 	if err != nil {
-		sha, err = r.client.GetRef(ctx, shimOwner, shimRepo, "heads/"+ref)
+		sha, err = r.client.GetRef(ctx, r.owner, r.repo, "heads/"+ref)
 	}
 
 	r.mu.Lock()
@@ -59,18 +101,23 @@ func (r *RefResolver) Resolve(ctx context.Context, ref string) string {
 }
 
 // IsAncestor reports whether potentialAncestor is an ancestor of (or
-// identical to) descendant in the fullsend-ai/fullsend repository.
+// identical to) descendant in the bound repository.
 // Both arguments must be commit SHAs. Returns false with a nil error
 // when the relationship cannot be determined (e.g., diverged commits).
 func (r *RefResolver) IsAncestor(ctx context.Context, potentialAncestor, descendant string) (bool, error) {
 	if potentialAncestor == descendant {
 		return true, nil
 	}
-	status, err := r.client.CompareCommits(ctx, shimOwner, shimRepo, potentialAncestor, descendant)
+	status, err := r.client.CompareCommits(ctx, r.owner, r.repo, potentialAncestor, descendant)
 	if err != nil {
 		return false, fmt.Errorf("ancestor check %s...%s: %w", potentialAncestor, descendant, err)
 	}
 	// "ahead" means descendant is ahead of potentialAncestor, so
 	// potentialAncestor is indeed an ancestor.
 	return status == "ahead", nil
+}
+
+// getFileAtRef reads path at ref from the bound repository.
+func (r *RefResolver) getFileAtRef(ctx context.Context, path, ref string) ([]byte, error) {
+	return r.client.GetFileContentAtRef(ctx, r.owner, r.repo, path, ref)
 }

@@ -300,7 +300,7 @@ func checkJiraAuthorizationEnvSupport(ctx context.Context, d convergeDiscovery, 
 		return fmt.Errorf("%s/%s: config.yaml reads %s with groups_from/accounts_from, and %s %q cannot be checked for support without an upstream GitHub client",
 			resolved.Owner, resolved.Repo, names, source, ref)
 	}
-	content, err := refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, reusableJiraPollWorkflowPath, ref)
+	content, err := refResolver.getFileAtRef(ctx, reusableJiraPollWorkflowPath, ref)
 	if err != nil && !forge.IsNotFound(err) {
 		return fmt.Errorf("%s/%s: checking %s %q for groups_from/accounts_from support: %w",
 			resolved.Owner, resolved.Repo, source, ref, err)

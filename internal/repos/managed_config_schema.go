@@ -99,7 +99,7 @@ func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, u
 		return s
 	}
 	commit := resolver.Resolve(ctx, fullsendRef)
-	data, err := resolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, config.ManagedConfigSchemaDeclarationPath, commit)
+	data, err := resolver.getFileAtRef(ctx, config.ManagedConfigSchemaDeclarationPath, commit)
 	switch {
 	case err == nil:
 		v, parseErr := config.ParseManagedConfigSchemaDeclaration(data)
@@ -122,7 +122,7 @@ func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, u
 	// not exist, which the comparison reports as an error.
 	hasMapping, err := resolver.IsAncestor(ctx, trackerMappingCommit, commit)
 	if err != nil {
-		s.Unknown = fmt.Sprintf("the ref cannot be resolved or compared on %s/%s: %v", shimOwner, shimRepo, err)
+		s.Unknown = fmt.Sprintf("the ref cannot be resolved or compared on %s: %v", resolver.Repo(), err)
 		return s
 	}
 	if hasMapping {
