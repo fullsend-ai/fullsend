@@ -1855,7 +1855,20 @@ backfill window first. The run log says how many issues wait:
 The limit sets how fast a backlog drains: raise it if requests wait too long,
 and lower it to start fewer agent runs per cycle.
 
-**Backfill window.** The window is 24 hours long unless `tracker.jira.poll.backfill_window_hours` sets another length (a whole number of hours, 1 or more). One length serves three purposes: the search reads the issues that changed within the window, the first poll of an issue reads only the activity within it, and a `lastCheck` older than the window is clamped to its start. So it is also how long a request can wait, and how long polling can stay stopped, before requests are lost. Set it to the longest stop your deployment must survive and no longer, because a longer window costs more. A missing or rewound `lastCheck` replays requests as old as the window. An issue the poller cannot write to, or cannot read in time, is retried every cycle for as long as the window. And every cycle lists every issue that changed within the window (see **Every cycle lists the whole backfill window** below), so a window that holds more issues than a cycle can list makes the poller fall behind while its runs still succeed.
+**Backfill window.** The window is 24 hours long unless
+`tracker.jira.poll.backfill_window_hours` sets another length (a whole number of
+hours, 1 or more). One length serves three purposes: the search reads the issues
+that changed within the window, the first poll of an issue reads only the
+activity within it, and a `lastCheck` older than the window is clamped to its
+start. So it is also how long a request can wait, and how long polling can stay
+stopped, before requests are lost. Set it to the longest stop your deployment
+must survive and no longer, because a longer window costs more. A missing or
+rewound `lastCheck` replays requests as old as the window. An issue the poller
+cannot write to, or cannot read in time, is retried every cycle for as long as
+the window. And every cycle lists every issue that changed within the window
+(see **Every cycle lists the whole backfill window** below), so a window that
+holds more issues than a cycle can list makes the poller fall behind while its
+runs still succeed.
 
 > **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old comments. Per-issue dispatch is capped, and so is the number of dispatch records in one cycle, to bound the blast radius. A rewind does not move an issue in the line, so an editor who keeps rewinding issues near the front can hold back the requests behind them. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that the authorization gate keys on the *comment's* Jira role, so who can edit issues (and comments) matters as much as who holds `write`.
 
