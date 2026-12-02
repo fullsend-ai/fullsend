@@ -483,11 +483,14 @@ func installDefaultsFor(rr ResolvedRepo, resolved ResolvedConfig, pristine bool)
 
 // installDefaultsPossible reports whether the resolved configuration alone
 // leaves room for an install default: no declared preset (which keeps
-// inheriting its own tracker) and no explicit tracker setting.
+// inheriting its own tracker), no explicit tracker setting, and no entity
+// connection or entity source, which declares the canonical creation policy
+// and cannot be combined with a tracker default.
 // It needs no forge read, so EnsureManagedConfigDefaults checks it before
 // reading layers or probing components.
 func installDefaultsPossible(resolved ResolvedConfig) bool {
-	return resolved.Config == "" && resolved.Managed.IssueTracking() == nil
+	return resolved.Config == "" && resolved.Managed.IssueTracking() == nil &&
+		!config.DeclaresEntityConfig(resolved.Managed)
 }
 
 // ManifestReadOnly reports whether the manifest at path cannot be written:
