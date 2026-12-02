@@ -4393,10 +4393,66 @@ func runTerminalError(hasLoop, validationPassed, timedOut bool, exitCode int, ex
 // the post-agent output scan and the sandbox audit collection. The scan failure
 // must not replace an agent failure: the post-script gate keys off
 // agentFailedError to run the post-script with FULLSEND_AGENT_EXIT_CODE set, and
-// the run error has to name every cause (#5705). errors.Join keeps each cause
-// reachable through errors.As even when the terminal outcome is nil.
-func postScanRunError(terminalErr, scanErr error) error {
-	return errors.Join(terminalErr, scanErr)
+// the run error has to name every cause (#5705). Each cause also stays
+// identifiable, so postScriptGate can tell a scan-only failure, which may still
+// post the result the scan left intact, from one joined with a timeout or a
+// broken audit chain, which must skip.
+func postScanRunError(terminalErr, artifactsErr error) error {
+	e := &postScanError{terminal: terminalErr}
+	var artifacts *postScanArtifactsError
+	if errors.As(artifactsErr, &artifacts) {
+		e.scan, e.chain = artifacts.scan, artifacts.chain
+	} else {
+		e.scan = artifactsErr
+	}
+	return e
+}
+
+// postScanError is the run error once the post-agent scan has run. It keeps the
+// run's terminal outcome, the output-scan failure and the audit-chain failure
+// apart instead of flattening them into one join, because the post-script gate
+// treats a scan-only failure differently from a run that also timed out or broke
+// its audit chain (#5705). Every cause stays reachable through errors.As.
+type postScanError struct {
+	terminal error
+	scan     error
+	chain    error
+}
+
+func (e *postScanError) Error() string {
+	return errors.Join(e.terminal, e.scan, e.chain).Error()
+}
+
+func (e *postScanError) Unwrap() []error {
+	errs := make([]error, 0, 3)
+	for _, err := range []error{e.terminal, e.scan, e.chain} {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// postScanArtifactsError is what collectPostScanSecurityArtifacts returns: the
+// output-scan failure and the audit-chain failure kept apart so postScanRunError
+// can preserve the distinction (#5705).
+type postScanArtifactsError struct {
+	scan  error
+	chain error
+}
+
+func (e *postScanArtifactsError) Error() string {
+	return errors.Join(e.scan, e.chain).Error()
+}
+
+func (e *postScanArtifactsError) Unwrap() []error {
+	errs := make([]error, 0, 2)
+	for _, err := range []error{e.scan, e.chain} {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
 }
 
 // agentFailedError ends a run without a validation_loop whose agent failed
@@ -4421,8 +4477,9 @@ type postScriptDecision struct {
 // With a validation_loop it needs a validated result (ADR 0022). Without one
 // it runs after a successful agent, after a failed agent only when the agent
 // left a result file that parses (#8305), and after a failed output scan only
-// when that scan left a result file that parses, so the result is still
-// reported while the run fails. --no-post-script is checked by the caller.
+// when that scan is the run's only failure and it left a result file that
+// parses, so the result is still reported while the run fails. --no-post-script
+// is checked by the caller.
 func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverride bool, runErr error, outputDir string) postScriptDecision {
 	if h.ValidationLoop != nil && !validationPassed {
 		return postScriptDecision{message: "Skipping post-script: validation did not pass"}
@@ -4440,8 +4497,16 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 			return postScriptDecision{message: "Skipping post-script: the output scan could not redact the result file"}
 		}
 	}
+	// A scan-only failure may still report the result it left intact, but a run
+	// that also timed out, broke its audit chain or reported a transcript error
+	// keeps that cause's outcome: the scan must not turn it into a post-script
+	// run (#5705).
+	scanOnly := scanFailed && scanOnlyRunError(runErr)
 	var agentErr *agentFailedError
 	if errors.As(runErr, &agentErr) {
+		if scanFailed && !scanOnly {
+			return postScriptDecision{message: "Skipping post-script: agent run failed"}
+		}
 		resultFile, ok := agentResultFile(h, outputDir)
 		if !ok {
 			return postScriptDecision{message: fmt.Sprintf("Skipping post-script: agent failed with exit code %d and left no result file that parses", agentErr.exitCode)}
@@ -4457,7 +4522,7 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	// completed report into silence: when the agent's own result file survived
 	// the scan and still parses, the post-script runs and the run still fails
 	// (#5705).
-	if scanFailed {
+	if scanOnly && !transcriptErrorOverride {
 		resultFile, ok := agentResultFile(h, outputDir)
 		if !ok {
 			return postScriptDecision{message: "Skipping post-script: the output scan failed and left no result file that parses"}
@@ -4474,6 +4539,34 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 		return postScriptDecision{message: "Skipping post-script: agent reported error via transcript"}
 	}
 	return postScriptDecision{run: true}
+}
+
+// scanOnlyRunError reports whether the output scan is the run's only failure, or
+// shares it with nothing worse than a failed agent, which the gate handles on its
+// own. A timeout, a broken audit chain or any other joined cause makes a scan
+// failure ineligible to run the post-script: on main a broken chain returned the
+// chain error alone and skipped it (#5705).
+func scanOnlyRunError(runErr error) bool {
+	var postScan *postScanError
+	if errors.As(runErr, &postScan) {
+		if postScan.chain != nil {
+			return false
+		}
+		if postScan.terminal == nil {
+			return true
+		}
+		var agentErr *agentFailedError
+		return errors.As(postScan.terminal, &agentErr)
+	}
+	// A run error that did not come through postScanRunError holds no separate
+	// causes to inspect, so it counts as scan-only only when it is a single
+	// error chain: a bare scan failure or one wrapped for the quiet wording.
+	var scanErr *outputScanError
+	if !errors.As(runErr, &scanErr) {
+		return false
+	}
+	_, joined := runErr.(interface{ Unwrap() []error })
+	return !joined
 }
 
 // agentResultMaxBytes caps how much of the sandbox-written result file the
@@ -7734,7 +7827,10 @@ func collectPostScanSecurityArtifacts(runDir, sandboxName string, printer *ui.Pr
 		// of the agent-chosen file names (outputScanError, ADR 0163).
 		scanErr = fmt.Errorf("%s: %w", postAgentScanFailurePrefix, scanErr)
 	}
-	return errors.Join(scanErr, chainErr)
+	if scanErr == nil && chainErr == nil {
+		return nil
+	}
+	return &postScanArtifactsError{scan: scanErr, chain: chainErr}
 }
 
 func injectTraceID(sandboxName, traceID string) error {

@@ -757,11 +757,15 @@ rewrites today; applying the level to the rest is tracked in
 
 A failed scan fails the run but does not silence the agent's own result. The
 post-script runs after the scan, so when the run failed with a scan error the
-gate skips it — unless the result file the harness names (`agent-result.json`
-by default) survived the scan and still holds a JSON object. Then the
-post-script runs, posts the result, and the run still fails, so one unreadable
-or unwritable file somewhere else under the run directory cannot turn a
-completed report into silence. A result file the scan replaced with a
+gate skips it — unless that scan failure is the run's only failure and the result
+file the harness names (`agent-result.json` by default) survived the scan and
+still holds a JSON object. Then the post-script runs, posts the result, and the
+run still fails, so one unreadable or unwritable file somewhere else under the
+run directory cannot turn a completed report into silence. A run that also timed
+out, broke its audit chain or reported a transcript error keeps that cause's
+outcome: the scan does not turn it into a post-script run, and each cause is kept
+separate in the run error (`postScanError`) rather than flattened into one join,
+so the gate can tell a scan-only failure from a joined one. A result file the scan replaced with a
 fail-closed marker does not count: the marker is valid JSON, but it is not the
 agent's result, and posting it would report a removal as the review. Neither does
 a result file the scan failed *on*: when its write or sanitization failed and the

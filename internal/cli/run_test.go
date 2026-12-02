@@ -5571,15 +5571,67 @@ func TestPostScriptGate(t *testing.T) {
 	t.Run("no loop, output scan failed, valid result", func(t *testing.T) {
 		t.Parallel()
 		// collectPostScanSecurityArtifacts wraps the scan error, so the gate
-		// must find it through the wrap and the join with an audit-chain error.
-		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
-			&outputScanError{err: errors.New("could not write sanitized notes.md: no space left on device"), files: 1})
-		runErr := errors.Join(scanErr, errors.New("audit log integrity check failed: hash mismatch"))
+		// must find it through the wrap and the post-scan join.
+		scanErr := &outputScanError{err: errors.New("could not write sanitized notes.md: no space left on device"), files: 1}
+		var buf bytes.Buffer
+		artifactsErr := collectPostScanSecurityArtifacts(t.TempDir(), "sandbox", ui.New(&buf), "",
+			scanErr, func(_, _, _ string) error { return errors.New("no findings") })
+		runErr := postScanRunError(nil, artifactsErr)
 		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
-		assert.True(t, got.run, "an intact result must still be posted when the scan fails")
+		assert.True(t, got.run, "an intact result must still be posted when the scan is the only failure")
 		assert.Zero(t, got.agentExitCode)
 		assert.Contains(t, got.message, "agent-result.json")
 		assert.Contains(t, got.message, "the run still fails")
+	})
+	t.Run("no loop, output scan and audit chain both failed", func(t *testing.T) {
+		t.Parallel()
+		// A broken chain skipped the post-script on main; a scan failure joined
+		// with it must not turn that into a posted result (#5705).
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not write sanitized notes.md"), files: 1})
+		runErr := postScanRunError(nil, &postScanArtifactsError{
+			scan:  scanErr,
+			chain: errors.New("audit log integrity check failed: hash mismatch"),
+		})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run, "a broken audit chain must still skip the post-script")
+		assert.Contains(t, got.message, "agent run failed")
+	})
+	t.Run("no loop, timeout and scan failed", func(t *testing.T) {
+		t.Parallel()
+		// A timeout alone skips with "agent run failed"; the scan must not
+		// override it just because an intact result file exists (#5705).
+		timedOut := runTerminalError(false, false, true, -1, "", 1, time.Hour, time.Hour)
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not read notes.md"), files: 1})
+		runErr := postScanRunError(timedOut, &postScanArtifactsError{scan: scanErr})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run)
+		assert.Contains(t, got.message, "agent run failed")
+	})
+	t.Run("no loop, transcript error override and scan failed", func(t *testing.T) {
+		t.Parallel()
+		// The transcript override alone skips the post-script; a scan failure
+		// joined with it must not post the result anyway (#5705).
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not read notes.md"), files: 1})
+		runErr := postScanRunError(nil, &postScanArtifactsError{scan: scanErr})
+		got := postScriptGate(noLoop, false, true, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run)
+	})
+	t.Run("no loop, failed agent and broken audit chain", func(t *testing.T) {
+		t.Parallel()
+		// The agent-failure branch reports a result, but a joined chain failure
+		// still skips it the way it did on main (#5705).
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not read notes.md"), files: 1})
+		runErr := postScanRunError(agentFailed, &postScanArtifactsError{
+			scan:  scanErr,
+			chain: errors.New("audit log integrity check failed: hash mismatch"),
+		})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run)
+		assert.Contains(t, got.message, "agent run failed")
 	})
 	t.Run("no loop, output scan failed, no result", func(t *testing.T) {
 		t.Parallel()
