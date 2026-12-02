@@ -1789,7 +1789,18 @@ Because each cron run is a fresh process, per-cycle Jira API cost is worth sizin
 
 Two more scaling limits:
 
-- **Every cycle lists the whole backfill window.** The search reads every issue that matches the query and changed within the last 24 hours, 50 rows per call, including issues already handled. A project where many issues change each day pays for that listing every cycle, and it counts against the cycle's five-minute time limit. The search stops after 200 calls (10,000 issues at 50 per call) and logs `WARNING: the search stopped after <N> issues with more remaining; ...`; the issues beyond them are not examined that cycle. A cycle still processes at most N (default 5) of the issues with new activity, picked at random, so under a sustained backlog an issue can lose the draw until its request leaves the window. Narrow `tracker.jira.poll.query` (for example to a label or a subset of issue types) if either applies to you.
+- **Every cycle lists the whole backfill window.** The search reads every issue
+  that matches the query and changed within the last 24 hours, 50 rows per call,
+  including issues already handled. A project where many issues change each day
+  pays for that listing every cycle, and it counts against the cycle's
+  five-minute time limit. The search stops after 200 calls (10,000 issues at 50
+  per call) and logs
+  `WARNING: the search stopped after <N> issues with more remaining; ...`; the
+  issues beyond them are not examined that cycle. A cycle still processes at
+  most N (default 5) of the issues with new activity, picked at random, so under
+  a sustained backlog an issue can lose the draw until its request leaves the
+  window. Narrow `tracker.jira.poll.query` (for example to a label or a subset
+  of issue types) if either applies to you.
 - **Comments are re-listed in full, oldest-first, every cycle.** The Jira REST API has no way to filter comments server-side by date, so `ListComments` always paginates from the start of an issue's comment history; the poller then filters client-side by timestamp. For issues with very long comment histories, this means re-fetching (and re-decoding) old comments every cycle just to discard them. Listings are capped at 10,000 entries per issue; an issue beyond that cap has its newest activity invisible to the poller (a WARNING is logged when the cap is hit). Each API response is bounded to 10MB, but the accumulated per-issue comment history is bounded only by the page cap — a per-issue byte budget is a tracked follow-up; against real Jira Cloud (which caps individual comments) the realistic worst case is tens of MB per issue.
 - **Sustained Jira errors slow a cycle down.** Each Jira call retries up to 5
   times with exponential backoff, honoring `Retry-After` (capped at 5 minutes).
