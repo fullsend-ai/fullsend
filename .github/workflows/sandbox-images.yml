@@ -219,7 +219,7 @@ jobs:
               test "$(id -un)" = sandbox
               /tmp/opencode-native-hooks.test \
                 -test.v -test.timeout=2m \
-                -test.run "^TestOpenCodeNativeHooks$"
+                -test.run "^(TestOpenCodeNativeHooks|TestOpenCodeBashBuiltinInventory)$"
             '
 
       - name: Export digest
