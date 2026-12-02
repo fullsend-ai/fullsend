@@ -3523,7 +3523,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 		// Collect the sandbox audit trail even when the scan failed: those runs
 		// are the ones where it matters most.
-		if err := collectPostScanSecurityArtifacts(runDir, sandboxName, printer, progressVerbosity, scanErr); err != nil {
+		if err := collectPostScanSecurityArtifacts(runDir, sandboxName, printer, progressVerbosity, scanErr, sandbox.Download); err != nil {
 			// Join the terminal outcome rather than return the scan failure
 			// alone. A run whose agent also failed keeps its agentFailedError,
 			// so the post-script gate still runs the post-script with
@@ -4427,6 +4427,19 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	if h.ValidationLoop != nil && !validationPassed {
 		return postScriptDecision{message: "Skipping post-script: validation did not pass"}
 	}
+	// A result file the scan could not write or sanitize is only still parseable
+	// because the quarantine could not replace it either: its bytes were never
+	// redacted, so posting it would publish them (#5705). This is checked before
+	// the agent-failure branch because a joined error can hold both causes, and
+	// that branch would otherwise post the file without ever consulting the scan
+	// failure.
+	var scanErr *outputScanError
+	scanFailed := errors.As(runErr, &scanErr)
+	if scanFailed {
+		if resultFile, ok := agentResultFile(h, outputDir); ok && scanErr.failedOn(resultFile) {
+			return postScriptDecision{message: "Skipping post-script: the output scan could not redact the result file"}
+		}
+	}
 	var agentErr *agentFailedError
 	if errors.As(runErr, &agentErr) {
 		resultFile, ok := agentResultFile(h, outputDir)
@@ -4444,17 +4457,10 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	// completed report into silence: when the agent's own result file survived
 	// the scan and still parses, the post-script runs and the run still fails
 	// (#5705).
-	var scanErr *outputScanError
-	if errors.As(runErr, &scanErr) {
+	if scanFailed {
 		resultFile, ok := agentResultFile(h, outputDir)
 		if !ok {
 			return postScriptDecision{message: "Skipping post-script: the output scan failed and left no result file that parses"}
-		}
-		// A result file the scan could not write or sanitize is only still
-		// parseable because the quarantine could not replace it either: its bytes
-		// were never redacted, so posting it would publish them (#5705).
-		if scanErr.failedOn(resultFile) {
-			return postScriptDecision{message: "Skipping post-script: the output scan could not redact the result file"}
 		}
 		return postScriptDecision{
 			run:     true,
@@ -7307,24 +7313,25 @@ func printExtractedOutputFiles(printer *ui.Printer, extracted []string, elapsed 
 	printer.StepDone(fmt.Sprintf("Extracted %d output file(s) (%.1fs)", len(extracted), elapsed.Seconds()))
 }
 
-// The structural sanitizers are variables so tests can inject a sanitizer
-// failure: their error path has no natural trigger, because they only fail on a
-// decoder limit after json.Valid has accepted the document.
-var (
-	sanitizeJSONDocument = security.SanitizeJSONDocument
-	sanitizeJSONLines    = security.SanitizeJSONLines
-)
-
 // scanOutputFiles runs the output security pipeline (unicode normalization and
 // secret redaction) on extracted output files, recursively walking all
 // subdirectories (iteration-N/output/, etc.). At the quiet progress level
 // (ADR 0163) it prints counts only: file paths and finding details, which
 // can carry agent-chosen names and matched text, stay in findings.jsonl.
 func scanOutputFiles(outputDir, traceID, progressVerbosity string, printer *ui.Printer) error {
-	return scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity, printer, os.WriteFile)
+	return scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity, printer, os.WriteFile,
+		security.SanitizeJSONDocument, security.SanitizeJSONLines)
 }
 
-func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, printer *ui.Printer, writeFile func(string, []byte, os.FileMode) error) error {
+// sanitizeDocumentFn sanitizes one JSON document. It is injected as a parameter
+// rather than read from a package global so tests can stub the decoder-limit
+// failure without introducing mutable package state.
+type sanitizeDocumentFn func([]byte, *security.Pipeline) ([]byte, []security.Finding, error)
+
+// sanitizeLinesFn sanitizes one JSONL stream record by record.
+type sanitizeLinesFn func([]byte, *security.Pipeline) ([]byte, []security.Finding, error)
+
+func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, printer *ui.Printer, writeFile func(string, []byte, os.FileMode) error, sanitizeDocument sanitizeDocumentFn, sanitizeLines sanitizeLinesFn) error {
 	quiet := config.ProgressIsQuiet(progressVerbosity)
 	if _, err := os.Stat(outputDir); os.IsNotExist(err) {
 		printer.StepInfo("No output files to scan")
@@ -7389,7 +7396,7 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 		// JSONL and NDJSON are sanitized record by record so one record never
 		// rewrites another (#5705).
 		if ext == ".jsonl" || ext == ".ndjson" {
-			out, jsonLineFindings, scanErr := sanitizeJSONLines(content, pipeline)
+			out, jsonLineFindings, scanErr := sanitizeLines(content, pipeline)
 			if scanErr != nil {
 				writeErrs = append(writeErrs, sanitizeFailure(path, relPath, scanErr, &unsanitizable))
 				return nil
@@ -7425,7 +7432,7 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 		// where a redaction could still break its syntax. Non-JSON files fall
 		// through to the plain text scan below.
 		if security.IsJSONDocument(content) {
-			out, jsonFindings, jsonErr := sanitizeJSONDocument(content, pipeline)
+			out, jsonFindings, jsonErr := sanitizeDocument(content, pipeline)
 			if jsonErr != nil {
 				writeErrs = append(writeErrs, sanitizeFailure(path, relPath, jsonErr, &unsanitizable))
 				return nil
@@ -7686,20 +7693,21 @@ func quarantineOutput(path string) error {
 // computed or written. It is valid JSON so downstream parsers keep working.
 const unwritableOutputMarker = `{"error":"output removed because it could not be redacted"}`
 
-// downloadSandboxFindings extracts the sandbox-side findings directory. It is a
-// variable so tests can observe the ordering contract of
-// collectPostScanSecurityArtifacts without a sandbox.
-var downloadSandboxFindings = sandbox.Download
+// downloadFindingsFn extracts the sandbox-side findings directory. It is a
+// parameter of collectPostScanSecurityArtifacts rather than a package global so
+// tests can observe the ordering contract without a sandbox and without mutable
+// package state.
+type downloadFindingsFn func(sandboxName, remoteDir, localDir string) error
 
 // collectPostScanSecurityArtifacts extracts the sandbox-side security findings
 // and verifies the audit hash chain. scanErr is the outcome of the host output
 // scan; it is returned after the audit trail has been collected, so a failed
 // scan never skips the artifacts that explain the failure.
-func collectPostScanSecurityArtifacts(runDir, sandboxName string, printer *ui.Printer, progressVerbosity string, scanErr error) error {
+func collectPostScanSecurityArtifacts(runDir, sandboxName string, printer *ui.Printer, progressVerbosity string, scanErr error, downloadFindings downloadFindingsFn) error {
 	findingsDir := filepath.Join(runDir, "security")
 	if err := os.MkdirAll(findingsDir, 0o755); err == nil {
 		remoteFindingsDir := sandbox.SandboxWorkspace + "/.security/"
-		if dlErr := downloadSandboxFindings(sandboxName, remoteFindingsDir, findingsDir); dlErr != nil {
+		if dlErr := downloadFindings(sandboxName, remoteFindingsDir, findingsDir); dlErr != nil {
 			printer.StepInfo("No sandbox security findings to extract")
 		} else {
 			printer.StepDone("Security findings extracted")

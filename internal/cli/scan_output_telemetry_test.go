@@ -20,6 +20,22 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
+// pemBegin and pemEnd are the private-key markers used by the fixtures. They are
+// split at definition so a source scan does not read this as key material, and
+// defined once so every fixture is testing the same marker shape.
+var (
+	pemBegin = "-----BEGIN RSA" + " PRIVATE KEY-----"
+	pemEnd   = "-----END RSA" + " PRIVATE KEY-----"
+)
+
+// scanOutputFilesWithDefaults is the scanOutputFilesWithWriter call most tests
+// want: real structural sanitizers and an injected writer. It keeps the
+// injection seam a parameter rather than a mutable package global.
+func scanOutputFilesWithDefaults(outputDir, traceID, progressVerbosity string, printer *ui.Printer, writeFile func(string, []byte, os.FileMode) error) error {
+	return scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity, printer, writeFile,
+		security.SanitizeJSONDocument, security.SanitizeJSONLines)
+}
+
 // TestScanOutputFiles_SkipsTelemetryArtifacts pins that the host-side output
 // redaction scan does NOT rewrite the telemetry JSONL file. It is still held
 // open for append during the scan, so an in-place rewrite would truncate it
@@ -255,6 +271,8 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err == nil {
 		cmd := exec.Command("jq", ".", jsonFile6)
 		assert.NoError(t, cmd.Run(), "jq must parse the sanitized incident-shaped fixture")
+	} else {
+		t.Logf("jq not found; the incident-fidelity jq parse check did not run (json.Valid was the only proxy)")
 	}
 }
 
@@ -328,8 +346,8 @@ func TestScanOutputFiles_JSONLCrossValuePrivateKeyRemainsValid(t *testing.T) {
 func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "raw_pem.jsonl")
-	begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-	end := "-----END RSA" + " PRIVATE KEY-----"
+	begin := pemBegin
+	end := pemEnd
 	content := fmt.Sprintf("%s\nMIIEpAIBAAKCAQEA0123456789abcdefghijklmnop\n%s\n", begin, end)
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})))
@@ -354,6 +372,7 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 // the line in the step log and the exit status stays 0.
 func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 	const secret = `"v1","k2"`
+	security.ResetRuntimeSecretsForTest()
 	require.True(t, security.RegisterRuntimeSecret(secret))
 	t.Cleanup(security.ResetRuntimeSecretsForTest)
 
@@ -414,7 +433,7 @@ func TestScanOutputFiles_ReturnsErrorWhenSanitizedWriteFails(t *testing.T) {
 	path := filepath.Join(dir, "secret.txt")
 	require.NoError(t, os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
 
-	err := scanOutputFilesWithWriter(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
+	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return os.ErrPermission
 	})
 	require.Error(t, err)
@@ -434,8 +453,13 @@ func TestScanOutputFiles_ReportsFailedQuarantine(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o444))
 	require.NoError(t, os.Chmod(dir, 0o555))
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if f, err := os.Create(filepath.Join(dir, "probe")); err == nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		t.Skip("filesystem does not enforce unwritable directory permissions")
+	}
 
-	err := scanOutputFilesWithWriter(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
+	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return os.ErrPermission
 	})
 	require.Error(t, err)
@@ -456,9 +480,7 @@ func TestScanOutputFiles_ReportsFailedQuarantine(t *testing.T) {
 // files, and the run still fails closed. The sanitizers only fail on a decoder
 // limit, so the failure is injected.
 func TestScanOutputFiles_SanitizerErrorContainsFileAndContinues(t *testing.T) {
-	original := sanitizeJSONDocument
-	t.Cleanup(func() { sanitizeJSONDocument = original })
-	sanitizeJSONDocument = func([]byte, *security.Pipeline) ([]byte, []security.Finding, error) {
+	failingSanitizer := func([]byte, *security.Pipeline) ([]byte, []security.Finding, error) {
 		return nil, nil, errors.New("decoder limit")
 	}
 
@@ -468,7 +490,7 @@ func TestScanOutputFiles_SanitizerErrorContainsFileAndContinues(t *testing.T) {
 	later := filepath.Join(dir, "b-notes.txt")
 	require.NoError(t, os.WriteFile(later, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
 
-	err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{}))
+	err := scanOutputFilesWithWriter(dir, "trace-id", "", ui.New(&bytes.Buffer{}), os.WriteFile, failingSanitizer, security.SanitizeJSONLines)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not sanitize a-result.json")
 
@@ -488,8 +510,8 @@ func TestScanOutputFiles_SanitizerErrorContainsFileAndContinues(t *testing.T) {
 // never a whole-file marker, and without the annotation a lost record would only
 // show up as one scan line (#5705).
 func TestScanOutputFiles_EmitsAnnotationForJSONLRecordRemoval(t *testing.T) {
-	begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-	end := "-----END RSA" + " PRIVATE KEY-----"
+	begin := pemBegin
+	end := pemEnd
 	content := "{\"event\":\"start\",\"text\":\"" + begin + "\"}\n" +
 		"{\"event\":\"body\",\"text\":\"MIIEpAIBAAKCAQEA0123456789abcdef\"}\n" +
 		"{\"event\":\"end\",\"text\":\"" + end + "\"}\n"
@@ -533,6 +555,37 @@ func TestScanOutputFiles_EmitsAnnotationForJSONLRecordRemoval(t *testing.T) {
 	}
 }
 
+// TestScanOutputFiles_HandlesJSONLAndNDJSON drives the record-scanning route over
+// both extensions: .ndjson is accepted alongside .jsonl, but every other JSONL
+// fixture names a .jsonl file. A multi-record .ndjson file that fell to the plain
+// text scan could still have its record syntax broken by an in-place redaction,
+// which is the corruption class #5705 set out to eliminate.
+func TestScanOutputFiles_HandlesJSONLAndNDJSON(t *testing.T) {
+	content := "{\"event\":\"start\",\"text\":\"" + pemBegin + "\"}\n" +
+		"{\"event\":\"body\",\"text\":\"MIIEpAIBAAKCAQEA0123456789abcdef\"}\n" +
+		"{\"event\":\"end\",\"text\":\"" + pemEnd + "\"}\n"
+
+	for _, ext := range []string{".jsonl", ".ndjson"} {
+		t.Run(ext, func(t *testing.T) {
+			t.Setenv("GITHUB_ACTIONS", "")
+			dir := t.TempDir()
+			path := filepath.Join(dir, "transcript"+ext)
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+
+			require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})))
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.NotContains(t, string(got), "MIIEpAIBAAKCAQEA", "the body must not survive in %s", ext)
+			lines := strings.Split(strings.TrimSuffix(string(got), "\n"), "\n")
+			require.Len(t, lines, 3, "record count must not change in %s", ext)
+			for _, line := range lines {
+				assert.True(t, json.Valid([]byte(line)), "each record must stay valid JSON in %s: %s", ext, line)
+			}
+		})
+	}
+}
+
 // TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine pins that a clean
 // JSONL file that already holds a marker-equal line raises no error annotation:
 // this pass removed nothing, so an operator should not be told a record was lost.
@@ -564,7 +617,7 @@ func TestScanOutputFiles_QuietWriteFailureKeepsPathAndCause(t *testing.T) {
 	path := filepath.Join(dir, "secret.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"token":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644))
 	writeErr := errors.New("no space left on device")
-	err := scanOutputFilesWithWriter(dir, "trace-id", "quiet", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
+	err := scanOutputFilesWithDefaults(dir, "trace-id", "quiet", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return writeErr
 	})
 	require.Error(t, err)
@@ -584,7 +637,7 @@ func TestScanOutputFiles_ContinuesRedactingAfterWriteFailure(t *testing.T) {
 	require.NoError(t, os.WriteFile(first, []byte("Token: "+secret), 0o644))
 	require.NoError(t, os.WriteFile(second, []byte("Token: "+secret), 0o644))
 
-	err := scanOutputFilesWithWriter(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(path string, data []byte, mode os.FileMode) error {
+	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(path string, data []byte, mode os.FileMode) error {
 		if path == first {
 			return os.ErrPermission
 		}
@@ -676,7 +729,7 @@ func TestScanOutputFiles_WriteFailureRemovesUnredactedBytes(t *testing.T) {
 	const secret = "ghp_FAKEtesttoken000000000000000000000000"
 	require.NoError(t, os.WriteFile(path, []byte("Token: "+secret), 0o644))
 
-	err := scanOutputFilesWithWriter(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
+	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return os.ErrPermission
 	})
 	require.Error(t, err)
@@ -792,7 +845,7 @@ func TestScanOutputFiles_QuietScanFailureStatusDetailOmitsAgentName(t *testing.T
 	require.NoError(t, os.WriteFile(path, []byte(`{"token":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644))
 	writeErr := errors.New("no space left on device")
 
-	err := scanOutputFilesWithWriter(dir, "trace-id", "quiet", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
+	err := scanOutputFilesWithDefaults(dir, "trace-id", "quiet", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return writeErr
 	})
 	require.Error(t, err)
@@ -812,8 +865,8 @@ func TestScanOutputFiles_QuietScanFailureStatusDetailOmitsAgentName(t *testing.T
 // is not JSON whitespace, so before this it fell through to the plain-text scan,
 // which cannot guarantee the document keeps valid JSON syntax (#5705).
 func TestScanOutputFiles_SanitizesBOMPrefixedJSONStructurally(t *testing.T) {
-	begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-	end := "-----END RSA" + " PRIVATE KEY-----"
+	begin := pemBegin
+	end := pemEnd
 	doc := `{"z_begin":"` + begin + `","m_body":"MIIEpAIBAAKCAQEA0123456789abcdef","a_end":"` + end + `","verdict":"approve"}`
 
 	dir := t.TempDir()

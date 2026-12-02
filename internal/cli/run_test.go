@@ -5646,6 +5646,24 @@ func TestPostScriptGate(t *testing.T) {
 		assert.Equal(t, 1, got.agentExitCode,
 			"the post-script runs with FULLSEND_AGENT_EXIT_CODE after an agent failure")
 	})
+	t.Run("no loop, failed agent and failed scan that could not redact the result", func(t *testing.T) {
+		t.Parallel()
+		// The agent-failure branch must not bypass the scan's failedOn check: a
+		// joined error holds both causes, and the result file whose redaction
+		// failed (and whose quarantine could not replace it) is still unredacted.
+		dir := writeResult(t, "agent-result.json", `{"action":"approve","body":"token ghp_FAKEtesttoken000000000000000000000000"}`)
+		resultPath := filepath.Join(dir, "agent-result.json")
+		scanErr := &outputScanError{
+			err:    errors.New("could not write sanitized agent-result.json: no space left on device"),
+			files:  1,
+			failed: []string{resultPath},
+		}
+		runErr := postScanRunError(agentFailed, fmt.Errorf("%s: %w", postAgentScanFailurePrefix, scanErr))
+
+		got := postScriptGate(noLoop, false, false, runErr, dir)
+		assert.False(t, got.run, "a joined agent+scan failure must still refuse the unredacted result")
+		assert.Contains(t, got.message, "could not redact the result file")
+	})
 	t.Run("no loop, failed agent, quarantined result", func(t *testing.T) {
 		t.Parallel()
 		dir := writeResult(t, "agent-result.json", unwritableOutputMarker)

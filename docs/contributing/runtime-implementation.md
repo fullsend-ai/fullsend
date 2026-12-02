@@ -684,13 +684,17 @@ of a body, the values between the boundary members are also decided on their
 joined text: consecutive base64-only values are concatenated, and if the result
 looks like a body line — upper case, lower case and a base64-only character —
 every value in that run is masked. That catches a body split into short or
-digit-free chunks, while an object key, a value with punctuation or whitespace, a
-hex-only run or a lowercase word breaks the run. A key never joins the run: a key
-is structure, and letting one join a group that also holds body material renames
-required schema keys such as `severity` and `file`. A hex-only run is kept for the
-same reason the enum values are: a PEM body is base64, while a hex run is more
-likely a commit SHA or a finding id. A single isolated fragment below the floor,
-with no neighbour to join it to, is still kept.
+digit-free chunks. An object key never joins the run — a key is structure, and
+letting one join a group that also holds body material renames required schema
+keys such as `severity` and `file` — but it does not break the run either: the
+values on either side of a key are still consecutive body chunks once the key
+names are ignored, so a body stored in separate object members is reconstructed
+and masked. A value with punctuation or whitespace, or one shorter than four
+characters, breaks the run: those are free text or a short token rather than a
+body line. A hex-only value joined to base64 body material is masked with it; an
+isolated hex-only run is kept, because a PEM body is base64 while a hex run is
+more likely a commit SHA or a finding id. A single isolated fragment below the
+floor, with no neighbour to join it to, is still kept.
 `.jsonl`/`.ndjson` files are sanitized one record at a time to preserve the
 record framing; a secret that spans records cannot be redacted without
 rewriting that framing, so only the records that carry it are replaced, and a
@@ -763,7 +767,9 @@ agent's result, and posting it would report a removal as the review. Neither doe
 a result file the scan failed *on*: when its write or sanitization failed and the
 quarantine then could not replace or remove it, the unredacted bytes are still on
 disk and still parse, so the gate refuses to post them. The paths the scan could
-not handle are kept internal for that decision and never printed or posted. The
+not handle are kept internal for that decision and never printed or posted. This
+refusal is checked before the agent-failure branch, because a joined error can
+hold both causes. The
 scan error is joined with the run's own terminal outcome rather than replacing it,
 so a run whose agent also failed still fails with both causes and the post-script
 still receives `FULLSEND_AGENT_EXIT_CODE`.

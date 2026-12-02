@@ -312,6 +312,13 @@ func isExemptJSONField(text string, matchStart, matchEnd int, secret string) boo
 }
 
 // Mask returns a redacted representation of a secret value.
+//
+// The returned text is safe to splice into a JSON or YAML string value, but not
+// into arbitrary byte ranges: it keeps the first four bytes unless they contain
+// an escape or a quote delimiter, in which case it returns "***". Callers that
+// write it back must place it inside a string literal (writeJSONString does this
+// for the structural path); a caller that rebuilds raw framing must re-escape
+// the surrounding text itself.
 func Mask(value string) string {
 	if len(value) < 10 {
 		return "***"

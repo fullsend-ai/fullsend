@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -219,6 +220,12 @@ var privateKeyMaterialRe = regexp.MustCompile(`[A-Za-z0-9+/]{16,}=*`)
 // breaks a run of segments rather than joining one.
 var pemChunkCandidateRe = regexp.MustCompile(`^[A-Za-z0-9+/]+=*$`)
 
+// minPEMChunkLen is the shortest value treated as a candidate PEM body segment
+// in a joined run. A one- to three-character value between markers is more
+// likely a free-text note or a short token than a body line, so it breaks the
+// run rather than dragging its neighbours into a mask.
+const minPEMChunkLen = 4
+
 // jsonProvenance accumulates an order-preserving view of the decoded strings
 // in a document so a private-key block that spans members can be detected after
 // JSON decoding. The raw bytes are not usable for this: a member may encode a
@@ -336,10 +343,12 @@ func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
 // is short or digit-free; a per-member test then accepts none of them and writes
 // the body back after the markers are masked, where the written-bytes rescan can
 // no longer see the block (#5705). Consecutive candidate segments are therefore
-// decided together. An object key between two values breaks the run: a key is
-// structure, and letting one join a run that also holds body material renames
-// required schema keys (severity, category, file) and makes the review fail
-// validation. A key whose own name is a body line is masked on its own instead
+// decided together. An object key never joins the run — a key is structure, and
+// letting one into the joined text renames required schema keys (severity,
+// category, file) — but it does not break the run either: the values on either
+// side of a key are still consecutive body chunks once the key names are ignored,
+// so a body stored in separate object members is reconstructed and masked. A key
+// whose own name is a body line is masked on its own instead
 // (spanningPrivateKeys).
 func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 	var group []int
@@ -359,11 +368,24 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 		group = group[:0]
 	}
 	for pos, i := range hit {
-		if pos == 0 || pos == len(hit)-1 || v.keys[i] {
+		if pos == 0 || pos == len(hit)-1 {
 			flush()
 			continue
 		}
-		if !pemChunkCandidateRe.Match(v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end]) {
+		if v.keys[i] {
+			// The key is structure, not a body chunk: skip it without breaking
+			// the run (see the doc comment).
+			continue
+		}
+		chunk := v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end]
+		if v.valueCarriesKeyMaterial(i) {
+			// A value that is a complete body line on its own is covered by the
+			// main loop, and it ends the run: a structural value in the next
+			// member must not be joined into a mask with it.
+			flush()
+			continue
+		}
+		if len(chunk) < minPEMChunkLen || !pemChunkCandidateRe.Match(chunk) {
 			flush()
 			continue
 		}
@@ -734,10 +756,12 @@ func (v *jsonLineView) spanningRecordPrivateKeys() ([]bool, []Finding) {
 // records when their leaves carry key material. It is the record-level counterpart
 // of maskSpanBody: consecutive candidate leaves are decided together, because a
 // body split so that every line is short or digit-free is only recognizable once
-// the lines are joined. An object key breaks the run, since a key is structure
-// rather than body, and so does a value with punctuation or whitespace: those are
-// structural tokens and free text, not body lines. A key whose own name is a body
-// line carries key material, so its record is covered on its own.
+// the lines are joined. An object key never joins the run, since a key is
+// structure rather than body, but it does not break the run either: a body stored
+// in separate object members of one record is still reconstructed. A value with
+// punctuation or whitespace breaks the run: those are structural tokens and free
+// text, not body lines. A key whose own name is a body line carries key material,
+// so its record is covered on its own.
 func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 	first, last := hit[0], hit[len(hit)-1]
 	var group []int
@@ -765,9 +789,13 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 		}
 		text := v.decoded.Bytes()[leaf.span.start:leaf.span.end]
 		if leaf.key {
-			flush()
+			// A key name is structure: it never joins the run, but it must not
+			// break one either, so a body split across object members of the
+			// same record is still reconstructed. A key name that is itself
+			// body material covers the record on its own.
 			if textCarriesKeyMaterial(text) {
 				covered[leaf.record] = true
+				flush()
 			}
 			continue
 		}
@@ -776,7 +804,7 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			flush()
 			continue
 		}
-		if !pemChunkCandidateRe.Match(text) {
+		if len(text) < minPEMChunkLen || !pemChunkCandidateRe.Match(text) {
 			flush()
 			continue
 		}
@@ -1199,11 +1227,27 @@ func sanitizeJSONString(value, memberKey string, p *Pipeline) (string, []Finding
 	res := p.Scan(value)
 	out := value
 	var findings []Finding
-	if len(res.Findings) > 0 {
+	rewritten := len(res.Findings) > 0
+	if rewritten {
 		findings = append(findings, res.Findings...)
 		out = res.Sanitized
 	}
-	if memberKey != "" && sensitiveJSONKeyRe.MatchString(memberKey) && !isAlreadyMasked(out) &&
+	// Sensitivity is decided on the key as the leaf scan sees it: invisible
+	// characters stripped and compatibility forms folded, the same normalization
+	// sanitizeJSONKey applies when it writes the name back. Testing the original
+	// spelling let a key such as "pass\u200bword" be written as "password" with an
+	// untouched value (#5705).
+	key := normalizedJSONKey(memberKey)
+	// #9944: an "author" member holding a codex agent path is not a credential,
+	// although "author" contains the "auth" trigger word. The text pipeline
+	// honours this exemption; the structural path must too, because a codex
+	// transcript is a JSON document and takes that path.
+	exempt := strings.EqualFold(key, "author") && authorPathValue.MatchString(out)
+	// isAlreadyMasked is only trusted for a value this scan actually rewrote:
+	// the placeholder shape is also a real short-secret shape, so an original
+	// value must still be masked even when it looks like one (#5705).
+	if key != "" && !exempt && sensitiveJSONKeyRe.MatchString(key) &&
+		!(rewritten && isAlreadyMasked(out)) &&
 		utf8.RuneCountInString(out) >= minJSONFieldLen {
 		masked := Mask(out)
 		findings = append(findings, Finding{
@@ -1215,4 +1259,16 @@ func sanitizeJSONString(value, memberKey string, p *Pipeline) (string, []Finding
 		out = masked
 	}
 	return out, findings
+}
+
+// normalizedJSONKey returns key as the leaf scan sees it: invisible characters
+// stripped and compatibility forms folded, exactly as sanitizeJSONKey normalizes
+// the name it writes back. Sensitivity has to be checked on this spelling, or a
+// zero-width or fullwidth obfuscated sensitive key becomes an explicitly
+// sensitive field with an untouched value (#5705).
+func normalizedJSONKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	return decodedViewNormalizer.Scan(key).Sanitized
 }
