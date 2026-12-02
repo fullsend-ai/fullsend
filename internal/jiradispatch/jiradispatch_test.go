@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -174,6 +175,54 @@ func TestMatcher_MatchCollapseKey(t *testing.T) {
 	require.Contains(t, b, "absolute")
 	assert.Empty(t, a["absolute"], "a transition-reading trigger spelled with the absolute .event root never opts in")
 	assert.Empty(t, b["absolute"], "a transition-reading trigger spelled with the absolute .event root never opts in")
+}
+
+// A matching trigger only shows two events select the same harness. A
+// harness whose overlays branch on the transition or the actor can request
+// different operations for them, so it never opts in, whether its trigger is
+// state-only or the built-in triage trigger. Overlays that ignore the event,
+// or read only its state, leave the opt-in alone.
+func TestMatcher_MatchCollapseKeyWithOverlays(t *testing.T) {
+	stateTrigger := `"ready-to-code" in event.state.labels`
+	triageTrigger := readTriageFixture(t)
+	transitionOverlay := []harness.OverlayEntry{{When: `event.transition.kind == "opened"`}}
+	actorOverlay := []harness.OverlayEntry{{When: `event.actor.role == "write"`}}
+	forgeOverlay := []harness.OverlayEntry{{When: `runtime.forge == "gitlab"`}}
+	stateOverlay := []harness.OverlayEntry{{When: `"bug" in event.state.labels`}}
+
+	tests := []struct {
+		name     string
+		trigger  string
+		overlays []harness.OverlayEntry
+		collapse bool
+	}{
+		{name: "state trigger without overlays", trigger: stateTrigger, collapse: true},
+		{name: "state trigger with transition overlay", trigger: stateTrigger, overlays: transitionOverlay},
+		{name: "state trigger with actor overlay", trigger: stateTrigger, overlays: actorOverlay},
+		{name: "state trigger with event-independent overlay", trigger: stateTrigger, overlays: forgeOverlay, collapse: true},
+		{name: "state trigger with state-only overlay", trigger: stateTrigger, overlays: stateOverlay, collapse: true},
+		{name: "state trigger with mixed overlays", trigger: stateTrigger, overlays: append(slices.Clone(forgeOverlay), transitionOverlay...)},
+		{name: "triage trigger without overlays", trigger: triageTrigger, collapse: true},
+		{name: "triage trigger with transition overlay", trigger: triageTrigger, overlays: transitionOverlay},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
+				{Name: "agent", Harness: &harness.Harness{Role: "triage", Trigger: tc.trigger, Overlays: tc.overlays}},
+			}}
+			ev := jiraLabelAddedEvent(normevent.RoleWrite)
+			ev.Transition.Label.Name = "ready-for-triage"
+			ev.State.Labels = []string{"ready-to-code", "ready-for-triage"}
+			records, err := m.Match(context.Background(), ev)
+			require.NoError(t, err)
+			require.Len(t, records, 1)
+			if tc.collapse {
+				assert.NotEmpty(t, records[0].CollapseKey)
+			} else {
+				assert.Empty(t, records[0].CollapseKey)
+			}
+		})
+	}
 }
 
 // readTriageFixture loads the repository's default triage trigger fixture,

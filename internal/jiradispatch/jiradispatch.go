@@ -18,6 +18,7 @@ import (
 	"github.com/google/cel-go/common/ast"
 
 	"github.com/fullsend-ai/fullsend/internal/celtrigger"
+	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -66,7 +67,7 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 			TriggerSource: ref.TriggerSource,
 			StatusRepo:    ref.StatusRepo,
 			StatusNumber:  ref.StatusNumber,
-			CollapseKey:   collapseKey(h.Harness.Trigger, event),
+			CollapseKey:   collapseKey(h.Harness, event),
 		})
 	}
 	return records, nil
@@ -80,7 +81,7 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 // "opened" event and the ready-for-triage label addition, the two events a
 // new issue created with that label produces in its first poll (issue
 // #9930), and the triage agent starts from the issue's state either way.
-// TestDefaultTriageTriggerMatchesFixture keeps this copy in step with the
+// TestMatcher_MatchCollapsesDefaultTriageTrigger keeps this copy in step with the
 // repository's default-trigger fixture.
 const defaultTriageTrigger = `(event.entity.kind == "work_item" ` +
 	`&& event.transition.kind in ["opened", "edited"] ` +
@@ -108,8 +109,17 @@ const defaultTriageTrigger = `(event.entity.kind == "work_item" ` +
 // select the harness for different reasons on different events, so its
 // records never collapse. The key also embeds the issue's labels, so events
 // seen with different state stay separate.
-func collapseKey(trigger string, event *normevent.Event) string {
-	if !stateOnlyTrigger(trigger) && !isDefaultTriageTrigger(trigger) {
+//
+// A matching trigger only shows that two events select the same harness. The
+// harness's overlays (ResolveOverlays) are resolved per event and can change
+// what it does depending on the transition or the actor, so a harness
+// opts in only when it also has no event-dependent overlay (see
+// [overlaysEventIndependent]).
+func collapseKey(h *harness.Harness, event *normevent.Event) string {
+	if !stateOnlyTrigger(h.Trigger) && !isDefaultTriageTrigger(h.Trigger) {
+		return ""
+	}
+	if !overlaysEventIndependent(h) {
 		return ""
 	}
 	labels := slices.Clone(event.State.Labels)
@@ -119,6 +129,21 @@ func collapseKey(trigger string, event *normevent.Event) string {
 		return ""
 	}
 	return "state:" + string(data)
+}
+
+// overlaysEventIndependent reports whether every overlay condition of h reads
+// the event, if at all, only through static event.state.* selections (see
+// [stateOnlyTrigger]). Such an overlay resolves the same way for the
+// "opened" and label-change events of one issue state, so it cannot make
+// their records request different operations. A harness with an overlay that
+// reads the transition, the actor or any other per-event field reports false.
+func overlaysEventIndependent(h *harness.Harness) bool {
+	for _, o := range h.Overlays {
+		if !stateOnlyTrigger(o.When) {
+			return false
+		}
+	}
+	return true
 }
 
 // isDefaultTriageTrigger reports whether trigger is the built-in triage
