@@ -66,8 +66,8 @@ func looksLikeRequest(ne *normevent.Event) bool {
 // nothing was dispatched (#9503). It names each unmatched event (bounded by
 // maxNoMatchEvents), the agents the matcher considered, and what to check.
 // It writes nothing when the cycle dispatched work, when no event was
-// evaluated (the selected issues had no new activity), or when the matcher
-// drops every event on purpose.
+// evaluated (the selected issues changed, but by nothing the poller reads
+// as an event), or when the matcher drops every event on purpose.
 func (p *Poller) warnNoMatch(selected int) {
 	if selected == 0 || len(p.dispatches) > 0 || len(p.unmatched) == 0 {
 		return
