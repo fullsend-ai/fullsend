@@ -446,7 +446,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 			launch = append(launch, shellQuote(arg))
 		}
 		restore := strings.ReplaceAll(openCodeTrustedEnvRestore(), (OpenCodeRuntime{}).ConfigDir(), configDir)
-		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", openCodeTrustedEnvPin(trusted)+" && "+envDataTrustedPin()+" && "+envDataLoad(filepath.Join(work, ".env"), openCodeLaunchEnvDataDrop...)+" && "+restore+" && "+openCodeSDKCacheRestoreFrom(sdkDir, configDir)+" && exec "+strings.Join(launch, " "))
+		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", openCodeTrustedEnvPin(trusted)+" && "+envDataTrustedPin(true)+" && "+envDataLoad(filepath.Join(work, ".env"), openCodeLaunchEnvDataDrop...)+" && "+restore+" && "+openCodeSDKCacheRestoreFrom(sdkDir, configDir)+" && exec "+strings.Join(launch, " "))
 	}
 	cmd.Dir = work
 	policyJSON, err := openCodeHookConfigJSON(policy)

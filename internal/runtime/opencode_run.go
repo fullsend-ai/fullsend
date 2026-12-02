@@ -340,7 +340,7 @@ func openCodeBinaryPin(hooksEnabled bool) string {
 // same trusted-PATH pin that Run uses. Bootstrap must not verify a binary that
 // a later iteration cannot safely launch.
 func openCodePinnedCommand(env, args string) string {
-	return openCodeBinaryPin() + " && " + env + cliLaunch(openCodeBinaryVar, openCodeNodeVar) + args
+	return openCodeBinaryPin(false) + " && " + env + cliLaunch(openCodeBinaryVar, openCodeNodeVar) + args
 }
 
 // openCodeCloudLocationExport exports GOOGLE_CLOUD_LOCATION only when
