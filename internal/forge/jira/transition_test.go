@@ -80,7 +80,9 @@ func TestDefaultResolution(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c, mux := setupTest(t)
+			handlerCalled := false
 			mux.HandleFunc("/rest/api/3/resolution/search", func(w http.ResponseWriter, r *http.Request) {
+				handlerCalled = true
 				assert.Equal(t, http.MethodGet, r.Method)
 				assert.Equal(t, "true", r.URL.Query().Get("onlyDefault"))
 				if tt.status != 0 {
@@ -91,6 +93,7 @@ func TestDefaultResolution(t *testing.T) {
 				_, _ = w.Write([]byte(`{"isLast":true,"values":` + tt.values + `}`))
 			})
 			r, err := c.DefaultResolution(context.Background())
+			assert.True(t, handlerCalled, "handler was not called — URL path mismatch")
 			if tt.err {
 				require.ErrorContains(t, err, "default resolution")
 				return
