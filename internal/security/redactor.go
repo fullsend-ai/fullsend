@@ -208,6 +208,9 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 			}
 
 			secret := current[start:end]
+			if p.name == "json_field" && isExemptJSONField(current, loc[0], loc[1], secret) {
+				continue
+			}
 			// If the matched secret ends with a backslash and is immediately
 			// followed by a quote delimiter, the trailing backslash was escaping
 			// that delimiter (e.g. \" in JSON or code strings). Preserve the
@@ -266,6 +269,46 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 	}
 
 	return result
+}
+
+// authorPathValue matches the author values the json_field rule leaves
+// unmasked: an absolute path of at least 10 bytes made only of letters,
+// digits, '_', '.', '/' and '-'. Such a value has no quote, colon,
+// whitespace, backslash or '@', and Mask would keep its first four bytes,
+// so the patterns that run after json_field match the same text whether
+// the value is kept or masked. Codex agent paths (/root, /morpheus, or
+// /root/ plus /-separated names of [a-z0-9_]) of 10 or more bytes qualify;
+// 8- and 9-byte paths such as /root/qa stay masked, as before #9944.
+var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
+
+// isExemptJSONKey reports whether a json_field match has the key "author",
+// in any case. "author" contains the trigger word "auth" but names a
+// sender, such as a codex child agent path (#9944). Only that one name is
+// exempt: "authors" and other keys that merely contain "auth" stay masked.
+// RE2 has no lookahead, so the exemption is checked here rather than in
+// the pattern. match starts with the key's opening quote, and the pattern
+// keeps that quote character out of the key.
+func isExemptJSONKey(match string) bool {
+	if match == "" {
+		return false
+	}
+	end := strings.IndexByte(match[1:], match[0])
+	if end < 0 {
+		return false
+	}
+	return strings.EqualFold(match[1:1+end], "author")
+}
+
+// isExemptJSONField reports whether the json_field match text[matchStart:
+// matchEnd], with captured value secret, is left unmasked: its key is exactly
+// "author" (see isExemptJSONKey), the key's opening quote does not follow a
+// backslash (so {"x\"author": ...} is a different key), and the value is an
+// agent-path-like string (see authorPathValue).
+func isExemptJSONField(text string, matchStart, matchEnd int, secret string) bool {
+	if matchStart > 0 && text[matchStart-1] == '\\' {
+		return false
+	}
+	return authorPathValue.MatchString(secret) && isExemptJSONKey(text[matchStart:matchEnd])
 }
 
 // Mask returns a redacted representation of a secret value.
@@ -361,11 +404,14 @@ func defaultStructuralPatterns() []secretPattern {
 		// 'api_key': 'secret\' in a YAML flow mapping as an escape, running on to
 		// the next quote on the same line and swallowing the field that follows.
 		// That branch therefore matches only when the quote after the backslash is
-		// followed by a field or line boundary. The last branch keeps a raw newline
+		// followed by a field or line boundary. The double-quoted branch likewise
+		// stops at a raw newline: a JSON double-quoted string cannot contain one, so
+		// a value ending in \" cannot run on to the next line's quote and swallow
+		// the field there (#9944). The last branch keeps a raw newline
 		// inside a single-quoted value matchable, as it was before the escape
 		// handling was added: it cannot cross a quote, so it never swallows the
 		// field that follows. The minimum length is enforced in scan, not here.
-		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)')`},
+		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)')`},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},
