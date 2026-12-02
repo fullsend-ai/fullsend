@@ -60,46 +60,81 @@ func (c Credentials) OAuth() bool {
 	return c.ClientID != "" || c.ClientSecret != ""
 }
 
-// validate checks that exactly one credential type is fully set. Errors
-// name the variables but never their values.
+// CredentialEnvNames are the environment variables one Jira connection's
+// credentials are read from (see CredentialsFromEnvNames).
+type CredentialEnvNames struct {
+	Token        string
+	Email        string
+	ClientID     string
+	ClientSecret string
+}
+
+// DefaultCredentialEnvNames are the variables of the default Jira
+// connection: TokenEnvVar, EmailEnvVar, ClientIDEnvVar and
+// ClientSecretEnvVar.
+var DefaultCredentialEnvNames = CredentialEnvNames{
+	Token:        TokenEnvVar,
+	Email:        EmailEnvVar,
+	ClientID:     ClientIDEnvVar,
+	ClientSecret: ClientSecretEnvVar,
+}
+
+// validate checks that exactly one credential type is fully set, naming the
+// default variables in errors.
 func (c Credentials) validate() error {
+	return c.validateNamed(DefaultCredentialEnvNames)
+}
+
+// validateNamed checks that exactly one credential type is fully set.
+// Errors name the variables in names but never their values.
+func (c Credentials) validateNamed(names CredentialEnvNames) error {
 	if !c.OAuth() {
 		if c.Token == "" {
 			return fmt.Errorf("jira: %s is required (or set %s and %s for a service account's OAuth 2.0 credential)",
-				TokenEnvVar, ClientIDEnvVar, ClientSecretEnvVar)
+				names.Token, names.ClientID, names.ClientSecret)
 		}
 		return nil
 	}
 	if c.Token != "" {
-		return fmt.Errorf("jira: set either %s or %s and %s, not both", TokenEnvVar, ClientIDEnvVar, ClientSecretEnvVar)
+		return fmt.Errorf("jira: set either %s or %s and %s, not both", names.Token, names.ClientID, names.ClientSecret)
 	}
 	if c.Email != "" {
 		return fmt.Errorf("jira: %s applies only to %s; unset it when using %s and %s",
-			EmailEnvVar, TokenEnvVar, ClientIDEnvVar, ClientSecretEnvVar)
+			names.Email, names.Token, names.ClientID, names.ClientSecret)
 	}
 	if c.ClientID == "" || c.ClientSecret == "" {
-		return fmt.Errorf("jira: %s and %s must both be set", ClientIDEnvVar, ClientSecretEnvVar)
+		return fmt.Errorf("jira: %s and %s must both be set", names.ClientID, names.ClientSecret)
 	}
 	return nil
 }
 
-// CredentialsFromEnv reads the Jira credentials through getenv, or
-// os.Getenv when getenv is nil: FULLSEND_JIRA_TOKEN with optional
-// FULLSEND_JIRA_EMAIL, or FULLSEND_JIRA_CLIENT_ID with
-// FULLSEND_JIRA_CLIENT_SECRET. Exactly one credential type must be set.
-// Surrounding whitespace, such as a trailing newline in a stored secret, is
-// trimmed. Errors name the variables but never their values.
+// CredentialsFromEnv reads the default Jira connection's credentials
+// through getenv, or os.Getenv when getenv is nil: FULLSEND_JIRA_TOKEN with
+// optional FULLSEND_JIRA_EMAIL, or FULLSEND_JIRA_CLIENT_ID with
+// FULLSEND_JIRA_CLIENT_SECRET. It is CredentialsFromEnvNames with
+// DefaultCredentialEnvNames.
 func CredentialsFromEnv(getenv func(string) string) (Credentials, error) {
+	return CredentialsFromEnvNames(DefaultCredentialEnvNames, getenv)
+}
+
+// CredentialsFromEnvNames reads one Jira connection's credentials from the
+// variables in names through getenv, or os.Getenv when getenv is nil: the
+// token with the optional email, or the OAuth 2.0 client ID with the client
+// secret. Exactly one credential type must be set; the modes are checked
+// independently for each set of names. Surrounding whitespace, such as a
+// trailing newline in a stored secret, is trimmed. Errors name the
+// variables but never their values.
+func CredentialsFromEnvNames(names CredentialEnvNames, getenv func(string) string) (Credentials, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	creds := Credentials{
-		Token:        strings.TrimSpace(getenv(TokenEnvVar)),
-		Email:        strings.TrimSpace(getenv(EmailEnvVar)),
-		ClientID:     strings.TrimSpace(getenv(ClientIDEnvVar)),
-		ClientSecret: strings.TrimSpace(getenv(ClientSecretEnvVar)),
+		Token:        strings.TrimSpace(getenv(names.Token)),
+		Email:        strings.TrimSpace(getenv(names.Email)),
+		ClientID:     strings.TrimSpace(getenv(names.ClientID)),
+		ClientSecret: strings.TrimSpace(getenv(names.ClientSecret)),
 	}
-	if err := creds.validate(); err != nil {
+	if err := creds.validateNamed(names); err != nil {
 		return Credentials{}, err
 	}
 	return creds, nil

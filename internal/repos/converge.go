@@ -1183,16 +1183,16 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	}
 	if !usesJira {
 		if cfg.JiraToken != "" {
-			return nil, fmt.Errorf("--jira-token was supplied but no selected repository sets tracker.jira.poll.enabled: true")
+			return nil, fmt.Errorf("--jira-token was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
 		}
 		if cfg.JiraEmail != "" {
-			return nil, fmt.Errorf("--jira-email was supplied but no selected repository sets tracker.jira.poll.enabled: true")
+			return nil, fmt.Errorf("--jira-email was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
 		}
 		if cfg.JiraClientID != "" {
-			return nil, fmt.Errorf("--jira-client-id was supplied but no selected repository sets tracker.jira.poll.enabled: true")
+			return nil, fmt.Errorf("--jira-client-id was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
 		}
 		if cfg.JiraClientSecret != "" {
-			return nil, fmt.Errorf("--jira-client-secret was supplied but no selected repository sets tracker.jira.poll.enabled: true")
+			return nil, fmt.Errorf("--jira-client-secret was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
 		}
 	}
 
