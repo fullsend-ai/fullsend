@@ -433,8 +433,8 @@ type reposInstallConfig struct {
 	openAIAPIKey string
 
 	// jiraToken and jiraEmail are written as FULLSEND_JIRA_TOKEN and
-	// FULLSEND_JIRA_EMAIL to selected repos whose effective
-	// tracker.jira.poll.enabled is true (#9076). Command-line only: never
+	// FULLSEND_JIRA_EMAIL to selected repos whose effective Jira discovery
+	// is enabled (#9076, #9903). Command-line only: never
 	// persisted to the manifest and never logged.
 	jiraToken string
 	jiraEmail string
@@ -565,9 +565,10 @@ is supplied) for Vertex sub-agents; FULLSEND_OPENAI_API_KEY is removed only
 once the identifiers are live on the default branch. openai-wif on a GitLab
 repo is rejected before any write.
 
-Jira polling follows each repo's effective tracker.jira.poll.enabled; the
-Jira site, project and query come only from the effective configuration.
-When it is true, --jira-token and the optional --jira-email are written as
+Jira polling follows each repo's effective Jira discovery setting:
+tracker.jira.poll.enabled, or a Jira entity source with discovery that an
+enabled agent binds in entities.source. The Jira site, project and query come
+only from the effective configuration. When discovery is enabled, --jira-token and the optional --jira-email are written as
 FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL, or an Atlassian service
 account's OAuth 2.0 credential is written with --jira-client-id and
 --jira-client-secret as FULLSEND_JIRA_CLIENT_ID and
@@ -635,10 +636,10 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().StringVar(&opts.inferenceProject, "vertex-project", "", "GCP project ID written as FULLSEND_GCP_PROJECT_ID for Vertex AI inference; must match config.inference.project when repos.yaml or the preset declares one; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.inferenceWIFProvider, "vertex-wif-provider", "", "full WIF provider resource name (projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}) written as FULLSEND_GCP_WIF_PROVIDER instead of deriving per-repo providers; must match config.inference.wif_provider when declared; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.openAIAPIKey, "openai-api-key", "", "OpenAI API key written as FULLSEND_OPENAI_API_KEY to selected repos whose inference.auth includes openai-api-key; command-line only, never written to repos.yaml and never logged")
-	cmd.Flags().StringVar(&opts.jiraToken, "jira-token", "", "Jira API token written as FULLSEND_JIRA_TOKEN to selected repos whose tracker.jira.poll.enabled is true; required on the first Jira-enabled install unless client credentials are supplied, an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
-	cmd.Flags().StringVar(&opts.jiraEmail, "jira-email", "", "Jira account email written as FULLSEND_JIRA_EMAIL to selected repos whose tracker.jira.poll.enabled is true (optional); an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
-	cmd.Flags().StringVar(&opts.jiraClientID, "jira-client-id", "", "Atlassian service account OAuth 2.0 client ID written as FULLSEND_JIRA_CLIENT_ID to selected repos whose tracker.jira.poll.enabled is true, instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
-	cmd.Flags().StringVar(&opts.jiraClientSecret, "jira-client-secret", "", "Atlassian service account OAuth 2.0 client secret written as FULLSEND_JIRA_CLIENT_SECRET to selected repos whose tracker.jira.poll.enabled is true, instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
+	cmd.Flags().StringVar(&opts.jiraToken, "jira-token", "", "Jira API token written as FULLSEND_JIRA_TOKEN to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery); required on the first Jira-enabled install unless client credentials are supplied, an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
+	cmd.Flags().StringVar(&opts.jiraEmail, "jira-email", "", "Jira account email written as FULLSEND_JIRA_EMAIL to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery) (optional); an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
+	cmd.Flags().StringVar(&opts.jiraClientID, "jira-client-id", "", "Atlassian service account OAuth 2.0 client ID written as FULLSEND_JIRA_CLIENT_ID to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery), instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
+	cmd.Flags().StringVar(&opts.jiraClientSecret, "jira-client-secret", "", "Atlassian service account OAuth 2.0 client secret written as FULLSEND_JIRA_CLIENT_SECRET to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery), instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
 	cmd.Flags().BoolVar(&opts.rotateTraceSigningKey, "rotate-trace-signing-key", false, "generate a new trace signing key pair for each selected GitHub repo, written as FULLSEND_TRACE_SIGNING_KEY with its public key recorded in repos.yaml, and keep the previous verification key as retained unless the secret cannot hold it; on an existing install without trace_context, the first rotation provisions the keys; needs a writable repos.yaml; GitLab repos get no key yet")
 	cmd.Flags().StringVar(&opts.gitlabRoleRegistry, "gitlab-role-registry", "", "path to administrator GitLab role registry JSON (custom roles; never secret values)")
 	cmd.Flags().StringArrayVar(&opts.gitlabRoleTokens, "gitlab-role-token", nil, "administrator-provided GitLab role PAT (repeatable, role=token); values are never logged")
@@ -1097,7 +1098,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
 		meta := repos.BuildScaffoldPRMetadata(ctx, fc.Client, owner, repo, upstreamTag,
-			repos.ScaffoldMetadataOpts{GuardInstalled: &installed})
+			repos.ScaffoldMetadataOpts{GuardInstalled: &installed, DeliveredFiles: files})
 		if rc.Forge == repos.ForgeGitLab {
 			meta.CommitMsg += " [skip ci]"
 			meta.PRTitle += " [skip ci]"

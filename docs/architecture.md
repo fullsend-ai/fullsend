@@ -577,6 +577,11 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially
   superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md) and
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
+- On Jira, a person asks for an agent by label only (target state): typed
+  commands do not start agents there for now, and fullsend removes the label
+  when it starts the run or refuses the request. Triage still starts by
+  itself when a person opens or edits an issue
+  ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under
   `authorization:`. With no `jira` entry, every Jira event resolves through the
@@ -791,6 +796,15 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+- Repository resolution for implementation epics: a two-phase resolution
+  skill (optional component-mapping hints, then LLM-verified resolution
+  against architecture context with cited evidence) resolves the set of
+  repositories a strategy touches; a decomposition pipeline assigns
+  each epic exactly one repository (one epic per planned PR). Results
+  are written to a
+  group-configured Jira URL field, which polling agents use as a
+  discovery signal
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
 
 **Open questions:**
 
@@ -830,6 +844,14 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
 - How should concurrent agent runs that touch the same conversation thread be
   coordinated ([ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
+- Where do repository-resolution component mappings live long-term — with the
+  consumer, or in the architecture-context repository
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md))?
+- Is the Jira component signal or noise for repository resolution — does
+  maintaining a component mapping pay off, or should resolution run from the
+  description and architecture context alone? The group owner decides,
+  informed by the backtest's with-and-without-mapping comparison
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
 
 ## Policy Store
 
@@ -935,7 +957,7 @@ the inheritance model: fullsend defaults, then repo baseline (`config.base.yaml`
 **Decided:**
 
 - Config-level agent registration: an `agents` list in the per-repo config declares agent harness sources as pinned URLs or local paths, replacing compiled-in agent discovery ([ADR 0058](ADRs/0058-agent-registration.md)).
-- Runtime resolution: `fullsend run <name>` resolves agents in two tiers: (1) entries from the config's `agents` list (highest priority), (2) runtime fallback to the `fullsend-ai/agents` repository for known first-party agents not in config. The agents-repo fallback is a transitional mechanism for the agent extraction; it will be removed once all users have migrated to config-driven registration (ADR 0058 Phase 5). On a GitHub host other than github.com (`GITHUB_SERVER_URL`, with `GITHUB_API_URL` set to that instance's API), the fallback resolves the ref and reads the harness through that host's API, recording it under `https://<host>/fullsend-ai/agents/raw/<sha>/…`, which must be covered by `allowed_remote_resources`; that host is also added to the run's fetch policy, which otherwise admits only `github.com` and `raw.githubusercontent.com`. The relative companion files that harness references (agent, policy, scripts) are read the same way, pinned to the same commit and subject to the same allowlist. Directory resources (a relative skill or plugin directory, or the helper files next to a script) are read the same way: the directory is listed and its files are read through that host's API at the same commit, with the same token and allowlist check, instead of by git sparse checkout from `raw.githubusercontent.com`, and are bounded by the same file-count and size limits. The offline cache lookup does not yet resolve on such a host: it still uses the `raw.githubusercontent.com` prefix.
+- Runtime resolution: `fullsend run <name>` resolves agents in two tiers: (1) entries from the config's `agents` list (highest priority), (2) runtime fallback to the `fullsend-ai/agents` repository for known first-party agents not in config. The agents-repo fallback is a transitional mechanism for the agent extraction; it will be removed once all users have migrated to config-driven registration (ADR 0058 Phase 5). On a GitHub host other than github.com (`GITHUB_SERVER_URL`, with `GITHUB_API_URL` set to that instance's API), the fallback resolves the ref and reads the harness through that host's API, recording it under `https://<host>/fullsend-ai/agents/raw/<sha>/…`, which must be covered by `allowed_remote_resources`; that host is also added to the run's fetch policy, which otherwise admits only `github.com` and `raw.githubusercontent.com`. The relative companion files that harness references (agent, policy, scripts) are read the same way, pinned to the same commit and subject to the same allowlist. Directory resources (a relative skill or plugin directory, or the helper files next to a script) are read the same way: the directory is listed and its files are read through that host's API at the same commit, with the same token and allowlist check, instead of by git sparse checkout from `raw.githubusercontent.com`, and are bounded by the same file-count and size limits. The offline cache lookup does not yet resolve on such a host: it still uses the `raw.githubusercontent.com` prefix. When a Forgejo agent source is configured (`FULLSEND_FORGEJO_URL`, `FULLSEND_FORGEJO_AGENTS_REPO`, `FULLSEND_FORGEJO_AGENTS_REF`), it replaces the GitHub fallback: definitions are read from that Forgejo instance, pinned to a full commit SHA, and recorded under Forgejo raw URLs that `allowed_remote_resources` must cover. A failure to resolve or read from the Forgejo source is an error; there is no fallback to GitHub (see [`fullsend run`](cli/run.md)).
 - Config lookup: config entries are looked up directly via `findConfigAgentEntry`; the agents-repo fallback operates independently when the agent is not found in config. Builds on [ADR 0045](ADRs/0045-forge-portable-harness-schema.md) harness identity model.
 - CLI management: `fullsend agent add|list|set|update|remove` manages config entries and auto-pins URLs to a commit SHA with an integrity hash.
 - Agent generation: `fullsend agent new <name>` writes a complete custom agent — harness, agent definition, result schema, post-script, and the base policy a per-repo install does not vendor; its built-in providers are bare names whose definitions and profiles come from the `fullsend` binary — validates it with the loader dispatch uses, and registers it through the `agent add` path above. A `trigger:` is mandatory, because a trigger-less harness registers and validates and is then silently never dispatched; `--role` is a closed table of the roles the hosted mint serves, so an unservable role fails locally rather than as a `403` at first dispatch ([ADR 0102](ADRs/0102-generate-custom-agents-from-the-cli.md)).

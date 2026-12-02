@@ -17,10 +17,13 @@
 //     unknown.
 //
 // Evaluate reports a three-valued [Result]; unknown data can never become a
-// false result.
+// false result. Binding and evaluation run within a fixed resource envelope
+// (see limits.go): a collection or string over its bound stays unresolved,
+// and any other exceeded bound is an error.
 package entitycel
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"slices"
@@ -55,13 +58,21 @@ var (
 // Bind converts e into the CEL value bound to the `entity` root variable.
 // It fails on a malformed entity,
 // such as an unknown coverage status or an extension value that does not set
-// exactly one member; callers must treat that as unresolved data, never as a
-// false predicate.
+// exactly one member, and on an entity over its resource bounds (wrapping
+// [ErrLimitExceeded]); callers must treat either as unresolved data, never
+// as a false predicate. Collections beyond the member bounds bind as partial
+// lists, and strings beyond the string bounds as unknown.
 func Bind(e *normentity.Entity) (map[string]any, error) {
+	return bind(newWork(context.Background()), e)
+}
+
+// bind is [Bind] under the evaluation budget w, which the bound partial lists
+// keep for their operators.
+func bind(w *work, e *normentity.Entity) (map[string]any, error) {
 	if e == nil {
 		return nil, fmt.Errorf("entitycel: entity is required")
 	}
-	v, present, err := bindValue(reflect.ValueOf(*e), nil)
+	v, present, err := w.bindValue(reflect.ValueOf(*e), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -93,27 +104,30 @@ func extend(path []any, q any) []any {
 
 // bindValue converts one Go value of the entity model. present is false when
 // the value is absent and its member must be omitted.
-func bindValue(v reflect.Value, path []any) (out any, present bool, err error) {
+func (w *work) bindValue(v reflect.Value, path []any) (out any, present bool, err error) {
+	if err := w.admitValue(path); err != nil {
+		return nil, false, err
+	}
 	t := v.Type()
 	switch {
 	case t.Implements(fieldLikeType):
-		return bindField(v, path)
+		return w.bindField(v, path)
 	case isList(t):
-		return bindList(v, path)
+		return w.bindList(v, path)
 	case t == extValueType:
-		return bindExtensionValue(v.Interface().(normentity.ExtensionValue), path)
+		return w.bindExtensionValue(v.Interface().(normentity.ExtensionValue), path)
 	case t == extAtomType:
-		return bindExtensionAtom(v.Interface().(normentity.ExtensionAtom), path)
+		return w.bindExtensionAtom(v.Interface().(normentity.ExtensionAtom), path)
 	}
 	switch t.Kind() {
 	case reflect.Pointer:
 		if v.IsNil() {
 			return nil, false, nil
 		}
-		return bindValue(v.Elem(), path)
+		return w.bindValue(v.Elem(), path)
 	case reflect.Struct:
 		m := map[string]any{}
-		if err := bindStruct(v, path, m); err != nil {
+		if err := w.bindStruct(v, path, m); err != nil {
 			return nil, false, err
 		}
 		return m, true, nil
@@ -125,7 +139,10 @@ func bindValue(v reflect.Value, path []any) (out any, present bool, err error) {
 		iter := v.MapRange()
 		for iter.Next() {
 			k := iter.Key().String()
-			ev, ok, err := bindValue(iter.Value(), extend(path, k))
+			if err := w.admitKey(k, path); err != nil {
+				return nil, false, err
+			}
+			ev, ok, err := w.bindValue(iter.Value(), extend(path, k))
 			if err != nil {
 				return nil, false, err
 			}
@@ -137,7 +154,7 @@ func bindValue(v reflect.Value, path []any) (out any, present bool, err error) {
 	case reflect.Slice:
 		l := make([]any, 0, v.Len())
 		for i := range v.Len() {
-			ev, ok, err := bindValue(v.Index(i), extend(path, int64(i)))
+			ev, ok, err := w.bindValue(v.Index(i), extend(path, int64(i)))
 			if err != nil {
 				return nil, false, err
 			}
@@ -148,7 +165,7 @@ func bindValue(v reflect.Value, path []any) (out any, present bool, err error) {
 		}
 		return l, true, nil
 	case reflect.String:
-		return v.String(), true, nil
+		return w.bindString(v.String(), path), true, nil
 	case reflect.Bool:
 		return v.Bool(), true, nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
@@ -159,9 +176,46 @@ func bindValue(v reflect.Value, path []any) (out any, present bool, err error) {
 	return nil, false, fmt.Errorf("entitycel: %s: unsupported type %s", pathString(path), t)
 }
 
+// admitValue counts one bound value against the entity bounds and checks the
+// evaluation context every [workCheckInterval] values.
+func (w *work) admitValue(path []any) error {
+	if len(path) > maxEntityDepth {
+		return fmt.Errorf("%w: %s: entity nesting exceeds %d levels", ErrLimitExceeded, pathString(path), maxEntityDepth)
+	}
+	w.values++
+	if w.values > maxEntityValues {
+		return fmt.Errorf("%w: %s: entity exceeds %d values", ErrLimitExceeded, pathString(path), maxEntityValues)
+	}
+	if !w.tick(1) {
+		return w.err
+	}
+	return nil
+}
+
+// admitKey counts a map key against the string bounds. A key cannot be bound
+// as unknown, so a key over either bound is an error.
+func (w *work) admitKey(k string, path []any) error {
+	if len(k) > maxStringBytes || w.stringBytes+len(k) > maxEntityStringBytes {
+		return fmt.Errorf("%w: %s: map key exceeds the entity string bounds", ErrLimitExceeded, pathString(path))
+	}
+	w.stringBytes += len(k)
+	return nil
+}
+
+// bindString binds s, or a CEL unknown at path when s exceeds
+// [maxStringBytes] or the remaining [maxEntityStringBytes]: a string beyond
+// its size bound is not available to CEL and must stay unresolved.
+func (w *work) bindString(s string, path []any) any {
+	if len(s) > maxStringBytes || w.stringBytes+len(s) > maxEntityStringBytes {
+		return unknownAt(path)
+	}
+	w.stringBytes += len(s)
+	return s
+}
+
 // bindStruct adds a struct's members to m using their JSON names, flattening
 // embedded structs as encoding/json does.
-func bindStruct(v reflect.Value, path []any, m map[string]any) error {
+func (w *work) bindStruct(v reflect.Value, path []any, m map[string]any) error {
 	t := v.Type()
 	for i := range t.NumField() {
 		sf := t.Field(i)
@@ -175,7 +229,7 @@ func bindStruct(v reflect.Value, path []any, m map[string]any) error {
 		name, opts, _ := strings.Cut(tag, ",")
 		fv := v.Field(i)
 		if sf.Anonymous && name == "" && sf.Type.Kind() == reflect.Struct {
-			if err := bindStruct(fv, path, m); err != nil {
+			if err := w.bindStruct(fv, path, m); err != nil {
 				return err
 			}
 			continue
@@ -186,7 +240,7 @@ func bindStruct(v reflect.Value, path []any, m map[string]any) error {
 		if hasOpt(opts, "omitempty") && isEmpty(fv) {
 			continue
 		}
-		bv, ok, err := bindValue(fv, extend(path, name))
+		bv, ok, err := w.bindValue(fv, extend(path, name))
 		if err != nil {
 			return err
 		}
@@ -224,7 +278,7 @@ func isEmpty(v reflect.Value) bool {
 
 // bindField converts a [normentity.Field]: absent is omitted, null is CEL
 // null, unknown is CEL unknown at the field's path, and known is converted.
-func bindField(v reflect.Value, path []any) (any, bool, error) {
+func (w *work) bindField(v reflect.Value, path []any) (any, bool, error) {
 	f := v.Interface().(fieldLike)
 	switch {
 	case f.IsZero():
@@ -239,7 +293,7 @@ func bindField(v reflect.Value, path []any) (any, bool, error) {
 	if !res[1].Bool() {
 		return nil, false, fmt.Errorf("entitycel: %s: field is in no valid state", pathString(path))
 	}
-	return bindValue(res[0], path)
+	return w.bindValue(res[0], path)
 }
 
 // isList reports whether t is an instantiation of [normentity.List].
@@ -256,38 +310,47 @@ func isList(t reflect.Type) bool {
 }
 
 // bindList converts a [normentity.List]. Only complete coverage yields an
-// ordinary list; every other state leaves the remainder unknown.
-func bindList(v reflect.Value, path []any) (any, bool, error) {
+// ordinary list; every other state leaves the remainder unknown. Known
+// members beyond [maxCollectionMembers] or the remaining [maxEntityMembers]
+// are dropped, and the list then binds as partial whatever its coverage:
+// truncation leaves the remainder unresolved, as a producer page limit does.
+func (w *work) bindList(v reflect.Value, path []any) (any, bool, error) {
 	if v.Interface().(interface{ IsZero() bool }).IsZero() {
 		return nil, false, nil
 	}
 	cov := v.FieldByName("Coverage").Interface().(normentity.Coverage)
-	known, _, err := bindValue(v.FieldByName("Known"), path)
+	switch cov.Status {
+	case "", normentity.CoverageComplete, normentity.CoveragePartial, normentity.CoverageNotLoaded,
+		normentity.CoverageUnknown, normentity.CoverageUnsupported, normentity.CoverageFailed:
+	default:
+		return nil, false, fmt.Errorf("entitycel: %s: invalid coverage status %q", pathString(path), cov.Status)
+	}
+	knownV := v.FieldByName("Known")
+	n := min(knownV.Len(), maxCollectionMembers, maxEntityMembers-w.members)
+	truncated := n < knownV.Len()
+	w.members += n
+	known, _, err := w.bindValue(knownV.Slice(0, n), path)
 	if err != nil {
 		return nil, false, err
 	}
 	members := known.([]any)
-	switch cov.Status {
-	case normentity.CoverageComplete:
+	if cov.Status == normentity.CoverageComplete && !truncated {
 		return members, true, nil
-	case "", normentity.CoveragePartial, normentity.CoverageNotLoaded, normentity.CoverageUnknown,
-		normentity.CoverageUnsupported, normentity.CoverageFailed:
-		return newPartialList(members, unknownAt(path)), true, nil
 	}
-	return nil, false, fmt.Errorf("entitycel: %s: invalid coverage status %q", pathString(path), cov.Status)
+	return w.newPartialList(members, unknownAt(path)), true, nil
 }
 
-func bindExtensionValue(x normentity.ExtensionValue, path []any) (any, bool, error) {
+func (w *work) bindExtensionValue(x normentity.ExtensionValue, path []any) (any, bool, error) {
 	switch {
 	case x.Atom != nil && x.List == nil:
-		return bindExtensionAtom(*x.Atom, path)
+		return w.bindExtensionAtom(*x.Atom, path)
 	case x.List != nil && x.Atom == nil:
-		return bindList(reflect.ValueOf(*x.List), path)
+		return w.bindList(reflect.ValueOf(*x.List), path)
 	}
 	return nil, false, fmt.Errorf("entitycel: %s: extension value must set exactly one of Atom or List", pathString(path))
 }
 
-func bindExtensionAtom(a normentity.ExtensionAtom, path []any) (any, bool, error) {
+func (w *work) bindExtensionAtom(a normentity.ExtensionAtom, path []any) (any, bool, error) {
 	var set []reflect.Value
 	for _, p := range []any{a.String, a.Number, a.Bool, a.Option, a.Actor} {
 		if rv := reflect.ValueOf(p); !rv.IsNil() {
@@ -297,7 +360,7 @@ func bindExtensionAtom(a normentity.ExtensionAtom, path []any) (any, bool, error
 	if len(set) != 1 {
 		return nil, false, fmt.Errorf("entitycel: %s: extension atom must set exactly one value", pathString(path))
 	}
-	return bindValue(set[0], path)
+	return w.bindValue(set[0], path)
 }
 
 // pathString renders path for error messages.

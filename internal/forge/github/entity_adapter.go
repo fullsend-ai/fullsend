@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/entityacquire"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/security"
 )
 
 // entityPageSize is the GitHub GraphQL connection page size (its maximum).
@@ -40,13 +42,31 @@ const entityLimitCursor = "fullsend:result-cap"
 // its head commit), which is the source revision. Acquire rejects evidence
 // read at different revisions.
 //
+// A pull request's approval gate is read only for
+// [entityacquire.NeedApprovalGate]: ReadBase then reads the base branch's
+// classic protection and ruleset rules, and confirms GitHub's review decision
+// at the base read's revision (see [EntityAdapter.approvalGate]).
+//
 // The adapter never applies a narrowing filter, so every page it returns is
-// unfiltered. It reads labels, assignees, reactions, label applications, and
-// a pull request's changed files, commits, reviewers, and current approvals.
-// Other collections, and text the content-safety filter must process first
-// (title and body), are reported unsupported, which can never read as empty.
-// Actor roles are left unknown for the authorized entity view (#9584) to
-// resolve.
+// unfiltered. It reads labels, assignees, reactions, label applications,
+// comments (with a pull request's review-thread comments), an issue's threads
+// (always none), and a pull request's changed files, commits, reviews,
+// reviewers, and current approvals. Other collections are reported
+// unsupported, which can never read as empty.
+//
+// Text (the title, and the text and command of the body, comments, and
+// reviews) is read only when requested: the title with [entityacquire.NeedTitle],
+// and action text with [entityacquire.NeedText]. Read text becomes known only
+// as the complete output of the versioned content-safety pipeline
+// ([security.FilterEntityText], version [security.EntityTextFilterVersion])
+// within its bound, and commands are derived from that filtered text. Text
+// the filter rejects, that exceeds its bound, or that was not read stays
+// unknown, never empty. Unrequested action text is unknown with reason
+// not_loaded.
+//
+// Actor roles, and the admission of each text's current-revision actor
+// (including the title editor), are left to the authorized entity view
+// (#9584).
 //
 // An EntityAdapter is not safe for concurrent use.
 type EntityAdapter struct {
@@ -59,6 +79,8 @@ type EntityAdapter struct {
 	// the same entity.
 	sourceID string
 	kind     normentity.Kind
+	// revision is the source revision of the base read.
+	revision string
 	// seen counts the members returned in each collection's current read
 	// sequence, to detect a provider result cap on the last page.
 	seen map[entityacquire.Need]int
@@ -68,6 +90,9 @@ type EntityAdapter struct {
 	// labelEvents records the labels whose most recent label event has been
 	// read in the current label-application read sequence.
 	labelEvents map[string]bool
+	// text is set by ReadBase when action text was requested, so the body,
+	// comment, and review reads select and filter it.
+	text bool
 }
 
 var _ entityacquire.Adapter = (*EntityAdapter)(nil)
@@ -101,7 +126,7 @@ const entityActorFragment = `fragment entityActor on Actor {
 	... on Bot { databaseId }
 }`
 
-const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $author: Boolean!, $lifecycle: Boolean!, $workItem: Boolean!, $changeProposal: Boolean!) {
+const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $author: Boolean!, $lifecycle: Boolean!, $workItem: Boolean!, $changeProposal: Boolean!, $title: Boolean!, $body: Boolean!, $bodyText: Boolean!) {
 	repository(owner: $owner, name: $name) {
 		id
 		nameWithOwner
@@ -116,7 +141,8 @@ const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $
 				updatedAt
 				stateReason @include(if: $workItem)
 				closedAt @include(if: $lifecycle)
-				author @include(if: $author) { ...entityActor }
+				issueClosedEvents: timelineItems` + entityClosedEventSelection + `
+				author @include(if: $author) { ...entityActor }` + entityTextBaseSelection + `
 			}
 			... on PullRequest {
 				id
@@ -127,9 +153,10 @@ const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $
 				updatedAt
 				headRefOid
 				closedAt @include(if: $lifecycle)
+				pullRequestClosedEvents: timelineItems` + entityClosedEventSelection + `
 				mergedAt @include(if: $lifecycle)
 				mergedBy @include(if: $lifecycle) { ...entityActor }
-				author @include(if: $author) { ...entityActor }
+				author @include(if: $author) { ...entityActor }` + entityTextBaseSelection + `
 				baseRefName @include(if: $changeProposal)
 				headRefName @include(if: $changeProposal)
 				isCrossRepository @include(if: $changeProposal)
@@ -141,6 +168,34 @@ const entityBaseQuery = `query($owner: String!, $name: String!, $number: Int!, $
 	}
 }
 ` + entityActorFragment
+
+// entityTextBaseSelection selects the title and the body action. The body
+// action's actor is its current editor when edited, otherwise its author,
+// selected under an alias so it is independent of the author fact group. The
+// body text itself is selected only when action text is requested.
+const entityTextBaseSelection = `
+				title @include(if: $title)
+				body @include(if: $bodyText)
+				lastEditedAt @include(if: $body)
+				editor @include(if: $body) { ...entityActor }
+				bodyAuthor: author @include(if: $body) { ...entityActor }`
+
+// entityClosedEventSelection selects an entity's most recent ClosedEvent. The
+// response names are aliased per fragment, as state is: the issue and pull
+// request timeline connections are different GraphQL types.
+const entityClosedEventSelection = `(itemTypes: [CLOSED_EVENT], last: 1) @include(if: $lifecycle) {
+					nodes { __typename ... on ClosedEvent { createdAt actor { ...entityActor } } }
+				}`
+
+// gqlClosedEvents is the timeline connection selected with
+// entityClosedEventSelection.
+type gqlClosedEvents struct {
+	Nodes []struct {
+		Typename  string          `json:"__typename"`
+		CreatedAt string          `json:"createdAt"`
+		Actor     *gqlEntityActor `json:"actor"`
+	} `json:"nodes"`
+}
 
 type gqlEntityBase struct {
 	Typename string `json:"__typename"`
@@ -171,6 +226,19 @@ type gqlEntityBase struct {
 	HeadRepository *struct {
 		NameWithOwner string `json:"nameWithOwner"`
 	} `json:"headRepository"`
+	// IssueClosedEvents and PullRequestClosedEvents are the per-fragment
+	// aliases of the most recent ClosedEvent. ClosedEvents is the one
+	// matching the entity's kind, set by ReadBase.
+	IssueClosedEvents       *gqlClosedEvents `json:"issueClosedEvents"`
+	PullRequestClosedEvents *gqlClosedEvents `json:"pullRequestClosedEvents"`
+	ClosedEvents            *gqlClosedEvents `json:"-"`
+	// Title and Body are raw source text, which only the content-safety
+	// filter may expose.
+	Title        *string         `json:"title"`
+	Body         *string         `json:"body"`
+	LastEditedAt *string         `json:"lastEditedAt"`
+	Editor       *gqlEntityActor `json:"editor"`
+	BodyAuthor   *gqlEntityActor `json:"bodyAuthor"`
 }
 
 // ReadBase reads the entity's identity and the requested fact groups.
@@ -193,6 +261,9 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		"lifecycle":      want(entityacquire.NeedLifecycle),
 		"workItem":       want(entityacquire.NeedWorkItem),
 		"changeProposal": want(entityacquire.NeedChangeProposal),
+		"title":          want(entityacquire.NeedTitle),
+		"body":           want(entityacquire.NeedBody),
+		"bodyText":       want(entityacquire.NeedBody) && want(entityacquire.NeedText),
 	}, &out)
 	if err != nil {
 		return nil, fmt.Errorf("github entity base read: %w", err)
@@ -234,8 +305,9 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		URL:      g.URL,
 	}
 	rawState := g.IssueState
+	g.ClosedEvents = g.IssueClosedEvents
 	if kind == normentity.KindChangeProposal {
-		rawState = g.PullRequestState
+		rawState, g.ClosedEvents = g.PullRequestState, g.PullRequestClosedEvents
 	}
 	g.State = rawState
 	state := entityState(kind, rawState)
@@ -247,9 +319,7 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		case entityacquire.NeedState:
 			e.State = state
 		case entityacquire.NeedTitle:
-			// Concrete title text must pass the content-safety filter
-			// pipeline, which this adapter does not run.
-			e.Title = normentity.Unknown[string](normentity.ReasonUnsupported)
+			e.Title = entityTitle(g.Title)
 		case entityacquire.NeedAuthor:
 			e.Author = entityActor(g.Author)
 		case entityacquire.NeedCreatedAt:
@@ -259,9 +329,7 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		case entityacquire.NeedLifecycle:
 			e.Lifecycle = entityLifecycle(kind, state, g)
 		case entityacquire.NeedBody:
-			// Body text needs the content-safety filter and the current
-			// editor's provenance.
-			e.Body = normentity.Unknown[normentity.TextAction](normentity.ReasonUnsupported)
+			e.Body = entityBody(g, want(entityacquire.NeedText))
 		case entityacquire.NeedWorkItem:
 			e.WorkItem = entityWorkItem(g)
 		case entityacquire.NeedChangeProposal:
@@ -271,7 +339,270 @@ func (a *EntityAdapter) ReadBase(ctx context.Context, facts []entityacquire.Need
 		}
 	}
 	a.sourceID, a.kind = g.ID, kind
-	return &entityacquire.Base{Entity: e, Revision: entityRevision(kind, g.UpdatedAt, g.HeadRefOid)}, nil
+	a.text = want(entityacquire.NeedText)
+	a.revision = entityRevision(kind, g.UpdatedAt, g.HeadRefOid)
+	base := &entityacquire.Base{Entity: e, Revision: a.revision}
+	if cp := e.ChangeProposal.Ptr(); cp != nil && want(entityacquire.NeedApprovalGate) {
+		gate, inconsistent := a.approvalGate(ctx, g.BaseRefName)
+		cp.Approval = normentity.Known(normentity.Approval{Gate: gate})
+		base.Inconsistent = inconsistent
+	}
+	return base, nil
+}
+
+// entityApprovalQuery reads a pull request's review decision and the review
+// settings of the classic branch protection rule that applies to its base
+// branch. Ref.refUpdateRule is readable without administration access,
+// unlike Ref.branchProtectionRule.
+const entityApprovalQuery = `query($owner: String!, $name: String!, $number: Int!) {
+	repository(owner: $owner, name: $name) {
+		pullRequest(number: $number) {
+			id
+			updatedAt
+			headRefOid
+			reviewDecision
+			baseRef { name refUpdateRule { requiredApprovingReviewCount requiresCodeOwnerReviews } }
+		}
+	}
+}`
+
+// gqlRefUpdateRule is the review part of the classic branch protection rule
+// that applies to a ref.
+type gqlRefUpdateRule struct {
+	RequiredApprovingReviewCount *int `json:"requiredApprovingReviewCount"`
+	RequiresCodeOwnerReviews     bool `json:"requiresCodeOwnerReviews"`
+}
+
+// branchRule is one active rule returned by GitHub's rules-for-a-branch
+// endpoint, which merges every repository and organization ruleset that
+// applies to the branch.
+type branchRule struct {
+	Type       string                     `json:"type"`
+	Parameters map[string]json.RawMessage `json:"parameters"`
+}
+
+// entityBranchRulePages bounds the pages of branch rules read for one gate.
+const entityBranchRulePages = 10
+
+// approvalGate resolves the pull request's forge-native approval gate for
+// base branch baseRef: whether GitHub's effective review requirements for
+// this revision are not required, satisfied, or unsatisfied. GitHub applies
+// its configured policy and decides which reviews count; the gate is not a
+// fullsend trust verdict and does not mean overall mergeability.
+//
+// The branch rules are read first, then the review decision, which must be
+// read at the base read's revision: the rules were read between two reads of
+// the same revision. A changed revision makes the base read inconsistent,
+// returned as the reason. Any other read failure, or a rule the adapter does
+// not understand, leaves the gate unknown; not_required is never inferred
+// from the review decision alone.
+func (a *EntityAdapter) approvalGate(ctx context.Context, baseRef string) (normentity.Field[normentity.ApprovalGate], string) {
+	failed := normentity.Unknown[normentity.ApprovalGate](normentity.ReasonFailed)
+	if a.revision == "" || baseRef == "" {
+		return failed, ""
+	}
+	classic, err := a.classicProtection(ctx, baseRef)
+	if err != nil {
+		return failed, ""
+	}
+	rules, err := a.branchRules(ctx, baseRef)
+	if err != nil {
+		return failed, ""
+	}
+	var out struct {
+		Data struct {
+			Repository *struct {
+				PullRequest *struct {
+					ID             string  `json:"id"`
+					UpdatedAt      string  `json:"updatedAt"`
+					HeadRefOid     string  `json:"headRefOid"`
+					ReviewDecision *string `json:"reviewDecision"`
+					BaseRef        *struct {
+						Name          string            `json:"name"`
+						RefUpdateRule *gqlRefUpdateRule `json:"refUpdateRule"`
+					} `json:"baseRef"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	err = a.query(ctx, entityApprovalQuery, map[string]any{"owner": a.owner, "name": a.repo, "number": a.number}, &out)
+	if err != nil || out.Data.Repository == nil || out.Data.Repository.PullRequest == nil {
+		return failed, ""
+	}
+	pr := out.Data.Repository.PullRequest
+	if pr.ID != a.sourceID || pr.BaseRef == nil {
+		return failed, ""
+	}
+	if rev := entityRevision(normentity.KindChangeProposal, pr.UpdatedAt, pr.HeadRefOid); rev != a.revision {
+		return normentity.Unknown[normentity.ApprovalGate](normentity.ReasonConsistencyUnknown),
+			fmt.Sprintf("source revision changed from %q to %q while reading the approval gate", a.revision, rev)
+	}
+	if pr.BaseRef.Name != baseRef {
+		return normentity.Unknown[normentity.ApprovalGate](normentity.ReasonConsistencyUnknown), ""
+	}
+	return resolveApprovalGate(classic, pr.BaseRef.RefUpdateRule, rules, pr.ReviewDecision), ""
+}
+
+// classicProtection reports whether classic branch protection is enabled on
+// branch. The branch's protected flag is also set by rulesets, so the
+// protection summary's enabled flag is used.
+func (a *EntityAdapter) classicProtection(ctx context.Context, branch string) (bool, error) {
+	resp, err := a.c.get(ctx, fmt.Sprintf("/repos/%s/%s/branches/%s", url.PathEscape(a.owner), url.PathEscape(a.repo), escapePathSegments(branch)))
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	var b struct {
+		Name       string `json:"name"`
+		Protection *struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"protection"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&b); err != nil {
+		return false, fmt.Errorf("decode branch: %w", err)
+	}
+	if b.Name != branch || b.Protection == nil || b.Protection.Enabled == nil {
+		return false, fmt.Errorf("branch %q without a protection summary", branch)
+	}
+	return *b.Protection.Enabled, nil
+}
+
+// branchRules reads every active ruleset rule that applies to branch.
+func (a *EntityAdapter) branchRules(ctx context.Context, branch string) ([]branchRule, error) {
+	var rules []branchRule
+	for page := 1; page <= entityBranchRulePages; page++ {
+		resp, err := a.c.get(ctx, fmt.Sprintf("/repos/%s/%s/rules/branches/%s?per_page=%d&page=%d",
+			url.PathEscape(a.owner), url.PathEscape(a.repo), escapePathSegments(branch), entityPageSize, page))
+		if err != nil {
+			return nil, err
+		}
+		var body *[]branchRule
+		err = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("decode branch rules: %w", err)
+		}
+		if body == nil {
+			// A JSON null is not an empty rule list.
+			return nil, errors.New("decode branch rules: null response")
+		}
+		batch := *body
+		rules = append(rules, batch...)
+		if len(batch) < entityPageSize {
+			return rules, nil
+		}
+	}
+	return nil, fmt.Errorf("branch %q has more than %d pages of rules", branch, entityBranchRulePages)
+}
+
+// resolveApprovalGate maps the base branch's approval rules and GitHub's
+// review decision to the gate. The rules establish whether any mandatory
+// approval rule may apply; GitHub's review decision, which applies those
+// rules to this proposal, then gives the result. Evidence that disagrees, or
+// a rule whose effect on approvals is not understood, leaves the gate
+// unknown.
+func resolveApprovalGate(classic bool, rule *gqlRefUpdateRule, rules []branchRule, decision *string) normentity.Field[normentity.ApprovalGate] {
+	unknown := normentity.Unknown[normentity.ApprovalGate]
+	required := false
+	switch {
+	case classic && rule == nil:
+		// Classic protection applies, but its review settings are unreadable.
+		return unknown(normentity.ReasonFailed)
+	case !classic && rule != nil:
+		return unknown(normentity.ReasonConsistencyUnknown)
+	case rule != nil:
+		required = (rule.RequiredApprovingReviewCount != nil && *rule.RequiredApprovingReviewCount > 0) || rule.RequiresCodeOwnerReviews
+	}
+	for _, r := range rules {
+		req, ok := ruleRequiresApproval(r)
+		if !ok {
+			return unknown(normentity.ReasonUnsupported)
+		}
+		required = required || req
+	}
+	d := ""
+	if decision != nil {
+		d = *decision
+	}
+	switch {
+	case !required && d == "":
+		return normentity.Known(normentity.GateNotRequired)
+	case !required:
+		// GitHub applies a review requirement the readable rules do not show.
+		return unknown(normentity.ReasonConsistencyUnknown)
+	case d == "APPROVED":
+		return normentity.Known(normentity.GateSatisfied)
+	case d == "REVIEW_REQUIRED", d == "CHANGES_REQUESTED":
+		return normentity.Known(normentity.GateUnsatisfied)
+	case d == "":
+		// A rule may require approval (a code owner rule, say), but GitHub
+		// applies no requirement to this proposal; that cannot be told from
+		// a requirement the adapter does not see.
+		return unknown(normentity.ReasonConsistencyUnknown)
+	}
+	return unknown(normentity.ReasonUnsupported)
+}
+
+// nonApprovalRuleTypes are ruleset rule types that never make an approval
+// mandatory.
+var nonApprovalRuleTypes = map[string]bool{
+	"creation": true, "update": true, "deletion": true, "required_linear_history": true,
+	"merge_queue": true, "required_deployments": true, "required_signatures": true,
+	"required_status_checks": true, "non_fast_forward": true,
+	"commit_message_pattern": true, "commit_author_email_pattern": true,
+	"committer_email_pattern": true, "branch_name_pattern": true, "tag_name_pattern": true,
+	"file_path_restriction": true, "max_file_path_length": true,
+	"file_extension_restriction": true, "max_file_size": true, "workflows": true,
+	"code_scanning": true, "copilot_code_review": true,
+}
+
+// ruleRequiresApproval reports whether a ruleset rule may make an approval
+// mandatory. ok is false for a rule type or pull_request parameter the
+// adapter does not understand, which may impose one.
+func ruleRequiresApproval(r branchRule) (required, ok bool) {
+	if nonApprovalRuleTypes[r.Type] {
+		return false, true
+	}
+	if r.Type != "pull_request" || len(r.Parameters) == 0 {
+		// A pull_request rule without parameters carries no evidence about
+		// whether it requires an approval.
+		return false, false
+	}
+	for k, v := range r.Parameters {
+		switch k {
+		case "dismiss_stale_reviews_on_push", "required_review_thread_resolution",
+			"allowed_merge_methods", "dismissal_restriction", "automatic_copilot_code_review_enabled":
+			// These settings do not make an approval mandatory.
+		case "required_approving_review_count":
+			var n int
+			if isJSONNull(v) || json.Unmarshal(v, &n) != nil || n < 0 {
+				return false, false
+			}
+			required = required || n > 0
+		case "require_code_owner_review", "require_last_push_approval",
+			"require_extra_approval_for_unattributed_changes":
+			var b bool
+			if isJSONNull(v) || json.Unmarshal(v, &b) != nil {
+				return false, false
+			}
+			required = required || b
+		case "required_reviewers":
+			var reviewers []json.RawMessage
+			if isJSONNull(v) || json.Unmarshal(v, &reviewers) != nil {
+				return false, false
+			}
+			required = required || len(reviewers) > 0
+		default:
+			return false, false
+		}
+	}
+	return required, true
+}
+
+// isJSONNull reports whether v is a JSON null, which unmarshals into a zero
+// value without error and so must not be read as "no requirement".
+func isJSONNull(v json.RawMessage) bool {
+	return string(bytes.TrimSpace(v)) == "null"
 }
 
 // entityCollection describes how one collection is read.
@@ -292,10 +623,18 @@ type entityCollection struct {
 	// revision, so only a read that fits in one page (one GraphQL response)
 	// is consistent. A longer read reports a limit after its first page.
 	singlePage bool
-	// extra selects a second connection, read in the same response. Its
-	// members are merged with the page's, so the read reports a limit,
-	// without members, unless both connections fit in one page.
+	// extra selects a second connection, read in the same response. Unless
+	// extraWitnesses is set, its members are merged with the page's, so the
+	// read reports a limit, without members, unless both connections (and
+	// any comments connection nested in the second one) fit in one page.
 	extra string
+	// extraWitnesses: the second connection's members are independent of
+	// the page's, so a read that does not fit in one page keeps every member
+	// it read as a witness, then reports a limit.
+	extraWitnesses bool
+	// text: the nodes select action text with entityTextSelection, gated by
+	// the query's $text variable.
+	text bool
 }
 
 // entityActorSelection selects an Actor with the fields entityActor maps.
@@ -341,6 +680,53 @@ var entityCollections = map[entityacquire.Need]entityCollection{
 		}`,
 		extra: "latestReviews(first: $first) { totalCount pageInfo { hasNextPage } nodes { state submittedAt author " + entityActorSelection + " } }",
 	},
+	// Comments are an issue's comments, which are unthreaded. Comment edits
+	// are not shown to advance updatedAt, so the read must fit in one page.
+	entityacquire.NeedComments: {
+		field: "comments", counted: true, singlePage: true, text: true,
+		nodes: entityCommentNodes,
+	},
+	// Reviews are a pull request's submitted reviews: a pending review is not
+	// an action. Review submissions are not shown to advance updatedAt, so the
+	// read must fit in one page.
+	entityacquire.NeedReviews: {
+		field: "reviews", args: "states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED], ",
+		counted: true, singlePage: true, text: true,
+		nodes: "id state submittedAt lastEditedAt author " + entityActorSelection + " editor " + entityActorSelection + " " + entityTextSelection,
+	},
+}
+
+// entityTextSelection selects a comment's or review's raw text, only when
+// action text is requested.
+const entityTextSelection = "body @include(if: $text)"
+
+// entityCommentNodes selects a comment's action members.
+const entityCommentNodes = "id url createdAt lastEditedAt author " + entityActorSelection + " editor " + entityActorSelection + " " + entityTextSelection
+
+// changeProposalCollections replaces entries of entityCollections for a pull
+// request.
+var changeProposalCollections = map[entityacquire.Need]entityCollection{
+	// A pull request's comments are its unthreaded conversation comments and
+	// the comments of its review threads, read in the same response. A
+	// review-thread comment's state tells a pending review's draft, which is
+	// not yet an action, from a submitted one. Comment edits are not shown to
+	// advance updatedAt, so every connection must fit in one page.
+	entityacquire.NeedComments: {
+		field: "comments", counted: true, singlePage: true, extraWitnesses: true, text: true,
+		nodes: entityCommentNodes,
+		extra: "reviewThreads(first: $first) { totalCount pageInfo { hasNextPage } nodes { id comments(first: $first) { totalCount pageInfo { hasNextPage } nodes { state " + entityCommentNodes + " } } } }",
+	},
+}
+
+// entityCollectionFor returns how need is read for an entity of kind.
+func entityCollectionFor(need entityacquire.Need, kind normentity.Kind) (entityCollection, bool) {
+	if kind == normentity.KindChangeProposal {
+		if coll, ok := changeProposalCollections[need]; ok {
+			return coll, true
+		}
+	}
+	coll, ok := entityCollections[need]
+	return coll, ok
 }
 
 // gqlEntityConn is one page of a collection connection.
@@ -386,6 +772,14 @@ type gqlEntityNode struct {
 	SubmittedAt       string            `json:"submittedAt"`
 	Author            *gqlEntityActor   `json:"author"`
 	RequestedReviewer *gqlReviewSubject `json:"requestedReviewer"`
+	URL               string            `json:"url"`
+	LastEditedAt      *string           `json:"lastEditedAt"`
+	Editor            *gqlEntityActor   `json:"editor"`
+	// Body is a comment's or review's raw text, which only the
+	// content-safety filter may expose.
+	Body *string `json:"body"`
+	// Comments is a review thread's comments connection.
+	Comments *gqlEntityConn `json:"comments"`
 }
 
 // ReadPage reads one page of one collection.
@@ -396,8 +790,19 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 	if req.Kind != a.kind {
 		return nil, fmt.Errorf("github entity page read: kind %s does not match entity kind %s", req.Kind, a.kind)
 	}
-	coll, ok := entityCollections[req.Need]
-	if !ok || !req.Need.AppliesTo(a.kind) {
+	if !req.Need.AppliesTo(a.kind) {
+		return nil, fmt.Errorf("%w: github %s %s", entityacquire.ErrUnsupported, a.kind, req.Need)
+	}
+	if req.Need == entityacquire.NeedThreads && a.kind == normentity.KindWorkItem {
+		// Issue comments are unthreaded, so an issue has no threads at any
+		// revision (normalized-entity v1). No provider read is needed.
+		return &entityacquire.Page{
+			Members:  &normentity.Entity{Threads: normentity.List[normentity.Thread]{Known: []normentity.Thread{}}},
+			Revision: a.revision,
+		}, nil
+	}
+	coll, ok := entityCollectionFor(req.Need, a.kind)
+	if !ok {
 		return nil, fmt.Errorf("%w: github %s %s", entityacquire.ErrUnsupported, a.kind, req.Need)
 	}
 	if req.Cursor == entityLimitCursor {
@@ -424,7 +829,20 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 	if coll.extra != "" {
 		extra = "extra: " + coll.extra
 	}
-	q := fmt.Sprintf(`query($owner: String!, $name: String!, $number: Int!, $first: Int!, $cursor: String) {
+	vars := map[string]any{
+		"owner":  a.owner,
+		"name":   a.repo,
+		"number": a.number,
+		"first":  entityPageSize,
+	}
+	textVar := ""
+	if coll.text {
+		// GraphQL rejects a declared variable the query does not use, so
+		// $text is declared only for collections that select text.
+		textVar = ", $text: Boolean!"
+		vars["text"] = a.text
+	}
+	q := fmt.Sprintf(`query($owner: String!, $name: String!, $number: Int!, $first: Int!, $cursor: String%s) {
 	repository(owner: $owner, name: $name) {
 		issueOrPullRequest(number: $number) {
 			__typename
@@ -441,11 +859,12 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 			}
 		}
 	}
-}`, typename, revField, coll.field, coll.args, window, count, pageInfo, coll.nodes, extra)
+}`, textVar, typename, revField, coll.field, coll.args, window, count, pageInfo, coll.nodes, extra)
 	var cursor any
 	if req.Cursor != "" {
 		cursor = req.Cursor
 	}
+	vars["cursor"] = cursor
 	var out struct {
 		Data struct {
 			Repository *struct {
@@ -460,13 +879,7 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 			} `json:"repository"`
 		} `json:"data"`
 	}
-	err := a.query(ctx, q, map[string]any{
-		"owner":  a.owner,
-		"name":   a.repo,
-		"number": a.number,
-		"first":  entityPageSize,
-		"cursor": cursor,
-	}, &out)
+	err := a.query(ctx, q, vars, &out)
 	if err != nil {
 		return nil, fmt.Errorf("github entity %s read: %w", req.Need, err)
 	}
@@ -481,17 +894,25 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 	if g.Conn == nil {
 		return nil, fmt.Errorf("github entity %s read: no %s connection", req.Need, coll.field)
 	}
+	spanErr := fmt.Errorf("%w: github %s span more than one page, and changes to them do not advance the source revision", entityacquire.ErrLimit, req.Need)
 	var extraNodes []gqlEntityNode
+	extraPartial := false
 	if coll.extra != "" {
 		if g.Extra == nil {
 			return nil, fmt.Errorf("github entity %s read: no second connection", req.Need)
 		}
-		if !g.Conn.fitsOnePage() || !g.Extra.fitsOnePage() {
+		fits := g.Conn.fitsOnePage() && g.Extra.fitsOnePage()
+		for _, n := range g.Extra.Nodes {
+			if n.Comments != nil && !n.Comments.fitsOnePage() {
+				fits = false
+			}
+		}
+		if !fits && !coll.extraWitnesses {
 			// A member's standing depends on both connections, so no member
 			// of a partial read is a sound witness.
-			return nil, fmt.Errorf("%w: github %s span more than one page, and changes to them do not advance the source revision", entityacquire.ErrLimit, req.Need)
+			return nil, spanErr
 		}
-		extraNodes = g.Extra.Nodes
+		extraNodes, extraPartial = g.Extra.Nodes, !fits
 	}
 	page := &entityacquire.Page{Revision: entityRevision(a.kind, g.UpdatedAt, g.HeadRefOid)}
 	more, next := g.Conn.PageInfo.HasNextPage, g.Conn.PageInfo.EndCursor
@@ -528,10 +949,10 @@ func (a *EntityAdapter) ReadPage(ctx context.Context, req entityacquire.PageRequ
 			page.Next = entityLimitCursor
 		}
 	}
-	if coll.singlePage && page.Next != "" && page.Next != entityLimitCursor {
+	if (coll.singlePage && page.Next != "" && page.Next != entityLimitCursor) || (extraPartial && page.Next != entityLimitCursor) {
 		// Keep this page's members as witnesses; the rest of the read could
 		// not be shown consistent with them.
-		a.capped[req.Need] = fmt.Errorf("%w: github %s span more than one page, and changes to them do not advance the source revision", entityacquire.ErrLimit, req.Need)
+		a.capped[req.Need] = spanErr
 		page.Next = entityLimitCursor
 	}
 	return page, nil
@@ -611,8 +1032,199 @@ func (a *EntityAdapter) entityMembers(need entityacquire.Need, nodes, extra []gq
 			return nil, err
 		}
 		frag.Reviewers.Known = reviewers
+	case entityacquire.NeedComments:
+		comments, err := comments(nodes, extra, a.text)
+		if err != nil {
+			return nil, err
+		}
+		frag.Comments.Known = comments
+	case entityacquire.NeedReviews:
+		reviews, err := reviews(nodes, a.text)
+		if err != nil {
+			return nil, err
+		}
+		frag.Reviews.Known = reviews
 	}
 	return frag, nil
+}
+
+// textAction maps the shared members of a body, comment, or review record
+// created at createdAt. The actor is the source-authenticated editor of the
+// current revision when the record was edited, otherwise its author: an
+// edited record never borrows its author's attribution. When withText is set
+// the text is the record's filtered current text and the command is derived
+// from it; otherwise both are unknown with reason not_loaded.
+func textAction(n gqlEntityNode, createdAt string, withText bool) (normentity.TextAction, error) {
+	if n.ID == "" {
+		return normentity.TextAction{}, errors.New("record without an ID")
+	}
+	created, ok := entityTimestamp(createdAt).Value()
+	if !ok {
+		return normentity.TextAction{}, fmt.Errorf("record %q without a valid time", n.ID)
+	}
+	act := normentity.Action{
+		ID:        n.ID,
+		CreatedAt: created,
+		RevisedAt: normentity.Known(created),
+		Actor:     recordActor(n.Author),
+		// The entity author is not read with comments or reviews.
+		IsEntityAuthor: normentity.Unknown[bool](normentity.ReasonNotLoaded),
+	}
+	if n.LastEditedAt != nil {
+		act.Actor = recordActor(n.Editor)
+		revised, ok := entityTimestamp(*n.LastEditedAt).Value()
+		switch {
+		case !ok:
+			act.RevisedAt = normentity.Unknown[normentity.Timestamp](normentity.ReasonFailed)
+		case revised < created:
+			// An edit before submission (a pending review's) is not a
+			// revision time the contract can represent.
+			act.RevisedAt = normentity.Unknown[normentity.Timestamp](normentity.ReasonUnsupported)
+		default:
+			act.RevisedAt = normentity.Known(revised)
+		}
+	}
+	ta := normentity.TextAction{
+		Action:  act,
+		Text:    normentity.Unknown[string](normentity.ReasonNotLoaded),
+		Command: normentity.Unknown[string](normentity.ReasonNotLoaded),
+	}
+	if withText {
+		ta.Text = normentity.Unknown[string](normentity.ReasonFailed)
+		if n.Body != nil {
+			ta.Text = filteredText(*n.Body, security.MaxEntityTextBytes)
+		}
+		// An unknown text leaves the command unknown for the same reason.
+		ta.Command = ta.Text
+		if text, ok := ta.Text.Value(); ok {
+			ta.Command = normentity.CommandToken(text)
+		}
+	}
+	return ta, nil
+}
+
+// filteredText passes the complete raw source text through the content-safety
+// pipeline. Only a complete filtered value within bound is known: a rejected
+// source is unknown with reason failed, and an oversized one is unknown with
+// reason partial, because only a bounded prefix could be represented.
+func filteredText(raw string, bound int) normentity.Field[string] {
+	switch r := security.FilterEntityText(raw, bound); r.Status {
+	case security.TextAccepted:
+		return normentity.Known(r.Text)
+	case security.TextOversized:
+		return normentity.Unknown[string](normentity.ReasonPartial)
+	}
+	return normentity.Unknown[string](normentity.ReasonFailed)
+}
+
+// entityTitle maps the filtered title. A known title is nonempty, so a title
+// that is missing or filters to the empty string is unknown.
+func entityTitle(raw *string) normentity.Field[string] {
+	if raw == nil {
+		return normentity.Unknown[string](normentity.ReasonFailed)
+	}
+	title := filteredText(*raw, security.MaxEntityTitleBytes)
+	if v, ok := title.Value(); ok && v == "" {
+		return normentity.Unknown[string](normentity.ReasonFailed)
+	}
+	return title
+}
+
+// entityBody maps the body action: the issue or pull request itself, created
+// with the entity, with its source ID and its current editor's provenance.
+func entityBody(g *gqlEntityBase, withText bool) normentity.Field[normentity.TextAction] {
+	n := gqlEntityNode{Author: g.BodyAuthor, LastEditedAt: g.LastEditedAt, Editor: g.Editor, Body: g.Body}
+	n.ID = g.ID
+	ta, err := textAction(n, g.CreatedAt, withText)
+	if err != nil {
+		return normentity.Unknown[normentity.TextAction](normentity.ReasonFailed)
+	}
+	return normentity.Known(ta)
+}
+
+// compareActions orders actions by creation time, then ID in byte order.
+func compareActions(x, y normentity.Action) int {
+	if c := strings.Compare(string(x.CreatedAt), string(y.CreatedAt)); c != 0 {
+		return c
+	}
+	return strings.Compare(x.ID, y.ID)
+}
+
+// comments maps unthreaded comments and the comments of review threads,
+// sorted by creation time, then ID. A pending review's draft comment is not
+// yet an action, so it is left out.
+func comments(nodes, threads []gqlEntityNode, withText bool) ([]normentity.Comment, error) {
+	out := make([]normentity.Comment, 0, len(nodes))
+	add := func(n gqlEntityNode, threadID normentity.Field[string]) error {
+		ta, err := textAction(n, n.CreatedAt, withText)
+		if err != nil {
+			return fmt.Errorf("comment: %w", err)
+		}
+		c := normentity.Comment{TextAction: ta, ThreadID: threadID, URL: normentity.Unknown[string](normentity.ReasonFailed)}
+		if n.URL != "" {
+			c.URL = normentity.Known(n.URL)
+		}
+		out = append(out, c)
+		return nil
+	}
+	for _, n := range nodes {
+		if err := add(n, normentity.Null[string]()); err != nil {
+			return nil, err
+		}
+	}
+	for _, t := range threads {
+		if t.ID == "" || t.Comments == nil {
+			return nil, errors.New("review thread without an ID or comments")
+		}
+		for _, n := range t.Comments.Nodes {
+			switch n.State {
+			case "SUBMITTED":
+			case "PENDING":
+				continue
+			default:
+				// An unknown state may be a draft or a submitted comment.
+				return nil, fmt.Errorf("review-thread comment %q has unexpected state %q", n.ID, n.State)
+			}
+			if err := add(n, normentity.Known(t.ID)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	slices.SortStableFunc(out, func(x, y normentity.Comment) int { return compareActions(x.Action, y.Action) })
+	return out, nil
+}
+
+// reviewStates maps a submitted GitHub review state to a review disposition.
+var reviewStates = map[string]normentity.ReviewState{
+	"APPROVED":          normentity.ReviewApproved,
+	"CHANGES_REQUESTED": normentity.ReviewChangesRequested,
+	"COMMENTED":         normentity.ReviewCommented,
+	"DISMISSED":         normentity.ReviewDismissed,
+}
+
+// reviews maps a pull request's submitted reviews, created at submission and
+// sorted by submission time, then ID. GitHub orders reviews by creation, which
+// for a review drafted while pending precedes its submission.
+func reviews(nodes []gqlEntityNode, withText bool) ([]normentity.Review, error) {
+	out := make([]normentity.Review, 0, len(nodes))
+	for _, n := range nodes {
+		if n.State == "PENDING" {
+			// The query selects submitted reviews only; a pending review is
+			// not an action.
+			return nil, errors.New("pending review among submitted reviews")
+		}
+		ta, err := textAction(n, n.SubmittedAt, withText)
+		if err != nil {
+			return nil, fmt.Errorf("review: %w", err)
+		}
+		state := normentity.Unknown[normentity.ReviewState](normentity.ReasonUnsupported)
+		if st, ok := reviewStates[n.State]; ok {
+			state = normentity.Known(st)
+		}
+		out = append(out, normentity.Review{TextAction: ta, ReviewState: state})
+	}
+	slices.SortStableFunc(out, func(x, y normentity.Review) int { return compareActions(x.Action, y.Action) })
+	return out, nil
 }
 
 // currentApprovals returns the approvals among the latest opinionated review
@@ -975,8 +1587,7 @@ func entityLifecycle(kind normentity.Kind, state normentity.Field[normentity.Sta
 		if g.ClosedAt != nil {
 			l.ClosedAt = entityTimestamp(*g.ClosedAt)
 		}
-		// The closing actor needs a timeline read.
-		l.ClosedBy = normentity.Unknown[normentity.Actor](normentity.ReasonUnsupported)
+		l.ClosedBy = entityCloser(l.ClosedAt, g.ClosedEvents)
 	}
 	if kind != normentity.KindChangeProposal {
 		return l
@@ -995,6 +1606,24 @@ func entityLifecycle(kind normentity.Kind, state normentity.Field[normentity.Sta
 		l.MergedBy = entityActor(g.MergedBy)
 	}
 	return l
+}
+
+// entityCloser maps the actor of the entity's current close: the actor of
+// its most recent ClosedEvent, read in the same response, when that event
+// occurred at the entity's close time. Otherwise the event cannot be tied to
+// the current close (there may be none, or the close time is unresolved), so
+// the actor stays unknown rather than being inferred.
+func entityCloser(closedAt normentity.Field[normentity.Timestamp], events *gqlClosedEvents) normentity.Field[normentity.Actor] {
+	unresolved := normentity.Unknown[normentity.Actor](normentity.ReasonFailed)
+	at, ok := closedAt.Value()
+	if !ok || events == nil || len(events.Nodes) != 1 || events.Nodes[0].Typename != "ClosedEvent" {
+		return unresolved
+	}
+	ev := events.Nodes[0]
+	if t, ok := entityTimestamp(ev.CreatedAt).Value(); !ok || t != at {
+		return unresolved
+	}
+	return entityActor(ev.Actor)
 }
 
 func entityWorkItem(g *gqlEntityBase) normentity.Field[normentity.WorkItem] {
@@ -1027,8 +1656,9 @@ func entityChangeProposal(g *gqlEntityBase) normentity.Field[normentity.ChangePr
 		HeadSHA:        normentity.Known(g.HeadRefOid),
 		IsFork:         normentity.Known(g.IsCrossRepository),
 		Draft:          normentity.Known(g.IsDraft),
-		// The approval gate needs review decisions and branch rules.
-		Approval: normentity.Unknown[normentity.Approval](normentity.ReasonUnsupported),
+		// The approval gate needs review decisions and branch rules, which
+		// ReadBase reads only for NeedApprovalGate.
+		Approval: normentity.Unknown[normentity.Approval](normentity.ReasonNotLoaded),
 	}
 	if g.HeadRepository != nil {
 		cp.HeadRepository = normentity.Known(strings.ToLower(g.HeadRepository.NameWithOwner))
