@@ -614,7 +614,9 @@ tracker:
   drains: a request that waits longer than the 24-hour backfill window is
   lost. 250 is GitHub's limit of 256 jobs in a matrix less a small margin.
   New in fullsend v0.58.0: an older CLI or reusable workflow rejects a
-  config that sets it, and stops polling, so set it after the upgrade. See
+  config that sets it, and stops polling, so set it after the upgrade. A
+  config that declares `connections.jira` directly has no `tracker.jira.poll`
+  block, so it polls with the default. See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
