@@ -168,6 +168,37 @@ func TestMatcher_MatchCollapseKey(t *testing.T) {
 	assert.Empty(t, b["review"], "a transition-reading trigger never opts in")
 }
 
+// The opt-in decision reads the parsed CEL AST: only static event.state.*
+// selections are state-only. Computed access, other event.* fields, and a
+// shadowed event variable decline; label literals that merely contain the
+// words "source" or "transition" do not.
+func TestStateOnlyTrigger(t *testing.T) {
+	tests := []struct {
+		name    string
+		trigger string
+		want    bool
+	}{
+		{name: "static state labels", trigger: `"ready-to-code" in event.state.labels`, want: true},
+		{name: "has on state field", trigger: `has(event.state.labels) && event.state.labels.exists(l, l == "x")`, want: true},
+		{name: "label literal containing source", trigger: `"resource-review" in event.state.labels`, want: true},
+		{name: "label literal containing transition", trigger: `"transition-ready" in event.state.labels`, want: true},
+		{name: "transition kind", trigger: `event.transition.kind == "label_changed"`},
+		{name: "computed transition access", trigger: `event["trans" + "ition"].label.name in ["ready-to-code"]`},
+		{name: "computed state access", trigger: `event["state"].labels.size() > 0`},
+		{name: "actor access", trigger: `event.actor.role == "write" && "x" in event.state.labels`},
+		{name: "source access", trigger: `event.source.kind == "jira"`},
+		{name: "bare event reference", trigger: `has(event.state) && event != null`},
+		{name: "shadowed event variable", trigger: `["a"].exists(event, event == "a")`},
+		{name: "does not parse", trigger: `event.state.labels in [`},
+		{name: "empty trigger", trigger: ``},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, stateOnlyTrigger(tc.trigger))
+		})
+	}
+}
+
 func TestMatcher_MatchDropsUnauthorizedEventSilently(t *testing.T) {
 	// A Jira label-added event from an actor below the triage threshold,
 	// with no authorization policy that lifts it: the event-level gate

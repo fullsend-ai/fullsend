@@ -13,12 +13,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 
+	"github.com/google/cel-go/common/ast"
+
+	"github.com/fullsend-ai/fullsend/internal/celtrigger"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
+
+// eventVar is the CEL root variable a harness trigger reads the event through.
+const eventVar = "event"
 
 // Matcher evaluates a normalized event against harness CEL triggers and
 // returns one dispatch record per matching harness. Candidates are
@@ -68,16 +73,17 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 
 // collapseKey is the opt-in identity the poller uses to collapse the
 // "opened" and label-change dispatches of one issue and agent in a cycle.
-// It returns a key only for a harness whose trigger reads neither
-// event.transition nor event.source: such a trigger selects the harness
-// from the issue's state alone, so the synthetic "opened" event and the
-// label change that made the issue match both request the same
-// operation. A trigger that reads the transition (which label was added,
-// or the transition kind) can select the harness for different reasons on
+// It returns a key only for a harness whose trigger reads the event
+// solely through static event.state.* selections (see [stateOnlyTrigger]):
+// such a trigger selects the harness from the issue's state alone, so the
+// synthetic "opened" event and the label change that made the issue match
+// both request the same operation. A trigger that reads the transition
+// (which label was added, or the transition kind), the actor, or any other
+// per-event field can select the harness for different reasons on
 // different events, so its records never collapse. The key also embeds
 // the issue's labels, so events seen with different state stay separate.
 func collapseKey(trigger string, event *normevent.Event) string {
-	if strings.Contains(trigger, "transition") || strings.Contains(trigger, "source") {
+	if !stateOnlyTrigger(trigger) {
 		return ""
 	}
 	labels := slices.Clone(event.State.Labels)
@@ -87,6 +93,45 @@ func collapseKey(trigger string, event *normevent.Event) string {
 		return ""
 	}
 	return "state:" + string(data)
+}
+
+// stateOnlyTrigger reports whether every reference to the event root
+// variable in the CEL trigger is a static event.state.* selection. It
+// inspects the parsed AST, not the source text, so string literals that
+// mention "transition" or "source" do not matter, while computed access
+// (event["trans"+"ition"]), any other event.* field (event.actor), a bare
+// event reference, and a comprehension variable that shadows event all
+// make it report false. A trigger that does not parse also reports false.
+func stateOnlyTrigger(trigger string) bool {
+	env, err := celtrigger.NewEnv()
+	if err != nil {
+		return false
+	}
+	parsed, issues := env.Parse(trigger)
+	if issues != nil && issues.Err() != nil {
+		return false
+	}
+	root := ast.NavigateAST(parsed.NativeRep())
+	for _, c := range ast.MatchDescendants(root, ast.KindMatcher(ast.ComprehensionKind)) {
+		comp := c.AsComprehension()
+		if comp.IterVar() == eventVar || comp.IterVar2() == eventVar || comp.AccuVar() == eventVar {
+			return false
+		}
+	}
+	for _, id := range ast.MatchDescendants(root, ast.KindMatcher(ast.IdentKind)) {
+		if id.AsIdent() != eventVar {
+			continue
+		}
+		parent, ok := id.Parent()
+		if !ok || parent.Kind() != ast.SelectKind {
+			return false
+		}
+		sel := parent.AsSelect()
+		if sel.Operand().ID() != id.ID() || sel.FieldName() != "state" {
+			return false
+		}
+	}
+	return true
 }
 
 // EventPipelineDispatcher is the GitLab dispatch surface the record
