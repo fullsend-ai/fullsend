@@ -184,7 +184,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		}
 		tried++
 		issueCtx, cancelIssue := context.WithTimeout(readCtx, p.opts.IssueTimeLimit)
-		seen, invalid, matchErrors := p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors
+		seen, invalid, matchErrors, unmatched := p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors, len(p.unmatched)
 		pc, err := p.processIssue(issueCtx, issue)
 		issueTimedOut := errors.Is(issueCtx.Err(), context.DeadlineExceeded)
 		cancelIssue()
@@ -202,7 +202,10 @@ func (p *Poller) Run(ctx context.Context) error {
 			// only the events of the issues it commits. Otherwise an event
 			// this issue matched before it timed out would keep the guard
 			// from firing for another issue whose events were all dropped.
+			// Its unmatched events leave the no-match warning the same way:
+			// the events it had left were never tried against an agent.
 			p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = seen, invalid, matchErrors
+			p.unmatched = p.unmatched[:unmatched]
 			var rle *roleLoadError
 			switch {
 			case ctx.Err() != nil:

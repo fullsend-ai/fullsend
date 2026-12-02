@@ -740,6 +740,27 @@ func (m *slowMatcher) Match(ctx context.Context, event *normevent.Event) ([]Disp
 	return m.stubMatcher.Match(ctx, event)
 }
 
+// An issue that timed out stays out of the no-match warning. The warning
+// says no agent matched the events of the issues it names, and the events a
+// timed-out issue had left were never tried.
+func TestRunTimedOutIssueStaysOutOfNoMatchWarning(t *testing.T) {
+	annotations := captureAnnotations(t)
+	mc := newMockClient()
+	p := timeLimitPoller(t, mc, nil, time.Hour, 50*time.Millisecond)
+	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	p.matcher = &slowMatcher{slow: "10001"}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	got := annotations.String()
+	if want := "PROJ-2 (comment_added /fs-triage)"; !strings.Contains(got, want) {
+		t.Errorf("warning lacks %q:\n%s", want, got)
+	}
+	if strings.Contains(got, "PROJ-1") {
+		t.Errorf("warning names the timed-out issue:\n%s", got)
+	}
+}
+
 // The per-issue limit holds when it passes inside the matcher, where the
 // failure does not reach Run as an error: an event whose match fails is
 // dropped and the checkpoint advances past it. An issue that ran out of
