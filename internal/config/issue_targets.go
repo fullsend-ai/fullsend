@@ -440,21 +440,13 @@ func (g targetGrants) coveredByScope(destination string) bool {
 	return false
 }
 
-// trackingWidened reports whether candidate grants issue-creation access
-// current does not. Scopes and targets are compared by what they grant,
-// not list by list: a candidate repository inside a current org or group
-// admits nothing new, so replacing an org with one of its repositories is
-// a narrowing. Switching to a different provider widens whenever the
-// candidate lists any destination.
-func trackingWidened(current, candidate *TrackingConfig) bool {
-	cur := current.grants()
-	cand := candidate.grants()
-	if cand.empty() {
-		return false
-	}
-	if cur.provider != cand.provider {
-		return true
-	}
+// grantsWidened reports whether cand grants issue-creation access cur does
+// not. Scopes and targets are compared by what they grant, not list by
+// list: a candidate repository inside a current org or group admits nothing
+// new, so replacing an org with one of its repositories is a narrowing.
+// The caller establishes that both grants apply to the same connection
+// identity (name, kind, and endpoint).
+func grantsWidened(cur, cand targetGrants) bool {
 	for _, scope := range cand.scopes {
 		if !cur.coveredByScope(scope) {
 			return true
@@ -479,19 +471,6 @@ func formatTrackingTargets(t *TrackingConfig) string {
 		return "jira: projects=" + formatStringList(t.Jira.AllowedTargets.Projects)
 	}
 	return "unset"
-}
-
-// trackingSafetyKey names the allowed_targets key of the provider that
-// candidate selects (falling back to current's) in safety reports.
-func trackingSafetyKey(current, candidate *TrackingConfig) string {
-	provider := candidate.Provider()
-	if provider == "" {
-		provider = current.Provider()
-	}
-	if provider == "" {
-		return "tracker"
-	}
-	return "tracker." + provider + ".allowed_targets"
 }
 
 func cloneTracking(src *TrackingConfig) *TrackingConfig {
@@ -652,17 +631,6 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
 	}
-	return j.ValidatePollLimits()
-}
-
-// ValidatePollLimits checks poll.max_dispatches_per_cycle and
-// poll.backfill_window_hours. It is part of ValidateConnection. The
-// jira-poll driver also calls it directly, because the driver reads both
-// from tracker.jira whichever entity source it polls, and an explicit
-// source that replaces the translated one is resolved without
-// ValidateConnection: the project and query checks do not apply to it, and
-// these still do.
-func (j *JiraTrackingConfig) ValidatePollLimits() error {
 	if limit := j.PollMaxDispatchesPerCycle(); limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
 		return fmt.Errorf("tracker.jira: poll.max_dispatches_per_cycle must be a whole number from %d to %d (got %d)", MinJiraPollMaxDispatchesPerCycle, MaxJiraPollMaxDispatchesPerCycle, limit)
 	}

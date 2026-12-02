@@ -314,6 +314,7 @@ func TestGetIssueConcurrentWithActivity(t *testing.T) {
 				return
 			default:
 				state.AddComment("PROJ-1", "comment")
+				time.Sleep(time.Millisecond)
 			}
 		}
 	}()

@@ -232,6 +232,67 @@ func TestJiraPollCallerPollAlignment(t *testing.T) {
 	assert.NotContains(t, string(matrixJob), "secrets.")
 }
 
+// The install action's token does not persist into later steps. Exercise the
+// actual poll step with its own token binding so missing wiring cannot be
+// hidden by resolver tests that supply a token themselves.
+func TestJiraPollWorkflowBuiltinToken(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-poll-jira.yml"))
+	require.NoError(t, err)
+	var workflow struct {
+		Jobs map[string]struct {
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []struct {
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(content, &workflow))
+	job, ok := workflow.Jobs["poll"]
+	require.True(t, ok, "the poll job must exist")
+	assert.Equal(t, map[string]string{"contents": "read"}, job.Permissions)
+	for _, step := range job.Steps {
+		if step.Name != "Poll Jira" {
+			continue
+		}
+		require.Equal(t, "${{ github.token }}", step.Env["GH_TOKEN"])
+		root := t.TempDir()
+		const token = "test-job-token"
+		stub := `#!/bin/sh
+set -eu
+test "$1" = poll
+test "$2" = --input-driver
+test "$3" = jira-poll
+test "${GH_TOKEN:-}" = "test-job-token"
+printf 'authenticated poll\n' > "$POLL_CALLED"
+`
+		require.NoError(t, os.WriteFile(filepath.Join(root, "fullsend"), []byte(stub), 0o755))
+		called := filepath.Join(root, "poll-called")
+		cmd := exec.Command("bash", "-c", step.Run)
+		cmd.Dir = root
+		cmd.Env = []string{
+			"PATH=" + root + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"HOME=" + root,
+			"TARGET_REPO=example/repo",
+			"POLL_CALLED=" + called,
+		}
+		for name, value := range step.Env {
+			if value == "${{ github.token }}" {
+				cmd.Env = append(cmd.Env, name+"="+token)
+			}
+		}
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "stdout/stderr: %s", out)
+		assert.NotContains(t, string(out), token)
+		got, err := os.ReadFile(called)
+		require.NoError(t, err)
+		assert.Equal(t, "authenticated poll\n", string(got))
+		return
+	}
+	t.Fatal("Poll Jira step not found")
+}
+
 // The check step must find a Jira credential that JSON escaped inside
 // event_payload, an object as the poller writes it.
 func TestJiraPollWorkflowCheckDispatches(t *testing.T) {

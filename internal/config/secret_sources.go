@@ -52,6 +52,9 @@ type SecretConnection struct {
 	APIURL string `yaml:"api_url,omitempty"`
 	// AllowedTargets is the connection's work-item creation policy.
 	AllowedTargets *ConnectionAllowedTargets `yaml:"allowed_targets,omitempty"`
+	// JiraAgentStartLabel is the label a jira connection adds at the start
+	// of Jira-sourced runs (formerly tracker.jira.run_label).
+	JiraAgentStartLabel string `yaml:"jira_agent_start_label,omitempty"`
 }
 
 // SecretSource is one entry of the top-level secrets mapping: the
@@ -134,11 +137,40 @@ func (c *perRepoConfig) ValidateSecretSources() error {
 
 // ValidateRuntimeSecretSources validates the connections and secrets of a
 // config loaded with LoadConfig. Readers without the mappings pass.
+//
+// The optional Jira start label is not checked here: a malformed label
+// skips only the best-effort label write at run time, so it must not stop
+// the run before that point. Validate (ValidateSecretSources) still
+// rejects it.
 func ValidateRuntimeSecretSources(r ConfigReader) error {
-	if v, ok := r.(SecretSourcesReader); ok {
-		return v.ValidateSecretSources()
+	v, ok := r.(SecretSourcesReader)
+	if !ok {
+		return nil
 	}
-	return nil
+	conns := v.ConfigConnections()
+	if len(conns) > 0 {
+		stripped := make(map[string]SecretConnection, len(conns))
+		for name, c := range conns {
+			stripped[name] = withoutJiraStartLabel(name, c)
+		}
+		conns = stripped
+	}
+	return validateSecretSources(conns, v.ConfigSecrets(), true)
+}
+
+// withoutJiraStartLabel returns c with the optional Jira start label
+// cleared when the connection is a Jira connection, so the label is
+// validated only by ResolvedConnection.ValidateJiraAgentStartLabel and
+// explicit config validation.
+func withoutJiraStartLabel(name string, c SecretConnection) SecretConnection {
+	kind := c.Kind
+	if kind == "" && isReservedProvider(name) {
+		kind = name
+	}
+	if kind == ConnectionKindJira {
+		c.JiraAgentStartLabel = ""
+	}
+	return c
 }
 
 // validateSecretSources checks connections and secrets. With
@@ -220,8 +252,8 @@ func validateSecretConnection(name string, c SecretConnection) error {
 	default:
 		return fmt.Errorf("connections.%s: unknown kind %q: must be one of %s, %s, %s, %s", name, c.Kind, SecretConnectionKindVault, ConnectionKindGitHub, ConnectionKindGitLab, ConnectionKindJira)
 	}
-	if c.BaseURL != "" || c.APIURL != "" || c.AllowedTargets != nil {
-		return fmt.Errorf("connections.%s: base_url, api_url and allowed_targets are valid only with an entity connection kind (github, gitlab, or jira)", name)
+	if c.BaseURL != "" || c.APIURL != "" || c.AllowedTargets != nil || c.JiraAgentStartLabel != "" {
+		return fmt.Errorf("connections.%s: base_url, api_url, allowed_targets and jira_agent_start_label are valid only with an entity connection kind (github, gitlab, or jira)", name)
 	}
 	if c.VaultAddress == "" {
 		return fmt.Errorf("connections.%s: vault_address is required for kind: vault", name)
