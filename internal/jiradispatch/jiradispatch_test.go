@@ -119,6 +119,55 @@ func TestMatcher_MatchPerHarnessRoleThreshold(t *testing.T) {
 	}
 }
 
+// The matcher opts a record in to the poller's collapsing only for a
+// harness whose trigger selects it from the issue's state alone. A trigger
+// that reads the transition (which label was added, the transition kind)
+// can select the harness for different reasons on different events, so its
+// records never opt in: two distinct label transitions for one agent keep
+// both dispatches.
+func TestMatcher_MatchCollapseKey(t *testing.T) {
+	stateTrigger := `"ready-to-code" in event.state.labels`
+	transitionTrigger := `event.transition.kind == "label_changed" && event.transition.label.name in ["ready-to-code", "ready-for-review"]`
+	m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
+		{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: stateTrigger}},
+		{Name: "review", Harness: &harness.Harness{Role: "review", Trigger: transitionTrigger}},
+	}}
+
+	labelEvent := func(name string, labels ...string) *normevent.Event {
+		ev := jiraLabelAddedEvent(normevent.RoleWrite)
+		ev.Transition.Label.Name = name
+		ev.State.Labels = labels
+		return ev
+	}
+	byAgent := func(ev *normevent.Event) map[string]string {
+		t.Helper()
+		records, err := m.Match(context.Background(), ev)
+		require.NoError(t, err)
+		got := map[string]string{}
+		for _, r := range records {
+			got[r.Agent] = r.CollapseKey
+		}
+		return got
+	}
+
+	opened := jiraLabelAddedEvent(normevent.RoleWrite)
+	opened.Transition = normevent.Transition{Kind: normevent.TransitionOpened}
+	opened.State.Labels = []string{"ready-to-code"}
+
+	first := byAgent(opened)
+	second := byAgent(labelEvent("ready-to-code", "ready-to-code"))
+	require.NotEmpty(t, first["code"], "a state-driven trigger opts in")
+	assert.Equal(t, first["code"], second["code"], "opened and label-change events over the same state share a key")
+	assert.NotEqual(t, first["code"], byAgent(labelEvent("ready-to-code", "ready-to-code", "bug"))["code"], "a different label state gets its own key")
+
+	a := byAgent(labelEvent("ready-to-code", "ready-to-code", "ready-for-review"))
+	b := byAgent(labelEvent("ready-for-review", "ready-to-code", "ready-for-review"))
+	require.Contains(t, a, "review")
+	require.Contains(t, b, "review")
+	assert.Empty(t, a["review"], "a transition-reading trigger never opts in")
+	assert.Empty(t, b["review"], "a transition-reading trigger never opts in")
+}
+
 func TestMatcher_MatchDropsUnauthorizedEventSilently(t *testing.T) {
 	// A Jira label-added event from an actor below the triage threshold,
 	// with no authorization policy that lifts it: the event-level gate

@@ -3,6 +3,7 @@ package jirapoll
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,9 +11,53 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 const jiraTimestampLayout = "2006-01-02T15:04:05.000-0700"
+
+// collapsingMatcher is a stubMatcher whose records opt in to collapsing
+// (CollapseKey set), as the production matcher does for a harness with a
+// state-driven trigger. It embeds the event in EventPayload so a test can
+// tell which event a dispatched record came from.
+type collapsingMatcher struct {
+	agents []string
+}
+
+func (m *collapsingMatcher) Match(ctx context.Context, event *normevent.Event) ([]DispatchRecord, error) {
+	records, err := (&stubMatcher{agents: m.agents}).Match(ctx, event)
+	for i := range records {
+		records[i].CollapseKey = "state"
+	}
+	return records, err
+}
+
+// transitionMatcher models a harness whose trigger reads the transition: its
+// records are selected by which label was added and never opt in to
+// collapsing.
+type transitionMatcher struct {
+	agent string
+}
+
+func (m *transitionMatcher) Match(_ context.Context, event *normevent.Event) ([]DispatchRecord, error) {
+	label := ""
+	if event.Transition.Label != nil {
+		label = event.Transition.Label.Name
+	}
+	payload, err := json.Marshal(map[string]string{"transition_kind": string(event.Transition.Kind), "label": label})
+	if err != nil {
+		return nil, err
+	}
+	return []DispatchRecord{{
+		Agent:        m.agent,
+		Role:         m.agent,
+		SourceRepo:   event.Repo,
+		EventType:    event.Source.RawType,
+		EventPayload: payload,
+		StatusRepo:   event.Repo,
+		StatusNumber: fmt.Sprintf("%d", event.Entity.ID),
+	}}, nil
+}
 
 // seedNewLabeledIssue adds an issue created inside the first-poll backfill
 // window (so its first poll emits a synthetic "opened" event) on which the
@@ -57,7 +102,7 @@ func TestRun_CollapsesStateDrivenDispatchesPerIssue(t *testing.T) {
 	seedNewLabeledIssue(mc, "10042", "PROJ-123")
 	d := &recordingDispatcher{}
 	logs := captureLog(t)
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, gitlabTargetOptions(d))
+	p := newTestPoller(mc, &collapsingMatcher{agents: []string{"triage"}}, gitlabTargetOptions(d))
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -86,7 +131,7 @@ func TestRun_CollapsesStateDrivenDispatchesInDispatchFile(t *testing.T) {
 	mc := newMockClient()
 	seedNewLabeledIssue(mc, "10042", "PROJ-123")
 	outputPath := filepath.Join(t.TempDir(), "dispatches.json")
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
+	p := newTestPoller(mc, &collapsingMatcher{agents: []string{"triage"}}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
@@ -116,7 +161,7 @@ func TestRun_CollapseKeepsDistinctAgentsAndIssues(t *testing.T) {
 		mc := newMockClient()
 		seedNewLabeledIssue(mc, "10042", "PROJ-123")
 		d := &recordingDispatcher{}
-		p := newTestPoller(mc, &stubMatcher{agents: []string{"triage", "code"}}, gitlabTargetOptions(d))
+		p := newTestPoller(mc, &collapsingMatcher{agents: []string{"triage", "code"}}, gitlabTargetOptions(d))
 		if err := p.Run(context.Background()); err != nil {
 			t.Fatalf("Run() error: %v", err)
 		}
@@ -134,7 +179,7 @@ func TestRun_CollapseKeepsDistinctAgentsAndIssues(t *testing.T) {
 		seedNewLabeledIssue(mc, "10042", "PROJ-123")
 		seedNewLabeledIssue(mc, "10043", "PROJ-124")
 		d := &recordingDispatcher{}
-		p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, gitlabTargetOptions(d))
+		p := newTestPoller(mc, &collapsingMatcher{agents: []string{"triage"}}, gitlabTargetOptions(d))
 		if err := p.Run(context.Background()); err != nil {
 			t.Fatalf("Run() error: %v", err)
 		}
@@ -186,7 +231,7 @@ func TestRun_CollapseKeepsCommentDispatches(t *testing.T) {
 		},
 	}
 	d := &recordingDispatcher{}
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, gitlabTargetOptions(d))
+	p := newTestPoller(mc, &collapsingMatcher{agents: []string{"code"}}, gitlabTargetOptions(d))
 	if err := p.advanceLastCheck(context.Background(), "PROJ-123", now.Add(-30*time.Minute)); err != nil {
 		t.Fatalf("seed lastCheck: %v", err)
 	}
@@ -212,23 +257,96 @@ func TestDispatchKey(t *testing.T) {
 	edited := JiraEvent{Type: "edited", IssueKey: "PROJ-1"}
 	comment := JiraEvent{Type: "comment_added", IssueKey: "PROJ-1", CommentID: "1", CommentBody: "/fs-code do A"}
 
-	key := func(agent string, event JiraEvent) string {
+	rec := func(agent, collapse string) DispatchRecord {
+		return DispatchRecord{Agent: agent, CollapseKey: collapse}
+	}
+	key := func(r DispatchRecord, event JiraEvent) string {
 		t.Helper()
-		k, ok := dispatchKey(agent, event)
+		k, ok := dispatchKey(r, event)
 		if !ok {
-			t.Fatalf("dispatchKey(%q, %s event) is not collapsible, want collapsible", agent, event.Type)
+			t.Fatalf("dispatchKey(%q, %s event) is not collapsible, want collapsible", r.Agent, event.Type)
 		}
 		return k
 	}
-	if key("triage", opened) != key("triage", label) {
-		t.Error("opened and label-change events for the same agent do not share a key")
+	if key(rec("triage", "s"), opened) != key(rec("triage", "s"), label) {
+		t.Error("opened and label-change events for the same agent and collapse key do not share a key")
 	}
-	if key("triage", opened) == key("code", opened) {
+	if key(rec("triage", "s"), opened) == key(rec("code", "s"), opened) {
 		t.Error("different agents share a key")
 	}
+	if key(rec("triage", "s1"), opened) == key(rec("triage", "s2"), opened) {
+		t.Error("different collapse keys share a key")
+	}
+	// A record the matcher did not opt in never collapses, whatever its event.
+	for _, event := range []JiraEvent{opened, label} {
+		if _, ok := dispatchKey(rec("triage", ""), event); ok {
+			t.Errorf("%s record without a collapse key is collapsible, want never collapsed", event.Type)
+		}
+	}
 	for _, event := range []JiraEvent{comment, reopened, closed, edited} {
-		if _, ok := dispatchKey("code", event); ok {
+		if _, ok := dispatchKey(rec("code", "s"), event); ok {
 			t.Errorf("%s event is collapsible, want never collapsed", event.Type)
 		}
+	}
+}
+
+// A matcher that does not opt in (the zero CollapseKey) gets no collapsing:
+// the opened and label-change dispatches both go out.
+func TestRun_NoCollapseWithoutMatcherOptIn(t *testing.T) {
+	mc := newMockClient()
+	seedNewLabeledIssue(mc, "10042", "PROJ-123")
+	d := &recordingDispatcher{}
+	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, gitlabTargetOptions(d))
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(d.dispatched) != 2 {
+		t.Errorf("dispatched %d records, want 2 (opened and label_changed) without a collapse opt-in: %+v", len(d.dispatched), d.dispatched)
+	}
+}
+
+// Two distinct label transitions selecting the same agent through an
+// event-dependent matcher keep both dispatches, each with its own payload,
+// and the checkpoint advancing past them does not lose either operation.
+func TestRun_DistinctLabelTransitionsKeepBothDispatches(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	mc.roleMembership = map[string]string{"user1": "Developers"}
+	mc.searchResult = []jira.Issue{{
+		ID:  "10042",
+		Key: "PROJ-123",
+		Fields: jira.IssueFields{
+			Labels:   []string{"label-a", "label-b"},
+			Reporter: jira.User{AccountID: "reporter-id", AccountType: "atlassian"},
+			Created:  now.Add(-48 * time.Hour).Format(jiraTimestampLayout),
+		},
+	}}
+	author := jira.User{AccountID: "user1", AccountType: "atlassian"}
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		{ID: "100", Created: now.Add(-3 * time.Minute).Format(jiraTimestampLayout), Author: author,
+			Items: []jira.ChangeItem{{Field: "labels", ToString: "label-a"}}},
+		{ID: "101", Created: now.Add(-2 * time.Minute).Format(jiraTimestampLayout), Author: author,
+			Items: []jira.ChangeItem{{Field: "labels", FromString: "label-a", ToString: "label-a label-b"}}},
+	}
+	d := &recordingDispatcher{}
+	p := newTestPoller(mc, &transitionMatcher{agent: "triage"}, gitlabTargetOptions(d))
+	if err := p.advanceLastCheck(context.Background(), "PROJ-123", now.Add(-30*time.Minute)); err != nil {
+		t.Fatalf("seed lastCheck: %v", err)
+	}
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	var labels []string
+	for _, r := range d.dispatched {
+		var payload map[string]string
+		if err := json.Unmarshal(r.EventPayload, &payload); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		labels = append(labels, payload["label"])
+	}
+	if strings.Join(labels, ",") != "label-a,label-b" {
+		t.Errorf("dispatched transitions for labels %v, want [label-a label-b]", labels)
 	}
 }

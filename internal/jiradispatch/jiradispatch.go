@@ -12,6 +12,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -58,9 +60,33 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 			TriggerSource: ref.TriggerSource,
 			StatusRepo:    ref.StatusRepo,
 			StatusNumber:  ref.StatusNumber,
+			CollapseKey:   collapseKey(h.Harness.Trigger, event),
 		})
 	}
 	return records, nil
+}
+
+// collapseKey is the opt-in identity the poller uses to collapse the
+// "opened" and label-change dispatches of one issue and agent in a cycle.
+// It returns a key only for a harness whose trigger reads neither
+// event.transition nor event.source: such a trigger selects the harness
+// from the issue's state alone, so the synthetic "opened" event and the
+// label change that made the issue match both request the same
+// operation. A trigger that reads the transition (which label was added,
+// or the transition kind) can select the harness for different reasons on
+// different events, so its records never collapse. The key also embeds
+// the issue's labels, so events seen with different state stay separate.
+func collapseKey(trigger string, event *normevent.Event) string {
+	if strings.Contains(trigger, "transition") || strings.Contains(trigger, "source") {
+		return ""
+	}
+	labels := slices.Clone(event.State.Labels)
+	slices.Sort(labels)
+	data, err := json.Marshal(labels)
+	if err != nil {
+		return ""
+	}
+	return "state:" + string(data)
 }
 
 // EventPipelineDispatcher is the GitLab dispatch surface the record
