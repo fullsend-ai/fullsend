@@ -578,6 +578,11 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
   Target state: the window length becomes a setting,
   `tracker.jira.poll.backfill_window_hours` (default 24).
+- On Jira, a person asks for an agent by label only (target state): typed
+  commands do not start agents there for now, and fullsend removes the label
+  when it starts the run or refuses the request. Triage still starts by
+  itself when a person opens or edits an issue
+  ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under
   `authorization:`. With no `jira` entry, every Jira event resolves through the
@@ -792,6 +797,15 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+- Repository resolution for implementation epics: a two-phase resolution
+  skill (optional component-mapping hints, then LLM-verified resolution
+  against architecture context with cited evidence) resolves the set of
+  repositories a strategy touches; a decomposition pipeline assigns
+  each epic exactly one repository (one epic per planned PR). Results
+  are written to a
+  group-configured Jira URL field, which polling agents use as a
+  discovery signal
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
 
 **Open questions:**
 
@@ -831,6 +845,14 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
 - How should concurrent agent runs that touch the same conversation thread be
   coordinated ([ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
+- Where do repository-resolution component mappings live long-term — with the
+  consumer, or in the architecture-context repository
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md))?
+- Is the Jira component signal or noise for repository resolution — does
+  maintaining a component mapping pay off, or should resolution run from the
+  description and architecture context alone? The group owner decides,
+  informed by the backtest's with-and-without-mapping comparison
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
 
 ## Policy Store
 

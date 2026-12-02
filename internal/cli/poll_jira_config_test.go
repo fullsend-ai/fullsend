@@ -18,21 +18,13 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
-func TestLoadJiraPollSettings_ExplicitSourceKeepsURLValidation(t *testing.T) {
+func TestLoadJiraPollSettings_TrackerURLValidation(t *testing.T) {
 	dir := writeJiraPollConfig(t, `tracker:
   jira:
     base_url: http://127.0.0.1:8080
     project: PROJ
     poll:
       enabled: true
-entity_sources:
-  legacy_tracker:
-    projects: [PROJ]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
 `)
 	_, err := loadJiraPollSettings(dir, "", "", "")
 	require.Error(t, err)
@@ -74,7 +66,7 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 		projects: []string{"PROJ"},
 		query:    `labels = "fullsend" ORDER BY updated DESC`,
 		enabled:  true,
-		sources:  []string{config.LegacyTrackerName},
+		sources:  []string{config.ConnectionKindJira},
 
 		maxDispatches: 40,
 	}, got)
@@ -155,6 +147,7 @@ func TestLoadJiraPollSettings_InvalidConfig(t *testing.T) {
 		"missing project":  {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n", "project is required"},
 		"missing base_url": {"tracker:\n  jira:\n    project: PROJ\n", "base_url is required"},
 		"unbalanced query": {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      query: 'a = b)'\n", "unbalanced parentheses"},
+		"limit too high":   {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      max_dispatches_per_cycle: 9999\n", "poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
@@ -323,46 +316,36 @@ func TestLoadJiraPollSettings_InvalidRunLabelDoesNotBlockPolling(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, settings.enabled)
 	require.Equal(t, []string{"PROJ"}, settings.projects)
-	tracking, err := loadJiraTrackingSettings(dir, nil)
+	conn, _, err := loadJiraConnection(dir, nil)
 	require.NoError(t, err)
-	require.Equal(t, "my label", tracking.RunLabel)
+	require.Equal(t, "my label", conn.JiraAgentStartLabel)
 }
 
-func TestLoadJiraPollSettings_EntitySourceProjects(t *testing.T) {
-	// An explicit source on the connection translated from tracker.jira keeps
-	// the existing credential lookup, so it may poll.
-	dir := writeJiraPollConfig(t, `tracker:
-  jira:
-    base_url: https://example.atlassian.net
-    api_url: https://gateway.example.com
-    project: PROJ
-    poll:
-      enabled: true
-entity_sources:
-  legacy_tracker:
-    projects: [PROJ1, PROJ2]
-    query: 'statusCategory != Done'
-agents:
+func TestLoadJiraPollSettings_TranslatedSourceBinding(t *testing.T) {
+	// The source translated from tracker.jira is named jira and keeps the
+	// existing credential lookup, so binding it still polls the one project.
+	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`agents:
   - name: triage
     entities:
-      source: [legacy_tracker]
+      source: [jira]
 `)
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
-	assert.Equal(t, jiraPollSettings{
-		baseURL:  "https://example.atlassian.net",
-		apiURL:   "https://gateway.example.com",
-		projects: []string{"PROJ1", "PROJ2"},
-		query:    "statusCategory != Done",
-		enabled:  true,
-		sources:  []string{"legacy_tracker"},
+	assert.True(t, got.enabled)
+	assert.Equal(t, []string{"PROJ"}, got.projects)
+	assert.Equal(t, []string{"jira"}, got.sources)
+}
 
-		maxDispatches: config.DefaultJiraPollMaxDispatchesPerCycle,
-	}, got, "the entity source's projects list is the poller's whole set")
-	opts := jiraPollOptions(jiraPollArgs{jira: got}, &celMatcher{}, noJiraEnv)
-	assert.Equal(t, []string{"PROJ1", "PROJ2"}, opts.JiraProjects)
-	assert.Equal(t, `project in ("PROJ1", "PROJ2") AND (statusCategory != Done)`,
-		config.ScopeJQLToProjects(opts.JiraProjects, opts.JQL))
+func TestLoadJiraPollSettings_RejectsMixedTrackerAndEntitySources(t *testing.T) {
+	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`entity_sources:
+  work:
+    connection: jira
+    projects: [PROJ1, PROJ2]
+    query: ''
+`)
+	_, err := loadJiraPollSettings(dir, "", "", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "tracker.jira cannot be combined with entity-source configuration (entity_sources.work)")
 }
 
 func TestLoadJiraPollSettings_EntitySourceErrors(t *testing.T) {
@@ -401,15 +384,7 @@ agents:
     entities:
       source: [sa]
 `
-	differingBindings := enabledJiraPollConfig + `entity_sources:
-  legacy_tracker:
-    projects: [PROJ, OTHER]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-  - name: code
+	differingBindings := explicitConnection + `  - name: code
     entities:
       source: []
 `
@@ -444,78 +419,4 @@ entity_sources:
 	require.NoError(t, err)
 	assert.False(t, got.enabled)
 	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
-}
-
-// The per-cycle limit comes from tracker.jira.poll whichever source the
-// poller reads. An explicit source that replaces the one translated from
-// tracker.jira is resolved without validating tracker.jira, so the loader
-// checks the limit itself: out of range, it is an error on that path too.
-func TestLoadJiraPollSettings_ExplicitSourceKeepsLimitValidation(t *testing.T) {
-	_, err := loadJiraPollSettings(writeJiraPollConfig(t, `tracker:
-  jira:
-    base_url: https://example.atlassian.net
-    project: PROJ
-    poll:
-      enabled: true
-      max_dispatches_per_cycle: 9999
-entity_sources:
-  legacy_tracker:
-    projects: [PROJ1, PROJ2]
-    query: 'statusCategory != Done'
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-`), "", "", "")
-	require.ErrorContains(t, err, "poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)")
-}
-
-// An explicit source replaces the lookup scope translated from tracker.jira,
-// so the project and query errors of tracker.jira do not apply to it
-// (config.translateLegacyTracker). The loader checks only the poller's own
-// limit on that path, and such a config still polls.
-func TestLoadJiraPollSettings_ExplicitSourceIgnoresTrackerScopeErrors(t *testing.T) {
-	got, err := loadJiraPollSettings(writeJiraPollConfig(t, `tracker:
-  jira:
-    base_url: https://example.atlassian.net
-    poll:
-      enabled: true
-      query: 'labels = a)'
-entity_sources:
-  legacy_tracker:
-    projects: [PROJ1, PROJ2]
-    query: 'statusCategory != Done'
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-`), "", "", "")
-	require.NoError(t, err)
-	assert.True(t, got.enabled)
-	assert.Equal(t, []string{"PROJ1", "PROJ2"}, got.projects)
-	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
-}
-
-func TestLoadJiraPollSettings_ShadowDiagnostics(t *testing.T) {
-	dir := writeJiraPollConfig(t, enabledJiraPollConfig+`entity_sources:
-  legacy_tracker:
-    projects: [PROJ, OTHER]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-`)
-	var diags []string
-	got, err := loadJiraPollSettings(dir, "", "", "", func(s string) { diags = append(diags, s) })
-	require.NoError(t, err)
-	assert.Equal(t, []string{"PROJ", "OTHER"}, got.projects)
-	require.Len(t, diags, 1)
-	assert.Contains(t, diags[0], "entity_sources.legacy_tracker replaces")
-
-	cmd := &cobra.Command{}
-	var stderr strings.Builder
-	cmd.SetErr(&stderr)
-	stderrDiag(cmd)("hello")
-	assert.Equal(t, "WARNING: hello\n", stderr.String())
 }
