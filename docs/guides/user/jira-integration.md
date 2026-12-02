@@ -1595,6 +1595,27 @@ skips project role and group lookups, so this setup does not require
 determine who can create candidate events. This includes events that can start
 agents with write access to the target repository.
 
+This includes external actors such as Jira Service Management portal customers
+and other non-members. The dispatch gate also admits bot and automation
+actors, including the poller's own account. The Jira poller continues to filter
+those events before dispatch, even with this setting disabled.
+The opt-out bypasses actor role verification, the human triage floor, and
+harness role minimums. Harness trigger filters
+still apply.
+
+Remove `write`, `triage`, and `labels` from this entry before setting
+`check_project_members: false`; combining them is a configuration error.
+To avoid project administration while retaining actor restrictions, use the
+account and group lists described above with actor authorization enabled.
+
+Upgrade the CLI and job references before adding `check_project_members`,
+including when setting it to `true`: older releases reject the key.
+`repos install` checks pinned `fullsend_ref`, retained scaffold refs, and
+remote user-owned GitHub poll workflow refs for parser support before writing.
+For vendored installs and local user-owned poll workflows, ensure the CLI
+installed by those workflows supports the key. The supporting release must include
+[PR #9881](https://github.com/fullsend-ai/fullsend/pull/9881).
+
 Omit the setting or set it to `true` to apply the existing Jira actor policy.
 
 ### Minimum Jira permissions
@@ -1603,7 +1624,7 @@ Omit the setting or set it to `true` to apply the existing Jira actor policy.
 |---|---|
 | Browse Projects, Edit Issues, Add Comments, Edit Own Comments | Always |
 | Browse users and groups (global permission) | When the `jira` lists name groups, or when project-role resolution finds a project role granted to a group (the poller then calls `GET /user/groups` for the actor) |
-| Administer Projects (the **Administrators** project role) | Only when project roles are used: no `jira` entry, `labels: project_roles`, or slash commands when the `jira` entry sets no lists |
+| Administer Projects (the **Administrators** project role) | Only when actor authorization is enabled and project roles are used: no `jira` entry, `labels: project_roles`, or slash commands when the `jira` entry sets no lists |
 
 The poller reads the project role list only in a cycle that has an event
 needing it. A setup whose `jira` entry uses the lists without

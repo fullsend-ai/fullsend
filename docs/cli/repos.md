@@ -255,6 +255,13 @@ repository whose first-install `tracker` default needs its own entry.
 `--dry-run`, a live install and `repos status` agree. Trace signing keys follow
 their own rule; see [Trace signing keys](#trace-signing-keys).
 
+For Jira authorization, install rejects `check_project_members` when the pinned
+CLI or retained scaffold ref cannot parse the key, even if its value is
+`true`. It also checks remote workflow refs in user-owned GitHub Jira poll
+callers. Upgrade these refs before adding the key. Vendored CLIs and local
+user-owned poll workflows require the operator to ensure parser support; see
+[Jira actor authorization](../guides/user/jira-integration.md#allow-any-jira-actor-to-trigger-matching-harnesses).
+
 ### Configuration schema of a pinned ref
 
 The managed `.fullsend/config.yaml` is read by the Fullsend runtime at the

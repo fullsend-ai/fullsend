@@ -64,7 +64,8 @@ admin > maintain > write > triage > read > none > external
 
 Jira has a repository-level dispatch exception. When the Jira authorization
 provider sets `check_project_members: false`, the dispatch gate admits Jira
-events regardless of the actor's role. Harness filters still apply.
+events regardless of the actor's role or role verification, including external
+customers and bot actors. Harness filters still apply.
 [ADR 0177](../../../ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md).
 
 ### Forge-native permission mapping

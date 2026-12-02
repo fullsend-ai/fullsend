@@ -548,7 +548,9 @@ None of these is a complete answer. They are options with different failure mode
 - **LOC or prior-merge gating.** New contributors limited until N PRs have merged. Ghostty considered this and moved to an allowlist, in part because small merged PRs are exactly what a claw farms.
 - **Provenance requirements (DCO, signed commits).** Raise the cost of disposable accounts somewhat. A polished campaign can still sign; a DCO trailer is a claim, not a proof.
 
-- A repository can opt out of Jira actor authorization at dispatch. In that
+- A repository can opt out of Jira actor authorization at dispatch, including
+  for external/customer and bot/automation actors. The Jira poller still
+  filters bot, automation, and self-authored events before dispatch. In that
   configuration, Jira participants who can produce matching events can use
   them to trigger agent runs ([ADR 0177](../ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md)).
 

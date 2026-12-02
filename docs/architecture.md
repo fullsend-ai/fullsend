@@ -712,7 +712,10 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0054](ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md);
   [ADR 0151](ADRs/0151-harness-human-role-minimums.md)).
 - Repositories can opt out of Jira actor authorization at dispatch with
-  `check_project_members: false`. Harness filters still apply
+  `check_project_members: false`, including for customer and bot actors. This
+  waives the human triage floor and harness minimums at Jira dispatch;
+  model-bound admission is unchanged. The Jira poller still filters bot and
+  self-authored events before dispatch. Harness filters still apply
   ([ADR 0177](ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md)).
 - Data security boundary (target state): each source-system record that
   fullsend controls is admitted to model input only after its exact current

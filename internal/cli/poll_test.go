@@ -940,18 +940,35 @@ func TestCELMatcher_JiraProjectMembersOptOut(t *testing.T) {
 				{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: "true"}},
 				{Name: "filtered", Harness: &harness.Harness{Role: "coder", Trigger: "false"}},
 			}}, jiraAuth: auth}
-			event := jiraLabelAddedEvent(normevent.RoleNone)
-			event.Transition = normevent.Transition{Kind: normevent.TransitionCommentAdded}
-			records, err := m.Match(t.Context(), event)
-			require.NoError(t, err)
+
 			if tc.bypass {
-				require.Len(t, records, 1)
-				assert.Equal(t, "code", records[0].Agent)
-				event.Source.System = normevent.SystemGitHub
-				assert.False(t, harnessdispatch.IsEventAuthorizedWith(event, harnessdispatch.AuthOptionsFor(cfg)))
-			} else {
-				assert.Empty(t, records)
+				assert.Equal(t, jirapoll.Authorization{Configured: true, SkipActorAuthorization: true}, jiraPollAuthorization(auth, noJiraEnv))
 			}
+			for _, transition := range []normevent.Transition{
+				{Kind: normevent.TransitionCommentAdded},
+				{Kind: normevent.TransitionOpened},
+				{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready", Action: "added"}},
+				{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready", Action: "removed"}},
+			} {
+				event := jiraLabelAddedEvent(normevent.RoleNone)
+				event.Transition = transition
+				records, err := m.Match(t.Context(), event)
+				require.NoError(t, err)
+				// The default Jira label-added policy admits editors without actor roles.
+				allowed := tc.bypass || (transition.Label != nil && transition.Label.Action == "added")
+				if allowed {
+					require.Len(t, records, 1)
+					assert.Equal(t, "code", records[0].Agent)
+				} else {
+					assert.Empty(t, records)
+				}
+			}
+			githubEvent := jiraLabelAddedEvent(normevent.RoleNone)
+			githubEvent.Source.System = normevent.SystemGitHub
+			githubEvent.Transition = normevent.Transition{Kind: normevent.TransitionCommentAdded}
+			records, err := m.Match(t.Context(), githubEvent)
+			require.NoError(t, err)
+			assert.Empty(t, records)
 		})
 	}
 }

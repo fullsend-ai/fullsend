@@ -19,7 +19,9 @@ Accepted
 ## Context
 
 [ADR 0054](0054-require-authorization-on-all-agent-dispatch-paths.md)
-requires authorization at dispatch. Jira's project role roster requires
+requires authorization at dispatch.
+[ADR 0151](0151-harness-human-role-minimums.md) also defines a non-waivable
+human triage floor and harness role minimums. Jira's project role roster requires
 Administer Projects. [ADR 0153](0153-authorize-jira-poll-actors-without-project-administration.md)
 offers an alternative through account and group allowlists and a label rule
 based on Jira's Edit Issues permission. A repository that trusts all Jira
@@ -34,14 +36,23 @@ scope they poll.
 
 We allow a repository to explicitly skip Jira actor authorization so it can
 accept matching events from any Jira actor. This is a Jira-specific exception
-to ADR 0054. The repository sets `check_project_members: false` on its
+to ADR 0054 and to ADR 0151's human triage floor and harness role minimums
+at Jira dispatch. The repository sets `check_project_members: false` on its
 `provider: jira` entry in `.fullsend/config.yaml`. The default is `true`,
-which preserves the existing authorization policy.
+which preserves the existing authorization policy. Setting the flag to false
+together with `write`, `triage`, or `labels` is a configuration error, so an
+operator cannot mistake ignored restrictions for active ones.
 
 With the exception enabled, the poller skips project role and group lookups,
 and Jira events bypass the dispatch actor gate. Harness triggers and the
 poller's existing event selection still apply. The event retains the actor
 identity and carries an unresolved role when the poller has an actor ID.
+The exception includes external actors such as Jira Service Management portal
+customers. The dispatch gate also admits bot and automation actors, including
+the poller's own account, but the Jira poller filters these events before
+dispatch. Disabling actor authorization preserves that polling filter. The
+dispatch exception bypasses actor role verification as well as role thresholds. Harness CEL still determines which admitted events match.
+This dispatch exception does not waive model-bound record admission gates.
 
 ## Forge scope
 

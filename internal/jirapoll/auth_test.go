@@ -689,24 +689,35 @@ func TestRoleLoadError(t *testing.T) {
 }
 
 func TestRunAuth_JiraProjectMembersOptOut(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	mc := newMockClient()
-	mc.roleErr = errAdminOnly
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{
-		authTestComment("1", "stranger", "/fs-code please", now.Add(-10*time.Minute)),
-	}
-	m := newGateMatcher(harnessdispatch.AuthOptions{SkipJiraActorAuthorization: true})
-	p := authTestPoller(mc, m, Authorization{Configured: true, SkipActorAuthorization: true})
-	if err := p.Run(t.Context()); err != nil {
-		t.Fatalf("Run() error: %v", err)
-	}
-	assertAgents(t, p, "stranger", "code", "triage")
-	if mc.roleActorsCalls != 0 || len(mc.userGroupsCalls) != 0 {
-		t.Fatalf("unexpected actor lookups: %d project role calls and %d group lookups",
-			mc.roleActorsCalls, len(mc.userGroupsCalls))
-	}
-	if got := m.roleOf("stranger"); got != "none" {
-		t.Errorf("actor.role = %q, want none", got)
+	for _, accountType := range []string{"atlassian", "customer", "app"} {
+		t.Run(accountType, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			mc.roleErr = errAdminOnly
+			mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
+			mc.comments["PROJ-1"] = []jira.Comment{
+				authTestComment("1", "stranger", "/fs-code please", now.Add(-10*time.Minute)),
+			}
+			mc.comments["PROJ-1"][0].Author.AccountType = accountType
+			m := newGateMatcher(harnessdispatch.AuthOptions{SkipJiraActorAuthorization: true})
+			p := authTestPoller(mc, m, Authorization{Configured: true, SkipActorAuthorization: true})
+			if err := p.Run(t.Context()); err != nil {
+				t.Fatalf("Run() error: %v", err)
+			}
+			if accountType == "app" {
+				// Polling selection still filters app actors before authorization.
+				assertAgents(t, p, "stranger")
+			} else {
+				assertAgents(t, p, "stranger", "code", "triage")
+			}
+			if mc.roleActorsCalls != 0 || len(mc.userGroupsCalls) != 0 {
+				t.Fatalf("unexpected actor lookups: %d project role calls and %d group lookups",
+					mc.roleActorsCalls, len(mc.userGroupsCalls))
+			}
+			if got := m.roleOf("stranger"); accountType != "app" && got != "none" {
+				t.Errorf("actor.role = %q, want none", got)
+			}
+
+		})
 	}
 }

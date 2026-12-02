@@ -726,7 +726,7 @@ GitLab authorization
 | `write.groups`, `write.accounts` | Jira groups (by name or group ID) and Jira account IDs granted the fullsend `write` role |
 | `triage.groups`, `triage.accounts` | Jira groups and account IDs granted the fullsend `triage` role |
 | `write.groups_from`, `write.accounts_from`, `triage.groups_from`, `triage.accounts_from` | The name of an environment variable that holds that list as comma-separated values, instead of the inline list |
-| `check_project_members` | Boolean, defaults to `true`. Set to `false` to skip all Jira actor authorization at dispatch. The poller skips project role and group lookups, and the dispatch gate ignores the account and group lists and label authorization policy. Harness trigger filters still apply. |
+| `check_project_members` | Boolean, defaults to `true`. Set to `false` to skip all Jira actor authorization at dispatch. The poller skips project role and group lookups, and the dispatch gate admits customer, external, bot and automation actors without role verification or role thresholds. Cannot be combined with `write`, `triage`, or `labels`. Harness trigger filters still apply. Older CLIs reject the key even when set to `true`; upgrade job refs to a release containing [#9881](https://github.com/fullsend-ai/fullsend/pull/9881) before adding it. |
 | `labels` | How a label-added event is authorized: `jira_editors` (default once the entry is present), `allowlist`, or `project_roles` |
 
 - **Slash commands and other non-label events:** when the entry sets a

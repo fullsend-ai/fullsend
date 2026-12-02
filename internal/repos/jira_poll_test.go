@@ -910,3 +910,91 @@ func TestEffectiveJiraPollState_CollectsListVariablesForAnyTracker(t *testing.T)
 	assert.Nil(t, st.jira)
 	assert.Equal(t, []string{"WRITE_GROUPS"}, st.authEnv)
 }
+
+func TestCheckJiraProjectMembersSupport(t *testing.T) {
+	for _, tc := range []struct {
+		name, ref, installed, content, want string
+		key, vendor, noClient, fetchError   bool
+	}{
+		{name: "absent", ref: "old"},
+		{name: "current", key: true},
+		{name: "supported", key: true, ref: "new", content: "CheckProjectMembers *bool `yaml:\"check_project_members,omitempty\"`"},
+		{name: "old", key: true, ref: "old", content: "old config", want: "does not support"},
+		{name: "missing", key: true, ref: "old", want: "does not support"},
+		{name: "installed old", key: true, installed: "old", want: "does not support"},
+		{name: "vendored", key: true, vendor: true, ref: "old"},
+		{name: "no client", key: true, ref: "old", noClient: true, want: "cannot be checked"},
+		{name: "fetch error", key: true, ref: "old", fetchError: true, want: "upstream unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := forge.NewFakeClient()
+			ref := tc.ref
+			if ref == "" {
+				ref = tc.installed
+			}
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/internal/config/config.go@"+ref] = []byte(tc.content)
+			if tc.fetchError {
+				fc.Errors["GetFileContentAtRef"] = errors.New("upstream unavailable")
+			}
+			d := gitlabJiraDiscovery(fc, jiraPollState{checkProjectMembersSet: tc.key})
+			d.resolved.FullsendRef, d.resolved.Vendor = tc.ref, tc.vendor
+			if tc.installed != "" {
+				d.components = []ComponentStatus{{Name: "workflow", Present: true, Actual: tc.installed}}
+			}
+			resolver := NewRefResolver(fc)
+			if tc.noClient {
+				resolver = nil
+			}
+			err := checkJiraProjectMembersSupport(t.Context(), d, ConvergeConfig{}, resolver)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestEffectiveJiraPollState_ProjectMembersKey(t *testing.T) {
+	for _, value := range []string{"true", "false"} {
+		managed, err := config.ParsePerRepoConfigWriter([]byte("authorization:\n  - provider: jira\n    check_project_members: " + value + "\n"))
+		require.NoError(t, err)
+		st, err := effectiveJiraPollState(ResolvedConfig{Owner: "acme", Repo: "api", Managed: managed}, nil)
+		require.NoError(t, err)
+		assert.True(t, st.checkProjectMembersSet)
+	}
+}
+
+func TestCheckJiraProjectMembersSupport_UserCaller(t *testing.T) {
+	for _, tc := range []struct {
+		name, uses, content, want string
+		callerError, sourceError  bool
+	}{
+		{name: "supported", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@new", content: `yaml:"check_project_members,omitempty"`},
+		{name: "old", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@old", want: "does not support"},
+		{name: "unlocated", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml"},
+		{name: "local", uses: "./.github/workflows/reusable-poll-jira.yml"},
+		{name: "caller error", callerError: true, want: "caller unavailable"},
+		{name: "source error", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@old", sourceError: true, want: "source unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := forge.NewFakeClient()
+			d := gitlabJiraDiscovery(fc, jiraPollState{checkProjectMembersSet: true, enabled: true})
+			d.resolved.Forge = ForgeGitHub
+			fc.FileContents["group/project/"+scaffold.JiraPollCallerPath] = []byte("jobs:\n  poll:\n    uses: " + tc.uses + "\n")
+			if tc.callerError {
+				fc.GetFileContentErrors = map[string]error{"group/project/" + scaffold.JiraPollCallerPath: errors.New("caller unavailable")}
+			}
+			fc.FileContentsRef["upstream/project/internal/config/config.go@new"] = []byte(tc.content)
+			if tc.sourceError {
+				fc.Errors["GetFileContentAtRef"] = errors.New("source unavailable")
+			}
+			err := checkJiraProjectMembersSupport(t.Context(), d, ConvergeConfig{}, NewRefResolver(fc))
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}

@@ -98,3 +98,8 @@ role-based path. Bot and label grants require separate provider evidence.
 - [Entity-context-snapshot v1](../normative/entity-context-snapshot/v1/README.md)
   retains its observation/mutation-derived `triage`/`write` threshold. A
   different snapshot threshold requires a versioned contract.
+
+
+Jira dispatch has an explicit repository opt-out exception to the human floor
+and harness minimums under
+[ADR 0177](0177-allow-repositories-to-skip-jira-actor-authorization.md).

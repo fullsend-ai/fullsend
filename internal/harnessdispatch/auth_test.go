@@ -450,14 +450,53 @@ func TestFilterAuthorizedHarnesses(t *testing.T) {
 }
 
 func TestAuthOptionsFor(t *testing.T) {
+	disabled, enabled := false, true
+	assert.False(t, AuthOptionsForJiraProvider(nil).SkipJiraActorAuthorization)
+	assert.False(t, AuthOptionsForJiraProvider(&config.AuthorizationProvider{}).SkipJiraActorAuthorization)
+	assert.False(t, AuthOptionsForJiraProvider(&config.AuthorizationProvider{CheckProjectMembers: &enabled}).SkipJiraActorAuthorization)
+	assert.True(t, AuthOptionsForJiraProvider(&config.AuthorizationProvider{CheckProjectMembers: &disabled}).SkipJiraActorAuthorization)
+
 	parse := func(yamlText string) config.ConfigReader {
 		cfg, err := config.ParsePerRepoConfig([]byte(yamlText))
 		assert.NoError(t, err)
 		return cfg
 	}
+	assert.True(t, AuthOptionsFor(parse("authorization:\n  - provider: jira\n    check_project_members: false\n")).SkipJiraActorAuthorization)
 	assert.False(t, AuthOptionsFor(parse("version: \"1\"\n")).JiraLabelsByEditPermission)
 	assert.True(t, AuthOptionsFor(parse("authorization:\n  - provider: jira\n")).JiraLabelsByEditPermission)
 	assert.True(t, AuthOptionsFor(parse("authorization:\n  - provider: jira\n    labels: jira_editors\n")).JiraLabelsByEditPermission)
 	assert.False(t, AuthOptionsFor(parse("authorization:\n  - provider: jira\n    labels: allowlist\n")).JiraLabelsByEditPermission)
 	assert.False(t, AuthOptionsFor(parse("authorization:\n  - provider: jira\n    labels: project_roles\n")).JiraLabelsByEditPermission)
+}
+
+func TestIsAuthorized_JiraActorOptOut(t *testing.T) {
+	failed := false
+	for _, transition := range []normevent.Transition{
+		{Kind: normevent.TransitionCommentAdded},
+		{Kind: normevent.TransitionOpened},
+		{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready", Action: "added"}},
+		{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready", Action: "removed"}},
+	} {
+		for _, actor := range []normevent.Actor{
+			{ID: "stranger", Kind: normevent.ActorHuman, Role: normevent.RoleNone},
+			{ID: "customer", Kind: normevent.ActorHuman, Role: normevent.RoleExternal},
+			{ID: "automation", Kind: normevent.ActorBot, Role: normevent.RoleNone},
+			{ID: "failed-human", Kind: normevent.ActorHuman, Role: normevent.RoleNone, RoleVerified: &failed},
+			{ID: "failed-bot", Kind: normevent.ActorBot, Role: normevent.RoleNone, RoleVerified: &failed},
+		} {
+			t.Run(string(transition.Kind)+"/"+actor.ID, func(t *testing.T) {
+				ev := &normevent.Event{Source: normevent.Source{System: normevent.SystemJira}, Transition: transition, Actor: actor}
+				opts := AuthOptions{SkipJiraActorAuthorization: true}
+				assert.True(t, IsEventAuthorizedWith(ev, opts))
+				assert.True(t, IsHarnessAuthorizedWith(ev, "coder", opts))
+				assert.True(t, IsHarnessAuthorizedWith(ev, "triage", opts))
+				for _, system := range []normevent.SourceSystem{normevent.SystemGitHub, normevent.SystemGitLab} {
+					ev.Source.System = system
+					assert.Equal(t, IsEventAuthorizedWith(ev, AuthOptions{}), IsEventAuthorizedWith(ev, opts))
+					assert.Equal(t, IsHarnessAuthorizedWith(ev, "coder", AuthOptions{}), IsHarnessAuthorizedWith(ev, "coder", opts))
+				}
+			})
+		}
+	}
+	assert.False(t, IsEventAuthorizedWith(nil, AuthOptions{SkipJiraActorAuthorization: true}))
 }

@@ -606,6 +606,9 @@ func checkMappingKeys(n *yaml.Node, allowed map[string]bool, context string) err
 // validateJiraProvider checks a provider: jira entry's labels: value and
 // list entries.
 func validateJiraProvider(p AuthorizationProvider) error {
+	if p.SkipsJiraActorAuthorization() && (p.Write != nil || p.Triage != nil || p.Labels != "") {
+		return fmt.Errorf("jira provider: check_project_members: false cannot be combined with write, triage or labels; remove these fields to allow any Jira actor, or enable actor authorization to enforce them")
+	}
 	if p.Labels != "" && !slices.Contains(ValidJiraLabelModes(), p.Labels) {
 		return fmt.Errorf("jira provider: invalid labels %q: must be one of %s", p.Labels, strings.Join(ValidJiraLabelModes(), ", "))
 	}
