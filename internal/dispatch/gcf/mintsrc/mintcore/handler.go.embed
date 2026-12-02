@@ -786,7 +786,9 @@ func (h *Handler) checkRepoForeignGrants(ctx context.Context, claims *Claims, ta
 	for _, repo := range repos {
 		allowlist, err := h.loadRepoForeignAllowlist(ctx, targetOrg, repo, role)
 		if err != nil {
-			return fmt.Errorf("checking repo-level foreign grant on %s/%s: %v", targetOrg, repo, err)
+			// %w keeps the cause reachable, so spans record its
+			// telemetryMessage rather than raw upstream response text.
+			return fmt.Errorf("checking repo-level foreign grant on %s/%s: %w", targetOrg, repo, err)
 		}
 		if !CallerAllowed(allowlist, claims.Repository, claims.RepositoryOwner) {
 			return fmt.Errorf("caller %s not authorized by repo-level foreign grant on %s/%s", claims.Repository, targetOrg, repo)

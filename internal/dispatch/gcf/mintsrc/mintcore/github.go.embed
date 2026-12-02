@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // githubUserAgent returns the User-Agent header value for outbound GitHub API
@@ -828,8 +829,10 @@ func createInstallationTokenWithPermissions(ctx context.Context, githubBaseURL, 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("creating installation token returned status %d", resp.StatusCode)
+		// Keep a bounded excerpt of GitHub's message (for example the 422
+		// naming a repository that left the org) so callers can log it.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", newInstallationTokenStatusError(resp.StatusCode, string(raw))
 	}
 
 	var tokenResp installationTokenResponse
@@ -1042,9 +1045,24 @@ func createInstallationToken(ctx context.Context, githubBaseURL, jwt string, ins
 		return "", "", nil, err
 	}
 	if status != http.StatusCreated {
-		return "", "", nil, &installationTokenStatusError{status: status, body: truncateForLog(body, 256)}
+		return "", "", nil, newInstallationTokenStatusError(status, body)
 	}
 	return token, expiresAt, tokenGranted, nil
+}
+
+// newInstallationTokenStatusError builds an installationTokenStatusError
+// from a non-201 status and its raw body. The body is collapsed to a single
+// line (control characters become spaces) and truncated, so an upstream
+// message can neither flood nor forge log lines.
+func newInstallationTokenStatusError(status int, body string) *installationTokenStatusError {
+	body = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, body)
+	body = strings.Join(strings.Fields(body), " ")
+	return &installationTokenStatusError{status: status, body: truncateForLog(body, 256)}
 }
 
 // installationTokenStatusError reports a non-201 installation token
