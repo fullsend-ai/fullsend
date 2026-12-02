@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
-	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
@@ -237,15 +236,17 @@ func TestResolveJiraMintCloudID_FailsClosed(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		apiURL   string
-		tracking *config.TrackingConfig
+		tracking jiraConn
 		offline  bool
 		discover jiraGatewayDiscoverer
 		want     string
 	}{
-		{name: "nil tracking", want: "tracker.jira.base_url is not configured"},
-		{name: "no jira block", tracking: &config.TrackingConfig{}, want: "tracker.jira.base_url is not configured"},
-		{name: "empty base_url", tracking: jiraTracking("", ""), want: "tracker.jira.base_url is not configured"},
-		{name: "empty base_url, jira-sourced", apiURL: gatewayURLFor(testJiraCloudID), tracking: jiraTracking("", ""), want: "tracker.jira.base_url is not configured"},
+		{name: "no jira connection", want: "tracker.jira.base_url"},
+		{name: "lookup error", tracking: lookupJiraConn(nil), want: "tracker.jira.base_url"},
+		{name: "empty base_url", tracking: jiraTracking("", ""), want: "tracker.jira.base_url"},
+		{name: "empty base_url, jira-sourced", apiURL: gatewayURLFor(testJiraCloudID), tracking: jiraTracking("", ""), want: "tracker.jira.base_url"},
+		{name: "incomplete tracker.jira", tracking: lookupJiraConn(parseTestConfig(t, "tracker:\n  jira:\n    base_url: "+testJiraSite+"\n")), want: "project is required"},
+		{name: "custom explicit api_url", tracking: explicitJiraConn(testJiraSite, "https://gateway.example.com"), want: "connections.jira.api_url must be unset"},
 		{name: "credentials in base_url", tracking: jiraTracking("https://user:s3cret@example.atlassian.net", ""), want: "invalid Jira connection settings"},
 		{name: "http base_url", tracking: jiraTracking("http://example.atlassian.net", ""), want: "invalid Jira connection settings"},
 		{name: "custom api_url", tracking: jiraTracking(testJiraSite, "https://gateway.example.com"), want: "tracker.jira.api_url must be unset"},
@@ -306,7 +307,7 @@ func TestRunAgent_JiraMintWithoutSiteFailsBeforeMinting(t *testing.T) {
 
 	err, lines := runJiraAgent(t, dir)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "tracker.jira.base_url is not configured")
+	assert.Contains(t, err.Error(), "so the Jira gateway cannot be limited")
 	assert.Equal(t, int32(0), calls.lookups.Load())
 	assert.Equal(t, int32(0), calls.mints.Load())
 	assert.Empty(t, calls.creates)

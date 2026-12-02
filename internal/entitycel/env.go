@@ -2,10 +2,10 @@ package entitycel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common"
@@ -15,17 +15,8 @@ import (
 	"github.com/google/cel-go/parser"
 
 	"github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
-
-// evalTimeout bounds the wall-clock time of one predicate evaluation, so a
-// deeply nested comprehension over large collections cannot spin. It is far
-// above any realistic entity-source predicate. A variable so tests can shrink
-// it.
-//
-// A cel.CostLimit is not used: cel-go's runtime cost tracker assumes every
-// Sizer reports a concrete integer size, which a partial list (whose size is
-// unknown) deliberately does not.
-var evalTimeout = 5 * time.Second
 
 // interruptCheckFrequency is how many comprehension iterations run between
 // checks of the evaluation context for cancellation.
@@ -77,11 +68,18 @@ const (
 // remainder. The result is kept only when both agree; otherwise it is
 // unknown. A remainder may hold no members or several, so neither pass alone
 // may decide the result.
+//
+// The environment bounds the predicate's source size, parser nesting depth,
+// and compiled AST size (including macro expansion), so a predicate over
+// those bounds fails to compile.
 func NewEnv() (*cel.Env, error) {
 	t := cel.TypeParamType("T")
 	return cel.NewEnv(
 		cel.Variable(RootEntity, cel.DynType),
 		cel.Variable(RootEvent, cel.DynType),
+		cel.ParserExpressionSizeLimit(maxPredicateCodePoints),
+		cel.ParserRecursionLimit(maxPredicateDepth),
+		cel.ExpressionNodeLimit(maxPredicateNodes),
 		cel.ClearMacros(),
 		cel.Macros(
 			parser.HasMacro,
@@ -164,7 +162,8 @@ func knownMembers(v ref.Val) ref.Val {
 
 // mergeFold keeps a comprehension result over a partial list only when the
 // known-only and remainder passes agree. Unknown and error arguments never
-// reach it: CEL returns them before calling a strict function.
+// reach it: CEL returns them before calling a strict function. The
+// comparison is charged to the partial list's evaluation budget.
 func mergeFold(args ...ref.Val) ref.Val {
 	if len(args) != 3 {
 		return types.NewErr("no such overload")
@@ -173,8 +172,11 @@ func mergeFold(args ...ref.Val) ref.Val {
 	if !ok {
 		return args[2]
 	}
-	if equal(args[1], args[2]) == types.True {
+	switch eq := p.work.equal(args[1], args[2]); {
+	case eq == types.True:
 		return args[2]
+	case p.work.err != nil:
+		return p.work.stopped()
 	}
 	return p.remainder
 }
@@ -206,28 +208,82 @@ func Validate(expr string) error {
 	return err
 }
 
+// CheckEvent validates a prompting event at the evaluator boundary: a nil
+// event is valid (eventless evaluation); any other must be a valid
+// Normalized Event v1 value whose JSON encoding fits the event size bound.
+// The error wraps [ErrInvalidEvent].
+func CheckEvent(event *normevent.Event) error {
+	_, err := eventValue(event)
+	return err
+}
+
+// eventValue returns the CEL value bound to the `event` root variable: CEL
+// null for a nil event, otherwise the validated event in map form.
+func eventValue(event *normevent.Event) (any, error) {
+	if event == nil {
+		return types.NullValue, nil
+	}
+	if err := event.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encoding: %w", ErrInvalidEvent, err)
+	}
+	if len(data) > maxEventBytes {
+		return nil, fmt.Errorf("%w: encoded event is %d bytes, over the %d-byte bound", ErrInvalidEvent, len(data), maxEventBytes)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("%w: decoding: %w", ErrInvalidEvent, err)
+	}
+	return m, nil
+}
+
 // Evaluate evaluates an entity-source predicate over the bound entity and an
-// optional event (map form). A nil event binds `event` to CEL null, as for an
-// eventless (scheduled or bound-run) evaluation.
+// optional Normalized Event v1 event. A nil event binds `event` to CEL null,
+// as for an eventless (scheduled or bound-run) evaluation.
 //
 // It returns True or False only when the known data settles the predicate,
 // and Unknown when the result depends on unresolved fields or on members a
-// partial collection may hold. Evaluation is bounded by an internal wall-clock
-// timeout and stops when ctx is cancelled, returning an error in either case.
-// A context that is already done on entry returns its error before any
-// binding or compilation work; after that, both are checked only while
-// comprehensions iterate, so a predicate with no comprehension is not
-// interrupted mid-run. Callers must check ctx themselves after Evaluate
-// returns. An error — a predicate that does not compile,
-// a malformed entity (wrapping [ErrMalformedEntity]), or an evaluation error
-// such as reading a field of a null event — is returned with Unknown and must
-// never be read as false.
-func Evaluate(ctx context.Context, expr string, entity *normentity.Entity, event map[string]any) (Result, error) {
+// partial collection may hold, including members dropped by the collection
+// bounds.
+//
+// The whole call — binding, compilation, program construction, and
+// evaluation — runs within the resource envelope documented in limits.go and
+// under an internal wall-clock timeout, and stops when ctx is cancelled.
+// The context and budgets are checked between phases, during binding, while
+// comprehensions iterate, inside the unknown-preserving operators, and once
+// more after evaluation, so a result computed after cancellation or budget
+// exhaustion is discarded.
+//
+// An error is returned with Unknown and must never be read as false: a
+// predicate that does not compile (including one over the predicate
+// bounds), an invalid or oversized event (wrapping [ErrInvalidEvent]), a
+// malformed entity (wrapping [ErrMalformedEntity]), an entity over its
+// bounds or an exhausted work or time budget (wrapping [ErrLimitExceeded]),
+// the caller's context error, or an evaluation error such as reading a field
+// of a null event.
+func Evaluate(ctx context.Context, expr string, entity *normentity.Entity, event *normevent.Event) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Unknown, err
 	}
-	bound, err := Bind(entity)
+	evalCtx, cancel := context.WithTimeout(ctx, evalTimeout)
+	defer cancel()
+	w := newWork(evalCtx)
+
+	ev, err := eventValue(event)
 	if err != nil {
+		return Unknown, err
+	}
+	bound, err := bind(w, entity)
+	if stop := w.stopErr(ctx); stop != nil {
+		return Unknown, stop
+	}
+	if err != nil {
+		if errors.Is(err, ErrLimitExceeded) {
+			return Unknown, err
+		}
 		return Unknown, fmt.Errorf("%w: %w", ErrMalformedEntity, err)
 	}
 	env, err := NewEnv()
@@ -238,19 +294,24 @@ func Evaluate(ctx context.Context, expr string, entity *normentity.Entity, event
 	if err != nil {
 		return Unknown, err
 	}
+	if stop := w.stopErr(ctx); stop != nil {
+		return Unknown, stop
+	}
 	prg, err := env.Program(checked,
-		cel.CustomDecoratorV2(decorate),
+		cel.CustomDecoratorV2(w.decorate),
 		cel.InterruptCheckFrequency(interruptCheckFrequency))
 	if err != nil {
 		return Unknown, err
 	}
-	var ev any = types.NullValue
-	if event != nil {
-		ev = event
+	if stop := w.stopErr(ctx); stop != nil {
+		return Unknown, stop
 	}
-	ctx, cancel := context.WithTimeout(ctx, evalTimeout)
-	defer cancel()
-	out, _, err := prg.ContextEval(ctx, map[string]any{RootEntity: bound, RootEvent: ev})
+	out, _, err := prg.ContextEval(evalCtx, map[string]any{RootEntity: bound, RootEvent: ev})
+	// A stopped budget or context outranks the result: CEL's logical
+	// operators can absorb an operator's error value into a definite answer.
+	if stop := w.stopErr(ctx); stop != nil {
+		return Unknown, stop
+	}
 	if err != nil {
 		return Unknown, err
 	}

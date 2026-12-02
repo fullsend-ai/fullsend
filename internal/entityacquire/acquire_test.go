@@ -12,6 +12,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/entitycel"
 	ne "github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 const rev1 = "2026-11-24T10:00:00Z"
@@ -27,6 +28,9 @@ type fakeAdapter struct {
 	errs     map[Need]map[int]error
 	cancel   context.CancelFunc
 
+	// inconsistent is reported as the base read's Inconsistent reason.
+	inconsistent string
+
 	baseFacts [][]Need
 	reads     []PageRequest
 }
@@ -37,7 +41,7 @@ func (f *fakeAdapter) ReadBase(_ context.Context, facts []Need) (*Base, error) {
 		return nil, f.baseErr
 	}
 	e := *f.base
-	return &Base{Entity: &e, Revision: f.rev}, nil
+	return &Base{Entity: &e, Revision: f.rev, Inconsistent: f.inconsistent}, nil
 }
 
 func (f *fakeAdapter) ReadPage(_ context.Context, req PageRequest) (*Page, error) {
@@ -278,6 +282,24 @@ func TestAcquireRevisionChangeProducesNoResult(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestAcquireInconsistentBaseProducesNoResult(t *testing.T) {
+	// A base fact group confirmed at a different revision (an approval gate
+	// whose policy reads straddled a change) cannot be evaluated, even when
+	// the predicate would otherwise settle without any page read.
+	cp := ne.Known(ne.ChangeProposal{Approval: ne.Known(ne.Approval{Gate: ne.Known(ne.GateSatisfied)})})
+	a := &fakeAdapter{base: changeProposal(cp), rev: rev1, inconsistent: "source revision changed while reading the approval gate"}
+	res := acquire(t, `entity.change_proposal.approval.gate == "satisfied"`, a)
+
+	assert.Equal(t, StatusInconsistent, res.Status)
+	assert.Equal(t, entitycel.Unknown, res.Value)
+	assert.True(t, res.Retryable())
+	assert.Equal(t, "source revision changed while reading the approval gate", res.Reason)
+	assert.Empty(t, a.reads)
+	assert.Equal(t, [][]Need{{NeedChangeProposal, NeedApprovalGate}}, a.baseFacts)
+	_, err := res.ResolvedEntity()
+	assert.Error(t, err)
+}
+
 func TestAcquireFilteredReads(t *testing.T) {
 	expr := `entity.comments.exists(c, c.command == "/fs-code")`
 	t.Run("filtered witness settles", func(t *testing.T) {
@@ -508,15 +530,36 @@ func TestAcquireErrors(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
+// commentEvent returns a valid Normalized Event v1 comment_added event.
+func commentEvent() *normevent.Event {
+	return &normevent.Event{
+		Repo:       "o/r",
+		Entity:     normevent.Entity{Kind: normevent.EntityWorkItem, ID: 7, URL: "https://github.com/o/r/issues/7"},
+		Transition: normevent.Transition{Kind: normevent.TransitionCommentAdded, Comment: &normevent.Comment{Body: "/fs-fix"}},
+		Actor:      normevent.Actor{ID: "1", Kind: normevent.ActorHuman, Role: normevent.RoleWrite},
+		State:      normevent.State{Labels: []string{}},
+		Source:     normevent.Source{System: normevent.SystemGitHub, RawType: "issue_comment"},
+	}
+}
+
 func TestAcquireWithEvent(t *testing.T) {
 	a := &fakeAdapter{base: workItem(), rev: rev1}
 	res, err := Acquire(context.Background(), Request{
-		Predicate: `event != null && event.kind == "comment" && entity.state == "open"`,
-		Event:     map[string]any{"kind": "comment"},
+		Predicate: `event != null && event.transition.kind == "comment_added" && entity.state == "open"`,
+		Event:     commentEvent(),
 		Adapter:   a,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, entitycel.True, res.Value)
+}
+
+func TestAcquireRejectsInvalidEventBeforeReading(t *testing.T) {
+	ev := commentEvent()
+	ev.Repo = ""
+	a := &fakeAdapter{base: workItem(), rev: rev1}
+	_, err := Acquire(context.Background(), Request{Predicate: `true`, Event: ev, Adapter: a})
+	require.ErrorIs(t, err, entitycel.ErrInvalidEvent)
+	assert.Empty(t, a.baseFacts, "an invalid event is rejected before any adapter read")
 }
 
 func TestResolvedEntityWithoutEntity(t *testing.T) {

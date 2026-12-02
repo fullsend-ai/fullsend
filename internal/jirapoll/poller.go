@@ -63,6 +63,7 @@ type Poller struct {
 	eventsSeen          int                             // events converted this cycle
 	eventsInvalid       int                             // events skipped this cycle because they failed validation
 	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
+	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
 }
 
 // New creates a Jira Poller with the given options.
@@ -100,6 +101,7 @@ func (p *Poller) Run(ctx context.Context) error {
 
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
+	p.unmatched = nil
 	p.statusCategoryCache = make(map[string]string)
 	p.rosters = make(map[string]*projectRoster)
 	p.userGroups = make(map[string][]jira.UserGroupInfo)
@@ -182,7 +184,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		}
 		tried++
 		issueCtx, cancelIssue := context.WithTimeout(readCtx, p.opts.IssueTimeLimit)
-		seen, invalid, matchErrors := p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors
+		seen, invalid, matchErrors, unmatched := p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors, len(p.unmatched)
 		pc, err := p.processIssue(issueCtx, issue)
 		issueTimedOut := errors.Is(issueCtx.Err(), context.DeadlineExceeded)
 		cancelIssue()
@@ -200,7 +202,10 @@ func (p *Poller) Run(ctx context.Context) error {
 			// only the events of the issues it commits. Otherwise an event
 			// this issue matched before it timed out would keep the guard
 			// from firing for another issue whose events were all dropped.
+			// Its unmatched events leave the no-match warning the same way:
+			// the events it had left were never tried against an agent.
 			p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = seen, invalid, matchErrors
+			p.unmatched = p.unmatched[:unmatched]
 			var rle *roleLoadError
 			switch {
 			case ctx.Err() != nil:
@@ -349,6 +354,7 @@ func (p *Poller) Run(ctx context.Context) error {
 
 	log.Printf("poll complete: %d candidates, %d active, %d selected, %d dispatches",
 		len(candidates), len(active), len(selected), len(p.dispatches))
+	p.warnNoMatch(len(selected))
 	if dispatchErrors > 0 {
 		return fmt.Errorf("failed to dispatch records for %d issue(s); their lastCheck was not advanced, so they are retried next cycle: %w", dispatchErrors, firstDispatchErr)
 	}
@@ -591,14 +597,18 @@ func (p *Poller) filterActive(issues []jira.Issue) []jira.Issue {
 // hasNewActivity reports whether issue has activity after its lastCheck:
 // its updated value from the search row is after the lastCheck the search
 // returned with it (ADR 0085, Decision item 2), clamped exactly as
-// processIssue's read clamps it (ADR 0160, Decision item 1). The search's
-// value only decides whether to skip the issue; processing reads lastCheck
-// from the issue again. It fails open: an issue whose lastCheck the search
-// did not return or that is not a timestamp, or that has no usable updated
-// value, is active, so neither a search that drops the property nor an
-// editor writing garbage can hide an issue. A clamped lastCheck is added to
-// clamped instead of logged, so a quiet project logs one line per cycle
-// rather than one per idle issue.
+// processIssue's read clamps it (ADR 0160, Decision item 1).
+// So a lastCheck older than the backfill window, clamped to the window's
+// start, leaves the issue idle unless updated is inside the window. ADR
+// 0160's Option B and Consequences say a floored lastCheck makes the issue
+// active; Decision item 1 governs here, and #9956 tracks the correction.
+// The search's value only decides whether to skip the issue; processing
+// reads lastCheck from the issue again. It fails open: an issue whose
+// lastCheck the search did not return or that is not a timestamp, or that
+// has no usable updated value, is active, so neither a search that drops
+// the property nor an editor writing garbage can hide an issue. A clamped
+// lastCheck is added to clamped instead of logged, so a quiet project logs
+// one line per cycle rather than one per idle issue.
 func (p *Poller) hasNewActivity(issue jira.Issue, clamped *clampReport) bool {
 	lc := p.parseLastCheck(issue.Properties[p.lastCheckKey()])
 	updated, updatedErr := parseJiraTimestamp(issue.Fields.Updated)
@@ -818,6 +828,12 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				log.Printf("WARNING: matching event %s: %v", event.Key(), matchErr)
 				p.eventsMatchErrors++
 				continue
+			}
+			// Only an event that looks like a request (a /fs-* command
+			// or a label change) feeds the no-match warning; an ordinary
+			// comment is expected to match no agent.
+			if len(records) == 0 && looksLikeRequest(&ne) {
+				p.unmatched = append(p.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
 			pc.records = append(pc.records, records...)
 		}
