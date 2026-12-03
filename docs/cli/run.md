@@ -82,6 +82,14 @@ nested-checkout target with a normal `.git` checkout or a plain directory.
 Reftable ref storage requires Git 2.53 or newer on the host running Fullsend.
 Fullsend rejects a downloaded `.git/packed-refs` larger than 32 MiB and a
 downloaded `.git/shallow` larger than 4 MiB.
+A sandbox `git fetch --deepen` on a shallow checkout or module store is
+accepted when it only moves the boundary to older commits: Fullsend verifies
+each new cutoff is an ancestor of a trusted cutoff, using hash-checked commit
+objects, and publishes the deepened `.git/shallow`. Other new boundaries still
+fail closed, including a shallow fetch of an unrelated branch
+(`git fetch origin <other> --depth=1`). The simple alternative is to prepare
+history before upload, for example by setting `GIT_DEPTH: "0"` on the GitLab
+job.
 See [SafeDownload](../guides/dev/cli-internals.md#security-sanitizedownload).
 
 ## Plan block

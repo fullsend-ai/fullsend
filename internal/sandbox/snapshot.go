@@ -768,7 +768,7 @@ func restoreTrustedStoreConfigs(localDir string, stores map[string]storeSnapshot
 		if err := writeGitConfig(cwd, filepath.Join(dir, "config"), store.format, store.config); err != nil {
 			return fmt.Errorf("restoring trusted module store %s: %w", key, err)
 		}
-		if err := restoreTrustedShallowAt(dir, store.shallow); err != nil {
+		if err := restoreTrustedShallowAt(cwd, dir, store.shallow, store.format.objectFormat); err != nil {
 			return fmt.Errorf("restoring trusted module store %s: %w", key, err)
 		}
 	}
@@ -819,18 +819,22 @@ type RepositorySnapshot struct {
 }
 
 // restoreTrustedShallow replaces the downloaded repository's root .git/shallow
-// with the trusted snapshot. The sandbox may remove the boundary (unshallow),
-// but any boundary entry it added fails closed because only the host's
-// pre-upload cutoffs may survive. Non-regular entries are rejected rather than
-// written through, and a trusted marker without a real .git directory fails
-// closed rather than creating git metadata in a non-repository.
-func restoreTrustedShallow(localDir string, trusted shallowState) error {
-	return restoreTrustedShallowAt(filepath.Join(localDir, ".git"), trusted)
+// with the trusted snapshot. The sandbox may remove the boundary (unshallow).
+// A boundary entry it added survives only as a verified deepen: every new
+// cutoff must be a hash-verified ancestor of a trusted cutoff, and the file is
+// then rewritten in a canonical host-built form. Any other added entry fails
+// closed. Non-regular entries are rejected rather than written through, and a
+// trusted marker without a real .git directory fails closed rather than
+// creating git metadata in a non-repository. objectFormat is the trusted
+// object format.
+func restoreTrustedShallow(localDir string, trusted shallowState, objectFormat string) error {
+	return restoreTrustedShallowAt(filepath.Dir(localDir), filepath.Join(localDir, ".git"), trusted, objectFormat)
 }
 
 // restoreTrustedShallowAt is restoreTrustedShallow for one explicit git dir:
-// the root .git or any module store.
-func restoreTrustedShallowAt(gitDir string, trusted shallowState) error {
+// the root .git or any module store. cwd is the working directory for host
+// Git and must be outside the downloaded tree.
+func restoreTrustedShallowAt(cwd, gitDir string, trusted shallowState, objectFormat string) error {
 	path := filepath.Join(gitDir, "shallow")
 
 	info, err := os.Lstat(path)
@@ -845,18 +849,37 @@ func restoreTrustedShallowAt(gitDir string, trusted shallowState) error {
 		if oversized {
 			return rejectRepository(fmt.Errorf("downloaded git shallow metadata %s is larger than %d bytes", path, maxShallowBytes))
 		}
-		// A sandbox fetch --depth may add cutoffs the host never trusted, so
-		// every returned boundary entry must already be in the trusted set.
+		// A sandbox fetch --depth may add cutoffs the host never trusted. When
+		// every returned entry is already trusted, the trusted bytes are
+		// restored below.
 		allowed := make(map[string]bool)
 		if trusted.Present {
 			for _, entry := range strings.Fields(string(trusted.Data)) {
 				allowed[entry] = true
 			}
 		}
+		added := false
 		for _, entry := range strings.Fields(string(returned)) {
 			if !allowed[entry] {
-				return rejectRepository(fmt.Errorf("unsupported sandbox shallow boundary change in %s: returned shallow cutoffs were not in the trusted snapshot; sandbox fetch --depth or --deepen must not introduce new boundaries", path))
+				added = true
+				break
 			}
+		}
+		if added {
+			// Without trusted cutoffs (a full clone, a plain input, or an
+			// untrusted module store) there is nothing to deepen from.
+			if len(allowed) == 0 {
+				return shallowBoundaryRejection(path, errors.New("returned shallow cutoffs were not in the trusted snapshot, which has no cutoffs to deepen"))
+			}
+			canonical, err := verifyShallowDeepen(cwd, gitDir, objectFormat, trusted.Data, returned)
+			if err != nil {
+				var contentErr *shallowContentError
+				if errors.As(err, &contentErr) {
+					return shallowBoundaryRejection(path, contentErr)
+				}
+				return fmt.Errorf("verifying sandbox shallow boundary change in %s: %w", path, err)
+			}
+			return replaceFileContents(path, canonical)
 		}
 		if !trusted.Present {
 			if err := os.Remove(path); err != nil {

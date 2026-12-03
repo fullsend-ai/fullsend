@@ -4082,11 +4082,12 @@ func TestSafeDownload_PreservesTrustedShallowBoundary(t *testing.T) {
 		downloaded      string // "", "head", or "middle"
 		wantCount       string // published count when the change is allowed
 		downloadedCount string // baseline count with the untrusted marker
+		wantShallow     string // published marker when it differs from the trusted one
 	}{
-		{"deeper sandbox boundary is rejected", "head", "middle", "", "2"},
-		{"sandbox cutoff in a full repository is rejected", "", "middle", "", "2"},
-		{"trusted boundary is recreated when the sandbox removed it", "head", "", "1", ""},
-		{"full history stays full when the sandbox removed the marker", "", "", "3", ""},
+		{"deeper sandbox boundary on an ancestor is accepted", "head", "middle", "2", "2", "middle"},
+		{"sandbox cutoff in a full repository is rejected", "", "middle", "", "2", ""},
+		{"trusted boundary is recreated when the sandbox removed it", "head", "", "1", "", ""},
+		{"full history stays full when the sandbox removed the marker", "", "", "3", "", ""},
 	}
 
 	for _, tc := range cases {
@@ -4114,7 +4115,10 @@ func TestSafeDownload_PreservesTrustedShallowBoundary(t *testing.T) {
 			}
 			trusted := RepositorySnapshot{}
 			if tc.trusted != "" {
-				trusted = RepositorySnapshot{shallow: shallowState{Present: true, Data: []byte(oid(tc.trusted) + "\n")}}
+				trusted = RepositorySnapshot{
+					shallow: shallowState{Present: true, Data: []byte(oid(tc.trusted) + "\n")},
+					format:  gitConfigFormat{version: "0", objectFormat: "sha1", refStorage: "files"},
+				}
 			}
 			serveDownloadFrom(t, r.dir)
 			localDir := filepath.Join(t.TempDir(), "repo")
@@ -4136,6 +4140,10 @@ func TestSafeDownload_PreservesTrustedShallowBoundary(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			if tc.wantShallow != "" {
+				assert.Equal(t, oid(tc.wantShallow)+"\n", string(got), "a verified deepen publishes the canonical boundary")
+				return
+			}
 			assert.Equal(t, trusted.shallow.Data, got)
 		})
 	}
