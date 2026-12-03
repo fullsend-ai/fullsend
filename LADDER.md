@@ -322,9 +322,10 @@ maintainer's approval:
 - In [fullsend-ai/org](https://github.com/fullsend-ai/org): every file.
   There, an admin's approval also allows a merge.
 
-Workflow files under `.github/` are not on the list, so a Writer's
-approval allows a merge on them. They change often, and reserving them
-would make routine work wait for a maintainer.
+Workflow files under `.github/` and the agent configuration under
+`.fullsend/` are not on the list, so a Writer's approval allows a merge
+on them. They change often, and reserving them would make routine work
+wait for a maintainer.
 
 ## Demonstrating readiness
 
