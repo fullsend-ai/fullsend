@@ -692,6 +692,22 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
+	t.Run("json_field keeps the separator when a later line starts with a closing brace", func(t *testing.T) {
+		// The boundary check runs against the remainder of the text, so a (?m)^
+		// also accepted a boundary on any later line: with \n} after the value the
+		// escape reading won and swallowed `", `, dropping the next key's opening
+		// quote (review finding on #10082). The check is anchored with \A now.
+		for _, tail := range []string{"\n}", "\n\nnext"} {
+			input := `"api_key": "ZZvalue12\", "passwd_key": "QQother99" more` + tail
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "tail: %q", tail)
+			assert.Contains(t, result.Sanitized, `", "passwd_key"`,
+				"the separator and the next field's key must survive: %s", result.Sanitized)
+			assert.NotContains(t, result.Sanitized, "ZZvalue12", "tail: %q", tail)
+			assert.NotContains(t, result.Sanitized, "QQother99", "tail: %q", tail)
+		}
+	})
+
 	t.Run("json_field redacts a single-quoted value spanning a raw newline", func(t *testing.T) {
 		// Base matched `'([^']{8,})'`, which crosses newlines. Handling escaped
 		// delimiters must not narrow the pattern: a raw newline inside the
