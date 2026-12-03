@@ -182,6 +182,13 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// JSON framing (for example a PEM block split across members) and so cannot
 	// be mapped back to a single leaf.
 	sanitizedOut, outputFindings := redactJSONOutput(out, p)
+	if bytes.Equal(sanitizedOut, body) {
+		// Nothing changed: hand the document back exactly as received. Running
+		// the trailing-newline adjustment on unchanged bytes would collapse a
+		// document that ends in more than one newline, rewriting a clean file
+		// and contradicting the byte-for-byte guarantee (#5705).
+		return restoreBOM(doc, body), append(findings, outputFindings...), nil
+	}
 	return restoreBOM(doc, preserveTrailingNewline(sanitizedOut, body)), append(findings, outputFindings...), nil
 }
 
@@ -431,6 +438,13 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 	var joined []byte
 	// bodySeeded says the current run was restarted at a recognized body line.
 	bodySeeded := false
+	// allSingle says every member of the current run carried a one-character
+	// base64 run. A one-character value cannot be told from free text, so it
+	// only joins a run that is still empty or all-single: a run of many
+	// single-character values is a body stored one character per member and is
+	// decided on its joined text (pemBodyJoined), while an isolated
+	// single-character value following a body line stays free text (#5705).
+	allSingle := true
 	flush := func() {
 		if len(group) == 0 {
 			bodySeeded = false
@@ -444,6 +458,7 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 		group = group[:0]
 		joined = joined[:0]
 		bodySeeded = false
+		allSingle = true
 	}
 	for pos, i := range hit {
 		if pos == 0 || pos == len(hit)-1 {
@@ -476,10 +491,18 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			bodySeeded = true
 		}
 		material := pemBodyRuns(valBytes)
-		if len(material) < 2 {
+		if len(material) == 0 {
 			flush()
 			continue
 		}
+		if len(material) == 1 && !allSingle {
+			// A one-character value must not extend a run that already holds a
+			// longer member, or a lone free-text character after a body line
+			// would be masked. Flush and restart so a body stored one character
+			// per member is still decided on its own joined text.
+			flush()
+		}
+		allSingle = allSingle && len(material) == 1
 		group = append(group, i)
 		joined = append(joined, material...)
 	}
@@ -909,6 +932,11 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 	var joined []byte
 	// bodySeeded says the current run was restarted at a recognized body line.
 	bodySeeded := false
+	// allSingle is the JSONL counterpart of the single-document tracker: a
+	// one-character value only joins a run that is empty or all-single, so a
+	// body stored one character per record is reconstructed while an isolated
+	// one-character value after a body line stays free text (#5705).
+	allSingle := true
 	flush := func() {
 		if len(group) == 0 {
 			bodySeeded = false
@@ -922,6 +950,7 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 		group = group[:0]
 		joined = joined[:0]
 		bodySeeded = false
+		allSingle = true
 	}
 	for i, leaf := range v.leaves {
 		// The boundary records are already covered, and their leaves neither
@@ -958,10 +987,17 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			bodySeeded = true
 		}
 		material := pemBodyRuns(text)
-		if len(material) < 2 {
+		if len(material) == 0 {
 			flush()
 			continue
 		}
+		if len(material) == 1 && !allSingle {
+			// See maskSpanBody: a lone one-character value must not extend a run
+			// that already holds a longer member, or free text after a body line
+			// would be masked.
+			flush()
+		}
+		allSingle = allSingle && len(material) == 1
 		group = append(group, i)
 		joined = append(joined, material...)
 	}
