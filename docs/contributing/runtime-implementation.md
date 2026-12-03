@@ -634,6 +634,50 @@ The post-run output scan skips `<runDir>/skills/` and
 origins and warnings are documented in
 [Configuring with Skills § The persona list file](../guides/user/customizing-with-skills.md#the-persona-list-file).
 
+### The post-run output scan
+
+`scanOutputFiles` runs the output pipeline (Unicode normalization, then secret
+redaction) over every file under the run directory (`<runDir>/`, including
+`iteration-N/` transcripts) except the skips above, any directory named
+`security` (which holds `findings.jsonl`), and the telemetry JSONL.
+
+A file whose content is one JSON document — or two or more newline-delimited
+ones — is sanitized structurally, so redaction never changes its syntax. The
+document is rewritten by a token-preserving walk rather than decoded into a map
+and re-encoded: member order and duplicate keys survive, so an earlier value that
+map decoding would drop is still scanned. Each object key and string value is
+scanned on its own; a value whose member name marks it sensitive (key, token,
+secret, password, credential, auth) is masked even when the value matches no
+pattern, and a sanitized key name that would collide with a different member is
+disambiguated (`<key>_<N>`). A leading UTF-8 BOM is stripped before the walk and
+restored on write, and a clean document comes back byte for byte.
+
+After the rewrite the serialized bytes are scanned once more, but only for
+whole-value secrets — registered runtime values and private-key blocks — because
+those are the only matches a leaf scan cannot see once a member value is masked.
+Every other pattern has already been applied to the decoded key or value, so a
+match on the serialized bytes would be a redaction placeholder plus JSON escape
+characters, not a secret (#5705).
+
+Some content cannot be redacted in place. A JSON document or JSONL record is
+replaced with a valid fail-closed marker instead — never with corrupted
+syntax — when a redaction would invalidate the JSON or a match spans record
+boundaries. Markers look like `{"error":"output removed because …"}` and are
+logged as findings in `security/findings.jsonl`. Because a replaced file loses
+everything the agent wrote into it and the run still exits 0, the reason a
+marker states is also emitted as a `::error::` workflow command whenever the job
+sets `GITHUB_ACTIONS=true`. GitHub Actions renders it as an error annotation.
+Forgejo Actions also sets `GITHUB_ACTIONS=true`, so its runner writes the same
+line, but Forgejo has no annotation view: the line appears in the step log and
+the exit status stays 0. On GitLab the line is not written at all.
+
+A file that cannot be read, sanitized or written does not stop the walk: every
+remaining file is still scanned and redacted, and the run fails closed afterwards
+with all failures joined. The unredacted file is replaced with the fail-closed
+marker so its bytes do not reach the uploaded artifact when the filesystem allows
+it; if the marker write and the fallback removal both fail, that failure is added
+to the joined error rather than left unreported.
+
 ## Agent rule layering
 
 When `fullsend run` executes an agent, Claude Code loads instructions from

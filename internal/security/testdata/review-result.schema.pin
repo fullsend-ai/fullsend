@@ -1,0 +1,10 @@
+# Pin for internal/security/testdata/review-result.schema.json.
+#
+# The vendored review-result schema is a test fixture copied from
+# fullsend-ai/agents. Re-vendor the schema and update this pin together whenever
+# the upstream schema changes. scripts/check-review-schema-pin.sh compares the
+# vendored copy against upstream at the commit below and reports drift, so the
+# jsonsanitize tests cannot silently validate against an outdated schema.
+repo=fullsend-ai/agents
+commit=cec09212b99fcd78bf7afc7637d8fe0b2007e109
+path=schemas/review-result.schema.json
