@@ -186,8 +186,8 @@ when it is present (empty for SHA-pinned or legacy entries).
 
 An enabled entry without `source:` is an *override-only* entry that tunes a
 built-in agent by name (or, in an overlay, a custom agent registered in the
-base layer). The keyed merge by `DerivedName()` carries the five settings
-field by field: for `runtime`, `model`, `effort` and `trigger` (a string)
+base layer). The keyed merge by `DerivedName()` combines the per-agent
+settings across layers. For `runtime`, `model`, `effort` and `trigger` (a string)
 the overlay's non-empty value wins and an empty or omitted value inherits the
 parent's. `subagents` uses
 per-key merge: overlay entries override or tombstone (`~`) individual

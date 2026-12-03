@@ -823,6 +823,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -839,6 +840,8 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	}{
 		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
 		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
+		{"base empty entities block", "agents:\n  - name: lint\n    entities: {}\n", nameOnly, true},
+		{"base null entities block", "agents:\n  - name: lint\n    entities: ~\n", nameOnly, true},
 		{"base source as a string", "agents:\n  - harness/lint.yaml\n", nameOnly, false},
 		{"base source in a map", "agents:\n  - source: https://example.com/harness/Lint.yaml#sha256=abc\n", nameOnly, false},
 		{"base turns the agent off", "agents:\n  - name: lint\n    enabled: false\n", nameOnly, false},
@@ -851,6 +854,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
