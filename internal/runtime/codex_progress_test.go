@@ -927,11 +927,35 @@ func TestParseCodexStream_ToolResultEdgeCases(t *testing.T) {
 		assert.False(t, results[0].IsError)
 	})
 
-	t.Run("an empty MCP structured_content is an empty result", func(t *testing.T) {
+	t.Run("an empty MCP structured_content still replaces the text", func(t *testing.T) {
 		t.Parallel()
-		_, results := parse(t, `{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"s","tool":"t","arguments":null,"result":{"content":[],"structured_content":{}},"error":null,"status":"completed"}}`)
+		// Codex sends the model any structured_content that is not null, {}
+		// and {"k":null} included, in place of the text blocks.
+		for _, tc := range []struct{ content, structured string }{
+			{`[]`, `{}`},
+			{`[{"type":"text","text":"real answer"}]`, `{}`},
+			{`[{"type":"text","text":"real answer"}]`, `[]`},
+			{`[{"type":"text","text":"real answer"}]`, `{"k":null}`},
+		} {
+			_, results := parse(t, `{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"s","tool":"t","arguments":null,"result":{"content":`+tc.content+`,"structured_content":`+tc.structured+`},"error":null,"status":"completed"}}`)
+			require.Len(t, results, 1, tc.structured)
+			assert.True(t, results[0].Partial, "the model saw %s, not the text", tc.structured)
+		}
+	})
+
+	t.Run("a null MCP structured_content leaves the text whole", func(t *testing.T) {
+		t.Parallel()
+		_, results := parse(t, `{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"s","tool":"t","arguments":null,"result":{"content":[{"type":"text","text":"real answer"}],"structured_content":null},"error":null,"status":"completed"}}`)
 		require.Len(t, results, 1)
-		assert.Empty(t, results[0].Result)
+		assert.Equal(t, "real answer", results[0].Result)
+		assert.False(t, results[0].Partial)
+	})
+
+	t.Run("an empty MCP structured_content repeated by the text leaves it whole", func(t *testing.T) {
+		t.Parallel()
+		_, results := parse(t, `{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"s","tool":"t","arguments":null,"result":{"content":[{"type":"text","text":"{}"}],"structured_content":{}},"error":null,"status":"completed"}}`)
+		require.Len(t, results, 1)
+		assert.Equal(t, "{}", results[0].Result)
 		assert.False(t, results[0].Partial)
 	})
 

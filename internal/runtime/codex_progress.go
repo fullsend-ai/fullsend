@@ -450,9 +450,11 @@ func codexCommandFailed(item codexCommandExecutionItem) bool {
 // never recorded, as piResultText drops a result it cannot read as text: as
 // JSON, an escape can hide a secret from the redactor, and as bare values, a
 // secret loses the field name the redactor recognises it by. Codex gives the
-// model that value, not the text, when it holds anything, so the result is
-// marked partial unless the text is the same value as JSON, the copy the MCP
-// spec asks a server to send beside it (see codexTextIsValue). A result, or a
+// model that value, not the text, whenever it is present and not null, even
+// {} (CallToolResult::as_function_call_output_payload in
+// codex-rs/protocol/src/models.rs, rust-v0.170.0), so the result is marked
+// partial unless the text is the same value as JSON, the copy the MCP spec
+// asks a server to send beside it (see codexTextIsValue). A result, or a
 // block, in a shape this parser does not know is skipped and the result
 // marked partial.
 func codexMcpResultText(item codexMcpToolCallItem) (text string, isError, partial bool) {
@@ -478,7 +480,7 @@ func codexMcpResultText(item codexMcpToolCallItem) (text string, isError, partia
 	}
 	text, skipped := piContentText(blocks)
 	partial = partial || skipped
-	if codexHasValue(result.StructuredContent) && !codexTextIsValue(text, result.StructuredContent) {
+	if codexRawArguments(result.StructuredContent) != "" && !codexTextIsValue(text, result.StructuredContent) {
 		partial = true
 	}
 	return text, isError, partial
