@@ -498,25 +498,14 @@ RUN case "$TARGETARCH" in \
     && rm /tmp/tirith.tar.gz
 
 # ---------------------------------------------------------------------------
-# Workaround for NVIDIA/OpenShell#886: the sandbox proxy does TLS
-# termination and re-signs traffic with its own CA at
-# /etc/openshell-tls/ca-bundle.pem, but does not auto-configure
-# git/curl/pip to trust it. Set the env vars at image level so
-# every tool picks up the proxy CA without per-agent env files.
-# Remove after upstream fixes CA propagation.
-#
-# The CA bundle path only exists at runtime (injected by OpenShell).
-# To avoid breaking curl/pip during builds of child images that inherit
-# these ENV vars, we create a symlink to the system CA bundle. At
-# runtime, OpenShell overwrites the file with the real proxy CA.
-RUN mkdir -p /etc/openshell-tls \
-    && ln -sf /etc/ssl/certs/ca-certificates.crt /etc/openshell-tls/ca-bundle.pem
-ENV GIT_SSL_CAINFO="/etc/openshell-tls/ca-bundle.pem" \
-    SSL_CERT_FILE="/etc/openshell-tls/ca-bundle.pem" \
-    REQUESTS_CA_BUNDLE="/etc/openshell-tls/ca-bundle.pem" \
-    CURL_CA_BUNDLE="/etc/openshell-tls/ca-bundle.pem" \
-    NODE_EXTRA_CA_CERTS="/etc/openshell-tls/ca-bundle.pem" \
-    HF_HUB_OFFLINE="1"
+# TLS trust for the OpenShell proxy CA is configured by OpenShell at
+# runtime (it sets SSL_CERT_FILE, GIT_SSL_CAINFO, etc. for the sandbox
+# process). Do not pin CA bundle paths here: the bundle location depends
+# on the runtime (e.g. rootless podman writes it under /run), so an
+# image-level path can point at a bundle without the proxy CA. Tools
+# that drop the inherited environment must be fixed in the tool.
+# See NVIDIA/OpenShell#886 and fullsend-ai/agents#2260.
+ENV HF_HUB_OFFLINE="1"
 
 # ---------------------------------------------------------------------------
 # acli — Atlassian CLI for Jira issue retrieval inside agent sandboxes.
