@@ -97,11 +97,11 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 	return s.scan(text, false)
 }
 
-// ScanWholeValueSecrets masks only the secrets whose match is the entire value:
+// scanWholeValueSecrets masks only the secrets whose match is the entire value:
 // registered runtime values and private-key blocks. It is meant for bytes a leaf
 // scan has already redacted, where a pattern match can be a redaction
 // placeholder plus JSON escape characters rather than a new secret (#5705).
-func (s *SecretRedactor) ScanWholeValueSecrets(text string) ScanResult {
+func (s *SecretRedactor) scanWholeValueSecrets(text string) ScanResult {
 	return s.scan(text, true)
 }
 
@@ -201,6 +201,17 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 			if start < 0 || end < 0 {
 				continue
 			}
+			// A double-quoted value that ends in a backslash is ambiguous: the
+			// bounded branch the pattern returns first reads the \" as a literal
+			// backslash before the closing quote, while the escape-reading branch
+			// reads it as an escaped quote inside the value. Prefer the reading
+			// that ends the string at a JSON value boundary, so a credential that
+			// carries an escaped quote stays masked whole (#10082).
+			if p.name == "json_field" {
+				if escapeStart, escapeEnd, ok := resolveJSONFieldDoubleQuote(current, loc[0], start, end); ok {
+					start, end = escapeStart, escapeEnd
+				}
+			}
 
 			secret := current[start:end]
 			if p.name == "json_field" && isExemptJSONField(current, loc[0], loc[1], secret) {
@@ -232,7 +243,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 			// so skipping every 7-byte capture that ends in "..." left a real
 			// password such as postgres://u:abcd...@host in the output. Callers
 			// that rescan bytes an earlier pass already redacted use
-			// ScanWholeValueSecrets, which runs no value pattern, so they never
+			// scanWholeValueSecrets, which runs no value pattern, so they never
 			// reach this loop; a full Scan over redacted text can therefore
 			// only be re-masking a placeholder into "***", never a secret into
 			// itself.
@@ -275,6 +286,52 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 // /root/ plus /-separated names of [a-z0-9_]) of 10 or more bytes qualify;
 // 8- and 9-byte paths such as /root/qa stay masked, as before #9944.
 var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
+
+// jsonFieldEscapeReadingRe is the json_field pattern restricted to the
+// escape-reading double-quoted value branch. scan runs it against the same
+// match start to compare the escape reading with the bounded reading the full
+// pattern returns first; see resolveJSONFieldDoubleQuote.
+var jsonFieldEscapeReadingRe = regexp.MustCompile(`(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*"((?:\\[\s\S]|[^"\\\r\n])*)"`)
+
+// jsonValueBoundaryRe matches the text that may follow a complete JSON string
+// value: a member or element separator, a closing bracket, or the end of the
+// line.
+var jsonValueBoundaryRe = regexp.MustCompile(`(?m)^[ \t]*(?:,|\}|\]|\r?$)`)
+
+// resolveJSONFieldDoubleQuote picks between the two readings of a
+// double-quoted json_field value that ends in a backslash. The pattern returns
+// the bounded reading first, because in raw text — a log line or a YAML flow
+// mapping — "api_key": "secret\", "password": "..." means the backslash is
+// literal and the value ends at that quote; taking the \" as an escape there
+// would run on to the next field's opening quote and swallow the separator.
+// The same bytes inside valid JSON mean the opposite: a \" can only be an
+// escaped quote, so a value such as {"password":"ab\",cd"} keeps going to the
+// later quote, and stopping at the first one would mask a fragment and leave
+// the rest of the credential in an invalid document (#10082).
+//
+// The two readings are told apart by where they end. An escape reading that
+// closes the string at a JSON value boundary (a separator, a bracket or the
+// line end) is a well-formed string, so it wins when it covers more than the
+// bounded reading. When it ends anywhere else — before the next field's key,
+// for example — it ran past the real end of the value and the bounded reading
+// stands. The returned span is the value to mask.
+func resolveJSONFieldDoubleQuote(text string, matchStart, valueStart, valueEnd int) (int, int, bool) {
+	if matchStart < 0 || matchStart >= len(text) {
+		return 0, 0, false
+	}
+	loc := jsonFieldEscapeReadingRe.FindStringSubmatchIndex(text[matchStart:])
+	if loc == nil || loc[0] != 0 || loc[2] < 0 {
+		return 0, 0, false
+	}
+	start, end := matchStart+loc[2], matchStart+loc[3]
+	if start != valueStart || end <= valueEnd {
+		return 0, 0, false
+	}
+	if !jsonValueBoundaryRe.MatchString(text[matchStart+loc[1]:]) {
+		return 0, 0, false
+	}
+	return start, end, true
+}
 
 // isExemptJSONKey reports whether a json_field match has the key "author",
 // in any case. "author" contains the trigger word "auth" but names a
@@ -405,20 +462,29 @@ func defaultStructuralPatterns() []secretPattern {
 		// with it the chance to mask the second field. Each quote style therefore
 		// has a bounded branch that keeps the backslash out of the captured value
 		// and matches only when the closing quote is followed by a field or line
-		// boundary. Those bounded branches come before the escape-reading ones
-		// because Go's regexp alternation is leftmost-first: for
-		// 'api_key': 'secret\', 'password': '...' and
+		// boundary. The boundary accepts an optional CR before the line end, so a
+		// CRLF line is treated like an LF one. Those bounded branches come before
+		// the escape-reading ones because Go's regexp alternation is leftmost-first:
+		// for 'api_key': 'secret\', 'password': '...' and
 		// "api_key": "secret\", "password": "..." the escape-reading branch would
-		// otherwise match first and eat the comma. The strict double-quoted branch
-		// stops at a raw newline, so a JSON value ending in \" cannot run on to the
-		// next line's quote and swallow the field there (#9944). A value folded
-		// across physical lines (a YAML or log string, not JSON) still needs to be
-		// matchable when its closing quote ends the field or the line: the last
-		// branch allows raw newlines but only at that boundary, so it cannot run on
-		// to a later field's quote. The single-quoted branch keeps a raw newline
-		// inside the value matchable, as it was before the escape handling was
-		// added. The minimum length is enforced in scan, not here.
-		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|$)|"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|$))`},
+		// otherwise match first and eat the comma. scan corrects that order for a
+		// double-quoted value whose closing \" continues a valid JSON string rather
+		// than ending the field (resolveJSONFieldDoubleQuote). The strict
+		// double-quoted branch stops at a raw newline, so a JSON value ending in \"
+		// cannot run on to the next line's quote and swallow the field there
+		// (#9944). A value folded across physical lines (a YAML or log string, not
+		// JSON) still needs to be matchable when its closing quote ends the field or
+		// the line: the sixth branch allows raw newlines but only at that boundary,
+		// so it cannot run on to a later field's quote. A value that ends in a
+		// literal backslash and is followed by neither a field nor a line end — a
+		// log line such as "password": "Abc123xyzQ\" (rotated) — is matched by the
+		// last-resort branch, which takes any trailing-backslash value so it can
+		// never fall through unmasked. That branch is last so it can only win when
+		// no bounded or escape-reading branch matches. The single-quoted branch
+		// keeps a raw newline inside the value matchable, as it was before the
+		// escape handling was added. The minimum length is enforced in scan, not
+		// here.
+		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|"([^"\r\n]*\\)")`},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},

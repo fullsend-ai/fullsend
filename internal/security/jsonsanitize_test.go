@@ -134,6 +134,54 @@ func TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersMasked(t *testing.T) {
 	assert.NotContains(t, string(out), "END RSA")
 }
 
+// TestSanitizeJSONDocument_EscapedMarkersSplitAcrossLeavesFailsClosed pins that
+// a private-key block whose markers are JSON-escaped and split across array
+// elements is still detected. No single leaf holds a complete block, so the leaf
+// walk reports nothing; the whole-value backstop has to scan the decoded form of
+// the document rather than the original escaped bytes, where the marker never
+// matches (#5705, #10082).
+func TestSanitizeJSONDocument_EscapedMarkersSplitAcrossLeavesFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const body = "MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez"
+	// Assembled in pieces so the markers are not a literal PEM header in the
+	// source: the leading dash of the BEGIN marker is JSON-escaped, which is the
+	// point of the test.
+	begin := `\u002d----BEGIN RSA` + ` PRIVATE KEY-----`
+	end := `-----END RSA` + ` PRIVATE KEY-----`
+	doc := []byte(`{"lines":["` + begin + `","` + body + `","` + end + `"]}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "an escaped block split across leaves must produce a finding")
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), body, "key material must not survive")
+	reason, removed := OutputRemoval(out)
+	assert.True(t, removed, "an unlocalizable block must fail closed: %s", out)
+	assert.Equal(t, "redaction would invalidate JSON", reason)
+}
+
+// TestSanitizeJSONLines_EscapedMarkersSplitAcrossLeavesFailsClosed is the JSONL
+// counterpart: the escaped markers live in one record, so that record is
+// replaced with a valid fail-closed marker and the neighbouring record survives.
+func TestSanitizeJSONLines_EscapedMarkersSplitAcrossLeavesFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const body = "MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez"
+	begin := `\u002d----BEGIN RSA` + ` PRIVATE KEY-----`
+	end := `-----END RSA` + ` PRIVATE KEY-----`
+	record := `{"lines":["` + begin + `","` + body + `","` + end + `"]}`
+	content := []byte(record + "\n" + `{"status":"ok"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), body, "key material must not survive")
+	assert.Contains(t, string(out), `{"status":"ok"}`, "a clean record must survive")
+	assert.Equal(t, []string{"redaction would invalidate JSON"}, OutputRecordRemovals(out))
+	for _, line := range bytes.Split(bytes.TrimSpace(out), []byte("\n")) {
+		assert.True(t, json.Valid(line), "every record must stay valid JSON: %s", line)
+	}
+}
+
 // TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed pins that a
 // runtime secret that only exists across JSON framing is still reported and
 // removed, and that the bytes written back are valid JSON (#5705).
