@@ -87,8 +87,8 @@ func (s *jiraProdGitHub) requests() []string {
 
 // jiraProdAgentsFiles returns the built-in harness and agent files of one
 // agents-repo commit, as the agents release ships them: triage and code
-// carry Jira command triggers, the rest carry none. model tells commits
-// apart.
+// carry a trigger on their Jira request label (ready-for-triage,
+// ready-to-code), the rest carry none. model tells commits apart.
 func jiraProdAgentsFiles(model string) map[string][]byte {
 	triggers := defaultJiraBuiltinTriggers()
 	files := map[string][]byte{}
@@ -106,11 +106,11 @@ func jiraProdAllowlist(s *jiraProdGitHub) string {
 	return "allowed_remote_resources:\n  - " + s.URL + "/fullsend-ai/agents/raw/\n"
 }
 
-// jiraProdRecords matches a Jira comment with command and returns the
-// dispatch records.
-func jiraProdRecords(t *testing.T, m *celMatcher, command string) []jirapoll.DispatchRecord {
+// jiraProdRecords matches a Jira event in which a person with write
+// access adds label, and returns the dispatch records.
+func jiraProdRecords(t *testing.T, m *celMatcher, label string) []jirapoll.DispatchRecord {
 	t.Helper()
-	records, err := m.Match(context.Background(), jiraCommandEvent(t, command))
+	records, err := m.Match(context.Background(), jiraLabelEvent(label))
 	require.NoError(t, err)
 	return records
 }
@@ -149,8 +149,9 @@ func TestNewCELMatcher_ProductionResolver(t *testing.T) {
 	}
 
 	// A dev build reads main. No agents: configuration and shorthand
-	// runtime overrides (no source) both dispatch /fs-triage and /fs-code
-	// from the built-in harnesses.
+	// runtime overrides (no source) both dispatch triage for
+	// ready-for-triage and code for ready-to-code from the built-in
+	// harnesses.
 	for name, agents := range map[string]string{
 		"no agents configuration": "",
 		"shorthand overrides without source": `agents:
@@ -173,15 +174,15 @@ func TestNewCELMatcher_ProductionResolver(t *testing.T) {
 				assert.Equal(t, "haiku", c.Harness.Model, "dev build reads the main commit")
 			}
 
-			triage := jiraProdRecords(t, m, "/fs-triage")
+			triage := jiraProdRecords(t, m, "ready-for-triage")
 			require.Len(t, triage, 1)
 			assert.Equal(t, "triage", triage[0].Agent)
 			assert.Equal(t, "triage", triage[0].Role)
-			code := jiraProdRecords(t, m, "/fs-code")
+			code := jiraProdRecords(t, m, "ready-to-code")
 			require.Len(t, code, 1)
 			assert.Equal(t, "code", code[0].Agent)
 			assert.Equal(t, "coder", code[0].Role)
-			assert.Empty(t, jiraProdRecords(t, m, "/fs-unknown"))
+			assert.Empty(t, jiraProdRecords(t, m, "bug"), "a label no trigger reads starts nothing")
 
 			paths := srv.requests()
 			require.NotEmpty(t, paths)
@@ -208,8 +209,8 @@ func TestNewCELMatcher_ProductionResolver(t *testing.T) {
 		for _, c := range m.Candidates {
 			assert.Equal(t, "opus", c.Harness.Model, "a release build reads the commit its tag points at")
 		}
-		assert.Len(t, jiraProdRecords(t, m, "/fs-triage"), 1)
-		assert.Len(t, jiraProdRecords(t, m, "/fs-code"), 1)
+		assert.Len(t, jiraProdRecords(t, m, "ready-for-triage"), 1)
+		assert.Len(t, jiraProdRecords(t, m, "ready-to-code"), 1)
 
 		paths := srv.requests()
 		assert.Equal(t, "/api/v3/repos/fullsend-ai/agents/git/ref/"+tagRef, paths[0])
@@ -222,18 +223,18 @@ func TestNewCELMatcher_ProductionResolver(t *testing.T) {
 		srv := newJiraProdGitHub(t, refs, files)
 		dir := t.TempDir()
 		writeMatcherConfig(t, dir, "version: \"1\"\n"+jiraProdAllowlist(srv)+"agents:\n  - name: code\n    source: harness/code.yaml\n")
-		customHarness := strings.Replace(jiraBuiltinTestHarness("code", jiraCommandTrigger("/fs-implement")), "model: opus", "model: sonnet", 1)
+		customHarness := strings.Replace(jiraBuiltinTestHarness("code", jiraLabelTrigger("ready-to-implement")), "model: opus", "model: sonnet", 1)
 		writeHarnessFile(t, dir, "harness/code.yaml", customHarness)
 
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"code", "triage"}, jiraCandidateNames(m))
 		assert.Equal(t, "sonnet", m.Candidates[0].Harness.Model)
-		assert.Empty(t, jiraProdRecords(t, m, "/fs-code"), "the built-in code trigger is replaced")
-		code := jiraProdRecords(t, m, "/fs-implement")
+		assert.Empty(t, jiraProdRecords(t, m, "ready-to-code"), "the built-in code trigger is replaced")
+		code := jiraProdRecords(t, m, "ready-to-implement")
 		require.Len(t, code, 1)
 		assert.Equal(t, "code", code[0].Agent)
-		assert.Len(t, jiraProdRecords(t, m, "/fs-triage"), 1)
+		assert.Len(t, jiraProdRecords(t, m, "ready-for-triage"), 1)
 		assert.NotContains(t, strings.Join(srv.requests(), "\n"), "contents/harness/code.yaml", "the built-in code harness is not fetched")
 	})
 
@@ -245,17 +246,17 @@ func TestNewCELMatcher_ProductionResolver(t *testing.T) {
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
 
-		event := jiraCommandEvent(t, "/fs-code")
+		event := jiraLabelEvent("ready-to-code")
 		event.Actor.Role = "read"
 		records, err := m.Match(context.Background(), event)
 		require.NoError(t, err)
 		assert.Empty(t, records, "an actor below the role threshold dispatches nothing")
 
-		event = jiraCommandEvent(t, "/fs-code")
-		event.Actor.Kind = "bot"
+		event = jiraLabelEvent("ready-to-code")
+		event.Transition.Label.Action = "removed"
 		records, err = m.Match(context.Background(), event)
 		require.NoError(t, err)
-		assert.Empty(t, records, "the built-in triggers match human actors only")
+		assert.Empty(t, records, "the built-in triggers match an added label only")
 	})
 
 	t.Run("allowed_remote_resources still restricts the fetch", func(t *testing.T) {
@@ -297,7 +298,7 @@ func TestNewCELMatcher_ProductionResolver(t *testing.T) {
 		names, suppressed := m.DispatchCandidates()
 		assert.Empty(t, names)
 		assert.True(t, suppressed)
-		assert.Empty(t, jiraProdRecords(t, m, "/fs-triage"))
+		assert.Empty(t, jiraProdRecords(t, m, "ready-for-triage"))
 		assert.Empty(t, srv.requests(), "the kill switch makes no GitHub request")
 	})
 }

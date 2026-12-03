@@ -2051,10 +2051,7 @@ func TestEncodeJiraEventPayload_OversizedCommandBodyFailsClosed(t *testing.T) {
 // roughly 6,550-character comment-only-fallback ceiling that carried
 // command bodies whole before the carried-whole fix — and one character
 // past the boundary is refused with dispatch.ErrTransportBudget, never
-// dispatched shortened. jira-integration.md documents this boundary
-// ("about 3,000 ASCII characters, fewer when escape-heavy"), so the
-// ballpark assertion below also fails when that doc drifts from the
-// code; the GitLab door has its own pin,
+// dispatched shortened. The GitLab door has its own pin,
 // TestBuildEventPayload_CommandBudgetBoundary.
 func TestEncodeJiraEventPayload_CommandBudgetBoundary(t *testing.T) {
 	commandBody := func(total int) *normevent.Event {
@@ -2086,7 +2083,7 @@ func TestEncodeJiraEventPayload_CommandBudgetBoundary(t *testing.T) {
 		t.Fatalf("binary search found no fitting command body")
 	}
 	if lo < 2800 || lo > 3400 {
-		t.Errorf("largest dispatchable /fs-* command body is %d ASCII characters, want the documented ~3,000 (2800-3400): update jira-integration.md with the real boundary", lo)
+		t.Errorf("largest dispatchable /fs-* command body is %d ASCII characters, want about 3,000 (2800-3400)", lo)
 	}
 	if _, err := encodeJiraEventPayload("jira_comment", commandBody(lo+1)); !errors.Is(err, dispatch.ErrTransportBudget) {
 		t.Fatalf("encodeJiraEventPayload(command body one character past the boundary) error = %v, want dispatch.ErrTransportBudget", err)

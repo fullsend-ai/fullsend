@@ -1144,11 +1144,11 @@ if [ "${JIRA_DISPATCH}" = "true" ]; then
     exit 1
   fi
   _FS_RUN_EVENT_ARGS=(--event-file "${JIRA_EVENT_FILE}")
-  # Hand the trigger comment to the pre-script the same way the GitHub
-  # code job does: COMMENT_BODY carries the canonical normalized comment
-  # body (see fullsend_payload_comment_body), so /fs-code --force reaches
-  # the Jira pre-script (#9187). Always assign it, so a label event runs
-  # with it empty rather than with an inherited pipeline variable. The
+  # COMMENT_BODY carries the payload's canonical normalized comment body
+  # (see fullsend_payload_comment_body), as in the GitHub code job. The
+  # Jira poller dispatches no comment, because a comment starts no agent
+  # on Jira (ADR 0096), so a Jira dispatch leaves it empty. Always assign
+  # it, so the job never runs with an inherited pipeline variable. The
   # body is untrusted text: never echo it.
   COMMENT_BODY=$(fullsend_payload_comment_body "${EVENT_PAYLOAD_B64:-}")
   export COMMENT_BODY

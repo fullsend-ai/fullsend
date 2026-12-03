@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -51,11 +52,12 @@ import (
 // result, the PR/MR (with the Jira key and URL), and the code-stage update to
 // Jira live in fullsend-ai/agents (agents#1843) and are not executed here.
 // The scenario checks the inputs they read (FULLSEND_WORK_ITEM_KEY and
-// FULLSEND_WORK_ITEM_URL, an empty ISSUE_NUMBER) and that comments posted by
-// the Jira account they write as do not dispatch agents again. The default
-// triage, review, and retro triggers are the pinned copies in testdata/; the
-// code trigger is the documented Jira setup trigger (jira-integration.md,
-// step 6), since the default code harness ships none.
+// FULLSEND_WORK_ITEM_URL, an empty ISSUE_NUMBER) and that comments and
+// labels added by the Jira account they write as do not dispatch agents
+// again. On Jira a person asks for an agent only by adding a label
+// (ADR 0096), so triage and code are requested with ready-for-triage and
+// ready-to-code. The default triage, review, and retro triggers are the
+// pinned copies in testdata/; the code trigger is lifecycleCodeTrigger.
 
 const (
 	lifecycleJiraBaseURL = "https://acme.atlassian.net"
@@ -68,19 +70,23 @@ const (
 	// jiramock account IDs: commenter-001 and changer-001 hold the Jira
 	// "Developers" role (actor.role write); bot-001 is the account /myself
 	// returns, i.e. the account fullsend writes to Jira as. newJiraLifecycle
-	// also puts bot-001 in a group-backed "Administrators" role so its
-	// comments pass authorization and only bot classification can stop them.
+	// also puts bot-001 in a group-backed "Administrators" role so the
+	// labels it adds pass authorization and only bot classification can
+	// stop them.
 	lifecycleDeveloper = "commenter-001"
 	lifecycleOutsider  = "outsider-001"
 	lifecycleJiraBot   = "bot-001"
 	// lifecycleJiraBotName is a plain service-account name that the
 	// poller's automation display-name pattern does not match, so only the
-	// /myself account match classifies its comments as bot.
+	// /myself account match classifies its comments and labels as bot.
 	lifecycleJiraBotName = "Fullsend Service"
 )
 
-// lifecycleCodeTrigger is the code trigger from the Jira setup guide: a
-// /fs-code comment or a ready-to-code label on a Jira work item.
+// lifecycleCodeTrigger keeps both arms of the default code trigger,
+// narrowed to Jira work items: a /fs-code comment from a human, or the
+// ready-to-code label being added. On Jira only the label arm can start
+// code: a comment starts no agent there (ADR 0096), and the scenario shows
+// that the /fs-code arm does not fire.
 const lifecycleCodeTrigger = `event.source.system == "jira"
 && event.entity.kind == "work_item"
 && ((event.transition.kind == "comment_added"
@@ -141,6 +147,24 @@ func (c countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return c.base.RoundTrip(r)
 }
 
+// labelAuthorClient is the Jira client with the author of chosen changelog
+// entries replaced: jiramock records every label change as changer-001,
+// and the scenario needs label changes by other accounts.
+type labelAuthorClient struct {
+	*jira.LiveClient
+	authors map[string]jira.User // changelog entry ID → author
+}
+
+func (c labelAuthorClient) ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error) {
+	entries, err := c.LiveClient.ListChangelog(ctx, issueIDOrKey)
+	for i, e := range entries {
+		if author, ok := c.authors[e.ID]; ok {
+			entries[i].Author = author
+		}
+	}
+	return entries, err
+}
+
 // lifecycleDispatch is one agent dispatch observed at the code-host
 // boundary, normalized across the GitHub and GitLab outputs.
 type lifecycleDispatch struct {
@@ -187,7 +211,7 @@ type jiraLifecycle struct {
 	repo      string
 	configDir string
 	state     *jiramock.State
-	client    *jira.LiveClient
+	client    labelAuthorClient
 	requests  *atomic.Int64
 	matcher   *celMatcher
 	pipelines *recordingPipelineDispatcher
@@ -197,6 +221,9 @@ type jiraLifecycle struct {
 	// safety margin, so each cycle's checkpoint covers it.
 	base time.Time
 	step int
+	// labelChanges counts the issue's changelog entries, which jiramock
+	// numbers from 1.
+	labelChanges int
 }
 
 func newJiraLifecycle(t *testing.T, host string) *jiraLifecycle {
@@ -221,7 +248,7 @@ func newJiraLifecycle(t *testing.T, host string) *jiraLifecycle {
 		host:      host,
 		configDir: configDir,
 		state:     state,
-		client:    client,
+		client:    labelAuthorClient{LiveClient: client, authors: map[string]jira.User{}},
 		requests:  requests,
 		matcher:   matcher,
 		pipelines: &recordingPipelineDispatcher{},
@@ -232,9 +259,9 @@ func newJiraLifecycle(t *testing.T, host string) *jiraLifecycle {
 	if host == jirapoll.TargetForgeGitLab {
 		l.repo = lifecycleGitLabRepo
 	}
-	// Give the bot account a write-or-higher project role. Without one its
-	// comments would be rejected as external, masking a regression in the
-	// poller's self-authored-comment (bot) classification.
+	// Give the bot account a write-or-higher project role. Without one the
+	// labels it adds would be rejected as external, masking a regression in
+	// the poller's self-authored-event (bot) classification.
 	state.SetRoleGroup("Administrators", "fullsend-bot-group")
 	state.SetUserGroups(lifecycleJiraBot, "fullsend-bot-group")
 	state.AddIssue(lifecycleIssueKey, []string{"bug"})
@@ -249,6 +276,21 @@ func (l *jiraLifecycle) at() time.Time {
 
 func (l *jiraLifecycle) comment(accountID, displayName, body string) {
 	l.state.AddCommentFromActorAt(lifecycleIssueKey, body, accountID, displayName, l.at())
+}
+
+// label records accountID adding label to the issue.
+func (l *jiraLifecycle) label(accountID, displayName, label string) {
+	l.state.AddLabelChangeAt(lifecycleIssueKey, label, l.at())
+	l.labelChanges++
+	l.client.authors[strconv.Itoa(l.labelChanges)] = jira.User{AccountID: accountID, DisplayName: displayName, AccountType: "atlassian", Active: true}
+}
+
+// unlabel removes label from the issue. jiramock has no helper that
+// records a removal, so it leaves no changelog entry; a real removal is a
+// label_changed event with action removed, which no trigger here matches.
+func (l *jiraLifecycle) unlabel(label string) {
+	labels := slices.DeleteFunc(slices.Clone(l.state.Labels(lifecycleIssueKey)), func(s string) bool { return s == label })
+	l.state.SetIssueLabels(lifecycleIssueKey, labels)
 }
 
 // options returns the jira-poll options the CLI builds for this host:
@@ -397,6 +439,8 @@ func (l *jiraLifecycle) postRunStatus(t *testing.T, sOpts statusOpts, runID stri
 // TestJiraWorkItemVerticalLifecycle drives a Jira work item through triage
 // and code dispatch on each code host, then the native PR/MR stages, and
 // checks the loop, authorization, retry, and identity guarantees of #8921.
+// Triage and code are requested with labels: a comment starts no agent on
+// Jira (ADR 0096).
 func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 	// run reads GITHUB_EVENT_PATH as a second dispatch-payload channel;
 	// clear it so a CI runner's own event cannot leak into the scenario.
@@ -406,34 +450,48 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 		t.Run(host, func(t *testing.T) {
 			l := newJiraLifecycle(t, host)
 
-			// 1. A human /fs-triage comment dispatches triage once. The
-			// issue's own "opened" event is also seen on this first poll,
-			// but its reporter holds no project role, so it dispatches
-			// nothing.
-			l.comment(lifecycleDeveloper, "Test Commenter", "/fs-triage check acceptance criteria")
+			// 1. A developer adds ready-for-triage: triage dispatches once.
+			// The issue's own "opened" event is also seen on this first
+			// poll, but its reporter holds no project role, so it
+			// dispatches nothing.
+			l.label(lifecycleDeveloper, "Test Commenter", "ready-for-triage")
 			triage := l.requireSingleDispatch(t, l.mustPoll(t), "triage")
-			require.NotNil(t, triage.event.Transition.Comment)
-			assert.Equal(t, "/fs-triage", triage.event.Transition.Comment.Command)
-			assert.Equal(t, "check acceptance criteria", triage.event.Transition.Comment.Instruction)
+			require.NotNil(t, triage.event.Transition.Label)
+			assert.Equal(t, "ready-for-triage", triage.event.Transition.Label.Name)
+			assert.Equal(t, "added", triage.event.Transition.Label.Action)
 			triageEnv, triageStatus := l.codeRunIdentity(t, triage)
 			assert.Equal(t, lifecycleIssueKey, triageEnv[envWorkItemKey])
 
-			// 2. Triage writes back to Jira (run status, plus a result
-			// comment quoting /fs-code) as the poller's account. In the
-			// same cycle, a user without a project role asks for /fs-code
-			// and a developer asks for /fs-review, which Jira issues cannot
-			// start. Nothing dispatches, and the triage comment from step 1
-			// is not replayed.
+			// 2. Triage writes back to Jira as the poller's account: run
+			// status, a result comment quoting /fs-code, and the
+			// ready-to-code label it adds when it promotes the issue.
+			// Nothing dispatches, and the label from step 1 is not
+			// replayed.
 			l.postRunStatus(t, triageStatus, "1001")
 			l.comment(lifecycleJiraBot, lifecycleJiraBotName, "/fs-code\nTriage result: ready to implement")
-			l.comment(lifecycleOutsider, "Outside User", "/fs-code please")
-			l.comment(lifecycleDeveloper, "Test Commenter", "/fs-review")
-			assert.Empty(t, l.mustPoll(t), "bot write-back, unauthorized, and non-Jira commands must not dispatch")
+			l.label(lifecycleJiraBot, lifecycleJiraBotName, "ready-to-code")
+			assert.Empty(t, l.mustPoll(t), "the poller account's write-back must not dispatch")
 
-			// 3. /fs-code from a developer dispatches code. On GitLab the
-			// first pipeline creation fails: the cycle fails, the issue's
-			// checkpoint stays put, and the next cycle retries it.
+			// 3. A comment starts no agent on Jira (ADR 0096): a
+			// developer's /fs-code and /fs-triage comments dispatch
+			// nothing, although the code and triage triggers each have an
+			// arm for them.
 			l.comment(lifecycleDeveloper, "Test Commenter", "/fs-code keep the change small")
+			l.comment(lifecycleDeveloper, "Test Commenter", "/fs-triage check acceptance criteria")
+			assert.Empty(t, l.mustPoll(t), "typed commands must not dispatch on Jira")
+
+			// 4. A user without a project role asks for code by removing
+			// ready-to-code and adding it back. Nothing dispatches.
+			l.unlabel("ready-to-code")
+			l.label(lifecycleOutsider, "Outside User", "ready-to-code")
+			assert.Empty(t, l.mustPoll(t), "a label added by a user without a project role must not dispatch")
+
+			// 5. A developer removes ready-to-code and adds it back: code
+			// dispatches. On GitLab the first pipeline creation fails: the
+			// cycle fails, the issue's checkpoint stays put, and the next
+			// cycle retries it.
+			l.unlabel("ready-to-code")
+			l.label(lifecycleDeveloper, "Test Commenter", "ready-to-code")
 			if host == jirapoll.TargetForgeGitLab {
 				l.pipelines.failStage, l.pipelines.failNext = "code", 1
 				failed, err := l.poll(t)
@@ -442,8 +500,9 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 				assert.Equal(t, 1, l.pipelines.rejected)
 			}
 			code := l.requireSingleDispatch(t, l.mustPoll(t), "code")
-			require.NotNil(t, code.event.Transition.Comment)
-			assert.Equal(t, "/fs-code", code.event.Transition.Comment.Command)
+			require.NotNil(t, code.event.Transition.Label)
+			assert.Equal(t, "ready-to-code", code.event.Transition.Label.Name)
+			assert.Equal(t, "added", code.event.Transition.Label.Action)
 
 			// The code run gets the Jira key and URL its post-script puts in
 			// the PR/MR body and writes the code-stage update to. No Jira ID
@@ -467,15 +526,17 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 					"the GitHub record keeps the Jira entity ID; run replaces it with the key's number")
 			}
 
-			// 4. A developer adds ready-to-code: code dispatches once more,
-			// and the /fs-code comment from step 3 is not dispatched again.
-			l.state.AddLabelChangeAt(lifecycleIssueKey, "ready-to-code", l.at())
-			label := l.requireSingleDispatch(t, l.mustPoll(t), "code")
-			require.NotNil(t, label.event.Transition.Label)
-			assert.Equal(t, "ready-to-code", label.event.Transition.Label.Name)
-			assert.Equal(t, "added", label.event.Transition.Label.Action)
+			// 6. Asking again is removing the label and adding it back:
+			// code dispatches once more, and the request from step 5 is
+			// not dispatched again.
+			l.unlabel("ready-to-code")
+			l.label(lifecycleDeveloper, "Test Commenter", "ready-to-code")
+			again := l.requireSingleDispatch(t, l.mustPoll(t), "code")
+			require.NotNil(t, again.event.Transition.Label)
+			assert.Equal(t, "ready-to-code", again.event.Transition.Label.Name)
+			assert.Equal(t, "added", again.event.Transition.Label.Action)
 
-			// 5. The PR/MR the code agent opened continues through review,
+			// 7. The PR/MR the code agent opened continues through review,
 			// fix, and retro on the code host, without any Jira API call.
 			jiraCalls := l.requests.Load()
 			if host == jirapoll.TargetForgeGitLab {

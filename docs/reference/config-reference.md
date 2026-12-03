@@ -795,23 +795,24 @@ GitLab authorization
 | `write.groups_from`, `write.accounts_from`, `triage.groups_from`, `triage.accounts_from` | The name of an environment variable that holds that list as comma-separated values, instead of the inline list |
 | `labels` | How a label-added event is authorized: `jira_editors` (default once the entry is present), `allowlist`, or `project_roles` |
 
-- **Slash commands and other non-label events:** when the entry sets a
+- **Comments:** on Jira, a person asks for an agent by adding a label, so a
+  comment starts no agent, even one that holds a typed command such as
+  `/fs-code` ([ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md)).
+- **Other non-label events:** when the entry sets a
   `write` or `triage` list (an empty list counts as set, so it denies
   everyone), the lists decide. An actor listed
   under `write` gets `write`. An actor listed only under `triage` gets
-  `triage`, which covers `/fs-triage` and custom agents whose
+  `triage`, which covers the built-in triage agent and custom agents whose
   harness sets `role: triage` or `role: review`. Anyone else is denied. The
-  Jira project roles are not consulted. When neither list is set, slash
-  commands use the Jira project role lookup instead. That lookup needs
-  Administer Projects. Other non-label events, such as an issue being opened
-  or edited, are then not authorized for any agent, unless the entry sets
-  `labels: project_roles`: with that value and no lists, every event
-  (labels, slash commands, opened, edited, closed, reopened, plain comments,
-  label removals) resolves through the project role lookup, exactly as with
-  no `jira` entry.
+  Jira project roles are not consulted. When neither list is set, these
+  events, such as an issue being opened or edited, are not authorized for
+  any agent, unless the entry sets `labels: project_roles`: with that value
+  and no lists, every event (labels, opened, edited, closed, reopened,
+  comments, label removals) resolves through the project role lookup,
+  exactly as with no `jira` entry. That lookup needs Administer Projects.
 - **Label-added events**: `jira_editors` authorizes anyone who could add the
   label, which needs Jira's Edit Issues permission. `allowlist` checks the
-  label author against the same lists as slash commands. `project_roles`
+  label author against the same `write` and `triage` lists. `project_roles`
   uses the Jira project role lookup.
 - Group entries are resolved with Jira's user-groups API, once per actor per
   poll cycle. That needs the poller account to hold the Browse users and

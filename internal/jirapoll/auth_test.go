@@ -511,16 +511,20 @@ func TestRunAuth_SelfAuthoredEventsFilteredWithLists(t *testing.T) {
 	}
 }
 
-func TestRunAuth_EntryWithoutListsNonCommandEventsSkipProjectRoles(t *testing.T) {
-	// With a jira entry that sets no lists, only slash commands consult the
-	// roster: an issue opened (first poll) and a plain comment are not
-	// resolved and do not pass a role threshold, and the admin-only roster
-	// is never loaded.
+func TestRunAuth_EntryWithoutListsSkipsProjectRoles(t *testing.T) {
+	// With a jira entry that sets no lists, no event consults the roster:
+	// an issue opened (first poll), a plain comment and a typed command
+	// are not resolved and do not pass a role threshold, and the
+	// admin-only roster is never loaded. A comment starts no agent on
+	// Jira (ADR 0096), so a typed command needs no role either.
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleErr = errAdminOnly
 	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{authTestComment("1", "commenter", "thanks!", now.Add(-10*time.Minute))}
+	mc.comments["PROJ-1"] = []jira.Comment{
+		authTestComment("1", "commenter", "thanks!", now.Add(-10*time.Minute)),
+		authTestComment("2", "typist", "/fs-code please", now.Add(-5*time.Minute)),
+	}
 
 	m := newGateMatcher(harnessdispatch.AuthOptions{})
 	p := authTestPoller(mc, m, Authorization{Configured: true})
@@ -530,7 +534,7 @@ func TestRunAuth_EntryWithoutListsNonCommandEventsSkipProjectRoles(t *testing.T)
 	if mc.roleActorsCalls != 0 {
 		t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
 	}
-	for _, actor := range []string{"reporter-id", "commenter"} {
+	for _, actor := range []string{"reporter-id", "commenter", "typist"} {
 		if got := m.roleOf(actor); got != "none" {
 			t.Errorf("actor.role for %s = %q, want none", actor, got)
 		}
@@ -642,7 +646,8 @@ func TestRoleSourceFor(t *testing.T) {
 		{"label jira_editors with lists", Authorization{Configured: true, Write: lists.Write, Labels: LabelsJiraEditors}, label, roleNotResolved},
 		{"label allowlist", Authorization{Configured: true, Labels: LabelsAllowlist}, label, roleFromLists},
 		{"label project_roles", Authorization{Configured: true, Write: lists.Write, Labels: LabelsProjectRoles}, label, roleFromProjectRoles},
-		{"comment without lists", Authorization{Configured: true, Labels: LabelsAllowlist}, comment, roleFromProjectRoles},
+		{"slash command without lists", entry, comment, roleNotResolved},
+		{"slash command without lists, labels allowlist", Authorization{Configured: true, Labels: LabelsAllowlist}, comment, roleNotResolved},
 		{"comment with lists", lists, comment, roleFromLists},
 		{"plain comment without lists", entry, plain, roleNotResolved},
 		{"opened without lists", entry, opened, roleNotResolved},

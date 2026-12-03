@@ -130,8 +130,8 @@ mapping source for each event is the provider's `write` and `triage` lists
 resolved role (`none`), per event type and the provider's `labels` rule. The
 rest of this paragraph describes the project role roster, the source used for
 every event when no `jira` entry exists (or when an entry sets
-`labels: project_roles` and no list) and for slash commands when any other
-entry sets no list.
+`labels: project_roles` and no list) and for label additions under
+`labels: project_roles`.
 The roster is the project's role membership for the
 configured `tracker.jira.project`, resolved once per poll cycle for event-backed
 dispatch. Entity-source CEL may reuse a completed

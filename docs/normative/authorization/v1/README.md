@@ -137,23 +137,23 @@ source for each event is chosen by the provider:
   [label exception](#label-application) instead. Under `allowlist` the role
   comes from the provider's lists, and under `project_roles` from the
   project role roster.
-- **Every other event**, slash commands included, takes its role from the
+- **Every other event** takes its role from the
   provider's `write` and `triage` lists when the provider sets either list
   (an empty list counts as set). The lists are then authoritative: the project role roster is not
   consulted. An actor named under `write` (by account ID, or by membership in
   a listed Jira group) is `write`. An actor named only under `triage` is
   `triage`. Anyone else is `none`. Group membership comes from
   `GET /rest/api/3/user/groups` and is read once per actor per poll cycle.
-- **Without lists**, and every event when no `jira` entry exists, the role
+- **Without lists**, under `labels: project_roles` or with no entry, the role
   comes from the project's role roster, resolved once per poll cycle for the
   configured `tracker.jira.project` and only when such an event is present. An
   actor is matched by Jira account ID. Role names are matched
   case-insensitively against the names above, and unrecognized role names
   fall through to `read`. Actors with no membership in the configured
   project, or whose issue belongs to a different project, are mapped to
-  `external` (fail-closed). When a `jira` entry exists but sets no lists, only
-  a slash-command comment uses the roster and any other event's role is not
-  resolved, except that an entry with `labels: project_roles` and no lists
+  `external` (fail-closed). When a `jira` entry exists but sets no lists, the
+  role of every event other than a label addition is not resolved, except
+  that an entry with `labels: project_roles` and no lists
   resolves every event through the roster, exactly as with no `jira` entry.
   That entry is the explicit way to keep the no-entry behavior.
 
@@ -163,6 +163,10 @@ requires Jira's Administer Projects permission; a failed read fails the
 poll cycle without advancing checkpoints. See the
 [Jira integration guide](../../../guides/user/jira-integration.md) for
 details on the name-based matching limitation.
+
+Whatever its role, a Jira comment starts no agent, even one that holds a typed
+command such as `/fs-triage`: on Jira a person asks for an agent by adding a
+label ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)).
 
 ### Bot identity fields
 

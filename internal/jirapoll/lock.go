@@ -254,7 +254,7 @@ func (p *Poller) loadLastCheck(ctx context.Context, issueKey string) (storedLast
 	//   - A value older than the backfill window is a rewind: left as-is
 	//     it bypasses the window (firstPoll is false for any non-zero
 	//     value) and replays the issue's entire history — re-dispatching
-	//     old privileged slash commands under their authors' roles. Floor
+	//     old label changes as the people who made them. Floor
 	//     it at now-window so a rewind can replay at most one window, the
 	//     same bound a genuine first poll already permits.
 	lc := storedLastCheck{value: t, stored: t, raw: ts}
