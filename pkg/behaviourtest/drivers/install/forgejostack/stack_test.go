@@ -33,6 +33,9 @@ type fakeEngine struct {
 	removed    []string
 	jobLabeled []string // extra labelled containers (job containers)
 
+	removedVolumes  []string
+	removeVolumeErr error
+
 	pullErr   error
 	createErr map[string]error // by role suffix
 	execFn    func(cmd []string) (ExecResult, error)
@@ -145,6 +148,13 @@ func (f *fakeEngine) RemoveContainer(_ context.Context, id string) error {
 		f.onRemove(id)
 	}
 	return f.removeErr
+}
+
+func (f *fakeEngine) RemoveVolume(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removedVolumes = append(f.removedVolumes, name)
+	return f.removeVolumeErr
 }
 
 func (f *fakeEngine) ListContainers(_ context.Context, key, value string) ([]string, error) {

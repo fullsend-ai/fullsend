@@ -5,6 +5,8 @@ node_modules/
 .wrangler
 .worktrees/
 .fullsend-cache/
+# make forgejo-local-*: local Forgejo stack state and generated credentials.
+.forgejo-local/
 __pycache__/
 *.pyc
 .venv/

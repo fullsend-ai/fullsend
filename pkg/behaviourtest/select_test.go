@@ -35,6 +35,7 @@ func TestInstallFactoryFor(t *testing.T) {
 		{"", install.NewRepoPoolCFMintPreviews},
 		{"github-emulator", install.NewRepoPoolGitHubEmulator},
 		{"forgejo-dev", install.NewForgejoDev},
+		{"forgejo-ext", install.NewForgejoExt},
 	} {
 		factory, err := installFactoryFor(tc.environment)
 		require.NoError(t, err, "environment %q", tc.environment)
@@ -57,7 +58,7 @@ func TestInstallFactoryFor(t *testing.T) {
 func TestInstallFactoryFor_UnknownEnvironmentFailsClosed(t *testing.T) {
 	t.Parallel()
 
-	for _, environment := range []string{"prod", "forgejo-ext", "forgejo"} {
+	for _, environment := range []string{"prod", "forgejo-prod", "forgejo"} {
 		factory, err := installFactoryFor(environment)
 		require.Error(t, err, "environment %q", environment)
 		assert.Nil(t, factory, "environment %q must not fall back to a GitHub factory", environment)
@@ -99,12 +100,26 @@ func TestPoolConfigFor(t *testing.T) {
 func TestPoolConfigFor_ForgejoDevNeverUsesGitHub(t *testing.T) {
 	t.Parallel()
 
-	pool := poolConfigFor("forgejo-dev", e2etest.EnvConfig{GCPProjectID: "proj"}, "/bin/fullsend", nil)
-	assert.Equal(t, install.PoolLayout{}, pool.Layout, "forgejo-dev must not carry the GitHub pool layout")
-	assert.Nil(t, pool.TokenFor, "forgejo-dev must not mint GitHub tokens")
-	assert.Nil(t, pool.NewClient, "forgejo-dev must not build GitHub clients")
-	assert.Equal(t, "proj", pool.GCPProjectID)
-	assert.Equal(t, "/bin/fullsend", pool.Binary)
+	for _, environment := range []string{"forgejo-dev", "forgejo-ext"} {
+		pool := poolConfigFor(environment, e2etest.EnvConfig{GCPProjectID: "proj"}, "/bin/fullsend", nil)
+		assert.Equal(t, install.PoolLayout{}, pool.Layout, "%s must not carry the GitHub pool layout", environment)
+		assert.Nil(t, pool.TokenFor, "%s must not mint GitHub tokens", environment)
+		assert.Nil(t, pool.NewClient, "%s must not build GitHub clients", environment)
+		assert.Equal(t, "proj", pool.GCPProjectID)
+		assert.Equal(t, "/bin/fullsend", pool.Binary)
+	}
+}
+
+func TestInstallFactoryFor_ForgejoExtRequiresInstance(t *testing.T) {
+	t.Setenv("BEHAVIOUR_FORGEJO_URL", "")
+	t.Setenv("BEHAVIOUR_FORGEJO_TOKEN", "")
+
+	factory, err := installFactoryFor("forgejo-ext")
+	require.NoError(t, err)
+	driver, err := factory(poolConfigFor("forgejo-ext", e2etest.EnvConfig{}, "", nil))
+	require.Error(t, err)
+	assert.Nil(t, driver)
+	assert.ErrorContains(t, err, "BEHAVIOUR_FORGEJO_URL and BEHAVIOUR_FORGEJO_TOKEN are required")
 }
 
 func TestOrgDriversFor(t *testing.T) {

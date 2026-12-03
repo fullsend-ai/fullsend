@@ -1142,8 +1142,8 @@ Scenarios that never lease a repo (for example the CLI mint status scenarios) st
 Runner env (defaults shown):
 
 ```
-BEHAVIOUR_SCM=github              # also: gitlab, forgejo (forgejo-dev only); default forgejo when ENVIRONMENT=forgejo-dev
-BEHAVIOUR_CI=githubactions        # also: gitlabci, forgejoactions (forgejo-dev only); default forgejoactions when ENVIRONMENT=forgejo-dev; future: tekton
+BEHAVIOUR_SCM=github              # also: gitlab, forgejo (forgejo-dev and forgejo-ext only); default forgejo in those environments
+BEHAVIOUR_CI=githubactions        # also: gitlabci, forgejoactions (forgejo-dev and forgejo-ext only); default forgejoactions in those environments; future: tekton
 BEHAVIOUR_INSTALL_MODE=per-repo
 BEHAVIOUR_APP_SET=fullsend-test # app identities for both mint deployment and github setup; must match the supplied role PEMs
 BEHAVIOUR_ARTIFACT_DIR=        # CI upload-artifact root for debug logs and run artifacts; temp dir when unset
@@ -1152,8 +1152,11 @@ BEHAVIOUR_TRACE_COLLECTOR=     # job-scoped OTel Collector: unset = on in GitHub
 BEHAVIOUR_OPENBAO=             # feature-scoped OpenBao for Vault scenarios: unset = on in GitHub Actions with Podman, else skipped; true = required; false = off
 BEHAVIOUR_CONFIG_PRESET=       # optional local path or HTTPS URL forwarded as github setup --config
 PLAYBACK_RUNTIME=              # unset: normal "dummy" runtime; "dummy-playback": install.PlaybackDriver's installation runtime
-ENVIRONMENT=dev               # mint/infra target: dev (default, local and PRs), stage (push to main), github-emulator (a GitHub emulator), or forgejo-dev (managed local Forgejo stack)
+ENVIRONMENT=dev               # mint/infra target: dev (default, local and PRs), stage (push to main), github-emulator (a GitHub emulator), forgejo-dev (managed local Forgejo stack), or forgejo-ext (external Forgejo instance)
 DOCKER_HOST=                  # forgejo-dev only: unix:// engine socket (then CONTAINER_HOST, then the Docker/Podman default sockets)
+BEHAVIOUR_FORGEJO_URL=        # forgejo-ext only (required): base URL of the external Forgejo instance
+BEHAVIOUR_FORGEJO_TOKEN=      # forgejo-ext only (required): API token for that instance
+BEHAVIOUR_FORGEJO_AGENTS_REF= # forgejo-ext only (optional): commit of the instance's fullsend-ai/agents; default the head of main
 E2E_GCP_PROJECT_ID=...        # inference project; install resolves (and if needed provisions) inference WIF once per pool repo name
 E2E_GCP_WIF_PROVIDER=...      # CI job GCP auth (not written to pool test-repo secrets)
 TEST_ACTOR_WRITE_PAT=...      # write-level human-like actor PAT (CI: same-named repo secret)
@@ -1161,7 +1164,7 @@ TEST_ACTOR_TRIAGE_PAT=...     # triage-level human-like actor PAT
 TEST_ACTOR_OUTSIDER_PAT=...   # outsider human-like actor PAT (no org write on base)
 ```
 
-`ENVIRONMENT` is `dev`, `stage`, `github-emulator`, or `forgejo-dev`. Local runs default to `dev` when unset. `github-emulator` runs the suite against a GitHub emulator instead of github.com (see [Running against a GitHub emulator](#running-against-a-github-emulator)). `forgejo-dev` selects the Forgejo SCM, CI, and install drivers. The install driver starts an isolated Forgejo 17.0.1 and Forgejo Runner 13.2.1 stack on the host's Docker or Podman engine for the run, waits until it is ready, and tears it down when the run ends (see [Managed forgejo-dev stack](behaviour-drivers.md#managed-forgejo-dev-stack)). The CI driver observes Forgejo Actions runs, but repository allocation and the SCM driver are still not-implemented stubs (see [Forgejo drivers](behaviour-drivers.md#forgejo-drivers)). The standard `behaviour` job sets it to match its GitHub Environment (`dev` in the merge queue and on an authorized `/ok-to-test <sha> live`, `stage` on push to `main`). The separate, non-required `forgejo-behaviour` job selects only `@forgejo` scenarios and always sets `ENVIRONMENT=forgejo-dev`; its GitHub Environment is `forgejo-stage` on push to `main` and `forgejo-dev` otherwise. Promotion to a required check is tracked in [#9656](https://github.com/fullsend-ai/fullsend/issues/9656).
+`ENVIRONMENT` is `dev`, `stage`, `github-emulator`, `forgejo-dev`, or `forgejo-ext`. Local runs default to `dev` when unset. `forgejo-ext` selects the same Forgejo drivers against an existing instance at `BEHAVIOUR_FORGEJO_URL`. The suite only connects to that instance as a client and never starts, stops, or resets it. `make forgejo-local-up`, `forgejo-local-down`, `forgejo-local-reset`, and `forgejo-local-behaviour-test` manage a persistent local instance for it (see [Local forgejo-ext stack](behaviour-drivers.md#local-forgejo-ext-stack)). `github-emulator` runs the suite against a GitHub emulator instead of github.com (see [Running against a GitHub emulator](#running-against-a-github-emulator)). `forgejo-dev` selects the Forgejo SCM, CI, and install drivers. The install driver starts an isolated Forgejo 17.0.1 and Forgejo Runner 13.2.1 stack on the host's Docker or Podman engine for the run, waits until it is ready, and tears it down when the run ends (see [Managed forgejo-dev stack](behaviour-drivers.md#managed-forgejo-dev-stack)). The CI driver observes Forgejo Actions runs, but repository allocation and the SCM driver are still not-implemented stubs (see [Forgejo drivers](behaviour-drivers.md#forgejo-drivers)). The standard `behaviour` job sets it to match its GitHub Environment (`dev` in the merge queue and on an authorized `/ok-to-test <sha> live`, `stage` on push to `main`). The separate, non-required `forgejo-behaviour` job selects only `@forgejo` scenarios and always sets `ENVIRONMENT=forgejo-dev`; its GitHub Environment is `forgejo-stage` on push to `main` and `forgejo-dev` otherwise. Promotion to a required check is tracked in [#9656](https://github.com/fullsend-ai/fullsend/issues/9656).
 
 When `BEHAVIOUR_CONFIG_PRESET` is set to a local path or HTTPS URL, install drivers forward it as `fullsend github setup --config <value>` and omit `--runtime dummy` so the preset's `runtime: dummy` is inherited rather than pinned in the overlay. Unset (the default) leaves install behaviour unchanged.
 
@@ -2143,6 +2146,18 @@ suiteRunner := godog.TestSuite{
 **`install.MintURLReporter` optional interface and `install.MintStatusTeamSlug`:** `MintURL() string` reports the suite's mint URL. The [CLI mint status scenarios](#cli-mint-status-scenarios) use it to get the mint address. It is a separate interface, not an `install.Driver` method, so external `install.Driver` implementations keep compiling. The mint status steps fail with a `deployment` error on a driver without it. `MintStatusTeamSlug` (`mint-status`) names the team the CF mint drivers pass as `--status-github-group <org>/mint-status`.
 
 **`install.AgentSourceEnvReporter` optional interface and `forgejostack` agent-source exports:** `AgentSourceEnv() map[string]string` returns the environment variables that point `fullsend` at the agent definitions the driver's environment hosts, so built-in agents resolve there instead of from `fullsend-ai/agents` on GitHub. `RunSuite` sets the reported variables in the runner process, so the CLI processes it starts inherit them. It is a separate interface, not an `install.Driver` method, so external `install.Driver` implementations keep compiling. The `forgejo-dev` driver implements it. New `forgejostack` exports: `AgentsOwner` and `AgentsRepo` (the seeded repository), `AgentFixtureFiles()`, `(*Stack).AgentsRef()`, `(*Stack).AgentSourceEnv()` and `AgentSourceEnvFor(baseURL, ref)`. They are non-breaking additions. A repository config that uses the source must also list the `<canonical URL>fullsend-ai/agents/raw/` prefix in `allowed_remote_resources`.
+
+**`forgejo-ext` environment and local Forgejo stack exports ([#9654](https://github.com/fullsend-ai/fullsend/issues/9654)):** These are non-breaking additions:
+
+- **`env` package:** `env.EnvironmentForgejoExt`, `env.IsForgejoEnvironment`, the `RunnerConfig.ForgejoURL` and `RunnerConfig.ForgejoToken` fields (from `env.ForgejoURLEnv` and `env.ForgejoTokenEnv`), and the environment-provided capabilities `env.CapabilityGitHub` and `env.CapabilityMint`. `RunnerConfig.HasCapability` reports both for every environment except `forgejo-dev` and `forgejo-ext`.
+- **`install` package:** `install.NewForgejoExt`, `install.ForgejoExtCapacity`, and `install.ForgejoAgentsRefEnv`.
+- **`forgejostack` package:**
+  - `Config.State` and `PersistentState` for a persistent stack, and `VolumeNames`.
+  - The optional `VolumeRemover` engine extension, which `SocketEngine` implements.
+  - `LocalUp`, `LocalDown`, and `LocalReset`, with `LocalConfig` and `LocalState`, and `LoadLocalState` and `SaveLocalState`.
+  - The `Local*` constants for the stack's name, port, state files, and fixtures.
+
+  See [Local forgejo-ext stack](behaviour-drivers.md#local-forgejo-ext-stack).
 
 **`world.World.CLIBinary`, `world.World.WriteToken` and `world.World.MintStatus` additions:** `RunSuite` sets `CLIBinary` to the CLI it builds and `WriteToken` to `TEST_ACTOR_WRITE_PAT`. `MintStatus` (type `world.MintStatus`) holds the CLI mint status scenario state. All three are non-breaking additions. A custom bootstrap must set `CLIBinary` and `WriteToken` to run the mint status scenarios.
 
