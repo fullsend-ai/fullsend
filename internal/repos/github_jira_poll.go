@@ -82,7 +82,7 @@ func checkGitHubJiraPollWorkflow(ctx context.Context, d convergeDiscovery, cfg C
 		return nil
 	}
 
-	pollWorkflow, err := refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, reusableJiraPollWorkflowPath, ref)
+	pollWorkflow, err := refResolver.getFileAtRef(ctx, reusableJiraPollWorkflowPath, ref)
 	if err != nil {
 		if forge.IsNotFound(err) {
 			return fmt.Errorf("%s/%s: %s %s does not include %s required by Jira polling; upgrade fullsend_ref to a ref that includes it (existing Jira credentials were left unchanged)",
@@ -101,7 +101,7 @@ func checkGitHubJiraPollWorkflow(ctx context.Context, d convergeDiscovery, cfg C
 	if err := requireJiraOAuthSecrets(resolved, source, ref, reusableJiraPollWorkflowPath, pollWorkflow); err != nil {
 		return err
 	}
-	dispatchWorkflow, err := refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, reusableDispatchWorkflowPath, ref)
+	dispatchWorkflow, err := refResolver.getFileAtRef(ctx, reusableDispatchWorkflowPath, ref)
 	if err != nil {
 		if forge.IsNotFound(err) {
 			return fmt.Errorf("%s/%s: %s %s does not include %s; upgrade fullsend_ref to a ref that supports Jira OAuth credentials (existing Jira credentials were left unchanged)",
