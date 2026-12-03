@@ -507,6 +507,15 @@ func TestCheckMintProbePermissions(t *testing.T) {
 	delete(optional.GrantedPermissions, "packages")
 	assert.NoError(t, checkMintProbePermissions(optional, "coder", "write"))
 
+	// review's contents:write may be granted as contents:read while
+	// installations catch up, but never above the requested level.
+	downgraded := mintedResult("review", "write", "h")
+	downgraded.GrantedPermissions["contents"] = "read"
+	assert.NoError(t, checkMintProbePermissions(downgraded, "review", "write"))
+	upgraded := mintedResult("review", "read", "h")
+	upgraded.GrantedPermissions["contents"] = "write"
+	assert.ErrorContains(t, checkMintProbePermissions(upgraded, "review", "read"), "contents is write, want read")
+
 	missing := mintedResult("coder", "write", "h")
 	delete(missing.GrantedPermissions, "contents")
 	assert.ErrorContains(t, checkMintProbePermissions(missing, "coder", "write"), "missing contents:write")
