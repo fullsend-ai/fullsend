@@ -26,7 +26,6 @@ type JiraClient interface {
 	ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error)
 	GetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) (json.RawMessage, error)
 	SetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string, value any) error
-	DeleteEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) error
 	GetMyself(ctx context.Context) (*jira.User, error)
 	// GetProjectRoleActors returns direct users and group assignments per
 	// role without enumerating group members (no pagination cap).

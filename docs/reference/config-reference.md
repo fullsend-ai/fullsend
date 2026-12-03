@@ -634,12 +634,16 @@ enabled that an enabled agent binds in its `entities.source` list, and passes
 the source's whole `projects` list to the search. Sources bound only to other
 slots are not polled. The selected sources must share one Jira connection
 and one query, and their projects are combined. Sources with different
-connections or queries fail as unsupported. The poller reuses the job's Jira
-credentials only for the connection translated from `tracker.jira`, so a
-selected source on an explicit Jira connection is refused. Because `tracker`
-cannot be combined with entity sources, keep using `tracker.jira` for
-polling until explicit Jira connections have their own credential binding.
-The translated source is named `jira`. Because the poller
+connections or queries fail as unsupported. The poller uses the job's default
+Jira credentials (`FULLSEND_JIRA_*`) only for the default connection,
+`connections.jira`, whether it is declared explicitly or translated from
+`tracker.jira`. A selected source on a Jira connection with any other name is
+refused. Before reading the credentials, the poller checks that the
+connection's `base_url` and `api_url` are https URLs without credentials. It
+then looks up the site's cloud ID through the site's public `tenant_info`
+endpoint, without credentials, and sends the credentials only to that
+tenant's path on the `api_url` gateway. If the lookup fails, no credential is
+sent. The translated source is named `jira`. Because the poller
 applies one merged scope and does not yet apply each agent's own
 `entities.source` binding, every enabled agent must bind the same
 `entities.source` list when explicit sources are selected. Agents whose lists
@@ -1267,7 +1271,7 @@ credentials, never both. Validation rejects Jira connections whose names map
 to the same secret names, such as `site-b` and `site_b`. A connection never
 falls back to another connection's secrets. `fullsend repos` does not yet
 provision connection-scoped sets, and the Jira poller supports only the
-connection translated from `tracker.jira`.
+default connection, `connections.jira`.
 
 ### `entity_sources`
 
@@ -1296,9 +1300,9 @@ rejected.
   binds the source in its primary `source` slot. For a Jira source it also
   decides whether `fullsend repos install` provisions the Jira poll resources
   and credentials, as `tracker.jira.poll.enabled` does for the legacy block.
-  Install rejects an enabled Jira source whose connection is explicit, because
-  the `jira-poll` driver supports only the connection translated from
-  `tracker.jira`.
+  Install rejects an enabled Jira source on any connection other than
+  `connections.jira`, because install provisions, and the `jira-poll` driver
+  uses, only the default Jira credentials.
 
 An unbound reserved entry for a provider other than the configuration
 origin's is an inert preset. Unsupported providers or kinds are reported as
