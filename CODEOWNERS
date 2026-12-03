@@ -1,4 +1,4 @@
-# Maintainers and Writers have approval access to all resources
+# Maintainers and writers have approval access to all resources
 # (wildcard). See LADDER.md for the roles.
 * @fullsend-ai/maintainers @fullsend-ai/fullsend-writers
 
@@ -11,7 +11,7 @@
 /experiments
 
 # Files reserved for maintainers. These set out the roles and the code
-# owners, so a Writer's approval does not count on them (LADDER.md,
+# owners, so a writer's approval does not count on them (LADDER.md,
 # "Files reserved for maintainers"). They come after the wildcard
 # because the last matching entry wins.
 # .gitmodules maps submodule fetch URLs, so URL swaps must keep

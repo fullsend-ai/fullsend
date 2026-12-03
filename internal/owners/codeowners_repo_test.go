@@ -251,13 +251,13 @@ func TestRepoCodeownersRetainsOwnerForGitmodules(t *testing.T) {
 // LADDER.md reserves for maintainers ("Files reserved for maintainers").
 // The CODEOWNERS wildcard also names @fullsend-ai/fullsend-writers, so
 // each reserved path needs its own later rule that resolves to exactly
-// @fullsend-ai/maintainers. Without that rule a Writer's approval would
+// @fullsend-ai/maintainers. Without that rule a writer's approval would
 // allow a change to the file.
 //
 // All three locations GitHub reads CODEOWNERS from are covered. GitHub
 // uses only the first file it finds (.github/, the root, then docs/),
 // so an unreserved location that is read before the current file would
-// let a Writer-approved pull request replace every rule here. This
+// let a writer-approved pull request replace every rule here. This
 // test file is on the list for the same reason: it is the guard.
 func TestRepoCodeownersReservesGovernanceFiles(t *testing.T) {
 	content, loc := repoCodeowners(t)

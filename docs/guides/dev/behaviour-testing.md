@@ -778,7 +778,7 @@ breaks the agents suite before it merges.
    time with **Re-run all jobs** on the pull request's
    `behaviour-github-emulator` run. Every shard, the playback job and the
    `behaviour-github-emulator (agents)` job must pass both times.
-3. A Writer or a maintainer opens or takes over the pull request that moves
+3. A writer or a maintainer opens or takes over the pull request that moves
    the pin, since it edits a workflow file, and links the two validation runs
    in it.
 

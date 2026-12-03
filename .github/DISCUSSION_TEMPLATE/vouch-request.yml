@@ -7,7 +7,7 @@ body:
         ## Vouch Request
 
         Fullsend uses a vouch system for first-time contributors. Fill out this
-        form to request approval. A Writer or a maintainer will review and
+        form to request approval. A writer or a maintainer will review and
         comment `/vouch` if approved.
 
         **Write in your own words.** Do not have an AI generate this request.

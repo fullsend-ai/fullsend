@@ -55,12 +55,12 @@ on the `vouched` branch.
 
 **How to request:** Open a
 [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request)
-discussion. A Writer or a maintainer will review and comment `/vouch`
+discussion. A writer or a maintainer will review and comment `/vouch`
 if approved. The `vouch-command` workflow then adds you to
 [`VOUCHED.td`](https://github.com/fullsend-ai/fullsend/blob/vouched/.github/VOUCHED.td)
 and closes the request discussion automatically.
 
-**Who approves:** Any single Writer or maintainer.
+**Who approves:** Any single writer or maintainer.
 
 ### Triage
 
@@ -117,7 +117,7 @@ assess the evidence and explain any additional experience needed.
 **What it means:** You have GitHub `write` collaborator access on the
 repository. You can do everything needed to land a change, including
 approving and merging other people's pull requests. This document calls
-people with the Write role Writers.
+people with the Write role writers.
 
 **What it unlocks:**
 
@@ -203,7 +203,7 @@ and the time commitment.
 - You have held the Write role for at least 2 months
 - **Review across the project.** You have given at least 12
   [substantive reviews](#substantive-reviews) since you became a
-  Writer, across at least 3 [subsystems](#subsystems), with at least 2
+  writer, across at least 3 [subsystems](#subsystems), with at least 2
   in each of those three. They include changes outside the area you
   know best.
 - **Sound approvals.** Your approvals show that you check whether a
@@ -300,7 +300,7 @@ for what driving a change means.
 
 GitHub blocks you from approving a pull request that you opened. It
 cannot tell who drove a pull request that an agent opened, so this rule
-is a project norm that Writers and maintainers follow.
+is a project norm that writers and maintainers follow.
 
 One exception: the `peribolos.yaml` pull requests in
 [fullsend-ai/org](https://github.com/fullsend-ai/org) that grant or
@@ -310,7 +310,7 @@ request issue or the removal issue, so the maintainer who commented
 
 ### Files reserved for maintainers
 
-A Writer's approval allows a merge on every file except a short list
+A writer's approval allows a merge on every file except a short list
 of files that set out the roles and the code owners. These need a
 maintainer's approval:
 
@@ -323,7 +323,7 @@ maintainer's approval:
   There, an admin's approval also allows a merge.
 
 Workflow files under `.github/` and the agent configuration under
-`.fullsend/` are not on the list, so a Writer's approval allows a merge
+`.fullsend/` are not on the list, so a writer's approval allows a merge
 on them. They change often, and reserving them would make routine work
 wait for a maintainer.
 
@@ -443,13 +443,13 @@ code and documentation, and follow feedback through to resolution.
 
 ## Requesting a role
 
-Maintainers decide every role request above Vouched. A Writer or a
+Maintainers decide every role request above Vouched. A writer or a
 maintainer can vouch. The table shows how you request
 each role and what an approval needs.
 
 | Role | Request | Maintainer approvals | A maintainer's objection | Minimum time open |
 |------|---------|----------------------|--------------------------|-------------------|
-| Vouched | [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request) discussion | 1, from a Writer or a maintainer | No formal objection step | None |
+| Vouched | [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request) discussion | 1, from a writer or a maintainer | No formal objection step | None |
 | Triage | [Triage Request](https://github.com/fullsend-ai/org/issues/new?template=triage-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 1 | No formal objection step | None |
 | Write | [Write Request](https://github.com/fullsend-ai/org/issues/new?template=write-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 2 | Blocks the request unless a majority of the maintainers approve | 48 hours |
 | Maintainer | [Maintainer Request](https://github.com/fullsend-ai/org/issues/new?template=maintainer-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 3 | Blocks the request until withdrawn | 48 hours |
@@ -546,7 +546,7 @@ maintainer whose own role is in question does not count.
   yourself, or ask a maintainer to open it and confirm in a comment.
   You keep the roles below the one you give up unless you ask to give
   those up too. For example, a maintainer who steps down stays a
-  Writer. If you are not yet on the team for the role below, the same
+  writer. If you are not yet on the team for the role below, the same
   pull request adds you to it. Giving up the Admin role changes none of
   your other roles.
 - **Inactivity.** Any maintainer may open the issue for someone with no
