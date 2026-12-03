@@ -5,8 +5,14 @@
 //
 // File writes are conditional on the SHA of the revision the caller read,
 // so a file replaced between the read and the write causes a conflict rather
-// than an overwrite. Operations Forgejo support does not yet cover are not
-// part of this adapter.
+// than an overwrite. It also reads Forgejo Actions runs, jobs, artifacts,
+// and logs (actions.go) for the behaviour-test CI driver, reads and
+// updates issues, issue comments, and labels (issues.go) for the triage
+// and polling flows, implements the branch, pull-request, review,
+// conversation-comment, and commit-status operations of the code, review,
+// and fix flows (pulls.go), and reads git commits, trees, and blobs by
+// object ID (git.go) for agent definitions pinned to a commit. Operations
+// Forgejo support does not yet cover are not part of this adapter.
 package forgejo
 
 import (
@@ -98,19 +104,76 @@ func (c *LiveClient) contentsURL(owner, repo, filePath string) string {
 // do sends an API request and decodes a JSON response into out when out
 // is non-nil. A 404 maps to forge.ErrNotFound.
 func (c *LiveClient) do(ctx context.Context, method, rawURL string, body, out any) error {
+	data, err := c.send(ctx, method, rawURL, body, "application/json", maxResponseBytes, false)
+	if err != nil {
+		return err
+	}
+	if out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("%s %s: decoding response: %w", method, redactedString(rawURL), err)
+		}
+	}
+	return nil
+}
+
+// raw sends a GET request and returns the response body, accepting
+// content type accept. A body larger than limit is an error rather than
+// a silently truncated result. A 404 maps to forge.ErrNotFound.
+func (c *LiveClient) raw(ctx context.Context, rawURL, accept string, limit int64) ([]byte, error) {
+	return c.send(ctx, http.MethodGet, rawURL, nil, accept, limit, true)
+}
+
+// redactedString redacts rawURL for an error message, or returns a
+// placeholder when it does not parse.
+func redactedString(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "(unparsable URL)"
+	}
+	return redactURL(u)
+}
+
+// rejectDotSegments returns an error when the path of u has a "." or ".."
+// segment, escaped or not. url.PathEscape leaves such a segment unchanged,
+// so an owner, repository, or branch name made of one would otherwise let a
+// proxy that normalizes dot segments send the request to another API route.
+// A segment is also checked after decoding, split on "/", so an encoded
+// slash ("..%2Fother") cannot hide a dot segment from a proxy that decodes
+// it before normalizing. No request is made for such a URL.
+func rejectDotSegments(u *url.URL) error {
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		if dec, err := url.PathUnescape(seg); err == nil {
+			seg = dec
+		}
+		for _, part := range strings.Split(seg, "/") {
+			if part == "." || part == ".." {
+				return fmt.Errorf("refusing request: URL path has a %q segment", part)
+			}
+		}
+	}
+	return nil
+}
+
+// send sends an API request and returns the response body, read up to
+// limit bytes. When strict is set, a body over limit is an error. A 404
+// maps to forge.ErrNotFound and any other non-2xx status to *APIError.
+func (c *LiveClient) send(ctx context.Context, method, rawURL string, body any, accept string, limit int64, strict bool) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("encoding request: %w", err)
+			return nil, fmt.Errorf("encoding request: %w", err)
 		}
 		reader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
 	if err != nil {
-		return fmt.Errorf("building request: %w", err)
+		return nil, fmt.Errorf("building request: %w", err)
 	}
-	req.Header.Set("Accept", "application/json")
+	if err := rejectDotSegments(req.URL); err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", accept)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -119,25 +182,27 @@ func (c *LiveClient) do(ctx context.Context, method, rawURL string, body, out an
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s %s: %w", method, redactURL(req.URL), err)
+		return nil, fmt.Errorf("%s %s: %w", method, redactURL(req.URL), err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	readLimit := limit
+	if strict {
+		readLimit = limit + 1
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 	if err != nil {
-		return fmt.Errorf("%s %s: reading response: %w", method, redactURL(req.URL), err)
+		return nil, fmt.Errorf("%s %s: reading response: %w", method, redactURL(req.URL), err)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("%s %s: %w", method, redactURL(req.URL), forge.ErrNotFound)
+		return nil, fmt.Errorf("%s %s: %w", method, redactURL(req.URL), forge.ErrNotFound)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return &APIError{Method: method, URL: redactURL(req.URL), StatusCode: resp.StatusCode, Message: apiMessage(data)}
+		return nil, &APIError{Method: method, URL: redactURL(req.URL), StatusCode: resp.StatusCode, Message: apiMessage(data)}
 	}
-	if out != nil && len(data) > 0 {
-		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("%s %s: decoding response: %w", method, redactURL(req.URL), err)
-		}
+	if strict && int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s %s: response exceeds %d bytes", method, redactURL(req.URL), limit)
 	}
-	return nil
+	return data, nil
 }
 
 // APIError is a non-2xx, non-404 Forgejo API response.
@@ -287,4 +352,122 @@ func (c *LiveClient) CurrentUser(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return out.Login, nil
+}
+
+// repoURL returns the API URL of owner/repo followed by suffix.
+func (c *LiveClient) repoURL(owner, repo, suffix string) string {
+	return c.baseURL.String() + "/api/v1/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + suffix
+}
+
+// GetFileAt returns the content of path at ref (a commit SHA, tag, or
+// branch), or an error wrapping forge.ErrNotFound when it does not exist
+// there.
+func (c *LiveClient) GetFileAt(ctx context.Context, owner, repo, filePath, ref string) (*File, error) {
+	var out contentsResponse
+	if err := c.do(ctx, http.MethodGet, c.contentsURL(owner, repo, filePath)+"?ref="+url.QueryEscape(ref), nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Type != "file" {
+		return nil, fmt.Errorf("%q in %q/%q at %q is a %q, not a file", filePath, owner, repo, ref, out.Type)
+	}
+	if out.Encoding != "base64" {
+		return nil, fmt.Errorf("%q in %q/%q: unsupported content encoding %q", filePath, owner, repo, out.Encoding)
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(out.Content, "\n", ""))
+	if err != nil {
+		return nil, fmt.Errorf("%q in %q/%q: decoding content: %w", filePath, owner, repo, err)
+	}
+	return &File{Content: data, SHA: out.SHA}, nil
+}
+
+// File change operations accepted by ChangeFiles.
+const (
+	FileCreate = "create"
+	FileUpdate = "update"
+	FileDelete = "delete"
+)
+
+// FileChange is one file operation of a ChangeFiles commit. SHA is the
+// revision the caller read and is required for update and delete.
+type FileChange struct {
+	Operation string
+	Path      string
+	Content   []byte
+	SHA       string
+}
+
+// ChangeFiles applies every change to the default branch in a single
+// commit and returns the commit SHA. Forgejo rejects the whole commit when
+// a created file already exists or an updated or deleted file no longer
+// matches its SHA, so nothing is partially written.
+func (c *LiveClient) ChangeFiles(ctx context.Context, owner, repo, message string, changes []FileChange) (string, error) {
+	if len(changes) == 0 {
+		return "", errors.New("no file changes to commit")
+	}
+	type fileOp struct {
+		Operation string `json:"operation"`
+		Path      string `json:"path"`
+		Content   string `json:"content,omitempty"`
+		SHA       string `json:"sha,omitempty"`
+	}
+	ops := make([]fileOp, 0, len(changes))
+	for _, ch := range changes {
+		switch ch.Operation {
+		case FileCreate, FileUpdate, FileDelete:
+		default:
+			return "", fmt.Errorf("unsupported file operation %q for %q", ch.Operation, ch.Path)
+		}
+		op := fileOp{Operation: ch.Operation, Path: ch.Path, SHA: ch.SHA}
+		if ch.Operation != FileDelete {
+			op.Content = base64.StdEncoding.EncodeToString(ch.Content)
+		}
+		ops = append(ops, op)
+	}
+	body := map[string]any{"message": message, "files": ops}
+	var out struct {
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	if err := c.do(ctx, http.MethodPost, c.repoURL(owner, repo, "/contents"), body, &out); err != nil {
+		return "", err
+	}
+	if out.Commit.SHA == "" {
+		return "", fmt.Errorf("changing files in %q/%q: response has no commit SHA", owner, repo)
+	}
+	return out.Commit.SHA, nil
+}
+
+// tagResponse is the subset of Forgejo's Tag the client reads.
+type tagResponse struct {
+	Commit struct {
+		SHA string `json:"sha"`
+	} `json:"commit"`
+}
+
+// GetTag returns the commit SHA tag points at, or an error wrapping
+// forge.ErrNotFound when the tag does not exist.
+func (c *LiveClient) GetTag(ctx context.Context, owner, repo, tag string) (string, error) {
+	var out tagResponse
+	if err := c.do(ctx, http.MethodGet, c.repoURL(owner, repo, "/tags/"+url.PathEscape(tag)), nil, &out); err != nil {
+		return "", err
+	}
+	if out.Commit.SHA == "" {
+		return "", fmt.Errorf("tag %q in %q/%q has no commit SHA", tag, owner, repo)
+	}
+	return out.Commit.SHA, nil
+}
+
+// CreateTag creates an annotated tag at target (a commit SHA or branch)
+// and returns the commit SHA it points at. It fails when the tag exists.
+func (c *LiveClient) CreateTag(ctx context.Context, owner, repo, tag, target, message string) (string, error) {
+	body := map[string]string{"tag_name": tag, "target": target, "message": message}
+	var out tagResponse
+	if err := c.do(ctx, http.MethodPost, c.repoURL(owner, repo, "/tags"), body, &out); err != nil {
+		return "", err
+	}
+	if out.Commit.SHA == "" {
+		return "", fmt.Errorf("created tag %q in %q/%q has no commit SHA", tag, owner, repo)
+	}
+	return out.Commit.SHA, nil
 }

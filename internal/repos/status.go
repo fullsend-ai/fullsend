@@ -294,8 +294,10 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 				}
 				return
 			}
-			cfg.ForgeConfig = fc
-			status := checkRepoStatus(ctx, cfg, dcfg, refResolver, store)
+			cfg.ForgeConfig = fc.ForUpstreamRepo(cfg.Forge, cfg.FullsendRepo)
+			// Resolve refs against, and fetch templates from, the
+			// repository's configured github.fullsend_repo, as install does.
+			status := checkRepoStatus(ctx, cfg, dcfg, refResolver.ForRepo(cfg.FullsendRepo), store)
 			results[idx] = status
 		}(i, rr)
 	}
@@ -346,7 +348,7 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 	// effective fullsend_ref, as install renders it (#9292).
 	// The installed overlay is read here only for a pinned ref; a read
 	// error is reported by checkManagedConfigDrift.
-	if cfg.ConfigManaged && pinnedFullsendRef(cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag) {
+	if cfg.ConfigManaged && pinnedFullsendRef(cfg.FullsendRepo, cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag) {
 		existing, _, _ := readManagedConfigOverlayFile(ctx, cfg)
 		cfg.ConfigSchema = selectManagedConfigSchema(ctx, cfg, existing, dcfg.UpstreamRef, dcfg.UpstreamTag, resolver)
 	}
@@ -400,6 +402,20 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		status.Error = fmt.Sprintf("probing components for %s/%s: %v", owner, repo, probeErr)
 		return status
 	}
+	// jiraAuthorizationEnvError is the configuration error install would fail
+	// on: the release the repository's jobs run cannot load a config that uses
+	// groups_from or accounts_from.
+	jiraAuthorizationEnvError := func() error {
+		if !presetLoaded {
+			return nil
+		}
+		jira, err := effectiveJiraPollState(cfg, cfg.ProposedBase)
+		if err != nil {
+			return nil
+		}
+		d := convergeDiscovery{resolved: cfg, components: components, jira: jira}
+		return checkJiraAuthorizationEnvSupport(ctx, d, ConvergeConfig{UpstreamRef: dcfg.UpstreamRef, UpstreamTag: dcfg.UpstreamTag}, resolver)
+	}
 	if !anyComponentPresent(components) {
 		// Leftover credentials of an unselected method are drift even
 		// when none of the selected method's components exist.
@@ -415,6 +431,12 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		cfg.FreshInstall = true
 		checkPresetDrift(ctx, cfg, store, &status)
 		if status.Error != "" {
+			return status
+		}
+		// Before the drift check, which would report the config as
+		// compatible with the pinned ref's schema.
+		if err := jiraAuthorizationEnvError(); err != nil {
+			status.Error = err.Error()
 			return status
 		}
 		checkManagedConfigDrift(ctx, cfg, &status)
@@ -461,6 +483,11 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		})
 	}
 
+	if err := jiraAuthorizationEnvError(); err != nil {
+		status.Error = err.Error()
+		return status
+	}
+
 	// Report the configuration error install would fail on: nothing will
 	// refresh a live agent job script that ignores the service account.
 	if workflowPresent && presetLoaded {
@@ -489,7 +516,7 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		switch {
 		case resolver != nil:
 			expectedSHA = resolver.Resolve(ctx, cfg.FullsendRef)
-		case dcfg.UpstreamRef != "" && (cfg.FullsendRef == dcfg.UpstreamTag || cfg.FullsendRef == dcfg.UpstreamRef):
+		case dcfg.UpstreamRef != "" && matchesRunningRelease(cfg.FullsendRepo, cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag):
 			// Release-default match: the manifest ref is the running
 			// release's own tag (written back by install without a
 			// GitHub client — see ExpectedScaffoldContent's release-

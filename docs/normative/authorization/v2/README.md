@@ -532,8 +532,11 @@ role and review state are accepted.
 The GitHub bash dispatcher checks that the event sender has write access
 before routing a closed pull request to retro. On `pull_request`, only a
 same-repository pull request (head repository id equals the base repository
-id) is routed; a fork pull request close does not dispatch retro, and a
-write-authorized user can run `/fs-retro`. The CEL route applies the
+id) is routed; a fork pull request close reaches retro through the fork
+pull request stub's `workflow_run`, where the closer (`merged_by`, else the
+latest `closed` issue event actor, for a close at most five minutes before
+the stub run) must have write access, and a write-authorized user can run
+`/fs-retro`. The CEL route applies the
 same fixed write floor before applying the selected harness's role-derived
 threshold; a `retro` role requires `write` by default. Merge-queue merges use
 the same rule: the event sender must have write-level repository permission.
@@ -715,7 +718,25 @@ authorized fact that could affect the result; otherwise fullsend expands the
 query or leaves the dependent result unknown. A provider aggregate may replace
 individual reads only if it preserves the actor-filtered meaning under the
 eligible CEL verdicts for the current check and proves the coverage needed for
-that result. Unanalyzable dynamic access requires a conservative broader plan
+that result. The forge-native approval gate
+(`entity.change_proposal.approval.gate` in
+[Normalized entity v1](../../normalized-entity/v1/README.md#reviewers-and-current-approvals))
+is not such an aggregate: it is the forge's evaluation of its configured
+review policy for the current proposal revision, and the forge decides which
+reviews count. A reviewer whose review the forge accepts under that policy
+can change the gate; that is the policy the repository configured. Fullsend
+keeps a known gate in each harness's authorized CEL view without
+recomputing it from admitted actors, provided the gate and its policy
+evidence are bound to the current proposal revision. The gate is not a
+fullsend trust verdict, does not satisfy `human_min_role`, and does not mean
+overall mergeability. A harness that needs a fullsend role condition MUST
+express it separately over admitted `current_approvals` or `reviewers`,
+subject to their coverage; their actor admission is unchanged. A harness
+written when the gate was always unknown, or that assumed it reflected only
+admitted actors, can now see `satisfied` or `unsatisfied`, and MUST add such
+an explicit `current_approvals` or `reviewers` condition if it depends on
+either property.
+Unanalyzable dynamic access requires a conservative broader plan
 or a fail-closed unresolved outcome.
 Cached fields or history may satisfy a planned read only after their source
 revision and query coverage are validated for the current check. Accepted

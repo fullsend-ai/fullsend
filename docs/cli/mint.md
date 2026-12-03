@@ -300,7 +300,7 @@ Like `mint enroll`, `mint unenroll` accepts only `owner/repo` targets. Bare-org 
 
 ## `mint workflow-host`
 
-Manages the `WORKFLOW_HOST_REPOS` allow-list that controls which repositories may host workflows calling the mint. The check applies to every admitted caller; the upstream `fullsend-ai/fullsend` is always accepted, and there is no implicit `{org}/.fullsend` host.
+Manages the `WORKFLOW_HOST_REPOS` allow-list that controls which repositories may host workflows calling the mint. The check applies to every admitted caller; the upstream `fullsend-ai/fullsend` is always accepted, and there is no implicit `{org}/.fullsend` host. A fork or mirror selected with `github.fullsend_repo` in `repos.yaml` is not added automatically: add it here if its workflows request mint-issued credentials (see [Reusable workflow source](../guides/getting-started/repo-management.md#reusable-workflow-source)).
 
 ### `mint workflow-host add`
 

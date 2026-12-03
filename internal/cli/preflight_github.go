@@ -78,12 +78,14 @@ type preflightGitHubResult struct {
 // check cannot run (no GH_TOKEN or no gh binary). Callers should treat a
 // non-nil error as fatal — the agent will waste its entire timeout retrying
 // doomed API calls. See #2143, #6855.
-func checkSandboxGitHubConnectivity(sandboxName string, printer *ui.Printer) (*preflightGitHubResult, error) {
+// hooksEnabled is whether the run has sandbox hooks on; it decides how the
+// probe's .env read treats a sandbox user that owns / (EnvDataLoad).
+func checkSandboxGitHubConnectivity(sandboxName string, hooksEnabled bool, printer *ui.Printer) (*preflightGitHubResult, error) {
 	// .env is read as data, as the launch reads it (EnvDataLoad, #8574), so
 	// no .env or .env.d line runs as shell in the probe. The loader's
 	// warnings (file and line number) are discarded: they would otherwise
 	// land in the output diagnosePreflightGitHubFailure matches for 401/404.
-	envLoad := "{ " + agentruntime.EnvDataLoad(sandbox.SandboxWorkspace+"/.env") + "; } 2>/dev/null"
+	envLoad := "{ " + agentruntime.EnvDataLoad(sandbox.SandboxWorkspace+"/.env", hooksEnabled) + "; } 2>/dev/null"
 	// gh is looked up and run with the trusted PATH recorded before .env, so
 	// a PATH that .env sets cannot choose it.
 	trustedPath := `PATH="$` + agentruntime.EnvDataTrustedPathVar + `"`

@@ -143,6 +143,14 @@ forgejo:
   `owner/repo` selects a Forgejo repository only when it is declared on
   exactly one instance and no `github`/`gitlab` declaration also matches;
   otherwise the command fails and lists the qualified choices.
+- **Workflow host.** Fullsend's Forgejo workflows come from the same
+  instance. Mark one repository per instance with `workflow_host: true`:
+  `repos install` publishes the versioned workflow bundle there, and the
+  other repositories on that instance pin their shim to the bundle's
+  tagged commit. A repository with `vendor: true` carries its own copy
+  and needs no host. Without either, install fails before any write and
+  names the instance. `repos uninstall` refuses to remove the host while
+  consumers declared in `repos.yaml` still depend on it.
 - **Uninstall confirmation.** A selection that spans several repositories
   is confirmed once, as a whole, before anything is torn down.
 - **Compatibility.** `forgejo` is a new key in `repos.yaml`, and the
@@ -166,6 +174,64 @@ convergence preserve an existing custom `FULLSEND_APP_SET`
 rather than reverting it to the built-in default, and repair the variable
 when it has drifted (when `app_set` is declared) or is missing (older
 installs). The implementation does not weaken exact bot-identity matching.
+
+#### Reusable workflow source
+
+`github.fullsend_repo` names the GitHub repository (`owner/repo`) that
+hosts the reusable workflows a non-vendored GitHub repository calls. Use
+it to run from a fork or mirror of Fullsend that you maintain. It defaults
+to `fullsend-ai/fullsend`, so manifests that do not set it keep their
+current behavior. Like `fullsend_ref`, set it in the `github` section and
+override it on an entry. On an entry, `none` resets it to
+`fullsend-ai/fullsend`:
+
+```yaml
+github:
+  fullsend_repo: myorg/fullsend-fork
+  fullsend_ref: v2.5.0
+  repos:
+    - name: acme/api            # myorg/fullsend-fork@v2.5.0
+    - name: acme/canary
+      fullsend_repo: myorg/fullsend-canary
+    - name: acme/upstream
+      fullsend_repo: none       # fullsend-ai/fullsend@v2.5.0
+```
+
+```bash
+fullsend repos set github.fullsend_repo myorg/fullsend-fork
+```
+
+- **Callers.** `repos install` writes every Fullsend-managed caller with
+  `<fullsend_repo>/.github/workflows/<name>@<ref>`. Managed callers are the
+  dispatch shim (`.github/workflows/fullsend.yaml`), the `prioritize.yml`
+  thin caller and the Jira poll caller. A vendored repository
+  (`vendor: true`) calls its local copies and ignores `fullsend_repo`.
+- **Ref.** `fullsend_ref` is resolved against `fullsend_repo`: a
+  semver tag pins to that tag's commit in the configured repository. When
+  `fullsend_ref` pins a release other than the running CLI's, install
+  and status read the scaffold templates from `fullsend_repo` at that
+  ref. The ref must exist in the configured repository. Without
+  `fullsend_ref`, callers pin the running CLI's release commit, which a
+  fork must also contain.
+- **Install, upgrade and status.** Status reads the installed callers'
+  ref whether they name `fullsend-ai/fullsend` or `fullsend_repo`. A
+  caller that names a different repository from `fullsend_repo` is
+  reported as content drift. `repos install` rewrites it, so setting,
+  changing or removing `fullsend_repo` moves existing callers on the next
+  install instead of leaving or resetting them.
+- **Validation.** The value must be a GitHub `owner/repo`. Owners may use
+  letters, digits and hyphens; repository names may also use dots and
+  underscores. `fullsend_repo` is GitHub-only: setting it under `gitlab`
+  or on a GitLab entry is a validation error.
+- **Mint credentials.** The token mint always accepts token requests from
+  workflows hosted in `fullsend-ai/fullsend`. Workflows hosted anywhere
+  else must be in the mint's workflow-host allow-list
+  (`WORKFLOW_HOST_REPOS`), which is managed separately from `repos.yaml`.
+  When the workflows in a custom `fullsend_repo` request mint-issued
+  credentials, add that repository to the allow-list before installing,
+  for example with
+  `fullsend mint workflow-host add myorg/fullsend-fork --project <GCP_PROJECT>`.
+  See [`mint workflow-host`](../../cli/mint.md#mint-workflow-host).
 
 For GitLab repos, set the `GITLAB_TOKEN` environment variable or pass
 `--gitlab-token` to `fullsend repos` subcommands. Manifest-driven commands
@@ -210,7 +276,8 @@ The `none` sentinel works for string fields (`fullsend_ref`,
 inside `config`, such as `allowed_remote_resources`, follow their own merge
 rules instead; see [Managed configuration](#managed-configuration). For `app_set`, `none` resets the effective
 value to the built-in default `fullsend-ai` rather than disabling the
-field (an app set is always required to resolve App slugs).
+field (an app set is always required to resolve App slugs). Likewise, an
+entry's `fullsend_repo: none` resets it to `fullsend-ai/fullsend`.
 
 ### Inference authentication
 
@@ -273,6 +340,17 @@ variables, or `inference.openai` in its layered `.fullsend/config.yaml`
 `repos install` fails before any write when the identifiers are missing
 or partial. GCP secrets are optional and kept for Vertex sub-agents.
 GitLab repos cannot select `openai-wif`.
+
+A repo that needs credentials from more than one method lists them, for
+example `auth: [openai-api-key, vertex-wif]` for an OpenAI API key
+parent with Vertex sub-agents. Install provisions and keeps the
+credentials of every listed method, and deletes only the fullsend-managed
+secrets that no listed method uses. With `repos set`, pass the list as a
+comma-separated value (`openai-api-key,vertex-wif`); fullsend writes a mix
+in that form. The order is ignored. A mix needs a fullsend CLI at or above
+the release that ships mixed selections, because older CLIs reject such a
+manifest. See
+[fullsend repos § Inference credentials](../../cli/repos.md#inference-credentials).
 
 Set the selection with `repos set` at the level you want:
 `defaults.inference.auth`, `github.inference.auth`,
@@ -359,7 +437,9 @@ installed base) with the proposed one (proposed overlay over the declared
 preset). If the replacement would implicitly relax a restriction the
 overlay does not declare — `kill_switch`, `roles`,
 `allowed_remote_resources`, agent suppressions,
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`, `connections.<name>.allowed_targets`,
+`connections` (reported when the managed configuration's connections and
+entity sources do not resolve), `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, or
 `progress.by_source.<source>` — that repository fails before any write and
@@ -858,8 +938,8 @@ Edits to the glob entry apply only to repositories that have no entry of their
 own.
 
 Per-repo settings live on the entry, never in install flags:
-`fullsend_ref`, `mint_url`, `app_set`, `inference.auth`, `vendor`,
-`signoff`, `config_base`, and every per-repo config field under `config`
+`fullsend_ref`, `fullsend_repo`, `mint_url`, `app_set`, `inference.auth`,
+`vendor`, `signoff`, `config_base`, and every per-repo config field under `config`
 (for example `config.roles`, `config.runtime`, or
 `config.inference.region`). For example:
 
@@ -982,12 +1062,11 @@ the same `pull_request` shim, with the effects below. After the upgrade:
 - **Same-repo PRs** are reviewed automatically, as before, except while the
   PR has a merge conflict: GitHub does not run `pull_request` workflows until
   the conflict is resolved. Comment `/fs-review` or `/fs-retro` meanwhile.
-- **Fork PRs** are not reviewed or retro'd automatically, whoever the author
-  is: an org member or maintainer working from a fork loses the automatic
-  review they got before. Someone with triage or higher access (or an OWNERS
-  approver or reviewer, when the `owners_file` provider is on) comments
-  `/fs-review` on the PR to start a review. Contributors who want automatic
-  review push their branch to the repository instead of a fork.
+- **Fork PRs** (GitHub) are reviewed and retro'd automatically again from
+  the release that adds `.github/workflows/fullsend-fork-pr.yaml`; see
+  [Fork pull requests](#fork-pull-requests). On an older release, someone
+  with triage or higher access (or an OWNERS approver or reviewer, when the
+  `owners_file` provider is on) comments `/fs-review` on the PR.
 - **Dependabot PRs**: events Dependabot itself triggers (opening the PR,
   its own pushes and closes) are not routed, because GitHub gives those
   `pull_request` runs only Dependabot secrets. A maintainer's push, merge or
@@ -1004,6 +1083,50 @@ the same `pull_request` shim, with the effects below. After the upgrade:
 Until a repository upgrades, the dispatch still accepts `pull_request_target`
 and logs a warning on each such run (see
 [Troubleshooting](#shim-still-triggers-on-pull_request_target)).
+
+### Fork pull requests
+
+On GitHub, `fullsend repos install` adds a second managed workflow,
+`.github/workflows/fullsend-fork-pr.yaml`, next to the shim. You do not
+edit or configure it. Upgrading to a release that has it adds it in the
+same install run; `fullsend repos uninstall` removes it.
+
+What it does:
+
+1. A fork PR is opened, pushed to, marked ready for review, or closed.
+   GitHub runs `fullsend-fork-pr.yaml` for
+   the event. It has no permissions and no secrets and does nothing. It
+   always runs on a GitHub-hosted runner (`ubuntu-latest`), never on your
+   configured runner, because the fork controls the copy that runs. If your
+   organization disables GitHub-hosted runners, fork PRs need `/fs-review`.
+2. When that run finishes, GitHub starts the shim (`fullsend.yaml`) from the
+   default branch, with the repository's secrets, the same way a maintainer's
+   `/fs-review` comment does.
+3. The shim looks the PR up by its commit and applies the usual checks:
+
+   | Event | Runs | Who must be authorized |
+   |---|---|---|
+   | Opened, pushed to, marked ready | Review | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
+   | Closed or merged | Retro | Whoever closed or merged it: write access |
+
+For any other fork PR, such as an outside contributor's, someone with
+triage access or higher comments `/fs-review`. The `ready-for-review`
+label does not start a fork PR review: nothing GitHub records ties a
+label to the commit it was added on.
+
+The shim never runs the fork's code or reads anything the fork's run
+produced: the fork controls its own copy of `fullsend-fork-pr.yaml`. It
+skips a run when:
+
+- the run did not succeed, or came from another workflow file;
+- the PR has new commits since the run (the newer push has its own run);
+- the close happened more than five minutes before the run (the run log
+  shows a warning, so a missed retro is visible).
+
+If your repository requires approval for fork PR workflows (**Settings →
+Actions → General**), the review starts after a maintainer approves the
+fork's run. GitLab and Forgejo work as before: fork merge requests are not
+reviewed automatically.
 
 ## Troubleshooting
 

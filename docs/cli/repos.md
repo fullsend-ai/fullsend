@@ -15,6 +15,23 @@ These flags are inherited by all `repos` subcommands:
 | `--gitlab-token` | | GitLab personal or project access token (overrides `GITLAB_TOKEN` env var) |
 | `--verbose` | `false` | Show the underlying API error text (for example the GitLab HTTP status and server message) instead of `(server error text withheld)`, and log each GitLab API request to stderr as `gitlab api: <METHOD> <path> -> <status>` |
 
+### GitLab token permissions
+
+For `repos install` on GitLab, use a project-scoped fine-grained personal
+access token from a user with the Maintainer (or Owner) role on the project.
+Grant it the permissions in
+[Configuring GitLab § Installer token permissions](../guides/getting-started/configuring-gitlab.md#installer-token-permissions).
+That set was validated end to end for an MR-based installation; it is not a
+guaranteed minimum for every GitLab version, tier, or project state. Without
+the optional Resource Group permissions, install warns and skips
+resource-group lock healing. Without Push Rule: Read, it skips the push-rule
+branch-name preflight. Add Project: Update when you ask fullsend to change
+`ci_pipeline_variables_minimum_override_role`. `repos uninstall` needs more:
+at least Resource Access Token: Read to list and revoke role project access
+tokens. Where fine-grained tokens are not available, or a fine-grained token
+lacks a permission, use a personal or group access token with the legacy
+`api` scope.
+
 ### Verbose output
 
 By default, API failures from credential-bearing calls are reported without
@@ -172,10 +189,15 @@ Before any write of a managed file, install and converge also compare the
 candidate and current effective configurations through the full runtime accessor
 chain (`kill_switch`, `roles`, `allowed_remote_resources`, agent `enabled:
 false` suppressions, the selected provider's
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`,
+`connections.<name>.allowed_targets` for an explicit connection, `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, and
-`progress.by_source.<source>`). A less-restrictive candidate is rejected unless
+`progress.by_source.<source>`; a candidate whose connections and entity sources
+do not resolve is reported under the key `connections`; a current configuration
+that does not resolve is treated as granting nothing, so every
+`allowed_targets` grant in the candidate must then be declared in `repos.yaml`).
+A less-restrictive candidate is rejected unless
 the manifest explicitly declares that relaxation; a change to either
 `inference.gateway` field, including a preset introducing a gateway where an
 established installation has none configured, must be declared in the manifest;
@@ -245,7 +267,8 @@ repository's effective `fullsend_ref`, which can be older than the CLI that
 renders it. For an explicitly pinned `fullsend_ref` (one that differs from the
 running release), install, converge and `repos status` use the configuration
 schema that ref declares in `internal/config/managed-config-schema` in
-fullsend-ai/fullsend. A ref without that file uses the legacy schema unless it
+fullsend-ai/fullsend (or the repository's
+[`github.fullsend_repo`](#reusable-workflow-source)). A ref without that file uses the legacy schema unless it
 contains the commit that introduced the `tracker` mapping. In the legacy schema
 the managed `tracker` mapping is rendered as the scalar `tracker: <provider>`
 key plus `create_issues.allow_targets`. A setting that schema cannot express
@@ -258,10 +281,21 @@ or later. For a ref on an older schema, install fails that repository with an
 error that names the entry, and `repos status` reports a block that is already
 in the installed file as `incompatible`.
 
+Entity-source configuration needs a ref that declares schema version 4. A
+managed configuration or installed file that declares `entity_sources`, an
+entity connection (a `connections` entry of kind `github`, `gitlab`, `forgejo`
+or `jira`, or a reserved provider name) or an agent entry's `entities:`
+bindings fails that repository with an error that names the setting when the
+ref declares schema version 3 or earlier. Upgrade `fullsend_ref` to a release
+that reads entity-source configuration, or remove the setting. `repos status`
+reports such a setting that is already in the installed file as
+`incompatible`.
+
 The pinned ref is looked up only when the managed configuration or the
-installed file declares `tracker`, `create_issues` or a `harness:` block on an
-agent entry, the only settings that known schemas read differently. Looking it
-up needs the upstream GitHub client.
+installed file declares `tracker`, `create_issues`, a `harness:` block on an
+agent entry, `entity_sources`, an entity connection or an agent entry's
+`entities:` bindings, the only settings that known schemas read differently.
+Looking it up needs the upstream GitHub client.
 When the ref or its schema cannot be determined (the ref does not resolve, no
 upstream client is available, or the ref declares a schema version this CLI
 does not know), install leaves `.fullsend/config.yaml` unchanged and fails that
@@ -439,6 +473,8 @@ Every repo that `repos install` converges or `repos status` checks must resolve 
 | `openai-api-key` | OpenAI through an API key |
 | `openai-wif` | OpenAI through Workload Identity Federation (GitHub only; see [OpenAI Workload Identity](../guides/infrastructure/openai-workload-identity.md)) |
 
+A repo can select more than one method by listing them, for example an OpenAI API key parent with Vertex sub-agents (`auth: [openai-api-key, vertex-wif]`), or an OpenAI WIF parent that also stores an API key (`auth: [openai-wif, openai-api-key]`). In that last mix the key is not a runtime fallback: the agent job uses the WIF identifiers whenever they are set, and a failed WIF exchange does not fall back to the key, so the stored key sits unused while the identifiers are complete. Every combination is accepted on GitHub. On GitLab, a list that includes `openai-wif` is rejected like `openai-wif` alone. Each method can be listed only once, and the order of the list is ignored: the methods form a set, and the parent and sub-agent providers come from the harness and model configuration, not from list position. A list at a narrower level replaces the inherited selection; it is not merged with it. A list may not be empty or contain an empty entry. `repos set` takes a mix as a comma-separated value, for example `fullsend repos set 'github.repos["acme/api"].inference.auth' openai-api-key,vertex-wif`. Fullsend writes a mix as that comma-separated scalar (`auth: openai-api-key,vertex-wif`) whenever it writes the manifest, and still reads the list form. A mix needs a fullsend CLI at or above the release that ships mixed selections: older CLIs reject a manifest that holds one, so a pinned older CLI stops working on that manifest until it is upgraded.
+
 `inference.auth` can be set under `defaults`, in a forge section (`github` / `gitlab`), and on repo or glob entries. Resolution goes entry → forge section → `defaults`, using the normal entry matching rules: an explicit entry wins over a glob, and among globs the first match wins. A value on one entry never affects sibling repos. Only the selection is stored in this manifest-level `inference` key. Credentials and secret references do not belong there, and unknown keys there fail validation. Non-secret GCP values (`inference.project`, `inference.region`, `inference.wif_provider`, and on GitLab `inference.wif_audience` and `inference.service_account`) are declared in the managed configuration instead, for example `defaults.config.inference.region`; see [Effective infrastructure values](#effective-infrastructure-values).
 
 ```yaml
@@ -503,7 +539,7 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
 
 - **Private mode.** `mint_mode: private` has no built-in mint URL. Declare it as `mint_url` (in the `github` section or on the entry), as `config.mint_url`, or in a `config_base` preset. A `config.mint_url` alone is enough; you do not have to repeat it as `github.mint_url`. Manifest validation does not load presets, so a repository whose URL comes only from a preset is checked when install, dry run, and status resolve its effective configuration, and a repository that still has no URL fails there.
 - **Mint URL conflicts.** When the manifest's explicit `mint_url` (in the `github` section or on the entry) and a `mint_url` declared in the managed configuration or preset differ, install, dry run, and status report a conflict for that repository before any write. Make the values match or unset one, for example `fullsend repos set --unset github.mint_url`. A `mint_url` that only a remote `config_base` preset supplies (none in the managed configuration) and that differs from the manifest-resolved value is accepted only when the preset is pinned with `config_base.sha256`; otherwise the preset's owner could redirect the mint endpoint without a `repos.yaml` change. Pin the preset or declare `mint_url` in `repos.yaml`.
-- **Region.** When the effective configuration declares `inference.region` (in `defaults.config`, a forge section's `config`, the entry's `config`, or the preset), the region is managed: `FULLSEND_GCP_REGION` is checked against the declared value whether or not it exists, so a changed value and a missing variable are both drift. Install repairs the drift, `--dry-run` previews the change, and `repos status` reports it. This holds on a repeat install that supplies no credential inputs, as well as on fresh installs and whenever Vertex credentials are written. When no region is declared, an existing `FULLSEND_GCP_REGION` is preserved as is, with no drift reported, the same way an undeclared `app_set` keeps an existing `FULLSEND_APP_SET`; `global` is written only where the variable is missing and Vertex credentials are being written (a fresh install or a credential write). `openai-api-key` repositories never get it, and an existing one is removed once the OpenAI key is established. Make the region managed with, for example, `fullsend repos set defaults.config.inference.region us-east5`.
+- **Region.** When the effective configuration declares `inference.region` (in `defaults.config`, a forge section's `config`, the entry's `config`, or the preset), the region is managed: `FULLSEND_GCP_REGION` is checked against the declared value whether or not it exists, so a changed value and a missing variable are both drift. Install repairs the drift, `--dry-run` previews the change, and `repos status` reports it. This holds on a repeat install that supplies no credential inputs, as well as on fresh installs and whenever Vertex credentials are written. When no region is declared, an existing `FULLSEND_GCP_REGION` is preserved as is, with no drift reported, the same way an undeclared `app_set` keeps an existing `FULLSEND_APP_SET`; `global` is written only where the variable is missing and Vertex credentials are being written (a fresh install or a credential write). Repositories whose `inference.auth` includes neither `vertex-wif` nor `openai-wif` (`openai-api-key` alone) never get it, and an existing one is removed once the OpenAI key is established. A mix such as `openai-wif,openai-api-key` includes `openai-wif`, so it keeps the region. Make the region managed with, for example, `fullsend repos set defaults.config.inference.region us-east5`.
 - **Project and WIF provider.** A flag that disagrees with a declared `inference.project` or `inference.wif_provider` fails that repository before any write. Declared values count as supplied credentials: secret values cannot be read back to compare, so every install rewrites `FULLSEND_GCP_PROJECT_ID` and `FULLSEND_GCP_WIF_PROVIDER` from them. That lets a `github setup` installation whose project and provider lived only in layered configuration migrate without flags. A WIF provider (flag or declared) without a project is an error, and a declared `inference.wif_provider` requires a declared `inference.project` (`--vertex-project` alone does not satisfy it), so `repos status` and install agree. A project without a WIF provider derives the project number through the GCP Resource Manager API, which needs Application Default Credentials; declare `inference.wif_provider` or pass `--vertex-wif-provider` to skip the lookup. Existing secrets are reused only when neither a flag nor the effective configuration supplies a project.
 - **Existing WIF provider (GitLab).** `inference.wif_audience` and
   `inference.service_account` let a GitLab `vertex-wif` repository use a
@@ -518,8 +554,11 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
   `gitlab.config` or on `gitlab.repos` entries; either key in `github.config`
   or on a `github.repos` entry fails validation. Values a GitHub repository
   inherits from `defaults.config`, or that reach a GitLab repository whose
-  `inference.auth` is not `vertex-wif`, are ignored there (format is still
-  checked). Install makes no GCP calls to check them. When
+  `inference.auth` does not include `vertex-wif`, are ignored there (format
+  is still checked). A GitLab repository whose `inference.auth` is a mix
+  that includes `vertex-wif`, such as `openai-api-key,vertex-wif`, applies
+  them and so needs an explicit WIF provider like any other `vertex-wif`
+  repository. Install makes no GCP calls to check them. When
   `inference.service_account` is not declared (or does not apply), an
   existing `FULLSEND_GCP_SERVICE_ACCOUNT` variable is obsolete: `repos status`
   reports it as drift (`--json` shows `expected absent`) and install deletes
@@ -541,10 +580,12 @@ Each repo's effective `inference.auth` decides which credentials `repos install`
 | `openai-api-key` | `FULLSEND_OPENAI_API_KEY` (GitHub secret or masked GitLab CI/CD variable) | `--openai-api-key` |
 | `openai-wif` | None required. `FULLSEND_GCP_PROJECT_ID` and `FULLSEND_GCP_WIF_PROVIDER` are written only when Vertex inputs are supplied, for Vertex sub-agents; `FULLSEND_GCP_REGION` follows the [region rules](#effective-infrastructure-values) | Optional `--vertex-project` / `--vertex-wif-provider`, or the declared equivalents |
 
+- **A mix of methods.** A repo that lists several methods gets the credentials of each one, as in the table. Each method is validated on its own: a method's secrets must exist or be supplied, and supplying another method's inputs does not make up for them. A run can supply inputs for one method and reuse the existing secrets of the other. The GCP pair is required when the list includes `vertex-wif`. With only `openai-wif` and `openai-api-key` it stays optional. Only the fullsend-managed secrets that no listed method uses count as obsolete. For example, `[openai-api-key, vertex-wif]` keeps `FULLSEND_OPENAI_API_KEY` and the GCP pair, and `[vertex-wif, openai-wif]` makes only `FULLSEND_OPENAI_API_KEY` obsolete. A list with `openai-api-key` but not `openai-wif` is still rejected while OpenAI WIF identifiers remain (see below). With `openai-wif` also listed, the identifiers are expected, and the API key is stored but not used while they are set. On GitLab, a mix that includes `vertex-wif` applies the existing-provider options (`inference.wif_audience`, `inference.service_account`) and so needs an explicit WIF provider.
+
 - **Per repo, before any write.** Every selected repo is validated against its own method before anything is written. A repo whose method's secrets are missing, with no inputs supplied for that method (by flags or declared configuration), fails with an error that names the repo and the parameters to supply. Inputs for one method are accepted when any selected repo uses it; repos with another method ignore them, so a mixed fleet can be installed in one run.
 - **Reuse and replacement.** When no inputs are supplied for a method, existing secrets are reused unchanged, and re-running is a no-op (including while an initialization PR/MR is open). Supplied inputs, including a declared `inference.project`, replace the existing values on every run. On GitLab, an existing `FULLSEND_OPENAI_API_KEY` is reused only when it is a masked, protected environment variable (not a file-type variable) with the wildcard `*` environment scope; otherwise the repo fails without echoing the value, so repair the variable or supply `--openai-api-key` to replace it.
 - **No GCP lookups for OpenAI-only repos.** `openai-api-key` repos get no GCP secrets or region variable. The GCP project number is looked up only when a repo's project has no WIF provider from `--vertex-wif-provider` or a declared `inference.wif_provider`. The per-repo WIF provider derivation is unchanged.
-- **Changing `inference.auth`.** Install writes the new credentials first and only after every convergence step for the repo succeeded deletes the fullsend-managed secrets of the other method (`FULLSEND_GCP_PROJECT_ID`/`FULLSEND_GCP_WIF_PROVIDER` or `FULLSEND_OPENAI_API_KEY`). If any write fails, the old credentials are kept. The cleanup is attempted on every run once the selected method is established, so a deletion that failed earlier is retried by the next run. GitLab's unprefixed `OPENAI_API_KEY` variable is never deleted.
+- **Changing `inference.auth`.** Install writes the new credentials first. Only after every convergence step for the repo has succeeded does it delete the fullsend-managed secrets that no selected method uses (`FULLSEND_GCP_PROJECT_ID`/`FULLSEND_GCP_WIF_PROVIDER` or `FULLSEND_OPENAI_API_KEY`). If any write fails, the old credentials are kept. The cleanup is attempted on every run once the selected method is established, so a deletion that failed earlier is retried by the next run. GitLab's unprefixed `OPENAI_API_KEY` variable is never deleted.
 - **`--openai-api-key` value.** Surrounding whitespace is trimmed. On GitLab the key must be storable as a masked CI/CD variable (at least 8 characters from `A-Z a-z 0-9 _ + = / @ : . ~ -`, no whitespace); otherwise the repo fails instead of the key being stored unmasked.
 - **Dry run.** `--dry-run` lists the secrets that would be written or deleted, by name only. It reports credentials that would be kept when the replacement is not yet live or inherited-variable scopes cannot be verified. Values are never printed.
 - **`openai-wif` identifiers.** An `openai-wif` repo needs a complete set of OpenAI WIF identifiers, resolved like the runtime: when any of the `FULLSEND_OPENAI_AUDIENCE`, `FULLSEND_OPENAI_IDENTITY_PROVIDER_ID` or `FULLSEND_OPENAI_SERVICE_ACCOUNT_ID` Actions variables is set (a repository variable wins over an organization variable of the same name, as in the workflow `vars` context), those three variables are the only source and must all be set. Otherwise `inference.openai` (`audience`, `identity_provider_id`, `service_account_id`) in `.fullsend/config.yaml` is used, each identifier falling back to `.fullsend/config.base.yaml`. The two sources are never mixed. Install accounts for the managed configuration and configuration preset it is about to deliver. A repo with no identifiers or a partial set fails before anything is written, with an error that names the missing identifiers (never their values). The reusable workflows must also forward these variables and must not require GCP secrets the repo will not have (`FULLSEND_GCP_PROJECT_ID` and `FULLSEND_GCP_WIF_PROVIDER`, unless the repo already has them or the install supplies them with `--vertex-project` or a declared `inference.project`). Non-vendored reusable workflows are read from the pinned `fullsend_ref`, or from the release-default ref when none is pinned; rendered shim and thin callers must grant `id-token: write` before installation can change variables, secrets, or scaffold files. Vendored reusable workflows are checked from the actual vendor source. An established installation with no ref or planned scaffold delivery must have compatible installed workflows. An unpinned OpenAI WIF installation converges its callers to the running release’s upstream ref, including migration from an existing `github setup` installation. Otherwise the install is rejected and an existing `FULLSEND_OPENAI_API_KEY` is kept.
@@ -631,14 +672,25 @@ The validation, WIF provider derivation, and the `FULLSEND_GCP_*` secret and var
 
 ### Jira polling
 
-`repos install` converges Jira polling from each repo's effective
-`tracker.jira.poll.enabled`: the managed config from `repos.yaml` layered over
-its `config_base` preset (see
+`repos install` converges Jira polling from each repo's effective Jira
+discovery setting: the managed config from `repos.yaml` layered over its
+`config_base` preset, resolved the same way the `jira-poll` driver resolves it
+(see
 [Config Reference](../reference/config-reference.md#trackerjira-connection-and-polling-settings)).
-The Jira site, project, and query are read only from that configuration. No
-flag or environment variable supplies them.
+Discovery is enabled by `tracker.jira.poll.enabled: true`, or by a Jira entity
+source with `discovery` enabled (the default) that an enabled agent binds in
+its `entities.source` list. The Jira site, project, and query are read only
+from that configuration. No flag or environment variable supplies them.
 
-- **Enabled (`poll.enabled: true`).** Install writes `--jira-token` as
+The default Jira credential flags and secret names below belong to the
+default Jira connection, named `jira`. That is either an explicit
+`connections.jira` or the connection translated from `tracker.jira`. A repo
+whose enabled discovery uses any other Jira connection fails before any write.
+Install does not provision credentials for that connection, and the
+`jira-poll` driver does not yet select credentials for it.
+
+- **Enabled (`poll.enabled: true`, or a bound Jira source with
+  discovery).** Install writes `--jira-token` as
   `FULLSEND_JIRA_TOKEN` and, when supplied, `--jira-email` as
   `FULLSEND_JIRA_EMAIL` (GitHub secrets or GitLab CI/CD variables). After that
   it ensures the Fullsend-owned Jira poll resources for the repo's forge.
@@ -671,8 +723,8 @@ flag or environment variable supplies them.
   need the flag added, for example
   `fullsend repos install --jira-token "$FULLSEND_JIRA_TOKEN"`. Setting
   `poll.enabled: false` also avoids the requirement.
-- **Disabled (`poll.enabled: false`, or `poll`/`poll.enabled` omitted).**
-  Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
+- **Disabled (`poll.enabled: false`, or `poll`/`poll.enabled` omitted; or
+  no bound Jira source with discovery).** Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
   and `FULLSEND_JIRA_EMAIL` (or the client credentials) are left in place
   because other Jira consumers may still need them. `repos uninstall` deletes
   all four.
@@ -710,6 +762,16 @@ flag or environment variable supplies them.
   When install manages the caller, it checks that its upstream ref contains
   `reusable-poll-jira.yml`. An older pin fails with no credential or workflow
   changes; upgrade the pin to a ref that includes the workflow.
+  When the `jira` authorization entry reads a list with `groups_from` or
+  `accounts_from`, the poll job also receives the
+  `FULLSEND_JIRA_WRITE_GROUPS`, `FULLSEND_JIRA_WRITE_ACCOUNTS`,
+  `FULLSEND_JIRA_TRIAGE_GROUPS`, or `FULLSEND_JIRA_TRIAGE_ACCOUNTS` secret it
+  names. Install warns about any other name, which the caller cannot pass.
+  It also warns when a poll workflow you maintain calls
+  `reusable-poll-jira.yml` without passing a secret the entry names.
+  You set these secrets
+  yourself; install and uninstall never write or delete them. See
+  [Keeping the lists out of the repository](../guides/user/jira-integration.md#keeping-the-lists-out-of-the-repository).
   Install changes the file only when it carries the
   `# fullsend-component: jira-poll` marker line. A workflow at that path
   without the marker, such as one copied from the Jira guide, is reported and
@@ -717,7 +779,8 @@ flag or environment variable supplies them.
   the managed caller. See
   [Scheduled workflow](../guides/user/jira-integration.md#scheduled-workflow).
 - **Validation.** When polling is enabled, `tracker.jira.base_url` and
-  `tracker.jira.project` must be set, or the repo fails before any write.
+  `tracker.jira.project` (or the Jira connection's `base_url` and the
+  source's `projects`) must be set, or the repo fails before any write.
   Surrounding whitespace is trimmed from both flags. On GitLab the token must
   be storable as a masked CI/CD variable (at least 8 characters from
   `A-Z a-z 0-9 _ + = / @ : . ~ -`, no whitespace). An existing GitLab
@@ -725,7 +788,12 @@ flag or environment variable supplies them.
   environment variable available to all environments. The same rules apply
   to `--jira-client-secret` and an existing `FULLSEND_JIRA_CLIENT_SECRET`.
   Supplying any Jira credential flag when no selected repo enables polling
-  fails the run.
+  fails the run. When the `jira` authorization entry uses `groups_from` or
+  `accounts_from` and `fullsend_ref` pins a release that predates them, the
+  repo fails before any write, on GitHub and GitLab, with polling enabled or
+  not. On GitHub with polling enabled, it also fails when a poll workflow you
+  maintain calls a `reusable-poll-jira.yml` that predates them, unless the
+  install is vendored. `repos status` reports the same errors.
 - **Dry run.** `--dry-run` lists Jira secrets by name only and reports the
   poll-resource changes it would make.
 - **Command-line only.** `--jira-token`, `--jira-email`, `--jira-client-id`,
@@ -867,10 +935,10 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | `--reactivate-schedules` | `false` | Reactivate required GitLab pipeline schedules that exist but are disabled (leave disabled by default so off-system polling setups are not silently reverted). A schedule the GitLab trigger account owns can be edited only by that account, so the trigger-account stage reactivates it by replacing it |
 | `--vertex-project` | | GCP project ID for Vertex inference, written as the `FULLSEND_GCP_PROJECT_ID` secret. Optional when the effective configuration declares `inference.project`; a different value from the declared one fails that repo. See [Effective infrastructure values](#effective-infrastructure-values) |
 | `--vertex-wif-provider` | | Full WIF provider resource name (`projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}`), written as the `FULLSEND_GCP_WIF_PROVIDER` secret instead of deriving per-repo providers. The project number is embedded in the path, so no lookup is needed. Optional when the effective configuration declares `inference.wif_provider`; a different value from the declared one fails that repo. Requires a project |
-| `--openai-api-key` | | OpenAI API key written as `FULLSEND_OPENAI_API_KEY` to selected repos whose `inference.auth` is `openai-api-key` (GitHub and GitLab). Command-line only: never written to `repos.yaml` and never logged. See [Inference credentials](#inference-credentials). |
-| `--jira-token` | | Jira API token written as `FULLSEND_JIRA_TOKEN` to selected repos whose effective `tracker.jira.poll.enabled` is `true`. Required when such a repo has neither token nor client credentials; if omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
-| `--jira-email` | | Optional Jira account email written as `FULLSEND_JIRA_EMAIL` to selected repos whose effective `tracker.jira.poll.enabled` is `true`. If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
-| `--jira-client-id` | | Atlassian service account OAuth 2.0 client ID written as `FULLSEND_JIRA_CLIENT_ID`, instead of `--jira-token`, to selected repos whose effective `tracker.jira.poll.enabled` is `true`. If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
+| `--openai-api-key` | | OpenAI API key written as `FULLSEND_OPENAI_API_KEY` to selected repos whose `inference.auth` is or includes `openai-api-key` (GitHub and GitLab). Command-line only: never written to `repos.yaml` and never logged. See [Inference credentials](#inference-credentials). |
+| `--jira-token` | | Jira API token written as `FULLSEND_JIRA_TOKEN` to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a bound Jira source with discovery). Required when such a repo has neither token nor client credentials; if omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
+| `--jira-email` | | Optional Jira account email written as `FULLSEND_JIRA_EMAIL` to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a bound Jira source with discovery). If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
+| `--jira-client-id` | | Atlassian service account OAuth 2.0 client ID written as `FULLSEND_JIRA_CLIENT_ID`, instead of `--jira-token`, to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a bound Jira source with discovery). If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
 | `--jira-client-secret` | | Atlassian service account OAuth 2.0 client secret written as `FULLSEND_JIRA_CLIENT_SECRET`, instead of `--jira-token`. If omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
 | `--rotate-trace-signing-key` | `false` | Generate a new trace signing key pair for each selected GitHub repo: write the private key as `FULLSEND_TRACE_SIGNING_KEY`, record the public key as active in `repos.yaml`, and keep the previous key as retained unless the secret cannot hold it. On an existing install without `trace_context`, the first rotation provisions the keys. Needs a writable `repos.yaml`. GitLab repos get no key. See [Trace signing keys](#trace-signing-keys). |
 | `--fullsend-binary` | | Path to a pre-built Linux fullsend binary to upload when vendoring instead of auto-resolving it from the resolved `fullsend_ref`. Valid only when at least one selected repo resolves `vendor: true`; otherwise install fails and points at `fullsend repos set defaults.vendor true` |
@@ -899,11 +967,22 @@ When a GitHub repository resolves `vendor: false`, install removes the assets an
 - **Neither present.** If there is no manifest and no binary, install removes nothing.
 - **Errors.** A malformed or untrusted vendor manifest, a failed read, or a repository tree too large to list fails the repository before anything is written.
 
-Vendored callers run fullsend's reusable workflows from local `./.github/workflows/reusable-*.yml` targets. Before deleting those files, install rewrites fullsend's own callers (the shim and the thin callers) in the same commit so they reference `fullsend-ai/fullsend/.github/workflows/<name>@<ref>`. Install then checks every resulting workflow in `.github/workflows/`, including workflows you wrote. If any of them still calls a local reusable workflow that would be removed, install keeps all the stale assets and reports a `pending` action that names the workflow. This happens with a custom caller. It also happens when neither the manifest's `fullsend_ref` nor a release build supplies a ref to render fullsend's callers. To clear it, set `fullsend_ref`, use a release build, or point the custom caller at the upstream reusable workflow, then re-run install.
+Vendored callers run fullsend's reusable workflows from local `./.github/workflows/reusable-*.yml` targets. Before deleting those files, install rewrites fullsend's own callers (the shim and the thin callers) in the same commit so they reference `<fullsend_repo>/.github/workflows/<name>@<ref>` (`fullsend-ai/fullsend` unless [`github.fullsend_repo`](#reusable-workflow-source) is set). Install then checks every resulting workflow in `.github/workflows/`, including workflows you wrote. If any of them still calls a local reusable workflow that would be removed, install keeps all the stale assets and reports a `pending` action that names the workflow. This happens with a custom caller. It also happens when neither the manifest's `fullsend_ref` nor a release build supplies a ref to render fullsend's callers. To clear it, set `fullsend_ref`, use a release build, or point the custom caller at the upstream reusable workflow, then re-run install.
 
 On an established installation, install reads the stale assets, reads the workflows that might call the local targets, renders fullsend's callers and plans the cleanup before it writes any variable or secret. If any of those steps fails, the repository fails with no variable, secret, or scaffold writes. The same plan is then used for the scaffold commit, so a live install, `--dry-run` and `repos status` reach the same decision. This ordering applies to repositories with stale vendored assets. Install still stops a repository before any write to it when it needs adoption of a managed configuration or rejects a configuration for safety.
 
 `--dry-run` previews the exact files to remove and rewrite without writing anything. [`repos status`](#repos-status) reports the same pending cleanup as drift on `vendored-assets`, including for partial installations. After the cleanup lands, a repeat install and `repos status` report nothing for vendored assets. GitLab repositories are not affected.
+
+### Reusable workflow source
+
+`github.fullsend_repo` (in the `github` section, or on a GitHub entry, where `none` resets it) names the `owner/repo` that hosts the reusable workflows non-vendored GitHub callers reference. It defaults to `fullsend-ai/fullsend`. Set it with, for example, `fullsend repos set github.fullsend_repo myorg/fullsend-fork`. It is GitHub-only and must be a GitHub `owner/repo`.
+
+- Install writes the shim, the thin callers and the Jira poll caller as `<fullsend_repo>/.github/workflows/<name>@<ref>`. Vendored callers keep their local targets.
+- `fullsend_ref` is resolved against `fullsend_repo`, and a pinned ref's scaffold templates (and the [configuration schema](#configuration-schema-of-a-pinned-ref) it declares) are read from it. The ref must exist there.
+- Install, `--dry-run` and `repos status` read the installed callers' ref whether they name `fullsend-ai/fullsend` or `fullsend_repo`. A caller that names a different repository is content drift, and install rewrites it to `fullsend_repo`.
+- The mint accepts token requests from workflows outside `fullsend-ai/fullsend` only when their repository is in its workflow-host allow-list, which `repos.yaml` does not manage. Add a custom source with [`fullsend mint workflow-host add`](mint.md#mint-workflow-host) when its workflows request mint-issued credentials.
+
+See [Reusable workflow source](../guides/getting-started/repo-management.md#reusable-workflow-source) in the repository management guide.
 
 ### GitLab role credentials
 
@@ -1963,7 +2042,7 @@ A manifest loaded from an HTTPS URL, read from a pipe or FIFO (as `-f <(cmd)` gi
 
 The selector is a double-quoted string with Go/JSON escapes, so entry names may contain dots, `*`, `?`, brackets, and other path characters without ambiguity. Selectors match entry names exactly, including case; a case-only mismatch is reported with the existing spelling. Quote the whole path in your shell, for example `'github.repos["acme/api"].config.runtime'`.
 
-The path identifies the forge, so there is no `--forge` flag. Platform-specific fields are checked against the forge: `gitlab.mint_url`, `gitlab.app_set`, and `github.agent_runner_tags` are rejected with an error that names the field.
+The path identifies the forge, so there is no `--forge` flag. Platform-specific fields are checked against the forge: `gitlab.mint_url`, `gitlab.app_set`, `gitlab.fullsend_repo`, and `github.agent_runner_tags` are rejected with an error that names the field.
 
 ### Repository entries
 
@@ -2176,15 +2255,38 @@ current command only, and asks you to log in again next time. To sign out,
 delete the `fullsend-forgejo-oauth` entry from your keyring, or revoke the
 application under **Settings → Applications** on the instance.
 
+### Forgejo workflow hosts
+
+Fullsend's Forgejo workflows run on the same Forgejo instance as the repositories that use them; no generated workflow reference points at GitHub or at another instance. Each instance either declares one workflow-host repository, or its repositories vendor their own copy of the workflows:
+
+```yaml
+forgejo:
+  instances:
+    - alias: home
+      url: https://git.example.com/forgejo
+      repos:
+        - name: fullsend/workflows
+          workflow_host: true    # receives the published workflow bundle
+        - name: org/app          # pins its shim to the bundle on fullsend/workflows
+        - name: org/standalone
+          vendor: true           # carries its own copy; needs no host
+```
+
+- **Workflow bundle.** The bundle holds Fullsend's reusable Forgejo workflows and their helpers. Its version is derived from its content, so a new `fullsend` release that changes the bundle produces a new version. `repos install` publishes the bundle to the workflow host in a single commit on its default branch and tags that commit `fullsend-bundle-<version>`. Running install again makes no changes until the bundle changes.
+- **Consumer shims.** Every non-host repository receives `.forgejo/workflows/fullsend.yml`. In a non-vendored repository the shim calls the host's `.forgejo/workflows/fullsend-dispatch.yml` by the instance's full URL, including any path prefix, pinned to the tagged commit SHA. That reference is immutable. Before pinning, install checks that every bundle file at the tagged commit matches the bundle, so a moved or hand-made tag is refused. A vendored repository receives the bundle files and a shim that calls its local copy.
+- **Missing host.** When a selected non-vendored repository's instance declares no workflow host, `repos install` fails before any credential lookup or write and names the instance. Declare a host with `workflow_host: true`, or set `vendor: true` on the repository (or `defaults.vendor: true`). An instance has at most one workflow host, and a workflow host cannot set `vendor: true`.
+- **Install order.** A host selected in the same run is published before its consumers, so the consumers pin the new version. When the host is not selected, install only reads its tag. If the current bundle version has not been published, the consumer fails and names the `repos install` command for the host.
+- **Uninstall protection.** `repos uninstall` refuses to remove a workflow host's bundle while any non-vendored repository on the same instance is still declared in `repos.yaml`. It lists those consumers and keeps the host's manifest entry. Uninstalling the consumers in the same run, or removing them from the manifest first, releases the host. A consumer whose workflow files are left in place (for example because its index lost the ownership marker) does not release the host. Only consumers declared in `repos.yaml` can be checked; repositories outside the manifest that call the host are not detected. Version tags are kept on uninstall, so a pinned commit stays reachable.
+
 ### Forgejo lifecycle
 
-The Fullsend-managed resource on Forgejo is the managed `.fullsend/config.yaml`. It carries the ownership marker and `defaults.config`.
+The Fullsend-managed resources on Forgejo are the managed `.fullsend/config.yaml`, which carries the ownership marker and `defaults.config`, and the workflow files above. A workflow host receives only the bundle. `.fullsend/forgejo-workflows.yaml` lists the workflow files Fullsend owns in each repository; only files it lists are updated or removed, and it can claim only paths under `.forgejo/workflows/fullsend` or `.fullsend/forgejo` (which includes the index itself). It can never claim `.fullsend/config.yaml`, which keeps its own ownership marker check. The index carries a `version` field (currently `1`); a newer version makes install and uninstall stop with an upgrade hint. A workflow update is committed together with a conditional rewrite of the index revision that authorized it, so ownership withdrawn concurrently rejects the commit. Install verifies every bundle file at a newly created tag before any consumer is pinned to it, and a shim's workflow reference is pinned to a full commit SHA.
 
-- `repos install` creates the file when it is missing and rewrites it when it has drifted. Running it again makes no changes. A `.fullsend/config.yaml` without the ownership marker is never overwritten: install reports an error for that repository. Updates and deletes are conditional on the revision whose marker was checked, so a file replaced in between causes a conflict error instead of an overwrite or delete. `--dry-run` reports what would change without writing.
-- `repos status` is read-only. Each selected repository is reported as `up-to-date`, `drift`, `not-installed`, `unmanaged` (a file without the ownership marker), or `error`, in a `FORGEJO REPO` table or in the `forgejo` array of `--json` output. Any state other than `up-to-date` gives a non-zero exit code. In `--json` output, `summary` covers only the `github`/`gitlab` repositories; Forgejo results appear only in the separate `forgejo` array, so a run that selects only Forgejo repositories has an empty `repos` array and a zeroed `summary` even when a Forgejo repository errored. Check the `forgejo` array or the exit code.
-- `repos uninstall` deletes the managed file and then removes the repository's entry from `repos.yaml`. A file without the ownership marker is never deleted. The entry is removed only when teardown succeeded. `--uninstall-only`, `--manifest-only`, `--dry-run` and `--yes` behave as they do for other forges. Forgejo file changes are committed directly to the default branch, whether or not `--direct` is set.
+- `repos install` creates missing files and rewrites drifted ones. Running it again makes no changes. A `.fullsend/config.yaml` without the ownership marker, or a workflow file that exists but is not listed in `.fullsend/forgejo-workflows.yaml`, is never overwritten: install reports an error for that repository before writing anything to it. Updates and deletes are conditional on the revision that was checked, so a file replaced in between causes a conflict error instead of an overwrite or delete. The workflow files of a repository change together in one commit. `--dry-run` reports what would change without writing.
+- `repos status` is read-only. Each selected repository is reported as `up-to-date`, `drift`, `not-installed`, `unmanaged` (a file Fullsend does not own), or `error`, in a `FORGEJO REPO` table or in the `forgejo` array of `--json` output. A workflow host also reports drift when the current bundle version is not tagged, and a consumer when its shim is not pinned to the current version. Each `--json` result carries a `role` of `workflow-host` or `vendored` (omitted for a consumer). A non-vendored repository whose instance declares no workflow host is reported as `error` by `repos status`, not only by `repos install`; this includes repositories installed before workflow hosts existed. To migrate, declare the instance's host with `workflow_host: true`, or set `vendor: true` on the repository (or `defaults.vendor: true`). Any state other than `up-to-date` gives a non-zero exit code. In `--json` output, `summary` covers only the `github`/`gitlab` repositories; Forgejo results appear only in the separate `forgejo` array, so a run that selects only Forgejo repositories has an empty `repos` array and a zeroed `summary` even when a Forgejo repository errored. Check the `forgejo` array or the exit code.
+- `repos uninstall` deletes the managed files and then removes the repository's entry from `repos.yaml`. A file Fullsend does not own is never deleted. The entry is removed only when teardown succeeded. A repository whose `.fullsend/forgejo-workflows.yaml` is missing has no ownership record: if a shim or dispatch workflow file remains at `.forgejo/workflows/fullsend*`, uninstall reports the repository as `unmanaged`, keeps the file, and keeps the `repos.yaml` entry, where earlier versions reported `not-installed`. Delete the file by hand to finish the removal. `--uninstall-only`, `--manifest-only`, `--dry-run` and `--yes` behave as they do for other forges. Forgejo file changes are committed directly to the default branch, whether or not `--direct` is set.
 
-Reusable workflow hosts and vendored agent workflows for Forgejo are tracked separately under [#9642](https://github.com/fullsend-ai/fullsend/issues/9642).
+Forgejo agent stages are tracked separately under [#9642](https://github.com/fullsend-ai/fullsend/issues/9642).
 
 ## See also
 

@@ -480,8 +480,9 @@ func TestParseCodexStream_TurnFailedFallsBackToCriticalError(t *testing.T) {
 func TestParseCodexStream_NoTerminalEventIsIncomplete(t *testing.T) {
 	t.Parallel()
 
-	// An interrupted turn emits neither turn.completed nor turn.failed, and
-	// codex exec can still exit 0, so the absence of a terminal event has to
+	// A stream that ends before the turn completes carries neither
+	// turn.completed nor turn.failed, and codex exec can exit 0 when its
+	// event stream closes that way, so the absence of a terminal event has to
 	// fail the run on its own.
 	stream := strings.Join([]string{
 		`{"type":"thread.started","thread_id":"t1"}`,
