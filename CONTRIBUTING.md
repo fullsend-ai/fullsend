@@ -61,14 +61,19 @@ contribution.
 
 ### Review etiquette
 
-- **The approving maintainer merges the pull request** after requested reviewers
-  have responded and the PR has all required approvals. ADRs require two
-  maintainer approvals; see [Working with ADRs](#working-with-adrs).
-  - If another maintainer authored or drove the change, that maintainer merges
-    it after a different maintainer approves. For an agent-authored PR, treat
-    the maintainer who triggered or drove the work as its originator.
-  - The approving maintainer merges code-agent-authored PRs and PRs from
-    contributors with Write access, unless another maintainer drove the change.
+- **The person driving a pull request gets it merged**, once requested
+  reviewers have responded, review threads are resolved and the PR has all
+  required approvals. ADRs require two maintainer approvals; see
+  [Working with ADRs](#working-with-adrs).
+  - If you can merge (you hold the Write or Maintainer role), add the PR to
+    the merge queue yourself. It still needs an approval from someone else
+    first.
+  - If you cannot merge, ask the person who approved it to merge it. If you do
+    not know who to ask, mention `@fullsend-ai/maintainers` on the pull
+    request.
+  - For an agent-authored PR, the person who triggered or steered the agent is
+    driving it. An agent-authored PR that nobody is driving is merged by its
+    approver.
 - **The PR author resolves review comments.** The author can address feedback
   and resolve the conversation themselves.
 - **If you need to block a PR on your feedback, use "Request changes."** A
