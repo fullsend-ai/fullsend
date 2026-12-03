@@ -20,7 +20,7 @@ import (
 // agent wrote into it (#5705).
 const (
 	failClosedInvalidJSON     = `{"error":"output removed because redaction would invalidate JSON"}`
-	failClosedCrossRecordJSON = `{"error":"output removed because output contained a cross-record secret"}`
+	failClosedCrossRecordJSON = `{"error":"output removed because a secret spanned multiple records"}`
 	failClosedUnwritableJSON  = `{"error":"output removed because it could not be redacted"}`
 )
 
@@ -151,22 +151,27 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 		// so the caller fails closed instead of writing unscanned bytes.
 		return nil, nil, fmt.Errorf("could not sanitize JSON document: %w", err)
 	}
-	out := body
-	if len(findings) > 0 {
-		out = rebuilt
-	}
-	// Scan the bytes that will actually be written, for the whole-value secrets
-	// a leaf scan cannot see: a registered runtime value, or a private-key block
-	// that spans JSON framing and so cannot be mapped back to a single leaf.
-	sanitizedOut, outputFindings := redactJSONOutput(out, p)
-	if bytes.Equal(sanitizedOut, body) {
+	// Scan the rebuilt form, not the bytes that happened to come in, for the
+	// whole-value secrets a leaf scan cannot see: a registered runtime value, or
+	// a private-key block that spans JSON framing and so cannot be mapped back to
+	// a single leaf. The rebuilt form is the document as the decoder sees it, so
+	// a marker written as an escape (\u002d for the leading dash of a PEM header)
+	// reads as the marker here even though the encoded bytes never match. That
+	// matters most when no leaf produced a finding — a block split across leaves
+	// has no complete marker in any one of them — so the scan cannot be skipped
+	// just because the walk found nothing. The original bytes are still what gets
+	// written when the scan is clean, because re-encoding alone must not rewrite
+	// a clean file (#5705).
+	sanitizedOut, outputFindings := redactJSONOutput(rebuilt, p)
+	findings = append(findings, outputFindings...)
+	if len(findings) == 0 {
 		// Nothing changed: hand the document back exactly as received. Running
 		// the trailing-newline adjustment on unchanged bytes would collapse a
 		// document that ends in more than one newline, rewriting a clean file
 		// and contradicting the byte-for-byte guarantee (#5705).
-		return restoreBOM(doc, body), append(findings, outputFindings...), nil
+		return restoreBOM(doc, body), nil, nil
 	}
-	return restoreBOM(doc, preserveTrailingNewline(sanitizedOut, body)), append(findings, outputFindings...), nil
+	return restoreBOM(doc, preserveTrailingNewline(sanitizedOut, body)), findings, nil
 }
 
 // decodedViewNormalizer normalizes decoded JSON text the same way the per-leaf
@@ -189,9 +194,12 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 	}
 }
 
-// redactJSONOutput scans the bytes about to be written for secrets that only
-// appear in the serialized form. Such a match does not map to a single leaf, so
-// it is applied only when the redacted text is still valid JSON; otherwise the
+// redactJSONOutput scans the rebuilt form of a document for secrets that only
+// appear in the serialized form. Callers pass the walk's rebuilt document rather
+// than the bytes received, so a marker or value written with a JSON escape is
+// still seen as the text it decodes to; they write the original bytes instead
+// when the scan finds nothing. Such a match does not map to a single leaf, so it
+// is applied only when the redacted text is still valid JSON; otherwise the
 // document fails closed with a valid marker. clean is returned unchanged when
 // the scan finds nothing.
 //
@@ -201,7 +209,7 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 // than a secret, and masking it again would drop both the placeholder's prefix
 // and a non-secret backslash (#5705).
 func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
-	res := p.ScanWholeValueSecrets(string(clean))
+	res := p.scanWholeValueSecrets(string(clean))
 	if len(res.Findings) == 0 {
 		return clean, nil
 	}
@@ -291,7 +299,7 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// redactJSONOutput rules out for single documents (#5705). Only whole-value
 	// secrets (registered runtime values and private-key blocks) can still cross
 	// a record boundary, so only those are scanned here.
-	stream := p.ScanWholeValueSecrets(string(rebuilt))
+	stream := p.scanWholeValueSecrets(string(rebuilt))
 	if len(stream.Findings) == 0 {
 		return rebuilt, findings, nil
 	}

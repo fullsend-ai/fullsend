@@ -276,7 +276,7 @@ func TestSecretRedactor(t *testing.T) {
 	// Rescanning redacted text with a full Scan re-masks the placeholder: a
 	// seven-byte placeholder is shorter than ten, so mask returns "***". The
 	// text stays redacted; only the informative prefix is lost. Callers that
-	// rescan bytes an earlier pass redacted use ScanWholeValueSecrets, which
+	// rescan bytes an earlier pass redacted use scanWholeValueSecrets, which
 	// runs no value pattern and leaves the placeholder alone.
 	t.Run("db password placeholder remasked on a full rescan", func(t *testing.T) {
 		first := r.Scan("postgres://user:hunter2secret@host:5432/db")
@@ -291,7 +291,7 @@ func TestSecretRedactor(t *testing.T) {
 
 	t.Run("whole-value rescan leaves a placeholder intact", func(t *testing.T) {
 		const redacted = "postgres://user:hunt...@host:5432/db"
-		result := r.ScanWholeValueSecrets(redacted)
+		result := r.scanWholeValueSecrets(redacted)
 		assert.True(t, result.Safe)
 		assert.Empty(t, result.Sanitized, "the earlier redaction must survive a whole-value rescan")
 	})
@@ -648,6 +648,47 @@ func TestSecretRedactor(t *testing.T) {
 			assert.NotContains(t, result.Sanitized, "abcdefghi", "input: %s", input)
 			assert.NotContains(t, result.Sanitized, "fake-fake-fake-fake",
 				"the second field's secret must be masked: %s", result.Sanitized)
+		}
+	})
+
+	t.Run("json_field redacts a double-quoted value ending in a literal backslash on a CRLF line", func(t *testing.T) {
+		// A CRLF line ends with \r\n, and (?m)$ only matches before \n, so the
+		// bounded branch used to reject the CRLF field and the escape-reading
+		// branch found no closing quote. The value went out in clear text (#10082).
+		input := "\"api_key\": \"abcdefgh\\\"\r\n\"password\": \"ijklmnopqrst\""
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "abcdefgh")
+		assert.NotContains(t, result.Sanitized, "ijklmnopqrst")
+		assert.Contains(t, result.Sanitized, "\r\n\"password\"",
+			"the CRLF line break and the next field's key must survive: %q", result.Sanitized)
+	})
+
+	t.Run("json_field redacts a double-quoted value ending in a literal backslash before trailing text", func(t *testing.T) {
+		// The closing quote is followed by text rather than a field or line end,
+		// so neither bounded branch matched and the value went out in clear text.
+		// The last-resort branch masks it anyway (#10082).
+		result := r.Scan("\"password\": \"Abc123xyzQ\\\" (rotated)\nnext line\n")
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "json_field"))
+		assert.NotContains(t, result.Sanitized, "Abc123xyzQ")
+		assert.Contains(t, result.Sanitized, `" (rotated)`, "text after the value must survive")
+	})
+
+	t.Run("json_field masks a valid JSON value whose escaped quote is followed by a separator", func(t *testing.T) {
+		// Inside valid JSON a \" can only be an escaped quote, so a value such as
+		// "ab\",cdefgh" continues to the later quote. Stopping at the first one
+		// masked a fragment and left the rest of the value in invalid JSON (#10082).
+		for _, input := range []string{
+			`{"password":"ab\",cdefgh"}`,
+			`{"password":"ab\",cdefgh","x":1}`,
+			`{"password":"ab\",cdefgh\""}`,
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %s", input)
+			assert.True(t, json.Valid([]byte(result.Sanitized)),
+				"output must stay valid JSON for %s: %s", input, result.Sanitized)
+			assert.NotContains(t, result.Sanitized, "cdefgh", "input: %s", input)
 		}
 	})
 
