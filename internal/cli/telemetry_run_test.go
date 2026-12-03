@@ -745,17 +745,17 @@ func TestHarnessEnvLookup_OptionalJiraEmail(t *testing.T) {
 func TestDropEmptyOptionalRunnerEnv(t *testing.T) {
 	for _, empty := range []string{"", "  \n"} {
 		env := map[string]string{"FULLSEND_JIRA_EMAIL": empty, "FULLSEND_JIRA_TOKEN": "tok", "OTHER": ""}
-		dropEmptyOptionalRunnerEnv(env)
+		dropEmptyOptionalRunnerEnv(env, "jira")
 		assert.NotContains(t, env, "FULLSEND_JIRA_EMAIL")
 		assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": "tok", "OTHER": ""}, env)
 	}
 
 	env := map[string]string{"FULLSEND_JIRA_EMAIL": "bot@example.com"}
-	dropEmptyOptionalRunnerEnv(env)
+	dropEmptyOptionalRunnerEnv(env, "jira")
 	assert.Equal(t, "bot@example.com", env["FULLSEND_JIRA_EMAIL"])
 
 	env = map[string]string{}
-	dropEmptyOptionalRunnerEnv(env)
+	dropEmptyOptionalRunnerEnv(env, "jira")
 	assert.Empty(t, env)
 }
 
@@ -803,6 +803,60 @@ func TestHarnessEnvLookup_OAuthClientCredentials(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestHarnessEnvLookup_ForgeRunJiraTokenOptional verifies that a Jira
+// overlay declared on a forge-originated run may reference an absent
+// FULLSEND_JIRA_TOKEN without aborting the run, while a Jira-originated run
+// keeps requiring the credential (#9860).
+func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+	h := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"JIRA_TOKEN":      "${FULLSEND_JIRA_TOKEN}",
+		"JIRA_USER_EMAIL": "${FULLSEND_JIRA_EMAIL}",
+	}}}
+
+	for _, source := range []string{"github", "gitlab", "forgejo", ""} {
+		t.Run("forge/"+source, func(t *testing.T) {
+			lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, source) }
+			v, ok := lookup("FULLSEND_JIRA_TOKEN")
+			assert.True(t, ok, "an unset FULLSEND_JIRA_TOKEN must resolve on a forge-originated run")
+			assert.Empty(t, v)
+			require.NoError(t, h.ValidateRunnerEnvWith(lookup),
+				"a forge-originated run must not abort on an absent Jira credential")
+		})
+	}
+
+	lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "jira") }
+	_, ok := lookup("FULLSEND_JIRA_TOKEN")
+	assert.False(t, ok, "a Jira-originated run still requires the token")
+	err := h.ValidateRunnerEnvWith(lookup)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+	assert.NotContains(t, err.Error(), "FULLSEND_JIRA_EMAIL")
+
+	t.Setenv("FULLSEND_JIRA_TOKEN", "scoped-token")
+	v, ok := lookup("FULLSEND_JIRA_TOKEN")
+	assert.True(t, ok)
+	assert.Equal(t, "scoped-token", v)
+	require.NoError(t, h.ValidateRunnerEnvWith(lookup))
+}
+
+// TestDropEmptyOptionalRunnerEnvForgeRun verifies that an empty
+// FULLSEND_JIRA_TOKEN is omitted from the effective runner env on a
+// forge-originated run, so a script sees it absent instead of empty, while a
+// Jira-originated run keeps it (#9860).
+func TestDropEmptyOptionalRunnerEnvForgeRun(t *testing.T) {
+	env := map[string]string{"FULLSEND_JIRA_TOKEN": "", "OTHER": ""}
+	dropEmptyOptionalRunnerEnv(env, "github")
+	assert.Equal(t, map[string]string{"OTHER": ""}, env)
+
+	env = map[string]string{"FULLSEND_JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "jira")
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env)
+}
+
 // TestDropEmptyOptionalRunnerEnv_OAuth verifies that empty OAuth client
 // credentials are omitted, and an empty FULLSEND_JIRA_TOKEN is omitted on a
 // deployment that uses the client credentials (#9176).
@@ -810,12 +864,12 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "")
 	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "")
 	env := map[string]string{"FULLSEND_JIRA_CLIENT_ID": "", "FULLSEND_JIRA_CLIENT_SECRET": " ", "FULLSEND_JIRA_TOKEN": ""}
-	dropEmptyOptionalRunnerEnv(env)
-	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "the token is not optional without client credentials")
+	dropEmptyOptionalRunnerEnv(env, "jira")
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "the token is not optional on a Jira-originated run without client credentials")
 
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "client-id")
 	env = map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id", "FULLSEND_JIRA_TOKEN": ""}
-	dropEmptyOptionalRunnerEnv(env)
+	dropEmptyOptionalRunnerEnv(env, "jira")
 	assert.Equal(t, map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id"}, env)
 }
 

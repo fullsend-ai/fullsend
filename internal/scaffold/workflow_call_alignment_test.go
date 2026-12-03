@@ -788,16 +788,36 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 			for _, marker := range markers {
 				t.Run(marker, func(t *testing.T) {
 					section := extractStepSection(t, body, marker)
-					payloadExpr := "fromJSON(needs.route.outputs.event_payload)"
-					if marker == "Run harness agent" {
-						payloadExpr = "matrix.event_payload"
-					} else if wf == ".github/workflows/reusable-prioritize.yml" {
-						payloadExpr = "fromJSON(inputs.event_payload)"
+					// The retro stage always receives the credential set:
+					// it may file proposals in Jira from a forge event
+					// (#9860). The harness matrix path forwards it for a
+					// retro role or a Jira-originated run. Every other
+					// stage forwards it only for Jira-originated runs.
+					var expr func(name string) string
+					switch marker {
+					case "Run retro agent":
+						expr = func(name string) string { return "secrets." + name }
+					case "Run harness agent":
+						expr = func(name string) string {
+							return "(matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets." + name + " || ''"
+						}
+					default:
+						payloadExpr := "fromJSON(needs.route.outputs.event_payload)"
+						if wf == ".github/workflows/reusable-prioritize.yml" {
+							payloadExpr = "fromJSON(inputs.event_payload)"
+						}
+						expr = func(name string) string {
+							return payloadExpr + "._normalized_event.source.system == 'jira' && secrets." + name + " || ''"
+						}
 					}
-					assert.Contains(t, section, "jira-token: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+token+" || '' }}", "%s must pass the Jira token only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-email: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+email+" || '' }}", "%s must pass the optional Jira email only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-client-id: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}", "%s must pass the OAuth client ID only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-client-secret: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}", "%s must pass the OAuth client secret only for Jira-originated runs", marker)
+					assert.Contains(t, section, "jira-token: ${{ "+expr(token)+" }}", "%s must pass the Jira token for the runs it serves", marker)
+					assert.Contains(t, section, "jira-email: ${{ "+expr(email)+" }}", "%s must pass the optional Jira email for the runs it serves", marker)
+					assert.Contains(t, section, "jira-client-id: ${{ "+expr("FULLSEND_JIRA_CLIENT_ID")+" }}", "%s must pass the OAuth client ID for the runs it serves", marker)
+					assert.Contains(t, section, "jira-client-secret: ${{ "+expr("FULLSEND_JIRA_CLIENT_SECRET")+" }}", "%s must pass the OAuth client secret for the runs it serves", marker)
+					if marker == "Run retro agent" {
+						assert.Contains(t, section, "JIRA_BASE_URL: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}",
+							"a forge-originated retro needs the Jira site URL")
+					}
 				})
 			}
 		})
@@ -982,8 +1002,8 @@ func TestJiraSecretsActionWiring(t *testing.T) {
 		"jira-client-id":     "FULLSEND_JIRA_CLIENT_ID",
 		"jira-client-secret": "FULLSEND_JIRA_CLIENT_SECRET",
 	} {
-		assert.Contains(t, with, fmt.Sprintf("          %s: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.%s || '' }}", input, secretName),
-			"Run harness agent must pass %s as the %s action input only for Jira events", secretName, input)
+		assert.Contains(t, with, fmt.Sprintf("          %s: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.%s || '' }}", input, secretName),
+			"Run harness agent must pass %s as the %s action input for retro and Jira events", secretName, input)
 	}
 
 	shim := string(loadScaffoldFile("templates/shim-per-repo.yaml")(t))

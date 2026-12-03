@@ -760,7 +760,9 @@ and the delivery rules in the [harness field reference](../reference/harness-ref
 `FULLSEND_JIRA_EMAIL` is optional: an `env.runner` reference to it does not fail when it is
 unset, and the entry is omitted rather than passed empty. The OAuth client credentials
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are optional the same way, and
-`FULLSEND_JIRA_TOKEN` is optional while they are set. See
+`FULLSEND_JIRA_TOKEN` is optional while they are set, or when the run originated from a forge
+rather than Jira. A Jira-originated run still requires the token unless the client credentials
+are set. See
 [Jira repository secrets in agent runs](../guides/user/jira-integration.md#jira-repository-secrets-in-agent-runs).
 
 Repo-level setup (provider, profile, `~/.npmrc`, code/fix overlays):

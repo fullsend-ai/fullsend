@@ -580,8 +580,10 @@ run-status updates.
 | triage | The triage comment, label and component updates, and close actions as Jira transitions | No code artifacts |
 | code | A short code-stage update with the URL of the created or updated PR (GitHub target) or MR (GitLab target) | Branch, commits, PR or MR, review, and merge |
 
-Review, fix, and retro act on pull or merge request events on the code host and
-do not write to Jira.
+Review and fix act on pull or merge request events on the code host and do
+not write to Jira. Retro also starts from a code-host event, but it can file
+its proposals in Jira when the repository opts in with `FULLSEND_TRACKER=jira`;
+see [Retro proposals in Jira](#retro-proposals-in-jira).
 
 The post-scripts write to the issue at `FULLSEND_WORK_ITEM_URL`. Triage stops
 before any write if `FULLSEND_WORK_ITEM_KEY` does not match that URL, or if an
@@ -745,11 +747,16 @@ Host-side scripts receive them only when the harness declares them in
 
   The email reference does not fail validation when the secret is absent.
   The entry is dropped instead, so the script sees no `FULLSEND_JIRA_EMAIL`.
-  A missing `FULLSEND_JIRA_TOKEN` still fails the run when the harness
-  references it. A harness may also declare `FULLSEND_JIRA_CLIENT_ID` and
-  `FULLSEND_JIRA_CLIENT_SECRET`. These are optional in the same way, and with
-  client credentials set, `FULLSEND_JIRA_TOKEN` is optional too. One harness
-  can therefore declare both credential types.
+  `FULLSEND_JIRA_TOKEN` is required on a Jira-originated run, but optional on
+  a GitHub- or GitLab-originated run: a harness overlay may declare it to
+  file results in Jira, and a repository without the credential still runs
+  the agent instead of aborting validation (#9860). The reference resolves
+  empty, so the harness can detect the missing credential and skip its Jira
+  work. A harness may also declare
+  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. These are
+  optional in the same way, and with client credentials set,
+  `FULLSEND_JIRA_TOKEN` is optional on every run. One harness can therefore
+  declare both credential types.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,
@@ -789,6 +796,40 @@ In their Jira overlays, the built-in triage and code harnesses set
 `JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"` under `env.runner`, because their
 post-scripts read the `JIRA_*` names. Their `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` for the sandbox
 (see [Sandbox credentials and network access](#sandbox-credentials-and-network-access)).
+
+### Retro proposals in Jira
+
+Retro starts from a code-host event (a closed PR/MR or `/fs-retro`) but can
+file its validated proposals in Jira instead of the forge. The destination is
+a harness configuration, not a dispatch trigger: add a `base:` overlay to the
+retro harness with `FULLSEND_TRACKER: jira`, `RETRO_JIRA_PROJECT`, and the
+Jira credential mapping. Set `FULLSEND_TRACKER: jira` only when the
+repository has the Jira credential; otherwise the proposals skip Jira filing
+and the retrospective still posts its summary to the PR/MR.
+
+Dispatch forwards the Jira credential set to the retro role on
+GitHub-originated events, so the overlay's `env.runner` mapping resolves:
+
+| Name | Where | Required for retro Jira filing |
+|---|---|---|
+| `FULLSEND_JIRA_TOKEN` | Repository secret, forwarded as the `jira-token` action input | Yes, unless the OAuth client credentials are used |
+| `FULLSEND_JIRA_EMAIL` | Repository secret, forwarded as `jira-email` | Only for a bot user's token; omit it for a service account |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Repository secrets, forwarded as `jira-client-id` and `jira-client-secret` | Alternative to the token; set both |
+| `JIRA_BASE_URL` | Repository variable, forwarded to Jira-consuming agent runs | Yes, unless the overlay sets the site URL literally |
+| `RETRO_JIRA_PROJECT` | Retro harness `env.runner` | Yes; it must match `tracker.jira.project` or an allowed target |
+| `tracker.jira` | `.fullsend/config.yaml` | Yes; the CLI reads it for Jira issue creation |
+
+`fullsend repos install` writes the Jira secret set when the repository has
+Jira discovery enabled (see [Jira polling](../../cli/repos.md#jira-polling)).
+A repository that only files retro proposals in Jira without polling must
+provision the same secrets and variables itself. The credential set reaches
+only the retro action input; other forge-originated stages still receive no
+Jira credential.
+
+On a GitLab-originated run the project's CI/CD variables already reach the
+agent job, so the same overlay works without a dispatch change. Jira-originated
+runs are unchanged: they require the credential, and retro is not dispatched
+from Jira.
 
 ### Sandbox credentials and network access
 
