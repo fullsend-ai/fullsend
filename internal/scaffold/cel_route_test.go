@@ -1,9 +1,13 @@
 package scaffold
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -872,6 +876,92 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		require.NoError(t, err, "%s", out)
 		assert.Contains(t, out, "::warning::yq failed reading agent entries from config.base.yaml")
 	})
+}
+
+// TestValidateAgentsConfigStepTracksHasSettingsFields prevents the Route
+// workflow's yq precheck from drifting when AgentEntry.HasSettings gains a
+// new setting. The workflow must stay lightweight because it runs before the
+// dispatch CLI is installed, so parity is enforced by this repository test.
+func TestValidateAgentsConfigStepTracksHasSettingsFields(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", "internal", "config", "config.go"))
+	require.NoError(t, err)
+	file, err := parser.ParseFile(token.NewFileSet(), "config.go", content, 0)
+	require.NoError(t, err)
+
+	structFields := map[string]string{}
+	var hasSettings *ast.FuncDecl
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.TypeSpec:
+			if n.Name.Name != "AgentEntry" {
+				return true
+			}
+			st, ok := n.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, field := range st.Fields.List {
+				if len(field.Names) == 0 || field.Tag == nil {
+					continue
+				}
+				tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
+				yamlName := strings.Split(tag.Get("yaml"), ",")[0]
+				if yamlName != "" && yamlName != "-" {
+					structFields[field.Names[0].Name] = yamlName
+				}
+			}
+		case *ast.FuncDecl:
+			if n.Name.Name == "HasSettings" {
+				hasSettings = n
+			}
+		}
+		return true
+	})
+	require.NotNil(t, hasSettings)
+	require.Len(t, hasSettings.Recv.List, 1)
+	require.Len(t, hasSettings.Recv.List[0].Names, 1)
+	receiver := hasSettings.Recv.List[0].Names[0].Name
+
+	settings := map[string]bool{}
+	hasHarnessBlocks := false
+	ast.Inspect(hasSettings.Body, func(node ast.Node) bool {
+		selector, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if selector.Sel.Name == "HarnessBlocks" {
+			hasHarnessBlocks = true
+		}
+		base, ok := selector.X.(*ast.Ident)
+		if !ok || base.Name != receiver {
+			return true
+		}
+		if yamlName, ok := structFields[selector.Sel.Name]; ok {
+			settings[yamlName] = true
+		}
+		return true
+	})
+	if hasHarnessBlocks {
+		settings["harness"] = true
+	}
+	require.NotEmpty(t, settings)
+
+	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
+	checks := make(map[string]string, 2)
+	for _, marker := range []string{"BAD_SOURCE=$(yq", "BASE_ENTRIES=$(yq"} {
+		start := strings.Index(script, marker)
+		require.GreaterOrEqual(t, start, 0, "Route precheck must define %s", marker)
+		end := strings.IndexByte(script[start:], '\n')
+		if end < 0 {
+			end = len(script) - start
+		}
+		checks[marker] = script[start : start+end]
+	}
+	for yamlName := range settings {
+		for marker, expression := range checks {
+			assert.Contains(t, expression, "."+yamlName, "%s must account for AgentEntry.HasSettings field %q", marker, yamlName)
+		}
+	}
 }
 
 // TestCELRouteSanitizerCopiesMatch keeps the gha_text copies in the CEL

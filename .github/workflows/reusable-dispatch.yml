@@ -1562,6 +1562,8 @@ jobs:
           # counts as unset. It runs per entry, so a bad merge key elsewhere
           # in the file does not fail this check. A yq failure is reported;
           # fullsend run validates the entries again.
+          # TestValidateAgentsConfigStepTracksHasSettingsFields keeps this
+          # mirrored predicate in parity with config.AgentEntry.HasSettings.
           YQ_ERR=$(mktemp)
           BAD_SOURCE=$(yq '.agents[] | explode(.) | select(type == "!!map" and .enabled != false and (.source == null or .source == "") and (.runtime == null and .model == null and .effort == null and .subagents == null and ((.trigger == null) or (.trigger | tostring | test("^\\s*$"))) and (((.harness | type) != "!!map") or ((.harness | length) == 0)) and (((.entities | type) != "!!map") or ((.entities | length) == 0)))) | ((.enabled // "unset") | tostring) + " " + ((.name // "") | downcase)' .fullsend/config.yaml 2>"$YQ_ERR") || {
             echo "::warning::yq failed checking agent entries without a source — see logs"
