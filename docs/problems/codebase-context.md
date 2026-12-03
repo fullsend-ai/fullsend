@@ -4,11 +4,13 @@ How do agents acquire sufficient understanding of a codebase to operate effectiv
 
 ## The context problem
 
-Agents can begin tasks with different levels of familiarity with a codebase.
-Research from ETH Zürich (2026) found that auto-generated or verbose context
-files hurt agent performance while increasing costs by 20%+. Human-written,
-minimal files with specific non-obvious instructions showed consistent
-improvements.
+An agent's starting context may include task details, harness instructions,
+repository guidance files such as `AGENTS.md` or `CLAUDE.md`, and information
+it discovers by inspecting the code. Which sources are available varies by
+tool and task. Research from ETH Zürich (2026) found that auto-generated or
+verbose context files hurt agent performance while increasing costs by 20%+.
+Human-written, minimal files with specific non-obvious instructions showed
+consistent improvements.
 
 The implication: context files are high-leverage but dangerous. Every bad line multiplies across every task. The question isn't whether to have them, but what goes in them and what doesn't.
 
