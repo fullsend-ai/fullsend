@@ -28,9 +28,14 @@ func lockThenReplay(t *testing.T, dir string, policy fetch.FetchPolicy, allowlis
 	t.Helper()
 	printer := ui.New(io.Discard)
 
+	// The global policy is flipped only for the lock run and restored right
+	// after, so the helper never touches package state past this point; the
+	// loads below take their policy through ComposeOpts.FetchPolicy.
+	prevPolicy := fetch.DefaultPolicy
 	fetch.DefaultPolicy = policy
-	t.Cleanup(func() { fetch.DefaultPolicy = fetch.FetchPolicy{} })
-	require.NoError(t, runLock(context.Background(), "code", dir, "", false, resolveFlags{treeFetcher: treeFetcher}, printer))
+	lockErr := runLock(context.Background(), "code", dir, "", false, resolveFlags{treeFetcher: treeFetcher}, printer)
+	fetch.DefaultPolicy = prevPolicy
+	require.NoError(t, lockErr)
 
 	lf, err := lock.Load(filepath.Join(dir, "lock.yaml"))
 	require.NoError(t, err)
@@ -214,10 +219,14 @@ func TestResolveFromLock_URLBaseScriptsKeepChildScripts(t *testing.T) {
 }
 
 // A URL base's api_servers[].script is recorded in the lock as
-// api_servers[N].script, and lock replay restores it: the replayed entry
-// names the cached, executable copy fetched from the base's source, not a
-// path resolved against the local .fullsend directory (AISDLC-545 ac_2).
-func TestResolveFromLock_URLBaseAPIServerScriptRestored(t *testing.T) {
+// api_servers[N].script. The replay does not resolve it: the offline
+// LoadWithBase already set the cached copy fetched from the base's source,
+// and the replay verifies the pinned cache (readable, executable, same
+// path) instead of a path resolved against the local .fullsend directory.
+// The write path — an entry replacing a slot that still holds its URL — is
+// pinned by TestResolveFromLock_APIServerScriptEntryReplacesURLHolder
+// (AISDLC-545 ac_2).
+func TestResolveFromLock_URLBaseAPIServerScriptReplayVerifiesPinnedCache(t *testing.T) {
 	apiScript := []byte("#!/bin/sh\necho base api\n")
 	policyContent := []byte("# child policy\n")
 	baseContent := []byte("role: test\napi_servers:\n  - name: api\n    script: scripts/api.sh\n")
@@ -237,7 +246,9 @@ func TestResolveFromLock_URLBaseAPIServerScriptRestored(t *testing.T) {
 		"config.yaml": fmt.Sprintf("allowed_remote_resources:\n  - %q\n", srv.URL+"/"),
 	})
 
+	prevPolicy := fetch.DefaultPolicy
 	before, after := lockThenReplay(t, dir, policy, []string{srv.URL + "/"}, nil)
+	assert.Equal(t, prevPolicy, fetch.DefaultPolicy, "lockThenReplay restores the global fetch policy")
 
 	// fullsend lock records the script as a dependency.
 	lf, err := lock.Load(filepath.Join(dir, "lock.yaml"))
@@ -254,7 +265,8 @@ func TestResolveFromLock_URLBaseAPIServerScriptRestored(t *testing.T) {
 	assert.Equal(t, srv.URL+"/scripts/api.sh", scriptDep.URL)
 	assert.Equal(t, fetch.ComputeSHA256(apiScript), scriptDep.SHA256)
 
-	// Replay restores the cached copy.
+	// Replay verifies the pinned cache: LoadWithBase set this path, and the
+	// entry must keep it.
 	require.Len(t, after.APIServers, 1)
 	assert.Equal(t, "api", after.APIServers[0].Name)
 	assert.False(t, harness.IsURL(after.APIServers[0].Script))
@@ -269,8 +281,9 @@ func TestResolveFromLock_URLBaseAPIServerScriptRestored(t *testing.T) {
 }
 
 // The lock entry api_servers[0].script was recorded for the base's slot 0.
-// When the merged list also holds the child's own entry, replay must restore
-// only the base's slot and leave the child's local script alone.
+// When the merged list also holds the child's own entry, the offline
+// LoadWithBase sets the base's slot to its cached copy and leaves the child's
+// local script alone; the replay only verifies the pinned cache.
 func TestResolveFromLock_URLBaseAPIServerScriptKeepsChildEntry(t *testing.T) {
 	apiScript := []byte("#!/bin/sh\necho base api\n")
 	policyContent := []byte("# child policy\n")
@@ -301,7 +314,89 @@ func TestResolveFromLock_URLBaseAPIServerScriptKeepsChildEntry(t *testing.T) {
 		"the child's own api server script must keep its local path")
 	got, err := os.ReadFile(after.APIServers[0].Script)
 	require.NoError(t, err)
-	assert.Equal(t, apiScript, got, "the base's api server script is restored from the lock")
+	assert.Equal(t, apiScript, got, "the base's api server script is the cached copy LoadWithBase fetched from its source")
+}
+
+// Each row pins one edge of the api_servers lock-replay contract, replaying a
+// hand-written entry against a hand-built harness (the recorder side is
+// compose's, pinned by the lockThenReplay tests above at index 0): an entry
+// dispatches on its recorded field name and replaces only a merged slot that
+// still holds the recorded URL, so it can never write a foreign slot — not at
+// another index, not through another field family's entry.
+func TestResolveFromLock_APIServerScriptReplayContract(t *testing.T) {
+	content := []byte("#!/bin/sh\necho locked\n")
+	hash := fetch.ComputeSHA256(content)
+	const slotURL = "https://example.com/scripts/api.sh"
+	const otherURL = "https://example.com/scripts/other.sh"
+
+	for name, tc := range map[string]struct {
+		entry     lock.DependencyEntry
+		slots     []harness.APIServer
+		hostFiles []harness.HostFile
+		changed   map[int]bool
+	}{
+		"an entry at index 1 replaces merged slot 1": {
+			entry: lock.DependencyEntry{Field: "api_servers[1].script", URL: slotURL, SHA256: hash},
+			slots: []harness.APIServer{
+				{Name: "local", Script: "/work/scripts/local.sh"},
+				{Name: "api", Script: slotURL},
+			},
+			changed: map[int]bool{1: true},
+		},
+		"a slot holding a different URL is not replaced": {
+			entry: lock.DependencyEntry{Field: "api_servers[0].script", URL: slotURL, SHA256: hash},
+			slots: []harness.APIServer{{Name: "api", Script: otherURL}},
+		},
+		"an out-of-range index is a no-op": {
+			entry: lock.DependencyEntry{Field: "api_servers[9].script", URL: slotURL, SHA256: hash},
+			slots: []harness.APIServer{{Name: "api", Script: slotURL}},
+		},
+		"a host_files entry never writes an api_servers slot": {
+			entry:     lock.DependencyEntry{Field: "host_files[0].src", URL: slotURL, SHA256: hash},
+			slots:     []harness.APIServer{{Name: "api", Script: slotURL}},
+			hostFiles: []harness.HostFile{{Src: slotURL}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, fetch.CachePut(root, slotURL, content))
+
+			h := &harness.Harness{
+				APIServers:             tc.slots,
+				HostFiles:              tc.hostFiles,
+				AllowedRemoteResources: []string{"https://example.com/"},
+			}
+			before := make([]string, len(h.APIServers))
+			for i, s := range h.APIServers {
+				before[i] = s.Script
+			}
+			beforeHost := ""
+			if len(h.HostFiles) > 0 {
+				beforeHost = h.HostFiles[0].Src
+			}
+
+			entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{tc.entry}}
+			_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			require.NoError(t, err)
+
+			for i, s := range h.APIServers {
+				if tc.changed[i] {
+					assert.True(t, strings.HasSuffix(s.Script, "/content"), "slot %d replaced by the cached copy", i)
+					got, err := os.ReadFile(s.Script)
+					require.NoError(t, err)
+					assert.Equal(t, content, got, "slot %d", i)
+					info, err := os.Stat(s.Script)
+					require.NoError(t, err)
+					assert.NotZero(t, info.Mode()&0o111, "slot %d is executable", i)
+				} else {
+					assert.Equal(t, before[i], s.Script, "slot %d untouched", i)
+				}
+			}
+			if len(h.HostFiles) > 0 {
+				assert.Equal(t, beforeHost, h.HostFiles[0].Src, "a host_files entry is verification-only")
+			}
+		})
+	}
 }
 
 // Script entries replace a field that holds their URL and nothing else.
