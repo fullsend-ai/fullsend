@@ -659,6 +659,24 @@ Every other pattern has already been applied to the decoded key or value, so a
 match on the serialized bytes would be a redaction placeholder plus JSON escape
 characters, not a secret (#5705).
 
+A private-key block can also span members or records: one string holds the BEGIN
+marker, another the body, a third the END marker. Masking any of them would hide
+the marker from every later scan, so such a block is detected on a decoded view
+of the document or stream before anything is rewritten, and handled where it
+lives. The members the match starts and ends in carry marker text, so they are
+always masked — even when a marker is split across two members and neither
+fragment looks like one alone. A member in between is masked when it carries a
+block marker, a run that looks like body material (16+ base64 characters mixing
+upper case, lower case and a digit, and not hex only), or when the joined text of
+consecutive members does, which is what catches a body split into short chunks. An
+object key keeps its name unless the name itself is block content, so a document
+that merely quotes the PEM header in one finding and the footer in another keeps
+the shape `review-result.schema.json` accepts, including its enum-valued fields.
+A body split so that one-character and longer chunks alternate is a known
+residual; uniform chunks and complete body lines are masked. Records that carry
+part of a block across a record boundary are replaced with a fail-closed marker
+instead, because the framing itself cannot be rewritten.
+
 Some content cannot be redacted in place. A JSON document or JSONL record is
 replaced with a valid fail-closed marker instead — never with corrupted
 syntax — when a redaction would invalidate the JSON or a match spans record

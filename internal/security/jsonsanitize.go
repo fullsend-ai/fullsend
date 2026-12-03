@@ -19,10 +19,16 @@ import (
 // reason into an operator alert, because a replaced file loses whatever the
 // agent wrote into it (#5705).
 const (
-	failClosedInvalidJSON     = `{"error":"output removed because redaction would invalidate JSON"}`
-	failClosedCrossRecordJSON = `{"error":"output removed because output contained a cross-record secret"}`
-	FailClosedUnwritableJSON  = `{"error":"output removed because it could not be redacted"}`
+	failClosedInvalidJSON      = `{"error":"output removed because redaction would invalidate JSON"}`
+	failClosedCrossRecordJSON  = `{"error":"output removed because output contained a cross-record secret"}`
+	failClosedSpansMembersJSON = `{"error":"output removed because a private key block spans JSON framing"}`
+	FailClosedUnwritableJSON   = `{"error":"output removed because it could not be redacted"}`
 )
+
+// privateKeyMask replaces each JSON string value that carries key material from a
+// private-key block spanning JSON framing, and any key name that carries block
+// text itself.
+const privateKeyMask = "[REDACTED PRIVATE KEY]"
 
 // utf8BOM is the encoding mark some tooling writes at the start of a UTF-8
 // file. encoding/json does not accept it as leading content, so a document that
@@ -75,6 +81,7 @@ var outputRemovalMarkers = []struct {
 }{
 	{failClosedInvalidJSON, "redaction would invalidate JSON"},
 	{failClosedCrossRecordJSON, "a secret spanned multiple records"},
+	{failClosedSpansMembersJSON, "a private key block spans JSON framing"},
 	{FailClosedUnwritableJSON, "it could not be redacted"},
 }
 
@@ -144,7 +151,19 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// every return below puts it back, so it is stripped once here.
 	body := bytes.TrimPrefix(doc, utf8BOM)
 	trimmed := bytes.TrimSpace(body)
-	rebuilt, findings, err := rewriteJSONTokens(trimmed, p)
+	// A block that spans members is invisible to both the leaf scan and the
+	// written-bytes scan once a member is masked, and its markers may be
+	// \u-escaped in the raw bytes. The decoded view is the only place it is
+	// visible, so it is consulted before anything is rewritten.
+	spans := collectJSONLeaves(trimmed).spanningPrivateKeys()
+	if spans.unmappable > 0 {
+		// The view is built from the leaves themselves, so localization should
+		// never fail. If the walks ever disagree, fail closed rather than write
+		// bytes that may still carry the block.
+		return restoreBOM(doc, preserveTrailingNewline([]byte(failClosedSpansMembersJSON), doc)),
+			[]Finding{privateKeySpanFinding(spans.unmappable, false)}, nil
+	}
+	rebuilt, findings, err := rewriteJSONTokens(trimmed, p, spans)
 	if err != nil {
 		// json.Valid accepted the text and the walk uses the same scanner, so
 		// this is a decoder limit rather than a syntax error. Return the error
@@ -152,12 +171,16 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 		return nil, nil, fmt.Errorf("could not sanitize JSON document: %w", err)
 	}
 	out := body
-	if len(findings) > 0 {
+	if len(findings) > 0 || spans.localized > 0 {
 		out = rebuilt
 	}
+	if spans.localized > 0 {
+		findings = append(findings, privateKeySpanFinding(spans.localized, true))
+	}
 	// Scan the bytes that will actually be written, for the whole-value secrets
-	// a leaf scan cannot see: a registered runtime value, or a private-key block
-	// that spans JSON framing and so cannot be mapped back to a single leaf.
+	// a leaf scan cannot see: a runtime value or a private-key block that spans
+	// JSON framing (for example a PEM block split across members) and so cannot
+	// be mapped back to a single leaf.
 	sanitizedOut, outputFindings := redactJSONOutput(out, p)
 	if bytes.Equal(sanitizedOut, body) {
 		// Nothing changed: hand the document back exactly as received. Running
@@ -169,10 +192,472 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	return restoreBOM(doc, preserveTrailingNewline(sanitizedOut, body)), append(findings, outputFindings...), nil
 }
 
-// decodedViewNormalizer normalizes decoded JSON text the same way the per-leaf
-// scan does, so a key or value is matched and written back in one spelling:
-// invisible characters stripped and compatibility forms folded.
+// privateKeySpanFinding reports the private-key blocks that span JSON framing.
+// localized says whether they were masked in the members that carried them or
+// the whole document had to be dropped.
+func privateKeySpanFinding(blocks int, localized bool) Finding {
+	detail := fmt.Sprintf("%d private key block(s) span JSON framing; masked the string values carrying them", blocks)
+	if !localized {
+		detail = "Private key block spans JSON framing and cannot be localized; output removed"
+	}
+	return Finding{
+		Scanner:  "secret_redactor",
+		Name:     "private_key",
+		Severity: "critical",
+		Detail:   detail,
+	}
+}
+
+// privateKeyRe is the structural private-key pattern. A block that spans JSON
+// framing has to be detected on the raw document: running the whole pipeline
+// first lets a sensitive-named member mask the BEGIN marker and hide it.
+var privateKeyRe = func() *regexp.Regexp {
+	for _, pattern := range defaultStructuralPatterns() {
+		if pattern.name == "private_key" {
+			return pattern.regex
+		}
+	}
+	panic("private_key structural pattern is missing")
+}()
+
+// privateKeyMarkerRe matches a private-key marker line, including the fragments a
+// marker is reduced to when it is split across members. It marks the text a
+// multi-member block carries into a key name or string value, so nothing that is
+// block content is written back as structure. The quoted markers are the ones
+// privateKeyRe delimits a block with.
+var privateKeyMarkerRe = regexp.MustCompile(`-----BEGIN|-----END|PRIVATE KEY-----`)
+
+// privateKeyMaterialRe matches a run of candidate PEM body material: the base64
+// alphabet (which covers hex) at a length no short identifier or enum value
+// reaches. A string value covered by a framing-spanning block is masked only
+// when it holds a marker or a run pemBodyRun accepts, because a lazy pattern that
+// runs from one member's BEGIN to another member's END also covers the members
+// between them. Masking those unconditionally replaced structural values — a
+// finding's severity, category, action or repo, all of which the review schema
+// constrains to enums and patterns — so the review failed validation and was not
+// posted, which is the #5705 outcome.
+//
+// The length floor alone does not separate body material from free text: a long
+// word ("misconfiguration") and a file path ("internal/security/jsonsanitize")
+// both reach 16 characters using only base64 characters, and a path adds a slash
+// that reads as base64 padding or division. pemBodyRun therefore also requires
+// the case and digit mix a base64 body carries and a word or a path does not.
+// A single member can hold only one line of the body, so a body split into short
+// or digit-free chunks is decided by the joined text of consecutive members
+// instead (maskSpanBody).
+var privateKeyMaterialRe = regexp.MustCompile(`[A-Za-z0-9+/]{16,}=*`)
+
+// pemBodyRunRe matches a maximal run of base64 characters inside a leaf. A body
+// fragment can be embedded in surrounding text or line framing — "part: MIIEowIB",
+// or a chunk stored together with the newline that ended the line — so the runs,
+// not the whole value, are what join a body. A run of two or more characters
+// joins the candidate body directly. A run of exactly one character is
+// ambiguous — it is as likely to be free text as a body fragment — so it joins
+// only while the candidate run is still empty or entirely single-character:
+// a body stored one character per member is reconstructed and decided on its
+// joined text (pemBodyJoined), while an isolated single-character free-text
+// value between a quoted marker pair keeps its content. A body split so that
+// one-character and longer chunks alternate is not reconstructed (a known
+// residual); uniform chunks and whole body lines are.
+var pemBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+/]+=*`)
+
+// pemBodyRuns returns the base64 runs of a leaf's text concatenated, or nil when
+// the leaf carries no run at all. Surrounding prose, punctuation and whitespace
+// stay out of the joined text, while an embedded body fragment (a "part:" prefix,
+// a trailing newline) is still collected instead of breaking the run (#5705).
+func pemBodyRuns(text []byte) []byte {
+	runs := pemBodyRunRe.FindAll(text, -1)
+	if len(runs) == 0 {
+		return nil
+	}
+	var material []byte
+	for _, run := range runs {
+		material = append(material, run...)
+	}
+	return material
+}
+
+// schemaConstrainedFields is the set of review schema keys whose values are
+// structural (enums, file paths, repository identifiers) rather than key material.
+// When a quoted marker pair covers a review result, these fields are protected
+// from joining candidate PEM body runs so schema validation is not broken (#5705).
+var schemaConstrainedFields = map[string]bool{
+	"action":     true,
+	"category":   true,
+	"severity":   true,
+	"file":       true,
+	"repo":       true,
+	"head_sha":   true,
+	"id":         true,
+	"dimension":  true,
+	"reason":     true,
+	"pr_number":  true,
+	"line":       true,
+	"actionable": true,
+}
+
+// isSchemaConstrainedField reports whether a value under memberKey is a
+// schema-constrained review field rather than candidate key material.
+func isSchemaConstrainedField(memberKey, value string) bool {
+	if !schemaConstrainedFields[memberKey] {
+		return false
+	}
+	if textCarriesKeyMaterial([]byte(value)) {
+		return false
+	}
+	return true
+}
+
+// jsonProvenance accumulates an order-preserving view of the decoded strings
+// in a document so a private-key block that spans members can be detected after
+// JSON decoding. The raw bytes are not usable for this: a member may encode a
+// marker with \u escapes, and masking a sensitive member removes the BEGIN
+// marker before the rewritten document is scanned.
+type jsonProvenance struct {
+	decoded bytes.Buffer
+	ranges  []recordSpan
+	// keys marks the entries in ranges that are object keys rather than string
+	// values. Key names are the document's structure, so a block that spans
+	// them is neutralized differently from a block that spans values.
+	keys       []bool
+	memberKeys []string
+}
+
+// decodedViewNormalizer normalizes decoded JSON text before it is matched for
+// framing-spanning secrets, so a marker obfuscated with zero-width or bidi
+// characters is normalized exactly as the per-leaf scan normalizes it.
 var decodedViewNormalizer = NewUnicodeNormalizer()
+
+// addString appends one decoded key or string value to the view and records its
+// byte range so a match can be mapped back to the leaves that carry it.
+func (v *jsonProvenance) addString(s string, isKey bool, memberKey string) {
+	s = decodedViewNormalizer.Scan(s).Sanitized
+	start := v.decoded.Len()
+	v.decoded.WriteString(s)
+	v.decoded.WriteByte('\n')
+	v.ranges = append(v.ranges, recordSpan{start: start, end: v.decoded.Len() - 1})
+	v.keys = append(v.keys, isKey)
+	v.memberKeys = append(v.memberKeys, memberKey)
+}
+
+// privateKeySpans is the result of looking for private-key blocks that span the
+// keys and values of one document.
+type privateKeySpans struct {
+	// covered holds the indexes of the string values that carry part of a block
+	// spanning more than one leaf. Every covered value is replaced whole.
+	covered map[int]bool
+	// maskedKeys holds the indexes of the object keys whose own name carries
+	// block content — a marker, or a run of base64 body material — so the name
+	// is key material rather than structure.
+	maskedKeys map[int]bool
+	// localized counts the blocks that were mapped onto leaves.
+	localized int
+	// unmappable counts the blocks that no leaf range covers.
+	unmappable int
+}
+
+// spanningPrivateKeys finds the private-key blocks in the decoded view that are
+// not contained in a single key or value, and maps each one onto the leaves it
+// covers. Containment is checked per match: a lazy pattern can start at one
+// leaf's BEGIN and end at another leaf's END, and counting differences would let
+// that match cancel out a complete leaf block.
+//
+// A block whose markers sit in different members is not proof that key material
+// spans them — a review that quotes the header in one finding and the footer in
+// another matches too — so only the members the match carries block content into
+// are touched. The strings the match starts and ends in carry marker text and are
+// masked unconditionally; a string value in between is masked when it holds a
+// block marker or base64 body material (valueCarriesKeyMaterial) or when the
+// joined text of its neighbours looks like a PEM body line (maskSpanBody). Those
+// are the two shapes key material takes in a member, while the free text and enum
+// values between a quoted marker pair stay readable, so a review result keeps its
+// shape instead of failing schema validation and being dropped (#5705). An object
+// key keeps its name unless the match starts or ends in it, or the name itself
+// carries block content — a marker or a run of base64 body material: key names are
+// the document's structure, and masking them would drop a required field such as a
+// finding's severity, category or file and make the document fail schema
+// validation. A key name that is itself a body line is not structure, though; it is
+// key material, and leaving it writes the body back after the markers are masked,
+// where the written-bytes rescan can no longer see the block (#5705).
+func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
+	spans := privateKeySpans{covered: map[int]bool{}, maskedKeys: map[int]bool{}}
+	for _, match := range privateKeyRe.FindAllIndex(v.decoded.Bytes(), -1) {
+		if v.leafContaining(match[0], match[1]) >= 0 {
+			// A block inside one leaf is that leaf's own scan.
+			continue
+		}
+		var hit []int
+		for i, r := range v.ranges {
+			if r.start < match[1] && match[0] < r.end {
+				hit = append(hit, i)
+			}
+		}
+		if len(hit) == 0 {
+			spans.unmappable++
+			continue
+		}
+		spans.localized++
+		// The middle members are decided together: a body split into chunks
+		// that are each shorter than the material floor is only recognizable
+		// once they are joined.
+		v.maskSpanBody(hit, &spans)
+		for pos, i := range hit {
+			// The match begins with a BEGIN marker and ends with an END marker, so
+			// the leaves it starts and ends in always carry marker text. They are
+			// masked even when the marker itself is split across two members and
+			// neither fragment matches privateKeyMarkerRe on its own.
+			atBoundary := pos == 0 || pos == len(hit)-1
+			if v.keys[i] {
+				if atBoundary || v.valueCarriesKeyMaterial(i) {
+					spans.maskedKeys[i] = true
+				}
+				continue
+			}
+			if atBoundary || v.valueCarriesKeyMaterial(i) {
+				spans.covered[i] = true
+			}
+		}
+	}
+	return spans
+}
+
+// maskSpanBody covers the string values between a framing-spanning block's
+// boundary members when their joined text looks like PEM body material. A member
+// holds one line of the body, and an agent can split the body so that every line
+// is short or digit-free; a per-member test then accepts none of them and writes
+// the body back after the markers are masked, where the written-bytes rescan can
+// no longer see the block (#5705). Consecutive candidate segments are therefore
+// decided together, whatever their individual length: the base64 runs embedded in
+// a member are collected (pemBodyRuns), so surrounding prose, a "part:" prefix or
+// the newline an agent kept with a body line does not break the run, and the
+// joined text is what has to look like a body line. An object key never joins the
+// run — a key is structure,
+// and letting one into the joined text renames required schema keys (severity,
+// category, file) — but it does not break the run either: the values on either
+// side of a key are still consecutive body chunks once the key names are ignored,
+// so a body stored in separate object members is reconstructed and masked. A
+// member that carries a single base64 character joins only while the run is
+// empty or entirely single-character, so a body stored one character per member
+// is reconstructed while an isolated single-character value keeps its content; a
+// body whose one-character and longer chunks interleave is a known residual and
+// is not reconstructed. A key
+// whose own name is a body line is masked on its own instead
+// (spanningPrivateKeys).
+func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
+	var group []int
+	var joined []byte
+	// bodySeeded says the current run was restarted at a recognized body line.
+	bodySeeded := false
+	// allSingle says every member of the current run carried a one-character
+	// base64 run. A one-character value cannot be told from free text, so it
+	// only joins a run that is still empty or all-single: a run of many
+	// single-character values is a body stored one character per member and is
+	// decided on its joined text (pemBodyJoined), while an isolated
+	// single-character value following a body line stays free text (#5705).
+	allSingle := true
+	flush := func() {
+		if len(group) == 0 {
+			bodySeeded = false
+			return
+		}
+		if bodySeeded || pemBodyJoined(joined) {
+			for _, i := range group {
+				spans.covered[i] = true
+			}
+		}
+		group = group[:0]
+		joined = joined[:0]
+		bodySeeded = false
+		allSingle = true
+	}
+	for pos, i := range hit {
+		if pos == 0 || pos == len(hit)-1 {
+			flush()
+			continue
+		}
+		if v.keys[i] {
+			// The key is structure, not a body chunk: skip it without breaking
+			// the run (see the doc comment).
+			continue
+		}
+		valBytes := v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end]
+		if isSchemaConstrainedField(v.memberKeys[i], string(valBytes)) {
+			// A schema-constrained field (severity, category, file, etc.) is
+			// review structure, not key material: it never joins a candidate
+			// run and breaks any pending run (#5705).
+			flush()
+			continue
+		}
+		if v.valueCarriesKeyMaterial(i) {
+			// A value that is a complete body line on its own is covered by the
+			// main loop. It ends the preceding run — the structural values before
+			// it ("severity", "category", "file") must not be joined into a mask
+			// with it — but the run restarts at this leaf, so a short fragment
+			// that follows it ("AQAB", or "part: MIIEowIB") is still
+			// reconstructed and masked instead of surviving once the markers are
+			// gone (#5705).
+			spans.covered[i] = true
+			flush()
+			bodySeeded = true
+		}
+		material := pemBodyRuns(valBytes)
+		if len(material) == 0 {
+			flush()
+			continue
+		}
+		if len(material) == 1 && !allSingle {
+			// A one-character value must not extend a run that already holds a
+			// longer member, or a lone free-text character after a body line
+			// would be masked. Flush and restart so a body stored one character
+			// per member is still decided on its own joined text.
+			flush()
+		}
+		allSingle = allSingle && len(material) == 1
+		group = append(group, i)
+		joined = append(joined, material...)
+	}
+	flush()
+}
+
+// valueCarriesKeyMaterial reports whether the decoded key or string value at
+// index i has to be replaced whole: it carries a block marker, or one of its runs
+// holds base64 body material.
+func (v *jsonProvenance) valueCarriesKeyMaterial(i int) bool {
+	return textCarriesKeyMaterial(v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end])
+}
+
+// textCarriesKeyMaterial reports whether a decoded key or value's text carries a
+// block marker or a run of base64 body material. A leaf outside those two shapes
+// is free text or a schema-constrained token that a framing-spanning match only
+// covers because a lazy pattern ran from one member's marker to another's, so it
+// keeps its content.
+func textCarriesKeyMaterial(text []byte) bool {
+	if privateKeyMarkerRe.Match(text) {
+		return true
+	}
+	// Every run is checked, not only the first. A value can prefix the body with
+	// a hash or an id (a "sha <hex> <body>" note), and stopping at that first
+	// hex-only run wrote the body back after the markers had been masked, where
+	// the written-bytes rescan can no longer see the block (#5705).
+	for _, run := range privateKeyMaterialRe.FindAll(text, -1) {
+		if pemBodyRun(run) {
+			return true
+		}
+	}
+	return false
+}
+
+// pemBodyRun reports whether run looks like a line of PEM body material rather
+// than a hash, an id, a file path or a long word. A base64 body mixes upper case,
+// lower case and digits and carries a character outside the hex range, while a
+// hex run has no base64-only character, a word such as "misconfiguration" has
+// neither an upper-case letter nor a digit, and a path such as
+// "internal/security/jsonsanitize" adds a slash but no upper case or digit.
+// Requiring the full mix keeps a hex-only run from masking a required field
+// (head_sha, id, file) and loses no realistic body: a 64-character line, or a
+// partial final line, almost always has all four.
+func pemBodyRun(run []byte) bool {
+	var upper, lower, digit, base64Only bool
+	for _, b := range run {
+		switch {
+		case b >= 'a' && b <= 'z':
+			lower = true
+			base64Only = base64Only || b > 'f'
+		case b >= 'A' && b <= 'Z':
+			upper = true
+			base64Only = base64Only || b > 'F'
+		case b >= '0' && b <= '9':
+			digit = true
+		case b == '+' || b == '/' || b == '=':
+			base64Only = true
+		}
+	}
+	return upper && lower && digit && base64Only
+}
+
+// pemBodyJoined reports whether the concatenated text of consecutive member
+// segments looks like PEM body material. It is the check maskSpanBody applies to
+// a body split across members: a chunk on its own may be shorter than the
+// material floor or carry no digit, but the joined body reconstructs both. It
+// still requires upper case, lower case and a base64-only character, which a hex
+// SHA, a lowercase word, a path and free text do not have.
+//
+// A joined run is not automatically a body, though: consecutive schema values
+// read as concatenated words — a finding's "critical", "ssrf" and "Makefile" join
+// to "criticalssrfMakefile", which carries the case and base64 mix on its own. A
+// body line is base64 of binary key material, so it scatters separate runs of
+// upper-case letters through the text, while an enum or a filename the schema
+// constrains is a word with a single upper-case run at most ("Makefile",
+// "README", "Makefile2"). A digit alone does not separate the two: the trailing
+// "2" of "Makefile2" is also a digit, and treating it as proof of key material
+// masked a finding's severity, category and file. A joined run therefore needs a
+// multi-letter upper-case run that is followed by lower case (hasMixedUpperRun)
+// to be body material. A body split so that every such run fell into one segment
+// that broke the run is not recognized
+// here; such a body is still caught member by member when a member is a whole
+// body line (pemBodyRun), and the alternative — treating every value between
+// quoted markers as body — masked required schema fields and lost the review
+// (#5705).
+func pemBodyJoined(joined []byte) bool {
+	if len(joined) < 16 {
+		return false
+	}
+	var upper, lower, base64Only bool
+	for _, b := range joined {
+		switch {
+		case b >= 'a' && b <= 'z':
+			lower = true
+			base64Only = base64Only || b > 'f'
+		case b >= 'A' && b <= 'Z':
+			upper = true
+			base64Only = base64Only || b > 'F'
+		case b == '+' || b == '/' || b == '=':
+			base64Only = true
+		}
+	}
+	if !upper || !lower || !base64Only {
+		return false
+	}
+	return hasMixedUpperRun(joined)
+}
+
+// hasMixedUpperRun reports whether text carries a run of at least two upper-case
+// letters that is immediately followed by a lower-case letter. That is the shape
+// base64 of binary material scatters through a line ("MIIEow", "QWERTYuiop"):
+// capitals recur inside a word and are followed by lower case. A schema word or
+// filename produces a single leading capital ("Makefile"), a trailing digit that
+// resets the run ("Makefile2"), or an all-capitals token at the end of the word
+// ("README"), and none of those is followed by lower case after a multi-letter
+// run. A digit alone therefore no longer settles the question, which is what let
+// "Makefile2" mask required schema fields (#5705).
+func hasMixedUpperRun(text []byte) bool {
+	run := 0
+	for _, b := range text {
+		switch {
+		case b >= 'A' && b <= 'Z':
+			run++
+		case b >= 'a' && b <= 'z':
+			if run >= 2 {
+				return true
+			}
+			run = 0
+		default:
+			run = 0
+		}
+	}
+	return false
+}
+
+// leafContaining returns the index of the leaf that fully contains [start, end),
+// or -1 when no single leaf does.
+func (v *jsonProvenance) leafContaining(start, end int) int {
+	for i, r := range v.ranges {
+		if r.start <= start && end <= r.end {
+			return i
+		}
+	}
+	return -1
+}
 
 // preserveTrailingNewline drops the newline json.Encoder always appends and
 // restores the document's own trailing newline, so a rewrite never changes the
@@ -206,10 +691,10 @@ func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
 		return clean, nil
 	}
 	for _, finding := range res.Findings {
-		// A private-key block that survives the leaf walk spans JSON framing,
-		// so it cannot be masked in place without breaking the document.
+		// A private-key block spanning values cannot be masked in place
+		// without breaking the surrounding JSON.
 		if finding.Name == "private_key" {
-			return []byte(failClosedInvalidJSON), res.Findings
+			return []byte(failClosedSpansMembersJSON), res.Findings
 		}
 	}
 	if res.Sanitized == "" || !json.Valid([]byte(res.Sanitized)) {
@@ -224,11 +709,17 @@ func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
 // that framing, so the records it covers are replaced with valid fail-closed
 // markers and every other record is left as sanitized.
 func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
+	// A private-key block that spans records has to be detected on the original
+	// framing: per-record masking of a sensitive member removes the BEGIN
+	// marker, after which neither the record scan nor the whole-stream scan can
+	// recognize the block.
+	content, crossRecordFindings := failClosedCrossRecordPrivateKeys(content)
 	var (
 		out      bytes.Buffer
 		findings []Finding
 		spans    []recordSpan
 	)
+	findings = append(findings, crossRecordFindings...)
 	for len(content) > 0 {
 		line := content
 		newline := bytes.IndexByte(content, '\n')
@@ -296,7 +787,8 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 		return rebuilt, findings, nil
 	}
 	// Every finding a single record could account for was handled above: a
-	// within-record whole-value secret is caught by SanitizeJSONDocument. What
+	// within-record whole-value secret is caught by SanitizeJSONDocument, and a
+	// private-key block crossing records by failClosedCrossRecordPrivateKeys. What
 	// remains spans a record boundary.
 	findings = append(findings, stream.Findings...)
 	return failClosedRecordSpans(rebuilt, spans, stream), findings, nil
@@ -306,6 +798,299 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 // stream, excluding its trailing newline.
 type recordSpan struct {
 	start, end int
+}
+
+// failClosedCrossRecordPrivateKeys replaces the records that carry part of a
+// private-key block crossing record boundaries with a valid marker. Match
+// offsets come from a decoded view of the whole stream, so a marker written with
+// \u escapes is still recognized, and every match maps back to the records that
+// carry it.
+func failClosedCrossRecordPrivateKeys(content []byte) ([]byte, []Finding) {
+	spans := jsonLineSpans(content)
+	if len(spans) == 0 {
+		return content, nil
+	}
+	covered, findings := newJSONLineView(content, spans).spanningRecordPrivateKeys()
+	if len(findings) == 0 {
+		return content, nil
+	}
+	var out bytes.Buffer
+	cursor := 0
+	for i, span := range spans {
+		if !covered[i] {
+			continue
+		}
+		out.Write(content[cursor:span.start])
+		out.WriteString(failClosedCrossRecordJSON)
+		cursor = span.end
+	}
+	out.Write(content[cursor:])
+	return out.Bytes(), findings
+}
+
+// jsonLineView is an order-preserving, decoded view of a JSONL stream: every
+// object key and string value of every record, in document order, with a newline
+// between records so nothing a record does not contain can join its neighbours.
+// The raw bytes are not usable for cross-record matching: a record may encode a
+// marker with \u escapes, and a BOM-prefixed record is not valid JSON until the
+// mark is stripped.
+type jsonLineView struct {
+	decoded bytes.Buffer
+	// records holds each record's range in the view, excluding the separator.
+	records []recordSpan
+	// leaves holds every decoded key and string value with the record it came
+	// from, so a match can be mapped back to whole records.
+	leaves []jsonLineLeaf
+}
+
+// jsonLineLeaf is one decoded object key or string value in a jsonLineView.
+type jsonLineLeaf struct {
+	record    int
+	span      recordSpan
+	key       bool
+	memberKey string
+}
+
+// newJSONLineView builds the decoded view of a stream whose non-empty records
+// start at spans. A record that is one JSON document contributes its decoded
+// leaves; anything else contributes its raw text as a single leaf, so a stream of
+// PEM text lines is still matched line by line.
+func newJSONLineView(content []byte, spans []recordSpan) *jsonLineView {
+	view := &jsonLineView{}
+	for i, span := range spans {
+		start := view.decoded.Len()
+		line := content[span.start:span.end]
+		if body := jsonRecordBody(line); json.Valid(body) {
+			prov := collectJSONLeaves(body)
+			view.decoded.Write(prov.decoded.Bytes())
+			for j, r := range prov.ranges {
+				view.leaves = append(view.leaves, jsonLineLeaf{
+					record:    i,
+					span:      recordSpan{start: start + r.start, end: start + r.end},
+					key:       prov.keys[j],
+					memberKey: prov.memberKeys[j],
+				})
+			}
+		} else {
+			view.decoded.Write(line)
+			if end := view.decoded.Len(); end > start {
+				view.leaves = append(view.leaves, jsonLineLeaf{record: i, span: recordSpan{start: start, end: end}})
+			}
+		}
+		view.records = append(view.records, recordSpan{start: start, end: view.decoded.Len()})
+		view.decoded.WriteByte('\n')
+	}
+	return view
+}
+
+// spanningRecordPrivateKeys finds the private-key blocks in the decoded view that
+// cross a record boundary and reports which records must be replaced.
+//
+// A block whose markers sit in different records is not proof that key material
+// spans them — a transcript that quotes the header in one record and the footer
+// in another matches too — so only the records the block carries content into are
+// replaced. The records the match starts and ends in always carry marker text and
+// are replaced; a record in between is replaced only when its leaves hold a block
+// marker or PEM body material (textCarriesKeyMaterial), or when the joined text
+// of consecutive leaves looks like a PEM body line (maskMiddleRecordBody). Those
+// are the two shapes key material takes, while free text and structural values
+// between a quoted marker pair stay readable, so a transcript of work on this very
+// code is not gutted. The single-document path localizes the same way (#5705).
+func (v *jsonLineView) spanningRecordPrivateKeys() ([]bool, []Finding) {
+	covered := make([]bool, len(v.records))
+	var findings []Finding
+	for _, match := range privateKeyRe.FindAllIndex(v.decoded.Bytes(), -1) {
+		var hit []int
+		for i, record := range v.records {
+			if record.start < match[1] && match[0] < record.end {
+				hit = append(hit, i)
+			}
+		}
+		// A block confined to one record is handled by that record's own
+		// sanitization.
+		if len(hit) < 2 {
+			continue
+		}
+		findings = append(findings, Finding{
+			Scanner:  "secret_redactor",
+			Name:     "private_key",
+			Severity: "critical",
+			Detail:   "Private key block spans records; removed the records carrying block content",
+		})
+		covered[hit[0]] = true
+		covered[hit[len(hit)-1]] = true
+		v.maskMiddleRecordBody(hit, covered)
+	}
+	return covered, findings
+}
+
+// maskMiddleRecordBody covers the records between a cross-record block's boundary
+// records when their leaves carry key material. It is the record-level counterpart
+// of maskSpanBody: consecutive candidate leaves are decided together, because a
+// body split so that every line is short or digit-free is only recognizable once
+// the lines are joined. A leaf joins a run at any length, since the joined text is
+// what has to look like a body line, except that a single-character leaf joins
+// only while the run is empty or entirely single-character (see maskSpanBody), so
+// an isolated single-character value keeps its content and a body stored one
+// character per record is still reconstructed. An object key never joins the run, since a key
+// is structure rather than body, but it does not break the run either: a body
+// stored in separate object members of one record is still reconstructed. Only the
+// base64 runs embedded in a leaf join the run (pemBodyRuns), so line framing, a
+// "part:" prefix and the punctuation around a fragment do not break it, while a
+// leaf with no base64 run at all breaks it. A key whose own name is a body line
+// carries key material, so its record is covered on its own.
+func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
+	first, last := hit[0], hit[len(hit)-1]
+	var group []int
+	var joined []byte
+	// bodySeeded says the current run was restarted at a recognized body line.
+	bodySeeded := false
+	// allSingle is the JSONL counterpart of the single-document tracker: a
+	// one-character value only joins a run that is empty or all-single, so a
+	// body stored one character per record is reconstructed while an isolated
+	// one-character value after a body line stays free text (#5705).
+	allSingle := true
+	flush := func() {
+		if len(group) == 0 {
+			bodySeeded = false
+			return
+		}
+		if bodySeeded || pemBodyJoined(joined) {
+			for _, i := range group {
+				covered[v.leaves[i].record] = true
+			}
+		}
+		group = group[:0]
+		joined = joined[:0]
+		bodySeeded = false
+		allSingle = true
+	}
+	for i, leaf := range v.leaves {
+		// The boundary records are already covered, and their leaves neither
+		// extend nor join a middle run.
+		if leaf.record <= first || leaf.record >= last {
+			flush()
+			continue
+		}
+		text := v.decoded.Bytes()[leaf.span.start:leaf.span.end]
+		if leaf.key {
+			// A key name is structure: it never joins the run, but it must not
+			// break one either, so a body split across object members of the
+			// same record is still reconstructed. A key name that is itself
+			// body material covers the record on its own.
+			if textCarriesKeyMaterial(text) {
+				covered[leaf.record] = true
+				flush()
+			}
+			continue
+		}
+		if isSchemaConstrainedField(leaf.memberKey, string(text)) {
+			// Schema-constrained review fields never join candidate runs and
+			// break any pending run (#5705).
+			flush()
+			continue
+		}
+		if textCarriesKeyMaterial(text) {
+			// A recognized body line covers its own record and ends the preceding
+			// run, so structural values before it are not joined into a mask with
+			// it. The run restarts at this leaf, so a short fragment that follows
+			// is reconstructed and its record masked with it (#5705).
+			covered[leaf.record] = true
+			flush()
+			bodySeeded = true
+		}
+		material := pemBodyRuns(text)
+		if len(material) == 0 {
+			flush()
+			continue
+		}
+		if len(material) == 1 && !allSingle {
+			// See maskSpanBody: a lone one-character value must not extend a run
+			// that already holds a longer member, or free text after a body line
+			// would be masked.
+			flush()
+		}
+		allSingle = allSingle && len(material) == 1
+		group = append(group, i)
+		joined = append(joined, material...)
+	}
+	flush()
+}
+
+// jsonRecordBody returns a JSONL record's JSON body: surrounding whitespace and a
+// leading UTF-8 BOM removed. encoding/json rejects a BOM, so a record carrying one
+// would otherwise be read as plain text and its \u-escaped markers never decoded,
+// which hid a cross-record block and left the key body behind (#5705).
+func jsonRecordBody(line []byte) []byte {
+	return bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), utf8BOM))
+}
+
+// collectJSONLeaves walks doc and records every decoded object key and string
+// value, in document order, in a view where a value split across members reads as
+// one contiguous run of text. Each leaf's range in that view is kept so a match
+// can be mapped back to the members that carry it.
+func collectJSONLeaves(doc []byte) *jsonProvenance {
+	prov := &jsonProvenance{}
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.UseNumber()
+	var walkValue func(memberKey string)
+	walkValue = func(memberKey string) {
+		tok, err := dec.Token()
+		if err != nil {
+			return
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				for dec.More() {
+					keyTok, err := dec.Token()
+					if err != nil {
+						return
+					}
+					key, ok := keyTok.(string)
+					if !ok {
+						return
+					}
+					prov.addString(key, true, "")
+					walkValue(key)
+				}
+				_, _ = dec.Token() // consume the closing delimiter
+			case '[':
+				for dec.More() {
+					walkValue("")
+				}
+				_, _ = dec.Token() // consume the closing delimiter
+			}
+		case string:
+			prov.addString(t, false, memberKey)
+		}
+	}
+	walkValue("")
+	return prov
+}
+
+// jsonLineSpans returns the byte range of every non-empty line in content,
+// excluding its trailing CR/LF framing.
+func jsonLineSpans(content []byte) []recordSpan {
+	var spans []recordSpan
+	for start := 0; start < len(content); {
+		end := bytes.IndexByte(content[start:], '\n')
+		if end < 0 {
+			end = len(content)
+		} else {
+			end += start
+		}
+		lineEnd := end
+		if lineEnd > start && content[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+		if len(bytes.TrimSpace(content[start:lineEnd])) > 0 {
+			spans = append(spans, recordSpan{start: start, end: lineEnd})
+		}
+		start = end + 1
+	}
+	return spans
 }
 
 // failClosedRecordSpans replaces the records a whole-stream redaction changed
@@ -401,13 +1186,16 @@ func lineBounded(data []byte, start, end int) bool {
 // rewriteJSONTokens walks every token in doc, sanitizes each object key and
 // scalar value, and renders a valid JSON document. Unlike map decoding it
 // keeps member order and duplicate keys, so a secret in an earlier, overwritten
-// value is still found.
-func rewriteJSONTokens(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
+// value is still found, and a secret spanning JSON framing stays visible in the
+// rewritten bytes. String values that a framing-spanning private key carries key
+// material into, and key names whose own text carries a block marker, are
+// replaced whole, which is how such a block is neutralized member by member.
+func rewriteJSONTokens(doc []byte, p *Pipeline, spans privateKeySpans) ([]byte, []Finding, error) {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.UseNumber()
 	var (
 		buf bytes.Buffer
-		w   = &jsonRewrite{pipeline: p}
+		w   = &jsonRewrite{pipeline: p, spans: spans}
 	)
 	if err := w.writeValue(dec, &buf, ""); err != nil {
 		return nil, nil, fmt.Errorf("could not tokenize JSON: %w", err)
@@ -418,12 +1206,33 @@ func rewriteJSONTokens(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	return buf.Bytes(), w.findings, nil
 }
 
-// jsonRewrite is the state one token walk carries: the pipeline and the findings
-// it has collected.
+// jsonRewrite is the state one token walk carries: the pipeline, the findings it
+// has collected, and the keys and string values a framing-spanning private key
+// covers.
 type jsonRewrite struct {
 	pipeline *Pipeline
 	findings []Finding
+	spans    privateKeySpans
+	// index counts the keys and string values already walked, in document
+	// order, so it lines up with the ranges in jsonProvenance.
+	index int
 }
+
+// nextIndex advances the leaf cursor past the next key or string value and
+// returns that leaf's index in the provenance view.
+func (w *jsonRewrite) nextIndex() int {
+	i := w.index
+	w.index++
+	return i
+}
+
+// valueMasked reports whether the string value at index i carries part of a
+// framing-spanning private key and must be replaced whole.
+func (w *jsonRewrite) valueMasked(i int) bool { return w.spans.covered[i] }
+
+// keyMasked reports whether the object key at index i carries a block marker and
+// must be replaced whole.
+func (w *jsonRewrite) keyMasked(i int) bool { return w.spans.maskedKeys[i] }
 
 // writeValue writes one JSON value to buf, sanitizing object keys and scalar
 // leaves as it goes. memberKey is the enclosing object key when the value is an
@@ -438,6 +1247,9 @@ func (w *jsonRewrite) writeValue(dec *json.Decoder, buf *bytes.Buffer, memberKey
 	case json.Delim:
 		return w.writeContainer(dec, buf, t)
 	case string:
+		if w.valueMasked(w.nextIndex()) {
+			return writeJSONString(buf, privateKeyMask)
+		}
 		sanitized, stringFindings := sanitizeJSONString(t, memberKey, w.pipeline)
 		w.findings = append(w.findings, stringFindings...)
 		return writeJSONString(buf, sanitized)
@@ -487,7 +1299,13 @@ func (w *jsonRewrite) writeContainer(dec *json.Decoder, buf *bytes.Buffer, delim
 			if !ok {
 				return fmt.Errorf("JSON object key is %T, want string", keyTok)
 			}
+			masked := w.keyMasked(w.nextIndex())
 			sanitizedKey, keyFindings := sanitizeJSONKey(key, w.pipeline)
+			if masked {
+				// The key name carried a private-key block marker, so it is
+				// block content rather than structure and cannot be kept.
+				sanitizedKey, keyFindings = privateKeyMask, nil
+			}
 			w.findings = append(w.findings, keyFindings...)
 			var rendered bytes.Buffer
 			// The original key decides whether the value is sensitive: the mask

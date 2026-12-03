@@ -61,6 +61,282 @@ func TestSanitizeJSONDocument_DuplicateKeysSurviveRewrite(t *testing.T) {
 // before the BEGIN marker the pattern no longer matched the original key
 // material. Dropping the document was the other extreme — a review result lost
 // its verdict with it (#5705).
+func TestSanitizeJSONDocument_PrivateKeySplitAcrossMembersMasksCoveredMembers(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	// Reverse the members' sort order so a map re-encode would emit END before
+	// BEGIN and hide the block from a serialized scan.
+	doc := []byte(`{"z_begin":"` + begin + `","m_body":"MIIEpAIBAAKCAQEA0123456789abcdef","a_end":"` + end + `","verdict":"approve"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "a framing-spanning private key must produce a finding")
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "BEGIN RSA")
+	assert.NotContains(t, string(out), "MIIEpAIBAAKCAQEA")
+	assert.NotContains(t, string(out), "output removed", "the document must be kept, not dropped")
+	assert.Contains(t, string(out), `"verdict":"approve"`, "a member outside the block must survive")
+	assert.Contains(t, string(out), `"z_begin":`, "key names are structure and must survive")
+	assert.Contains(t, string(out), `"m_body":`)
+	assert.Contains(t, string(out), `"a_end":`)
+}
+
+// TestSanitizeJSONDocument_HexPrefixBeforeBodyMaterialMasked pins the regression
+// a reviewer found: only the first material run in a value was examined, so a
+// value that put a hash before the body ("sha <hex> <body>") returned false at
+// the hex run. The markers were masked, the body was written back, and the
+// written-bytes rescan could not catch it because the markers were gone (#5705).
+func TestSanitizeJSONDocument_HexPrefixBeforeBodyMaterialMasked(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	body := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"
+	doc := []byte(`{"a":"` + begin + `","b":"sha 0123456789abcdef0123 ` + body + `","c":"` + end + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), body, "a body after a hex prefix must not survive")
+	assert.NotContains(t, string(out), "0123456789abcdef0123", "the member carrying the block is replaced whole")
+
+	var result struct {
+		B string `json:"b"`
+	}
+	require.NoError(t, json.Unmarshal(out, &result))
+	assert.Equal(t, privateKeyMask, result.B, "the member carrying the block is masked")
+}
+
+// TestSanitizeJSONDocument_PathsAndProseBetweenMarkersStayReadable pins the other
+// regression a reviewer found: a file path and a long word both reach the
+// material floor, so a path such as "internal/security/jsonsanitize" or a word
+// such as "misconfiguration" was masked as key material. A quoted marker pair
+// carries no secret, and the review has to keep the values its schema requires
+// (#5705).
+func TestSanitizeJSONDocument_PathsAndProseBetweenMarkersStayReadable(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	path := "internal/security/jsonsanitize"
+	prose := "a misconfiguration here"
+	doc := []byte(`{"action":"comment","pr_number":12,"repo":"acme/widgets",` +
+		`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","findings":[` +
+		`{"severity":"high","category":"logic-error","file":"a.go","description":"quotes the ` + begin + ` header"},` +
+		`{"severity":"medium","category":"missing-test","file":"` + path + `","description":"` + prose + `"},` +
+		`{"severity":"low","category":"stale-doc","file":"c.go","description":"quotes the ` + end + ` footer"}],"body":"summary"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "the cross-member marker pair is still reported")
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+	assertReviewResultSchemaValid(t, out)
+
+	var result struct {
+		Findings []struct {
+			Severity    string `json:"severity"`
+			File        string `json:"file"`
+			Description string `json:"description"`
+		} `json:"findings"`
+	}
+	require.NoError(t, json.Unmarshal(out, &result), "the sanitized review must still decode: %s", out)
+	require.Len(t, result.Findings, 3)
+	assert.Equal(t, path, result.Findings[1].File, "a path is not PEM body material")
+	assert.Equal(t, prose, result.Findings[1].Description, "a long word is not PEM body material")
+	assert.Equal(t, "medium", result.Findings[1].Severity, "the structural enum keeps its value")
+	assert.Equal(t, privateKeyMask, result.Findings[0].Description, "the value carrying the header is masked")
+	assert.Equal(t, privateKeyMask, result.Findings[2].Description, "the value carrying the footer is masked")
+}
+
+// TestSanitizeJSONDocument_MarkersInSeparateFindingsKeepReview pins the
+// regression a reviewer found: a review result that quotes the PEM header in one
+// finding and the footer in another matches the lazy private-key pattern across
+// members, but nothing is hidden and the review still has to be posted. Only the
+// values that carry a marker or key material are masked, so the structural values
+// the review schema constrains keep theirs — action, repo, severity and category
+// included — and the sanitized document still validates against
+// schemas/review-result.schema.json. Masking every covered value instead replaced
+// those enums with the block marker, so validation failed and the review was not
+// posted, which is the #5705 outcome (#5705).
+func TestSanitizeJSONDocument_MarkersInSeparateFindingsKeepReview(t *testing.T) {
+	p := OutputPipeline()
+	begin := "-----BEGIN" + " PRIVATE KEY-----"
+	end := "-----END" + " PRIVATE KEY-----"
+	doc := []byte(`{"action":"comment","pr_number":12,"repo":"acme/widgets",` +
+		`"head_sha":"abcdef0123456789abcdef0123456789abcdef01",` +
+		`"findings":[` +
+		`{"severity":"high","category":"logic-error","file":"a.go","description":"quotes the ` + begin + ` header"},` +
+		`{"severity":"medium","category":"missing-test","file":"b.go","description":"a finding between the markers"},` +
+		`{"severity":"low","category":"stale-doc","file":"c.go","description":"quotes the ` + end + ` footer"},` +
+		`{"severity":"info","category":"doc-style","file":"d.go","description":"a finding after the block"}],"body":"summary"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "the cross-member marker pair is still reported")
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "output removed", "the review must not be dropped whole")
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+
+	// The blocking requirement: the sanitized review still satisfies the schema
+	// the harness validates before post-review runs.
+	assertReviewResultSchemaValid(t, out)
+
+	var result struct {
+		Action   string `json:"action"`
+		PRNumber int    `json:"pr_number"`
+		Repo     string `json:"repo"`
+		Body     string `json:"body"`
+		Findings []struct {
+			Severity    string `json:"severity"`
+			Category    string `json:"category"`
+			File        string `json:"file"`
+			Description string `json:"description"`
+		} `json:"findings"`
+	}
+	require.NoError(t, json.Unmarshal(out, &result), "the sanitized review must still decode: %s", out)
+	assert.Equal(t, "comment", result.Action, "the action must survive")
+	assert.Equal(t, 12, result.PRNumber)
+	assert.Equal(t, "acme/widgets", result.Repo)
+	assert.Equal(t, "summary", result.Body, "a field outside the matched span keeps its content")
+	require.Len(t, result.Findings, 4, "every finding must survive")
+
+	// Only the values that carry a marker are masked; the free text between the
+	// quoted markers is not key material and keeps its content.
+	assert.Equal(t, "high", result.Findings[0].Severity, "a structural enum before the match keeps its value")
+	assert.Equal(t, "a.go", result.Findings[0].File, "a value before the match keeps its content")
+	assert.Equal(t, privateKeyMask, result.Findings[0].Description, "the value carrying the marker is masked")
+	assert.Equal(t, "a finding between the markers", result.Findings[1].Description,
+		"free text between a quoted marker pair is not key material")
+	assert.Equal(t, privateKeyMask, result.Findings[2].Description, "the value carrying the footer is masked")
+	assert.Equal(t, "d.go", result.Findings[3].File, "a finding after the footer is outside the span")
+	assert.Equal(t, "a finding after the block", result.Findings[3].Description)
+}
+
+// TestSanitizeJSONDocument_KeyMaterialInSpanKeepsStructuralEnums pins the other
+// half of the rule: when the block really is split across members, the values
+// carrying key material are masked, while the structural values the review schema
+// constrains keep theirs so the review can still be posted (#5705).
+func TestSanitizeJSONDocument_KeyMaterialInSpanKeepsStructuralEnums(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"action":"request-changes","pr_number":12,"repo":"acme/widgets",` +
+		`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","findings":[` +
+		`{"severity":"high","category":"secret-exposure","file":"a.go","description":"leaked ` + begin + `"},` +
+		`{"severity":"high","category":"secret-exposure","file":"b.go","description":"MIIEpAIBAAKCAQEA0123456789abcdef"},` +
+		`{"severity":"high","category":"secret-exposure","file":"c.go","description":"and ` + end + `"}],"body":"remove it"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "output removed", "the review must not be dropped whole")
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+	assert.NotContains(t, string(out), "MIIEpAIBAAKCAQEA", "the key material must not survive")
+	assertReviewResultSchemaValid(t, out)
+
+	var result struct {
+		Findings []struct {
+			Severity    string `json:"severity"`
+			Category    string `json:"category"`
+			File        string `json:"file"`
+			Description string `json:"description"`
+		} `json:"findings"`
+	}
+	require.NoError(t, json.Unmarshal(out, &result))
+	require.Len(t, result.Findings, 3)
+	for i, finding := range result.Findings {
+		assert.Equal(t, "high", finding.Severity, "finding %d must keep its severity enum", i)
+		assert.Equal(t, "secret-exposure", finding.Category, "finding %d must keep its category enum", i)
+		assert.NotEmpty(t, finding.File, "finding %d must keep its file", i)
+		assert.NotEmpty(t, finding.Description, "finding %d must keep its description", i)
+	}
+}
+
+// TestSanitizeJSONDocument_MarkerSplitAcrossMembersMasked pins that a marker
+// written in pieces does not survive: the leaves the match starts and ends in are
+// always masked, and a value carrying only a marker fragment is masked too, so no
+// piece of the block header or footer is written back (#5705).
+func TestSanitizeJSONDocument_MarkerSplitAcrossMembersMasked(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`["-----BEGIN"," RSA PRIVATE KEY-----","MIIEb2R5","-----END"," RSA PRIVATE KEY-----"]`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "-----BEGIN")
+	assert.NotContains(t, string(out), "-----END")
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+}
+
+// TestSanitizeJSONDocument_SchemaFieldsBetweenQuotedMarkersKept pins the other
+// side of the joined-run rule: the values between a quoted header and footer are
+// not body material just because they are consecutive. A finding's severity,
+// category and file join into "criticalssrfMakefile", which carries the case and
+// base64 mix a body line has, and masking them failed the review schema and lost
+// the review — the outcome this change exists to prevent (#5705).
+func TestSanitizeJSONDocument_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
+	p := OutputPipeline()
+	// A filename is a word, not key material: a trailing digit ("Makefile2") or
+	// an all-capitals name ("README") must not tip the joined run into a mask
+	// that drops severity, category and file and fails schema validation
+	// (#5705).
+	for _, file := range []string{"Makefile", "Makefile2", "README", "LICENSE"} {
+		t.Run(file, func(t *testing.T) {
+			doc := []byte(`{"action":"comment","repo":"acme/widgets","pr_number":12,` +
+				`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"quotes a key",` +
+				`"findings":[` +
+				`{"severity":"high","category":"logic-error","file":"a.go","description":"quotes the ` + pemBegin + ` header"},` +
+				`{"severity":"critical","category":"ssrf","file":"` + file + `","description":"quotes the ` + pemEnd + ` footer"}]}`)
+
+			out, findings, err := SanitizeJSONDocument(doc, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers themselves are masked")
+			assert.Contains(t, string(out), `"severity":"critical"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"file":"`+file+`"`, "a schema value is not body material")
+			assertReviewResultSchemaValid(t, out)
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_SchemaFieldsInReversedOrderKept pins that schema
+// fields appearing in any key order (for example, "file" before "category" and
+// "severity") are recognized as structure rather than candidate key material,
+// so an all-caps filename like README before an enum like ssrf does not join into
+// an apparent mixed-upper run (#5705).
+func TestSanitizeJSONDocument_SchemaFieldsInReversedOrderKept(t *testing.T) {
+	p := OutputPipeline()
+	for _, file := range []string{"README", "LICENSE", "Makefile", "Makefile2"} {
+		t.Run(file, func(t *testing.T) {
+			doc := []byte(`{"action":"comment","repo":"acme/widgets","pr_number":12,` +
+				`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"quotes a key",` +
+				`"findings":[` +
+				`{"description":"quotes the ` + pemBegin + ` header","file":"a.go","category":"logic-error","severity":"high"},` +
+				`{"file":"` + file + `","category":"ssrf","severity":"critical","description":"quotes the ` + pemEnd + ` footer"}]}`)
+
+			out, findings, err := SanitizeJSONDocument(doc, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers themselves are masked")
+			assert.Contains(t, string(out), `"severity":"critical"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"file":"`+file+`"`, "a schema value is not body material")
+			assertReviewResultSchemaValid(t, out)
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_ShortBodyChunksMasked pins that a body split into
+// chunks shorter than the material floor is still masked. Each chunk is too short
+// for the per-value test, so the run is decided on its joined text and every
+// contributing chunk is covered; a length floor per chunk let the body survive
+// once the boundary markers were masked (#5705).
 func TestSanitizeJSONDocument_ShortBodyChunksMasked(t *testing.T) {
 	p := OutputPipeline()
 	chunks := []string{"MII", "Eow", "IB", "AAK", "CAQ", "EA"}
@@ -122,6 +398,70 @@ func TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersMasked(t *testing.T) {
 // inside a quoted marker span is not treated as key material. A commit SHA or a
 // finding id is schema-constrained (head_sha, id), and a PEM body is base64, so a
 // hex-only run is far more likely a hash than a PEM line (#5705).
+func TestSanitizeJSONDocument_HexValuesInSpanKeepTheirContent(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"action":"comment","pr_number":12,"repo":"acme/widgets","findings":[` +
+		`{"severity":"high","category":"logic-error","file":"a.go","id":"f_0123456789abcdef0123456789abcdef","description":"quotes the ` + begin + ` header"},` +
+		`{"severity":"low","category":"doc-style","file":"b.go","id":"f_0123456789abcdef0123456789abcdef","description":"and the ` + end + ` footer"}],` +
+		`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"summary"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.Contains(t, string(out), `"head_sha":"abcdef0123456789abcdef0123456789abcdef01"`,
+		"a commit SHA is not PEM body material")
+	assert.Contains(t, string(out), `"id":"f_0123456789abcdef0123456789abcdef"`,
+		"a finding id is not PEM body material")
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+}
+
+// TestSanitizeJSONDocument_KeyNameCarryingMarkerIsMasked pins the other half of
+// the key rule: a key name is structure and keeps its name, unless the name itself
+// carries a block marker. Then the name is block content and cannot be written
+// back, while a sibling key between the markers still keeps its name (#5705).
+func TestSanitizeJSONDocument_KeyNameCarryingMarkerIsMasked(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"` + begin + `":"x","severity":"high","` + end + `":"y"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "BEGIN RSA")
+	assert.NotContains(t, string(out), "END RSA")
+	assert.Contains(t, string(out), `"severity":`, "a key name between the markers keeps its name")
+}
+
+// TestJSONProvenance_KeysAreStructure pins that the decoded view records which
+// leaves are object keys, that a spanning block only covers string values, and
+// that a value between the markers is covered only when it carries key material,
+// so the rewrite never renames a key unless its own text carries a marker.
+func TestJSONProvenance_KeysAreStructure(t *testing.T) {
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"severity":"` + begin + `","category":"MIIEpAIBAAKCAQEA0123456789abcdef","body":"x","file":"` + end + `"}`)
+
+	prov := collectJSONLeaves(doc)
+	require.Equal(t, len(prov.ranges), len(prov.keys), "every recorded leaf must carry a kind")
+	spans := prov.spanningPrivateKeys()
+	require.Equal(t, 1, spans.localized)
+	assert.Empty(t, spans.maskedKeys, "no key name carries a marker")
+	require.Len(t, spans.covered, 3, "the marker and the key-material values are covered")
+	for i := range spans.covered {
+		assert.False(t, prov.keys[i], "only string values are covered")
+	}
+	assert.False(t, spans.covered[5], "free text between the markers is not key material")
+}
+
+// TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersMasked pins that a key name
+// which is itself a body line is key material, not structure. Once the boundary
+// markers are masked the written-bytes rescan can no longer see the block, so a
+// body kept in a key name would be written back unmasked (#5705).
 func TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersMasked(t *testing.T) {
 	p := OutputPipeline()
 	begin := pemBegin
@@ -142,6 +482,27 @@ func TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersMasked(t *testing.T) {
 // side of the same rule: a structural key between the markers keeps its name even
 // when the values around it carry body material. Letting a key join the
 // joined-run test would rename required schema keys and drop the review (#5705).
+func TestSanitizeJSONDocument_StructuralKeysKeepNamesNextToMaterial(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"` + begin + `":"x","severity":"high","category":"logic-error",` +
+		`"body":"MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez","` + end + `":"y"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	for _, key := range []string{`"severity":`, `"category":`, `"body":`} {
+		assert.Contains(t, string(out), key, "a structural key keeps its name")
+	}
+	assert.NotContains(t, string(out), "x7Qz9restOfTheBodyWq1Ez", "the body material is masked")
+}
+
+// TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed pins that a
+// document with no leaf findings is still scanned in its written form. A
+// runtime secret spanning two member boundaries is visible only in the raw
+// bytes, and the previous no-findings path returned those bytes untouched.
 func TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed(t *testing.T) {
 	resetRuntimeSecrets()
 	t.Cleanup(resetRuntimeSecrets)
@@ -162,6 +523,25 @@ func TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed(t *testing
 // secret and a framing-spanning private key in the same document are both
 // handled: the rewrite keeps member order, and the members carrying the block
 // are masked while the rest of the document survives.
+func TestSanitizeJSONDocument_CrossMemberPrivateKeyWithLeafSecret(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"z_begin":"` + begin + `","m_body":"MIIEpAIBAAKCAQEA0123456789abcdef","a_end":"` + end + `",` +
+		`"token":"ghp_FAKEtesttoken000000000000000000000000","verdict":"approve"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "ghp_FAKEtesttoken")
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+	assert.Contains(t, string(out), `"verdict":"approve"`, "a member outside the block must survive")
+}
+
+// TestSanitizeJSONDocument_DuplicateKeySanitizedKeyCollision pins that a
+// sanitized key never steals the name of an existing clean member, and that
+// intentional duplicate keys still survive.
 func TestSanitizeJSONDocument_DuplicateKeySanitizedKeyCollision(t *testing.T) {
 	resetRuntimeSecrets()
 	t.Cleanup(resetRuntimeSecrets)
@@ -385,8 +765,9 @@ func TestOutputRemoval(t *testing.T) {
 	}{
 		"invalid json":  {failClosedInvalidJSON + "\n", "redaction would invalidate JSON", true},
 		"cross-record":  {failClosedCrossRecordJSON, "a secret spanned multiple records", true},
+		"spans members": {failClosedSpansMembersJSON, "a private key block spans JSON framing", true},
 		"unwritable":    {FailClosedUnwritableJSON, "it could not be redacted", true},
-		"bom prefixed":  {"\ufeff" + failClosedCrossRecordJSON, "a secret spanned multiple records", true},
+		"bom prefixed":  {"\ufeff" + failClosedSpansMembersJSON, "a private key block spans JSON framing", true},
 		"bom and space": {"\ufeff " + failClosedInvalidJSON + "\r\n", "redaction would invalidate JSON", true},
 		"ordinary doc":  {`{"error":"not a removal marker"}`, "", false},
 		"not json":      {"plain prose", "", false},
@@ -408,10 +789,10 @@ func TestOutputRecordRemovals(t *testing.T) {
 	stream := []byte(
 		`{"event":"clean"}` + "\n" +
 			failClosedCrossRecordJSON + "\r\n" +
-			failClosedInvalidJSON + "\n" +
-			failClosedCrossRecordJSON + "\n")
+			failClosedCrossRecordJSON + "\n" +
+			failClosedSpansMembersJSON + "\n")
 	assert.Equal(t,
-		[]string{"a secret spanned multiple records", "redaction would invalidate JSON"},
+		[]string{"a secret spanned multiple records", "a private key block spans JSON framing"},
 		OutputRecordRemovals(stream))
 	assert.Empty(t, OutputRecordRemovals([]byte(`{"event":"clean"}`+"\n")))
 }
@@ -429,6 +810,24 @@ func TestOutputRecordRemovals_BOMFirstRecord(t *testing.T) {
 // TestJSONProvenance_UnmappableBlock pins the defensive fallback: a block that no
 // recorded leaf range covers is reported as unmappable so the caller fails
 // closed instead of writing bytes that may still carry it.
+func TestJSONProvenance_UnmappableBlock(t *testing.T) {
+	begin := pemBegin
+	end := pemEnd
+	v := &jsonProvenance{}
+	v.decoded.WriteString(begin + "\n" + "MIIEkeymaterial" + "\n" + end + "\n")
+	// One empty string value, which can never overlap a match.
+	v.ranges = []recordSpan{{start: 0, end: 0}}
+	v.keys = []bool{false}
+
+	spans := v.spanningPrivateKeys()
+	assert.Equal(t, 1, spans.unmappable)
+	assert.Zero(t, spans.localized)
+	assert.Empty(t, spans.covered)
+	assert.Empty(t, spans.maskedKeys)
+}
+
+// TestSanitizeJSONDocument_AlreadyMaskedValueNotRemasked pins that rescanning a
+// document leaves an existing mask placeholder intact.
 func TestSanitizeJSONDocument_AlreadyMaskedValueNotRemasked(t *testing.T) {
 	p := OutputPipeline()
 	doc := []byte(`{"body":"Guard against null values with token_usage = metrics.get(\"token_usage\") or {}"}`)
@@ -555,6 +954,99 @@ func TestSanitizeJSONLines_RepeatedRecordsFailsClosed(t *testing.T) {
 // block content, so a record that also appears after the block must not be
 // dropped from the match and its copy outside the match must not be attributed to
 // it.
+func TestSanitizeJSONLines_RepeatedCleanRecordInsideCrossRecordMatch(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	content := []byte(
+		"[\"" + begin + "\"]\n" +
+			"{\"value\":\"middle\"}\n" +
+			"[\"" + end + "\"]\n" +
+			"{\"value\":\"middle\"}\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), begin)
+	assert.NotContains(t, string(out), end)
+
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 4, "record count must not change")
+	for _, i := range []int{0, 2} {
+		assert.True(t, json.Valid([]byte(lines[i])), "each replaced record must stay valid JSON: %s", lines[i])
+		assert.Contains(t, lines[i], "output removed")
+	}
+	assert.Equal(t, `{"value":"middle"}`, lines[1], "a clean record inside the match must survive")
+	assert.Equal(t, `{"value":"middle"}`, lines[3], "its copy outside the match must survive too")
+}
+
+// TestSanitizeJSONLines_QuotedMarkersKeepCleanRecords pins that a transcript that
+// quotes a PEM header in one record and the footer in a later one loses only the
+// records that carry block content. Replacing every record the lazy match touches
+// gutted a transcript of work on this code — grep output and tool results quoting
+// the markers — which is the #5705 outcome the single-document path avoids
+// (6dca72790, 078ffa2, b0ab1e2).
+func TestSanitizeJSONLines_QuotedMarkersKeepCleanRecords(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	content := []byte(
+		"{\"event\":\"quote\",\"text\":\"" + begin + "\"}\n" +
+			"{\"event\":\"normal record one\"}\n" +
+			"{\"event\":\"normal record two\"}\n" +
+			"{\"event\":\"quote\",\"text\":\"" + end + "\"}\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), begin)
+	assert.NotContains(t, string(out), end)
+
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 4, "record count must not change")
+	for _, i := range []int{0, 3} {
+		assert.True(t, json.Valid([]byte(lines[i])), "each replaced record must stay valid JSON: %s", lines[i])
+		assert.Contains(t, lines[i], "output removed")
+	}
+	assert.Equal(t, `{"event":"normal record one"}`, lines[1], "a record carrying no block content must survive")
+	assert.Equal(t, `{"event":"normal record two"}`, lines[2], "a record carrying no block content must survive")
+}
+
+// TestSanitizeJSONLines_BodyLineAsKeyBetweenMarkersCovered pins the record-level
+// half of the body-in-key rule: a middle record whose key name is itself a body
+// line carries key material and must be replaced, while a clean record between the
+// markers still survives (#5705).
+func TestSanitizeJSONLines_BodyLineAsKeyBetweenMarkersCovered(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	const body = "MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez"
+	content := []byte(
+		"{\"" + begin + "\":1}\n" +
+			"{\"event\":\"normal record\"}\n" +
+			"{\"" + body + "\":2}\n" +
+			"{\"" + end + "\":3}\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), body, "a body line in a key name is key material")
+	assert.NotContains(t, string(out), begin)
+	assert.NotContains(t, string(out), end)
+
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 4, "record count must not change")
+	for _, i := range []int{0, 2, 3} {
+		assert.True(t, json.Valid([]byte(lines[i])), "each replaced record must stay valid JSON: %s", lines[i])
+		assert.Contains(t, lines[i], "output removed")
+	}
+	assert.Equal(t, `{"event":"normal record"}`, lines[1], "a record carrying no block content must survive")
+}
+
+// TestSanitizeJSONLines_BodySplitAcrossRecordsCovered pins the other half: a
+// middle record is kept only when it really is clean. A body split so that every
+// record holds one short, digit-free chunk is still body material once the chunks
+// are joined, and every record carrying it must be replaced.
 func TestSanitizeJSONLines_BodySplitAcrossRecordsCovered(t *testing.T) {
 	p := OutputPipeline()
 	begin := pemBegin
@@ -583,6 +1075,23 @@ func TestSanitizeJSONLines_BodySplitAcrossRecordsCovered(t *testing.T) {
 // sensitive-named member holding only the BEGIN marker is masked as a
 // json_field, which would leave the body and END marker behind; the block is
 // detected in the original framing and its members are masked.
+func TestSanitizeJSONDocument_SensitiveBeginMemberMasksBlock(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"key_start":"` + begin + `","payload":"MIIEpAIBAAKCAQEA0123456789abcdef","tail":"` + end + `","verdict":"approve"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "MIIEpAIBAAKCAQEA", "the key body must not survive")
+	assert.NotContains(t, string(out), "END RSA")
+	assert.Contains(t, string(out), `"verdict":"approve"`, "a member outside the block must survive")
+}
+
+// TestSanitizeJSONLines_CleanDuplicateKeyRecordPreserved pins that a clean
+// duplicate-key record survives while another record is rewritten.
 func TestSanitizeJSONLines_CleanDuplicateKeyRecordPreserved(t *testing.T) {
 	p := OutputPipeline()
 	content := []byte("{\"a\":1,\"a\":2}\n{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}\n")
@@ -723,6 +1232,134 @@ func TestLineBounded(t *testing.T) {
 // TestSanitizeJSONDocument_LeafAndSplitPrivateKeysMasked pins that a handled
 // leaf block does not exempt a second, framing-spanning block in the same
 // document, and that neither leaves key material behind.
+func TestSanitizeJSONDocument_LeafAndSplitPrivateKeysMasked(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"note":"` + begin + `\nMIIEleafkeymaterial\n` + end + `",` +
+		`"key_start":"` + begin + `","payload":"MIIEspanningkeymaterial0","tail":"` + end + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "MIIEspanningkeymaterial0")
+	assert.NotContains(t, string(out), "MIIEleafkeymaterial")
+}
+
+// TestSanitizeJSONLines_SensitiveBeginRecordFailsClosed pins that a
+// cross-record private key is detected on the original stream, before masking
+// a sensitive-named member removes its BEGIN marker.
+func TestSanitizeJSONLines_SensitiveBeginRecordFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	records := []string{
+		"{\"key_start\":\"" + begin + "\"}",
+		"{\"payload\":\"MIIEspanningkeymaterial0\"}",
+		"{\"tail\":\"" + end + "\"}",
+	}
+	for name, tc := range map[string]struct {
+		sep     string
+		trailer string
+	}{
+		"lf":                  {sep: "\n", trailer: "\n"},
+		"crlf":                {sep: "\r\n", trailer: "\r\n"},
+		"no trailing newline": {sep: "\n", trailer: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := []byte(strings.Join(records, tc.sep) + tc.trailer)
+
+			out, findings, err := SanitizeJSONLines(content, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.NotContains(t, string(out), "MIIEspanningkeymaterial0")
+			assert.NotContains(t, string(out), "END RSA")
+
+			lines := strings.Split(strings.TrimSuffix(strings.TrimSuffix(string(out), "\n"), "\r"), tc.sep)
+			require.Len(t, lines, 3, "record count must not change")
+			for _, line := range lines {
+				assert.True(t, json.Valid([]byte(line)), "each record must stay valid JSON: %s", line)
+				assert.Contains(t, line, "output removed")
+			}
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_EscapedLeafBlockDoesNotExemptSplitBlock pins that an
+// escaped-marker leaf block cannot stand in for a separate block that spans
+// members: the escaped block is visible only after JSON decoding, so raw-byte
+// and decoded finding counts are not comparable.
+func TestSanitizeJSONDocument_EscapedLeafBlockDoesNotExemptSplitBlock(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	escapedBegin := `\u002d` + "----BEGIN RSA" + " PRIVATE KEY-----"
+	doc := []byte(`{"note":"` + escapedBegin + `\nMIIEleafkeymaterial\n` + end + `",` +
+		`"key_start":"` + begin + `","payload":"MIIEspanningkeymaterial0","tail":"` + end + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "MIIEspanningkeymaterial0", "the spanning block must not survive")
+	assert.NotContains(t, string(out), "MIIEleafkeymaterial", "the escaped leaf block must be redacted")
+}
+
+// TestSanitizeJSONLines_EscapedBeginRecordFailsClosed pins that a cross-record
+// block is recognized even when its BEGIN marker is written with \u escapes in
+// the original record bytes.
+func TestSanitizeJSONLines_EscapedBeginRecordFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	end := pemEnd
+	content := []byte(`{"key_start":"\u002d` + "----BEGIN RSA" + " PRIVATE KEY-----" + `"}` + "\n" +
+		`{"payload":"MIIEspanningkeymaterial0"}` + "\n" +
+		`{"tail":"` + end + `"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), "MIIEspanningkeymaterial0")
+	assert.NotContains(t, string(out), "END RSA")
+
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 3, "record count must not change")
+	for _, line := range lines {
+		assert.True(t, json.Valid([]byte(line)), "each record must stay valid JSON: %s", line)
+		assert.Contains(t, line, "output removed")
+	}
+}
+
+// TestSanitizeJSONLines_BOMRecordEscapedBeginFailsClosed pins that a BOM on the
+// first record does not hide a cross-record block. encoding/json rejects the mark,
+// so the record was read as plain text, its \u-escaped BEGIN marker was never
+// decoded, and the key body survived — bypassing the escaped-marker fix from
+// bb35a97f6 (#5705).
+func TestSanitizeJSONLines_BOMRecordEscapedBeginFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	bom := "\ufeff"
+	end := pemEnd
+	content := []byte(bom + `{"a":"\u002d` + "----BEGIN RSA" + " PRIVATE KEY-----" + `"}` + "\n" +
+		`{"b":"MIIEspanningkeymaterial0"}` + "\n" +
+		`{"c":"` + end + `"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), "MIIEspanningkeymaterial0")
+	assert.NotContains(t, string(out), "END RSA")
+
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 3, "record count must not change")
+	for _, line := range lines {
+		assert.True(t, json.Valid([]byte(line)), "each record must stay valid JSON: %s", line)
+		assert.Contains(t, line, "output removed")
+	}
+}
+
+// TestSanitizeJSONLines_CleanBOMRecordPreserved pins that a BOM-prefixed record is
+// routed through the structural path and keeps its encoding mark, exactly as a
+// BOM-prefixed single document does.
 func TestSanitizeJSONLines_CleanBOMRecordPreserved(t *testing.T) {
 	p := OutputPipeline()
 	bom := []byte("\ufeff")
@@ -758,6 +1395,22 @@ func TestSanitizeJSONDocument_CRLFNoStrayCarriageReturn(t *testing.T) {
 // TestSanitizeJSONDocument_EscapedMarkersAcrossMembersMasked pins that a block
 // spanning members is detected even when no leaf produces a finding and the
 // markers are \u-escaped in the raw bytes.
+func TestSanitizeJSONDocument_EscapedMarkersAcrossMembersMasked(t *testing.T) {
+	p := OutputPipeline()
+	end := pemEnd
+	doc := []byte(`["\u002d` + "----BEGIN RSA" + " PRIVATE KEY-----" +
+		`","MIIEspanningkeymaterial0","` + end + `"]`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "MIIEspanningkeymaterial0")
+}
+
+// TestSanitizeJSONDocument_NormalizedMarkersAcrossMembersMasked pins that the
+// decoded view applies the same Unicode normalization as the leaf scan, so a
+// marker obfuscated with a zero-width character cannot hide a spanning block.
 func TestSanitizeJSONDocument_NormalizedMarkersAcrossMembersMasked(t *testing.T) {
 	p := OutputPipeline()
 	end := pemEnd
@@ -776,6 +1429,22 @@ func TestSanitizeJSONDocument_NormalizedMarkersAcrossMembersMasked(t *testing.T)
 // that a lazy match starting at one leaf's BEGIN and ending at another leaf's
 // END cannot cancel out a complete leaf block: containment is judged per match,
 // so both blocks are neutralized.
+func TestSanitizeJSONDocument_UnterminatedBeginBeforeCompleteBlockMasksBoth(t *testing.T) {
+	p := OutputPipeline()
+	begin := pemBegin
+	end := pemEnd
+	doc := []byte(`{"a":"` + begin + `\nMIIEfirstkeymaterial","b":"` + begin + `\nZZZZZZZZ\n` + end + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "MIIEfirstkeymaterial", "the unterminated block must not survive")
+	assert.NotContains(t, string(out), "ZZZZZZZZ", "the complete block must not survive")
+}
+
+// TestSanitizeJSONDocument_LeavesUnsupportedInputAlone pins the fallback
+// contract for documents the structural path cannot handle.
 func TestSanitizeJSONDocument_LeavesUnsupportedInputAlone(t *testing.T) {
 	p := OutputPipeline()
 	for name, doc := range map[string]string{
@@ -970,7 +1639,9 @@ func TestSanitizeJSONDocument_DuplicateKeyWithSecretKey(t *testing.T) {
 // of the structural fields, additionalProperties false, and the required members
 // — instead of a hand-maintained mirror that silently drifts when the upstream
 // enum changes. The upstream repo, commit and path are recorded in
-// testdata/review-result.schema.pin; re-vendor the schema together with that pin.
+// testdata/review-result.schema.pin; re-vendor the schema together with that pin,
+// and scripts/check-review-schema-pin.sh reports when this copy drifts from
+// upstream at the pinned commit.
 const reviewResultSchemaPath = "testdata/review-result.schema.json"
 
 // reviewResultSchema is the subset of the vendored schema the checks below use.
@@ -1083,44 +1754,6 @@ func assertReviewResultSchemaValid(t *testing.T, doc []byte) {
 		assert.NotEmpty(t, file, "finding %d file must be at least one character", i)
 		assert.NotEmpty(t, description, "finding %d description must be at least one character", i)
 	}
-}
-
-// TestSanitizeJSONDocument_ReviewResultStaysSchemaValid pins that a review
-// result survives the structural rewrite with the shape the harness validates: a
-// redaction must never rename a member, drop a required one, or rewrite an
-// enum-valued field, or the harness rejects the result and the review is never
-// posted (#5705).
-func TestSanitizeJSONDocument_ReviewResultStaysSchemaValid(t *testing.T) {
-	p := OutputPipeline()
-	doc := []byte(`{
-		"action": "request-changes",
-		"pr_number": 9699,
-		"repo": "fullsend-ai/fullsend",
-		"head_sha": "a7bfefc244c85ad55517f073cfe7af15d483c2b1",
-		"body": "Two findings.",
-		"findings": [
-			{
-				"severity": "high",
-				"category": "secret-exposure",
-				"file": "internal/cli/run.go",
-				"line": 42,
-				"description": "The token ghp_FAKEtesttoken000000000000000000000000 is written back."
-			},
-			{
-				"severity": "low",
-				"category": "doc-style",
-				"file": "docs/guides/user/run-artifacts-and-private-data.md",
-				"description": "The guide does not mention the marker."
-			}
-		]
-	}`)
-
-	out, findings, err := SanitizeJSONDocument(doc, p)
-	require.NoError(t, err)
-	require.NotEmpty(t, findings, "the token must be reported")
-	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
-	assert.NotContains(t, string(out), "ghp_FAKEtesttoken")
-	assertReviewResultSchemaValid(t, out)
 }
 
 // TestSanitizeJSONDocument_KeepsBOM pins that a document carrying a UTF-8 BOM is
@@ -1315,6 +1948,62 @@ func TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked(t *testing.T) {
 // half of the joined-run rule: a middle record whose values are schema fields
 // joins into "criticalssrfMakefile" and must keep its content, so the review the
 // transcript describes is not discarded (#5705).
+func TestSanitizeJSONLines_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
+	p := OutputPipeline()
+	for _, file := range []string{"Makefile", "Makefile2", "README", "LICENSE"} {
+		t.Run(file, func(t *testing.T) {
+			content := []byte(
+				`{"note":"quotes the ` + pemBegin + ` header"}` + "\n" +
+					`{"severity":"critical","category":"ssrf","file":"` + file + `"}` + "\n" +
+					`{"note":"quotes the ` + pemEnd + ` footer"}` + "\n")
+
+			out, findings, err := SanitizeJSONLines(content, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			require.Len(t, lines, 3, "record count must not change")
+			assert.Contains(t, lines[1], `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, lines[1], `"file":"`+file+`"`, "a schema value is not body material")
+			assert.NotContains(t, lines[0], "PRIVATE KEY-----")
+			assert.NotContains(t, lines[2], "PRIVATE KEY-----")
+			for _, line := range lines {
+				assert.True(t, json.Valid([]byte(line)), "every record must stay valid JSON: %s", line)
+			}
+		})
+	}
+}
+
+// TestSanitizeJSONLines_SchemaFieldsInReversedOrderKept is the JSONL record
+// counterpart of TestSanitizeJSONDocument_SchemaFieldsInReversedOrderKept.
+func TestSanitizeJSONLines_SchemaFieldsInReversedOrderKept(t *testing.T) {
+	p := OutputPipeline()
+	for _, file := range []string{"README", "LICENSE", "Makefile", "Makefile2"} {
+		t.Run(file, func(t *testing.T) {
+			content := []byte(
+				`{"note":"quotes the ` + pemBegin + ` header"}` + "\n" +
+					`{"file":"` + file + `","category":"ssrf","severity":"critical"}` + "\n" +
+					`{"note":"quotes the ` + pemEnd + ` footer"}` + "\n")
+
+			out, findings, err := SanitizeJSONLines(content, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			require.Len(t, lines, 3, "record count must not change")
+			assert.Contains(t, lines[1], `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, lines[1], `"file":"`+file+`"`, "a schema value is not body material")
+			assert.Contains(t, lines[1], `"severity":"critical"`, "a schema value is not body material")
+			assert.NotContains(t, lines[0], "PRIVATE KEY-----")
+			assert.NotContains(t, lines[2], "PRIVATE KEY-----")
+			for _, line := range lines {
+				assert.True(t, json.Valid([]byte(line)), "every record must stay valid JSON: %s", line)
+			}
+		})
+	}
+}
+
+// TestSanitizeJSONLines_ShortBodyChunksCovered pins that a middle record holding
+// a body in chunks shorter than the material floor is replaced, not written back
+// with its body intact (#5705).
 func TestSanitizeJSONLines_ShortBodyChunksCovered(t *testing.T) {
 	p := OutputPipeline()
 	content := []byte(
