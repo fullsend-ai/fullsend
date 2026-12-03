@@ -404,6 +404,34 @@ func TestSanitizeJSONLines_RepeatedRecordCoveredByMatchFailsClosed(t *testing.T)
 		"record count must not change")
 }
 
+// TestSanitizeJSONLines_TiedDuplicateKeepsLaterCleanCopy pins that a tied
+// alignment does not pair a covered record with an identical clean copy further
+// down the stream. nextAnchor used to prefer the earliest original record, so
+// the record a cross-record match covered was written back verbatim while the
+// clean later duplicate was replaced with a marker (review finding on #10082).
+func TestSanitizeJSONLines_TiedDuplicateKeepsLaterCleanCopy(t *testing.T) {
+	resetRuntimeSecrets()
+	t.Cleanup(resetRuntimeSecrets)
+	const secret = `aaa"}` + "\n" + `{"v":"bbb`
+	require.True(t, RegisterRuntimeSecret(secret))
+
+	p := OutputPipeline()
+	content := []byte("{\"v\":\"aaa\"}\n{\"v\":\"bbb\"}\n{\"v\":\"aaa\"}\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), secret, "the cross-record secret must not survive")
+
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 3, "record count must not change")
+	for _, i := range []int{0, 1} {
+		assert.True(t, json.Valid([]byte(lines[i])), "each replaced record must stay valid JSON: %s", lines[i])
+		assert.Contains(t, lines[i], "output removed", "a covered record must be replaced: %s", lines[i])
+	}
+	assert.Equal(t, `{"v":"aaa"}`, lines[2], "the clean later duplicate must survive")
+}
+
 // TestSanitizeJSONDocument_BackstopKeepsEarlierMask pins that the
 // serialized-bytes backstop never masks a redaction placeholder a second time.
 // The leaf pass masked part of an escaped sequence, so re-encoding left the

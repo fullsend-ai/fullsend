@@ -308,6 +308,14 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// redactJSONOutput rules out for single documents (#5705). Only whole-value
 	// secrets (registered runtime values and private-key blocks) can still cross
 	// a record boundary, so only those are scanned here.
+	//
+	// The scan runs on the rebuilt stream as encoded, which is deliberate: a
+	// value pattern over decoded records already ran in the per-record pass. One
+	// gap follows from that: a private-key marker written as a JSON escape
+	// (\u002d----BEGIN) in one record and its END marker in another is not a
+	// literal -----BEGIN here, so the block is not joined. Closing it needs a
+	// decoded view of the whole stream, built before any record is rewritten;
+	// #10084 adds that together with the cross-member case.
 	stream := p.scanWholeValueSecrets(string(rebuilt))
 	if len(stream.Findings) == 0 {
 		return rebuilt, findings, nil
@@ -339,8 +347,11 @@ type recordSpan struct {
 // Alignment is anchored on the longest run of records that the redacted stream
 // still carries verbatim, not on the first one: a later untouched copy of a
 // record must not stand in for the copy a match covered, and the run that follows
-// the true break is the longer one. Records aligned by such a run are proven
-// untouched, because their bytes survive in order in the redacted stream.
+// the true break is the longer one. When two runs of the same length compete, the
+// later original record wins, so a covered record is not paired with a clean
+// duplicate further down the stream (see nextAnchor). Records aligned by such a
+// run are proven untouched, because their bytes survive in order in the redacted
+// stream.
 func failClosedRecordSpans(stream []byte, spans []recordSpan, scan ScanResult) []byte {
 	sanitized := []byte(scan.Sanitized)
 	if bytes.Equal(stream, sanitized) {
@@ -416,8 +427,11 @@ func affectedRecords(original, redacted []string) []bool {
 const anchorSearchBudget = 1 << 16
 
 // nextAnchor returns the longest run of consecutive records that survives
-// verbatim in both streams at or after the given cursors, preferring the earliest
-// original record on a tie.
+// verbatim in both streams at or after the given cursors. On a tie it prefers
+// the later original record: when a cross-record match covers one of several
+// identical records, the copy the redacted stream still carries is the one
+// after the break, so pairing it with an earlier copy would keep the record the
+// match covered and replace the clean later one (#10082).
 func nextAnchor(original, redacted []string, positions map[string][]int, i, j int, budget *int) (int, int, int, bool) {
 	bestK, bestL, bestRun := 0, 0, 0
 	for k := i; k < len(original); k++ {
@@ -433,7 +447,7 @@ func nextAnchor(original, redacted []string, positions map[string][]int, i, j in
 				}
 				run++
 			}
-			if run > bestRun {
+			if run > bestRun || (run == bestRun && run > 0 && k > bestK) {
 				bestK, bestL, bestRun = k, l, run
 			}
 		}

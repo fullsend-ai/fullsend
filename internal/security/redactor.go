@@ -295,8 +295,14 @@ var jsonFieldEscapeReadingRe = regexp.MustCompile(`(?i)(?:"[^"]*(?:key|token|sec
 
 // jsonValueBoundaryRe matches the text that may follow a complete JSON string
 // value: a member or element separator, a closing bracket, or the end of the
-// line.
-var jsonValueBoundaryRe = regexp.MustCompile(`(?m)^[ \t]*(?:,|\}|\]|\r?$)`)
+// physical line.
+//
+// It runs against the remainder of the text after the escape reading's closing
+// quote, so it is anchored with \A: a (?m)^ would also accept a boundary on any
+// later line, letting the escape reading win whenever unrelated text further
+// down the input starts with }, ] or a blank line, and swallow the separator
+// that follows the value (#10082).
+var jsonValueBoundaryRe = regexp.MustCompile(`\A[ \t]*(?:,|\}|\]|\r?\n|\z)`)
 
 // resolveJSONFieldDoubleQuote picks between the two readings of a
 // double-quoted json_field value that ends in a backslash. The pattern returns
