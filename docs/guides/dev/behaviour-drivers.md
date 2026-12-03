@@ -119,9 +119,10 @@ Each stub error is a `*drivers.NotImplementedError` (package `pkg/behaviourtest/
 1. Implement `scm.Driver` in `pkg/behaviourtest/drivers/scm/<vendor>/`.
    Also implement the optional `scm.PullRequestHeadSHAReader` interface
    (`GetPullRequestHeadSHA`). Dummy-agent fixtures that use the
-   `<pr_head_sha>` placeholder need it. On a forge that can minimize
+   `<pr_head_sha>` placeholder need it. If your forge can minimize
    comments, also implement `scm.CommentMinimizedReader`
-   (`IsCommentMinimized`); the minimized-comment assertion steps need it.
+   (`ListCommentMinimizedStates`). The minimized-comment assertion steps
+   require it.
 2. Register the driver in `behaviourtest.RunSuite` when `BEHAVIOUR_SCM=<vendor>`.
 3. Document the env var value here.
 4. Add `@skip:<vendor>` tags on scenarios that cannot run until the driver is complete.

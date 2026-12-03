@@ -1,9 +1,9 @@
-# Every agent run appends its result as a new comment (#9334), so a re-run
-# folds the bot's earlier results as outdated (#9957): post-review
-# minimizes the earlier review comments, and post-comment minimizes the
-# earlier risk-assessment comments. This scenario reviews the same pull
-# request twice and asserts that each marker has one visible comment and
-# the first run's comments are minimized.
+# Every agent run appends its result as a new comment (#9334). On a re-run,
+# the bot's earlier results are minimized as outdated (#9957): post-review
+# minimizes the earlier review comments, and post-comment the earlier
+# risk-assessment comments. This scenario reviews the same pull request
+# twice and asserts that the review and the risk assessment each have one
+# visible comment, and that the first run's comments are minimized.
 #
 # An on-demand review trigger (as in review-cel-route.feature) keeps the
 # pull-request-opened event from starting a review before the dummy agent
