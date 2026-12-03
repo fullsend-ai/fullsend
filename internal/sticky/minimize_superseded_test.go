@@ -101,6 +101,35 @@ func TestMinimizeSuperseded_SkipsCommentsPostedAfterNewest(t *testing.T) {
 	assert.Equal(t, []string{"IC_100"}, minimizedNodeIDs(client))
 }
 
+func TestMinimizeSuperseded_NewestMissingFromListing(t *testing.T) {
+	// A lagging listing that lacks newest still must not fold a comment a
+	// concurrent run posted after it.
+	client := forge.NewFakeClient()
+	client.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {
+			{ID: 100, NodeID: "IC_100", Body: testMarker + "\nOlder.", Author: "bot"},
+			{ID: 102, NodeID: "IC_102", Body: testMarker + "\nA concurrent run posted later.", Author: "bot"},
+		},
+	}
+	newest := forge.IssueComment{ID: 101, NodeID: "IC_101", Author: "bot"}
+
+	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(io.Discard))
+	assert.Equal(t, []string{"IC_100"}, minimizedNodeIDs(client))
+}
+
+func TestMinimizeSuperseded_UnknownIDMinimizesNothing(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {{ID: 100, NodeID: "IC_100", Body: testMarker + "\nOlder.", Author: "bot"}},
+	}
+	newest := forge.IssueComment{NodeID: "IC_101", Author: "bot"}
+
+	var out bytes.Buffer
+	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(&out))
+	assert.Empty(t, client.MinimizedComments)
+	assert.Contains(t, out.String(), "New comment ID unknown")
+}
+
 func TestMinimizeSuperseded_UnknownAuthorMinimizesNothing(t *testing.T) {
 	for name, newest := range map[string]*forge.IssueComment{
 		"nil comment":  nil,

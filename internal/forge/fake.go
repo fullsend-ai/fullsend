@@ -1815,6 +1815,13 @@ func (f *FakeClient) CreateIssueComment(_ context.Context, owner, repo string, n
 	if e := f.err("CreateIssueComment"); e != nil {
 		return nil, e
 	}
+	// New comment IDs exceed every existing one, as on GitHub, so code
+	// that orders comments by ID sees the new comment as the newest.
+	for _, comments := range f.IssueComments {
+		for _, c := range comments {
+			f.commentCounter = max(f.commentCounter, c.ID)
+		}
+	}
 	f.commentCounter++
 	comment := IssueComment{
 		ID:          f.commentCounter,

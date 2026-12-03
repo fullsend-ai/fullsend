@@ -3114,3 +3114,16 @@ func TestFakeClient_ListCommentMinimizedStates(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, states)
 }
+
+func TestFakeClient_CreateIssueCommentIDExceedsExisting(t *testing.T) {
+	ctx := context.Background()
+	f := NewFakeClient()
+	f.IssueComments = map[string][]IssueComment{"o/r/1": {{ID: 100}}, "o/r/2": {{ID: 205}}}
+
+	c, err := f.CreateIssueComment(ctx, "o", "r", 1, "new")
+	require.NoError(t, err)
+	assert.Equal(t, 206, c.ID, "a new comment is newer than every seeded one")
+	c, err = f.CreateIssueComment(ctx, "o", "r", 3, "next")
+	require.NoError(t, err)
+	assert.Equal(t, 207, c.ID)
+}

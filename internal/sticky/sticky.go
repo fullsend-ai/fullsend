@@ -103,7 +103,8 @@ func PostComment(ctx context.Context, client forge.Client, owner, repo string, n
 // author — the identity that just posted. newest itself stays visible, and
 // so does any comment from another author or one posted after newest.
 // When newest's author is unknown nothing is minimized: matching on the
-// marker alone would fold a comment anyone could write.
+// marker alone would fold a comment anyone could write. Nothing is
+// minimized either when newest's ID is unknown (0).
 //
 // It is best effort and returns nothing: the new comment is already
 // posted, so a listing or minimize failure is logged and the earlier
@@ -114,6 +115,11 @@ func MinimizeSuperseded(ctx context.Context, client forge.Client, owner, repo st
 		printer.StepInfo("Posting identity unknown; earlier comments left visible")
 		return
 	}
+	// Without newest's ID there is no way to tell older comments from newer.
+	if newest.ID == 0 {
+		printer.StepInfo("New comment ID unknown; earlier comments left visible")
+		return
+	}
 	comments, err := client.ListIssueComments(ctx, owner, repo, number)
 	if err != nil {
 		printer.StepWarn(fmt.Sprintf("Could not list comments to fold superseded results: %v", err))
@@ -121,10 +127,11 @@ func MinimizeSuperseded(ctx context.Context, client forge.Client, owner, repo st
 	}
 	var stale []forge.IssueComment
 	for _, c := range comments {
-		// GitHub lists comments oldest first, so everything after newest
-		// was posted later (by a concurrent run) and is not superseded.
-		if c.ID == newest.ID {
-			break
+		// Comment IDs increase, so a higher ID was posted later (by a
+		// concurrent run) and is not superseded. Comparing IDs holds even
+		// when a lagging listing lacks newest.
+		if c.ID >= newest.ID {
+			continue
 		}
 		if c.Author == newest.Author && c.NodeID != "" && strings.HasPrefix(c.Body, marker) {
 			stale = append(stale, c)
