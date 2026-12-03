@@ -1634,12 +1634,14 @@ func TestSanitizeJSONDocument_DuplicateKeyWithSecretKey(t *testing.T) {
 }
 
 // reviewResultSchemaPath is a pinned copy of the schema authored in
-// fullsend-ai/agents (schemas/review-result.schema.json, commit
-// cec09212b99fcd78bf7afc7637d8fe0b2007e109). Vendoring it ties these tests to the
-// real constraints sanitization can break — the enums and patterns of the
-// structural fields, additionalProperties false, and the required members —
-// instead of a hand-maintained mirror that silently drifts when the upstream
-// enum changes. Re-vendor and update the commit when the upstream schema changes.
+// fullsend-ai/agents (schemas/review-result.schema.json). Vendoring it ties these
+// tests to the real constraints sanitization can break — the enums and patterns
+// of the structural fields, additionalProperties false, and the required members
+// — instead of a hand-maintained mirror that silently drifts when the upstream
+// enum changes. The upstream repo, commit and path are recorded in
+// testdata/review-result.schema.pin; re-vendor the schema together with that pin,
+// and scripts/check-review-schema-pin.sh reports when this copy drifts from
+// upstream at the pinned commit.
 const reviewResultSchemaPath = "testdata/review-result.schema.json"
 
 // reviewResultSchema is the subset of the vendored schema the checks below use.

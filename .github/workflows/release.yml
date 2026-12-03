@@ -179,6 +179,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/check-agents-gate-pin.sh
 
+      - name: Review-result schema pin drift check (informational)
+        # The vendored review-result schema is a test fixture, not a release
+        # input, so a stale pin only weakens a test. Re-vendoring is a
+        # maintainer decision, so this annotates the run instead of blocking
+        # it (scripts/check-review-schema-pin.sh).
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/check-review-schema-pin.sh
+
   recheck-tag:
     # Second half of the tag-move guard. validate-agents clones fullsend by
     # tag name — the called workflow only accepts `main` or a `v*` ref and

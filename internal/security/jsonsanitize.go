@@ -250,10 +250,15 @@ var privateKeyMaterialRe = regexp.MustCompile(`[A-Za-z0-9+/]{16,}=*`)
 // pemBodyRunRe matches a maximal run of base64 characters inside a leaf. A body
 // fragment can be embedded in surrounding text or line framing — "part: MIIEowIB",
 // or a chunk stored together with the newline that ended the line — so the runs,
-// not the whole value, are what join a body. The run is kept at any length: a
-// body split into one- to three-character chunks is only recognizable once the
-// chunks are joined, and pemBodyJoined decides whether the joined text is key
-// material or a concatenation of schema words.
+// not the whole value, are what join a body. A run of two or more characters
+// joins the candidate body directly. A run of exactly one character is
+// ambiguous — it is as likely to be free text as a body fragment — so it joins
+// only while the candidate run is still empty or entirely single-character:
+// a body stored one character per member is reconstructed and decided on its
+// joined text (pemBodyJoined), while an isolated single-character free-text
+// value between a quoted marker pair keeps its content. A body split so that
+// one-character and longer chunks alternate is not reconstructed (a known
+// residual); uniform chunks and whole body lines are.
 var pemBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+/]+=*`)
 
 // pemBodyRuns returns the base64 runs of a leaf's text concatenated, or nil when
@@ -430,7 +435,12 @@ func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
 // and letting one into the joined text renames required schema keys (severity,
 // category, file) — but it does not break the run either: the values on either
 // side of a key are still consecutive body chunks once the key names are ignored,
-// so a body stored in separate object members is reconstructed and masked. A key
+// so a body stored in separate object members is reconstructed and masked. A
+// member that carries a single base64 character joins only while the run is
+// empty or entirely single-character, so a body stored one character per member
+// is reconstructed while an isolated single-character value keeps its content; a
+// body whose one-character and longer chunks interleave is a known residual and
+// is not reconstructed. A key
 // whose own name is a body line is masked on its own instead
 // (spanningPrivateKeys).
 func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
@@ -919,7 +929,10 @@ func (v *jsonLineView) spanningRecordPrivateKeys() ([]bool, []Finding) {
 // of maskSpanBody: consecutive candidate leaves are decided together, because a
 // body split so that every line is short or digit-free is only recognizable once
 // the lines are joined. A leaf joins a run at any length, since the joined text is
-// what has to look like a body line. An object key never joins the run, since a key
+// what has to look like a body line, except that a single-character leaf joins
+// only while the run is empty or entirely single-character (see maskSpanBody), so
+// an isolated single-character value keeps its content and a body stored one
+// character per record is still reconstructed. An object key never joins the run, since a key
 // is structure rather than body, but it does not break the run either: a body
 // stored in separate object members of one record is still reconstructed. Only the
 // base64 runs embedded in a leaf join the run (pemBodyRuns), so line framing, a

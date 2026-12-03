@@ -684,7 +684,12 @@ of a body, the values between the boundary members are also decided on their
 joined text: consecutive base64-only values are concatenated, and if the result
 looks like a body line — upper case, lower case and a base64-only character, plus
 a digit or a run of adjacent capitals — every value in that run is masked. That
-catches a body split into short or digit-free chunks, while a run of schema values
+catches a body split into short or digit-free chunks, including a body stored one
+character per member: a single-character value joins only while the run is still
+empty or entirely single-character, so a run of them is reconstructed while an
+isolated single-character free-text value keeps its content. A body whose
+one-character and longer chunks interleave is a known residual and is not
+reconstructed. A run of schema values
 such as `critical` + `ssrf` + `Makefile` reads as concatenated words and keeps its
 content. An object key never joins the run — a key is structure, and
 letting one join a group that also holds body material renames required schema
@@ -708,7 +713,8 @@ can remove its BEGIN marker. The boundary records
 always carry marker text, so they are always replaced; a record between them is
 replaced only when its leaves hold a block marker or PEM body material, decided
 the same way as in a single document — including the joined run of consecutive
-base64-only values, which catches a body split into short or digit-free chunks.
+base64-only values, which catches a body split into short or digit-free chunks and
+a body stored one character per record.
 After the per-record pass the rebuilt stream is rescanned, but only for
 whole-value secrets — registered runtime values and
 private-key blocks, the same set the single-document path scans in its written
