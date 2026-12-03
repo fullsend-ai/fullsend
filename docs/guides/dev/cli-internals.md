@@ -68,7 +68,7 @@ fullsend
 │   │   ├── --vertex-wif-provider <path>     #   Full WIF provider resource name (else declared inference.wif_provider; skips per-repo derivation)
 │   │   ├── --openai-api-key <key>           #   FULLSEND_OPENAI_API_KEY for openai-api-key repos (CLI-only; never in repos.yaml)
 │   │   ├── --jira-token <token>             #   FULLSEND_JIRA_TOKEN when no OAuth client credentials are configured (CLI-only; never in repos.yaml)
-│   │   ├── --jira-email <email>             #   FULLSEND_JIRA_EMAIL for repos whose tracker.jira.poll.enabled is true (optional; CLI-only)
+│   │   ├── --jira-email <email>             #   FULLSEND_JIRA_EMAIL for repos whose Jira discovery is enabled (optional; CLI-only)
 │   │   ├── --jira-client-id <id>            #   FULLSEND_JIRA_CLIENT_ID instead of --jira-token (CLI-only)
 │   │   ├── --jira-client-secret <secret>    #   FULLSEND_JIRA_CLIENT_SECRET instead of --jira-token (CLI-only; never logged)
 │   │   ├── --rotate-trace-signing-key       #   New trace signing key pair for GitHub repos; the first rotation gives an existing install its keys
@@ -118,7 +118,7 @@ fullsend
 │   └── remove       <name>                   # Unregister agent from config
 ├── lint             [agent-name]              # Lint config.yaml and harness definitions
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --strict                             #   Exit non-zero on warning-level diagnostics
 │   ├── --offline                            #   Reject network fetches
 │   └── --format <text|json>                 #   Output format (default: text)
@@ -133,7 +133,7 @@ fullsend
 ├── prepare          <agent-name>              # Pre-pull a private image and run a sandbox preflight
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
 │   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --event-file <path>                  #   Normalized event JSON for overlay resolution
 │   ├── --json                               #   Print the result as JSON on stdout
 │   └── --offline                            #   Reject network fetches
@@ -142,7 +142,7 @@ fullsend
 │   ├── --target-repo <path>                 #   Path to the target repository
 │   ├── --output-dir <path>                  #   Base directory for run output
 │   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --no-post-script                     #   Skip post-script execution
 │   ├── --debug [filter]                     #   Enable agent runtime debug logging
 │   ├── --offline                            #   Reject network fetches
@@ -251,6 +251,17 @@ fullsend
 │   ├── --mr-iid <int>                       #   Merge request IID (required)
 │   ├── --gitlab-url <url>                   #   GitLab instance URL (default: https://gitlab.com)
 │   └── --token <string>                     #   GitLab token (default: $GITLAB_TOKEN)
+├── ci                                       # Hidden workflow helpers
+│   └── check-e2e-authorization [PR] [OWNER/REPO]
+│       ├── --pr <int>                       #   Pull request number (default: positional or PR_NUMBER)
+│       ├── --repo <owner/repo>              #   Repository (default: positional or GITHUB_REPOSITORY)
+│       ├── --event-action <action>          #   GitHub event action (default: EVENT_ACTION)
+│       ├── --pr-updated-at <time>           #   Frozen pull_request.updated_at (default: PR_UPDATED_AT)
+│       ├── --pr-author-login <login>        #   PR author login (default: PR_AUTHOR_LOGIN)
+│       ├── --label-actor-login <login>      #   Who applied the label (default: LABEL_ACTOR_LOGIN)
+│       ├── --event-label <name>             #   github.event.label.name (default: EVENT_LABEL)
+│       ├── --dry-run                        #   Report label removal without calling the API
+│       └── --forge-token <token>            #   GitHub token (default: GH_TOKEN / GITHUB_TOKEN / gh auth token)
 ├── check-protected-branch                   # Fail closed unless a GitLab branch is confirmed not protected
 │   ├── --project <path>                     #   GitLab project path to check (required)
 │   ├── --branch <string>                    #   Branch name to check (required)
@@ -265,7 +276,7 @@ fullsend
     ├── --reason <string>                    #   Termination reason: terminated or cancelled (default: terminated)
     ├── --mint-url <url>                     #   Mint service URL for on-demand token (default: layered mint_url from --fullsend-dir, then $FULLSEND_MINT_URL)
     ├── --role <string>                      #   Agent role for minting (required to mint a token)
-    ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+    ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
     ├── --fullsend-dir <path>                #   Path to fullsend config directory (completion mode detection, layered mint_url resolution, and tracker routing)
     ├── --job-status <string>                #   Job outcome from CI runner (e.g. success, failure, cancelled)
     ├── --was-skipped                        #   Pre-script decided to skip the run; forces synthesis under on_failure

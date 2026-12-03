@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -55,9 +56,10 @@ func newForgeTrackerClient(trackerName, token string) (tracker.Client, error) {
 
 // newConfiguredTrackerClient creates the tracker.Client for the fullsend
 // issues commands. GitHub and GitLab clients come from
-// newForgeTrackerClient. A Jira client is built only from the effective
-// tracker.jira config under fullsendDir (or testConfigReader) and the
-// FULLSEND_JIRA_TOKEN / FULLSEND_JIRA_EMAIL or FULLSEND_JIRA_CLIENT_ID /
+// newForgeTrackerClient. A Jira client is built only from connections.jira
+// (declared explicitly or translated from tracker.jira) in the effective
+// config under fullsendDir (or testConfigReader) and the FULLSEND_JIRA_TOKEN
+// / FULLSEND_JIRA_EMAIL or FULLSEND_JIRA_CLIENT_ID /
 // FULLSEND_JIRA_CLIENT_SECRET environment variables; --token is rejected
 // for Jira so the credential never travels on the command line.
 func newConfiguredTrackerClient(trackerName, token, fullsendDir string, testConfigReader config.PerRepoConfigReader) (tracker.Client, error) {
@@ -67,38 +69,67 @@ func newConfiguredTrackerClient(trackerName, token, fullsendDir string, testConf
 	if token != "" {
 		return nil, fmt.Errorf("--token is not supported with --tracker jira: set the %s environment variable instead", jira.TokenEnvVar)
 	}
-	settings, err := loadJiraTrackingSettings(fullsendDir, testConfigReader)
+	conn, _, err := loadJiraConnection(fullsendDir, testConfigReader)
 	if err != nil {
 		return nil, err
 	}
-	return newJiraTrackerClient(settings)
+	return newJiraTrackerClient(conn)
 }
 
-// newJiraTrackerClientFromConfig creates the tracker used for
+// jiraConn is the Jira connection resolved once from the canonical
+// entity-source model (see config.EntityConfig.JiraConnection), or the
+// error explaining why none is usable. The zero value has no connection.
+type jiraConn struct {
+	conn config.ResolvedConnection
+	err  error
+}
+
+// lookupJiraConn resolves the Jira connection of the effective config r. A
+// nil r has none.
+func lookupJiraConn(r config.ConfigReader) jiraConn {
+	ec, err := resolveEntityConfig(r)
+	if err != nil {
+		return jiraConn{err: err}
+	}
+	return lookupJiraConnFromModel(ec)
+}
+
+// get returns the connection after checking its endpoints.
+func (j jiraConn) get() (config.ResolvedConnection, error) {
+	if j.err != nil {
+		return config.ResolvedConnection{}, j.err
+	}
+	if err := j.conn.ValidateJiraEndpoints(); err != nil {
+		return config.ResolvedConnection{}, err
+	}
+	return j.conn, nil
+}
+
+// newJiraTrackerClientFromConn creates the tracker used for
 // Jira-originated status notifications and reconciliation from the
-// effective tracker config and the FULLSEND_JIRA_* credentials.
-func newJiraTrackerClientFromConfig(tracking *config.TrackingConfig) (tracker.Client, error) {
-	settings, err := jiraTrackingSettings(tracking)
+// resolved Jira connection and the FULLSEND_JIRA_* credentials.
+func newJiraTrackerClientFromConn(j jiraConn) (tracker.Client, error) {
+	conn, err := j.get()
 	if err != nil {
 		return nil, err
 	}
-	return newJiraTrackerClient(settings)
+	return newJiraTrackerClient(conn)
 }
 
 // newJiraTrackerClient is the single constructor for Jira tracker clients
-// outside the poller. Connection settings come from the validated
-// tracker.jira settings; the credentials come from FULLSEND_JIRA_TOKEN and
+// outside the poller. Connection settings come from the validated Jira
+// connection; the credentials come from FULLSEND_JIRA_TOKEN and
 // the optional FULLSEND_JIRA_EMAIL, or from FULLSEND_JIRA_CLIENT_ID and
 // FULLSEND_JIRA_CLIENT_SECRET, via jira.CredentialsFromEnv. The client is
 // built with jira.NewScoped, so requests go through the configured API
 // gateway with Basic auth when an email is set, and Bearer auth with the
 // token or an OAuth 2.0 access token otherwise.
-func newJiraTrackerClient(settings *config.JiraTrackingConfig) (*tracker.JiraClient, error) {
+func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, error) {
 	creds, err := jira.CredentialsFromEnv(nil)
 	if err != nil {
 		if os.Getenv("JIRA_TOKEN") != "" && os.Getenv(jira.TokenEnvVar) == "" &&
 			os.Getenv(jira.ClientIDEnvVar) == "" && os.Getenv(jira.ClientSecretEnvVar) == "" {
-			return nil, fmt.Errorf("%w (JIRA_TOKEN is no longer read; store the same token as %s (and the email as %s), or use %s and %s; set the Jira site URL in tracker.jira.base_url instead of JIRA_BASE_URL)",
+			return nil, fmt.Errorf("%w (JIRA_TOKEN is no longer read; store the same token as %s (and the email as %s), or use %s and %s; set the Jira site URL in connections.jira.base_url (or tracker.jira.base_url) instead of JIRA_BASE_URL)",
 				err, jira.TokenEnvVar, jira.EmailEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar)
 		}
 		return nil, err
@@ -107,63 +138,83 @@ func newJiraTrackerClient(settings *config.JiraTrackingConfig) (*tracker.JiraCli
 	maskActionsValue(creds.ClientID)
 	maskActionsValue(creds.ClientSecret)
 	jc, err := jira.NewScoped(jira.ScopedConfig{
-		BaseURL: settings.BaseURL,
-		APIURL:  settings.EffectiveAPIURL(),
+		BaseURL: conn.BaseURL,
+		APIURL:  conn.EffectiveAPIURL(),
 	}, creds, jiraScopedTestOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("creating Jira client: %w", err)
 	}
-	tc, err := tracker.NewJiraClient(jc, settings.BaseURL)
+	tc, err := tracker.NewJiraClient(jc, conn.BaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("creating Jira tracker client: %w", err)
 	}
 	return tc, nil
 }
 
-// loadIssueTracking returns the effective tracker config from
-// testConfigReader when non-nil, otherwise from the config.yaml under
+// resolveEntityConfig resolves the canonical entity-source model of the
+// effective config r. A nil r yields nil. These consumers read only the
+// Jira connection and the provider-named connections, which do not depend
+// on the configuration origin, so none is guessed from the runner.
+func resolveEntityConfig(r config.ConfigReader) (*config.EntityConfig, error) {
+	if r == nil {
+		return nil, nil
+	}
+	pr, ok := r.(config.PerRepoConfigReader)
+	if !ok {
+		return nil, fmt.Errorf("tracker and Jira connection settings require a per-repo config.yaml")
+	}
+	ec, err := config.ResolveEntityConfig(pr, nil)
+	if err != nil {
+		return nil, fmt.Errorf("invalid entity-source configuration: %w", err)
+	}
+	return ec, nil
+}
+
+// loadEntityConfig returns the canonical entity-source model of
+// testConfigReader when non-nil, otherwise of the config.yaml under
 // fullsendDir. It returns nil when neither is available.
-func loadIssueTracking(fullsendDir string, testConfigReader config.PerRepoConfigReader) (*config.TrackingConfig, error) {
+func loadEntityConfig(fullsendDir string, testConfigReader config.PerRepoConfigReader) (*config.EntityConfig, error) {
 	switch {
 	case testConfigReader != nil:
-		return testConfigReader.IssueTracking(), nil
+		return resolveEntityConfig(testConfigReader)
 	case fullsendDir != "":
 		reader, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
 		if err != nil {
-			return nil, fmt.Errorf("loading config for tracker.jira: %w", err)
+			return nil, fmt.Errorf("loading config for tracker settings: %w", err)
 		}
-		return reader.IssueTracking(), nil
+		return resolveEntityConfig(reader)
 	}
 	return nil, nil
 }
 
-// loadJiraTrackingSettings loads the effective tracker config (see
-// loadIssueTracking) and returns its validated tracker.jira settings.
-func loadJiraTrackingSettings(fullsendDir string, testConfigReader config.PerRepoConfigReader) (*config.JiraTrackingConfig, error) {
-	tracking, err := loadIssueTracking(fullsendDir, testConfigReader)
+// loadJiraConnection loads the effective entity-source model (see
+// loadEntityConfig) and returns its validated Jira connection. There are no
+// command-line or environment fallbacks for these settings.
+func loadJiraConnection(fullsendDir string, testConfigReader config.PerRepoConfigReader) (config.ResolvedConnection, *config.EntityConfig, error) {
+	ec, err := loadEntityConfig(fullsendDir, testConfigReader)
 	if err != nil {
-		return nil, err
+		return config.ResolvedConnection{}, nil, err
 	}
-	return jiraTrackingSettings(tracking)
+	conn, err := lookupJiraConnFromModel(ec).get()
+	if err != nil {
+		if errors.Is(err, config.ErrJiraConnectionNotConfigured) {
+			err = fmt.Errorf("%w (pass --fullsend-dir pointing at the directory containing it)", err)
+		}
+		return config.ResolvedConnection{}, nil, err
+	}
+	return conn, ec, nil
 }
 
-// jiraTrackingSettings returns tracking's tracker.jira settings after
-// checking that Jira is the selected provider and that the connection
-// settings (base_url and project) are present and valid. There are no
-// command-line or environment fallbacks for these settings.
-func jiraTrackingSettings(tracking *config.TrackingConfig) (*config.JiraTrackingConfig, error) {
-	if tracking.Provider() != config.TrackingProviderJira || tracking.Jira.BaseURL == "" {
-		return nil, fmt.Errorf("Jira requires tracker.jira.base_url and tracker.jira.project in config.yaml (pass --fullsend-dir pointing at the directory containing it)")
-	}
-	if err := tracking.Jira.ValidateConnection(); err != nil {
-		return nil, err
-	}
-	return tracking.Jira, nil
+// lookupJiraConnFromModel returns the Jira connection of an already
+// resolved model.
+func lookupJiraConnFromModel(ec *config.EntityConfig) jiraConn {
+	conn, err := ec.JiraConnection()
+	return jiraConn{conn: conn, err: err}
 }
 
 // resolveIssueProject returns the --project value for the issues
-// commands. For Jira an omitted --project defaults to
-// tracker.jira.project, the repository's primary project; every other
+// commands. For Jira an omitted --project defaults to the configured
+// project (see config.EntityConfig.JiraCommandProject); every other
 // tracker requires it.
 func resolveIssueProject(trackerName, project, fullsendDir string, testConfigReader config.PerRepoConfigReader) (string, error) {
 	if strings.TrimSpace(project) != "" {
@@ -172,28 +223,44 @@ func resolveIssueProject(trackerName, project, fullsendDir string, testConfigRea
 	if trackerName != trackerJira {
 		return "", fmt.Errorf("--project must not be empty for --tracker %s", trackerName)
 	}
-	settings, err := loadJiraTrackingSettings(fullsendDir, testConfigReader)
+	_, ec, err := loadJiraConnection(fullsendDir, testConfigReader)
+	if err == nil {
+		project, err = ec.JiraCommandProject()
+	}
 	if err != nil {
 		return "", fmt.Errorf("--project was omitted and no default Jira project is configured: %w", err)
 	}
-	return settings.Project, nil
+	return project, nil
 }
 
-// checkJiraTargetProject refuses a Jira project that is neither the
-// repository's primary project (tracker.jira.project) nor listed in
-// tracker.jira.allowed_targets.projects. It guards cross-project issue
-// creation and transitions. Jira project keys are case-insensitive, so the
-// comparison is too.
-func checkJiraTargetProject(settings *config.JiraTrackingConfig, project string) error {
-	if strings.EqualFold(project, settings.Project) {
-		return nil
+// checkJiraIssueTarget refuses a Jira project that is not listed in the Jira
+// connection's allowed_targets.projects. It guards cross-project issue
+// creation and transitions. The default project (see resolveIssueProject)
+// only supplies an omitted --project; it grants no destination by itself. A
+// legacy tracker.jira block's primary project is listed because the
+// translation adds it to allowed_targets.projects.
+func checkJiraIssueTarget(project, fullsendDir string, testConfigReader config.PerRepoConfigReader) error {
+	conn, _, err := loadJiraConnection(fullsendDir, testConfigReader)
+	if err != nil {
+		return err
 	}
-	for _, allowed := range settings.AllowedTargets.Projects {
+	return checkJiraTargetProject(conn, project)
+}
+
+// checkJiraTargetProject refuses a Jira project that is not listed in conn's
+// allowed_targets.projects. Jira project keys are case-insensitive, so the
+// comparison is too.
+func checkJiraTargetProject(conn config.ResolvedConnection, project string) error {
+	for _, allowed := range conn.AllowedTargets.Projects {
 		if strings.EqualFold(project, allowed) {
 			return nil
 		}
 	}
-	return fmt.Errorf("Jira project %q is not allowed: use tracker.jira.project (%s) or add the project to tracker.jira.allowed_targets.projects", project, settings.Project)
+	setting := "connections." + conn.Name + ".allowed_targets.projects"
+	if conn.Origin == config.EntryTranslated {
+		setting = "tracker.jira.allowed_targets.projects"
+	}
+	return fmt.Errorf("Jira project %q is not allowed: add the project to %s", project, setting)
 }
 
 // resolveGitLabTrackerToken returns a GitLab token from the explicit

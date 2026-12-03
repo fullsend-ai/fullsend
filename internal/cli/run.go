@@ -500,7 +500,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&keepSandbox, "keep-sandbox", false, "skip sandbox and download directory deletion after the run (useful for post-failure inspection)")
 	cmd.Flags().StringVar(&debugFilter, "debug", "", `enable agent runtime debug logging with optional category filter (e.g. "api,hooks")`)
 	cmd.Flags().Lookup("debug").NoOptDefVal = "*"
-	cmd.Flags().StringVar(&forgeFlag, "forge", "", `forge platform to use (e.g. "github", "gitlab"); auto-detected from CI env vars when omitted`)
+	cmd.Flags().StringVar(&forgeFlag, "forge", "", `forge platform to use (e.g. "github", "gitlab", "forgejo"); auto-detected from CI env vars when omitted`)
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "path to a normalized event JSON file for CEL overlay resolution (ADR 0088)")
 	cmd.Flags().BoolVar(&rFlags.offline, "offline", false, "reject network fetches; only use cached remote resources")
 	cmd.Flags().IntVar(&rFlags.maxDepth, "max-depth", resolve.DefaultMaxDepth, "maximum dependency depth for transitive resolution (0 disables)")
@@ -640,10 +640,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		orgAllowlist = orgCfg.AllowedResources()
 	}
 
+	// A Forgejo run never reads a GitHub token: its job's GITHUB_TOKEN is
+	// the Forgejo run token, which must not be sent to GitHub.
+	resolveRunGitHubToken := runGitHubTokenResolver(forgePlatform)
 	composeGitToken := rFlags.gitToken
 	if composeGitToken == "" {
 		var tokenErr error
-		composeGitToken, tokenErr = resolveToken()
+		composeGitToken, tokenErr = resolveRunGitHubToken()
 		if tokenErr != nil {
 			printer.StepWarn("Git token not available; private repo skill fetches may fail")
 		}
@@ -841,7 +844,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			resolveGitToken := rFlags.gitToken
 			if resolveGitToken == "" {
 				var tokenErr error
-				resolveGitToken, tokenErr = resolveToken()
+				resolveGitToken, tokenErr = resolveRunGitHubToken()
 				if tokenErr != nil {
 					printer.StepWarn("Git token not available; private repo skill fetches may fail")
 				}
@@ -990,11 +993,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	for k, v := range workItemEnv {
 		setFlagEnv(k, v)
 	}
-	var issueTracking *config.TrackingConfig
-	if orgCfg != nil {
-		issueTracking = orgCfg.IssueTracking()
-	}
-	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, issueTracking, rFlags.offline, discoverJiraGatewayURL)
+	// Jira consumers read connections.jira from the canonical entity-source
+	// model (declared explicitly or translated from tracker.jira).
+	runJiraConn := lookupJiraConn(orgCfg)
+	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, runJiraConn, rFlags.offline, discoverJiraGatewayURL)
 	if err != nil {
 		return err
 	}
@@ -1040,12 +1042,41 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	runtimeLevel := h.PrivilegeLevelForStage(harness.PrivilegeStageRuntime)
 	var minted bool
 	var mintCleanup func()
-	if forgePlatform == "gitlab" {
+	// The Forgejo instance a Forgejo run's sandbox may reach; FORGEJO_TOKEN
+	// is bound to it alone.
+	var forgejoHost string
+	var forgejoPort int
+	switch forgePlatform {
+	case repos.ForgeGitLab:
 		mintCleanup = func() {}
 		if roleErr := applyGitLabAgentCredentials(agentName, h.Role, os.Getenv, setFlagEnv, printer); roleErr != nil {
 			return roleErr
 		}
-	} else {
+	case repos.ForgeForgejo:
+		// Forgejo runs use the job's own run token (FORGEJO_TOKEN) and
+		// never mint, so no mint_url or GitHub OIDC exchange applies.
+		mintCleanup = func() {}
+		// Keep the run token out of every sandbox-bound ${VAR} expansion
+		// for this run; only the bound FORGEJO_TOKEN credential carries it.
+		forgejoSandboxTokenRefused.Store(true)
+		defer forgejoSandboxTokenRefused.Store(false)
+		if tokenErr := requireForgejoRunToken(os.Getenv); tokenErr != nil {
+			printer.StepFail("No Forgejo token for a Forgejo run")
+			return tokenErr
+		}
+		// Register before any script or provider runs so an echoed token
+		// is redacted from feedback, logs and telemetry.
+		if regErr := registerForgejoRunToken(os.Getenv); regErr != nil {
+			printer.StepFail("Forgejo token cannot be redacted")
+			return regErr
+		}
+		var hostErr error
+		if forgejoHost, forgejoPort, hostErr = resolveForgejoRunInstance(os.Getenv); hostErr != nil {
+			printer.StepFail("No usable Forgejo instance for the sandbox to reach")
+			return hostErr
+		}
+		printer.StepInfo(fmt.Sprintf("Forgejo run: using %s for %s; no token is minted", forgejoTokenEnv, forgejoEgressEntry(forgejoHost, forgejoPort)))
+	default:
 		var mintErr error
 		minted, mintCleanup, mintErr = mintAgentTokenAtLevel(ctx, h.Role, mintURL, forgePlatform, runtimeLevel, printer)
 		if mintErr != nil {
@@ -1292,7 +1323,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// so validation must resolve them there whether or not the host variable
 	// is set (the action unsets FULLSEND_JIRA_TOKEN on non-Jira runs).
 	sandboxLookup := func(key string) (string, bool) {
-		if sandboxDeniedKeys[key] {
+		if sandboxDeniedKeys[key] || sandboxRunTokenRefused(key) {
 			return "", true
 		}
 		return lookup(key)
@@ -1526,7 +1557,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var statusFinalizerOnce sync.Once
 
 	// Label independently of comment settings or status-notifier failures.
-	addJiraRunLabel(ctx, issueTracking, sOpts, printer)
+	addJiraRunLabel(ctx, runJiraConn, sOpts, printer)
 
 	// 1c. Set up status notifications (comments on the issue/PR).
 	// Lives in the CLI layer (not harness or post-script) so it wraps the
@@ -1699,6 +1730,25 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 		defer cleanupBound()
 		result.Profiles = boundProfiles
+	} else if forgePlatform == repos.ForgeForgejo {
+		// The Forgejo counterpart: a generated profile for the configured
+		// instance, and FORGEJO_TOKEN bound to that instance alone. A
+		// profile that would issue the run token anywhere else stops the
+		// run rather than being rewritten.
+		profilePath, cleanupProfile, err := generateForgejoForgeProfile(forgejoHost, forgejoPort)
+		if err != nil {
+			printer.StepFail("Failed to generate the Forgejo forge profile")
+			return err
+		}
+		defer cleanupProfile()
+		result.Profiles = append([]resolve.ResolvedProfile{{
+			ID:        forgejoForgeProfileID,
+			LocalPath: profilePath,
+		}}, result.Profiles...)
+		if err := checkForgejoCredentialBinding(result.Profiles, forgejoHost, forgejoPort); err != nil {
+			printer.StepFail("A provider profile issues FORGEJO_TOKEN outside the Forgejo instance")
+			return fmt.Errorf("binding FORGEJO_TOKEN to the Forgejo instance: %w", err)
+		}
 	} else if ghHost, ghPort := githubForgeHostPort(os.Getenv); ghHost != "" {
 		// The same for a GitHub server other than github.com: the stock
 		// GitHub profiles' GH_TOKEN placeholder resolves only at
@@ -1838,6 +1888,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// in CI, but a local per-repo checkout carries only a .gitkeep.
 		providerDefs := appendEmbeddedProviderDefs(localDefs, result.Providers, h.Providers, printer)
 		allDefs, selectedResolved, shadowedResolved := mergeProviderDefs(providerDefs, result.Providers)
+		if forgePlatform == repos.ForgeForgejo {
+			if err := rejectForgejoTokenUnderOtherKey(allDefs); err != nil {
+				printer.StepFail("A provider references FORGEJO_TOKEN outside a FORGEJO_TOKEN credential")
+				return err
+			}
+			if err := requireForgejoTokenProfileLoaded(allDefs, result.Profiles); err != nil {
+				printer.StepFail("A provider receives FORGEJO_TOKEN with a profile this run does not load")
+				return err
+			}
+		}
 		if err := validateRunnerSecretProviders(allDefs, runnerSecrets); err != nil {
 			printer.StepFail("Runner secret validation failed")
 			return err
@@ -1895,7 +1955,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 					// The run-scoped provider reaches only this run's site
 					// through the gateway: its profile is the embedded one
 					// rendered with that site's path (#9492).
-					cloudID, err := resolveJiraMintCloudID(ctx, jiraEnv[envJiraAPIURL], issueTracking, rFlags.offline, jiraMintGatewayDiscoverFn)
+					cloudID, err := resolveJiraMintCloudID(ctx, jiraEnv[envJiraAPIURL], runJiraConn, rFlags.offline, jiraMintGatewayDiscoverFn)
 					if err != nil {
 						printer.StepFail("Cannot limit the minted Jira token to the run's own site")
 						return err
@@ -2629,7 +2689,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var fetchEnvVal fetchServiceEnv
 	startFetch := shouldStartFetchService(h)
 	if startFetch {
-		env, fetchShutdown, fetchErr := setupFetchService(ctx, rFlags.treeFetcher, rFlags.gitToken, h, resolveToken, fetchsvc.ServiceConfig{
+		env, fetchShutdown, fetchErr := setupFetchService(ctx, rFlags.treeFetcher, rFlags.gitToken, h, resolveRunGitHubToken, fetchsvc.ServiceConfig{
 			Harness:       h,
 			FetchPolicy:   fetch.DefaultPolicy,
 			WorkspaceRoot: absFullsendDir,
@@ -2658,10 +2718,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// generateGitLabForgeProfile() for the L7 proxy profile; both
 	// calls are deterministic env-var reads.
 	var forgeEgressEntry string
-	if forgePlatform == "gitlab" {
+	switch forgePlatform {
+	case repos.ForgeGitLab:
 		if host, port := gl.ResolveForgeHostPort(); host != "" {
 			forgeEgressEntry = host + ":" + port
 		}
+	case repos.ForgeForgejo:
+		forgeEgressEntry = forgejoEgressEntry(forgejoHost, forgejoPort)
 	}
 	// agentSubagents is threaded into BootstrapInput so the pi runtime can
 	// resolve each persona's model (#7031); openAIProviderAttached tells it
@@ -2889,7 +2952,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	{
 		preflightStart := time.Now()
 		printer.StepStart("Checking GitHub API connectivity from sandbox")
-		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, printer)
+		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, h.SecurityEnabled(), printer)
 		if connectErr != nil {
 			printer.StepFail("GitHub API unreachable from sandbox")
 			return fmt.Errorf("pre-flight connectivity check: %w", connectErr)
@@ -3923,7 +3986,7 @@ var providerCredentialJiraKeys = map[string]bool{
 // with expander, refusing sandboxDeniedKeys (they expand empty).
 func expandSandboxEnvValue(v string, expander func(string) string) string {
 	return os.Expand(v, func(key string) string {
-		if sandboxDeniedKeys[key] {
+		if sandboxDeniedKeys[key] || sandboxRunTokenRefused(key) {
 			return ""
 		}
 		return expander(key)
@@ -4588,7 +4651,7 @@ func safeExpandEnv(s string) string {
 // Fixes #408, #615.
 func shellSafeExpandEnv(text string) string {
 	return os.Expand(text, func(key string) string {
-		if harnessExpansionDenied(key) || sandboxDeniedKeys[key] {
+		if harnessExpansionDenied(key) || sandboxDeniedKeys[key] || sandboxRunTokenRefused(key) {
 			return ""
 		}
 		return escapeForDoubleQuotes(os.Getenv(key))
@@ -5348,22 +5411,33 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 		stringAttr("gen_ai.provider.name", system),
 		boundedStringAttr("gen_ai.request.model", m.Model),
 		stringAttr("fullsend.runtime", runtimeName),
-		// The GenAI semconv (v1.40.0+) defines input_tokens as including
-		// cached tokens. RunMetrics.InputTokens is uncached input, so add the
-		// cache counters back; backends that price from the convention
-		// subtract them out again and would otherwise go negative (#9532).
-		attribute.Int("gen_ai.usage.input_tokens", m.InputTokens+m.CacheReadInputTokens+m.CacheCreationInputTokens),
-		// Marks input_tokens above as the inclusive count. Spans written
-		// before that change have no such attribute, which is how a reader
-		// tells the two apart. service.version cannot: a source build
-		// stamps "dev" or a git describe string (a bare commit id on CI's
-		// shallow clone), not a release number.
-		attribute.Bool("fullsend.usage.input_includes_cache", true),
-		attribute.Int("gen_ai.usage.output_tokens", outputTokens),
-		attribute.Int("gen_ai.usage.cache_creation.input_tokens", m.CacheCreationInputTokens),
-		attribute.Int("gen_ai.usage.cache_read.input_tokens", m.CacheReadInputTokens),
 		attribute.Float64("fullsend.cost_usd", roundUSD(m.TotalCostUSD)),
 		attribute.Int("fullsend.tool_calls", int(m.ToolCalls.Load())),
+	}
+	// Mixed-model iterations emit gen_ai.usage.* on per-model usage
+	// children instead of here, so a backend that auto-sums those keys
+	// (MLflow) cannot add this rollup to the components (#7550). The
+	// parent identity and fullsend.cost_usd stay. Components carry no
+	// reasoning attribute, so the reasoning count remains on this span.
+	if isMixedModelUsage(m) {
+		attrs = append(attrs, attribute.Bool(attrUsageRollup, true))
+	} else {
+		attrs = append(attrs,
+			// The GenAI semconv (v1.40.0+) defines input_tokens as including
+			// cached tokens. RunMetrics.InputTokens is uncached input, so add the
+			// cache counters back; backends that price from the convention
+			// subtract them out again and would otherwise go negative (#9532).
+			attribute.Int("gen_ai.usage.input_tokens", m.InputTokens+m.CacheReadInputTokens+m.CacheCreationInputTokens),
+			// Marks input_tokens above as the inclusive count. Spans written
+			// before that change have no such attribute, which is how a reader
+			// tells the two apart. service.version cannot: a source build
+			// stamps "dev" or a git describe string (a bare commit id on CI's
+			// shallow clone), not a release number.
+			attribute.Bool("fullsend.usage.input_includes_cache", true),
+			attribute.Int("gen_ai.usage.output_tokens", outputTokens),
+			attribute.Int("gen_ai.usage.cache_creation.input_tokens", m.CacheCreationInputTokens),
+			attribute.Int("gen_ai.usage.cache_read.input_tokens", m.CacheReadInputTokens),
+		)
 	}
 	if m.ReasoningTokens > 0 {
 		// gen_ai.usage.reasoning.output_tokens is the semconv key (v1.41.0+).
@@ -5738,6 +5812,13 @@ func finalizeAgentSpan(span trace.Span, runErr error, iteration, exitCode int, s
 	// SIGTERM handleRunCancellation names) still lands its unanswered calls
 	// in the file sink before the process goes.
 	recordToolSpanOverflow(span, toolSpans.Finish())
+	// Usage children end before the agent span so they reach the file
+	// sink on a cancelled iteration, the same way unanswered tool spans do.
+	var runnerEnv map[string]string
+	if toolSpans != nil {
+		runnerEnv = toolSpans.runnerEnv
+	}
+	emitPerModelUsageSpans(span, system, runtimeName, m, runnerEnv)
 	span.SetAttributes(agentSpanEndAttrs(iteration, exitCode, system, runtimeName, m)...)
 	switch {
 	case runErr != nil:
@@ -6852,13 +6933,14 @@ func buildScanContextCommand(repoDir, traceID string) string {
 	// with the trusted PATH recorded before .env, so a PATH that .env sets
 	// cannot choose it. The scanner is the binary bootstrapCommon uploaded,
 	// named by its absolute path so the version that runs matches the
-	// runner.
+	// runner. The scan runs only with security on (sandbox hooks on), so the
+	// read stops when the sandbox user owns /, as the launch does.
 	envFile := sandbox.SandboxWorkspace + "/.env"
 	scanner := sandbox.SandboxWorkspace + "/bin/fullsend"
 
 	return fmt.Sprintf(
 		"%s && FULLSEND_TRACE_ID='%s' PATH=\"$%s\" find '%s' -maxdepth %d -type f \\( %s \\) -exec %s scan context {} +",
-		agentruntime.EnvDataLoad(envFile), traceID, agentruntime.EnvDataTrustedPathVar, escapedDir, maxContextScanDepth, inameExpr, scanner,
+		agentruntime.EnvDataLoad(envFile, true), traceID, agentruntime.EnvDataTrustedPathVar, escapedDir, maxContextScanDepth, inameExpr, scanner,
 	)
 }
 
@@ -7402,6 +7484,10 @@ func sandboxArch() string {
 // runtime falls back to the local playlist position rather than erroring
 // out).
 func resolvePlaybackForgeClient(forgePlatform string, fallbackForgeClient forge.Client, printer *ui.Printer) forge.Client {
+	if forgePlatform == repos.ForgeForgejo {
+		printer.StepWarn("dummy-playback: " + errForgejoPlaybackUnsupported.Error())
+		return nil
+	}
 	if forgePlatform != "gitlab" {
 		client, err := newAuthenticatedGitHubClient("", "")
 		if err != nil {
@@ -7422,7 +7508,10 @@ func resolvePlaybackForgeClient(forgePlatform string, fallbackForgeClient forge.
 // or CI environment variables. Precedence (per ADR 0088):
 //  1. explicit --forge flag
 //  2. config.forge (from config.yaml)
-//  3. CI environment variables (GITHUB_ACTIONS > GITLAB_CI)
+//  3. CI environment variables (FORGEJO_ACTIONS/GITEA_ACTIONS >
+//     GITHUB_ACTIONS > GITLAB_CI). Forgejo runners also set
+//     GITHUB_ACTIONS=true, so they are checked first: a Forgejo job must
+//     not take the GitHub mint path.
 //
 // Returns an error if the flag value is not a recognized forge key.
 func detectForgePlatform(flag string, cfg config.ConfigReader) (string, error) {
@@ -7441,6 +7530,9 @@ func detectForgePlatform(flag string, cfg config.ConfigReader) (string, error) {
 				return forge, nil
 			}
 		}
+	}
+	if isForgejoActionsRunner() {
+		return repos.ForgeForgejo, nil
 	}
 	if os.Getenv("GITHUB_ACTIONS") == "true" {
 		return "github", nil
@@ -7468,6 +7560,8 @@ func titleCase(s string) string {
 // The forgePlatform parameter selects the forge-specific code path:
 //   - "gitlab": uses GITLAB_TOKEN directly, reads CI_COMMIT_SHA and
 //     CI_PIPELINE_ID, constructs a GitLab client
+//   - "forgejo": returns errForgejoStatusUnsupported; the Forgejo adapter
+//     does not implement the operations the notifier needs yet
 //   - default (including "github" and ""): uses mint URL, reads
 //     GITHUB_SHA and GITHUB_RUN_ID, constructs a GitHub client
 //
@@ -7490,11 +7584,7 @@ func setupStatusNotifier(fullsendDir string, role string, forgePlatform string, 
 	// instead of the code-hosting forge. This check comes before the
 	// owner/repo parsing because Jira uses project-key addressing.
 	if sOpts.trackerSource == "jira" {
-		var tracking *config.TrackingConfig
-		if fsCfg != nil {
-			tracking = fsCfg.IssueTracking()
-		}
-		return setupStatusNotifierJira(notifyCfg, tracking, sOpts, printer)
+		return setupStatusNotifierJira(notifyCfg, lookupJiraConn(fsCfg), sOpts, printer)
 	}
 
 	parts := strings.SplitN(sOpts.statusRepo, "/", 2)
@@ -7503,8 +7593,11 @@ func setupStatusNotifier(fullsendDir string, role string, forgePlatform string, 
 	}
 	owner, repo := parts[0], parts[1]
 
-	if forgePlatform == "gitlab" {
+	switch forgePlatform {
+	case repos.ForgeGitLab:
 		return setupStatusNotifierGitLab(notifyCfg, owner, repo, sOpts, printer)
+	case repos.ForgeForgejo:
+		return nil, errForgejoStatusUnsupported
 	}
 	return setupStatusNotifierGitHub(notifyCfg, fsCfg, owner, repo, role, sOpts, printer)
 }
@@ -7664,10 +7757,10 @@ func setupStatusNotifierGitLab(notifyCfg config.StatusNotificationConfig, owner,
 // setupStatusNotifierJira creates a status notifier for Jira. Unlike the
 // GitHub/GitLab paths, Jira has no commit SHA or CI run ID equivalents, so a
 // synthetic run ID is generated from the current time when no CI run ID is
-// available. The Jira client is built from the effective tracker.jira
-// config (tracking) and the FULLSEND_JIRA_* credentials.
-func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, tracking *config.TrackingConfig, sOpts statusOpts, printer *ui.Printer) (*statuscomment.Notifier, error) {
-	tc, err := newJiraTrackerClientFromConfig(tracking)
+// available. The Jira client is built from the resolved connections.jira
+// (jc) and the FULLSEND_JIRA_* credentials.
+func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, jc jiraConn, sOpts statusOpts, printer *ui.Printer) (*statuscomment.Notifier, error) {
+	tc, err := newJiraTrackerClientFromConn(jc)
 	if err != nil {
 		return nil, err
 	}
@@ -7911,7 +8004,7 @@ var roleTokenVars = map[string][]tokenVar{
 // the function, instead of at the call site, also means a test can pass
 // an already-cancelled ctx directly and still observe the remint run.
 func remintAgentTokenForPostScript(ctx context.Context, h *harness.Harness, mintURL, forgePlatform, currentLevel string, printer *ui.Printer) (func(), error) {
-	if forgePlatform == "gitlab" || mintURL == "" {
+	if forgeUsesDirectToken(forgePlatform) || mintURL == "" {
 		return func() {}, nil
 	}
 	remintCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remintForPostScriptTimeout)
@@ -7977,10 +8070,11 @@ func syncRunnerEnvTokens(h *harness.Harness) {
 // maybeRemintAgentTokenForStage remints at stage's privilege level when it
 // differs from currentLevel (the token already in the process environment).
 // The returned cleanup restores the previous token and syncs RunnerEnv.
-// No-op when levels match, mintURL is empty, or the forge is GitLab.
+// No-op when levels match, mintURL is empty, or the forge is GitLab or
+// Forgejo (forgeUsesDirectToken).
 func maybeRemintAgentTokenForStage(ctx context.Context, h *harness.Harness, mintURL, forgePlatform, stage, currentLevel string, printer *ui.Printer) (func(), error) {
 	noop := func() {}
-	if h == nil || mintURL == "" || forgePlatform == "gitlab" {
+	if h == nil || mintURL == "" || forgeUsesDirectToken(forgePlatform) {
 		return noop, nil
 	}
 	level := h.PrivilegeLevelForStage(stage)
@@ -8481,19 +8575,50 @@ func fetchPinnedAgentsRepoFile(ctx context.Context, relPath string, forgeClient 
 	if forgeClient == nil {
 		return "", none, false
 	}
+	pin, ok := resolveAgentsRepoPin(ctx, forgeClient, printer)
+	if !ok {
+		return "", none, false
+	}
+	return fetchAgentsRepoFileAtPin(ctx, relPath, pin, forgeClient, composeOpts, printer, noun)
+}
 
-	allowlist := composeOpts.OrgAllowlist
+// agentsRepoPin is the fullsend-ai/agents commit a fallback fetch reads
+// from: the commit SHA resolveAgentsRef's ref pointed at, and that ref for
+// messages.
+type agentsRepoPin struct {
+	displayRef string
+	sha        string
+}
 
+// resolveAgentsRepoPin resolves the agents ref (resolveAgentsRef: the
+// release tag of a release build, main otherwise) to a commit SHA. A caller
+// that fetches several files resolves the pin once and passes it to
+// fetchAgentsRepoFileAtPin for each. Errors are non-fatal and reported as
+// warnings.
+func resolveAgentsRepoPin(ctx context.Context, forgeClient forge.Client, printer *ui.Printer) (agentsRepoPin, bool) {
 	displayRef, gitRef := resolveAgentsRef()
 	resolvedSHA, err := forgeClient.GetRef(ctx, defaultAgentsRepoOwner, defaultAgentsRepoName, gitRef)
 	if err != nil {
 		printer.StepWarn(fmt.Sprintf("Could not resolve %s/%s@%s: %v", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, err))
-		return "", none, false
+		return agentsRepoPin{}, false
 	}
 	if !commitSHAPattern.MatchString(resolvedSHA) {
 		printer.StepWarn(fmt.Sprintf("Invalid SHA from %s/%s@%s: %q", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, resolvedSHA))
+		return agentsRepoPin{}, false
+	}
+	return agentsRepoPin{displayRef: displayRef, sha: resolvedSHA}, true
+}
+
+// fetchAgentsRepoFileAtPin fetches relPath from fullsend-ai/agents at the
+// pinned commit, subject to the allowlist in composeOpts. All errors are
+// non-fatal.
+func fetchAgentsRepoFileAtPin(ctx context.Context, relPath string, pin agentsRepoPin, forgeClient forge.Client, composeOpts harness.ComposeOpts, printer *ui.Printer, noun string) (string, harness.Dependency, bool) {
+	var none harness.Dependency
+	if strings.Contains(relPath, "..") || strings.HasPrefix(relPath, "/") {
 		return "", none, false
 	}
+	allowlist := composeOpts.OrgAllowlist
+	displayRef, resolvedSHA := pin.displayRef, pin.sha
 
 	hostPrefix := agentsRepoHostURLPrefix(forgeClient)
 	rawURL := defaultAgentsRepoURLPrefix + resolvedSHA + "/" + relPath
@@ -8513,6 +8638,7 @@ func fetchPinnedAgentsRepoFile(ctx context.Context, relPath string, forgeClient 
 	printer.StepStart(fmt.Sprintf("Fetching %s from %s/%s@%s", noun, defaultAgentsRepoOwner, defaultAgentsRepoName, shortSHA))
 
 	var content []byte
+	var err error
 	if hostPrefix != "" {
 		// A host other than github.com has no raw.githubusercontent.com,
 		// so read the file through the same client that resolved the ref.

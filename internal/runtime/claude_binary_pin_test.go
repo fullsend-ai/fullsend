@@ -20,10 +20,10 @@ import (
 // removed, and the pinned path is what runs.
 func TestBuildRunCommand_PinsClaudeBinary(t *testing.T) {
 	t.Parallel()
-	cmd := testRunCommand("agent", "opus", "/sandbox/workspace/repo", nil, "")
+	cmd := testRunCommand("agent", "opus", "/sandbox/workspace/repo", nil, "") // no hooks settings: the hooks-off pin
 
-	pin := claudeBinaryPin()
-	require.Equal(t, binaryPin(claudeBinaryVar, claudeNodeVar, "claude"), pin)
+	pin := claudeBinaryPin(false)
+	require.Equal(t, binaryPin(claudeBinaryVar, claudeNodeVar, "claude", false), pin)
 	pinAt := strings.Index(cmd, pin)
 	envAt := strings.Index(cmd, envDataLoad(sandbox.SandboxWorkspace+"/.env", claudeBinaryVar, claudeNodeVar, claudeGatewayPlaceholderVar))
 	unsetAt := strings.Index(cmd, "unset -f claude")
@@ -205,7 +205,7 @@ func TestBinaryPin(t *testing.T) {
 	for _, c := range cliPins {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			launch := c.pin() + ` && ` + cliLaunch(c.binVar, c.nodeVar)
+			launch := c.pin(true) + ` && ` + cliLaunch(c.binVar, c.nodeVar)
 			out, code := run(launch)
 			assert.Equal(t, 0, code, out)
 			assert.Contains(t, out, "REAL")

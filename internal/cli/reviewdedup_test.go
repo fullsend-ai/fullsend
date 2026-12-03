@@ -162,9 +162,116 @@ func TestHasApprovedReview_UsesLatestBotReviewWithoutAppMetadata(t *testing.T) {
 		{User: "fullsend-ai-review[bot]", State: "APPROVED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
 		{User: "fullsend-ai-review[bot]", State: "CHANGES_REQUESTED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
 	}
-	assert.False(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head))
+	assert.False(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
 	reviews[1].State = "APPROVED"
-	assert.True(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head))
+	assert.True(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
+}
+
+func TestHasApprovedReview_DismissedReview(t *testing.T) {
+	const head = "0123456789012345678901234567890123456789"
+	const newHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	dismissed := []forge.PullRequestReview{
+		{User: "fullsend-ai-review[bot]", State: "DISMISSED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
+	}
+	assert.True(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, newHead),
+		"a review dismissed after the head moved counts as the approval of the reviewed head")
+	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, head),
+		"a dismissal while the reviewed head is current cannot come from a push")
+	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, ""),
+		"an unknown current head fails open")
+	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", newHead, newHead),
+		"a dismissed review for another commit does not count")
+}
+
+func TestDecideReviewDedup_DismissedApproval(t *testing.T) {
+	const newHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	tests := []struct {
+		name     string
+		setup    func(fc *forge.FakeClient, base, head string)
+		wantSkip bool
+		reason   string
+	}{
+		{
+			name: "approval dismissed on push with identical diff skips",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			wantSkip: true,
+		},
+		{
+			name: "live approval on the reviewed head still skips",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+			},
+			wantSkip: true,
+		},
+		{
+			name: "approval dismissed without a head change runs",
+			setup: func(fc *forge.FakeClient, _, _ string) {
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			reason: "no approved bot review for the reviewed head",
+		},
+		{
+			name: "dismissed approval with a changed diff runs",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.PRFileDiffs["o/r/1"][0].Patch = "@@ -1 +1 @@\n-old\n+newer"
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			reason: "effective diff changed since the previous review",
+		},
+		{
+			name: "dismissed request-changes after the approval runs",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				// A request-changes run posts its own review comment, which
+				// carries no diff-hash marker, before its formal review.
+				fc.IssueComments["o/r/1"] = append(fc.IssueComments["o/r/1"], forge.IssueComment{
+					HTMLURL: "https://example.test/review-2", Author: "fullsend-ai-review[bot]", AppClientID: "client",
+					CreatedAt: "2026-01-02T00:00:00Z", Body: "<!-- fullsend:review-agent -->\nchanges requested",
+				})
+				fc.PRReviews["o/r/1"] = append(fc.PRReviews["o/r/1"], forge.PullRequestReview{
+					User: "fullsend-ai-review[bot]", State: "DISMISSED", CommitID: newHead, SubmittedAt: "2026-01-02T00:00:01Z",
+				})
+			},
+			reason: "previous review has no complete diff hash",
+		},
+		{
+			name: "dismissed review with unknown original verdict runs",
+			setup: func(fc *forge.FakeClient, base, head string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.IssueComments["o/r/1"][0].Body = "<!-- fullsend:review-agent -->\n<!-- fullsend:review-head:" + head + " -->"
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			reason: "previous review has no complete diff hash",
+		},
+		{
+			name: "newer bot review after the dismissed approval runs",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+				fc.PRReviews["o/r/1"] = append(fc.PRReviews["o/r/1"], forge.PullRequestReview{
+					User: "fullsend-ai-review[bot]", State: "COMMENTED", CommitID: newHead, SubmittedAt: "2026-01-02T00:00:01Z",
+				})
+			},
+			reason: "no approved bot review for the reviewed head",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, base, head := newValidReviewDedupFixture(t)
+			tc.setup(fc, base, head)
+			result := decideReviewDedup(context.Background(), fc, "o", "r", 1, "fullsend-ai", "client")
+			assert.Equal(t, tc.wantSkip, result.Skip)
+			if tc.wantSkip {
+				assert.Equal(t, "https://example.test/review", result.PriorURL)
+			} else {
+				assert.Equal(t, tc.reason, result.Reason)
+			}
+		})
+	}
 }
 
 func TestDecideReviewDedup_FailsOpenWhenModesAreUnverified(t *testing.T) {

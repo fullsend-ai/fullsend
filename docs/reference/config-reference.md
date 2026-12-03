@@ -21,7 +21,7 @@ For initial setup, see
 version: "1"                         # Schema version (required)
 
 # ── Platform ─────────────────────────────────────────────────
-forge: github                        # Hosting platform: github, gitlab (auto-detected if omitted)
+forge: github                        # Hosting platform: github, gitlab, forgejo (auto-detected if omitted)
 
 # ── Operations ───────────────────────────────────────────────
 kill_switch: false                   # Emergency stop — disables all agent dispatch when true
@@ -197,9 +197,10 @@ Schema version string. Must be `"1"`. Present in every config file.
 
 ### `forge`
 
-Hosting platform for the repository (`github` or `gitlab`). When omitted,
-fullsend auto-detects the forge from CI environment variables. Most
-installations do not need to set this explicitly.
+Hosting platform for the repository (`github`, `gitlab` or `forgejo`). When
+omitted, fullsend auto-detects the forge from CI environment variables. Most
+installations do not need to set this explicitly. For what `forgejo` changes
+in `fullsend run`, see [Forgejo runs](../cli/run.md#forgejo-runs).
 
 ### `kill_switch`
 
@@ -248,6 +249,18 @@ overlay that sets `roles` replaces the parent list entirely (no union).
 Omitting the key inherits the parent's roles. See
 [Layered Config Reference](../guides/infrastructure/layered-config-reference.md).
 
+Roles also select which built-in agents the Jira poller considers (see
+[Jira integration](../guides/user/jira-integration.md)). The poller considers
+only the built-in triage and code agents: `triage` enables triage and `coder`
+enables code. Review, fix, retro and prioritize are never fetched or
+dispatched from Jira, whatever the roles. A built-in agent that no configured
+role enables is never fetched or dispatched from Jira. Omitting `roles` falls
+back to the parent's roles or the default roles, which select every built-in
+agent, while an explicit empty list (`roles: []`) selects none, including over
+a parent that lists roles. `roles: null` and a bare `roles:` behave like
+omitting the key, as for other list settings that inherit from the parent.
+Roles do not scope agents registered with a `source`.
+
 ### `agents`
 
 Registered agent sources and per-agent tuning. Each entry identifies an agent
@@ -264,7 +277,10 @@ effort, sub-agent models, the trigger and harness settings.
   against this ref. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
-  parent-layer agent by name.
+  parent-layer agent by name. The Jira poller evaluates the enabled,
+  role-selected built-in triage and code agents without an `agents:`
+  registration, so `- name: <agent>` with `enabled: false` is how you opt one
+  of them out of Jira dispatch (see [`roles`](#roles) for role selection).
 - **`runtime`**, **`model`**, **`effort`** — Per-agent overrides. An
   override-only entry (no source, at least one setting) tunes a built-in
   agent by name.
@@ -289,7 +305,9 @@ effort, sub-agent models, the trigger and harness settings.
   and
   [Choosing when triage and prioritize run](../guides/user/customizing-agents.md#choosing-when-triage-and-prioritize-run)).
   It does not change CEL dispatch: the harness `trigger:` keeps deciding when
-  custom agents run and what the Jira poller dispatches. A trigger alone
+  custom agents run and what the Jira poller dispatches for each agent it
+  considers (every enabled, role-selected built-in triage and code agent and
+  every registered agent). A trigger alone
   makes a valid override-only entry for a built-in agent. Validated when the
   agent list is validated: it must compile and return a boolean. Like an
   invalid `model` or `effort`, an invalid `trigger` makes every agent run in
@@ -468,8 +486,14 @@ The configuration model is implemented: see [`connections`](#connections),
 `entity_sources`). Fullsend translates the effective
 `tracker` setting in memory into the same canonical model (see
 [Legacy `tracker` translation](#legacy-tracker-translation)), so `tracker`
-keeps working. The Jira poller reads the canonical model; other `tracker`
-consumers still read `tracker` directly until they are ported.
+keeps working. The Jira poller, Jira-sourced run setup (the Jira URL
+variables and the agent start label), Jira status notifications,
+`fullsend reconcile-status`, and the `fullsend issues` defaults read the
+canonical model. They use `connections.jira`, declared explicitly or
+translated from `tracker.jira`, with the `FULLSEND_JIRA_*` credentials. A Jira
+connection under another name has no credential binding and is refused. The
+`fullsend repos` lifecycle still reads `tracker` directly until it is
+ported.
 
 The issue tracker, as a single provider-discriminated mapping. `tracker` holds
 at most one provider block — `github`, `gitlab`, or `jira` — and the block that
@@ -610,12 +634,16 @@ enabled that an enabled agent binds in its `entities.source` list, and passes
 the source's whole `projects` list to the search. Sources bound only to other
 slots are not polled. The selected sources must share one Jira connection
 and one query, and their projects are combined. Sources with different
-connections or queries fail as unsupported. The poller reuses the job's Jira
-credentials only for the connection translated from `tracker.jira`, so a
-selected source on an explicit Jira connection is refused. Because `tracker`
-cannot be combined with entity sources, keep using `tracker.jira` for
-polling until explicit Jira connections have their own credential binding.
-The translated source is named `jira`. Because the poller
+connections or queries fail as unsupported. The poller uses the job's default
+Jira credentials (`FULLSEND_JIRA_*`) only for the default connection,
+`connections.jira`, whether it is declared explicitly or translated from
+`tracker.jira`. A selected source on a Jira connection with any other name is
+refused. Before reading the credentials, the poller checks that the
+connection's `base_url` and `api_url` are https URLs without credentials. It
+then looks up the site's cloud ID through the site's public `tenant_info`
+endpoint, without credentials, and sends the credentials only to that
+tenant's path on the `api_url` gateway. If the lookup fails, no credential is
+sent. The translated source is named `jira`. Because the poller
 applies one merged scope and does not yet apply each agent's own
 `entities.source` binding, every enabled agent must bind the same
 `entities.source` list when explicit sources are selected. Agents whose lists
@@ -1220,8 +1248,30 @@ of the `vault_*` fields:
   destinations.
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
   Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not
-  contain whitespace or control characters. Runtime consumers still read
-  `tracker.jira.run_label` until they are ported to the canonical model.
+  contain whitespace or control characters. Jira-sourced runs add it to
+  the work item before sandbox setup, on a best-effort basis, from
+  `connections.jira` (declared explicitly or translated from
+  `tracker.jira.run_label`).
+
+Each Jira connection has its own set of credential secret names. Credential
+values are repository secrets and are never written to `config.yaml`:
+
+- The default Jira connection, named `jira`, uses `FULLSEND_JIRA_TOKEN`,
+  `FULLSEND_JIRA_EMAIL`, `FULLSEND_JIRA_CLIENT_ID`, and
+  `FULLSEND_JIRA_CLIENT_SECRET`. This applies to both an explicit
+  `connections.jira` and the connection translated from `tracker.jira`.
+- Any other Jira connection uses `FULLSEND_JIRA_<CONNECTION>_TOKEN`,
+  `FULLSEND_JIRA_<CONNECTION>_EMAIL`, `FULLSEND_JIRA_<CONNECTION>_CLIENT_ID`,
+  and `FULLSEND_JIRA_<CONNECTION>_CLIENT_SECRET`. `<CONNECTION>` is the
+  connection name in upper case, with `-` and `.` replaced by `_`. For
+  example, `site-b` uses `FULLSEND_JIRA_SITE_B_TOKEN`.
+
+Each set uses either a token, with an optional email, or OAuth 2.0 client
+credentials, never both. Validation rejects Jira connections whose names map
+to the same secret names, such as `site-b` and `site_b`. A connection never
+falls back to another connection's secrets. `fullsend repos` does not yet
+provision connection-scoped sets, and the Jira poller supports only the
+default connection, `connections.jira`.
 
 ### `entity_sources`
 
@@ -1247,7 +1297,12 @@ rejected.
   accepts `open`, `closed`, or `all`. Jira accepts JQL with balanced
   parentheses, which is always scoped to the source's projects.
 - **`discovery`** — Defaults to `true`. It permits polling only when an agent
-  binds the source in its primary `source` slot.
+  binds the source in its primary `source` slot. For a Jira source it also
+  decides whether `fullsend repos install` provisions the Jira poll resources
+  and credentials, as `tracker.jira.poll.enabled` does for the legacy block.
+  Install rejects an enabled Jira source on any connection other than
+  `connections.jira`, because install provisions, and the `jira-poll` driver
+  uses, only the default Jira credentials.
 
 An unbound reserved entry for a provider other than the configuration
 origin's is an inert preset. Unsupported providers or kinds are reported as

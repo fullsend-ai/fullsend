@@ -60,7 +60,7 @@ func provisionGitLabPollState(ctx context.Context, client forge.Client, printer 
 // resource group so they never cancel each other. Schedules are
 // variable-free: the typed templates select poll mode from the schedule
 // description. The Jira poll schedule is left alone: repos install
-// converges it from tracker.jira.poll.enabled (#9108).
+// converges it from the effective Jira discovery setting (#9108).
 func setupGitLabPipelineSchedules(ctx context.Context, client forge.Client, printer *ui.Printer, owner, repo, defaultBranch string) error {
 	// Delete existing fullsend schedules to avoid duplicates on re-install.
 	existing, listErr := client.ListPipelineSchedules(ctx, owner, repo)
