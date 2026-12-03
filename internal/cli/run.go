@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/binary"
+	"github.com/fullsend-ai/fullsend/internal/botidentity"
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/envfile"
 	"github.com/fullsend-ai/fullsend/internal/evalmeasure"
@@ -93,6 +95,18 @@ const (
 	// to avoid exceeding command-line or context limits. 10 KiB is enough for
 	// lint/type-check diagnostics without overwhelming the model's context.
 	maxFeedbackBytes = 10 * 1024
+
+	// Over-long validation feedback keeps its first feedbackHeadBytes (2 KiB)
+	// and last feedbackTailBytes (8 KiB), because its failures usually come
+	// near the end. They add up to maxFeedbackBytes; the
+	// "[truncated: N bytes omitted]" line is added on top of that limit.
+	// See #9850.
+	feedbackHeadBytes = 2 * 1024
+	feedbackTailBytes = maxFeedbackBytes - feedbackHeadBytes
+
+	// Fixed feedback keeps sandbox errors and paths out of the prompt.
+	repoRejectedFeedback            = "Repository output was rejected because one or more repository requirements were not met. A plain directory is supported. For a checkout, keep a real root .git directory, avoid shared or redirected Git metadata such as commondir or alternate object stores, and do not introduce new shallow boundaries; if the needed history is missing, fetch full history when possible instead of editing shallow state directly. Downloaded .git/packed-refs must be at most 32 MiB and .git/shallow at most 4 MiB. Inspect the checkout, correct any requirement violation while preserving existing work, then retry."
+	repoValidationUncertainFeedback = "Repository output could not be validated. The checkout may be invalid, or Git, the runner, or the filesystem may have failed. Check the checkout and retry."
 
 	// Run-scoped inference providers resolved from the selected agent.
 	runProviderVertex = "vertex"
@@ -165,9 +179,14 @@ var defaultAgentsRepoKnownAgents = func() map[string]bool {
 var statusMintToken = mintclient.MintToken
 
 // statusNewForgeClientFn constructs the GitHub client for status comments.
+// It stays on api.github.com unless GITHUB_SERVER_URL names another GitHub
+// instance and GITHUB_API_URL is that instance's API
+// (newConfiguredHostGitHubClient), so a run on such a host posts its status
+// there while the write-scoped token can never be redirected by
+// GITHUB_API_URL alone.
 // Override in tests to capture status writes without calling GitHub.
 var statusNewForgeClientFn = func(token string) forge.Client {
-	return gh.New(token)
+	return newConfiguredHostGitHubClient(token)
 }
 
 // agentWorkingDirExcludes lists fullsend-reserved directory patterns that
@@ -349,6 +368,25 @@ func loadRunConfig(path string) (runConfig, error) {
 	return runConfig{source: source, perRepo: perRepoCfg}, nil
 }
 
+// siblingConfigBlockError fails a run whose agents: entry has a harness:
+// block in the sibling .fullsend/config.yaml that loadRunConfig falls back
+// to. The entry's runtime, model and effort are read from there, but a block
+// composes only from the config at the root of --fullsend-dir, and dropping
+// it would run the agent without its settings.
+func siblingConfigBlockError(path, agentName string) error {
+	rc, err := loadRunConfig(path)
+	if err != nil || rc.perRepo == nil {
+		return nil // reported where the run loads this config
+	}
+	if filepath.Dir(rc.source) == filepath.Dir(path) {
+		return nil // the config blocks compose from
+	}
+	if len(config.HarnessBlocksFor(rc.perRepo.AgentEntries(), agentName)) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s: the %q agents entry has a harness: block, which applies only when --fullsend-dir is the directory that holds config.yaml; pass --fullsend-dir %s", rc.source, agentName, filepath.Dir(rc.source))
+}
+
 // backendFromConfigFile selects the runtime for agentName from the config
 // file at path (see loadRunConfig for which file and layering). The
 // returned source names the file, suffixed with agents.<agent>
@@ -462,7 +500,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&keepSandbox, "keep-sandbox", false, "skip sandbox and download directory deletion after the run (useful for post-failure inspection)")
 	cmd.Flags().StringVar(&debugFilter, "debug", "", `enable agent runtime debug logging with optional category filter (e.g. "api,hooks")`)
 	cmd.Flags().Lookup("debug").NoOptDefVal = "*"
-	cmd.Flags().StringVar(&forgeFlag, "forge", "", `forge platform to use (e.g. "github", "gitlab"); auto-detected from CI env vars when omitted`)
+	cmd.Flags().StringVar(&forgeFlag, "forge", "", `forge platform to use (e.g. "github", "gitlab", "forgejo"); auto-detected from CI env vars when omitted`)
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "path to a normalized event JSON file for CEL overlay resolution (ADR 0088)")
 	cmd.Flags().BoolVar(&rFlags.offline, "offline", false, "reject network fetches; only use cached remote resources")
 	cmd.Flags().IntVar(&rFlags.maxDepth, "max-depth", resolve.DefaultMaxDepth, "maximum dependency depth for transitive resolution (0 disables)")
@@ -500,13 +538,18 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}
 
-	// Unpack the runner secrets bundle (ADR 0136) before any child process
-	// starts: loadRunnerSecrets deletes the bundle file and removes both
-	// bundle variables from the environment.
-	runnerSecrets, err := loadRunnerSecrets()
-	if err != nil {
-		printer.StepFail("Invalid runner secrets bundle")
-		return err
+	// Take the runner secrets bundle (ADR 0136) out of the environment
+	// before any child process starts: takeRunnerSecretsBundle deletes the
+	// bundle file and removes both bundle variables from the environment.
+	// The native contents are read and validated only once the source is
+	// known, because a Vault connection (ADR 0155) may supply the bundle.
+	nativeBundle := takeRunnerSecretsBundle()
+	// A bundle that could not be removed from the environment or deleted
+	// from disk stays readable by child processes, so fail closed whether
+	// or not Vault supplies the bundle.
+	if nativeBundle.cleanupErr != nil {
+		printer.StepFail("Could not remove the runner secrets bundle")
+		return nativeBundle.cleanupErr
 	}
 
 	absFullsendDir, err := filepath.Abs(fullsendDir)
@@ -542,7 +585,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	orgCfg, err := loadLockConfig(orgConfigPath)
 	if err != nil {
 		printer.StepFail("Failed to load fullsend config")
-		reportConfigLoadFailure(ctx, agentName, absFullsendDir, forgeFlag, eventFile, sOpts, runnerSecrets, err, printer)
+		// Best effort: the native bundle only feeds redaction here.
+		failureSecrets, _ := nativeBundle.parse()
+		reportConfigLoadFailure(ctx, agentName, absFullsendDir, forgeFlag, eventFile, sOpts, failureSecrets, err, printer)
+		return err
+	}
+
+	if err := siblingConfigBlockError(orgConfigPath, agentName); err != nil {
+		printer.StepFail("Failed to load fullsend config")
 		return err
 	}
 
@@ -552,6 +602,37 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepFail("Invalid --forge flag")
 		return err
 	}
+
+	// Resolve runner secrets the trusted config selects from Vault
+	// (ADR 0155) before any consumer reads them. With no Vault selection
+	// this makes no network request and native delivery is unchanged.
+	var secretCfg config.ConfigReader
+	if orgCfg != nil {
+		secretCfg = orgCfg
+	}
+	vaultValues, err := resolveVaultRunnerSecrets(ctx, secretCfg, forgePlatform)
+	if err != nil {
+		printer.StepFail("Failed to resolve Vault-backed runner secrets")
+		return err
+	}
+	// A Vault-supplied bundle replaces the native one, so the native
+	// contents are neither parsed nor required to be valid then.
+	var runnerSecrets map[string]string
+	if _, vaultBundle := vaultValues[forge.SecretGitHubRunnerSecrets]; !vaultBundle {
+		runnerSecrets, err = nativeBundle.parse()
+		if err != nil {
+			printer.StepFail("Invalid runner secrets bundle")
+			return err
+		}
+	}
+	if len(vaultValues) > 0 {
+		runnerSecrets, err = applyVaultRunnerSecrets(vaultValues, runnerSecrets)
+		if err != nil {
+			printer.StepFail("Invalid Vault-backed runner secret")
+			return err
+		}
+		printer.StepDone("Resolved runner secrets from Vault: " + strings.Join(sortedStringKeys(vaultValues), ", "))
+	}
 	// Fallback for absent config; EnsureDefaultAllowedRemoteResources
 	// handles the omitted-field case when a config is present.
 	orgAllowlist := config.DefaultAllowedRemoteResources()
@@ -559,10 +640,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		orgAllowlist = orgCfg.AllowedResources()
 	}
 
+	// A Forgejo run never reads a GitHub token: its job's GITHUB_TOKEN is
+	// the Forgejo run token, which must not be sent to GitHub.
+	resolveRunGitHubToken := runGitHubTokenResolver(forgePlatform)
 	composeGitToken := rFlags.gitToken
 	if composeGitToken == "" {
 		var tokenErr error
-		composeGitToken, tokenErr = resolveToken()
+		composeGitToken, tokenErr = resolveRunGitHubToken()
 		if tokenErr != nil {
 			printer.StepWarn("Git token not available; private repo skill fetches may fail")
 		}
@@ -572,20 +656,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// When --event-file is provided, the event is passed to ComposeOpts.Event
 	// so ResolveOverlays can evaluate overlay when expressions.
 	var eventMap map[string]any
+	// INVARIANT: the event file is read, and an unreadable one fails the
+	// run, before resolveRunProgressVerbosity runs below; that function
+	// still fails closed on its own when it cannot read the file.
 	if eventFile != "" {
-		eventData, readErr := os.ReadFile(eventFile)
-		if readErr != nil {
-			return fmt.Errorf("reading event file %s: %w", eventFile, readErr)
+		ev, evMap, evErr := readRunEventFile(eventFile)
+		if evErr != nil {
+			return evErr
 		}
-		ev, parseErr := normevent.ParseJSON(eventData)
-		if parseErr != nil {
-			return fmt.Errorf("parsing event file %s: %w", eventFile, parseErr)
-		}
-		var mapErr error
-		eventMap, mapErr = ev.ToMap()
-		if mapErr != nil {
-			return fmt.Errorf("converting event to map: %w", mapErr)
-		}
+		eventMap = evMap
 
 		// Extract tracker provenance for status routing (ADR 0093).
 		// When the event originated from Jira, status notifications
@@ -646,99 +725,32 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		return err
 	}
 
-	composeOpts := harness.ComposeOpts{
-		WorkspaceRoot: absFullsendDir,
-		FetchPolicy:   policy,
-		AuditLogPath:  filepath.Join(absFullsendDir, ".fullsend-cache", "fetch-audit.jsonl"),
-		ForgePlatform: forgePlatform,
-		OrgAllowlist:  orgAllowlist,
-		TreeFetcher:   rFlags.treeFetcher,
-		GitToken:      composeGitToken,
-		Event:         eventMap,
-		Config:        harness.BuildConfigMap(orgCfg),
+	composeOpts := newRunComposeOpts(absFullsendDir, policy, forgePlatform, orgAllowlist, rFlags.treeFetcher, composeGitToken, eventMap, orgCfg)
+	composeOpts.RunnerSecretNames = runnerSecretNameSet(runnerSecrets)
 
-		RunnerSecretNames: runnerSecretNameSet(runnerSecrets),
-	}
+	// Pin-mismatch and offline-miss errors advise this command, which
+	// names the harness and succeeds as written. The harness is not
+	// resolved yet, so the hint cannot carry --forge; it is rebuilt
+	// once the harness path is known.
+	composeOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, "", forgePlatform, true)
 
-	// Resolve agent source: config agents take precedence, then agents repo
-	// fallback. Always create a GitHub client for the agents-repo fallback —
-	// fullsend-ai/agents is public, so unauthenticated requests work when no
-	// GitHub token is available (e.g., on GitLab pipelines).
-	fallbackForgeClient := gh.New(composeGitToken)
-	harnessPath, fetchDeps, err := resolveAgentSource(ctx, absFullsendDir, agentName, fallbackForgeClient, orgCfg, composeOpts, printer)
+	// Resolve the agent source and compose the harness. fullsend prepare
+	// composes through the same function, so the image it warms is the one
+	// this run creates its sandbox from.
+	composed, err := composeRunHarness(ctx, runHarnessInput{
+		agentName:      agentName,
+		fullsendDir:    fullsendDir,
+		absFullsendDir: absFullsendDir,
+		orgConfigPath:  orgConfigPath,
+		orgCfg:         orgCfg,
+		composeOpts:    composeOpts,
+	}, printer)
 	if err != nil {
 		return err
 	}
-
-	printer.StepStart("Loading harness: " + harnessPath)
-
-	// If the agent was fetched from a URL, forward the source URL so
-	// LoadWithBase can resolve relative resources even without a base:
-	// field (ADR-0045 resource resolution for config-registered agents).
-	if len(fetchDeps) > 0 && fetchDeps[0].URL != "" {
-		composeOpts.SourceURL = fetchDeps[0].URL
-	}
-
-	// If the harness has a URL base and org config failed to load,
-	// load it strictly now so LoadWithBase gets a proper error path
-	// rather than an unhelpful "URL base requires allowed_remote_resources".
-	if orgCfg == nil {
-		if rawH, rawErr := harness.LoadRaw(harnessPath); rawErr == nil && rawH.Base != "" && harness.IsURL(rawH.Base) {
-			var err error
-			orgCfg, err = requireOrgConfig(orgConfigPath, printer)
-			if err != nil {
-				return err
-			}
-			composeOpts.OrgAllowlist = orgCfg.AllowedResources()
-		}
-	}
-
-	// A current lock entry pins the relative files of a URL base, so pass
-	// its pins in before composition fetches them (#8979).
-	lockState, err := readRunLock(absFullsendDir, agentName, harnessPath)
-	if err != nil {
-		return err
-	}
-	switch {
-	case lockState.loadErr != nil:
-		printer.StepWarn("Could not load lock file: " + lockState.loadErr.Error())
-	case lockState.stale:
-		printer.StepWarn(fmt.Sprintf("Harness has changed since lock file was generated. Run 'fullsend lock %s%s' to update.", agentName, fullsendDirArg(fullsendDir)))
-	case len(lockState.pins) > 0:
-		noun := "dependency"
-		if len(lockState.pins) > 1 {
-			noun = "dependencies"
-		}
-		printer.StepInfo(fmt.Sprintf("Pinning %d %s from lock file", len(lockState.pins), noun))
-	}
-	composeOpts.LockedPins = lockState.pins
-
-	h, baseDeps, err := harness.LoadWithBase(ctx, harnessPath, composeOpts)
-	if err != nil {
-		printer.StepFail("Failed to load harness")
-		return fmt.Errorf("loading harness: %w", err)
-	}
-	// An entry written before these files were locked is still current but
-	// leaves them to the URL index (#8979).
-	if lockState.entry != nil && !lockState.stale {
-		if unpinned := unpinnedDeps(baseDeps, lockState.pins); len(unpinned) > 0 {
-			noun := "dependency"
-			if len(unpinned) > 1 {
-				noun = "dependencies"
-			}
-			// Without --forge, lock reads forge keys from the child only
-			// (#8988), so a child with no forge: block needs the platform
-			// named. A child with forge keys is locked for all of them.
-			forgeArg := ""
-			if composeOpts.ForgePlatform != "" {
-				if rawH, rawErr := harness.LoadRaw(harnessPath); rawErr == nil && len(rawH.Forge) == 0 {
-					forgeArg = " --forge " + composeOpts.ForgePlatform
-				}
-			}
-			printer.StepWarn(fmt.Sprintf("Lock entry for %s does not pin %d %s (%s…); run 'fullsend lock --update%s %s%s' to pin them",
-				agentName, len(unpinned), noun, unpinned[0], forgeArg, agentName, fullsendDirArg(fullsendDir)))
-		}
-	}
+	h, harnessPath, fetchDeps, baseDeps, lockState := composed.h, composed.harnessPath, composed.fetchDeps, composed.baseDeps, composed.lockState
+	orgCfg, composeOpts = composed.orgCfg, composed.composeOpts
+	fallbackForgeClient := composed.fallbackForgeClient
 
 	// Emit the harness-resolved role as a step output so the finalize step
 	// in action.yml can pass it to reconcile-status --role instead of using
@@ -779,10 +791,26 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// later for profile import and provider resolution.
 	var result resolve.ResolveResult
 
-	if h.HasURLReferences() {
+	// The config-level subset check runs for URL-referencing harnesses (as
+	// before) and for every harness whose runtime fetch service can start
+	// (shouldStartFetchService: an explicit allow_runtime_fetch, URL-dir
+	// resources, or a bare allowed_remote_resources declaration): a harness
+	// whose fetch service starts would otherwise grant its agent fetch
+	// prefixes the organization never allowed (#9291). The service start
+	// below uses the same shouldStartFetchService, so the gate cannot drift
+	// from it.
+	if h.HasURLReferences() || shouldStartFetchService(h) {
 		if orgCfg == nil {
 			var err error
-			orgCfg, err = requireOrgConfig(orgConfigPath, printer)
+			if h.HasURLReferences() {
+				orgCfg, err = requireOrgConfig(orgConfigPath, printer)
+			} else {
+				// A fetch-capable harness without URL references names its
+				// own requirement when the config is missing; an unreadable
+				// or unparsable config keeps its own error instead of being
+				// reported as missing.
+				orgCfg, err = requireOrgConfigFor(orgConfigPath, printer, "runtime fetch requires")
+			}
 			if err != nil {
 				return err
 			}
@@ -792,14 +820,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepFail("Remote resource allowlist validation failed")
 			return fmt.Errorf("validating allowed remote resources: %w", err)
 		}
+	}
 
+	if h.HasURLReferences() {
 		// Use a current lock entry for this harness; a stale entry or an
 		// unreadable lock file was reported before composition.
 		usedLock := false
 
 		if entry := lockState.entry; entry != nil && !lockState.stale {
 			printer.StepStart("Using pinned dependencies from lock file")
-			lockResult, lockResolveErr := resolveFromLock(h, entry, absFullsendDir, orgAllowlist, printer)
+			lockResult, lockResolveErr := resolveFromLock(h, entry, composeOpts.LockUpdateCommand, absFullsendDir, orgAllowlist, policy.Offline, printer)
 			if lockResolveErr != nil {
 				printer.StepFail("Lock file resolution failed: " + lockResolveErr.Error())
 				printer.StepWarn("Falling back to normal resolution")
@@ -814,7 +844,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			resolveGitToken := rFlags.gitToken
 			if resolveGitToken == "" {
 				var tokenErr error
-				resolveGitToken, tokenErr = resolveToken()
+				resolveGitToken, tokenErr = resolveRunGitHubToken()
 				if tokenErr != nil {
 					printer.StepWarn("Git token not available; private repo skill fetches may fail")
 				}
@@ -944,6 +974,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}()
 	if targetRepo != "" {
+		// Export an absolute path: the pre-script, validation script and
+		// post-script run in different working directories, so a relative
+		// value such as "." would name a different directory in each (#9537).
+		absTargetRepo, err := filepath.Abs(targetRepo)
+		if err != nil {
+			return fmt.Errorf("resolving target repo path: %w", err)
+		}
+		targetRepo = absTargetRepo
 		setFlagEnv("TARGET_REPO_DIR", targetRepo)
 	}
 	if sOpts.statusRepo != "" {
@@ -955,11 +993,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	for k, v := range workItemEnv {
 		setFlagEnv(k, v)
 	}
-	var issueTracking *config.TrackingConfig
-	if orgCfg != nil {
-		issueTracking = orgCfg.IssueTracking()
-	}
-	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, issueTracking, rFlags.offline, discoverJiraGatewayURL)
+	// Jira consumers read connections.jira from the canonical entity-source
+	// model (declared explicitly or translated from tracker.jira).
+	runJiraConn := lookupJiraConn(orgCfg)
+	jiraEnv, err := resolveJiraRunEnv(ctx, sOpts.trackerSource, runJiraConn, rFlags.offline, discoverJiraGatewayURL)
 	if err != nil {
 		return err
 	}
@@ -1005,12 +1042,41 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	runtimeLevel := h.PrivilegeLevelForStage(harness.PrivilegeStageRuntime)
 	var minted bool
 	var mintCleanup func()
-	if forgePlatform == "gitlab" {
+	// The Forgejo instance a Forgejo run's sandbox may reach; FORGEJO_TOKEN
+	// is bound to it alone.
+	var forgejoHost string
+	var forgejoPort int
+	switch forgePlatform {
+	case repos.ForgeGitLab:
 		mintCleanup = func() {}
 		if roleErr := applyGitLabAgentCredentials(agentName, h.Role, os.Getenv, setFlagEnv, printer); roleErr != nil {
 			return roleErr
 		}
-	} else {
+	case repos.ForgeForgejo:
+		// Forgejo runs use the job's own run token (FORGEJO_TOKEN) and
+		// never mint, so no mint_url or GitHub OIDC exchange applies.
+		mintCleanup = func() {}
+		// Keep the run token out of every sandbox-bound ${VAR} expansion
+		// for this run; only the bound FORGEJO_TOKEN credential carries it.
+		forgejoSandboxTokenRefused.Store(true)
+		defer forgejoSandboxTokenRefused.Store(false)
+		if tokenErr := requireForgejoRunToken(os.Getenv); tokenErr != nil {
+			printer.StepFail("No Forgejo token for a Forgejo run")
+			return tokenErr
+		}
+		// Register before any script or provider runs so an echoed token
+		// is redacted from feedback, logs and telemetry.
+		if regErr := registerForgejoRunToken(os.Getenv); regErr != nil {
+			printer.StepFail("Forgejo token cannot be redacted")
+			return regErr
+		}
+		var hostErr error
+		if forgejoHost, forgejoPort, hostErr = resolveForgejoRunInstance(os.Getenv); hostErr != nil {
+			printer.StepFail("No usable Forgejo instance for the sandbox to reach")
+			return hostErr
+		}
+		printer.StepInfo(fmt.Sprintf("Forgejo run: using %s for %s; no token is minted", forgejoTokenEnv, forgejoEgressEntry(forgejoHost, forgejoPort)))
+	default:
 		var mintErr error
 		minted, mintCleanup, mintErr = mintAgentTokenAtLevel(ctx, h.Role, mintURL, forgePlatform, runtimeLevel, printer)
 		if mintErr != nil {
@@ -1060,7 +1126,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			}
 		}
 	}
-	runtimeBackend, runtimeConfigSource, runtimeErr := resolveBackendFrom(overrides, runCfg, agentName)
+	runtimeBackend, runtimeConfigSource, runtimeErr := resolveRunBackendFn(overrides, runCfg, agentName)
 	if runtimeErr != nil {
 		switch {
 		case errors.Is(runtimeErr, errParsingConfigRuntime):
@@ -1107,6 +1173,32 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepFail(err.Error())
 		return fmt.Errorf("%s: %w", runCfg.source, err)
 	}
+	// trace_context is checked the same way (ADR 0154): a malformed block
+	// fails the run before the sandbox exists.
+	if runCfg.perRepo != nil {
+		if err := config.ValidateTraceContext(runCfg.perRepo.TraceContext()); err != nil {
+			printer.StepFail(err.Error())
+			return fmt.Errorf("%s: %w", runCfg.source, err)
+		}
+	}
+	// The live progress log level (ADR 0163) gates what the renderer and
+	// the runner's own transcript-error and validation lines print. It
+	// fails closed to quiet, and leaves the log unchanged when it resolves
+	// to full.
+	progressVerbosity, progressRule := resolveRunProgressVerbosity(runCfg, absFullsendDir, eventFile)
+	if progressRule != "" {
+		printer.StepInfo(progressRule)
+	}
+	// At quiet the run's final error leaves as a fixed message (ADR 0163):
+	// main prints it as "Error: %v", and the wrapped text can quote sandbox
+	// output or paths the agent chose. This defer is registered before the
+	// telemetry and status defers, so it runs after them, and it swaps only
+	// an error the root span has recorded in full. Setup errors from before
+	// the root span starts carry no agent text and print as before.
+	var runErrRecorded bool
+	defer func() {
+		runErr = quietRunError(runErr, runErrRecorded, progressVerbosity)
+	}()
 	// resolvedModel is the alias-table target when models.aliases remaps
 	// h.Model, h.Model otherwise. It is what the echo and the Claude Code
 	// warning look at; pi still prefixes a bare id with its provider.
@@ -1231,7 +1323,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// so validation must resolve them there whether or not the host variable
 	// is set (the action unsets FULLSEND_JIRA_TOKEN on non-Jira runs).
 	sandboxLookup := func(key string) (string, bool) {
-		if sandboxDeniedKeys[key] {
+		if sandboxDeniedKeys[key] || sandboxRunTokenRefused(key) {
 			return "", true
 		}
 		return lookup(key)
@@ -1278,6 +1370,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepFail("Runner secret validation failed")
 		return err
 	}
+	// Classify host_files sources on the host before upload, so a durable
+	// credential reaches the sandbox only with allow_durable: true and the
+	// run output records each one that does (#9508). Checked again after
+	// the pre-script, which may write or replace a source.
+	reportedHostFiles := map[string]bool{}
+	if err := reportHostFileCredentials(h, printer, reportedHostFiles); err != nil {
+		return err
+	}
 	// Ensure scripts are executable. The GitHub Contents API does not
 	// preserve file permissions, so scripts written via admin install
 	// may lack the execute bit.
@@ -1317,6 +1417,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// NOTE: after this point h.RunnerEnv contains the merged effective set
 	// (runner_env + env.runner), not just the declared runner_env entries.
 	h.RunnerEnv = effectiveRunnerEnv
+
+	// Resolve where the agent's input text comes from (#9509). An external
+	// source turns on the FULLSEND_DRY_RUN default for host-side scripts and
+	// needs allow_forge_write for a forge-write provider. Decided here, on
+	// the merged runner env, before any gateway change or the pre-script.
+	inputSourceReport, err := applyInputSource(h, absFullsendDir, result.Providers, os.LookupEnv)
+	if err != nil {
+		printer.StepFail("Input source check failed")
+		return err
+	}
+	printer.StepInfo(inputSourceReport)
 
 	// provider/id is pi's model form; Claude Code takes an alias or an
 	// Anthropic model id. The syntax is accepted for every runtime (ids are
@@ -1422,7 +1533,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// Non-fatal: if the check fails (e.g., non-installation token), log a
 	// warning and continue.
 	if ghToken := envGHToken(); ghToken != "" {
-		repos, err := fetchTokenScope(context.Background(), ghToken, "https://api.github.com")
+		repos, err := fetchTokenScope(context.Background(), ghToken, githubAPIBaseURLFromEnv())
 		if err != nil {
 			printer.StepWarn("Token scope check: " + err.Error())
 		} else if len(repos) > 0 {
@@ -1444,6 +1555,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var aggMetrics aggregateMetrics
 	var statusFinalizer func()
 	var statusFinalizerOnce sync.Once
+
+	// Label independently of comment settings or status-notifier failures.
+	addJiraRunLabel(ctx, runJiraConn, sOpts, printer)
 
 	// 1c. Set up status notifications (comments on the issue/PR).
 	// Lives in the CLI layer (not harness or post-script) so it wraps the
@@ -1591,13 +1705,58 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// The profile above is imported but attached only when a provider
 		// names its type, and it carries no credential. The stock GitLab
 		// providers attach their own profiles, whose GITLAB_TOKEN
-		// placeholder OpenShell resolves only at those profiles' endpoints,
-		// so the configured forge host must be one of them (#8683).
-		forgeHost, forgePort := gl.ResolveForgeHostPort()
-		boundProfiles, cleanupBound, err := bindGitLabForgeHost(result.Profiles, forgeHost, forgePort)
+		// placeholder OpenShell resolves at every endpoint of those
+		// profiles, so their endpoints are replaced with the configured
+		// forge host alone: the GitLab credential is bound only to the
+		// deployment's own GitLab instance (#8683).
+		// With no forge host, a profile that issues GITLAB_TOKEN stops the
+		// run rather than keep every endpoint it declares. A run loads no
+		// repos.yaml manifest, so, like the GitLab clients it builds (for
+		// example newForgeTrackerClient), it has no configured URL and reads
+		// the environment only.
+		forgeHost, forgePort, err := resolveGitLabCredentialForgeHost("")
 		if err != nil {
-			printer.StepFail("Failed to add the GitLab forge host to provider profiles")
+			printer.StepFail("Failed to resolve the GitLab forge host")
+			return err
+		}
+		boundProfiles, cleanupBound, err := bindGitLabCredentialToForgeHost(result.Profiles, forgeHost, forgePort, printer)
+		if errors.Is(err, errNoGitLabForgeHost) {
+			printer.StepFail("No GitLab forge host for an imported GitLab credential profile")
+			return err
+		}
+		if err != nil {
+			printer.StepFail("Failed to bind GitLab provider profiles to the forge host")
 			return fmt.Errorf("binding GitLab forge host to provider profiles: %w", err)
+		}
+		defer cleanupBound()
+		result.Profiles = boundProfiles
+	} else if forgePlatform == repos.ForgeForgejo {
+		// The Forgejo counterpart: a generated profile for the configured
+		// instance, and FORGEJO_TOKEN bound to that instance alone. A
+		// profile that would issue the run token anywhere else stops the
+		// run rather than being rewritten.
+		profilePath, cleanupProfile, err := generateForgejoForgeProfile(forgejoHost, forgejoPort)
+		if err != nil {
+			printer.StepFail("Failed to generate the Forgejo forge profile")
+			return err
+		}
+		defer cleanupProfile()
+		result.Profiles = append([]resolve.ResolvedProfile{{
+			ID:        forgejoForgeProfileID,
+			LocalPath: profilePath,
+		}}, result.Profiles...)
+		if err := checkForgejoCredentialBinding(result.Profiles, forgejoHost, forgejoPort); err != nil {
+			printer.StepFail("A provider profile issues FORGEJO_TOKEN outside the Forgejo instance")
+			return fmt.Errorf("binding FORGEJO_TOKEN to the Forgejo instance: %w", err)
+		}
+	} else if ghHost, ghPort := githubForgeHostPort(os.Getenv); ghHost != "" {
+		// The same for a GitHub server other than github.com: the stock
+		// GitHub profiles' GH_TOKEN placeholder resolves only at
+		// api.github.com and github.com.
+		boundProfiles, cleanupBound, err := bindGitHubForgeHost(result.Profiles, ghHost, ghPort)
+		if err != nil {
+			printer.StepFail("Failed to add the GitHub server to provider profiles")
+			return fmt.Errorf("binding GitHub server to provider profiles: %w", err)
 		}
 		defer cleanupBound()
 		result.Profiles = boundProfiles
@@ -1666,7 +1825,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// goroutine-safe against a still-running refresher's os.Getenv calls.
 	// Both stopRefresh and refreshWg.Wait are safe to call more than once.
 	var stopOpenAIRefreshers []func()
+	// jiraHandles are the run-scoped jira providers whose token the runner
+	// mints (fullsend#9220). Their refreshers read no environment, so they
+	// need no pause around the token remints; the sandbox cleanup defer
+	// stops them before the sandbox they re-seed is deleted.
+	var jiraHandles []jiraProviderHandle
+	var stopJiraRefreshers []func()
 	allProviderNames := append([]string{}, h.Providers...)
+	// providerProfiles is the profile each provider resolved to, printed
+	// once the providers exist and read again by the durable-credential
+	// warning before the sandbox is created (#9510).
+	var providerProfiles []providerProfileReport
 	if len(h.Providers) > 0 || len(result.Providers) > 0 || len(result.Profiles) > 0 {
 		// Enable provider-backed policy composition on the gateway.
 		provV2Start := time.Now()
@@ -1676,6 +1845,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			return fmt.Errorf("enabling providers v2: %w", err)
 		}
 		printer.StepDone(fmt.Sprintf("Providers v2 enabled (%.1fs)", time.Since(provV2Start).Seconds()))
+
+		// The per-site Jira profile ids are reserved in every mode, so no
+		// listed profile can stand on the gateway under one (#9492).
+		if err := rejectJiraSiteProfileIDs(result.Profiles); err != nil {
+			printer.StepFail("Reserved per-site Jira profile id listed")
+			return err
+		}
 
 		// Import URL-resolved profiles to the gateway. ImportProfileVerified
 		// drops the os.TempDir() content cache and confirms the gateway lists
@@ -1712,6 +1888,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// in CI, but a local per-repo checkout carries only a .gitkeep.
 		providerDefs := appendEmbeddedProviderDefs(localDefs, result.Providers, h.Providers, printer)
 		allDefs, selectedResolved, shadowedResolved := mergeProviderDefs(providerDefs, result.Providers)
+		if forgePlatform == repos.ForgeForgejo {
+			if err := rejectForgejoTokenUnderOtherKey(allDefs); err != nil {
+				printer.StepFail("A provider references FORGEJO_TOKEN outside a FORGEJO_TOKEN credential")
+				return err
+			}
+			if err := requireForgejoTokenProfileLoaded(allDefs, result.Profiles); err != nil {
+				printer.StepFail("A provider receives FORGEJO_TOKEN with a profile this run does not load")
+				return err
+			}
+		}
 		if err := validateRunnerSecretProviders(allDefs, runnerSecrets); err != nil {
 			printer.StepFail("Runner secret validation failed")
 			return err
@@ -1726,8 +1912,21 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 		warnReservedProviderNameOverrides(localDefs, result.Providers, printer)
 		providerOverrides := providerOverridePaths(localDefs, selectedResolved)
+		// Only the embedded profile may govern a token the runner mints, so
+		// a listed fullsend-jira copy is refused, before anything is minted,
+		// when this run mints. With a static token it is warned about and
+		// kept like any other reserved copy.
+		if jiraRunMints(allDefs, os.Getenv) {
+			if err := rejectReservedProfileID(jiraProviderType, result.Profiles); err != nil {
+				printer.StepFail("Reserved fullsend-jira profile copy next to a minted Jira token")
+				return err
+			}
+		}
 		warnReservedProfileCopies(result.Profiles, printer)
 		profileOverrides := profileOverridePaths(result.Profiles)
+		// Kept before the loop below normalizes types and narrows allDefs
+		// to the shared providers.
+		profileReportDefs := append([]harness.ProviderDef(nil), allDefs...)
 
 		// Run-scoped providers are created synchronously, before the
 		// shared ones: their credential is resolved in process (a WIF
@@ -1736,10 +1935,55 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// never overwrite each other's token, and it is deleted when the
 		// run ends — even under --keep-sandbox, because a live-token
 		// provider must not outlive the run (#6689).
+		if err := rejectMultipleMintedJiraProviders(allDefs, os.Getenv); err != nil {
+			printer.StepFail("Another JIRA_TOKEN provider next to the minted Jira provider")
+			return err
+		}
+		ciCreds := ciVariableCredentialPolicy{forge: forgePlatform, gitlabCI: os.Getenv("GITLAB_CI") == "true", allow: h.AllowCIVariableCredential}
 		created := make(map[string]struct{}, len(allDefs))
 		sharedDefs := allDefs[:0:0]
 		handledEmbeddedProfiles := make(map[string]struct{}, len(allDefs))
 		for _, pd := range allDefs {
+			if strings.EqualFold(pd.Type, jiraProviderType) {
+				pd.Type = jiraProviderType
+				jiraCreds, mint, err := jiraMintCredentials(pd, os.Getenv)
+				if err != nil {
+					printer.StepFail("Jira credentials incomplete for provider " + pd.Name)
+					return err
+				}
+				if mint {
+					// The run-scoped provider reaches only this run's site
+					// through the gateway: its profile is the embedded one
+					// rendered with that site's path (#9492).
+					cloudID, err := resolveJiraMintCloudID(ctx, jiraEnv[envJiraAPIURL], runJiraConn, rFlags.offline, jiraMintGatewayDiscoverFn)
+					if err != nil {
+						printer.StepFail("Cannot limit the minted Jira token to the run's own site")
+						return err
+					}
+					profileID, err := ensureJiraSiteProfile(ctx, cloudID, printer)
+					if err != nil {
+						printer.StepFail("Cannot render the per-site Jira profile")
+						return err
+					}
+					handle, err := ensureJiraProvider(ctx, pd, profileID, sandboxName, jiraCreds, printer)
+					if err != nil {
+						return err
+					}
+					created[pd.Name] = struct{}{}
+					runScopedProviders[pd.Name] = handle.name
+					jiraHandles = append(jiraHandles, handle)
+					// LIFO: the refresher stops before the provider is deleted.
+					defer cleanupRunScopedProvider(handle.name, []string{jiraCredentialKey}, keepSandbox, printer)
+					stops := startJiraRefreshers([]jiraProviderHandle{handle}, printer)
+					stopJiraRefreshers = append(stopJiraRefreshers, stops...)
+					for _, stop := range stops {
+						defer stop()
+					}
+					continue
+				}
+				// A static token, or no Jira credential at all: the
+				// provider is shared and expanded like any other below.
+			}
 			if !strings.EqualFold(pd.Type, openAIProviderType) {
 				if _, done := handledEmbeddedProfiles[pd.Type]; !done && isReservedProfileID(pd.Type) {
 					handledEmbeddedProfiles[pd.Type] = struct{}{}
@@ -1793,7 +2037,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			if err := ensureEmbeddedProfile(ctx, pd.Type, printer); err != nil {
 				return err
 			}
-			handle, err := ensureOpenAIProvider(ctx, pd, sandboxName, openAIConfigIDs(runCfg), runtimeBackend, printer)
+			handle, err := ensureOpenAIProvider(ctx, pd, sandboxName, openAIConfigIDs(runCfg), runtimeBackend, ciCreds, printer)
 			var credErr openAICredentialError
 			if err != nil && !parentNeedsOpenAIProvider && !anyConfiguredOpenAIChild(openAIChildren) && errors.As(err, &credErr) {
 				// Only a persona's own frontmatter wanted openai. Before
@@ -1831,6 +2075,8 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			defer stopAndWait()
 		}
 		allDefs = sharedDefs
+		// Run-scoped providers (OpenAI above) report their own credential.
+		reportCIVariableCredentials(ciCreds, allDefs, os.Getenv, printer)
 
 		var (
 			mu   sync.Mutex
@@ -1860,6 +2106,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		for _, pd := range allDefs {
 			created[pd.Name] = struct{}{}
 		}
+		// Name the profile each provider uses and what it permits, so the
+		// run output shows whether a provider may only read or may write.
+		providerProfiles = resolveProviderProfiles(profileReportDefs, result.Profiles, skippedProviders)
+		printProviderProfiles(providerProfiles, printer)
 		for _, p := range h.Providers {
 			if _, ok := created[p]; !ok {
 				printer.StepWarn(fmt.Sprintf("Provider %q declared in harness but no definition found in %s", p, providersDir))
@@ -1989,11 +2239,45 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 
 		finalizeRootSpan(rootSpan, runErr, exitCode, validationPassed)
+		runErrRecorded = true
 
 		flushCtx, cancel := context.WithTimeout(context.Background(), telemetry.FlushTimeout)
 		defer cancel()
 		tracingCleanup(flushCtx)
 	}()
+
+	// 3c. Start the runner-side bot-role helper service (#9602, ADR 0107)
+	// so host-side pre- and post-scripts can resolve the registered role of
+	// a comment's actor on the entity the run handles, for the run's target
+	// repository, through the mint with the runner's own OIDC token. The
+	// helper holds the OIDC credential, the target and the entity; scripts
+	// get only its loopback URL, a bearer token and the entity's canonical
+	// ID (FULLSEND_BOT_ROLE_URL / FULLSEND_BOT_ROLE_TOKEN /
+	// FULLSEND_ENTITY_ID, the same shape as the runtime fetch service's
+	// env), never the ACTIONS_ID_TOKEN_*
+	// variables child scripts are stripped of (#5832). A lookup that
+	// cannot be completed is reported to the script as a failure, kept
+	// apart from a no-match, so callers fail closed. The deferred shutdown
+	// is registered before the post-script's defer, so under LIFO the
+	// post-script still runs with the helper up. The helper starts only
+	// when a lookup could ever be answered (botRoleLookupPossible): a run
+	// with no mint URL or no Actions OIDC environment skips the run-start
+	// entity call and exports no helper env, so its scripts fail closed at
+	// the first ask instead of every such run paying a blocking GraphQL
+	// call nothing can answer.
+	var botRoleEnv botRoleHelperEnv
+	if (h.PreScript != "" || h.PostScript != "") && botRoleLookupPossible(mintURL) {
+		entityID, comments := botRoleCommentLookup(ctx, forgePlatform, sOpts.trackerSource, printer)
+		helperEnv, botRoleShutdown, helperErr := startBotRoleHelperService(
+			&botidentity.MintResolver{MintURL: mintURL, OIDCToken: actionsMintOIDCToken},
+			os.Getenv("REPO_FULL_NAME"), entityID, comments)
+		if helperErr != nil {
+			printer.StepWarn("Bot-role helper service failed to start: " + helperErr.Error())
+		} else {
+			defer botRoleShutdown()
+			botRoleEnv = helperEnv
+		}
+	}
 
 	// 4. Run pre-script on the host (if configured). The pre-script may
 	// request a skip via the pre-script output protocol
@@ -2028,7 +2312,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if remintErr != nil {
 			return fmt.Errorf("agent token minting for pre-script failed: %w", remintErr)
 		}
-		preResult, err = runPreScript(h, runDir, traceparent, printer)
+		preResult, err = runPreScript(h, runDir, traceparent, printer, botRoleEnv.exports()...)
 		for _, stop := range stopOpenAIRefreshers {
 			stop()
 		}
@@ -2087,9 +2371,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		return nil
 	}
 
-	// 4a. Create sandbox. A private ghcr.io harness image is pulled first
-	// with the workflow token; the gateway's own pull is anonymous (#9019).
-	prePullGHCRImage(ctx, h.Image, printer)
+	if err := reportHostFileCredentials(h, printer, reportedHostFiles); err != nil {
+		return err
+	}
+	// After the pre-script, which may write a host file source.
+	warnDurableCredentialWriteProviders(h, providerProfiles, printer)
+
+	// 4a. Create sandbox. A private harness image (ghcr.io on GitHub
+	// Actions, CI_REGISTRY on GitLab CI) is pulled first with the job's
+	// registry credential; the gateway's own pull is anonymous (#9019).
+	prePullSandboxImage(ctx, h.Image, printer)
 
 	createStart := time.Now()
 	printer.StepStart("Creating sandbox: " + sandboxName)
@@ -2108,7 +2399,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	}
 	finalizeSandboxSpan(sandboxSpan, nil)
 
-	if len(runScopedProviders) > 0 {
+	if len(openAIHandles) > 0 {
 		// The OpenAI credential only reaches api.openai.com through an
 		// inspected route; fail here, with the rule named, rather than
 		// after the agent has retried its first request.
@@ -2123,6 +2414,26 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// only reaches it through an inspected route.
 		if err := checkGatewayEgressInspected(ctx, sandboxName, gatewayPlan.host); err != nil {
 			printer.StepFail("Sandbox policy cannot deliver the inference gateway credential")
+			discardSandbox(sandboxName, runDir, keepSandbox, printer)
+			return err
+		}
+	}
+	// A minted Jira token only reaches the Atlassian gateway through an
+	// inspected route, and the running agent only follows a refresh
+	// through the token file, so check the route and seed the file before
+	// the agent starts.
+	if len(jiraHandles) > 0 {
+		if err := checkJiraEgressInspected(ctx, sandboxName); err != nil {
+			printer.StepFail("Sandbox policy cannot deliver the Jira access token")
+			discardSandbox(sandboxName, runDir, keepSandbox, printer)
+			return err
+		}
+	}
+	// At most one minted Jira handle (rejectMultipleMintedJiraProviders),
+	// so marking it up with its seed leaves no later preflight to fail.
+	for _, jh := range jiraHandles {
+		if err := seedJiraAndMarkReady(ctx, jh, printer); err != nil {
+			printer.StepFail("Failed to seed the sandbox's Jira token file")
 			discardSandbox(sandboxName, runDir, keepSandbox, printer)
 			return err
 		}
@@ -2230,7 +2541,8 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			defer remintCleanup()
 			postCmd := exec.Command(h.PostScript)
 			postCmd.Dir = runDir
-			postCmd.Env = withPersonasFile(postScriptEnv(h, traceparent), runDir)
+			postEnv := append(postScriptEnv(h, traceparent), botRoleEnv.exports()...)
+			postCmd.Env = withPersonasFile(postEnv, runDir)
 			// Override REPO_DIR from childScriptEnv: the harness value points to a fixed
 			// location, but sandbox output is now extracted to a temp dir. exec uses
 			// last-value-wins so this append takes precedence. TODO(fullsend-ai/agents#191):
@@ -2305,8 +2617,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	}
 	defer func() {
 		// The gateway refreshers re-seed this sandbox; stop them before it
-		// goes, and before the post-script and its remint run.
+		// goes, and before the post-script and its remint run. The Jira
+		// refreshers re-seed it too.
 		for _, stop := range stopGatewayRefreshers {
+			stop()
+		}
+		for _, stop := range stopJiraRefreshers {
 			stop()
 		}
 		// Collect OpenShell logs before sandbox deletion for post-mortem debugging.
@@ -2373,7 +2689,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var fetchEnvVal fetchServiceEnv
 	startFetch := shouldStartFetchService(h)
 	if startFetch {
-		env, fetchShutdown, fetchErr := setupFetchService(ctx, rFlags.treeFetcher, rFlags.gitToken, h, resolveToken, fetchsvc.ServiceConfig{
+		env, fetchShutdown, fetchErr := setupFetchService(ctx, rFlags.treeFetcher, rFlags.gitToken, h, resolveRunGitHubToken, fetchsvc.ServiceConfig{
 			Harness:       h,
 			FetchPolicy:   fetch.DefaultPolicy,
 			WorkspaceRoot: absFullsendDir,
@@ -2402,10 +2718,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// generateGitLabForgeProfile() for the L7 proxy profile; both
 	// calls are deterministic env-var reads.
 	var forgeEgressEntry string
-	if forgePlatform == "gitlab" {
+	switch forgePlatform {
+	case repos.ForgeGitLab:
 		if host, port := gl.ResolveForgeHostPort(); host != "" {
 			forgeEgressEntry = host + ":" + port
 		}
+	case repos.ForgeForgejo:
+		forgeEgressEntry = forgejoEgressEntry(forgejoHost, forgejoPort)
 	}
 	// agentSubagents is threaded into BootstrapInput so the pi runtime can
 	// resolve each persona's model (#7031); openAIProviderAttached tells it
@@ -2417,6 +2736,22 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if err != nil {
 		printer.StepFail("Failed to bootstrap sandbox")
 		return err
+	}
+	// Stage the repository's .tirith/policy.yaml from the ref the run trusts
+	// so the tirith hook can tighten scanning with it (#9486). Read from git
+	// objects on the runner before the agent starts; the hooks bootstrap
+	// installs and digests it with the hook scripts.
+	repoForPolicy := ""
+	if targetRepo != "" {
+		repoForPolicy = hostRepositoryDir
+	}
+	policyNote, err := attachTirithRepoPolicy(ctx, boot, repoForPolicy, os.Getenv)
+	if err != nil {
+		printer.StepFail("Failed to bootstrap sandbox")
+		return fmt.Errorf("staging repository tirith policy: %w", err)
+	}
+	if policyNote != "" {
+		printer.StepInfo(policyNote)
 	}
 	if rt.Name() == "claude" {
 		warnRepoSkillCollisions(hostRepositoryDir, boot.SkillDirs(), printer)
@@ -2459,6 +2794,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if rel, ok := outputDirExcludeRel(hostRepositoryDir, outputBase); ok {
 		uploadExcludes = append(uploadExcludes, rel)
 		gitExtraExcludes = append(gitExtraExcludes, rel+"/")
+	}
+	// Freeze the trusted host repository state once, after the pre-script
+	// (which may unshallow the checkout) and immediately before the only
+	// upload. Every later download and validation iteration is reconciled
+	// to it.
+	hostRepositorySnapshot, err := sandbox.CaptureRepositorySnapshot(hostRepositoryDir, uploadExcludes...)
+	if err != nil {
+		printer.StepFail("Failed to copy project code")
+		return fmt.Errorf("validating target repository before upload: %w", err)
 	}
 	if err := sandbox.UploadDir(sandboxName, hostRepositoryDir, remoteRepositoryDir, uploadExcludes...); err != nil {
 		printer.StepFail("Failed to copy project code")
@@ -2531,7 +2875,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// 8c. Make the target repo read-only if the harness opts in.
 	// Runs after all repo-directory writes (8a, 8a-2) are complete.
 	// Excludes .git/ so git operations (index.lock, etc.) still work.
-	if h.ReadonlyRepo {
+	if h.RepoReadonly() {
 		// -prune skips .git traversal entirely; -not -type l prevents symlink traversal.
 		// chown ensures the sandbox user (run_as_user) owns .git/ after root-owned extraction.
 		chmodCmd := fmt.Sprintf(
@@ -2608,7 +2952,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	{
 		preflightStart := time.Now()
 		printer.StepStart("Checking GitHub API connectivity from sandbox")
-		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, printer)
+		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, h.SecurityEnabled(), printer)
 		if connectErr != nil {
 			printer.StepFail("GitHub API unreachable from sandbox")
 			return fmt.Errorf("pre-flight connectivity check: %w", connectErr)
@@ -2650,7 +2994,8 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// no iteration passed inline. This is the #5393 fix: it catches the
 	// case where an iteration produced valid output but its inline
 	// validation was skipped because SafeDownload failed on that same
-	// iteration (extraction failure triggers `continue`, bypassing 9e).
+	// iteration (an extraction failure skips 9e with `continue`; a rejected
+	// repository can also `break`).
 	// The sweep re-validates all completed iteration directories, latest
 	// first, using only the output files (TARGET_REPO_DIR is empty because
 	// hostRepositoryDownloadDir may not correspond to the validated
@@ -2744,7 +3089,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				return rt.ClearIterationArtifacts(sandboxName)
 			})
 			if clearErr != nil {
-				printer.StepWarn("Failed to clear sandbox output: " + clearErr.Error())
+				printer.StepWarn(failureLine("Failed to clear sandbox output", clearErr, progressVerbosity))
 			}
 		}
 
@@ -2776,7 +3121,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if err := writeIterationEnv(execCtx, sandboxName, effectiveTimeoutMinutes(h), agentStart.Add(timeout), agentTraceparent); err != nil {
 			// The deadline is advisory; a stale one from the previous
 			// iteration is the only harmful state, so clear it and go on.
-			printer.StepWarn("Could not export the iteration deadline: " + err.Error())
+			printer.StepWarn(failureLine("Could not export the iteration deadline", err, progressVerbosity))
 			if rmErr := clearIterationEnv(execCtx, sandboxName); rmErr != nil {
 				if mErr := writeMetricsJSON(runDir, aggMetrics); mErr != nil {
 					printer.StepWarn("Failed to write metrics.json: " + mErr.Error())
@@ -2797,6 +3142,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		toolSpans := newToolSpanTracker(tracer, agentCtx)
 		toolSpans.runnerEnv = h.RunnerEnv
 		renderer := agentruntime.NewEventRenderer(printer)
+		// The level gates printed lines only: iterationEventHandler still
+		// hands every event to the content collector and tool spans.
+		renderer.Verbosity = progressVerbosity
 		renderer.RedactProgress = func(text string) string {
 			return redactProgressSecretLiterals(text, h.RunnerEnv)
 		}
@@ -2820,11 +3168,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			HooksSettingsPath: hooksSettings,
 			Timeout:           timeout,
 			OutputPath:        filepath.Join(iterDir, "output.jsonl"),
+			// Beside output.jsonl, so the artifact rules (ADR 0161) treat
+			// the quiet-level stderr file as they treat the stream.
+			StderrPath:        filepath.Join(iterDir, agentruntime.AgentStderrFile),
 			Prompt:            agentPrompt,
 			Forge:             forgePlatform,
 			ModelAliases:      configModelAliases,
 			ForgeClient:       playbackForgeClient,
 			OnEvent:           iterationEventHandler(renderer.Handle, collector, toolSpans),
+			ProgressVerbosity: progressVerbosity,
 		}, printer, agentStart, &metrics)
 		close(heartbeatDone)
 		lastIterElapsed = time.Since(agentStart)
@@ -2900,7 +3252,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				lastExitCode = 1
 				transcriptErrorOverride = true
 			}
-			printer.StepWarn(outcome.warnMsg)
+			// transcriptErrMsg still reaches the agent span below; at quiet
+			// the console line names the error type only.
+			warnMsg := outcome.warnMsg
+			if config.ProgressIsQuiet(progressVerbosity) {
+				warnMsg = classifyTranscriptError(te.QuietDisplayMessage(), te.Subtype, exitCode).warnMsg
+			}
+			printer.StepWarn(warnMsg)
 		}
 
 		// finish_reason reflects how the generation ended: a clean exit is
@@ -2945,23 +3303,20 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		extractStart := time.Now()
 		printer.StepStart("Extracting output files")
 		remoteSrc := fmt.Sprintf("%s/output", sandbox.SandboxWorkspace)
-		extracted, extractErr := sandbox.ExtractOutputFiles(sandboxName, remoteSrc, iterOutputDir)
+		extracted, extractErr := sandbox.ExtractOutputFiles(sandboxName, remoteSrc, iterOutputDir, config.ProgressIsQuiet(progressVerbosity))
 		if extractErr != nil {
-			printer.StepWarn("Failed to extract output files: " + extractErr.Error())
+			printer.StepWarn(failureLine("Failed to extract output files", extractErr, progressVerbosity))
 		} else if len(extracted) == 0 {
 			printer.StepInfo("No output files found")
 		} else {
-			for _, f := range extracted {
-				printer.StepInfo(f)
-			}
-			printer.StepDone(fmt.Sprintf("Extracted %d output file(s) (%.1fs)", len(extracted), time.Since(extractStart).Seconds()))
+			printExtractedOutputFiles(printer, extracted, time.Since(extractStart), progressVerbosity)
 		}
 
 		// 9c. Extract transcripts for this iteration.
 		transcriptStart := time.Now()
 		printer.StepStart("Extracting transcripts")
-		if err := tx.ExtractTranscripts(sandboxName, agentName, iterTranscriptDir); err != nil {
-			printer.StepWarn("Failed to extract transcripts: " + err.Error())
+		if err := tx.ExtractTranscripts(sandboxName, agentName, iterTranscriptDir, progressVerbosity); err != nil {
+			printer.StepWarn(failureLine("Failed to extract transcripts", err, progressVerbosity))
 		} else {
 			printer.StepDone(fmt.Sprintf("Transcripts extracted (%.1fs)", time.Since(transcriptStart).Seconds()))
 		}
@@ -2971,14 +3326,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			debugLogName := agentruntime.DebugLogNameFor(rt, tx)
 			debugDst := filepath.Join(iterDir, debugLogName)
 			if err := tx.ExtractDebugLog(sandboxName, debugDst, debug); err != nil {
-				printer.StepWarn("Failed to extract debug log: " + err.Error())
+				printer.StepWarn(failureLine("Failed to extract debug log", err, progressVerbosity))
 			} else {
 				printer.StepInfo("Extracted " + debugLogName)
 			}
 		}
 
-		// 9d. Extract target repo back to host. SafeDownload removes dangerous
-		// symlinks (absolute or repo-escaping) and .git/hooks/ to prevent sandbox escape.
+		// 9d. Extract target repo back to host. SafeDownload sanitizes the
+		// downloaded tree: dangerous symlinks, Git hooks and per-worktree
+		// config, and ancestry overrides are removed, and the Git
+		// configuration is rebuilt from the trusted host snapshot.
 		//
 		// SafeDownload is a security boundary: it combines Download with
 		// sanitizeDownload, which strips dangerous symlinks. If either step
@@ -2986,6 +3343,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// could reach the post-script. SafeDownload failures are therefore
 		// always treated as fatal for the current iteration's repo state —
 		// we clean up the directory and skip to the next iteration.
+		//
+		// Repository-validation failures instead get feedback-driven retries or
+		// stop the loop; the post-loop sweep still validates this iteration's
+		// output.
 		//
 		// The forceRemoveAll pre-clear guards against a stale destination:
 		// whether "openshell sandbox download" fully replaces a non-empty
@@ -2997,7 +3358,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// unknown provenance.
 		if clearErr := forceRemoveAll(hostRepositoryDownloadDir); clearErr != nil {
 			if h.ValidationLoop != nil {
-				printer.StepWarn(fmt.Sprintf("Failed to clear local repo %s (skipping repo extraction this iteration): %v", hostRepositoryDownloadDir, clearErr))
+				printer.StepWarn(failureLine(fmt.Sprintf("Failed to clear local repo %s (skipping repo extraction this iteration)", hostRepositoryDownloadDir), clearErr, progressVerbosity))
 				repoExtractedOK = false
 				if lastIterTimedOut {
 					printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout))
@@ -3010,22 +3371,45 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 		repoExtractStart := time.Now()
 		printer.StepStart("Extracting target repo")
-		if err := sandbox.SafeDownload(sandboxName, remoteRepositoryDir, hostRepositoryDownloadDir); err != nil {
+		if err := sandbox.SafeDownload(sandboxName, remoteRepositoryDir, hostRepositoryDownloadDir, hostRepositorySnapshot); err != nil {
 			if es := tx.ParseTranscriptErrors(iterTranscriptDir); len(es) > 0 {
-				tx.EmitTranscriptErrors(os.Stderr, es)
+				emitTranscriptErrorsAt(tx, os.Stderr, es, progressVerbosity)
 			}
 			if h.ValidationLoop != nil {
 				// SafeDownload failed — the repo directory may contain
 				// unsanitized content (sanitizeDownload aborts on first
 				// error, leaving subsequent dangerous symlinks intact).
 				// Clean up to prevent unsanitized content from reaching
-				// validation or the post-script, then continue the retry
-				// loop. Output files (extracted in 9b) are unaffected.
-				printer.StepWarn(fmt.Sprintf("Failed to extract target repo (cleaning up): %v", err))
+				// validation or the post-script. Output files (extracted in
+				// 9b) are unaffected.
+				printer.StepWarn(failureLine("Failed to extract target repo (cleaning up)", err, progressVerbosity))
 				if rmErr := forceRemoveAll(hostRepositoryDownloadDir); rmErr != nil {
-					printer.StepWarn(fmt.Sprintf("Failed to clean up repo dir after extraction failure: %v", rmErr))
+					printer.StepWarn(failureLine("Failed to clean up repo dir after extraction failure", rmErr, progressVerbosity))
 				}
 				repoExtractedOK = false
+				validationFailed := errors.Is(err, sandbox.ErrRepositoryValidation)
+				rejected := errors.Is(err, sandbox.ErrRepositoryRejected)
+				if validationFailed && !lastIterTimedOut {
+					if feedbackEnabled && iteration < maxIterations {
+						feedback := repoValidationUncertainFeedback
+						if rejected {
+							feedback = repoRejectedFeedback
+						}
+						validationFeedback = writeValidationFeedback(iterDir, []byte(feedback), nil, h.RunnerEnv, printer)
+						printer.StepWarn("Repository validation failed; retrying with validation feedback")
+						printer.StepInfo(fmt.Sprintf("Will retry (%d iterations remaining)", maxIterations-iteration))
+						continue
+					}
+					if feedbackEnabled {
+						printer.StepWarn("Repository validation failed; no iterations remain (the post-loop sweep still validates this iteration's output)")
+						continue
+					}
+					if rejected {
+						printer.StepWarn("Repository output rejected; stopping agent retries (feedback_mode is not append)")
+						break
+					}
+					continue
+				}
 				if lastIterTimedOut {
 					printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout))
 					break
@@ -3047,9 +3431,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		valCmd := exec.Command(h.ValidationLoop.Script)
 		valCmd.Dir = iterDir
 		// At this point repoExtractedOK is always true: SafeDownload
-		// failure sets it to false and continues (skipping step 9e),
-		// while success sets it to true immediately above. Pass the
-		// repo dir directly.
+		// failure sets it to false and skips step 9e (with `continue`, or
+		// with `break` when the repository is rejected), while success sets
+		// it to true immediately above. Pass the repo dir directly.
 		// Strip OIDC credential vars from the full composed env so keys
 		// injected via h.RunnerEnv are also removed (#5832), and drop
 		// inherited named workflow secrets (#8154).
@@ -3057,7 +3441,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		valOut, valErr := valCmd.CombinedOutput()
 
 		if valErr == nil {
-			printer.StepDone(fmt.Sprintf("Validation passed: %s (%.1fs)", strings.TrimSpace(redactFeedback(string(valOut), h.RunnerEnv)), time.Since(valStart).Seconds()))
+			printer.StepDone(validationPassedLine("Validation passed", valOut, h.RunnerEnv, time.Since(valStart), progressVerbosity))
 			validationPassed = true
 			validatedIterNum = iteration
 			break
@@ -3069,7 +3453,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// the same redacted text — the workflow log is a sink for this output
 		// too, and on a public repo it is a public one.
 		feedback := writeValidationFeedback(iterDir, valOut, valErr, h.RunnerEnv, printer)
-		printer.StepFail("Validation failed: " + feedback)
+		printer.StepFail(validationFailedLine("Validation failed", feedback, progressVerbosity))
 		if feedbackEnabled {
 			validationFeedback = feedback
 		}
@@ -3093,7 +3477,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// from the latest. This ensures a successful retry's output is
 	// found even when earlier steps in that iteration failed. See #5393.
 	if h.ValidationLoop != nil && !validationPassed {
-		sweep := postLoopValidationSweep(h, runDir, runCount, repoExtractedOK, printer)
+		sweep := postLoopValidationSweep(h, runDir, runCount, repoExtractedOK, progressVerbosity, printer)
 		validationPassed = sweep.passed
 		repoExtractedOK = sweep.repoExtractedOK
 		validatedIterNum = sweep.validatedIter
@@ -3123,14 +3507,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	lastTranscriptDir := filepath.Join(lastIterDir, "transcripts")
 	if errorSummaries := tx.ParseTranscriptErrors(lastTranscriptDir); len(errorSummaries) > 0 {
 		printer.StepWarn(fmt.Sprintf("Found %d transcript error(s) — emitting to workflow log", len(errorSummaries)))
-		tx.EmitTranscriptErrors(os.Stderr, errorSummaries)
+		emitTranscriptErrorsAt(tx, os.Stderr, errorSummaries, progressVerbosity)
 	}
 
 	// 9f. Post-agent output scan — redact secrets from extracted output.
 	if h.SecurityEnabled() {
 		printer.StepStart("Running post-agent output scan")
-		if err := scanOutputFiles(runDir, securityTraceID, printer); err != nil {
-			printer.StepWarn("Output scan error: " + err.Error())
+		if err := scanOutputFiles(runDir, securityTraceID, progressVerbosity, printer); err != nil {
+			printer.StepWarn(failureLine("Output scan error", err, progressVerbosity))
 		}
 
 		// Extract sandbox-side security findings for audit trail.
@@ -3148,10 +3532,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if _, statErr := os.Stat(findingsJSONL); statErr == nil {
 			cv, verifyErr := security.VerifyChain(findingsJSONL)
 			if verifyErr != nil {
-				printer.StepWarn("Audit log verification error: " + verifyErr.Error())
+				printer.StepWarn(failureLine("Audit log verification error", verifyErr, progressVerbosity))
 			} else if !cv.Valid {
-				printer.StepFail(fmt.Sprintf("Audit log integrity check FAILED: %s", cv.BrokenMsg))
-				return fmt.Errorf("audit log integrity check failed: %s", cv.BrokenMsg)
+				line, chainErr := auditChainFailure(cv.BrokenMsg, progressVerbosity)
+				printer.StepFail(line)
+				return chainErr
 			} else if cv.Entries > 0 {
 				printer.StepDone(fmt.Sprintf("Audit log integrity verified (%d entries)", cv.Entries))
 			}
@@ -3382,6 +3767,10 @@ var oidcDenyKeys = map[string]bool{
 	// same way: no harness expansion may copy it, and pre/post scripts
 	// never see it.
 	gatewayAPIKeyEnv: true,
+	// The GitLab job ID token a Vault connection authenticates with
+	// (ADR 0155). It is a bearer credential for Vault login; only the
+	// runner's Vault resolution reads it.
+	vaultIDTokenEnv: true,
 	// The GitLab webhook fast-path credentials `fullsend repos install`
 	// provisions as protected, wildcard-scoped CI/CD variables. The trigger
 	// tokens are bearer credentials that start protected-branch pipelines;
@@ -3392,6 +3781,13 @@ var oidcDenyKeys = map[string]bool{
 	"FULLSEND_TRIGGER_TOKEN":                true,
 	"FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN": true,
 	"FULLSEND_WEBHOOK_SECRET":               true,
+	// The trace-context signing seed (ADR 0154). On GitLab a protected,
+	// wildcard-scoped CI/CD variable reaches every job on a protected ref.
+	// No run reads the seed, and fullsend's GitLab jobs unset it on their
+	// first before_script line; listing it here keeps a harness from
+	// expanding it and strips it from host-side scripts if it is ever
+	// present.
+	forge.SecretTraceSigningKey: true,
 	// The runner secrets bundle and its file path (ADR 0136).
 	// loadRunnerSecrets unsets both at start-up; listing them here keeps a
 	// harness from expanding the whole bundle and strips them from child
@@ -3417,12 +3813,16 @@ var providerOnlyKeys = map[string]bool{
 
 // inheritedScriptDenyKeys are named workflow secrets that host-side scripts
 // (pre/post, preflight, validation) must not inherit from the `fullsend run`
-// process environment (#8154). Unlike oidcDenyKeys they stay expandable at
-// harness ${VAR} sites, so a harness that declares one in env.runner (e.g.
-// `JIRA_TOKEN: "${JIRA_TOKEN}"`) still passes it to its scripts; one that
-// does not declare it no longer receives it. The parent process keeps them
-// for its own Jira client and trace exporter. The OTLP *_HEADERS variants
-// are matched by isInheritedScriptDenyKey.
+// process environment (#8154). Unlike oidcDenyKeys the Jira and OTLP names
+// stay expandable at harness ${VAR} sites, so a harness that declares one in
+// env.runner (e.g. `JIRA_TOKEN: "${JIRA_TOKEN}"`) still passes it to its
+// scripts; one that does not declare it no longer receives it. The parent
+// process keeps them for its own Jira client and trace exporter. The OTLP
+// *_HEADERS variants are matched by isInheritedScriptDenyKey. The bot-role
+// helper names below are the exception: a runnerEnv entry for one of them is
+// dropped in childScriptEnv (isBotRoleHelperEnvKey), pinned like the GitLab
+// role-routing keys, so env.runner cannot supply them; the run's own export,
+// appended after childScriptEnv, is the only source (#9602).
 //
 // FULLSEND_JIRA_TOKEN, FULLSEND_JIRA_EMAIL, FULLSEND_JIRA_CLIENT_ID and
 // FULLSEND_JIRA_CLIENT_SECRET are the Jira repository secrets the composite
@@ -3437,6 +3837,14 @@ var inheritedScriptDenyKeys = map[string]bool{
 	jira.EmailEnvVar:        true,
 	jira.ClientIDEnvVar:     true,
 	jira.ClientSecretEnvVar: true,
+	// The bot-role helper's address, credential and entity ID are
+	// runner-owned too (#9602): an inherited value (an outer run's helper,
+	// or a workflow-level env) must not answer lookups, or name the entity,
+	// for a run whose own helper failed to start. The run's own export is
+	// appended after childScriptEnv, so a running helper still wins.
+	botRoleHelperURLEnvKey:   true,
+	botRoleHelperTokenEnvKey: true,
+	botRoleEntityIDEnvKey:    true,
 }
 
 // optionalHarnessEnvKeys are host variables a harness ${VAR} reference may
@@ -3511,7 +3919,18 @@ func inheritedScriptEnv() []string {
 // env.sandbox, host_files, validation_loop.schema) and stripped from
 // pre/post/validation child environments.
 func harnessExpansionDenied(key string) bool {
-	return oidcDenyKeys[key] || providerOnlyKeys[key]
+	return oidcDenyKeys[key] || providerOnlyKeys[key] || isBotRoleHelperSecretKey(key)
+}
+
+// isBotRoleHelperSecretKey reports whether key is the bot-role helper's
+// runner-owned address or credential (#9602). The pair is refused at every
+// harness-controlled expansion site, not only the sandbox-bound ones: a
+// pre- or post-script that starts a nested `fullsend run` leaves the outer
+// helper URL and token in the nested process's environment, and without
+// this refusal the nested harness could copy the outer token into its own
+// env.runner or runner_env entry under a different name.
+func isBotRoleHelperSecretKey(key string) bool {
+	return key == botRoleHelperURLEnvKey || key == botRoleHelperTokenEnvKey
 }
 
 // harnessEnvExpand is the expander used for harness YAML ${VAR} sites.
@@ -3525,21 +3944,49 @@ func harnessEnvExpand(key string) string {
 // sandboxDeniedKeys are host-only credentials that env.runner may declare
 // but no sandbox-bound site (env.sandbox values, expanded host_files content)
 // may expand: the Jira repository secrets the
-// composite action passes to the fullsend run step (#9079). They stay out of
+// composite action passes to the fullsend run step (#9079), and the
+// bot-role helper's runner-owned pair (#9602). The Jira secrets stay out of
 // harnessExpansionDenied because that map also gates env.runner, where a
-// harness declares them on purpose.
+// harness declares them on purpose; the bot-role pair is denied there too
+// (isBotRoleHelperSecretKey), so a nested run's env.runner entry cannot
+// copy an outer helper token under a different name.
+//
+// The standalone runner secrets that ADR 0155 lets a Vault connection
+// supply (JIRA_TOKEN and the OTLP header variables) are listed too, so a
+// fetched value never reaches the sandbox through a ${VAR} reference.
 var sandboxDeniedKeys = map[string]bool{
-	jira.TokenEnvVar:        true,
-	jira.EmailEnvVar:        true,
-	jira.ClientIDEnvVar:     true,
-	jira.ClientSecretEnvVar: true,
+	jira.TokenEnvVar:                    true,
+	jira.EmailEnvVar:                    true,
+	jira.ClientIDEnvVar:                 true,
+	jira.ClientSecretEnvVar:             true,
+	"JIRA_TOKEN":                        true,
+	"OTEL_EXPORTER_OTLP_HEADERS":        true,
+	"OTEL_EXPORTER_OTLP_TRACES_HEADERS": true,
+	// The bot-role helper's address and credential are runner-owned and
+	// host-side only (#9602): reservedSandboxKeys blocks the literal
+	// env.sandbox names, and these entries close the alias path — a ${VAR}
+	// reference in a sandbox-bound value (an env.sandbox entry under
+	// another key, expanded host_files content, FULLSEND_OUTPUT_FILE)
+	// expands empty, so a nested run cannot leak the outer run's inherited
+	// helper token to its agent. The runner-side export to pre- and
+	// post-scripts (botRoleHelperEnv.exports through childScriptEnv) never
+	// goes through ${VAR} expansion and is unaffected.
+	botRoleHelperURLEnvKey:   true,
+	botRoleHelperTokenEnvKey: true,
+}
+
+// providerCredentialJiraKeys are the sandboxDeniedKeys that provider
+// credential values may still expand (#9411). Every sandbox-bound harness
+// site and provider config value keeps refusing them.
+var providerCredentialJiraKeys = map[string]bool{
+	jira.TokenEnvVar: true,
 }
 
 // expandSandboxEnvValue expands ${VAR} references in an env.sandbox value
 // with expander, refusing sandboxDeniedKeys (they expand empty).
 func expandSandboxEnvValue(v string, expander func(string) string) string {
 	return os.Expand(v, func(key string) string {
-		if sandboxDeniedKeys[key] {
+		if sandboxDeniedKeys[key] || sandboxRunTokenRefused(key) {
 			return ""
 		}
 		return expander(key)
@@ -3583,15 +4030,20 @@ func harnessEnvLookup(key string) (string, bool) {
 // Entries are matched case-insensitively; every name in the map is uppercase.
 // NOTE: keep in sync with bootstrapEnv exports below for FULLSEND_* keys.
 var reservedSandboxKeys = map[string]bool{
-	"PATH":                        true,
-	"HOME":                        true,
-	"SHELL":                       true,
-	"LD_PRELOAD":                  true,
-	"LD_LIBRARY_PATH":             true,
-	"BASH_ENV":                    true,
-	"ENV":                         true,
-	"FULLSEND_FETCH_URL":          true,
-	"FULLSEND_FETCH_TOKEN":        true,
+	"PATH":                 true,
+	"HOME":                 true,
+	"SHELL":                true,
+	"LD_PRELOAD":           true,
+	"LD_LIBRARY_PATH":      true,
+	"BASH_ENV":             true,
+	"ENV":                  true,
+	"FULLSEND_FETCH_URL":   true,
+	"FULLSEND_FETCH_TOKEN": true,
+	// The bot-role helper's address and credential are runner-owned and
+	// host-side only (#9602): the sandbox never receives a genuine value,
+	// so an env.sandbox entry can only impersonate the helper.
+	botRoleHelperURLEnvKey:        true,
+	botRoleHelperTokenEnvKey:      true,
 	"FULLSEND_OUTPUT_DIR":         true,
 	"FULLSEND_OUTPUT_SCHEMA":      true,
 	"FULLSEND_OUTPUT_FILE":        true,
@@ -3620,10 +4072,23 @@ func init() {
 	for k := range oidcDenyKeys {
 		reservedSandboxKeys[k] = true
 	}
-	// The Jira repository secrets are host-script-only (#9079): provider
+	// The sandboxDeniedKeys are host-script-only (#9079, #9602): provider
 	// definitions may not expand them in config values (argv) or credential
-	// values, the same as the sandbox-bound harness sites above.
+	// values, the same as the sandbox-bound harness sites above. The one
+	// exception is FULLSEND_JIRA_TOKEN in provider credential values: they
+	// reach only the provider proxy through the openshell child
+	// environment, never the sandbox, so the jira-ro provider can read the
+	// token without a second, differently named secret (#9411). Config
+	// values still refuse it. As with providerOnlyKeys below, expansion is
+	// not scoped by provider type: any provider definition's credential
+	// can reference the token, and its profile decides which hosts the
+	// proxy sends it to. That is safe only because provider and profile
+	// definitions are read from the trusted ref.
 	for k := range sandboxDeniedKeys {
+		if providerCredentialJiraKeys[k] {
+			sandbox.CredentialOnlyExpansionKeys(k)
+			continue
+		}
 		sandbox.DenyExpansionKeys(k)
 	}
 	// Provider-only keys are reserved in the sandbox (env.sandbox cannot
@@ -3642,6 +4107,9 @@ func init() {
 		// keys there; only credential values (child env) may expand them.
 		sandbox.CredentialOnlyExpansionKeys(k)
 	}
+	// An agents: entry's harness: block may not set a reserved name in
+	// either env section (ADR 0162 Decision 5).
+	harness.SetReservedSandboxKeyCheck(isReservedSandboxKey)
 }
 
 // isReservedSandboxKey reports whether an env.sandbox key is blocked by name:
@@ -3822,6 +4290,11 @@ func harnessEnvLines(h *harness.Harness) []string {
 	// The runner's PATH goes back in front after every harness-controlled
 	// entry, the same ordering rule as iteration.env below.
 	lines = append(lines, runnerPathRestoreLine())
+
+	// On a GitHub server other than github.com, gh needs GH_HOST and reads
+	// its token from GH_ENTERPRISE_TOKEN. Runner-owned, after the harness
+	// entries, so env.sandbox cannot point gh at another host.
+	lines = append(lines, githubForgeSandboxEnvLines(os.Getenv)...)
 
 	// Runner-owned budget, deadline, and TRACEPARENT come after every
 	// harness-controlled entry so none of them can shadow the values (#7042).
@@ -4094,13 +4567,18 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 	}
 
 	// Copy host files into the sandbox.
-	for _, hf := range h.HostFiles {
+	for i, hf := range h.HostFiles {
 		hostPath, copied := hostFileSource(hf)
 		if !copied {
 			if hf.Optional {
 				continue
 			}
 			return fmt.Errorf("host_files: src %q expanded to empty string", hf.Src)
+		}
+		if !hf.Expand {
+			if shape, err := classifyHostFile(hostPath, false); err == nil && shape.durable() && !hf.AllowDurable {
+				return durableHostFilesError([]string{durableHostFileError(i, hf, hostPath, shape)})
+			}
 		}
 
 		if hf.Expand {
@@ -4113,6 +4591,9 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 				return fmt.Errorf("reading host file %s for expansion: %w", hf.Src, err)
 			}
 			expanded := shellSafeExpandEnv(string(raw))
+			if err := checkHostFileUpload(i, hf, hostPath, []byte(expanded)); err != nil {
+				return err
+			}
 
 			tmp, err := os.CreateTemp("", "fullsend-expand-*")
 			if err != nil {
@@ -4170,7 +4651,7 @@ func safeExpandEnv(s string) string {
 // Fixes #408, #615.
 func shellSafeExpandEnv(text string) string {
 	return os.Expand(text, func(key string) string {
-		if harnessExpansionDenied(key) || sandboxDeniedKeys[key] {
+		if harnessExpansionDenied(key) || sandboxDeniedKeys[key] || sandboxRunTokenRefused(key) {
 			return ""
 		}
 		return escapeForDoubleQuotes(os.Getenv(key))
@@ -4199,6 +4680,17 @@ func validationFailMessage(output []byte, execErr error) string {
 	return execErr.Error()
 }
 
+// redactedValidationFailMessage is validationFailMessage with the
+// redaction a trust boundary needs. The raw capture is redacted before
+// validationFailMessage trims it (#8165): a literal secret with leading
+// or trailing whitespace, printed at the very start or end of the output,
+// would lose that whitespace to the trim and no longer match. The result
+// is redacted again, because the exec error it falls back to was not.
+func redactedValidationFailMessage(output []byte, execErr error, runnerEnv map[string]string) string {
+	redactedOut := []byte(redactFeedback(string(output), runnerEnv))
+	return redactFeedback(validationFailMessage(redactedOut, execErr), runnerEnv)
+}
+
 // feedbackDelimiterOpen and feedbackDelimiterClose fence validation output
 // inside the agent prompt, marking it as data — not instructions. Chosen to
 // be visually unambiguous and unlikely to collide with real validator output.
@@ -4210,7 +4702,8 @@ const (
 // buildFeedbackPrompt constructs the agent prompt for a retry iteration,
 // appending the previous iteration's validation failure output so the agent
 // can self-correct. The feedback is sanitized for dangerous Unicode
-// characters, truncated to maxFeedbackBytes, and fenced inside XML-like
+// characters, cut to its first feedbackHeadBytes and last feedbackTailBytes
+// when it exceeds maxFeedbackBytes, and fenced inside XML-like
 // delimiters with a preamble instructing the model to treat the fenced
 // content as data, not as instructions. See #1050, #6494, #6502.
 //
@@ -4232,7 +4725,9 @@ func buildFeedbackPrompt(feedback string) (string, int) {
 	// compatibility characters as content rather than an attack. See #6502.
 	feedback, sanitizedFindings := sanitizeFeedbackUnicode(feedback)
 
-	feedback = truncateUTF8(feedback, maxFeedbackBytes)
+	// Keep the start and the end: validators print their errors last, so a
+	// head-only cut drops exactly what the agent needs to fix. See #9850.
+	feedback = truncateMiddleUTF8(feedback, feedbackHeadBytes, feedbackTailBytes)
 
 	// Escape any occurrences of the closing delimiter inside the feedback
 	// to prevent delimiter breakout.
@@ -4264,11 +4759,13 @@ func buildFeedbackPrompt(feedback string) (string, int) {
 // sanitizer stripped something (sanitized > 0), which the collector's own
 // normalizer can then no longer see — a stripped colour code can take a
 // token's first letter with it, and what is left matches no pattern — or
-// the feedback was cut at maxFeedbackBytes while it held what the
+// the feedback was cut (over maxFeedbackBytes) while it held what the
 // collector recognises only whole: compatibility characters, which only
 // its fold joins, or a URL whose userinfo, query or fragment maskURLs
-// masks — a cut can take the '@' that marks userinfo and leave the
-// password before it. Feedback cut with neither is recorded.
+// masks — the head cut can take the '@' that marks userinfo and leave the
+// password before it, and the tail cut can take the "https://" and leave
+// the userinfo after it. It checks the whole feedback, before the cuts,
+// so it covers both of them. Feedback cut with neither is recorded.
 func promptHidesAlterations(feedback string, sanitized int) bool {
 	if sanitized > 0 {
 		return true
@@ -4321,18 +4818,28 @@ func sanitizeFeedbackUnicode(feedback string) (string, int) {
 	return result.Sanitized, dangerous
 }
 
-// truncateUTF8 caps s at max bytes without splitting a multi-byte rune,
-// appending a marker when anything was dropped. A byte-slice truncation
-// would leave invalid UTF-8 in the middle of the agent prompt.
-func truncateUTF8(s string, max int) string {
-	if len(s) <= max {
+// truncateMiddleUTF8 keeps at most the first head and the last tail bytes
+// of s, replacing what lies between with a "[truncated: N bytes omitted]"
+// line, where N is the number of bytes actually dropped. s is returned
+// unchanged when it fits in head+tail bytes. Both cuts move inward to a
+// rune boundary, so for valid UTF-8 a multi-byte rune is never split: a
+// byte-slice cut would leave invalid UTF-8 in the middle of the agent
+// prompt. A cut moves at most utf8.UTFMax-1 bytes, so invalid input made
+// of continuation bytes cannot swallow the head or the tail, but it can
+// still yield invalid output.
+func truncateMiddleUTF8(s string, head, tail int) string {
+	if len(s) <= head+tail {
 		return s
 	}
-	cut := max
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	headCut := head
+	for i := 0; i < utf8.UTFMax-1 && headCut > 0 && !utf8.RuneStart(s[headCut]); i++ {
+		headCut--
 	}
-	return s[:cut] + "\n[truncated]"
+	tailCut := len(s) - tail
+	for i := 0; i < utf8.UTFMax-1 && tailCut < len(s) && !utf8.RuneStart(s[tailCut]); i++ {
+		tailCut++
+	}
+	return s[:headCut] + "\n[truncated: " + strconv.Itoa(tailCut-headCut) + " bytes omitted]\n" + s[tailCut:]
 }
 
 // sensitiveEnvKey reports whether a runner env key is expected to hold a
@@ -4452,8 +4959,7 @@ func redactSecretLiteralsWithNormalizer(feedback string, runnerEnv map[string]st
 	// RunnerEnv, provider-only keys kept out of it (#6649), and Jira
 	// repository secrets; registered runtime secrets, such as runner secrets
 	// referenced under a key sensitiveEnvKey does not match, join the same pass.
-	type literal struct{ value, mask string }
-	var literals []literal
+	var literals []secretLiteral
 	seen := map[string]bool{}
 	add := func(value, mask string) {
 		if len(value) < minRedactableSecretLen {
@@ -4467,7 +4973,7 @@ func redactSecretLiteralsWithNormalizer(feedback string, runnerEnv map[string]st
 			// An eligible original may normalize to a short sensitive value.
 			if value != "" && !seen[value] {
 				seen[value] = true
-				literals = append(literals, literal{value, mask})
+				literals = append(literals, secretLiteral{value, mask})
 			}
 		}
 	}
@@ -4477,11 +4983,95 @@ func redactSecretLiteralsWithNormalizer(feedback string, runnerEnv map[string]st
 	for _, value := range security.RuntimeSecrets() {
 		add(value, "***")
 	}
-	slices.SortStableFunc(literals, func(a, b literal) int { return cmp.Compare(len(b.value), len(a.value)) })
-	for _, l := range literals {
-		feedback = strings.ReplaceAll(feedback, l.value, l.mask)
-	}
+	slices.SortStableFunc(literals, func(a, b secretLiteral) int { return cmp.Compare(len(b.value), len(a.value)) })
+	feedback, _ = maskSecretLiterals(feedback, literals)
 	return feedback
+}
+
+// secretLiteral is one exact value the literal pass masks, with the text
+// that replaces it.
+type secretLiteral struct{ value, mask string }
+
+// maskSecretLiterals masks every occurrence of each literal in text and
+// reports, by index, which literals occurred. literals must be sorted
+// longest first.
+//
+// Match ranges are located in the original text before anything is
+// replaced, overlapping ranges are merged, and each merged range is
+// masked once (#8165). Replacing one literal at a time would leave a
+// fragment of two values that overlap in the text without either
+// containing the other: masking the first breaks the second's match. A
+// merged range takes the mask of the longest literal in it (the earliest
+// in literals on a tie), so a value inside a longer one is masked as the
+// longer one. Ranges that only touch are not merged and keep their own
+// masks.
+//
+// The output is unbounded (a script can print 100 MB of one repeated
+// secret), so matches are merged as they are found instead of being
+// collected: each literal keeps one cursor at its next match, and only the
+// range being built is held. Memory beyond the result is O(len(literals)).
+func maskSecretLiterals(text string, literals []secretLiteral) (string, []bool) {
+	found := make([]bool, len(literals))
+	// next[i] is the start of literal i's first match not yet consumed,
+	// or -1 when it has none left.
+	next := make([]int, len(literals))
+	nextMatch := func(i, from int) int {
+		if literals[i].value == "" || from > len(text) {
+			return -1
+		}
+		j := strings.Index(text[from:], literals[i].value)
+		if j < 0 {
+			return -1
+		}
+		return from + j
+	}
+	for i := range literals {
+		next[i] = nextMatch(i, 0)
+	}
+	var b strings.Builder
+	last := 0
+	for {
+		first := -1
+		for i, s := range next {
+			if s >= 0 && (first < 0 || s < next[first]) {
+				first = i
+			}
+		}
+		if first < 0 {
+			break
+		}
+		start := next[first]
+		end := start + len(literals[first].value)
+		lit := first
+		// Consume every match that starts inside the range, growing it.
+		// The search resumes one byte past each match start, not past the
+		// match, so a value that overlaps itself in the text ("aaaa" in
+		// "aaaaa") is covered whole. Repeat until a pass leaves the end
+		// where it was: a literal visited early may match inside a range
+		// a later one has since grown.
+		for grew := true; grew; {
+			grew = false
+			for i := range next {
+				for next[i] >= 0 && next[i] < end {
+					found[i] = true
+					if e := next[i] + len(literals[i].value); e > end {
+						end = e
+						grew = true
+					}
+					lit = min(lit, i)
+					next[i] = nextMatch(i, next[i]+1)
+				}
+			}
+		}
+		b.WriteString(text[last:start])
+		b.WriteString(literals[lit].mask)
+		last = end
+	}
+	if last == 0 {
+		return text, found
+	}
+	b.WriteString(text[last:])
+	return b.String(), found
 }
 
 // replaceEnvSecrets is the literal pass: the value of each sensitive runner
@@ -4492,13 +5082,17 @@ func redactSecretLiteralsWithNormalizer(feedback string, runnerEnv map[string]st
 // contains another is replaced whole, whichever source holds it, and the text
 // is the same on every run.
 func replaceEnvSecrets(text string, runnerEnv map[string]string) (string, []string) {
+	envLits := envLiterals(runnerEnv)
+	literals := make([]secretLiteral, len(envLits))
+	for i, l := range envLits {
+		literals[i] = secretLiteral{l.value, "[REDACTED:" + l.key + "]"}
+	}
+	text, found := maskSecretLiterals(text, literals)
 	var replaced []string
-	for _, l := range envLiterals(runnerEnv) {
-		if !strings.Contains(text, l.value) {
-			continue
+	for i, ok := range found {
+		if ok {
+			replaced = append(replaced, envLits[i].key)
 		}
-		text = strings.ReplaceAll(text, l.value, "[REDACTED:"+l.key+"]")
-		replaced = append(replaced, l.key)
 	}
 	return text, replaced
 }
@@ -4547,7 +5141,7 @@ func envLiterals(runnerEnv map[string]string) []envLiteral {
 // credentials either. The write is best-effort: failures are logged but do
 // not block the retry loop.
 func writeValidationFeedback(iterDir string, valOut []byte, valErr error, runnerEnv map[string]string, printer *ui.Printer) string {
-	feedback := redactFeedback(validationFailMessage(valOut, valErr), runnerEnv)
+	feedback := redactedValidationFailMessage(valOut, valErr, runnerEnv)
 	feedbackPath := filepath.Join(iterDir, validationFeedbackFile)
 	if err := os.WriteFile(feedbackPath, []byte(feedback), 0o600); err != nil {
 		printer.StepWarn("Failed to write validation feedback: " + err.Error())
@@ -4589,8 +5183,10 @@ type sweepResult struct {
 // backwards. It returns the first iteration that passes, or signals that
 // none passed. When the passing iteration is not runCount, repoExtractedOK
 // is set to false because hostRepositoryDownloadDir holds a different
-// iteration's repo checkout — the post-script must not use it.
-func postLoopValidationSweep(h *harness.Harness, runDir string, runCount int, currentRepoExtractedOK bool, printer *ui.Printer) sweepResult {
+// iteration's repo checkout — the post-script must not use it. At the
+// quiet progress level (ADR 0163) the lines say passed or failed without
+// the script's output.
+func postLoopValidationSweep(h *harness.Harness, runDir string, runCount int, currentRepoExtractedOK bool, progressVerbosity string, printer *ui.Printer) sweepResult {
 	for i := runCount; i >= 1; i-- {
 		iterDir := filepath.Join(runDir, fmt.Sprintf("iteration-%d", i))
 		valStart := time.Now()
@@ -4604,16 +5200,153 @@ func postLoopValidationSweep(h *harness.Harness, runDir string, runCount int, cu
 		valOut, valErr := valCmd.CombinedOutput()
 
 		if valErr == nil {
-			printer.StepDone(fmt.Sprintf("Validation passed (iteration %d): %s (%.1fs)", i, strings.TrimSpace(redactFeedback(string(valOut), h.RunnerEnv)), time.Since(valStart).Seconds()))
+			printer.StepDone(validationPassedLine(fmt.Sprintf("Validation passed (iteration %d)", i), valOut, h.RunnerEnv, time.Since(valStart), progressVerbosity))
 			repoOK := currentRepoExtractedOK
 			if i != runCount {
 				repoOK = false
 			}
 			return sweepResult{passed: true, validatedIter: i, repoExtractedOK: repoOK}
 		}
-		printer.StepWarn(fmt.Sprintf("Post-loop validation failed (iteration %d): %s", i, redactFeedback(validationFailMessage(valOut, valErr), h.RunnerEnv)))
+		printer.StepWarn(validationFailedLine(fmt.Sprintf("Post-loop validation failed (iteration %d)", i),
+			redactedValidationFailMessage(valOut, valErr, h.RunnerEnv), progressVerbosity))
 	}
 	return sweepResult{passed: false, repoExtractedOK: currentRepoExtractedOK}
+}
+
+// validationPassedLine is the console line for a passing validation
+// script: the label, the script's redacted output and the elapsed time.
+// At the quiet progress level (ADR 0163) the output is left out, since it
+// can quote the agent's output files.
+func validationPassedLine(label string, valOut []byte, runnerEnv map[string]string, elapsed time.Duration, progressVerbosity string) string {
+	if config.ProgressIsQuiet(progressVerbosity) {
+		return fmt.Sprintf("%s (%.1fs)", label, elapsed.Seconds())
+	}
+	return fmt.Sprintf("%s: %s (%.1fs)", label, strings.TrimSpace(redactFeedback(string(valOut), runnerEnv)), elapsed.Seconds())
+}
+
+// validationFailedLine is the console line for a failing validation
+// script: the label and the redacted feedback. At the quiet progress level
+// (ADR 0163) only the label prints; the feedback file and the next
+// iteration's prompt still get the full text.
+func validationFailedLine(label, feedback, progressVerbosity string) string {
+	if config.ProgressIsQuiet(progressVerbosity) {
+		return label
+	}
+	return label + ": " + feedback
+}
+
+// failureLine is the console line for a step that failed with err: the
+// label and the error text. At the quiet progress level (ADR 0163) only
+// the label prints, since the error can quote file names or text from the
+// sandbox. Other levels print what they always have.
+func failureLine(label string, err error, progressVerbosity string) string {
+	if config.ProgressIsQuiet(progressVerbosity) {
+		return label
+	}
+	return label + ": " + err.Error()
+}
+
+// auditChainFailure returns the failure line and the run error for a broken
+// security audit log. The broken-chain message quotes hash fields read from
+// a file the agent can write, so at quiet (ADR 0163) the line leaves it out.
+// The error keeps it at every level, so telemetry records it; at quiet
+// quietRunError replaces the error main prints.
+func auditChainFailure(brokenMsg, progressVerbosity string) (string, error) {
+	err := fmt.Errorf("audit log integrity check failed: %s", brokenMsg)
+	if config.ProgressIsQuiet(progressVerbosity) {
+		return "Audit log integrity check FAILED", err
+	}
+	return "Audit log integrity check FAILED: " + brokenMsg, err
+}
+
+// quietRunErrorMessage is what fullsend run prints as its final error at
+// the quiet progress level.
+const quietRunErrorMessage = "agent run failed (error details are not printed at progress level quiet; see telemetry or the run artifact)"
+
+// quietRunErr is the run's final error at quiet: it prints as
+// quietRunErrorMessage and keeps the original for errors.Is, errors.As and
+// the exit code.
+type quietRunErr struct{ err error }
+
+func (e *quietRunErr) Error() string { return quietRunErrorMessage }
+func (e *quietRunErr) Unwrap() error { return e.err }
+
+// ExitCode keeps the exit code the original error asks main for, and 1
+// otherwise, as main does for a plain error.
+func (e *quietRunErr) ExitCode() int {
+	var ec interface{ ExitCode() int }
+	if errors.As(e.err, &ec) {
+		return ec.ExitCode()
+	}
+	return 1
+}
+
+// quietRunError returns the error runAgent hands back to main. At quiet
+// (ADR 0163) an error the root span has recorded is replaced by a fixed
+// message; any other level, or an error telemetry has not recorded, is
+// returned unchanged.
+func quietRunError(err error, recorded bool, progressVerbosity string) error {
+	if err == nil || !recorded || !config.ProgressIsQuiet(progressVerbosity) {
+		return err
+	}
+	return &quietRunErr{err: err}
+}
+
+// emitTranscriptErrorsAt writes the transcript error annotations at the
+// run's progress level (ADR 0163): the runtime's full annotations, or at
+// quiet the error type only.
+func emitTranscriptErrorsAt(tx agentruntime.TranscriptHandler, w io.Writer, summaries []agentruntime.TranscriptError, progressVerbosity string) {
+	if config.ProgressIsQuiet(progressVerbosity) {
+		agentruntime.EmitQuietTranscriptErrors(w, summaries)
+		return
+	}
+	tx.EmitTranscriptErrors(w, summaries)
+}
+
+// resolveRunProgressVerbosity returns the live progress log level for the
+// run (ADR 0163) and, when the level is not full, a line saying how it was
+// chosen. The run source is read the way prepare-artifacts reads it
+// (artifactRunSource): a valid normalized event, else a native GitHub
+// event; an unknown source gets the strictest of progress.verbosity and
+// every progress.by_source entry. It fails closed: a level that cannot
+// be resolved logs at quiet, and so does a run whose event file cannot be
+// read when the repo has any progress setting. A run with no progress
+// setting gets full and no line, so it logs exactly as before. runAgent
+// reads the event file before it calls this and fails on an unreadable
+// one; this rule does not rely on that ordering.
+func resolveRunProgressVerbosity(rc runConfig, absFullsendDir, eventFile string) (level, rule string) {
+	source, how, err := artifactRunSource(absFullsendDir, eventFile)
+	if err != nil {
+		if !hasProgressSetting(rc.perRepo) {
+			return config.ProgressVerbosityFull, ""
+		}
+		return config.ProgressVerbosityQuiet, "Progress log: quiet (the run source could not be resolved: the event file could not be read)"
+	}
+	level, err = config.ResolveProgressVerbosity(rc.perRepo, source)
+	if err != nil {
+		return config.ProgressVerbosityQuiet, "Progress log: quiet (the progress setting could not be resolved: " +
+			agentruntime.SanitizeOutput(err.Error()) + ")"
+	}
+	if level == config.ProgressVerbosityFull {
+		return level, ""
+	}
+	if source != "" {
+		return level, fmt.Sprintf("Progress log: %s (run source %q %s)", level, agentruntime.SanitizeOutput(source), how)
+	}
+	return level, fmt.Sprintf("Progress log: %s (run source unknown: %s)", level, how)
+}
+
+// hasProgressSetting reports whether the effective config sets a progress
+// level other than the default: a progress.verbosity that is not full, or
+// any progress.by_source entry.
+func hasProgressSetting(r config.PerRepoConfigReader) bool {
+	if r == nil {
+		return false
+	}
+	if v := r.ConfigProgressVerbosity(); v != "" && v != config.ProgressVerbosityFull {
+		return true
+	}
+	return len(r.ConfigProgressBySource()) > 0
 }
 
 // stripOIDCEnv returns a copy of env with OIDC credential entries and
@@ -4660,6 +5393,15 @@ func rootSpanEndAttrs(agg aggregateMetrics, runCount int) []attribute.KeyValue {
 }
 
 func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *agentruntime.RunMetrics) []attribute.KeyValue {
+	// The GenAI semconv defines output_tokens as including reasoning tokens,
+	// and the reasoning key below as a subset of it. Codex and OpenCode
+	// metrics keep reasoning out of OutputTokens, so add it back here: a
+	// backend that subtracts the reasoning key from output would otherwise
+	// subtract it twice (#9386). RunMetrics and metrics.json are unchanged.
+	outputTokens := m.OutputTokens
+	if agentruntime.OutputExcludesReasoning(runtimeName) {
+		outputTokens += m.ReasoningTokens
+	}
 	attrs := []attribute.KeyValue{
 		attribute.Int("iteration", iteration),
 		attribute.Int("exit_code", exitCode),
@@ -4669,15 +5411,43 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 		stringAttr("gen_ai.provider.name", system),
 		boundedStringAttr("gen_ai.request.model", m.Model),
 		stringAttr("fullsend.runtime", runtimeName),
-		attribute.Int("gen_ai.usage.input_tokens", m.InputTokens),
-		attribute.Int("gen_ai.usage.output_tokens", m.OutputTokens),
-		attribute.Int("gen_ai.usage.cache_creation.input_tokens", m.CacheCreationInputTokens),
-		attribute.Int("gen_ai.usage.cache_read.input_tokens", m.CacheReadInputTokens),
 		attribute.Float64("fullsend.cost_usd", roundUSD(m.TotalCostUSD)),
 		attribute.Int("fullsend.tool_calls", int(m.ToolCalls.Load())),
 	}
+	// Mixed-model iterations emit gen_ai.usage.* on per-model usage
+	// children instead of here, so a backend that auto-sums those keys
+	// (MLflow) cannot add this rollup to the components (#7550). The
+	// parent identity and fullsend.cost_usd stay. Components carry no
+	// reasoning attribute, so the reasoning count remains on this span.
+	if isMixedModelUsage(m) {
+		attrs = append(attrs, attribute.Bool(attrUsageRollup, true))
+	} else {
+		attrs = append(attrs,
+			// The GenAI semconv (v1.40.0+) defines input_tokens as including
+			// cached tokens. RunMetrics.InputTokens is uncached input, so add the
+			// cache counters back; backends that price from the convention
+			// subtract them out again and would otherwise go negative (#9532).
+			attribute.Int("gen_ai.usage.input_tokens", m.InputTokens+m.CacheReadInputTokens+m.CacheCreationInputTokens),
+			// Marks input_tokens above as the inclusive count. Spans written
+			// before that change have no such attribute, which is how a reader
+			// tells the two apart. service.version cannot: a source build
+			// stamps "dev" or a git describe string (a bare commit id on CI's
+			// shallow clone), not a release number.
+			attribute.Bool("fullsend.usage.input_includes_cache", true),
+			attribute.Int("gen_ai.usage.output_tokens", outputTokens),
+			attribute.Int("gen_ai.usage.cache_creation.input_tokens", m.CacheCreationInputTokens),
+			attribute.Int("gen_ai.usage.cache_read.input_tokens", m.CacheReadInputTokens),
+		)
+	}
 	if m.ReasoningTokens > 0 {
-		attrs = append(attrs, attribute.Int("gen_ai.usage.reasoning_tokens", m.ReasoningTokens))
+		// gen_ai.usage.reasoning.output_tokens is the semconv key (v1.41.0+).
+		// gen_ai.usage.reasoning_tokens is the deprecated fullsend key. It
+		// is emitted through the first release that has the new key so
+		// consumers can migrate; removing it is part of #9386.
+		attrs = append(attrs,
+			attribute.Int("gen_ai.usage.reasoning.output_tokens", m.ReasoningTokens),
+			attribute.Int("gen_ai.usage.reasoning_tokens", m.ReasoningTokens),
+		)
 	}
 	return attrs
 }
@@ -5042,6 +5812,13 @@ func finalizeAgentSpan(span trace.Span, runErr error, iteration, exitCode int, s
 	// SIGTERM handleRunCancellation names) still lands its unanswered calls
 	// in the file sink before the process goes.
 	recordToolSpanOverflow(span, toolSpans.Finish())
+	// Usage children end before the agent span so they reach the file
+	// sink on a cancelled iteration, the same way unanswered tool spans do.
+	var runnerEnv map[string]string
+	if toolSpans != nil {
+		runnerEnv = toolSpans.runnerEnv
+	}
+	emitPerModelUsageSpans(span, system, runtimeName, m, runnerEnv)
 	span.SetAttributes(agentSpanEndAttrs(iteration, exitCode, system, runtimeName, m)...)
 	switch {
 	case runErr != nil:
@@ -5142,6 +5919,10 @@ func resolveTraceIdentity(ctx context.Context, tracer trace.Tracer, inboundTP, i
 // deleteSandboxFn deletes a sandbox (sandbox.Delete). Override in tests to
 // record the deletion or return an error without a gateway.
 var deleteSandboxFn = sandbox.Delete
+
+// resolveRunBackendFn resolves runAgent's runtime backend; tests wrap it
+// to observe what runAgent hands the runtime.
+var resolveRunBackendFn = resolveBackendFrom
 
 // collectOpenshellLogsFn copies a sandbox's OpenShell logs into the run
 // directory (collectOpenshellLogs). Override in tests to record the call
@@ -5490,7 +6271,10 @@ func otherGCPCredentialMounted(h *harness.Harness) bool {
 //
 // A malformed output file on exit 0 is a hard failure so a mistyped skip
 // cannot silently proceed.
-func runPreScript(h *harness.Harness, runDir, traceparent string, printer *ui.Printer) (prescript.Result, error) {
+//
+// extraEnv is appended to the script's environment after the runner env;
+// the run passes the bot-role helper's exports here (#9602).
+func runPreScript(h *harness.Harness, runDir, traceparent string, printer *ui.Printer, extraEnv ...string) (prescript.Result, error) {
 	preStart := time.Now()
 	printer.StepStart("Running pre-script: " + h.PreScript)
 	outPath, cleanup, err := prescript.Prepare(runDir)
@@ -5500,7 +6284,9 @@ func runPreScript(h *harness.Harness, runDir, traceparent string, printer *ui.Pr
 	}
 	defer cleanup()
 	preCmd := exec.Command(h.PreScript)
-	preCmd.Env = withPersonasFile(append(childScriptEnv(h.RunnerEnv, traceparent), prescript.EnvVar+"="+outPath), runDir)
+	scriptEnv := append(childScriptEnv(h.RunnerEnv, traceparent), prescript.EnvVar+"="+outPath)
+	scriptEnv = append(scriptEnv, extraEnv...)
+	preCmd.Env = withPersonasFile(scriptEnv, runDir)
 
 	// Tee stdout and stderr so skip-reason fallback (exit 78) and
 	// hard-failure diagnostics can recover the script's own message
@@ -5680,6 +6466,9 @@ func stripControlChars(s string) string {
 // OTEL_EXPORTER_OTLP_*HEADERS) are dropped from the
 // inherited process environment only; a runnerEnv entry for one of them is
 // kept, so a harness that declares it in env.runner still gets it (#8154).
+// The bot-role helper names (isBotRoleHelperEnvKey) are dropped from
+// runnerEnv too, like the GitLab role-routing keys below: env.runner cannot
+// supply them, and the run's own export is appended after this (#9602).
 //
 // GitLab role-routing vars (isPinnedGitLabRoleRoutingKey) are pinned to the
 // process environment: a runnerEnv entry for one of those keys is dropped
@@ -5693,7 +6482,7 @@ func stripControlChars(s string) string {
 func childScriptEnv(runnerEnv map[string]string, traceparent string) []string {
 	merged := inheritedScriptEnv()
 	for _, e := range envToList(runnerEnv) {
-		if i := strings.IndexByte(e, '='); i > 0 && isPinnedGitLabRoleRoutingKey(e[:i]) {
+		if i := strings.IndexByte(e, '='); i > 0 && (isPinnedGitLabRoleRoutingKey(e[:i]) || isBotRoleHelperEnvKey(e[:i])) {
 			continue
 		}
 		merged = append(merged, e)
@@ -5760,6 +6549,64 @@ func isPinnedGitLabRoleRoutingKey(key string) bool {
 	return strings.HasPrefix(key, gitlabRoleRoutingKeyPrefix)
 }
 
+// botRoleLookupPossible reports whether a bot-role lookup could ever be
+// answered in this run: the resolver needs a mint URL and the Actions OIDC
+// request environment its credential comes from. Without either, the
+// helper would refuse every lookup, so the run-start entity call is not
+// made and no helper env reaches a script — it fails closed at the first
+// ask instead of every pre-/post-script run paying a blocking GraphQL call
+// on the critical path before its script (#9602).
+func botRoleLookupPossible(mintURL string) bool {
+	return mintURL != "" && hasActionsOIDCEnv(os.Getenv)
+}
+
+// botRoleCommentLookup returns the canonical entity ID of the GitHub issue
+// or pull request the run handles and the comment lookup the bot-role
+// helper answers through (#9602). Only a GitHub run handling a GitHub issue
+// or pull request (REPO_FULL_NAME with ISSUE_NUMBER or PR_NUMBER) has one:
+// GitLab, Jira-tracked runs and a run whose entity cannot be resolved get
+// none, and the helper then refuses every lookup so a caller fails closed.
+// The entity call runs under botRoleEntityTimeout, tighter than the
+// helper's own per-request lookups: it sits on the critical path before a
+// pre-script, so a slow GitHub API delays the run by at most that much and
+// the run continues without the helper.
+func botRoleCommentLookup(ctx context.Context, forgePlatform, trackerSource string, printer *ui.Printer) (string, commentActorLookup) {
+	if forgePlatform != repos.ForgeGitHub || trackerSource == "jira" {
+		return "", nil
+	}
+	number := strings.TrimSpace(os.Getenv("ISSUE_NUMBER"))
+	if number == "" {
+		number = strings.TrimSpace(os.Getenv("PR_NUMBER"))
+	}
+	repo := strings.TrimSpace(os.Getenv("REPO_FULL_NAME"))
+	if repo == "" || number == "" {
+		return "", nil
+	}
+	g := newGitHubCommentActors()
+	lookupCtx, cancel := context.WithTimeout(ctx, botRoleEntityTimeout)
+	defer cancel()
+	entityID, err := g.EntityID(lookupCtx, repo, number)
+	if err != nil {
+		printer.StepWarn("Bot-role helper: could not resolve the run's entity, so it will refuse lookups: " + err.Error())
+		return "", nil
+	}
+	return entityID, g
+}
+
+// isBotRoleHelperEnvKey reports whether key is one of the bot-role helper
+// address, credential and entity vars the runner owns (#9602). A harness
+// runner_env/env.runner entry for one of them is dropped everywhere
+// RunnerEnv reaches a script (childScriptEnv, validationEnv, preflight):
+// the helper's own export, appended by runAgent, must be the only source
+// of the helper address a script can see, so a harness-supplied value
+// cannot impersonate the helper — least of all on the path where the
+// helper failed to start and no genuine export follows. Same
+// last-value-wins reasoning as the GitLab role-routing pin above
+// (#7499).
+func isBotRoleHelperEnvKey(key string) bool {
+	return key == botRoleHelperURLEnvKey || key == botRoleHelperTokenEnvKey || key == botRoleEntityIDEnvKey
+}
+
 // postScriptEnv builds the environment for post-script execution.
 // It starts with childScriptEnv and conditionally appends
 // FULLSEND_OUTPUT_SCHEMA when the harness specifies a validation loop schema.
@@ -5794,7 +6641,16 @@ func validationScriptEnv(h *harness.Harness, hostRepoDir, runDir string) []strin
 // when the harness specifies a validation_loop.schema — FULLSEND_OUTPUT_SCHEMA
 // pointing to the host-side cached schema path.
 func validationEnv(h *harness.Harness, hostRepoDir, runDir string) []string {
-	env := append(envToList(h.RunnerEnv),
+	env := make([]string, 0, len(h.RunnerEnv)+2)
+	for _, e := range envToList(h.RunnerEnv) {
+		// The bot-role helper vars are runner-owned (#9602): a harness
+		// entry for one of them must not reach a validation script.
+		if i := strings.IndexByte(e, '='); i > 0 && isBotRoleHelperEnvKey(e[:i]) {
+			continue
+		}
+		env = append(env, e)
+	}
+	env = append(env,
 		fmt.Sprintf("TARGET_REPO_DIR=%s", hostRepoDir),
 		fmt.Sprintf("FULLSEND_RUN_DIR=%s", runDir),
 	)
@@ -6077,13 +6933,14 @@ func buildScanContextCommand(repoDir, traceID string) string {
 	// with the trusted PATH recorded before .env, so a PATH that .env sets
 	// cannot choose it. The scanner is the binary bootstrapCommon uploaded,
 	// named by its absolute path so the version that runs matches the
-	// runner.
+	// runner. The scan runs only with security on (sandbox hooks on), so the
+	// read stops when the sandbox user owns /, as the launch does.
 	envFile := sandbox.SandboxWorkspace + "/.env"
 	scanner := sandbox.SandboxWorkspace + "/bin/fullsend"
 
 	return fmt.Sprintf(
 		"%s && FULLSEND_TRACE_ID='%s' PATH=\"$%s\" find '%s' -maxdepth %d -type f \\( %s \\) -exec %s scan context {} +",
-		agentruntime.EnvDataLoad(envFile), traceID, agentruntime.EnvDataTrustedPathVar, escapedDir, maxContextScanDepth, inameExpr, scanner,
+		agentruntime.EnvDataLoad(envFile, true), traceID, agentruntime.EnvDataTrustedPathVar, escapedDir, maxContextScanDepth, inameExpr, scanner,
 	)
 }
 
@@ -6382,10 +7239,25 @@ func scanRepoContextFiles(repoDir string) []security.Finding {
 	return allFindings
 }
 
+// printExtractedOutputFiles prints the output files extracted from the
+// sandbox: one line per file, then the count. At the quiet progress level
+// (ADR 0163) only the count prints, since the agent chooses the names.
+func printExtractedOutputFiles(printer *ui.Printer, extracted []string, elapsed time.Duration, progressVerbosity string) {
+	if !config.ProgressIsQuiet(progressVerbosity) {
+		for _, f := range extracted {
+			printer.StepInfo(f)
+		}
+	}
+	printer.StepDone(fmt.Sprintf("Extracted %d output file(s) (%.1fs)", len(extracted), elapsed.Seconds()))
+}
+
 // scanOutputFiles runs the output security pipeline (unicode normalization and
 // secret redaction) on extracted output files, recursively walking all
-// subdirectories (iteration-N/output/, etc.).
-func scanOutputFiles(outputDir, traceID string, printer *ui.Printer) error {
+// subdirectories (iteration-N/output/, etc.). At the quiet progress level
+// (ADR 0163) it prints counts only: file paths and finding details, which
+// can carry agent-chosen names and matched text, stay in findings.jsonl.
+func scanOutputFiles(outputDir, traceID, progressVerbosity string, printer *ui.Printer) error {
+	quiet := config.ProgressIsQuiet(progressVerbosity)
 	if _, err := os.Stat(outputDir); os.IsNotExist(err) {
 		printer.StepInfo("No output files to scan")
 		return nil
@@ -6393,6 +7265,8 @@ func scanOutputFiles(outputDir, traceID string, printer *ui.Printer) error {
 
 	pipeline := security.OutputPipeline()
 	findingCount := 0
+	// At quiet, unreadable and unwritable files are counted, not named.
+	unreadable, unwritable := 0, 0
 	findingsPath := filepath.Join(outputDir, "security", "findings.jsonl")
 
 	err := filepath.WalkDir(outputDir, func(path string, d os.DirEntry, err error) error {
@@ -6424,6 +7298,10 @@ func scanOutputFiles(outputDir, traceID string, printer *ui.Printer) error {
 		}
 		content, readErr := os.ReadFile(path)
 		if readErr != nil {
+			if quiet {
+				unreadable++
+				return nil
+			}
 			relPath, _ := filepath.Rel(outputDir, path)
 			printer.StepWarn(fmt.Sprintf("Could not read %s: %v", relPath, readErr))
 			return nil
@@ -6435,7 +7313,9 @@ func scanOutputFiles(outputDir, traceID string, printer *ui.Printer) error {
 			findingCount += len(result.Findings)
 			relPath, _ := filepath.Rel(outputDir, path)
 			for _, f := range result.Findings {
-				printer.StepWarn(fmt.Sprintf("Sanitized [%s] in %s: %s", f.Name, relPath, f.Detail))
+				if !quiet {
+					printer.StepWarn(fmt.Sprintf("Sanitized [%s] in %s: %s", f.Name, relPath, f.Detail))
+				}
 				security.AppendFinding(findingsPath,
 					security.TracedFinding{
 						TraceID:   traceID,
@@ -6447,7 +7327,11 @@ func scanOutputFiles(outputDir, traceID string, printer *ui.Printer) error {
 			// Sanitized may be empty when all content was invisible characters.
 			out := result.Sanitized
 			if writeErr := os.WriteFile(path, []byte(out), 0o644); writeErr != nil {
-				printer.StepWarn(fmt.Sprintf("Could not write sanitized %s: %v", relPath, writeErr))
+				if quiet {
+					unwritable++
+				} else {
+					printer.StepWarn(fmt.Sprintf("Could not write sanitized %s: %v", relPath, writeErr))
+				}
 			}
 		}
 		return nil
@@ -6456,6 +7340,12 @@ func scanOutputFiles(outputDir, traceID string, printer *ui.Printer) error {
 		return err
 	}
 
+	if unreadable > 0 {
+		printer.StepWarn(fmt.Sprintf("Could not read %d output file(s)", unreadable))
+	}
+	if unwritable > 0 {
+		printer.StepWarn(fmt.Sprintf("Could not write %d sanitized output file(s)", unwritable))
+	}
 	if findingCount > 0 {
 		printer.StepWarn(fmt.Sprintf("Sanitized %d finding(s) in output files", findingCount))
 	} else {
@@ -6594,6 +7484,10 @@ func sandboxArch() string {
 // runtime falls back to the local playlist position rather than erroring
 // out).
 func resolvePlaybackForgeClient(forgePlatform string, fallbackForgeClient forge.Client, printer *ui.Printer) forge.Client {
+	if forgePlatform == repos.ForgeForgejo {
+		printer.StepWarn("dummy-playback: " + errForgejoPlaybackUnsupported.Error())
+		return nil
+	}
 	if forgePlatform != "gitlab" {
 		client, err := newAuthenticatedGitHubClient("", "")
 		if err != nil {
@@ -6614,7 +7508,10 @@ func resolvePlaybackForgeClient(forgePlatform string, fallbackForgeClient forge.
 // or CI environment variables. Precedence (per ADR 0088):
 //  1. explicit --forge flag
 //  2. config.forge (from config.yaml)
-//  3. CI environment variables (GITHUB_ACTIONS > GITLAB_CI)
+//  3. CI environment variables (FORGEJO_ACTIONS/GITEA_ACTIONS >
+//     GITHUB_ACTIONS > GITLAB_CI). Forgejo runners also set
+//     GITHUB_ACTIONS=true, so they are checked first: a Forgejo job must
+//     not take the GitHub mint path.
 //
 // Returns an error if the flag value is not a recognized forge key.
 func detectForgePlatform(flag string, cfg config.ConfigReader) (string, error) {
@@ -6633,6 +7530,9 @@ func detectForgePlatform(flag string, cfg config.ConfigReader) (string, error) {
 				return forge, nil
 			}
 		}
+	}
+	if isForgejoActionsRunner() {
+		return repos.ForgeForgejo, nil
 	}
 	if os.Getenv("GITHUB_ACTIONS") == "true" {
 		return "github", nil
@@ -6660,6 +7560,8 @@ func titleCase(s string) string {
 // The forgePlatform parameter selects the forge-specific code path:
 //   - "gitlab": uses GITLAB_TOKEN directly, reads CI_COMMIT_SHA and
 //     CI_PIPELINE_ID, constructs a GitLab client
+//   - "forgejo": returns errForgejoStatusUnsupported; the Forgejo adapter
+//     does not implement the operations the notifier needs yet
 //   - default (including "github" and ""): uses mint URL, reads
 //     GITHUB_SHA and GITHUB_RUN_ID, constructs a GitHub client
 //
@@ -6682,11 +7584,7 @@ func setupStatusNotifier(fullsendDir string, role string, forgePlatform string, 
 	// instead of the code-hosting forge. This check comes before the
 	// owner/repo parsing because Jira uses project-key addressing.
 	if sOpts.trackerSource == "jira" {
-		var tracking *config.TrackingConfig
-		if fsCfg != nil {
-			tracking = fsCfg.IssueTracking()
-		}
-		return setupStatusNotifierJira(notifyCfg, tracking, sOpts, printer)
+		return setupStatusNotifierJira(notifyCfg, lookupJiraConn(fsCfg), sOpts, printer)
 	}
 
 	parts := strings.SplitN(sOpts.statusRepo, "/", 2)
@@ -6695,8 +7593,11 @@ func setupStatusNotifier(fullsendDir string, role string, forgePlatform string, 
 	}
 	owner, repo := parts[0], parts[1]
 
-	if forgePlatform == "gitlab" {
+	switch forgePlatform {
+	case repos.ForgeGitLab:
 		return setupStatusNotifierGitLab(notifyCfg, owner, repo, sOpts, printer)
+	case repos.ForgeForgejo:
+		return nil, errForgejoStatusUnsupported
 	}
 	return setupStatusNotifierGitHub(notifyCfg, fsCfg, owner, repo, role, sOpts, printer)
 }
@@ -6856,10 +7757,10 @@ func setupStatusNotifierGitLab(notifyCfg config.StatusNotificationConfig, owner,
 // setupStatusNotifierJira creates a status notifier for Jira. Unlike the
 // GitHub/GitLab paths, Jira has no commit SHA or CI run ID equivalents, so a
 // synthetic run ID is generated from the current time when no CI run ID is
-// available. The Jira client is built from the effective tracker.jira
-// config (tracking) and the FULLSEND_JIRA_* credentials.
-func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, tracking *config.TrackingConfig, sOpts statusOpts, printer *ui.Printer) (*statuscomment.Notifier, error) {
-	tc, err := newJiraTrackerClientFromConfig(tracking)
+// available. The Jira client is built from the resolved connections.jira
+// (jc) and the FULLSEND_JIRA_* credentials.
+func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, jc jiraConn, sOpts statusOpts, printer *ui.Printer) (*statuscomment.Notifier, error) {
+	tc, err := newJiraTrackerClientFromConn(jc)
 	if err != nil {
 		return nil, err
 	}
@@ -7056,7 +7957,13 @@ type tokenVar struct {
 // the minted token for every role. GITHUB_TOKEN is included so a caller
 // workflow that exports it does not leave the job token in place for tools
 // that read it instead of GH_TOKEN, or for pre/post scripts (#8530).
-var agentTokenEnvVars = []string{"GH_TOKEN", "GITHUB_TOKEN"}
+// GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN are included because gh
+// reads those instead of GH_TOKEN/GITHUB_TOKEN for any host other than
+// github.com and *.ghe.com (GitHub Enterprise Server); without them gh on
+// such a host keeps the caller's credential after the mint (#8952). They
+// are set unconditionally, so no host detection is needed; gh ignores them
+// for github.com.
+var agentTokenEnvVars = []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 
 // roleTokenVars maps canonical role names to the additional env vars they
 // require beyond agentTokenEnvVars. These match the vars declared in
@@ -7097,7 +8004,7 @@ var roleTokenVars = map[string][]tokenVar{
 // the function, instead of at the call site, also means a test can pass
 // an already-cancelled ctx directly and still observe the remint run.
 func remintAgentTokenForPostScript(ctx context.Context, h *harness.Harness, mintURL, forgePlatform, currentLevel string, printer *ui.Printer) (func(), error) {
-	if forgePlatform == "gitlab" || mintURL == "" {
+	if forgeUsesDirectToken(forgePlatform) || mintURL == "" {
 		return func() {}, nil
 	}
 	remintCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remintForPostScriptTimeout)
@@ -7163,10 +8070,11 @@ func syncRunnerEnvTokens(h *harness.Harness) {
 // maybeRemintAgentTokenForStage remints at stage's privilege level when it
 // differs from currentLevel (the token already in the process environment).
 // The returned cleanup restores the previous token and syncs RunnerEnv.
-// No-op when levels match, mintURL is empty, or the forge is GitLab.
+// No-op when levels match, mintURL is empty, or the forge is GitLab or
+// Forgejo (forgeUsesDirectToken).
 func maybeRemintAgentTokenForStage(ctx context.Context, h *harness.Harness, mintURL, forgePlatform, stage, currentLevel string, printer *ui.Printer) (func(), error) {
 	noop := func() {}
-	if h == nil || mintURL == "" || forgePlatform == "gitlab" {
+	if h == nil || mintURL == "" || forgeUsesDirectToken(forgePlatform) {
 		return noop, nil
 	}
 	level := h.PrivilegeLevelForStage(stage)
@@ -7258,9 +8166,10 @@ func mintAgentToken(ctx context.Context, role, mintURL, forgePlatform string, pr
 // The caller should defer cleanup() to clear tokens from the process env.
 // forgePlatform controls platform-specific env vars: PUSH_TOKEN_SOURCE is
 // set to "github-app" for GitHub and "pat" for GitLab.
-// The minted token replaces every agentTokenEnvVars name (GH_TOKEN and
-// GITHUB_TOKEN); cleanup restores each to its value before this call, or
-// unsets it if it was unset (#8530).
+// The minted token replaces every agentTokenEnvVars name (GH_TOKEN,
+// GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN); cleanup
+// restores each to its value before this call, or unsets it if it was
+// unset (#8530, #8952).
 // On GitHub Actions the pre-mint GH_TOKEN (or, when that is unset or empty,
 // the pre-mint GITHUB_TOKEN) is copied to GH_WORKFLOW_TOKEN for provider
 // credential expansion (#6649) and the runner's ghcr.io image pull (#9019);
@@ -7361,8 +8270,9 @@ func mintAgentTokenAtLevel(ctx context.Context, role, mintURL, forgePlatform, le
 			}
 		}
 	}
-	// GITHUB_TOKEN is set even when the caller did not export it, so no
-	// tool that reads it instead of GH_TOKEN keeps the job token (#8530).
+	// GITHUB_TOKEN and the enterprise names are set even when the caller
+	// did not export them, so no tool that reads one instead of GH_TOKEN
+	// keeps the job token (#8530), whichever host gh targets (#8952).
 	for _, name := range agentTokenEnvVars {
 		os.Setenv(name, result.Token)
 	}
@@ -7524,13 +8434,17 @@ func validateRepoNames(repos []string) error {
 // and any fetch dependencies from URL-based agent resolution.
 func resolveAgentSource(ctx context.Context, fullsendDir, agentName string, forgeClient forge.Client, orgCfg config.ConfigReader, composeOpts harness.ComposeOpts, printer *ui.Printer) (string, []harness.Dependency, error) {
 	if orgCfg == nil || len(orgCfg.AgentEntries()) == 0 {
-		if path, deps, ok := tryAgentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); ok {
-			return path, deps, nil
+		if path, deps, ok, err := agentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); err != nil || ok {
+			return path, deps, wrapAgentsRepoFallbackErr(agentName, err)
 		}
 		return "", nil, fmt.Errorf("resolving agent %q: no config and agents-repo fallback unavailable", agentName)
 	}
 
-	if err := config.ValidateAgentEntries(orgCfg.AgentEntries(), orgCfg.AllowedResources()); err != nil {
+	// A caller may hand a raw layered config (dispatch --route); the
+	// helper resolves the same list as the loaders that ensure the
+	// defaults.
+	allowlist := config.EffectiveAllowedResources(orgCfg)
+	if err := config.ValidateAgentEntries(orgCfg.AgentEntries(), allowlist); err != nil {
 		return "", nil, fmt.Errorf("invalid agent config: %w", err)
 	}
 
@@ -7541,25 +8455,25 @@ func resolveAgentSource(ctx context.Context, fullsendDir, agentName string, forg
 
 	entry := findConfigAgentEntry(orgCfg.AgentEntries(), agentName)
 	if entry == nil {
-		if path, deps, ok := tryAgentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); ok {
-			return path, deps, nil
+		if path, deps, ok, err := agentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); err != nil || ok {
+			return path, deps, wrapAgentsRepoFallbackErr(agentName, err)
 		}
 		return "", nil, fmt.Errorf("resolving agent %q: not in config and agents-repo fallback unavailable", agentName)
 	}
 	if entry.Source == "" {
-		// An override-only entry tunes a built-in agent (runtime/model/
-		// effort) but registers no harness: the built-in still comes from
-		// the agents repo, exactly as if the entry were absent.
-		if path, deps, ok := tryAgentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); ok {
-			return path, deps, nil
+		// An override-only entry tunes a built-in agent (any setting
+		// HasSettings counts) but registers no harness: the built-in still
+		// comes from the agents repo, exactly as if the entry were absent.
+		if path, deps, ok, err := agentsRepoFallback(ctx, agentName, forgeClient, composeOpts, printer); err != nil || ok {
+			return path, deps, wrapAgentsRepoFallbackErr(agentName, err)
 		}
-		return "", nil, fmt.Errorf("resolving agent %q: config entry has no source (it only sets runtime/model/effort) and agents-repo fallback unavailable", agentName)
+		return "", nil, fmt.Errorf("resolving agent %q: config entry has no source (it only tunes the built-in agent) and agents-repo fallback unavailable", agentName)
 	}
 
 	if harness.IsURL(entry.Source) {
 		printer.StepStart(fmt.Sprintf("Fetching agent harness: %s", agentName))
 	}
-	resolved, err := harness.ResolveRegisteredPath(ctx, fullsendDir, *entry, orgCfg.AllowedResources(), composeOpts)
+	resolved, err := harness.ResolveRegisteredPath(ctx, fullsendDir, *entry, allowlist, composeOpts)
 	if err != nil {
 		if harness.IsURL(entry.Source) {
 			printer.StepFail("Failed to fetch agent harness")
@@ -7572,6 +8486,15 @@ func resolveAgentSource(ctx context.Context, fullsendDir, agentName string, forg
 	}
 	printer.StepDone(fmt.Sprintf("Agent %s resolved from config (local path)", agentName))
 	return resolved.Path, nil, nil
+}
+
+// wrapAgentsRepoFallbackErr names agentName in an agentsRepoFallback error,
+// and returns nil for a nil error.
+func wrapAgentsRepoFallbackErr(agentName string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("resolving agent %q: %w", agentName, err)
 }
 
 func findConfigAgentEntry(agents []config.AgentEntry, name string) *config.AgentEntry {
@@ -7626,6 +8549,13 @@ func tryAgentsRepoMeasurementManifest(ctx context.Context, agentName string, for
 	if !defaultAgentsRepoKnownAgents[normalizedName] {
 		return "", false
 	}
+	// A configured Forgejo source replaces fullsend-ai/agents on GitHub.
+	if src, err := forgejoAgentsSourceFn(); err != nil {
+		printer.StepWarn(fmt.Sprintf("Forgejo agent definitions: %v", err))
+		return "", false
+	} else if src != nil {
+		return forgejoMeasurementManifest(ctx, src, agentName, composeOpts, printer)
+	}
 	path, _, ok := fetchPinnedAgentsRepoFile(ctx, "eval/measurements/"+normalizedName+".yaml", forgeClient, composeOpts, printer, "eval measurement manifest for "+agentName)
 	return path, ok
 }
@@ -7645,21 +8575,56 @@ func fetchPinnedAgentsRepoFile(ctx context.Context, relPath string, forgeClient 
 	if forgeClient == nil {
 		return "", none, false
 	}
+	pin, ok := resolveAgentsRepoPin(ctx, forgeClient, printer)
+	if !ok {
+		return "", none, false
+	}
+	return fetchAgentsRepoFileAtPin(ctx, relPath, pin, forgeClient, composeOpts, printer, noun)
+}
 
-	allowlist := composeOpts.OrgAllowlist
+// agentsRepoPin is the fullsend-ai/agents commit a fallback fetch reads
+// from: the commit SHA resolveAgentsRef's ref pointed at, and that ref for
+// messages.
+type agentsRepoPin struct {
+	displayRef string
+	sha        string
+}
 
+// resolveAgentsRepoPin resolves the agents ref (resolveAgentsRef: the
+// release tag of a release build, main otherwise) to a commit SHA. A caller
+// that fetches several files resolves the pin once and passes it to
+// fetchAgentsRepoFileAtPin for each. Errors are non-fatal and reported as
+// warnings.
+func resolveAgentsRepoPin(ctx context.Context, forgeClient forge.Client, printer *ui.Printer) (agentsRepoPin, bool) {
 	displayRef, gitRef := resolveAgentsRef()
 	resolvedSHA, err := forgeClient.GetRef(ctx, defaultAgentsRepoOwner, defaultAgentsRepoName, gitRef)
 	if err != nil {
 		printer.StepWarn(fmt.Sprintf("Could not resolve %s/%s@%s: %v", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, err))
-		return "", none, false
+		return agentsRepoPin{}, false
 	}
 	if !commitSHAPattern.MatchString(resolvedSHA) {
 		printer.StepWarn(fmt.Sprintf("Invalid SHA from %s/%s@%s: %q", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, resolvedSHA))
+		return agentsRepoPin{}, false
+	}
+	return agentsRepoPin{displayRef: displayRef, sha: resolvedSHA}, true
+}
+
+// fetchAgentsRepoFileAtPin fetches relPath from fullsend-ai/agents at the
+// pinned commit, subject to the allowlist in composeOpts. All errors are
+// non-fatal.
+func fetchAgentsRepoFileAtPin(ctx context.Context, relPath string, pin agentsRepoPin, forgeClient forge.Client, composeOpts harness.ComposeOpts, printer *ui.Printer, noun string) (string, harness.Dependency, bool) {
+	var none harness.Dependency
+	if strings.Contains(relPath, "..") || strings.HasPrefix(relPath, "/") {
 		return "", none, false
 	}
+	allowlist := composeOpts.OrgAllowlist
+	displayRef, resolvedSHA := pin.displayRef, pin.sha
 
+	hostPrefix := agentsRepoHostURLPrefix(forgeClient)
 	rawURL := defaultAgentsRepoURLPrefix + resolvedSHA + "/" + relPath
+	if hostPrefix != "" {
+		rawURL = hostPrefix + resolvedSHA + "/" + relPath
+	}
 
 	if harness.MatchingAllowedPrefixInList(rawURL, allowlist) == "" {
 		printer.StepWarn(fmt.Sprintf("Agents repo fallback skipped for %s: URL not in allowed_remote_resources", noun))
@@ -7672,9 +8637,17 @@ func fetchPinnedAgentsRepoFile(ctx context.Context, relPath string, forgeClient 
 	}
 	printer.StepStart(fmt.Sprintf("Fetching %s from %s/%s@%s", noun, defaultAgentsRepoOwner, defaultAgentsRepoName, shortSHA))
 
-	content, err := fetch.FetchURL(ctx, rawURL, composeOpts.FetchPolicy)
+	var content []byte
+	var err error
+	if hostPrefix != "" {
+		// A host other than github.com has no raw.githubusercontent.com,
+		// so read the file through the same client that resolved the ref.
+		content, err = readAgentsRepoFileAtRef(ctx, forgeClient, relPath, resolvedSHA, composeOpts.FetchPolicy)
+	} else {
+		content, err = fetch.FetchURL(ctx, rawURL, composeOpts.FetchPolicy)
+	}
 	if err != nil {
-		if isFetchHTTPStatus(err, http.StatusNotFound) {
+		if isFetchHTTPStatus(err, http.StatusNotFound) || forge.IsNotFound(err) {
 			printer.StepInfo(fmt.Sprintf("No %s at %s/%s@%s (HTTP 404); skipping", noun, defaultAgentsRepoOwner, defaultAgentsRepoName, shortSHA))
 		} else {
 			printer.StepWarn(fmt.Sprintf("Failed to fetch %s from agents repo: %v", noun, err))
@@ -7725,6 +8698,241 @@ func fetchPinnedAgentsRepoFile(ctx context.Context, relPath string, forgeClient 
 
 	printer.StepDone(fmt.Sprintf("%s resolved from %s/%s@%s", noun, defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef))
 	return localPath, dep, true
+}
+
+// agentsRepoHostURLPrefix returns the raw-content URL prefix of
+// fullsend-ai/agents on the GitHub host forgeClient addresses, in the
+// https://<host>/<owner>/<repo>/raw/ form that host serves raw files from.
+// The host is the GITHUB_SERVER_URL instance (githubServerBaseURLFn), the
+// same value the default allowed_remote_resources entries are built from,
+// so the prefix, the fetch-policy host and the allowlist agree. It returns
+// "" — the agents repo is then fetched from defaultAgentsRepoURLPrefix —
+// when no non-github.com instance is configured, when forgeClient is not a
+// GitHub API client, or when the client's API is not that instance's API
+// (<server>/api/v3 or api.<host>).
+func agentsRepoHostURLPrefix(forgeClient forge.Client) string {
+	client, ok := forgeClient.(*gh.LiveClient)
+	if !ok || client == nil {
+		return ""
+	}
+	server := githubServerBaseURLFn()
+	if githubAPIURLForServer(server, client.BaseURL()) == "" {
+		return ""
+	}
+	return server + "/" + defaultAgentsRepoOwner + "/" + defaultAgentsRepoName + "/raw/"
+}
+
+// withAgentsRepoHostAllowed returns policy extended to permit fetching from
+// the GitHub host forgeClient addresses, when that host is not github.com. The
+// host serves raw content from itself, so without this the default policy
+// (github.com and raw.githubusercontent.com only) refuses a base harness or
+// companion file whose URL is on it. A host with an explicit port also has
+// that port allowed. The returned policy does not share slices with policy,
+// and policy is returned unchanged for github.com or a non-GitHub client.
+func withAgentsRepoHostAllowed(policy fetch.FetchPolicy, forgeClient forge.Client) fetch.FetchPolicy {
+	hostPrefix := agentsRepoHostURLPrefix(forgeClient)
+	if hostPrefix == "" {
+		return policy
+	}
+	u, err := url.Parse(hostPrefix)
+	if err != nil || u.Hostname() == "" {
+		return policy
+	}
+	policy.AllowedDomains = append(slices.Clone(policy.AllowedDomains), u.Hostname())
+	if port := u.Port(); port != "" {
+		ports := policy.AllowedPorts
+		if len(ports) == 0 {
+			ports = []string{"443"}
+		}
+		policy.AllowedPorts = append(slices.Clone(ports), port)
+	}
+	return policy
+}
+
+// rawFileContentReader is implemented by forge clients that can read a
+// file in full through the contents API's raw media type
+// (gh.LiveClient.GetRawFileContentAtRef). It is kept local to the
+// agents-repo host path rather than added to forge.Client.
+type rawFileContentReader interface {
+	GetRawFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
+}
+
+// readAgentsRepoFileAtRef reads relPath of fullsend-ai/agents at sha through
+// forgeClient. It bypasses fetch.FetchURL, so it applies the same size bound.
+// A client that can read raw media (the GitHub client this path is used
+// with) reads the file that way, so files over the contents API's 1 MiB
+// JSON limit are returned and non-file paths fail; any other client falls
+// back to GetFileContentAtRef.
+func readAgentsRepoFileAtRef(ctx context.Context, forgeClient forge.Client, relPath, sha string, policy fetch.FetchPolicy) ([]byte, error) {
+	read := forgeClient.GetFileContentAtRef
+	if raw, ok := forgeClient.(rawFileContentReader); ok {
+		read = raw.GetRawFileContentAtRef
+	}
+	content, err := read(ctx, defaultAgentsRepoOwner, defaultAgentsRepoName, relPath, sha)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(content)) > policy.MaxSizeBytes {
+		return nil, fmt.Errorf("response exceeds the %d-byte fetch size limit", policy.MaxSizeBytes)
+	}
+	return content, nil
+}
+
+// useAgentsRepoHostFetch makes opts read the companion files and directory
+// resources of a harness whose SourceURL is on the configured non-github.com
+// host through that host (see agentsRepoHostFileFetcher and
+// agentsRepoHostTreeFetcher). It leaves opts unchanged otherwise.
+func useAgentsRepoHostFetch(opts *harness.ComposeOpts, forgeClient forge.Client) {
+	if useConfiguredForgejoAgentsRepoFetch(opts) {
+		return
+	}
+	hostPrefix := agentsRepoHostURLPrefix(forgeClient)
+	if hostPrefix != "" && strings.HasPrefix(opts.SourceURL, hostPrefix) {
+		opts.FetchFile = agentsRepoHostFileFetcher(forgeClient, hostPrefix, opts.FetchPolicy)
+		opts.ParseRawURL = agentsRepoHostURLParser(hostPrefix, opts.GitHubURL)
+		opts.TreeFetcher = agentsRepoHostTreeFetcher(forgeClient, hostPrefix, opts.FetchPolicy, opts.TreeFetcher)
+	}
+}
+
+// parseAgentsRepoHostURL splits a URL under hostPrefix
+// (<prefix><sha>/<path>) into its commit SHA and repo-relative path. It
+// accepts only a full commit SHA and a clean path with no traversal, query, or
+// fragment, so what it returns is safe to hand to the forge API.
+func parseAgentsRepoHostURL(rawURL, hostPrefix string) (sha, relPath string, err error) {
+	rest, ok := strings.CutPrefix(rawURL, hostPrefix)
+	if !ok {
+		return "", "", fmt.Errorf("not an agents repo URL on this host: %q", rawURL)
+	}
+	sha, relPath, found := strings.Cut(rest, "/")
+	if !found || !commitSHAPattern.MatchString(sha) || relPath == "" ||
+		strings.ContainsAny(relPath, "?#") || strings.HasPrefix(relPath, "/") {
+		return "", "", fmt.Errorf("unsupported agents repo URL %q", rawURL)
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == ".." || seg == "." || seg == "" {
+			return "", "", fmt.Errorf("unsupported agents repo URL %q", rawURL)
+		}
+	}
+	return sha, relPath, nil
+}
+
+// agentsRepoHostFileFetcher returns the harness.ComposeOpts.FetchFile hook for
+// a harness fetched from fullsend-ai/agents on a GitHub host other than
+// github.com. URLs under hostPrefix (<prefix><sha>/<path>, as recorded for the
+// harness itself) are read through forgeClient at the commit they name, so
+// companion files stay pinned to the harness's commit and are fetched from the
+// configured host with its token. The caller's allowlist check has already
+// run. Any other URL goes through fetch.FetchURL under policy.
+func agentsRepoHostFileFetcher(forgeClient forge.Client, hostPrefix string, policy fetch.FetchPolicy) func(context.Context, string) ([]byte, error) {
+	return func(ctx context.Context, rawURL string) ([]byte, error) {
+		if !strings.HasPrefix(rawURL, hostPrefix) {
+			return fetch.FetchURL(ctx, rawURL, policy)
+		}
+		sha, relPath, err := parseAgentsRepoHostURL(rawURL, hostPrefix)
+		if err != nil {
+			return nil, err
+		}
+		return readAgentsRepoFileAtRef(ctx, forgeClient, relPath, sha, policy)
+	}
+}
+
+// agentsRepoHostForgeInfo describes a path of the agents repo on the
+// configured host. Its Forge is the host itself, so CloneURL names that host;
+// the clone URL is how agentsRepoHostTreeFetcher recognises the requests that
+// are for it.
+func agentsRepoHostForgeInfo(hostPrefix, ref, relPath string) (*forge.ForgeURLInfo, error) {
+	u, err := url.Parse(hostPrefix)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid agents repo host prefix %q", hostPrefix)
+	}
+	return &forge.ForgeURLInfo{
+		Forge:    u.Host,
+		Owner:    defaultAgentsRepoOwner,
+		Repo:     defaultAgentsRepoName,
+		Path:     relPath,
+		Ref:      ref,
+		PathType: "tree",
+	}, nil
+}
+
+// agentsRepoHostURLParser returns the harness.ComposeOpts.ParseRawURL hook for
+// a harness fetched from fullsend-ai/agents on a GitHub host other than
+// github.com: URLs under hostPrefix describe a path of the agents repo at the
+// commit they name, and any other URL is parsed by
+// forge.ParseRawContentURLOnHost with githubURL, the run's configured GitHub
+// host, so other repositories on that host still parse.
+func agentsRepoHostURLParser(hostPrefix, githubURL string) func(string) (*forge.ForgeURLInfo, error) {
+	return func(rawURL string) (*forge.ForgeURLInfo, error) {
+		if !strings.HasPrefix(rawURL, hostPrefix) {
+			return forge.ParseRawContentURLOnHost(rawURL, githubURL)
+		}
+		sha, relPath, err := parseAgentsRepoHostURL(rawURL, hostPrefix)
+		if err != nil {
+			return nil, err
+		}
+		return agentsRepoHostForgeInfo(hostPrefix, sha, relPath)
+	}
+}
+
+// maxAgentsRepoHostTreeBytes bounds the total size of a directory read from
+// the configured host, matching the limit git sparse checkout applies.
+const maxAgentsRepoHostTreeBytes = 50 << 20
+
+// agentsRepoHostTreeFetcher returns the harness.ComposeOpts.TreeFetcher hook
+// for a harness fetched from fullsend-ai/agents on a GitHub host other than
+// github.com. A directory of the agents repo (a skill, plugin, or script
+// directory) is listed and read through forgeClient at the commit it is
+// pinned to, so it is fetched from the configured host with its token rather
+// than by git sparse checkout from github.com. Entries are bounded in count,
+// per-file size (policy.MaxSizeBytes), and total size. Any other repository
+// goes to next, or to git sparse checkout when next is nil.
+func agentsRepoHostTreeFetcher(forgeClient forge.Client, hostPrefix string, policy fetch.FetchPolicy, next gitfetch.TreeFetchFunc) gitfetch.TreeFetchFunc {
+	if next == nil {
+		next = gitfetch.FetchTree
+	}
+	hostInfo, infoErr := agentsRepoHostForgeInfo(hostPrefix, "", "")
+	return func(ctx context.Context, cloneURL, dirPath, ref, token string) (map[string][]byte, error) {
+		if infoErr != nil || cloneURL != hostInfo.CloneURL() {
+			return next(ctx, cloneURL, dirPath, ref, token)
+		}
+		if !commitSHAPattern.MatchString(ref) || dirPath == "" {
+			return nil, fmt.Errorf("unsupported agents repo directory %q at %q", dirPath, ref)
+		}
+		for _, seg := range strings.Split(dirPath, "/") {
+			if seg == ".." || seg == "." || seg == "" {
+				return nil, fmt.Errorf("unsupported agents repo directory %q", dirPath)
+			}
+		}
+		entries, err := forgeClient.ListDirectoryContents(ctx, defaultAgentsRepoOwner, defaultAgentsRepoName, dirPath, ref, true)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) > gitfetch.MaxFiles {
+			return nil, fmt.Errorf("directory %q exceeds the %d-file limit", dirPath, gitfetch.MaxFiles)
+		}
+		files := make(map[string][]byte, len(entries))
+		total := 0
+		for _, e := range entries {
+			if e.Type != "file" {
+				continue
+			}
+			for _, seg := range strings.Split(e.Path, "/") {
+				if seg == ".." || seg == "." || seg == "" {
+					return nil, fmt.Errorf("unsupported path %q in agents repo directory %q", e.Path, dirPath)
+				}
+			}
+			content, err := readAgentsRepoFileAtRef(ctx, forgeClient, dirPath+"/"+e.Path, ref, policy)
+			if err != nil {
+				return nil, fmt.Errorf("reading %q/%q: %w", dirPath, e.Path, err)
+			}
+			total += len(content)
+			if total > maxAgentsRepoHostTreeBytes {
+				return nil, fmt.Errorf("directory %q exceeds the %d MiB total size limit", dirPath, maxAgentsRepoHostTreeBytes>>20)
+			}
+			files[e.Path] = content
+		}
+		return files, nil
+	}
 }
 
 // cachedPinnedAgentsRepoFile is the offline counterpart of
@@ -7967,7 +9175,7 @@ func quotePathForLog(path string) string {
 // warnReservedProviderNameOverrides, ensureEmbeddedProfile).
 var builtinProviderNames = []string{
 	"vertex-ai", "github", "github-ro", "github-artifacts",
-	"gitleaks", "package-registries", "atlassian-cloud", "openai",
+	"gitleaks", "package-registries", "atlassian-cloud", "openai", "jira",
 }
 
 // isBuiltinProviderName reports whether name is one fullsend ships an
@@ -8052,7 +9260,8 @@ func rejectReservedProfileID(id string, resolved []resolve.ResolvedProfile) erro
 // deduplicated by the caller using dedupResolvedProfiles. For one release the
 // listed copy stays live: the caller does not import the embedded profile over
 // it. fullsend-openai is skipped here because it is already an error
-// (rejectReservedProfileID) (#7268).
+// (rejectReservedProfileID) (#7268). fullsend-jira is an error only when the
+// run mints the Jira token, which the caller checks first (#9220).
 func warnReservedProfileCopies(resolved []resolve.ResolvedProfile, printer *ui.Printer) {
 	for _, rp := range resolved {
 		if rp.ID == openAIProviderType || !isReservedProfileID(rp.ID) {

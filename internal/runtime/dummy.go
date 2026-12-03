@@ -129,11 +129,12 @@ const dummyEnvLoadFailedExit = 112
 // the runner wrote to the sandbox's .env (bootstrapEnv: .env, the .env.d
 // files and the env.sandbox exports). It is the same read, as data, that
 // the agent launches and the runner's in-sandbox probes do (EnvDataLoad).
+// The dummy runtime installs no sandbox hooks, so it reads with hooks off.
 func (r DummyRuntime) harnessEnvLoad() string {
 	if r.envLoad != "" {
 		return r.envLoad
 	}
-	return EnvDataLoad(sandbox.SandboxWorkspace + "/.env")
+	return EnvDataLoad(sandbox.SandboxWorkspace+"/.env", false)
 }
 
 // harnessEnvCommand runs cmd after envLoad in the same shell. Each
@@ -294,7 +295,7 @@ func (r DummyRuntime) ClearIterationArtifacts(sandboxName string) error {
 	return nil
 }
 
-func (DummyRuntime) ExtractTranscripts(_ string, _ string, _ string) error { return nil }
+func (DummyRuntime) ExtractTranscripts(_, _, _, _ string) error { return nil }
 
 func (DummyRuntime) ExtractDebugLog(_ string, _ string, _ string) error { return nil }
 

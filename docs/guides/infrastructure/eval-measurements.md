@@ -108,7 +108,9 @@ Until then, agent-specific math still lands as a named Go scorer in fullsend,
 enabled only for the agents that list it.
 
 First scorer: **`trace_fitness`** (catalog id `em-001`) — span tree + expected
-attributes so later scorers can trust the trace.
+attributes so later scorers can trust the trace. Mixed-model traces put
+`gen_ai.usage.*` on `usage <model>` children rather than the `agent` span;
+the usage check follows those children (`fullsend.usage.component`).
 
 Second scorer: **`run_health`** (catalog id `em-002`) — deterministic
 tool-call defect detection over the always-on `execute_tool` spans. It fails
@@ -191,16 +193,26 @@ newer `agents@v0` manifest this binary does not implement yet) also writes
 ```text
 GitHub Actions job
 ├── fullsend run
-├── fullsend eval-measure   # reads output/<runDir>/run-telemetry.jsonl; never fails the job
-└── upload-artifact         # includes both JSONL files under output/
+├── fullsend eval-measure      # reads output/<runDir>/run-telemetry.jsonl; never fails the job
+├── fullsend prepare-artifacts # copy of output/ per config.yaml artifacts (ADR 0161)
+└── upload-artifact            # uploads that copy (skipped for artifacts level none)
 
 GitLab CI agent job
-├── fullsend run            # --output-dir $CI_PROJECT_DIR/output
-├── fullsend eval-measure   # always (even if run failed); || true
-└── artifacts: output/      # when: always (parity with GHA upload of output/)
+├── fullsend run               # --output-dir $CI_PROJECT_DIR/output
+├── fullsend eval-measure      # always (even if run failed); || true
+├── fullsend prepare-artifacts # --artifact-dir $CI_PROJECT_DIR/fullsend-artifact
+└── artifacts: fullsend-artifact/ # when: always (parity with the GHA upload)
 ```
 
-Add `output/` to the consuming repo's `.gitignore` so local GitLab-checkout
+Both JSONL files reach the artifact under the `all` and `metadata`
+[artifact levels](../../reference/config-reference.md#artifacts). Under
+`metadata`, the uploaded `run-telemetry.jsonl` has its content-capture
+attributes, span status messages, exception text and pre-script skip reason
+removed, and every `skip` row in the uploaded `eval-measurements.jsonl` gets a
+fixed explanation. A file that cannot be parsed is left out. The files in
+`output/` are not changed.
+
+Add `output/` and `fullsend-artifact/` to the consuming repo's `.gitignore` so local GitLab-checkout
 runs do not stage telemetry accidentally. The GitLab per-repo scaffold embeds
 a recommended `.gitignore` fragment (asserted in tests) but does **not**
 install it as a root file — that would overwrite an existing consumer ignore
@@ -221,7 +233,10 @@ list. When `--output-dir` sits inside `--target-repo` (GitLab layout),
    GitHub Actions injects `GH_TOKEN` for that `GetRef`. GitLab CI has no
    GitHub token by default; because `agents` is public, `GetRef` still runs
    unauthenticated (~60 req/hr per IP). On busy shared runners, export
-   `GH_TOKEN` / `GITHUB_TOKEN` to avoid rate-limit skips.
+   `GH_TOKEN` / `GITHUB_TOKEN` to avoid rate-limit skips. When
+   `FULLSEND_FORGEJO_URL` is set, the manifest is instead read from the
+   configured Forgejo repository at its pinned commit SHA and GitHub is never
+   contacted (see [Agent definitions from a Forgejo instance](../../cli/run.md#agent-definitions-from-a-forgejo-instance)).
 
 Managed GHA/GitLab scaffolds deliberately **do not** pass `--fullsend-dir` into
 `eval-measure`: that flag would prefer `${FULLSEND_DIR}/eval/measurements/`

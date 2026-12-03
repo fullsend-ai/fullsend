@@ -49,6 +49,7 @@ jobs:
       - name: Poll Jira and build dispatch matrix
         id: dispatch
         env:
+          GH_TOKEN: ${{ github.token }}
           FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}
           FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}
           FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
@@ -94,8 +95,6 @@ jobs:
       FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}
       FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
       FULLSEND_JIRA_CLIENT_SECRET: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}
-      JIRA_TOKEN: ${{ secrets.JIRA_TOKEN }}
-      JIRA_USER_EMAIL: ${{ secrets.JIRA_USER_EMAIL }}
 ```
 
 The poller reads the Jira site, project, and query from `tracker.jira` in
@@ -114,6 +113,14 @@ tracker:
 
 See [Jira Integration § Custom JQL](jira-integration.md#custom-jql).
 
+> **If the poll job receives a `jira` authorization list secret** (see
+> [Keeping the lists out of the repository](jira-integration.md#keeping-the-lists-out-of-the-repository)),
+> do not set the `matrix` output in that job, as this example does. GitHub
+> drops a job output that contains the value of a secret the job has, and
+> the matrix contains the ID of the account that acted. Set the output from
+> a second job that receives no list secret. See
+> [GitHub: Vault or another secret store](jira-integration.md#github-vault-or-another-secret-store).
+
 ## Matrix Format
 
 The `matrix` input (a GitHub Actions [matrix strategy](https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/running-variations-of-jobs-in-a-workflow#using-a-matrix-strategy) that runs parallel jobs) must follow the format produced by `fullsend dispatch --output-driver gha-matrix`:
@@ -125,13 +132,15 @@ The `matrix` input (a GitHub Actions [matrix strategy](https://docs.github.com/e
       "agent": "agent-name",
       "source_repo": "org/repo",
       "role": "harness",
-      "event_payload": "{...}",
+      "event_payload": { ... },
       "status_repo": "org/repo",
       "status_number": "123"
     }
   ]
 }
 ```
+
+> **Note:** The `event_payload` field must be a structured JSON object matching the output of `fullsend dispatch --output-driver gha-matrix`, not an escaped JSON string literal.
 
 ## Prerequisites
 
@@ -147,12 +156,16 @@ Your external repository needs these variables and secrets configured:
 - `FULLSEND_GCP_WIF_PROVIDER` - GCP Workload Identity Federation (WIF) provider
 - `FULLSEND_GCP_PROJECT_ID` - GCP project ID
 - `OTEL_EXPORTER_OTLP_TRACES_HEADERS` - [OTEL](../../glossary.md#otel-primary-facts) auth headers (optional)
-- `FULLSEND_JIRA_TOKEN` and optional `FULLSEND_JIRA_EMAIL` - Scoped Jira API
-  token authentication for the Jira poller and status notifications. For an
-  Atlassian service account OAuth credential, set
-  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` instead.
-- `JIRA_TOKEN` - Jira API token (if using Jira agents)
-- `JIRA_USER_EMAIL` - Jira user email (if using Jira agents)
+- `FULLSEND_JIRA_TOKEN` - Scoped Jira API token for the Jira poller, status
+  notifications, and Jira agents. For an Atlassian service account OAuth
+  credential, set `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`
+  instead; the two cannot be set together. The sandbox `jira` provider can
+  mint tokens from the client credentials now, but the built-in triage and
+  code agents still need the token until
+  [fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926).
+- `FULLSEND_JIRA_EMAIL` - The bot account's email. Set it when the token
+  belongs to a bot account (Basic auth); omit it for a service account's token
+  (Bearer auth). Without it, a bot account's token fails with 401.
 
 ## How It Works
 

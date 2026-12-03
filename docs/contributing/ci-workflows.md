@@ -24,7 +24,7 @@ Conventions for GitHub Actions workflows under `.github/workflows/`. Follow thes
   concurrency:
     group: fullsend-code-agent-${{ inputs.source_repo }}-${{ fromJSON(inputs.event_payload).issue.number || fromJSON(inputs.event_payload).pull_request.number }}
   ```
-  Hybrid workflows that combine `workflow_call` with direct triggers like `pull_request_target` or `push` (e.g., `e2e.yml`) may still use `${{ github.workflow }}` in the branch of their concurrency expression that handles direct triggers — the `workflow_call` invocations in these cases come from a thin caller that shares the same concurrency intent.
+  Hybrid workflows that combine `workflow_call` with direct triggers like `pull_request` or `push` (e.g., `e2e.yml`) may still use `${{ github.workflow }}` in the branch of their concurrency expression that handles direct triggers — the `workflow_call` invocations in these cases come from a thin caller that shares the same concurrency intent.
 - Never cancel in-progress runs on the default branch (`refs/heads/main`). Gate `cancel-in-progress` when the workflow triggers on `push` to `main` (see [exception for the site build and deploy workflows](#site-workflows-cancel-in-progress) below).
 - <a id="site-workflows-cancel-in-progress"></a>**Exception — `site-build.yml` and `site-deploy.yml`:**
   these two files intentionally use unconditional `cancel-in-progress: true`,
@@ -187,7 +187,15 @@ Jobs triggered by `pull_request_target` that check out and execute PR-head code 
 
 When all five components are present, any code the PR author controls can read and exfiltrate every secret in that step's environment.
 
-**ADR-0009 and the shim distinction:** ADR-0009 documents why `pull_request_target` is safe for the shim workflow — the shim never checks out PR code, so components 2–3 are absent. This safety reasoning does **not** transfer to jobs that check out and execute PR-head code (e.g., the behaviour and playback jobs in `e2e.yml`).
+**ADR-0009 and the shim distinction:** ADR-0009 documents why `pull_request_target` was safe for the shim workflow — the shim never checks out PR code, so components 2–3 are absent. The shim has since moved to `pull_request` for same-repo PRs ([ADR 0164](../ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md)); `reusable-dispatch.yml` still accepts `pull_request_target` from shims that have not upgraded. This safety reasoning does **not** transfer to jobs that check out and execute PR-head code (e.g., the behaviour and playback jobs in `e2e.yml`).
+
+**`workflow_run` and the fork PR stub:** `workflow_run` has the same component 1 as `pull_request_target`: the triggered workflow runs from the default branch with secrets, after a run that a fork controls. The shim's `workflow_run` trigger on the `fullsend-fork-pr.yaml` stub stays safe only while components 2 and 3 stay absent:
+
+- never download the triggering run's artifacts or read its logs or run name, and never check out its head SHA;
+- treat the run's `head_repository`, `head_branch`, `head_sha`, `path` and `created_at` as lookup metadata a fork can influence, not as provenance; look the PR up through the API and re-check its head repository id and head SHA;
+- authorize the actor the API reports (PR author, closer) before any token mint. Labels do not route a fork PR: the fork's stub copy can run on any label event, so no trusted record ties a label to the head it was added on.
+
+A `branches:` filter (github/gh-aw's CTR-021 check) does not help here: for a fork PR the run's `head_branch` is a name the fork chose.
 
 ### Credential blast radius
 
@@ -202,24 +210,33 @@ Prefer short-lived narrowly-scoped credentials whenever possible. When long-live
 
 ### Gate job mitigation
 
-The `check-e2e-authorization` gate job (`gate` in `e2e.yml`) mitigates the risk by requiring authorization before the behaviour and playback jobs check out PR-head code:
+Pull requests run the behaviour and playback scenarios on a GitHub emulator ([`behaviour-github-emulator.yml`](../../.github/workflows/behaviour-github-emulator.yml)) with no secrets, no environment and no cloud OIDC, so fork pull requests run them on `pull_request` with no authorization step. `e2e.yml` runs the `behaviour` and `playback` suites, with secrets, in the merge queue and on push to `main`; on a pull request those jobs skip, which their required checks accept, unless a maintainer comments `/ok-to-test <sha> live` (below).
 
-- **Trusted authors** — org members and repo collaborators are auto-authorized.
-- **External contributors** — require a user with write access (Write role or above) to apply the `ok-to-test` label after reviewing the PR diff; the gate checks the labeler's permission. The gate removes stale labels when new commits land.
-- **Separation of concerns** — the gate job runs on the base-branch checkout with `pull-requests: write`; the behaviour/playback jobs run on the PR-head checkout without write permissions.
+The `check-e2e-authorization` gate job (`gate` in `e2e.yml`) mitigates the risk by requiring authorization before the `forgejo-behaviour` job, or the live `behaviour` and `playback` jobs after `/ok-to-test <sha> live`, checks out PR-head code. `e2e.yml` and `e2e-ok-to-test.yml` no longer use `pull_request_target` ([#9245](https://github.com/fullsend-ai/fullsend/issues/9245)): same-repository PRs run on `pull_request`, and fork PRs run only after a `/ok-to-test <sha>` comment (`issue_comment`):
+
+- **Same-repository PRs** — the gate authorizes authors with write access (collaborator permission API) and trusted bots. Fork `pull_request` runs get no secrets, so `forgejo-behaviour` skips them.
+- **Fork PRs** — require a user with write access (Write role or above) to review the PR diff and comment `/ok-to-test <sha>`, naming the reviewed commit, including when the fork author has write access. The gate reads the comment from the API, checks the commenter's permission, and authorizes the PR head only when it is the named sha. Another head is refused (`stale_ok_to_test`), and a comment with no sha is refused (`missing_sha`). The gate uses no timing. The `ok-to-test` label no longer starts e2e.
+- **Live runs on any PR** — `/ok-to-test <sha> live` passes the same gate, with no new rules, and also runs the live `behaviour` and `playback` jobs on PR-head code: the authorized sha, in the `dev` environment, with the same steps as the merge queue. The gate writes `live=true` only when it authorizes the run (`reason=ok_to_test`) and the first line ends in a lowercase `live`; any other word after the sha is refused as `missing_sha`.
+- **Separation of concerns** — the gate (authorize/report) job runs on the base-branch checkout and is the only job with `pull-requests: write` and `checks: write`; it reports the `forgejo-behaviour` check run on the authorized sha, plus the non-required `behaviour-live` and `playback-live` check runs when `live` is true. It never reports the required `behaviour` and `playback` checks on a PR. The `forgejo-behaviour` job runs on the PR-head checkout with `contents: read` only. The live jobs add only the `id-token: write` permission (for GCP WIF and the mint) and use the same secrets as in the merge queue.
+
+The Go package `internal/e2eauth` implements the same-repository author/label
+policy and `/ok-to-test` comment mode. Workflows can call the hidden command
+`fullsend ci check-e2e-authorization [PR_NUMBER] [OWNER/REPO]` and read
+`authorized` from the step outputs. Exit status 0 alone does not grant
+authorization.
+
+> **Planned:** Switch [the fullsend gate action](../../.github/actions/check-e2e-authorization/action.yml)
+> from `scripts/check-e2e-authorization.sh` to this command. The agents
+> repository pins a fullsend release to call the same check instead of keeping
+> its own bash copy ([#8371](https://github.com/fullsend-ai/fullsend/issues/8371)).
 
 **Limitations of the gate:**
 
-- The gate authorizes *authors*, not *code*. A trusted author whose account is compromised bypasses the gate.
-- The gate does not inspect the PR diff — it trusts that the labeler reviewed the code before labeling `ok-to-test`.
-- The `ok-to-test` label check has a TOCTOU window: code can change between label application and job execution (mitigated by the stale-label removal on `synchronize` events, but not eliminated).
+- The gate authorizes *authors* and *commenters*, not *code*. A trusted account that is compromised bypasses the gate.
+- The gate does not inspect the PR diff — it trusts that the commenter reviewed the named commit before commenting `/ok-to-test <sha>`.
+- The suites run the sha the gate authorized, so a push after authorization does not reach a credentialed run. A push between the comment and the gate run moves the head away from the named sha, so the gate refuses it. The command takes only the full 40-character sha: the author controls the reviewed commit and could prepare another commit sharing a short prefix.
 
-**Validating gate changes (`pull_request_target`):** Because `pull_request_target`
-workflows execute the gate from the base branch (`main`), PR runs on a
-gate-modifying PR still execute `main`'s gate. PRs modifying
-`pull_request_target` gates must validate logic via unit tests pre-merge (e.g.,
-`scripts/check-e2e-authorization-test.sh`) and include a post-merge validation
-checklist in the PR description.
+**Validating gate changes:** A same-repository `pull_request` run takes `e2e.yml` and the gate action from the PR merge ref, so a gate-modifying PR exercises its own gate for same-repository authors. The `/ok-to-test` path runs on `issue_comment`, which takes its workflow and the gate from `main`; a PR that changes that path still runs `main`'s gate. Validate gate logic with unit tests pre-merge (e.g., `scripts/check-e2e-authorization-test.sh` and `go test ./internal/e2eauth/ ./internal/cli/ -run 'TestCheck_|TestCheckIssueComment|TestParseOkToTest|TestResolveEventMode|TestCi|TestResolveCheckE2E|TestRunCheckE2E'`) and include a post-merge validation checklist in the PR description.
 
 ### Review checklist for secrets in behaviour/playback jobs
 
@@ -233,9 +250,9 @@ When a PR adds or modifies secret references in a `pull_request_target` job, rev
 
 ### Behaviour debug artifact redaction
 
-The behaviour job in `e2e.yml` uploads debug artifacts after every relevant run, whether the tests succeed or fail. Because PR-head code populates that directory under `pull_request_target`, a malicious authorized PR could write job secrets into artifact files (GitHub masks logs but not uploaded artifact contents).
+The behaviour job in `e2e.yml` uploads debug artifacts after every relevant run, whether the tests succeed or fail. Because the code under test populates that directory on its runs (the merge queue and push to `main`), a malicious change that reaches the merge queue could write job secrets into artifact files (GitHub masks logs but not uploaded artifact contents).
 
-Before upload, the workflow checks out `scripts/redact-behaviour-artifacts.sh` from the **base branch** (`github.sha` on `pull_request_target`; the merge-group head on `merge_group`) into a separate `base-scripts/` path. PR-head code cannot modify the checked-in script contents. The redaction step runs via `env -i` with a pinned `PATH` so earlier job steps cannot poison the interpreter search path or dynamic-linker hooks.
+Before upload, the workflow checks out `scripts/redact-behaviour-artifacts.sh` from the **base branch** (`github.event.pull_request.base.sha` on `pull_request`, whose `github.sha` is the PR merge commit; the default-branch head on `/ok-to-test` runs; the merge-group head on `merge_group`) into a separate `base-scripts/` path. PR-head code cannot modify the checked-in script contents. The redaction step runs via `env -i` with a pinned `PATH` so earlier job steps cannot poison the interpreter search path or dynamic-linker hooks.
 
 The behaviour test step tees job output to `behaviour-test.log` in that directory (with `shell: bash` so `pipefail` propagates `make behaviour-test` failures). Upload is gated on `steps.redact.outcome == 'success'`.
 
@@ -293,8 +310,10 @@ updates keep the Semgrep version and `uv.lock` together; weekly lock
 maintenance refreshes transitive dependencies, and Semgrep updates stay out of
 automerge.
 
-The pre-commit hook scans changed files of all types, except paths matched by
-its `exclude:` expression in `.pre-commit-config.yaml`. Semgrep's full-directory
+The pre-commit hook scans only changed Go files (`types: [go]`), except paths
+matched by its `exclude:` expression in `.pre-commit-config.yaml`. When a commit
+contains no Go files, pre-commit skips the hook without preparing the ruleset or
+Semgrep environment. Semgrep's full-directory
 scan in CI honors `.semgrepignore`, which excludes Go, Python, JavaScript, and
 TypeScript test and spec files plus synthetic fixtures. Explicit file arguments
 bypass it, so keep the hook expression aligned with that file. CI scans in a

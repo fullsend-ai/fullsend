@@ -147,7 +147,7 @@ Every binary downloaded during the build is **version-pinned** and
 | Tool | Pinning | Verification |
 |------|---------|-------------|
 | OpenShell base image | Manifest list digest (`@sha256:...`) | Immutable OCI content hash |
-| ONNX Runtime (runner) | `ORT_VERSION` + `ORT_SHA256_{AMD64,ARM64}` | `sha256sum -c` |
+| ONNX Runtime (runner) | `ORT_VERSION` + `ORT_SHA256` of the `Microsoft.ML.OnnxRuntime` NuGet package (both arches in one `.nupkg`) | `sha256sum -c` |
 | ProtectAI DeBERTa model (runner) | `PROTECTAI_MODEL_REV` + per-file SHA256 | `sha256sum -c` |
 | libtokenizers (runner) | `TOKENIZERS_VERSION` + `TOKENIZERS_SHA256_{AMD64,ARM64}` | `sha256sum -c` |
 | Gitleaks | `GITLEAKS_VERSION` + `GITLEAKS_SHA256_{AMD64,ARM64}` | `sha256sum -c` |
@@ -174,7 +174,7 @@ Each tool section in the Containerfile has an update comment with the
 source URL for checksums.  When bumping a version:
 
 1. Download the new release checksums from the URL in the comment.
-2. Update both `*_SHA256_AMD64` and `*_SHA256_ARM64` ARGs.
+2. Update both `*_SHA256_AMD64` and `*_SHA256_ARM64` ARGs (ONNX Runtime has a single `ORT_SHA256`: one NuGet package covers both arches).
 3. The base image digest can be updated by running
    `podman manifest inspect <image>:<tag>` and extracting the index digest.
 
@@ -194,6 +194,36 @@ The Go toolchain is automated the same way: Renovate bumps `GO_VERSION` in
 `scripts/renovate/update-go-checksums.sh` (run via `postUpgradeTasks`)
 refreshes `GO_SHA256_{AMD64,ARM64}` in both files from
 <https://go.dev/dl/?mode=json&include=all>.
+
+Most other checksum-pinned downloads are automated the same way (#9121).
+A Renovate customManager bumps `<NAME>_VERSION`, and a matching
+`scripts/renovate/update-*-checksum(s).sh` script (run via
+`postUpgradeTasks`) downloads the new artifact for each arch. The script
+computes its SHA256, checks it against the checksum the upstream publishes,
+and only then rewrites the `<NAME>_SHA256*` ARGs. On a mismatch or a missing
+asset it exits non-zero and leaves the Containerfile untouched. The scripts
+share `scripts/renovate/lib-checksums.sh` and are tested by
+`scripts/renovate/update-pin-checksums-test.sh`.
+
+| Pin | Containerfile | Checked against |
+|-----|---------------|-----------------|
+| `PI_ANTHROPIC_VERTEX`, `PI_XAI_VERTEX`, `PI_INFERENCE_GATEWAY` | sandbox | SHA256 row in the GitHub release notes |
+| `RIPGREP` | sandbox | release `.tar.gz.sha256` assets |
+| `LYCHEE` | code | release `.tar.gz.sha256` assets |
+| `GH`, `GITLEAKS` (sandbox + runner), `GITSIGN` | runner, sandbox, code | release checksums file |
+| `FD`, `OPENCODE` | sandbox | sha256 digest GitHub records for each release asset (no upstream checksum file) |
+| `ORT` | runner | SHA512 the NuGet catalog records for the `Microsoft.ML.OnnxRuntime` package (one `.nupkg` for both arches, so a single `ORT_SHA256`) |
+| `GCLOUD` | runner | nothing — Google lists checksums only for the current release on its HTML install page, so the hash is computed from the HTTPS download |
+
+These pins stay manual:
+
+- `TOKENIZERS` (runner) must match the `github.com/daulet/tokenizers`
+  version in `go.mod`. That module is indirect and moves with hugot, so an
+  independent Renovate bump would split the two.
+- `ACLI` (sandbox) is published only on `acli.atlassian.com`, which has no
+  release index Renovate can query.
+- `PROTECTAI_*` (runner) hashes pin model files at a fixed
+  `PROTECTAI_MODEL_REV`.
 
 ## Local builds
 

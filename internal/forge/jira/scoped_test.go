@@ -302,6 +302,68 @@ func TestCredentialsFromEnv(t *testing.T) {
 	})
 }
 
+func TestCredentialsFromEnvNames(t *testing.T) {
+	t.Parallel()
+	names := CredentialEnvNames{
+		Token:        "FULLSEND_JIRA_SITE_B_TOKEN",
+		Email:        "FULLSEND_JIRA_SITE_B_EMAIL",
+		ClientID:     "FULLSEND_JIRA_SITE_B_CLIENT_ID",
+		ClientSecret: "FULLSEND_JIRA_SITE_B_CLIENT_SECRET",
+	}
+	env := func(vals map[string]string) func(string) string {
+		return func(k string) string { return vals[k] }
+	}
+
+	t.Run("reads only the named set", func(t *testing.T) {
+		t.Parallel()
+		creds, err := CredentialsFromEnvNames(names, env(map[string]string{
+			TokenEnvVar: "default-token", EmailEnvVar: "default@example.com",
+			names.Token: testToken + "\n", names.Email: testEmail,
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, Credentials{Token: testToken, Email: testEmail}, creds)
+	})
+
+	t.Run("does not fall back to the default set", func(t *testing.T) {
+		t.Parallel()
+		_, err := CredentialsFromEnvNames(names, env(map[string]string{TokenEnvVar: "default-token"}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), names.Token)
+		assert.NotContains(t, err.Error(), "default-token")
+	})
+
+	t.Run("OAuth client credentials", func(t *testing.T) {
+		t.Parallel()
+		creds, err := CredentialsFromEnvNames(names, env(map[string]string{
+			TokenEnvVar: "default-token", names.ClientID: "client-id", names.ClientSecret: "client-secret",
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, Credentials{ClientID: "client-id", ClientSecret: "client-secret"}, creds)
+	})
+
+	for _, tc := range []struct {
+		name string
+		vals map[string]string
+		want []string
+	}{
+		{"token and client credentials", map[string]string{names.Token: testToken, names.ClientID: "id", names.ClientSecret: "secret"}, []string{names.Token, names.ClientID}},
+		{"email with client credentials", map[string]string{names.Email: testEmail, names.ClientID: "id", names.ClientSecret: "secret"}, []string{names.Email}},
+		{"client ID without secret", map[string]string{names.ClientID: "id"}, []string{names.ClientID, names.ClientSecret}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := CredentialsFromEnvNames(names, env(tc.vals))
+			require.Error(t, err)
+			for _, w := range tc.want {
+				assert.Contains(t, err.Error(), w)
+			}
+			// Errors name only the connection's own variables, never values.
+			assert.NotContains(t, err.Error(), TokenEnvVar)
+			assert.NotContains(t, err.Error(), testToken)
+		})
+	}
+}
+
 func TestCredentialsFromEnv_DefaultsToOSEnv(t *testing.T) {
 	t.Setenv(TokenEnvVar, testToken)
 	t.Setenv(EmailEnvVar, "")

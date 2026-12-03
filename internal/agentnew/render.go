@@ -11,6 +11,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/fullsend-ai/fullsend/internal/harness"
+	"github.com/fullsend-ai/fullsend/internal/sandbox"
 )
 
 //go:embed all:templates
@@ -29,6 +30,13 @@ const (
 	agentNamePlaceholder = "__AGENT_NAME__"
 	dryRunPlaceholder    = "__DRY_RUN_VAR__"
 )
+
+// checkOutputPath is where the runner installs fullsend-check-output on
+// every runtime. Generated agents call it by this absolute path, not by
+// name: codex and OpenCode runs do not have /sandbox/workspace/bin on PATH,
+// so the bare name exits 127 there (#9943). pi's Bash allowlist accepts a
+// path only when it is listed as written, so the allowlist uses it too.
+const checkOutputPath = sandbox.SandboxWorkspace + "/bin/fullsend-check-output"
 
 // File is one generated file. Shared is true for scaffold assets that are
 // written only when absent and are never overwritten, even with --force:
@@ -148,7 +156,6 @@ func buildHarness(opts Options, role Role) (*harness.Harness, error) {
 		Effort:         opts.Effort,
 		PostScript:     "scripts/post-" + opts.Name + ".sh",
 		TimeoutMinutes: opts.TimeoutMinutes,
-		ReadonlyRepo:   role.ReadonlyRepo,
 		Trigger:        opts.Trigger,
 		Env: &harness.EnvConfig{
 			Runner: map[string]string{
@@ -158,6 +165,10 @@ func buildHarness(opts Options, role Role) (*harness.Harness, error) {
 			},
 			Sandbox: sandboxEnv,
 		},
+	}
+	// Set only when true, so other roles get no readonly_repo line.
+	if role.ReadonlyRepo {
+		h.ReadonlyRepo = &role.ReadonlyRepo
 	}
 	if opts.ValidationLoop {
 		h.ValidationLoop = &harness.ValidationLoop{
@@ -306,7 +317,7 @@ func renderAgentDefinition(opts Options) ([]byte, error) {
 	// always fails, so the instruction is rendered only when it will work.
 	if opts.ValidationLoop {
 		buf.WriteString("\nBefore you finish, run " +
-			"`fullsend-check-output \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`\n" +
+			"`" + checkOutputPath + " \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`\n" +
 			"to catch schema violations while you can still fix them.\n")
 	}
 	return buf.Bytes(), nil
@@ -372,11 +383,12 @@ func renderPostScript(name string) ([]byte, error) {
 
 // toolsFor returns the frontmatter tools list matching the rendered body.
 // fullsend-check-output is only instructed when the validation loop is on,
-// so it only appears in the Bash allowlist then.
+// so it only appears in the Bash allowlist then, by the same absolute path
+// the body uses.
 func toolsFor(opts Options) string {
 	bash := "gh,jq"
 	if opts.ValidationLoop {
-		bash = "gh,jq,fullsend-check-output"
+		bash = "gh,jq," + checkOutputPath
 	}
 	// codex has no Read, Grep or Glob tool: it does that work through its
 	// shell, so on codex those entries would only print a "no codex tool"

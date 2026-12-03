@@ -6,7 +6,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,7 +50,7 @@ func pinShells() []string {
 // cliPins are the four launches' CLI pins.
 var cliPins = []struct {
 	name, binVar, nodeVar string
-	pin                   func() string
+	pin                   func(bool) string
 }{
 	{"claude", claudeBinaryVar, claudeNodeVar, claudeBinaryPin},
 	{"codex", codexBinaryVar, codexNodeVar, codexBinaryPin},
@@ -80,7 +82,30 @@ func newTrustedPinFixture(t *testing.T) trustedPinFixture {
 	require.NoError(t, err)
 	f.protected, err = filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(f.protected, "readlink"), data, 0o755))
+	cp := filepath.Join(f.protected, "readlink")
+	require.NoError(t, os.WriteFile(cp, data, 0o755))
+	// The copy must run outside its system directory. macOS launch
+	// constraints SIGKILL a copied Apple binary, and the pin's lookups would
+	// then fail for that reason rather than the one under test. A file just
+	// written can briefly fail to exec with ETXTBSY while a parallel test's
+	// fork still holds it open (golang/go#22315), so that is retried.
+	link := filepath.Join(f.writable, "readlink-probe")
+	require.NoError(t, os.Symlink("target", link))
+	var out []byte
+	for i := 0; ; i++ {
+		out, err = exec.Command(cp, link).Output()
+		if !errors.Is(err, syscall.ETXTBSY) || i == 50 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == -1 {
+		t.Skipf("the host kills a copy of readlink run outside its system directory (%v); macOS launch constraints do this to copied system binaries", err)
+	}
+	require.NoError(t, err)
+	require.Equal(t, "target\n", string(out))
+	require.NoError(t, os.Remove(link))
 	return f
 }
 
@@ -120,7 +145,7 @@ func TestBinaryPin_SkipsAgentWritableCLI(t *testing.T) {
 				f.stub(t, f.writable, c.name, "#!/bin/sh\necho FAKE-CLI\n")
 				real := f.stub(t, f.protected, c.name, "#!/bin/sh\necho REAL-CLI\n")
 				out, code := f.run(t, shell, f.writable+":"+f.protected,
-					c.pin()+` && printf '%s|%s|' "$`+c.binVar+`" "$`+c.nodeVar+`" && `+cliLaunch(c.binVar, c.nodeVar))
+					c.pin(true)+` && printf '%s|%s|' "$`+c.binVar+`" "$`+c.nodeVar+`" && `+cliLaunch(c.binVar, c.nodeVar))
 				require.Equal(t, 0, code, out)
 				assert.Equal(t, real+"||REAL-CLI\n", out)
 			})
@@ -139,7 +164,7 @@ func TestBinaryPin_NoProtectedCLIExits127(t *testing.T) {
 				t.Parallel()
 				f := newTrustedPinFixture(t)
 				fake := f.stub(t, f.writable, c.name, "#!/bin/sh\necho FAKE-CLI\n")
-				script := c.pin() + ` && ` + cliLaunch(c.binVar, c.nodeVar)
+				script := c.pin(true) + ` && ` + cliLaunch(c.binVar, c.nodeVar)
 				want := "fullsend: " + c.name + " not found in a PATH directory the agent cannot write"
 
 				out, code := f.run(t, shell, f.writable+":"+f.protected, script)
@@ -174,12 +199,12 @@ func TestBinaryPin_PinsNodeForNodeScripts(t *testing.T) {
 				node := f.stub(t, f.protected, "node", "#!/bin/sh\necho REAL-NODE \"$@\"\n")
 
 				out, code := f.run(t, shell, f.writable+":"+f.protected,
-					c.pin()+` && printf '%s|%s|' "$`+c.binVar+`" "$`+c.nodeVar+`" && PATH=`+shellQuote(f.writable)+` && `+cliLaunch(c.binVar, c.nodeVar))
+					c.pin(true)+` && printf '%s|%s|' "$`+c.binVar+`" "$`+c.nodeVar+`" && PATH=`+shellQuote(f.writable)+` && `+cliLaunch(c.binVar, c.nodeVar))
 				require.Equal(t, 0, code, out)
 				assert.Equal(t, cli+"|"+node+"|REAL-NODE "+cli+"\n", out)
 
 				require.NoError(t, os.Remove(node))
-				out, code = f.run(t, shell, f.writable+":"+f.protected, c.pin()+` && `+cliLaunch(c.binVar, c.nodeVar))
+				out, code = f.run(t, shell, f.writable+":"+f.protected, c.pin(true)+` && `+cliLaunch(c.binVar, c.nodeVar))
 				assert.Equal(t, 127, code, out)
 				assert.Contains(t, out, "fullsend: node not found in a PATH directory the agent cannot write")
 				assert.NotContains(t, out, "FAKE")
@@ -207,7 +232,7 @@ func TestBinaryPin_RefusesOtherEnvShebangs(t *testing.T) {
 				f := newTrustedPinFixture(t)
 				f.stub(t, f.writable, "node", "#!/bin/sh\necho FAKE-NODE\n")
 				f.stub(t, f.protected, "pi", first+"\nconsole.log('cli')\n")
-				out, code := f.run(t, shell, f.writable+":"+f.protected, piBinaryPin()+` && `+cliLaunch(piBinaryVar, piNodeVar))
+				out, code := f.run(t, shell, f.writable+":"+f.protected, piBinaryPin(true)+` && `+cliLaunch(piBinaryVar, piNodeVar))
 				assert.Equal(t, 127, code, out)
 				assert.Contains(t, out, "starts through env with a first line other than '"+nodeShebangInterpreter+"'")
 				assert.NotContains(t, out, "FAKE-NODE")
@@ -225,7 +250,7 @@ func TestBinaryPin_NodePinIsReadOnly(t *testing.T) {
 	f.stub(t, f.protected, "pi", "#!/bin/sh\necho REAL-CLI\n")
 	f.stub(t, f.writable, "node", "#!/bin/sh\necho FAKE-NODE\n")
 	out, code := f.run(t, "/bin/sh", f.protected,
-		piBinaryPin()+` && `+piNodeVar+`=`+shellQuote(filepath.Join(f.writable, "node"))+` && `+cliLaunch(piBinaryVar, piNodeVar))
+		piBinaryPin(true)+` && `+piNodeVar+`=`+shellQuote(filepath.Join(f.writable, "node"))+` && `+cliLaunch(piBinaryVar, piNodeVar))
 	assert.NotEqual(t, 0, code, out)
 	assert.NotContains(t, out, "FAKE-NODE")
 	assert.NotContains(t, out, "REAL-CLI")
@@ -237,8 +262,8 @@ func TestCLILaunch_Shape(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, `${FULLSEND_PI_NODE:+"$FULLSEND_PI_NODE"} "$FULLSEND_PI_BIN"`, cliLaunch(piBinaryVar, piNodeVar))
 	for _, c := range cliPins {
-		pin := c.pin()
-		assert.True(t, strings.HasPrefix(pin, envDataTrustedPin()+" && "), "%s: the pin records the trusted PATH first", c.name)
+		pin := c.pin(true)
+		assert.True(t, strings.HasPrefix(pin, envDataTrustedPin(true)+" && "), "%s: the pin records the trusted PATH first", c.name)
 		assert.Equal(t, 1, strings.Count(pin, "readonly "+envDataTrustedPathVar+"="), c.name)
 		assert.Contains(t, pin, "readonly "+c.binVar+"=")
 		assert.Contains(t, pin, "readonly "+c.nodeVar+"=")

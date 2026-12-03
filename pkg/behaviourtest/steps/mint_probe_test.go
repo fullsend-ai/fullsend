@@ -7,8 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -508,6 +506,15 @@ func TestCheckMintProbePermissions(t *testing.T) {
 	optional := mintedResult("coder", "write", "h")
 	delete(optional.GrantedPermissions, "packages")
 	assert.NoError(t, checkMintProbePermissions(optional, "coder", "write"))
+
+	// review's contents:write may be granted as contents:read while
+	// installations catch up, but never above the requested level.
+	downgraded := mintedResult("review", "write", "h")
+	downgraded.GrantedPermissions["contents"] = "read"
+	assert.NoError(t, checkMintProbePermissions(downgraded, "review", "write"))
+	upgraded := mintedResult("review", "read", "h")
+	upgraded.GrantedPermissions["contents"] = "write"
+	assert.ErrorContains(t, checkMintProbePermissions(upgraded, "review", "read"), "contents is write, want read")
 
 	missing := mintedResult("coder", "write", "h")
 	delete(missing.GrantedPermissions, "contents")
@@ -1021,7 +1028,6 @@ type probeOIDC struct {
 
 type probeKeys struct {
 	published, other *rsa.PrivateKey
-	cert             []byte // DER certificate of the published key
 }
 
 var probeTestKeys = sync.OnceValue(func() *probeKeys {
@@ -1032,19 +1038,7 @@ var probeTestKeys = sync.OnceValue(func() *probeKeys {
 		}
 		return k
 	}
-	k := &probeKeys{published: gen(), other: gen()}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "probe-test-signing-key"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.published.PublicKey, k.published)
-	if err != nil {
-		panic(err)
-	}
-	k.cert = der
-	return k
+	return &probeKeys{published: gen(), other: gen()}
 })
 
 // signedProbeOIDC returns a GitHub-style RS256 OIDC token and the JWKS that
@@ -1089,7 +1083,10 @@ func signedProbeOIDC(t *testing.T, o probeOIDC) (token, jwks string) {
 	if !o.noJWKS {
 		b, err := json.Marshal(map[string]any{"keys": []map[string]any{{
 			"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "probe-test-kid",
-			"x5c": []string{base64.StdEncoding.EncodeToString(keys.cert)},
+			// Modulus and exponent only, as GitHub's newest signing keys
+			// are published (no x5c certificate chain).
+			"n": base64.RawURLEncoding.EncodeToString(keys.published.N.Bytes()),
+			"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(keys.published.E)).Bytes()),
 		}}})
 		require.NoError(t, err)
 		jwks = string(b)

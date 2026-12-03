@@ -43,10 +43,12 @@ const codexRedactMaxLine = 8 << 20
 type codexRedactingWriter struct {
 	w   io.Writer
 	buf bytes.Buffer
+	// maxLine is codexRedactMaxLine; tests in this package lower it.
+	maxLine int
 }
 
 func newCodexRedactingWriter(w io.Writer) *codexRedactingWriter {
-	return &codexRedactingWriter{w: w}
+	return &codexRedactingWriter{w: w, maxLine: codexRedactMaxLine}
 }
 
 // Write always reports the full input as consumed: it is the tee side of an
@@ -57,7 +59,7 @@ func (c *codexRedactingWriter) Write(p []byte) (int, error) {
 	for {
 		i := bytes.IndexByte(c.buf.Bytes(), '\n')
 		if i < 0 {
-			if c.buf.Len() > codexRedactMaxLine {
+			if c.buf.Len() > c.maxLine {
 				// No newline in sight: flush what we have as text rather than
 				// grow without bound.
 				if err := c.flushBuffer(); err != nil {
@@ -192,7 +194,7 @@ func codexReadBounded(path string) ([]byte, error) {
 
 // codexRolloutEnvelopes are the top-level `type` values a codex rollout line
 // carries: every variant of RolloutItemWire in
-// codex-rs/history/src/rollout_payload.rs, 0.152.1 through 0.166.0
+// codex-rs/history/src/rollout_payload.rs, 0.152.1 through 0.170.0
 // (dynamic_tools_updated arrived in 0.166.0; the set was unchanged from
 // 0.157.0 to 0.159.3). Update it on a CODEX_VERSION bump, since one unknown
 // line discards the whole file. They are
