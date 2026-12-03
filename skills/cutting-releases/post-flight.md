@@ -112,17 +112,32 @@ failure, not a pass.
 
 Skip this step for RC tags, and when pre-flight step C2 found no mint
 code changes. Otherwise, the hosted mint still runs the previous code
-until someone redeploys it. The person cutting the release owns this
-step.
+until someone redeploys it. Until maintainers confirm hosted mint deploy
+ownership, the person cutting the release performs this step (provisional).
+It is also an interim exception to
+[ADR 0068](../../docs/ADRs/0068-public-community-mint-architecture.md), which
+says production deploys go only through GitOps, not the tenant CLI
+provisioner. It stays until the GitOps deploy in
+[#1263](https://github.com/fullsend-ai/fullsend/issues/1263) lands.
 
 Redeploy with the binary from this release. The
 `scripts/install-binary.sh` script from SKILL.md step 12 downloads and
 verifies it. Take the project, region, and mode from
-[Hosted mint](../../docs/guides/infrastructure/mint-administration.md#hosted-mint):
+[Hosted mint](../../docs/guides/infrastructure/mint-administration.md#hosted-mint).
+
+Run the version-qualified binary from a directory outside the repository
+checkout, so that `internal/mint` does not exist in the working directory.
+When that directory exists, `mint deploy` bundles it instead of the source
+embedded in the release binary, and the deploy can ship a stale checkout,
+newer `main`, or local edits while still reporting the release version:
 
 ```
-fullsend mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public
+cd "$(mktemp -d)"
+~/.local/bin/fullsend-<tag> mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public
 ```
+
+The deploy output must not print `Using local mint source`. If it does,
+stop and rerun from a different directory.
 
 The hosted mint is a public mint, so `--public` is required (see
 [Public mint deployment](../../docs/guides/infrastructure/mint-administration.md#public-mint-deployment)).

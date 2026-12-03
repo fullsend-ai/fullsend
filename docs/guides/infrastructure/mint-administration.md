@@ -26,7 +26,10 @@ The fullsend team operates a public hosted community mint service. Install the s
 
 **Platform GCP project:** The hosted mint currently runs in GCP project `it-gcp-konflux-dev-fullsend` (region `us-central1`).
 
-**Updates:** The hosted mint changes only when an operator redeploys it. A merged mint fix is not live until then. See [When to redeploy](#when-to-redeploy) for the owner and the release-time check.
+**Updates:** The hosted mint changes only when an operator redeploys it.
+A merged mint fix is not live until then. See
+[When to redeploy](#when-to-redeploy) for the provisional owner and the
+release-time check.
 
 **Mint URL:**
 
@@ -150,12 +153,20 @@ not) as the existing deployment.
 
 #### Hosted mint redeploys
 
-The person who cuts a fullsend release owns the [hosted mint](#hosted-mint)
-redeploy for that release. The release checklist in the `cutting-releases`
-skill (`skills/cutting-releases/`) checks for mint changes during pre-flight
-and redeploys during post-flight. When the person cutting the release has no
-access to the hosted mint project, they hand the redeploy to a maintainer who
-has access. They track it in an issue until the redeploy is done and verified.
+**Provisional:** maintainers have not yet confirmed who owns hosted mint
+deploys. Until they do, the person who cuts a fullsend release performs the
+[hosted mint](#hosted-mint) redeploy for that release. The release checklist
+in the `cutting-releases` skill (`skills/cutting-releases/`) checks for mint
+changes during pre-flight and redeploys during post-flight. When the person
+cutting the release has no access to the hosted mint project, they hand the
+redeploy to a maintainer who has access. They track it in an issue until the
+redeploy is done and verified.
+
+This CLI redeploy is an interim exception to
+[ADR 0068](../../ADRs/0068-public-community-mint-architecture.md), which says
+production deploys go only through GitOps, not the tenant CLI provisioner.
+It stays in place until the GitOps deploy in
+[#1263](https://github.com/fullsend-ai/fullsend/issues/1263) lands.
 
 Every adopter that uses the default `FULLSEND_MINT_URL` runs on the hosted
 mint, so a missed redeploy affects all of them.
