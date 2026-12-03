@@ -249,6 +249,11 @@ func LocalReset(ctx context.Context, cfg LocalConfig) (*LocalState, error) {
 			errs = append(errs, err)
 		}
 	}
+	if err := errors.Join(errs...); err != nil {
+		// Keep the state files: a surviving volume still needs the
+		// credentials and seeding flags recorded in them.
+		return nil, fmt.Errorf("forgejo local stack %s: reset: %w (state kept in %s; run reset again)", cfg.Name, err, cfg.StateDir)
+	}
 	for _, f := range []string{LocalStateFile, LocalEnvFile} {
 		if err := os.Remove(filepath.Join(cfg.StateDir, f)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
@@ -458,10 +463,20 @@ func writeLocalEnv(dir string, st *LocalState) error {
 }
 
 // writePrivateFile atomically replaces dir/name with data, mode 0600,
-// creating dir with mode 0700 if needed.
+// creating dir with mode 0700 if needed. It refuses a pre-existing dir
+// that is group- or world-writable, since another user could then replace
+// the file.
 func writePrivateFile(dir, name string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("forgejo local stack: creating %s: %w", dir, err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("forgejo local stack: checking %s: %w", dir, err)
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("forgejo local stack: %s is writable by other users (mode %04o); "+
+			"use a private directory or run chmod go-w on it", dir, fi.Mode().Perm())
 	}
 	tmp, err := os.CreateTemp(dir, "."+name+"-*")
 	if err != nil {

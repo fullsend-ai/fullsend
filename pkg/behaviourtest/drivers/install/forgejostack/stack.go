@@ -263,7 +263,11 @@ func (s *Stack) start(ctx context.Context) error {
 		logf("forgejo-dev: reusing the seeded agent-definition repository %s/%s at %s", AgentsOwner, AgentsRepo, s.state.AgentsRef)
 		s.agentsRef = s.state.AgentsRef
 	} else {
-		if _, err := s.exec(ctx, forgejoID, "forgejo", "admin", "user", "create", "--admin",
+		// A first start that failed after creating the admin user leaves
+		// it in the kept volume; resume from there instead of failing.
+		if s.adminExists(ctx) {
+			logf("forgejo-dev: reusing the admin user %s", adminUser)
+		} else if _, err := s.exec(ctx, forgejoID, "forgejo", "admin", "user", "create", "--admin",
 			"--username", adminUser, "--password", s.adminPassword, "--email", adminEmail,
 			"--must-change-password=false"); err != nil {
 			return fmt.Errorf("startup: creating the admin user: %w", err)
@@ -640,6 +644,13 @@ func (s *Stack) apiAs(ctx context.Context, method, path string, body any, user, 
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return resp.StatusCode, data, err
+}
+
+// adminExists reports whether the admin user already exists with the
+// stack's admin password: an authenticated API call as the admin succeeds.
+func (s *Stack) adminExists(ctx context.Context) bool {
+	status, _, err := s.api(ctx, http.MethodGet, "api/v1/user", nil, true)
+	return err == nil && status == http.StatusOK
 }
 
 // apiExpect is an authenticated api call that must return want.

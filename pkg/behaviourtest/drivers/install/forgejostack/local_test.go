@@ -38,6 +38,29 @@ type localForgejo struct {
 	tokenDeletes  []string
 	// failTokenFor fails the next token creation of that login.
 	failTokenFor string
+	// adminCreated is set by the fake engine's admin-creation command.
+	adminCreated bool
+	// agentsCommitted records the agent-definition fixture commit.
+	agentsCommitted bool
+	// loseAgentsCommitResponse makes the next fixture commit land but
+	// answer HTTP 500.
+	loseAgentsCommitResponse bool
+}
+
+// engine returns a fake engine whose admin-creation command creates the
+// admin user in f.
+func (f *localForgejo) engine() *fakeEngine {
+	e := newFakeEngine()
+	base := e.execFn
+	e.execFn = func(cmd []string) (ExecResult, error) {
+		if slices.Contains(cmd, "create") {
+			f.mu.Lock()
+			f.adminCreated = true
+			f.mu.Unlock()
+		}
+		return base(cmd)
+	}
+	return e
 }
 
 func newLocalForgejo(t *testing.T) *localForgejo {
@@ -55,6 +78,8 @@ func (f *localForgejo) reset() {
 	f.users = map[string]string{}
 	f.collaborators = map[string]string{}
 	f.tokens = map[string]string{}
+	f.adminCreated = false
+	f.agentsCommitted = false
 }
 
 func (f *localForgejo) handler() http.Handler {
@@ -135,8 +160,39 @@ func (f *localForgejo) handler() http.Handler {
 		if _, ok := authed(w, r); !ok {
 			return
 		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.agentsCommitted {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		f.agentsCommitted = true
+		if f.loseAgentsCommitResponse {
+			f.loseAgentsCommitResponse = false
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"commit":{"sha":"` + fakeAgentsCommit + `"}}`))
+	})
+	mux.HandleFunc("GET /api/v1/repos/"+AgentsOwner+"/"+AgentsRepo+"/branches/"+defaultBranch, func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := authed(w, r); !ok {
+			return
+		}
+		_, _ = w.Write([]byte(`{"commit":{"id":"` + fakeAgentsCommit + `"}}`))
+	})
+	mux.HandleFunc("GET /api/v1/user", func(w http.ResponseWriter, r *http.Request) {
+		user, ok := authed(w, r)
+		if !ok {
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if user == adminUser && !f.adminCreated {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"login":"` + user + `"}`))
 	})
 	mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/contents/{path...}", func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := authed(w, r); !ok {
@@ -383,6 +439,49 @@ func TestLocalReset_RemovesAndReseeds(t *testing.T) {
 	engine.removeVolumeErr = errors.New("volume in use")
 	_, err = LocalReset(context.Background(), localTestConfig(engine, dir, port, client))
 	require.ErrorContains(t, err, "reset: volume in use")
+	for _, name := range []string{LocalStateFile, LocalEnvFile} {
+		_, statErr := os.Stat(filepath.Join(dir, name))
+		assert.NoError(t, statErr, "%s is kept while a volume survives", name)
+	}
+}
+
+func TestLocalUp_ResumesInterruptedBootstrap(t *testing.T) {
+	t.Parallel()
+	ff := newLocalForgejo(t)
+	ff.loseAgentsCommitResponse = true
+	port, client := startLocalForgejo(t, ff)
+	dir := t.TempDir()
+
+	// The admin user, the organization, the repository, and the fixture
+	// commit exist, but the first start never recorded them as seeded.
+	_, err := LocalUp(context.Background(), localTestConfig(ff.engine(), dir, port, client))
+	require.ErrorContains(t, err, "seeding the agent-definition repository: committing the fixture: HTTP 500")
+	partial, err := LoadLocalState(dir)
+	require.NoError(t, err)
+	require.NotNil(t, partial)
+	assert.False(t, partial.Stack.Seeded)
+
+	engine := ff.engine()
+	st, err := LocalUp(context.Background(), localTestConfig(engine, dir, port, client))
+	require.NoError(t, err)
+	assert.Equal(t, 0, countExecs(engine, "create"), "the existing admin user is not created again")
+	assert.True(t, st.Stack.Seeded)
+	assert.True(t, st.FixturesSeeded)
+	assert.Equal(t, fakeAgentsCommit, st.Stack.AgentsRef, "the committed fixture is pinned")
+	assert.Equal(t, partial.Stack.AdminPassword, st.Stack.AdminPassword, "the saved admin password is kept")
+}
+
+func TestSaveLocalState_RejectsWritableDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o770))
+	err := SaveLocalState(dir, &LocalState{Name: LocalStackName, Port: LocalPort})
+	require.ErrorContains(t, err, "writable by other users")
+	_, statErr := os.Stat(filepath.Join(dir, LocalStateFile))
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	require.NoError(t, SaveLocalState(dir, &LocalState{Name: LocalStackName, Port: LocalPort}))
 }
 
 func TestLocalUp_ResumesInterruptedSeeding(t *testing.T) {
