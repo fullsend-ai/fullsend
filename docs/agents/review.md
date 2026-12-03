@@ -13,27 +13,56 @@ Code review specialist that evaluates pull requests for correctness, security, i
 The review agent is triggered when a PR is opened or updated, subject to the synchronize diff guard described below. It follows the same pre-script / sandbox / post-script pipeline as the other agents.
 
 1. **Pre-script** validates inputs and fetches PR metadata.
-2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator triages the change. For a large PR, a security triage pre-pass first picks out the security-critical files for closer review. The orchestrator then dispatches specialized sub-agents in parallel. Each sub-agent covers a distinct review dimension: correctness, security, intent & coherence, style & conventions, docs currency, user experience (when the diff has UI changes), and optionally cross-repo contracts. A risk assessment sub-agent, enabled by default, runs alongside them and scores the PR's overall risk. Sub-agents run concurrently and return structured findings. The orchestrator collects, deduplicates, and synthesizes findings across dimensions. A challenger pass then removes false positives. The orchestrator runs PR-level checks (scope authorization, protected paths) and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
-3. **Validation loop** — the output is checked against a schema. The review harness runs a single iteration, so a result that fails validation is not retried. This is an interim setting, pending [#7042](https://github.com/fullsend-ai/fullsend/issues/7042).
+2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The
+   orchestrator triages the change. For a large PR, a security triage pre-pass
+   first picks out the security-critical files for closer review. The
+   orchestrator then dispatches specialized sub-agents in parallel. Each
+   sub-agent covers a distinct review dimension: correctness, security, intent &
+   coherence, style & conventions, docs currency, user experience (when the diff
+   has UI changes), and optionally cross-repo contracts. A risk assessment
+   sub-agent, enabled by default, runs alongside them and scores the PR's
+   overall risk. Sub-agents run concurrently and return structured findings. The
+   orchestrator collects, deduplicates, and synthesizes findings across
+   dimensions. A challenger pass then removes false positives. The orchestrator
+   runs PR-level checks (scope authorization, protected paths) and produces a
+   structured JSON review result. The agent cannot push files, edit code, or
+   push — it is strictly read-only.
+3. **Validation loop** — the output is checked against a schema. The review
+   harness runs a single iteration, so a result that fails validation is not
+   retried. This is an interim setting, pending
+   [#7042](https://github.com/fullsend-ai/fullsend/issues/7042).
 4. **Post-script** posts the review on the PR. Findings that include a file path and a line in the change diff are also posted as inline comments on that line (GitHub review comments; GitLab merge-request discussions). Findings that cannot be positioned — file-level notes, lines outside the diff, or a GitLab diff version whose `head_sha` no longer matches the reviewed commit — stay in the review comment, and on GitLab as general MR notes. Every run posts a new review comment at the end of the thread. Once the review comment is posted, a failure to submit the forge's native review (GitHub PR review or GitLab approval) is logged as a warning and does not fail the run — the review comment is the authoritative record of the verdict.
 
-On a re-review (for example, after fixes), the agent receives a list of its earlier findings: id, severity, category, file, line, and status. It does not receive the text of those findings or the review-thread comments. The agent uses this list and the diff since the last review to assess whether previous findings were addressed.
+On a re-review (for example, after fixes), the agent receives a list of its
+earlier findings: id, severity, category, file, line, and status. It does not
+receive the text of those findings or the review-thread comments. The agent uses
+this list and the diff since the last review to assess whether previous findings
+were addressed.
 
 ## What the review agent reads
 
 When it reviews a PR, the review agent reads:
 
 - The PR diff. The agent refuses to review a very large PR.
-- The repository at the base branch, read-only, and each changed file as it is at the PR head.
-- The PR title, description, author, labels, draft status, and commit messages. The agent treats these as untrusted.
+- The repository at the base branch, read-only, and each changed file as it is
+  at the PR head.
+- The PR title, description, author, labels, draft status, and commit messages.
+  The agent treats these as untrusted.
 - Issues in the same repository that the PR links to, with their comments.
-- `CLAUDE.md`, `AGENTS.md`, and ADRs that the changed files reference, for non-trivial changes.
+- `CLAUDE.md`, `AGENTS.md`, and ADRs that the changed files reference, for
+  non-trivial changes.
 - The git history of the changed files, for the correctness and risk checks.
-- On a re-review, the list of earlier findings described above and the diff since the last review.
+- On a re-review, the list of earlier findings described above and the diff
+  since the last review.
 
-The agent does not read what people or other bots comment on the PR. The only PR comment it reads is its own earlier risk score.
+The agent does not read what people or other bots comment on the PR. The only PR
+comment it reads is its own earlier risk score.
 
-For detail, see the [`pr-review` skill](https://github.com/fullsend-ai/agents/blob/main/skills/pr-review/SKILL.md) and the [review agent documentation](https://github.com/fullsend-ai/agents/blob/main/docs/review.md) in the `fullsend-ai/agents` repository.
+For detail, see the
+[`pr-review` skill](https://github.com/fullsend-ai/agents/blob/main/skills/pr-review/SKILL.md)
+and the
+[review agent documentation](https://github.com/fullsend-ai/agents/blob/main/docs/review.md)
+in the `fullsend-ai/agents` repository.
 
 ## How it helps
 
