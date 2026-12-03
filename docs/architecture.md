@@ -704,8 +704,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   retain `actor.role: none` with `actor.role_verified` reflecting completion of
   the bot-role lookup; unknown or unresolved bots fail closed on non-label
   paths ([ADR 0107](ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)).
-  **Decided:** For Fullsend-authored non-label contributions, repository-scoped
-  Sigstore keyless attestations based on workflow OIDC take precedence over
+  For Fullsend-authored non-label contributions, repository-scoped Sigstore
+  keyless attestations based on workflow OIDC take precedence over
   provider lookup. The provider lookup remains a migration fallback for legacy
   objects and sources without a carrier; an invalid attestation fails closed.
   A create event whose stable object identity is not yet attested does not
