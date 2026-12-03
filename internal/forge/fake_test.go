@@ -958,6 +958,7 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"UpdateIssueComment": func(fc *FakeClient) []any { return pack(fc.UpdateIssueComment(ctx, "o", "r", 1, "edited")) },
 		"DeleteIssueComment": func(fc *FakeClient) []any { return pack(fc.DeleteIssueComment(ctx, "o", "r", 2)) },
 		"MinimizeComment":    func(fc *FakeClient) []any { return pack(fc.MinimizeComment(ctx, "node", "OUTDATED")) },
+		"IsCommentMinimized": func(fc *FakeClient) []any { return pack(fc.IsCommentMinimized(ctx, "node")) },
 		"AddIssueReaction":   func(fc *FakeClient) []any { return pack(fc.AddIssueReaction(ctx, "o", "r", 1, "eyes")) },
 		"DeleteIssueReaction": func(fc *FakeClient) []any {
 			return pack(fc.DeleteIssueReaction(ctx, "o", "r", 1, 1))

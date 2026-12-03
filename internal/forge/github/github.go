@@ -4175,6 +4175,41 @@ func (c *LiveClient) MinimizeComment(ctx context.Context, nodeID, reason string)
 	return nil
 }
 
+// IsCommentMinimized reads the minimized state of an issue or review
+// comment through the GitHub GraphQL API (the REST comment payload does
+// not carry it). A node ID that resolves to nothing returns an error
+// wrapping forge.ErrNotFound.
+func (c *LiveClient) IsCommentMinimized(ctx context.Context, nodeID string) (bool, error) {
+	gqlPayload := map[string]any{
+		"query":     `query($id: ID!) { node(id: $id) { ... on Minimizable { isMinimized } } }`,
+		"variables": map[string]string{"id": nodeID},
+	}
+	gqlResp, err := c.post(ctx, c.graphqlEndpoint(), gqlPayload)
+	if err != nil {
+		return false, fmt.Errorf("read minimized state of comment %s: %w", nodeID, err)
+	}
+	var gqlResult struct {
+		Data struct {
+			Node *struct {
+				IsMinimized bool `json:"isMinimized"`
+			} `json:"node"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := decodeJSON(gqlResp, &gqlResult); err != nil {
+		return false, fmt.Errorf("decode minimized state response: %w", err)
+	}
+	if len(gqlResult.Errors) > 0 {
+		return false, fmt.Errorf("read minimized state of comment %s: %s", nodeID, gqlResult.Errors[0].Message)
+	}
+	if gqlResult.Data.Node == nil {
+		return false, fmt.Errorf("read minimized state of comment %s: %w", nodeID, forge.ErrNotFound)
+	}
+	return gqlResult.Data.Node.IsMinimized, nil
+}
+
 // validReactionContent lists the emoji reaction values accepted by the
 // GitHub reactions API.
 var validReactionContent = []string{"+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes"}

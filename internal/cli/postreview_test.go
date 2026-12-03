@@ -320,6 +320,62 @@ func TestPostReviewContent_SuccessSubmitsFormalReview(t *testing.T) {
 	assert.Equal(t, "abc123def456", fc.CreatedReviews[0].CommitSHA)
 }
 
+// Issue #9957: a new review folds the bot's earlier review comments as
+// outdated, request-changes included, and leaves every other comment
+// (another agent's result, another author's comment) visible.
+func TestPostReviewContent_MinimizesEarlierReviewComments(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "bot"
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {
+			{ID: 100, NodeID: "IC_100", Author: "bot", Body: reviewMarker + "\nPlease fix these issues"},
+			{ID: 101, NodeID: "IC_101", Author: "bot", Body: "<!-- fullsend:risk-assessment -->\n**Risk Assessment: low (1/5)**"},
+			{ID: 102, NodeID: "IC_102", Author: "human", Body: reviewMarker + "\ncopied marker"},
+			{ID: 103, NodeID: "IC_103", Author: "bot", Body: reviewNoticeMarker + "\nstale-head notice"},
+		},
+	}
+
+	err := postReviewContent(context.Background(), fc, "o", "r", 1,
+		ReviewResult{Body: "Looks good now", Action: "comment"},
+		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+	require.NoError(t, err)
+
+	require.Len(t, fc.MinimizedComments, 1)
+	assert.Equal(t, "IC_100", fc.MinimizedComments[0].NodeID)
+	assert.Equal(t, "OUTDATED", fc.MinimizedComments[0].Reason)
+	comments := fc.IssueComments["o/r/1"]
+	assert.Contains(t, comments[len(comments)-1].Body, "Looks good now")
+}
+
+// A failure or stale-head notice replaces no review: the earlier
+// request-changes review comment stays visible (#9957).
+func TestReviewNotices_KeepEarlierReviewVisible(t *testing.T) {
+	newClient := func() *forge.FakeClient {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "bot"
+		fc.IssueComments = map[string][]forge.IssueComment{
+			"o/r/1": {
+				{ID: 100, NodeID: "IC_100", Author: "bot", Body: reviewMarker + "\nPlease fix these issues"},
+				{ID: 101, NodeID: "IC_101", Author: "bot", Body: reviewNoticeMarker + "\nearlier notice"},
+			},
+		}
+		return fc
+	}
+	// Even a caller config that asks for folding is overridden.
+	cfg := sticky.Config{Marker: reviewMarker, MinimizeSuperseded: true}
+
+	fc := newClient()
+	require.NoError(t, postFailureNotice(context.Background(), fc, "o", "r", 1,
+		ReviewResult{Action: "failure", Reason: "tool-failure"}, cfg, ui.New(io.Discard)))
+	assert.Empty(t, fc.MinimizedComments)
+
+	fc = newClient()
+	err := postStaleHeadNotice(context.Background(), fc, "o", "r", 1, "old_sha", "new_sha", cfg, ui.New(io.Discard))
+	var she *staleHeadError
+	require.ErrorAs(t, err, &she)
+	assert.Empty(t, fc.MinimizedComments)
+}
+
 func TestPullRequestDiffHash_IsStableAndFailsOpenForIncompleteDiffs(t *testing.T) {
 	first := forge.NewFakeClient()
 	first.PRFileDiffs = map[string][]forge.PullRequestFileDiff{

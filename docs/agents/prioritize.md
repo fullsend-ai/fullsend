@@ -12,7 +12,7 @@ Scores a GitHub issue using the RICE framework (Reach, Impact, Confidence, Effor
 
 Triggered on a schedule (the prioritize scheduler polls the project board for unscored issues) or on-demand via `/fs-prioritize`.
 
-The prioritize agent fetches the issue and all its context, then evaluates it across the four RICE dimensions. It can invoke customer-research skills to gather additional signal about reach and impact. The output is a structured JSON result with per-dimension scores and written reasoning. The post-script always publishes the RICE reasoning comment; when a project number is supplied, it also updates the project board.
+The prioritize agent fetches the issue and all its context, then evaluates it across the four RICE dimensions. It can invoke customer-research skills to gather additional signal about reach and impact. The output is a structured JSON result with per-dimension scores and written reasoning. The post-script always publishes the RICE reasoning comment; when a project number is supplied, it also updates the project board. Every run posts a new reasoning comment. On GitHub, older results are folded as outdated: the bot's earlier reasoning comments on the issue are minimized as outdated, so only the newest stays expanded.
 
 ## How it helps
 

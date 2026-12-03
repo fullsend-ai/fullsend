@@ -316,6 +316,92 @@ func TestThenIssueCommentOtherThanLastContains(t *testing.T) {
 	require.ErrorContains(t, thenIssueCommentOtherThanLastContains(w, "x"), "listing comments on issue #7")
 }
 
+// minimizedForgeStateSCM adds scm.CommentMinimizedReader to
+// fakeForgeStateSCM: node IDs in minimized read as folded.
+type minimizedForgeStateSCM struct {
+	*fakeForgeStateSCM
+	minimized map[string]bool
+	readErr   error
+}
+
+func (f *minimizedForgeStateSCM) IsCommentMinimized(_ context.Context, nodeID string) (bool, error) {
+	if f.readErr != nil {
+		return false, f.readErr
+	}
+	return f.minimized[nodeID], nil
+}
+
+func minimizedWorld(comments []forge.IssueComment, minimized ...string) (*world.World, *minimizedForgeStateSCM) {
+	f := &minimizedForgeStateSCM{
+		fakeForgeStateSCM: &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{8: comments}},
+		minimized:         map[string]bool{},
+	}
+	for _, id := range minimized {
+		f.minimized[id] = true
+	}
+	w := forgeStateWorld(f.fakeForgeStateSCM)
+	w.SCM = f
+	return w, f
+}
+
+var reviewComments = []forge.IssueComment{
+	{ID: 1, NodeID: "IC_1", Body: "<!-- fullsend:review-agent -->\nFirst review"},
+	{ID: 2, NodeID: "IC_2", Body: "<!-- fullsend:risk-assessment -->\nRisk"},
+	{ID: 3, NodeID: "IC_3", Body: "<!-- fullsend:review-agent -->\nSecond review"},
+	{ID: 4, NodeID: "IC_4", Body: "<!-- fullsend:review-agent -->\nThird review"},
+}
+
+func TestThenTargetVisibleCommentCountContains(t *testing.T) {
+	t.Parallel()
+
+	w, f := minimizedWorld(reviewComments, "IC_1", "IC_3")
+	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"))
+	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:risk-assessment -->"))
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 3, "<!-- fullsend:review-agent -->"),
+		`pull request #8 has 1 visible comments containing "<!-- fullsend:review-agent -->", want 3 (3 matching comments checked)`)
+
+	f.readErr = errors.New("HTTP 403")
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"),
+		"reading minimized state of comment 1 on pull request #8")
+
+	f.readErr = nil
+	f.err = errors.New("HTTP 500")
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "x"), "listing comments on pull request #8")
+
+	plain := forgeStateWorld(&fakeForgeStateSCM{})
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(plain, targetPullRequest, 1, "x"),
+		"the SCM driver cannot read whether a comment is minimized")
+}
+
+func TestThenTargetEarlierCommentsMinimized(t *testing.T) {
+	t.Parallel()
+
+	marker := "<!-- fullsend:review-agent -->"
+	w, _ := minimizedWorld(reviewComments, "IC_1", "IC_3")
+	require.NoError(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker))
+
+	w, _ = minimizedWorld(reviewComments, "IC_1")
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker),
+		`comment 3 on pull request #8 containing "<!-- fullsend:review-agent -->" is not minimized`)
+
+	w, _ = minimizedWorld(reviewComments, "IC_1", "IC_3", "IC_4")
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker),
+		`the newest comment on pull request #8 containing "<!-- fullsend:review-agent -->" is minimized`)
+
+	w, _ = minimizedWorld(reviewComments)
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, "<!-- fullsend:risk-assessment -->"),
+		`pull request #8 has 1 comments containing "<!-- fullsend:risk-assessment -->", need at least 2`)
+
+	plain := forgeStateWorld(&fakeForgeStateSCM{})
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(plain, targetPullRequest, marker),
+		"the SCM driver cannot read whether a comment is minimized")
+
+	w, f := minimizedWorld(reviewComments)
+	f.readErr = errors.New("HTTP 403")
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker),
+		"reading minimized state of comment 1 on pull request #8")
+}
+
 func TestThenPullRequestBodyContains(t *testing.T) {
 	t.Parallel()
 

@@ -488,6 +488,18 @@ func TestMinimizeComment_NotSupported(t *testing.T) {
 	assert.Zero(t, hits, "no request is sent for an unsupported operation")
 }
 
+func TestIsCommentMinimized_NotSupported(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
+	defer srv.Close()
+	c, err := New(srv.URL, "t", srv.Client())
+	require.NoError(t, err)
+	minimized, err := c.IsCommentMinimized(context.Background(), "node")
+	assert.True(t, forge.IsNotSupported(err), "%v", err)
+	assert.False(t, minimized)
+	assert.Zero(t, hits, "no request is sent for an unsupported operation")
+}
+
 // stubServer answers every request with handler and returns a client for it.
 func stubServer(t *testing.T, handler http.HandlerFunc) *LiveClient {
 	t.Helper()

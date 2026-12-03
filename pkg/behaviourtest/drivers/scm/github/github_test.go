@@ -639,6 +639,23 @@ func TestGetPullRequestHeadSHA(t *testing.T) {
 	assert.Equal(t, "abc123", sha)
 }
 
+func TestIsCommentMinimized(t *testing.T) {
+	fc := forge.NewFakeClient()
+	require.NoError(t, fc.MinimizeComment(context.Background(), "IC_1", "OUTDATED"))
+	d := New(fc).(*Driver)
+
+	minimized, err := d.IsCommentMinimized(context.Background(), "IC_1")
+	require.NoError(t, err)
+	assert.True(t, minimized)
+	minimized, err = d.IsCommentMinimized(context.Background(), "IC_2")
+	require.NoError(t, err)
+	assert.False(t, minimized)
+
+	fc.Errors["IsCommentMinimized"] = errors.New("graphql failed")
+	_, err = d.IsCommentMinimized(context.Background(), "IC_1")
+	assert.ErrorContains(t, err, "graphql failed")
+}
+
 func TestGetPullRequestHeadSHA_Error(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.Errors["GetPullRequestHeadSHA"] = errors.New("head failed")

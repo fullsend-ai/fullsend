@@ -197,6 +197,14 @@ func (d *Driver) GetPullRequestHeadSHA(ctx context.Context, owner, repo string, 
 	return d.Client.GetPullRequestHeadSHA(ctx, owner, repo, number)
 }
 
+var _ scm.CommentMinimizedReader = (*Driver)(nil)
+
+// IsCommentMinimized reports whether the comment with the given node ID
+// is minimized.
+func (d *Driver) IsCommentMinimized(ctx context.Context, nodeID string) (bool, error) {
+	return d.Client.IsCommentMinimized(ctx, nodeID)
+}
+
 // ParseRepo splits "owner/repo" into owner and repo name.
 func ParseRepo(fullName string) (owner, repo string, err error) {
 	return scm.ParseRepo(fullName)

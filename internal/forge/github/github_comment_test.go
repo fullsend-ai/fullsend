@@ -456,6 +456,70 @@ func TestMinimizeComment_GraphQLError(t *testing.T) {
 	assert.Contains(t, err.Error(), "Could not resolve to a node")
 }
 
+func TestIsCommentMinimized(t *testing.T) {
+	for _, want := range []bool{true, false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "POST", r.Method)
+			assert.Equal(t, "/graphql", r.URL.Path)
+
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			assert.Contains(t, body["query"], "isMinimized")
+			vars := body["variables"].(map[string]any)
+			assert.Equal(t, "IC_kwDOTest", vars["id"])
+
+			json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"node": map[string]any{"isMinimized": want}},
+			})
+		}))
+
+		client := newTestClient(t, srv)
+		got, err := client.IsCommentMinimized(context.Background(), "IC_kwDOTest")
+		srv.Close()
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+}
+
+func TestIsCommentMinimized_NodeMissing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"node": nil}})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.IsCommentMinimized(context.Background(), "IC_kwDOTest")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, forge.ErrNotFound)
+}
+
+func TestIsCommentMinimized_GraphQLError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{{"message": "Something went wrong"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.IsCommentMinimized(context.Background(), "IC_kwDOTest")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read minimized state of comment IC_kwDOTest")
+	assert.Contains(t, err.Error(), "Something went wrong")
+}
+
+func TestIsCommentMinimized_HTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.IsCommentMinimized(context.Background(), "IC_kwDOTest")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read minimized state of comment IC_kwDOTest")
+}
+
 func TestMinimizeComment_InvalidReason(t *testing.T) {
 	client := New("test-token")
 	err := client.MinimizeComment(context.Background(), "IC_kwDOTest", "INVALID")
