@@ -224,13 +224,13 @@ func hasJiraSource(ec *config.EntityConfig) bool {
 // checkJiraPollScopeSupported rejects, before any write, an enabled Jira
 // discovery scope that install cannot provision or that the poller cannot
 // run. Install writes the default Jira credential secrets (FULLSEND_JIRA_*),
-// which belong to the connection translated from tracker.jira, named jira.
-// The jira-poll driver reuses those credentials only for that translated
-// connection (loadJiraPollSettings in internal/cli/poll.go): an explicit
-// connection, even one declared as connections.jira, has no separately
-// provisioned credential binding, so every scheduled poll would fail before
-// contacting Jira. Selected explicit sources must also be bound uniformly by
-// the enabled agents (config.EntityConfig.CheckUniformSourceBindings).
+// which belong to the default connection named jira, declared explicitly as
+// connections.jira or translated from tracker.jira. The jira-poll driver
+// uses those credentials only for that connection (loadJiraPollSettings in
+// internal/cli/poll.go), so discovery through any other Jira connection
+// would fail every scheduled poll before contacting Jira. Selected explicit
+// sources must also be bound uniformly by the enabled agents
+// (config.EntityConfig.CheckUniformSourceBindings).
 func checkJiraPollScopeSupported(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
 	if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
 		return err
@@ -240,10 +240,6 @@ func checkJiraPollScopeSupported(ec *config.EntityConfig, scope *config.JiraDisc
 		if c.Name != config.ConnectionKindJira {
 			return fmt.Errorf("entity source %q discovers through connection %q, but install provisions the Jira credentials (%s) only for the connection named %s; rename the connection to %s or disable discovery",
 				name, c.Name, forge.SecretJiraToken, config.ConnectionKindJira, config.ConnectionKindJira)
-		}
-		if c.Origin != config.EntryTranslated {
-			return fmt.Errorf("entity source %q uses explicit connection %q: the jira-poll driver has no separately provisioned credential binding for explicit Jira connections, so discovery supports only the connection translated from tracker.jira; configure tracker.jira or disable discovery",
-				name, c.Name)
 		}
 	}
 	return nil
@@ -304,7 +300,7 @@ func checkJiraAuthorizationEnvSupport(ctx context.Context, d convergeDiscovery, 
 		return fmt.Errorf("%s/%s: config.yaml reads %s with groups_from/accounts_from, and %s %q cannot be checked for support without an upstream GitHub client",
 			resolved.Owner, resolved.Repo, names, source, ref)
 	}
-	content, err := refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, reusableJiraPollWorkflowPath, ref)
+	content, err := refResolver.getFileAtRef(ctx, reusableJiraPollWorkflowPath, ref)
 	if err != nil && !forge.IsNotFound(err) {
 		return fmt.Errorf("%s/%s: checking %s %q for groups_from/accounts_from support: %w",
 			resolved.Owner, resolved.Repo, source, ref, err)

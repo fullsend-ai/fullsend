@@ -538,10 +538,9 @@ func TestEffectiveJiraPollState(t *testing.T) {
 		assert.False(t, st.enabled)
 	})
 
-	// An explicit connections.jira and its entity source enable discovery
-	// from the source's discovery setting, but the jira-poll driver supports
-	// only the connection translated from tracker.jira, so install rejects
-	// an enabled explicit scope before provisioning poll resources.
+	// An explicit connections.jira is the default Jira connection, which
+	// uses the default Jira credentials install provisions, so its entity
+	// source enables discovery from the source's discovery setting.
 	canonical := func(discovery string) string {
 		return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
 			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n" + discovery +
@@ -549,24 +548,22 @@ func TestEffectiveJiraPollState(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, discovery string
-		rejected        bool
+		enabled         bool
 	}{
-		{name: "explicit connection discovery enabled", discovery: "    discovery: true\n", rejected: true},
+		{name: "explicit connection discovery enabled", discovery: "    discovery: true\n", enabled: true},
 		// An entity source's discovery defaults to true.
-		{name: "explicit connection discovery omitted", discovery: "", rejected: true},
+		{name: "explicit connection discovery omitted", discovery: "", enabled: true},
 		{name: "explicit connection discovery disabled", discovery: "    discovery: false\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, err := effectiveJiraPollState(resolve(t, canonical(tc.discovery)), nil)
-			if tc.rejected {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), `explicit connection "jira"`)
-				assert.Contains(t, err.Error(), "no separately provisioned credential binding")
-				return
-			}
 			require.NoError(t, err)
-			assert.False(t, st.enabled)
+			assert.Equal(t, tc.enabled, st.enabled)
 			require.NotNil(t, st.scope)
+			if tc.enabled {
+				assert.Equal(t, "https://example.atlassian.net", st.scope.Connection.BaseURL)
+				assert.Equal(t, []string{"PROJ"}, st.scope.Projects)
+			}
 		})
 	}
 
