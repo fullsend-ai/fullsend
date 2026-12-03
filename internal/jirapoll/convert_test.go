@@ -28,9 +28,9 @@ func TestToNormalizedEvent_MatchesFixture(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"557058:abc123def456": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -116,9 +116,9 @@ func TestToNormalizedEvent_CommentWithSlashCommand(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -185,9 +185,9 @@ func TestToNormalizedEvent_CommentWithoutSlashCommand(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -224,9 +224,9 @@ func TestToNormalizedEvent_LabelAdded(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -271,7 +271,7 @@ func TestToNormalizedEvent_BotActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{},
+		rosters: testRosters("PROJ", map[string]string{}),
 	}
 
 	event := JiraEvent{
@@ -484,9 +484,9 @@ func TestToNormalizedEvent_IsEntityAuthor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -520,11 +520,11 @@ func TestToNormalizedEvent_IsEntityAssignee(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"reporter-r": "Developers",
 			"assignee-a": "Developers",
 			"other-b":    "Developers",
-		},
+		}),
 	}
 	comment := func(author string, assignee jira.User) JiraEvent {
 		return JiraEvent{
@@ -851,9 +851,9 @@ func TestToNormalizedEvent_JSONRoundTrip(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"557058:abc123def456": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -929,9 +929,9 @@ func TestResolveRole_ExternalActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"known-user": "Developers",
-		},
+		}),
 	}
 
 	// Actor not in membership map should resolve to "external".
@@ -957,7 +957,7 @@ func TestResolveRole_EmptyActorID(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{},
+		rosters: testRosters("PROJ", map[string]string{}),
 	}
 
 	// Event with no actor ID should resolve to "external".
@@ -978,18 +978,18 @@ func TestResolveRole_EmptyActorID(t *testing.T) {
 }
 
 func TestResolveRole_CrossProjectFailsClosed(t *testing.T) {
-	// roleMembership was loaded for PROJ1 only. An actor who is a Developer
+	// The roster was loaded for PROJ1 only. An actor who is a Developer
 	// there must not inherit that role on an issue from a different project
-	// matched by a multi-project --jql (see PR #5778 review).
+	// (see PR #5778 review).
 	p := &Poller{
 		opts: Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ1",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ1"},
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ1", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -1011,13 +1011,13 @@ func TestResolveRole_CrossProjectFailsClosed(t *testing.T) {
 func TestResolveRole_SameProjectSucceeds(t *testing.T) {
 	p := &Poller{
 		opts: Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ1",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ1"},
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ1", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -1042,9 +1042,9 @@ func TestResolveRole_AdminActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"admin-user": "Administrators",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -1060,5 +1060,121 @@ func TestResolveRole_AdminActor(t *testing.T) {
 	ne := p.toNormalizedEvent(event)
 	if ne.Actor.Role != "admin" {
 		t.Errorf("actor.role = %q, want %q", ne.Actor.Role, "admin")
+	}
+}
+
+// TestToNormalizedEvent_CommandBodyCarriedWhole pins the adapter half of the
+// Jira door's command fail-closed on the GitLab target (the dispatch door's
+// half is TestEncodeJiraEventPayload_OversizedCommandBodyFailsClosed in
+// internal/poll): a /fs-* command body past the schema's 4096-code-point
+// adapter cap is carried untruncated, so the GitLab-target dispatch door
+// measures the complete body and refuses it with ErrTransportBudget instead
+// of running an agent on a silently shortened instruction; every other body
+// keeps the cap. The GitHub target has no fail-closed budget door, so it
+// keeps the cap for command bodies too
+// (TestToNormalizedEvent_GitHubTargetCommandBodyCapped).
+func TestToNormalizedEvent_CommandBodyCarriedWhole(t *testing.T) {
+	p := &Poller{
+		opts: Options{
+			TargetRepo:  "acme/platform",
+			TargetForge: TargetForgeGitLab,
+			JiraBaseURL: "https://acme.atlassian.net",
+		},
+		rosters: testRosters("PROJ", map[string]string{
+			"dev-user": "Developers",
+		}),
+	}
+
+	commandBody := "/fs-triage review the acceptance criteria\n" +
+		strings.Repeat("plain ascii review notes, one line at a time\n", 300)
+	if got := len([]rune(commandBody)); got <= 4096 {
+		t.Fatalf("command body is %d runes, want more than the 4096-rune adapter cap", got)
+	}
+	ne := p.toNormalizedEvent(JiraEvent{
+		Type:        "comment_added",
+		IssueID:     "10042",
+		IssueKey:    "PROJ-123",
+		CommentBody: commandBody,
+		CommentAuthor: jira.User{
+			AccountID:   "dev-user",
+			AccountType: "atlassian",
+		},
+	})
+	if ne.Transition.Comment == nil {
+		t.Fatal("transition.comment is nil")
+	}
+	if ne.Transition.Comment.Command != "/fs-triage" {
+		t.Errorf("command = %q, want %q", ne.Transition.Comment.Command, "/fs-triage")
+	}
+	if ne.Transition.Comment.Body != commandBody {
+		t.Errorf("command body carried as %d runes, want the whole %d-rune body so the dispatch door can refuse it",
+			len([]rune(ne.Transition.Comment.Body)), len([]rune(commandBody)))
+	}
+
+	// Every other body keeps the schema's 4096-code-point adapter cap.
+	plainBody := strings.Repeat("x", 5000)
+	ne = p.toNormalizedEvent(JiraEvent{
+		Type:        "comment_added",
+		IssueID:     "10042",
+		IssueKey:    "PROJ-123",
+		CommentBody: plainBody,
+		CommentAuthor: jira.User{
+			AccountID:   "dev-user",
+			AccountType: "atlassian",
+		},
+	})
+	if ne.Transition.Comment == nil {
+		t.Fatal("transition.comment is nil for the non-command body")
+	}
+	if got, want := ne.Transition.Comment.Body, truncate(plainBody, 4096); got != want {
+		t.Errorf("non-command body carried as %d runes, want the %d-rune adapter cap", len([]rune(got)), len([]rune(want)))
+	}
+}
+
+// TestToNormalizedEvent_GitHubTargetCommandBodyCapped pins the GitHub
+// target's half of the command-body rule: the GitHub target has no
+// fail-closed chunk-budget door (its records travel whole through
+// dispatches.json into the reusable-poll-jira matrix output, and the
+// checkpoints advance before the shell dispatch step runs), so a /fs-*
+// command body past the schema's 4096-code-point adapter cap stays capped
+// there — the transported event remains inside the schema's machine-readable
+// comment.body maxLength and the matrix output stays bounded as before the
+// carried-whole rule existed.
+func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
+	p := &Poller{
+		opts: Options{
+			TargetRepo:  "acme/platform",
+			TargetForge: TargetForgeGitHub,
+			JiraBaseURL: "https://acme.atlassian.net",
+		},
+		rosters: testRosters("PROJ", map[string]string{
+			"dev-user": "Developers",
+		}),
+	}
+
+	commandBody := "/fs-triage review the acceptance criteria\n" +
+		strings.Repeat("plain ascii review notes, one line at a time\n", 300)
+	if got := len([]rune(commandBody)); got <= 4096 {
+		t.Fatalf("command body is %d runes, want more than the 4096-rune adapter cap", got)
+	}
+	ne := p.toNormalizedEvent(JiraEvent{
+		Type:        "comment_added",
+		IssueID:     "10042",
+		IssueKey:    "PROJ-123",
+		CommentBody: commandBody,
+		CommentAuthor: jira.User{
+			AccountID:   "dev-user",
+			AccountType: "atlassian",
+		},
+	})
+	if ne.Transition.Comment == nil {
+		t.Fatal("transition.comment is nil")
+	}
+	if ne.Transition.Comment.Command != "/fs-triage" {
+		t.Errorf("command = %q, want %q", ne.Transition.Comment.Command, "/fs-triage")
+	}
+	if got, want := ne.Transition.Comment.Body, truncate(commandBody, 4096); got != want {
+		t.Errorf("GitHub-target command body carried as %d runes, want the %d-rune adapter cap",
+			len([]rune(got)), len([]rune(want)))
 	}
 }

@@ -232,6 +232,50 @@ func TestValidationLoopIsOptional(t *testing.T) {
 	}
 }
 
+// TestCheckOutputIsCalledByAbsolutePath is the #9943 pin: codex and OpenCode
+// runs do not have /sandbox/workspace/bin on PATH, so the generated agent
+// must call fullsend-check-output by absolute path in both the instruction
+// and the Bash allowlist, on every runtime, and mention it not at all
+// without --validation-loop.
+func TestCheckOutputIsCalledByAbsolutePath(t *testing.T) {
+	const abs = "/sandbox/workspace/bin/fullsend-check-output"
+	for _, tc := range []struct {
+		name string
+		opts func() Options
+	}{
+		{"claude", func() Options { return testOptions("lint-docs", "triage") }},
+		{"codex", func() Options { return testCodexOptions("lint-docs", "triage") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts()
+			opts.ValidationLoop = true
+			files, err := Render(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			md := string(fileByPath(t, files, "agents/lint-docs.md").Data)
+			if !strings.Contains(md, "Bash(gh,jq,"+abs+")") {
+				t.Errorf("Bash allowlist must list %s:\n%s", abs, md)
+			}
+			if !strings.Contains(md, "run `"+abs+" \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`") {
+				t.Errorf("instruction must call %s by absolute path:\n%s", abs, md)
+			}
+			if n, m := strings.Count(md, "fullsend-check-output"), strings.Count(md, abs); n != m {
+				t.Errorf("found %d mentions of fullsend-check-output but only %d by absolute path:\n%s", n, m, md)
+			}
+
+			opts.ValidationLoop = false
+			files, err = Render(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if md := string(fileByPath(t, files, "agents/lint-docs.md").Data); strings.Contains(md, "fullsend-check-output") {
+				t.Errorf("fullsend-check-output must not appear without --validation-loop:\n%s", md)
+			}
+		})
+	}
+}
+
 // TestDescriptionIsMarshalledNotInterpolated: a description containing YAML
 // metacharacters must not break either document.
 func TestDescriptionIsMarshalledNotInterpolated(t *testing.T) {
@@ -581,8 +625,8 @@ func TestRoleImageReachesTheHarness(t *testing.T) {
 		// readonly_repo must survive into the emitted YAML, not only sit on
 		// the Role struct: a generated review harness that ships writable
 		// lets the reviewer modify the code it reviews.
-		if h.ReadonlyRepo != role.ReadonlyRepo || h.ReadonlyRepo != (name == "review") {
-			t.Errorf("role %q: readonly_repo = %v, want %v", name, h.ReadonlyRepo, name == "review")
+		if h.RepoReadonly() != role.ReadonlyRepo || h.RepoReadonly() != (name == "review") {
+			t.Errorf("role %q: readonly_repo = %v, want %v", name, h.RepoReadonly(), name == "review")
 		}
 		seen[role.Image] = true
 	}

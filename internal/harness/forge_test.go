@@ -468,6 +468,41 @@ func TestResolveForge_ValidPlatformNotConfigured(t *testing.T) {
 	assert.Contains(t, err.Error(), "not configured")
 }
 
+func TestResolveForge_ForgejoNotConfiguredHintsGitHubPin(t *testing.T) {
+	h := &Harness{
+		Agent: "agents/test.md",
+		Forge: map[string]*ForgeConfig{
+			"github": {PreScript: "scripts/gh.sh"},
+		},
+	}
+	err := h.ResolveForge("forgejo")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not configured")
+	assert.Contains(t, err.Error(), "--forge github")
+
+	// Without a github entry the pin would not help, so no hint is given.
+	h = &Harness{
+		Agent: "agents/test.md",
+		Forge: map[string]*ForgeConfig{
+			"gitlab": {PreScript: "scripts/gl.sh"},
+		},
+	}
+	err = h.ResolveForge("forgejo")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "--forge github")
+
+	// Other platforms get no pin hint.
+	h = &Harness{
+		Agent: "agents/test.md",
+		Forge: map[string]*ForgeConfig{
+			"github": {PreScript: "scripts/gh.sh"},
+		},
+	}
+	err = h.ResolveForge("gitlab")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "--forge github")
+}
+
 func TestResolveForge_ForgeConsumed(t *testing.T) {
 	h := &Harness{
 		Agent: "agents/test.md",
@@ -494,7 +529,20 @@ func TestValidate_ForgeUnrecognizedKey(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unrecognized key")
 	assert.Contains(t, err.Error(), "gihub")
-	assert.Contains(t, err.Error(), "valid: github, gitlab, jira")
+	assert.Contains(t, err.Error(), "valid: forgejo, github, gitlab, jira")
+}
+
+func TestValidForgePlatform_Forgejo(t *testing.T) {
+	assert.True(t, ValidForgePlatform("forgejo"))
+	h := &Harness{
+		Agent: "agents/test.md",
+		Role:  "test",
+		Forge: map[string]*ForgeConfig{
+			"forgejo": {PreScript: "scripts/forgejo.sh"},
+		},
+	}
+	require.NoError(t, h.ResolveForge("forgejo"))
+	assert.Equal(t, "scripts/forgejo.sh", h.PreScript)
 }
 
 func TestValidateForge_JiraBlock(t *testing.T) {
@@ -1729,6 +1777,71 @@ func TestBuildConfigMap_AllFields(t *testing.T) {
 	assert.Equal(t, []any{"fullsend-ai/fullsend", "fullsend-ai/agents"}, repos)
 	assert.NotContains(t, repos, "org/repo")
 	assert.NotContains(t, m, "create_issues")
+}
+
+// TestBuildConfigMap_AllowlistShapes pins the effective allowlist
+// BuildConfigMap exposes to overlay CEL (AISDLC-512): fullsend's default
+// prefixes are ensured on top of a non-empty layered list — including the
+// headline shape of a non-empty config.yaml list over a base layer's
+// allowed_remote_resources: [], where the raw accessor returns the overlay
+// entries alone — while an explicit [] stays deny-all and omits the key.
+func TestBuildConfigMap_AllowlistShapes(t *testing.T) {
+	t.Parallel()
+	const overlayPrefix = "https://overlay.example.com/"
+
+	shapes := []struct {
+		name        string
+		base        string // config.base.yaml contents; empty means the file is absent
+		overlay     string // config.yaml contents
+		wantPresent []string
+		wantOmitted bool
+	}{
+		{
+			name:    "non-empty list over base empty list",
+			base:    "allowed_remote_resources: []\n",
+			overlay: "allowed_remote_resources:\n  - " + overlayPrefix + "\n",
+			wantPresent: append([]string{overlayPrefix},
+				config.DefaultAllowedRemoteResources()...),
+		},
+		{
+			name:        "omitted list",
+			overlay:     "roles: [coder]\n",
+			wantPresent: config.DefaultAllowedRemoteResources(),
+		},
+		{
+			name:        "explicit empty list",
+			overlay:     "allowed_remote_resources: []\n",
+			wantOmitted: true,
+		},
+	}
+
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(
+				filepath.Join(dir, config.OverlayConfigFile), []byte(shape.overlay), 0o644))
+			if shape.base != "" {
+				require.NoError(t, os.WriteFile(
+					filepath.Join(dir, config.BaseConfigFile), []byte(shape.base), 0o644))
+			}
+			cfg, err := config.LoadConfig(dir, config.LoadOpts{MissingOK: true})
+			require.NoError(t, err)
+
+			m := BuildConfigMap(cfg)
+			require.NotNil(t, m)
+			if shape.wantOmitted {
+				assert.NotContains(t, m, "allowed_remote_resources",
+					"an explicit [] stays deny-all and must omit the key")
+				return
+			}
+			arr, ok := m["allowed_remote_resources"].([]any)
+			require.True(t, ok, "allowed_remote_resources must be exposed to overlay CEL")
+			for _, want := range shape.wantPresent {
+				assert.Contains(t, arr, want)
+			}
+		})
+	}
 }
 
 func TestBuildConfigMap_TrackerProviders(t *testing.T) {

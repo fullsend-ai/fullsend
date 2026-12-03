@@ -55,15 +55,62 @@ sole supported installation model
 - Event-source routing for status notifications: the notification destination for run-status comments and reactions is dynamically determined by event provenance — a Jira-triggered run posts status to Jira, a GitHub-triggered run posts to GitHub — rather than being hardwired to the code-output forge. Status notifications route through `tracker.Client`; reactions are an optional `tracker.Reactor` capability (Jira Cloud supports comment reactions but not issue reactions, so `Reactor` is not implemented for Jira currently) ([ADR 0093](ADRs/0093-tracker-routed-status-notifications.md)).
 - Installation model: the CLI installs per repository only (`fullsend github setup <owner/repo>`, `fullsend admin install <owner/repo>` (deprecated), `fullsend repos install`); per-org CLI installation was removed ([ADR 0044](ADRs/0044-deprecate-per-org-installation-mode.md)). The concrete layers of the ordered layer stack (vendor-binary, secrets, inference, and the per-org workflows layer) were removed along with per-org mode; `internal/layers` keeps only the `Layer` interface and shared helpers, and the CLI no longer orchestrates a layer stack ([ADR 0006](ADRs/0006-ordered-layer-model.md)).
 - Dispatch: each repository's `.github/workflows/fullsend.yaml` shim calls the upstream `reusable-dispatch.yml` via `workflow_call`; that workflow mints OIDC tokens exchanged at a central token mint (GCP Cloud Function or Cloudflare Worker) for scoped GitHub App installation tokens per agent role. App PEM secrets are stored in Secret Manager (GCF mint), Worker secrets (CF mint), or the local filesystem (standalone mint), not the config repo ([ADR 0008](ADRs/0008-workflow-dispatch-for-cross-repo-dispatch.md)).
-- Shim workflow security: `pull_request_target` prevents PR authors from modifying the shim workflow. No long-lived secrets flow through the shim — OIDC tokens are issued by the GitHub runtime and scoped to the workflow run ([ADR 0009](ADRs/0009-pull-request-target-in-shim-workflows.md)).
+- Shim workflow security: the shim's PR events run on `pull_request`, so the shim runs from the PR's own copy and forwards the repository's secrets. Its dispatch job therefore runs only for same-repo PRs (head repository id equals the base repository id), whose authors already have write access; Dependabot PRs get no automatic run, and someone authorized for `/fs-review` (triage access or higher, or an OWNERS approver or reviewer) comments it. `reusable-dispatch.yml` refuses fork and Dependabot PRs on `pull_request` again (a fork cannot edit the upstream copy; a vendored copy runs from the PR, so vendored installs rely on GitHub not sending secrets to fork PR runs), takes the base side for every checkout (base SHA, or the default branch where a checkout used the event default), runs no PR code, and still accepts `pull_request_target` from shims that have not upgraded, with a warning. The mint accepts only OIDC tokens whose `job_workflow_ref` names an allowed workflow host repository ([ADR 0164](ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md), superseding the `pull_request_target` shim of [ADR 0009](ADRs/0009-pull-request-target-in-shim-workflows.md)).
+- Fork PRs (GitHub): a fork PR's events run the managed `fullsend-fork-pr.yaml` workflow, which has no permissions and does nothing. Its completed run starts the shim through `workflow_run` from the default branch, with the repository's secrets. The fields of that run (head repository, branch, SHA, path, creation time) are only used to look the PR up through the API; the dispatch re-checks the PR's head repository id and head SHA, then authorizes the PR author (triage access or higher) for review or the closer (write access) for retro. The `ready-for-review` label does not start a fork PR review; for other fork PRs a maintainer comments `/fs-review`. It never reads the fork run's output or runs PR code.
 - Installer scaffold: per-repo installs deploy content from an embedded scaffold (`internal/scaffold/`), keeping deployable files as real files under version control rather than Go string constants. The per-org dispatch, repo-maintenance, and enrollment-reconciliation scaffolds were removed with the rest of per-org mode ([ADR 0044](ADRs/0044-deprecate-per-org-installation-mode.md)).
 - Reusable workflows: each repository's `fullsend.yaml` shim calls the upstream `reusable-dispatch.yml` (`fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml`), which runs every agent stage as an inline job; the only standalone stage workflow is `reusable-prioritize.yml`, called by the explicit prioritize thin caller. The per-org thin stage callers and `reusable-{code,fix,review,retro,triage}.yml` were removed with per-org mode (the per-org architecture described in the linked ADRs is historical and deprecated). Infrastructure patches ship once upstream and propagate to all repositories without re-install ([ADR 0031](ADRs/0031-reusable-workflows-for-action-installed-distribution.md)). **Vendoring** (`vendor: true` in `repos.yaml` for `repos install`, `--vendor` for `github setup`; [ADR 0047](ADRs/0047-vendored-installs-with-vendor-flag.md)) commits workflows and agent content at install time; layered installs (default) fetch upstream at runtime.
 - Event-driven stage dispatch: eliminate `workflow_dispatch` + `gh workflow run` fan-out from the (now removed per-org) `dispatch.yml` in favor of synchronous `workflow_call` so the dispatched run stays linked to the caller ([ADR 0041](ADRs/0041-synchronous-workflow-call-event-dispatch.md)).
 - Multi-repo management: a `fullsend repos` subcommand group with a declarative `repos.yaml` manifest for managing per-repo installations at scale — install, convergence (provision, sync, upgrade), status, and uninstall across repos and orgs ([ADR 0057](ADRs/0057-repos-management.md), [ADR 0074](ADRs/0074-repos-command-consolidation.md)).
-- Declarative managed repository configuration: every repository in `repos.yaml` has a canonical managed `.fullsend/config.yaml` (no `config` key is needed), resolved from `defaults.config`, then `github.config` or `gitlab.config`, then the repository entry's `config` (each accepts every per-repo field, including `runtime` and `allowed_remote_resources`), and `.fullsend/config.base.yaml` is managed too: it must match the declared `config_base` preset, or not exist when none resolves. An undeclared base stops the run before any write; a markerless overlay stops only that repository (reported as failed, nothing written to it) while the other repositories converge. Every managed write compares the current effective configuration with the proposed overlay over the proposed preset through the runtime accessor chain and rejects an implicit relaxation ([ADR 0122](ADRs/0122-declarative-repo-configuration.md)).
+- Declarative managed repository configuration: every repository in `repos.yaml` has a canonical managed `.fullsend/config.yaml` (no `config` key is needed), resolved from `defaults.config`, then `github.config` or `gitlab.config`, then the repository entry's `config` (each accepts every per-repo field, including `runtime` and `allowed_remote_resources`, except `trace_context`, which only a concrete repository entry accepts), and `.fullsend/config.base.yaml` is managed too: it must match the declared `config_base` preset, or not exist when none resolves. An undeclared base stops the run before any write; a markerless overlay stops only that repository (reported as failed, nothing written to it) while the other repositories converge. Every managed write compares the current effective configuration with the proposed overlay over the proposed preset through the runtime accessor chain and rejects an implicit relaxation ([ADR 0122](ADRs/0122-declarative-repo-configuration.md)).
 - Dispatch version-skew resolution: per-repo `reusable-dispatch.yml` inlines stage workflow jobs directly, eliminating `@v0` references to `reusable-{stage}.yml` ([ADR 0062](ADRs/0062-dispatch-version-skew.md)).
 - Ready-made configuration presets: `fullsend github setup --config <path-or-url>` commits the preset unchanged as `.fullsend/config.base.yaml` and writes any explicitly-passed persistent setup flags (`--runtime`, `--agents`, `--mint-url`, `--inference-*`) into `.fullsend/config.yaml`, overriding matching preset values; a stub overlay is written only when no persistent flags are passed. Setup warns when an explicit flag restates the inherited base or compiled default, because that overlay pin will not receive later lower-layer updates. `fullsend repos install` converges the same preset through `defaults.config_base` / per-repo `config_base` in `repos.yaml` (optional `sha256`, `none` to disable inheritance), replacing `.fullsend/config.base.yaml` wholesale without clobbering `.fullsend/config.yaml`; install separately converges `.fullsend/config.yaml` from the manifest for every manifest repository (ADR 0122). Shared-infrastructure presets will reduce per-adopter enrollment (target state): mint via `job_workflow_ref` trust per [ADR 0059](ADRs/0059-public-mint-mode-with-wildcard-allowlists.md); inference authorization model undecided ([ADR 0069](ADRs/0069-ready-made-configuration-presets.md); a preset can carry an inference gateway's `url` and `audience`, with per-repository enrollment enforced by the gateway, per [ADR 0137](ADRs/0137-inference-gateway-credential-route.md)); enrollment remains required until follow-on ADRs land.
-- GitLab event dispatch: hybrid native webhook fast-path (GitLab "use a webhook" pipeline trigger pinned to the protected default branch) plus the cron-poller as reconciliation backstop ([ADR 0125](ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md)); `fullsend repos install` provisions the fast-path (trigger token, webhook secret, and project webhook) once its readiness gates hold — dispatcher template and scripts on the default branch, protected default branch, and `no_one_allowed` — and defers it until then, while the cron-poller stays in place as the reconciliation backstop; the fast path has shipped, and the [normative event specification's GitLab adapter notes](normative/normalized-event/v1/README.md#gitlab-adapter-notes) record ship-gate status. Native `merge_request_event` dispatch stays removed ([#7322](https://github.com/fullsend-ai/fullsend/issues/7322)); protected CI/CD variables are unavailable on unprotected MR refs. No external webhook-bridge infrastructure. The bot PAT is Developer-level — the current poller credential per [ADR 0067](ADRs/0067-gitlab-cron-polling-event-dispatch.md) — and stored as a protected CI/CD variable; dispatch carries its fields via typed GitLab CI/CD pipeline inputs rather than user-defined pipeline variables, so the variable-restriction control (`ci_pipeline_variables_minimum_override_role=no_one_allowed`) needs no Owner-role credential ([ADR 0131](ADRs/0131-gitlab-dispatch-pipeline-inputs-no-owner-role.md), resolving #7769); runnable typed templates are not delivered until that restriction is already verified, even when automatic enforcement is requested. Managed schedules carry no pipeline variables; job rules select poll mode from the schedule description, and typed activation only reads managed schedules and fails while any still sets a pipeline variable (including an obsolete `FULLSEND_POLL_MODE` override, which must be removed manually). Install and converge refuse legacy variable-based wrappers (for example a `fullsend_ref` pinned before v0.46.0); see [Typed-input dispatch migration](guides/getting-started/configuring-gitlab.md#typed-input-dispatch-migration). Webhook and poller share occurrence-aware dispatch state ([ADR 0132](ADRs/0132-occurrence-aware-shared-poller-state.md)). Poller state lives on dedicated HMAC-signed branches. Per-repo only ([ADR 0067](ADRs/0067-gitlab-cron-polling-event-dispatch.md)).
+- GitLab event dispatch: hybrid native webhook fast-path (GitLab "use a webhook"
+  pipeline trigger pinned to the protected default branch) plus the cron-poller
+  as reconciliation backstop ([ADR
+  0125](ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md));
+  `fullsend repos install` provisions the fast-path (trigger token, webhook
+  secret, and project webhook) once its readiness gates hold — dispatcher
+  template and scripts on the default branch, protected default branch, and
+  `no_one_allowed` — and defers it until then, while the cron-poller stays in
+  place as the reconciliation backstop; the fast path has shipped, and the
+  [normative event specification's GitLab adapter
+  notes](normative/normalized-event/v1/README.md#gitlab-adapter-notes) record
+  ship-gate status. Native `merge_request_event` dispatch stays removed
+  ([#7322](https://github.com/fullsend-ai/fullsend/issues/7322)); protected
+  CI/CD variables are unavailable on unprotected MR refs. No external
+  webhook-bridge infrastructure. The bot PAT is Developer-level — the current
+  poller credential per [ADR
+  0067](ADRs/0067-gitlab-cron-polling-event-dispatch.md) — and stored as a
+  protected CI/CD variable; dispatch carries its fields via typed GitLab CI/CD
+  pipeline inputs rather than user-defined pipeline variables, so the
+  variable-restriction control
+  (`ci_pipeline_variables_minimum_override_role=no_one_allowed`) needs no
+  Owner-role credential ([ADR
+  0131](ADRs/0131-gitlab-dispatch-pipeline-inputs-no-owner-role.md), resolving
+  #7769); runnable typed templates are not delivered until that restriction is
+  already verified, even when automatic enforcement is requested.
+  `no_one_allowed` stays the default and the recommendation; adopters who cannot
+  apply it may give an explicit opt-in that fullsend saves, so install and
+  converge go ahead with a weaker setting and warn that anyone at the relaxed
+  role who can run a default-branch pipeline can read the Poller and role
+  credentials ([ADR
+  0175](ADRs/0175-allow-insecure-gitlab-pipeline-variable-restriction-opt-in.md),
+  amending ADR 0131). The opt-in is `allow_insecure_pipeline_variables` on a
+  concrete GitLab manifest entry, and it also lets the webhook fast path and
+  trigger account provision ([Opting in to a relaxed
+  setting](guides/getting-started/configuring-gitlab.md#opting-in-to-a-relaxed-setting)).
+  Managed schedules carry no
+  pipeline variables; job rules select poll mode from the schedule description,
+  and typed activation only reads managed schedules and fails while any still
+  sets a pipeline variable (including an obsolete `FULLSEND_POLL_MODE` override,
+  which must be removed manually). Install and converge refuse legacy
+  variable-based wrappers (for example a `fullsend_ref` pinned before v0.46.0);
+  see [Typed-input dispatch
+  migration](guides/getting-started/configuring-gitlab.md#typed-input-dispatch-migration).
+  Webhook and poller share occurrence-aware dispatch state ([ADR
+  0132](ADRs/0132-occurrence-aware-shared-poller-state.md)). Poller state lives
+  on dedicated HMAC-signed branches. Per-repo only ([ADR
+  0067](ADRs/0067-gitlab-cron-polling-event-dispatch.md)).
 
 **Open questions:**
 
@@ -145,8 +192,9 @@ repo baseline and overrides)
   published as generated, tag-pinned JSON Schemas enforced by an always-on
   golden test ([ADR 0146](ADRs/0146-sandbox-environment-contract-manifest.md);
   [contract](normative/sandbox-env/v1/README.md)).
-- Runner secrets on GitHub: the user-managed bundle is an interim native source
-  for custom host-side scripts until Vault-backed resolution is implemented.
+- Runner secrets on GitHub: the user-managed bundle is the native source
+  for custom host-side scripts; Vault-backed resolution under ADR 0155 is
+  implemented and can supply the bundle instead.
   Native remains the default when no Vault connection is selected, including
   workflows without GitHub OIDC/WIF. Fullsend-owned integrations keep their own
   named secrets, and the broader BYOA custom-secret question remains tracked in
@@ -164,16 +212,20 @@ repo baseline and overrides)
   refusal does not consult the credential deny-list that the `env.sandbox`
   gate also checks
   ([ADR 0145](ADRs/0145-keep-credential-deny-list-out-of-runner-secret-refusal.md)).
-- External source selection for user-managed runner secrets (target state; not
-  yet implemented): named connections under `connections` define service kinds
+- External source selection for user-managed runner secrets (implemented under
+  ADR 0155): named connections under `connections` define service kinds
   and settings, while `secrets` entries select a connection (native when
   omitted). A Vault connection has an address and JWT role/audience, defaulting
   to `fullsend-runner` and `https://fullsend.sh/vault`; secret paths are ordered
-  and templated from trusted repository context. Connection definitions and
-  secret entries, including source selection and path order, must come from
-  trusted configuration revisions; PR-head and event-provided config cannot
-  define or override these entries, including removing a trusted Vault
-  selection or omitting its `connection` to restore native. Fullsend validates
+  and templated from trusted repository context. Only trusted
+  configuration defines connections and secret sources: Fullsend's supported
+  workflows load `.fullsend` config from the PR base commit for pull request
+  and review events and from the default-branch event commit for issue and
+  comment events, the same trust boundary used by other sensitive config. The
+  CLI does not compare config against a Git revision or restrict resolution
+  client-side by event or workflow type; the Vault role's WIF bound claims and
+  policy authorize which workflow identities may authenticate. Fullsend
+  validates
   and encodes every path component and validates the completed relative KV API
   path before access. Vault access uses job OIDC/WIF. Native remains the
   default only when no Vault connection is selected;
@@ -248,6 +300,14 @@ repo baseline and overrides)
   paths; runtimes may inject ordered records as separate cacheable input blocks
   ([ADR 0141](ADRs/0141-deterministic-filtered-entity-context-staging.md),
   constrained by [ADR 0133](ADRs/0133-actor-attributed-data-security-boundary.md)).
+- Entity-context-snapshot v2 is the target model-facing field gate for every
+  normalized-entity provider/kind pair, including Jira issues and GitHub
+  Discussions. It uses normalized-entity names for shared identity, source,
+  actor, state, timestamp, and label fields, keys records by the canonical
+  entity ID, and reports a status for every applicable scope so an
+  uncollected source is never mistaken for a complete empty one
+  ([ADR 0170](ADRs/0170-align-entity-context-snapshot-with-normalized-entity.md);
+  contract: [`docs/normative/entity-context-snapshot/v2`](normative/entity-context-snapshot/v2/README.md)).
 - CEL-guarded overlays: an `overlays:` list of CEL-guarded config
   overlays generalizes the `forge:` block, letting harness authors
   condition scripts, skills, env vars, and other fields on any event
@@ -367,20 +427,27 @@ flowchart TB
   ([ADR 0158](ADRs/0158-overlays-may-grant-runtime-fetch-within-the-config-allowlist.md)).
   Decided, not yet implemented.
 - Plugins are runtime-scoped harness resources: a harness declares `plugins:` as one list of directories in its own repository (same trust and fetch path as skills), and each entry's format decides which runtime loads it — a `plugin.json` bundle is Claude Code's, a directory pi's `-e` loader resolves is uploaded and loaded after a tree-hash preflight computed from the host copy. Each runtime names and skips the entries in the other format, so the list survives a runtime switch. Because `--no-extensions` plus explicit `-e` closes the set of code that can register tools, no per-tool declaration is needed ([ADR 0094](ADRs/0094-pi-extensions-are-harness-resources.md)).
-- Decided, not yet implemented: extend the runner-owned native Codex child
-  policy to V2. Bootstrap requires the `Agent` tool,
-  harness security and a direct-route parent selecting V1 or V2 in the bundled
-  model catalog (absent means V1); other parents keep delegation off. The
-  runner binds child models and effort, registers roles and admits only
-  fresh-context spawns after checking runner-held digests. V2 configuration
-  removes direct messaging and model overrides, with hook denial as a
-  backstop; spawn and permitted control calls map to `Agent`. Every child of
-  a V2 parent inherits V2 tools, so depth one relies on hook enforcement and
-  its documented fail-open limits. V2 child results must pass the ADR 0100
-  PostToolUse chain before entering the parent's context; V2 delegation stays
-  experimental until this path is implemented and verified live. Aggregate
-  spawn/admission reconciliation remains after-the-fact detection: unused
-  admissions or missing/altered child session logs can hide unauthorized spawns
+- The runner-owned native Codex child policy covers collaboration V1 and V2.
+  Bootstrap requires the `Agent` tool, harness security and a direct-route
+  parent selecting V1 or V2 in the bundled model catalog (absent means V1);
+  other parents keep delegation off. The runner binds child models and effort,
+  registers roles and admits only fresh-context spawns after checking
+  runner-held digests. V2 configuration removes direct messaging, with hook
+  denial as a backstop, and hides model overrides from the spawn schema, which
+  only the hook enforces; spawn and permitted control calls map to `Agent`.
+  Codex gives a child of a V2 parent the V2 tools only when the child's own
+  model selects V2, so a V2 parent delegates only when no child model does; a
+  spawn the hook did not screen can still name a model or use a rewritten role
+  file, and for it depth one rests on the hook. A V2 child's final message
+  passes the ADR 0100 PostToolUse chain at `SubagentStop`, before Codex
+  delivers it; a block makes the child continue, told only to reply with a
+  fixed withheld notice, and nothing else passes for the rest of its turn.
+  That gate fails open when its hook process fails, an errored child's error
+  text is not screened, and a child that never replies with the notice runs,
+  and spends tokens, until the parent interrupts it or the run ends.
+  Aggregate spawn/admission reconciliation remains after-the-fact
+  detection: unused admissions or missing/altered child session logs can hide
+  unauthorized spawns
   ([ADR 0126](ADRs/0126-fullsend-owned-codex-subagents.md),
   [ADR 0159](ADRs/0159-codex-subagents-on-collaboration-v2.md),
   [#6970](https://github.com/fullsend-ai/fullsend/issues/6970)).
@@ -416,9 +483,20 @@ Identity is not the same as trust. An agent's identity lets it authenticate to e
 
 **Decided:**
 
+- Shared GitHub reads: optional ghproxy routing through the usual layered
+  configuration will let agents and processes reuse HTTP responses, backed
+  by a mint cache of tokens whose granted permissions are exclusively
+  read-only. Cache keys use the effective permission set within an exact host,
+  target organization, repository scope, and mint trust domain; equivalent
+  roles may share a token
+  after independent authorization, with the actual issuer recorded separately
+  from the requesting role. Write tokens stay unshared
+  ([ADR 0071](ADRs/0071-share-github-api-cache-with-read-only-mint-tokens.md)).
+  Decided, not yet implemented.
+
 - Credential delivery model: four tiers — (1) prefetch + post-process for agents with enumerable inputs (zero credential access), (2) OpenShell providers + L7 egress policies for static token auth (credentials never enter sandbox), (3) host-side REST server for operations providers cannot handle — long-running operations, sandbox capability gaps, credentials in request bodies, response transformation, and multi-step atomic operations (see [ADR 0046](ADRs/0046-host-side-api-server-design.md)), (4) host files + L7 policies for complex auth requiring in-sandbox credential files. L7 policies enforce both method + path and binary-level restrictions. Providers are preferred over REST servers when viable ([ADR 0017](ADRs/0017-credential-isolation-for-sandboxed-agents.md), extended by [ADR 0025](ADRs/0025-provider-credential-delivery-for-sandboxed-agents.md)). OpenAI inference on the pi runtime is the first tier-2 use: the runner exchanges the job's GitHub OIDC token for a short-lived OpenAI access token and hands it to a run-scoped OpenShell provider, so no OpenAI credential enters the sandbox ([ADR 0092](ADRs/0092-openai-wif-credential-delivery.md)); the codex runtime reuses that provider and follows its refreshes by re-reading a runner-seeded token file through codex's `auth.command`, since its process environment cannot carry a placeholder that survives a refresh ([ADR 0099](ADRs/0099-codex-agent-runtime.md)).
 - Inference gateway route: a committed `inference.gateway` block in `.fullsend/config.yaml` names an LLM gateway (`url` and `audience`) that trusts the forge's OIDC issuer directly. The route is runtime-neutral: the credential is re-seeded through a route-aware seeder (the OpenAI seeder generalised, with independent handoffs when a run uses both routes), and each runtime keeps the gateway URL runner-owned. pi, codex and Claude Code use it, and on each the `gateway/` model prefix opts a model in: pi through the pi-inference-gateway extension, codex through a runner-owned `fullsend-gateway` provider in its digest-guarded `config.toml`, on the Responses API only, and Claude Code through a runner-owned `ANTHROPIC_BASE_URL`, cleared and re-exported after `.env`, with its credential from an `apiKeyHelper` that re-reads the re-seeded token file. The runner seeds the job's OIDC token, fetched with the gateway's audience, into a run-scoped OpenShell provider as an endpoint-bound placeholder and re-seeds it before `exp`, scheduled from each token's own `exp` and `iat`. The gateway holds the upstream provider key, so the forge stores no reusable provider key. The route is selected per model by provider prefix, with no precedence order against WIF or the static key: `openai/` and other providers keep their routes, one run can mix them, and a gateway that fails never falls back. The runner owns the route only when a complete block applies; without one, the plugin-carried setup for local runs is unchanged. On pi the route is a separate `gateway` provider served by pi-inference-gateway, with a runner-rendered, digest-guarded model list taken from inline `models` or a validated `models_file` ([ADR 0137](ADRs/0137-inference-gateway-credential-route.md)). The block's `auth` field selects the credential: `oidc` (the default, as above) or `api-key`, a supported mode for gateways that cannot trust forge OIDC. In `api-key` mode the runner reads a gateway key from `FULLSEND_INFERENCE_GATEWAY_API_KEY` and puts it behind the same placeholder, egress profile and guards, with no re-seed loop. The block then applies on local runs too. There is no fallback between modes, and because the mode relies on a long-lived secret, setup and status warn about it ([ADR 0138](ADRs/0138-inference-gateway-api-key-credential-mode.md)). An opt-in setting on the block, `messages_auth_header: x-api-key`, sends the gateway credential as `x-api-key` instead of `Authorization: Bearer` for Messages-dialect models (pi `anthropic-messages` models and Claude Code), for gateways that read the key where Anthropic documents it for that API. It is valid only with `auth: api-key`; an `oidc` block that sets it is a config error. The default stays `authorization`, the other dialects and codex keep Bearer, and an `x-api-key` gateway must replace the caller's key with its own on the upstream hop ([ADR 0142](ADRs/0142-inference-gateway-x-api-key-header-for-messages-models.md); implementation in [#8370](https://github.com/fullsend-ai/fullsend/issues/8370)).
-- GitHub Packages for sandboxed installs: the job's Actions workflow token is preserved as `GH_WORKFLOW_TOKEN`, refused at every harness `${}` site and in child environments and read by provider credential expansion, and a repo-level provider binds it to `npm.pkg.github.com` (read-only, enforced) and the tarball CDN (which serves pre-signed URLs); forge identity stays the minted App token, which cannot read public packages owned by another org ([ADR 0114](ADRs/0114-github-packages-via-host-bound-workflow-token-provider.md)). On GitHub Actions the runner also reads the token itself to pull a private `ghcr.io` sandbox image before sandbox creation ([#9019](https://github.com/fullsend-ai/fullsend/issues/9019)).
+- GitHub Packages for sandboxed installs: the job's Actions workflow token is preserved as `GH_WORKFLOW_TOKEN`, refused at every harness `${}` site and in child environments and read by provider credential expansion, and a repo-level provider binds it to `npm.pkg.github.com` (read-only, enforced) and the tarball CDN (which serves pre-signed URLs); forge identity stays the minted App token, which cannot read public packages owned by another org ([ADR 0114](ADRs/0114-github-packages-via-host-bound-workflow-token-provider.md)). On GitHub Actions the runner also reads the token itself to pull a private `ghcr.io` sandbox image before sandbox creation ([#9019](https://github.com/fullsend-ai/fullsend/issues/9019)); on GitLab CI it pulls an image on the instance's container registry with the job's `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`, and `fullsend prepare` uses the same pull before parallel runs, and its preflight sandbox makes the gateway pull the image.
 - Host-side API server design: Credential delivery tier 3 servers follow a uniform process contract (`--port`, `--token`, `--bind-address`, `/healthz`, `/tools.json`, `SIGTERM`). Network access is controlled via composable provider profiles — atomic capability profiles composed per-harness. Per-run UUID bearer tokens are delivered through OpenShell provider placeholders. File transfer uses `openshell sandbox upload/download` ([ADR 0046](ADRs/0046-host-side-api-server-design.md)).
 - Per-role GitHub Apps with manifest-based creation. Each agent role gets its own app with scoped permissions. PEMs stored in Secret Manager as `fullsend-{role}-app-pem` — one secret per role, shared across orgs on a mint. `ROLE_APP_IDS` uses the same shared-per-role model (`coder` → app ID). Caller authorization is per-repo enrollment (`PER_REPO_WIF_REPOS`); org isolation is enforced via WIF conditions and installation verification ([ADR 0007](ADRs/0007-per-role-github-apps.md), [ADR 0033](ADRs/0033-per-repo-installation-mode.md)). Public multi-tenant mint (`PER_REPO_WIF_REPOS=*`) with workflow provenance limited to the shared host allowlist (upstream plus `WORKFLOW_HOST_REPOS`) is defined in [ADR 0059](ADRs/0059-public-mint-mode-with-wildcard-allowlists.md); upstream-only provenance limits which workflows can call the mint, complementing [ADR 0029](ADRs/0029-central-token-mint-secretless-fullsend.md) multi-tenant blast-radius concerns.
 - Cross-org mint authorization: workflows may request tokens for a different org via optional `target_org` when the target org installs the role App and sets `FULLSEND_FOREIGN_<role>_REPOS` ([ADR 0060](ADRs/0060-cross-org-mint-authorization-via-org-variables.md)). Repo-level `FULLSEND_FOREIGN_<role>_REPOS` variables enable per-repo foreign grants (scoped to the specific target repo) and intra-org cross-repo access for per-repo callers, with disjoint authorization boundaries from org-level grants — repo-level for repo-scoped requests, org-level for installation-wide requests ([ADR 0083](ADRs/0083-repo-level-foreign-allow-list.md)).
@@ -485,14 +563,27 @@ The existing design principle is that [the repo is the coordinator](problems/age
   input drivers to discover work from remote systems (Jira first), coordinates
   via source-native write-then-verify locks, and feeds the same dispatch pipeline
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
-  scope is per-repo mode only.
-- Jira poll candidate selection spends per-cycle slots only on candidates
-  whose Jira `updated` is newer than their per-repository checkpoint, picks
-  at random among them, and reads the per-cycle caps (N, default 5, and M,
-  default 50) from `tracker.jira.poll` within fixed bounds
-  ([ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
+  scope is per-repo mode only. In the target state the `jira-poll` driver no
+  longer uses those locks (see the next item).
+- Jira poll candidate selection (target state): one poller per repository
+  reads every issue that changed within the backfill window
+  (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
+  first unless the configured query sets its own order, skips issues whose
+  Jira `updated` is not newer than their
+  per-repository checkpoint, and dispatches up to
+  `tracker.jira.poll.max_dispatches_per_cycle` records per cycle (default 100,
+  at most 250) within a five-minute cycle limit, with no row limit on the
+  candidate pool, no random pick, and no per-issue lock
+  ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially
+  superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md) and
+  [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
+- On Jira, a person asks for an agent by label only (target state): typed
+  commands do not start agents there for now, and fullsend removes the label
+  when it starts the run or refuses the request. Triage still starts by
+  itself when a person opens or edits an issue
+  ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
-  Jira project once a repository opts in with a `jira` provider under
+  Jira project once a repository adds a `jira` provider under
   `authorization:`. With no `jira` entry, every Jira event resolves through the
   admin-only project role roster. The entry lists Jira groups and account IDs
   for the `write` and `triage` roles, which are authoritative for slash
@@ -502,6 +593,12 @@ The existing design principle is that [the repo is the coordinator](problems/age
   `labels: project_roles` (which, with no lists, resolves every event through
   the roster, as with no entry)
   ([ADR 0153](ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)).
+  Running the `jira-poll` driver with no `jira` entry is deprecated: the
+  poller warns at start, and a later release requires the entry, with the
+  two-line `labels: project_roles` entry as the migration
+  ([ADR 0157](ADRs/0157-require-jira-authorization-entry-for-jira-poll.md),
+  rollout in [#9005](https://github.com/fullsend-ai/fullsend/issues/9005)
+  and [#9006](https://github.com/fullsend-ai/fullsend/issues/9006)).
 - The Jira site URL is kept for links and cloud-ID discovery, and API calls
   go through the Atlassian API gateway for the site, whose host can be
   overridden. A token with the account's email is sent with Basic auth (bot
@@ -534,6 +631,42 @@ The existing design principle is that [the repo is the coordinator](problems/age
   or explicit receipts to decide whether work has already been handled
   ([ADR 0098](ADRs/0098-entity-first-harness-evaluation.md), partially
   superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md)).
+- Entity binding and CI integration (target state): harness `entity_kinds` maps
+  named slots to kinds, with source defaulting to work item and target to the
+  source kind. Repository `agents[].entities` maps those slots to lists of
+  scopes. Source defaults to `[native]`; omitted target copies the effective
+  source list, while additional slots require explicit bindings.
+  The configuration clone selects the native provider independently of the
+  runtime or CI platform. Its host and repository path supply defaults;
+  provider-default connections (`github`, `gitlab`, `forgejo`) can override the
+  instance, including GitHub.com to GitHub Enterprise. Reserved source names
+  default to those connections and can override queries and repository scopes.
+  The matching provider source and `native` resolve identically. Other provider names
+  require explicit external connections and scopes when bound. A source named
+  `native` is forbidden. Only source schedules work.
+  Harness `entity_filters` narrows each slot's source queries
+  by provider; primary selections combine for discovery and are checked before
+  full CEL admission. Other slot filters apply to explicit searches only.
+  GitHub source queries and harness filters share a bounded subset of native
+  UI metadata filters and Boolean combinations; unsupported syntax is rejected.
+  GitHub prefers GraphQL discovery with selective projections derived from
+  compiled CEL dependencies, progressively acquiring further decision and actor
+  evidence under ADR 0147.
+  The same resolved plan drives event
+  dispatch, broad polling, and bound-run checks, with CI providing trusted
+  invocation and execution rather than separate agent-routing decisions.
+  Installation verifies recurring discovery coverage for the effective plan
+  before resident eventless cycles can run. The target
+  [entity discovery contract](normative/entity-discovery/v1/) defines poll-pass
+  outcomes, coverage evidence, in-memory retry, and older-candidate backfill.
+  Target and additional slots make
+  typed scopes available to the run without implicit joins or broadcast writes.
+  Creation policy stays on connections independently of discovery; standalone
+  commands without context require explicit scope selection. Deprecated
+  `tracker` mappings translate in memory with warnings and preserved legacy
+  command defaults
+  ([ADR 0079](ADRs/0079-bind-entity-execution-through-named-sources.md),
+  [configuration contract](normative/entity-source-configuration/v1/)).
 - GitLab dispatch uses a native webhook fast-path for low-latency candidates and the cron-poller as the authoritative reconciliation backstop ([ADR 0125](ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md)). Native `merge_request_event` dispatch stays removed ([#7322](https://github.com/fullsend-ai/fullsend/issues/7322)). No external webhook bridge (see [ADR 0067](ADRs/0067-gitlab-cron-polling-event-dispatch.md) for the poller, credentials, and in-job gate).
 - Conversation participation: GitHub Discussions (and future chat systems) enter
   dispatch as resolved entities with `entity.kind: conversation`; when a
@@ -652,14 +785,39 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0151](ADRs/0151-harness-human-role-minimums.md),
   [Authorization Contract v2](normative/authorization/v2/)).
 
-- Entity-source discovery (target state): `fullsend poll` combines admissible
-  harness queries into one logical candidate search per source scope and routes
-  possible matches locally. A bound `run` rechecks source-query membership
-  before event-backed or eventless sandbox cycles
-  ([ADR 0149](ADRs/0149-coalesce-entity-source-discovery-queries.md)).
+- Entity-source discovery (target state): `fullsend poll` combines source
+  queries into one logical candidate search per source scope. Source membership
+  follows native provider semantics, with exact checks over already-fetched
+  data or batched provider checks; Jira accepts native JQL, GitHub accepts a
+  bounded subset of UI metadata filters and Boolean combinations, and GitLab
+  starts with open/closed/all state selections. A bound `run` rechecks current
+  membership before event-backed or eventless sandbox cycles. Provider-native
+  selection can reflect changes excluded from the actor-filtered CEL view; it
+  grants no authority and does not admit content to the model
+  ([ADR 0149](ADRs/0149-coalesce-entity-source-discovery-queries.md), partially
+  superseded by [ADR 0079](ADRs/0079-bind-entity-execution-through-named-sources.md)).
   Implementation and the normative query protocol are tracked in
   [#8418](https://github.com/fullsend-ai/fullsend/issues/8418) and
   [#8421](https://github.com/fullsend-ai/fullsend/issues/8421).
+
+- Decided, not yet implemented: a saga journal stores versioned JSON in the
+  control repository, initially on GitLab, independently of the source forge
+  and tracker. Workflow-supplied trusted host adapters claim work and reconcile
+  it on subsequent invocations. They retain separate dispatch, execution and
+  publication receipts for each target.
+  Conditional updates and ownership generations support cross-host recovery;
+  CI finalization provides only a best-effort checkpoint. Domain adapters
+  retain operation, completion and compensation semantics
+  ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+- Repository resolution for implementation epics: a two-phase resolution
+  skill (optional component-mapping hints, then LLM-verified resolution
+  against architecture context with cited evidence) resolves the set of
+  repositories a strategy touches; a decomposition pipeline assigns
+  each epic exactly one repository (one epic per planned PR). Results
+  are written to a
+  group-configured Jira URL field, which polling agents use as a
+  discovery signal
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
 
 **Open questions:**
 
@@ -669,24 +827,44 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0147](ADRs/0147-evaluate-entity-cel-over-selectively-acquired-data.md)
   for selective acquisition and its authorization rules, and
   [ADR 0149](ADRs/0149-coalesce-entity-source-discovery-queries.md)
-  for query combination and local routing. The normative discovery protocol,
-  including query syntax, adapter mappings, and discovery coverage evidence,
-  remains open.
+  for query combination and local routing. Named source bindings and provider
+  query configuration are decided in
+  [ADR 0079](ADRs/0079-bind-entity-execution-through-named-sources.md) and the
+  [Entity-source configuration v1 contract](normative/entity-source-configuration/v1/README.md).
+  Provider-adapter mappings, pagination and consistency proofs, and coverage
+  evidence needed to establish complete discovery remain open for the discovery
+  protocol.
 - Is GitHub's event system sufficient for forge-native duplicate protection, or
   do we need additional coordination beyond label/state conventions and agent
   idempotency? (Jira polling per ADR 0063 uses entity-property locks and runner
-  lock refresh; ADR 0098 does not resolve this question.)
+  lock refresh, which ADR 0085 removes for the `jira-poll` driver in favor of
+  one poller per repository; ADR 0165 chooses an operation journal for
+  recoverable effects, while adapter implementation and external-system
+  guarantees remain open.)
 - How does work assignment interact with the backlog/priority agent described in [agent-architecture.md](problems/agent-architecture.md)?
 - How should explicit cancellation, retry, and reassignment interact with the
   automatic event-coalescing policy in
   [ADR 0106](ADRs/0106-serialize-agent-runs-and-coalesce-subsequent-events.md)?
-- Does the coordinator need state (a queue, a lock, a claim system), or can it be stateless and event-driven?
+- Does the coordinator need state (a queue, a lock, a claim system), or can it
+  be stateless and event-driven? (ADR 0165 requires durable claims for workflows
+  that opt in. Adapter implementation and packaging remain open in
+  [#9253](https://github.com/fullsend-ai/fullsend/issues/9253) and the
+  tracker-first integration in
+  [#9260](https://github.com/fullsend-ai/fullsend/issues/9260).)
 - When should a conversation or thread be linked to a work item (e.g. Discussion
   → issue) so a conversation-native agent can hand off to `/fs-code` without
   violating entity-context separation ([ADR 0076](ADRs/0076-slash-command-entity-context-separation.md),
   [ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
 - How should concurrent agent runs that touch the same conversation thread be
   coordinated ([ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
+- Where do repository-resolution component mappings live long-term — with the
+  consumer, or in the architecture-context repository
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md))?
+- Is the Jira component signal or noise for repository resolution — does
+  maintaining a component mapping pay off, or should resolution run from the
+  description and architecture context alone? The group owner decides,
+  informed by the backtest's with-and-without-mapping comparison
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
 
 ## Policy Store
 
@@ -731,7 +909,7 @@ Observability is a cross-cutting concern that touches every other component. Eac
 
 **Decided:**
 
-- JSONL reasoning trace exposure: raw JSONL conversation transcripts are extracted from sandboxes and stored with owner-scoped access. Credential scanning acts as an invariant check on [ADR 0017](ADRs/0017-credential-isolation-for-sandboxed-agents.md)'s isolation model. Agents handling data from protected sources beyond the target repo can opt in to JSONL suppression via configuration ([ADR 0021](ADRs/0021-jsonl-reasoning-trace-exposure.md)). A repo-level `artifacts` setting in `config.yaml` replaces that per-agent opt-out and can leave out transcripts or the whole artifact, for every run or per run source ([ADR 0161](ADRs/0161-repo-config-limits-run-artifact-content.md)).
+- JSONL reasoning trace exposure: raw JSONL conversation transcripts are extracted from sandboxes and stored with owner-scoped access. Credential scanning acts as an invariant check on [ADR 0017](ADRs/0017-credential-isolation-for-sandboxed-agents.md)'s isolation model. Agents handling data from protected sources beyond the target repo can opt in to JSONL suppression via configuration ([ADR 0021](ADRs/0021-jsonl-reasoning-trace-exposure.md)). A repo-level `artifacts` setting in `config.yaml` replaces that per-agent opt-out and can leave out transcripts or the whole artifact, for every run or per run source ([ADR 0161](ADRs/0161-repo-config-limits-run-artifact-content.md)). A repo-level `progress` setting limits what the live job log shows in the same way, down to fullsend's own status lines ([ADR 0163](ADRs/0163-repo-config-limits-live-progress-log.md)).
 - Event-driven stage dispatch remains traceable end-to-end in the GitHub Actions UI by using synchronous `workflow_call` dispatch (see [ADR 0041](ADRs/0041-synchronous-workflow-call-event-dispatch.md)).
 - Scheduled entity-discovery runs are attributable to the verified fullsend
   invocation identity, target repository, effective policy, harness revision,
@@ -760,14 +938,14 @@ Observability is a cross-cutting concern that touches every other component. Eac
   BT-created issues and comment properties for issues created elsewhere.
 - Eval measurements: the concept of scoring traces ([fail-open](glossary.md#fail-open)). [OTEL primary facts](glossary.md#otel-primary-facts) stay on the run trace (`run-telemetry.jsonl`); [OTEL derived products](glossary.md#otel-derived-products) are the scores (`eval-measurements.jsonl`) ([ADR 0087](ADRs/0087-eval-measurements-online-trace-scoring.md)). See [Eval Measurements](guides/infrastructure/eval-measurements.md). When `OTEL_EXPORTER_OTLP_*` is set, scores also export as `gen_ai.evaluation.result` span events on the same TraceID (same OTLP path as agent traces; fail-open).
 
-- Tool-call span topology: every id-bearing tool call the runtime reports — Claude Code and pi; codex emits no call ids — becomes an `execute_tool` child span of its iteration's `agent` span, up to 1,024 per iteration. The spans carry semantic-convention metadata only, timed on the runner (pi spans start when `tool_execution_start` was read, others at receipt); tool content stays on the `agent` span's message record ([ADR 0108](ADRs/0108-tool-call-span-topology.md)).
+- Tool-call span topology: every id-bearing tool call the runtime reports — Claude Code and pi; codex emits no call ids — becomes an `execute_tool` child span of its iteration's `agent` span, up to 1,024 per iteration. The spans carry semantic-convention metadata only, timed on the runner (pi spans start when `tool_execution_start` was read, others at receipt); tool content stays on the `agent` span's message record ([ADR 0108](ADRs/0108-tool-call-span-topology.md)). Mixed-model iterations additionally emit one `usage <model>` child per `per_model_usage` entry so child-provider tokens and cost are not attributed to the parent ([ADR 0050](ADRs/0050-distributed-tracing-instrumentation.md) annotation, #7550).
 
 **Open questions:**
 
 - What signals matter most — cost, latency, token usage, action logs, decision traces, or something else?
 - ~~How do we balance detailed tracing (useful for debugging) with the volume of data agents will produce?~~ Decided in [ADR 0050](ADRs/0050-distributed-tracing-instrumentation.md): instrument all lifecycle steps comprehensively; volume is managed by backends not by suppressing data at the source.
 - ~~How do we score wild agent traces for trends without a second export stack?~~ Decided in [ADR 0087](ADRs/0087-eval-measurements-online-trace-scoring.md): eval measurements write local JSONL beside telemetry when at least one new score row is produced (including `label: skip`); portable remote export uses the same OTLP config as traces (`gen_ai.evaluation.result` events). The JSONL is absent (not empty) when telemetry/manifest is missing, no traces match, or every candidate is already in the ledger.
-- What is the retention and access model for agent logs? Who can see what? (JSONL trace access model decided in [ADR 0021](ADRs/0021-jsonl-reasoning-trace-exposure.md); repo-level limits on what a run artifact publishes, per run source, decided in [ADR 0161](ADRs/0161-repo-config-limits-run-artifact-content.md); retention policy and broader log access remain open.)
+- What is the retention and access model for agent logs? Who can see what? (JSONL trace access model decided in [ADR 0021](ADRs/0021-jsonl-reasoning-trace-exposure.md); repo-level limits on what a run artifact publishes, per run source, decided in [ADR 0161](ADRs/0161-repo-config-limits-run-artifact-content.md); repo-level limits on what the live job log shows, per run source, decided in [ADR 0163](ADRs/0163-repo-config-limits-live-progress-log.md); retention policy and broader log access remain open.)
 - How does observability interact with the security requirement that "every
   action is logged, attributable, and reviewable"? Scheduled entity-discovery
   attribution is decided in
@@ -792,7 +970,7 @@ the inheritance model: fullsend defaults, then repo baseline (`config.base.yaml`
 **Decided:**
 
 - Config-level agent registration: an `agents` list in the per-repo config declares agent harness sources as pinned URLs or local paths, replacing compiled-in agent discovery ([ADR 0058](ADRs/0058-agent-registration.md)).
-- Runtime resolution: `fullsend run <name>` resolves agents in two tiers: (1) entries from the config's `agents` list (highest priority), (2) runtime fallback to the `fullsend-ai/agents` repository for known first-party agents not in config. The agents-repo fallback is a transitional mechanism for the agent extraction; it will be removed once all users have migrated to config-driven registration (ADR 0058 Phase 5).
+- Runtime resolution: `fullsend run <name>` resolves agents in two tiers: (1) entries from the config's `agents` list (highest priority), (2) runtime fallback to the `fullsend-ai/agents` repository for known first-party agents not in config. The agents-repo fallback is a transitional mechanism for the agent extraction; it will be removed once all users have migrated to config-driven registration (ADR 0058 Phase 5). On a GitHub host other than github.com (`GITHUB_SERVER_URL`, with `GITHUB_API_URL` set to that instance's API), the fallback resolves the ref and reads the harness through that host's API, recording it under `https://<host>/fullsend-ai/agents/raw/<sha>/…`, which must be covered by `allowed_remote_resources`; that host is also added to the run's fetch policy, which otherwise admits only `github.com` and `raw.githubusercontent.com`. The relative companion files that harness references (agent, policy, scripts) are read the same way, pinned to the same commit and subject to the same allowlist. Directory resources (a relative skill or plugin directory, or the helper files next to a script) are read the same way: the directory is listed and its files are read through that host's API at the same commit, with the same token and allowlist check, instead of by git sparse checkout from `raw.githubusercontent.com`, and are bounded by the same file-count and size limits. The offline cache lookup does not yet resolve on such a host: it still uses the `raw.githubusercontent.com` prefix. When a Forgejo agent source is configured (`FULLSEND_FORGEJO_URL`, `FULLSEND_FORGEJO_AGENTS_REPO`, `FULLSEND_FORGEJO_AGENTS_REF`), it replaces the GitHub fallback: definitions are read from that Forgejo instance, pinned to a full commit SHA, and recorded under Forgejo raw URLs that `allowed_remote_resources` must cover. A failure to resolve or read from the Forgejo source is an error; there is no fallback to GitHub (see [`fullsend run`](cli/run.md)).
 - Config lookup: config entries are looked up directly via `findConfigAgentEntry`; the agents-repo fallback operates independently when the agent is not found in config. Builds on [ADR 0045](ADRs/0045-forge-portable-harness-schema.md) harness identity model.
 - CLI management: `fullsend agent add|list|set|update|remove` manages config entries and auto-pins URLs to a commit SHA with an integrity hash.
 - Agent generation: `fullsend agent new <name>` writes a complete custom agent — harness, agent definition, result schema, post-script, and the base policy a per-repo install does not vendor; its built-in providers are bare names whose definitions and profiles come from the `fullsend` binary — validates it with the loader dispatch uses, and registers it through the `agent add` path above. A `trigger:` is mandatory, because a trigger-less harness registers and validates and is then silently never dispatched; `--role` is a closed table of the roles the hosted mint serves, so an unservable role fails locally rather than as a `403` at first dispatch ([ADR 0102](ADRs/0102-generate-custom-agents-from-the-cli.md)).
@@ -845,7 +1023,7 @@ ADR 0002: [Building block 7](ADRs/0002-initial-fullsend-design.md#7-test-artifac
 
 ### 8. code agent runtime
 
-Implements changes, runs local/CI-equivalent tests, handles check failures, and opens or updates a PR. Review dispatch is triggered automatically by `pull_request_target` events.
+Implements changes, runs local/CI-equivalent tests, handles check failures, and opens or updates a PR. Review dispatch is triggered automatically by `pull_request` events on same-repo PRs ([ADR 0164](ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md)).
 ADR 0002: [Building block 8](ADRs/0002-initial-fullsend-design.md#8-implementation-agent-runtime).
 
 ### 9. PR sandbox / CI mirror
@@ -888,7 +1066,7 @@ ADR 0002: [Building block 13](ADRs/0002-initial-fullsend-design.md#13-observabil
 
 Retrospective analyst — examines completed or in-progress agent workflows,
 identifies improvement opportunities, and files proposals as GitHub issues.
-Runs automatically on PR close (merged or rejected) when the event actor has
+Runs automatically on same-repo PR close (merged or rejected) when the event actor has
 write access, including for merge-queue events. GitLab MR close and merge use
 the same threshold, expressed as Developer access. Users with write access can
 also start it with `/fs-retro`; a custom retro harness role cannot lower this
@@ -1209,9 +1387,10 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ║ │                                                           │ ║
                  ║ │ Extracts from destroyed sandbox:                          │ ║
                  ║ │   /sandbox/workspace/output/, JSONL transcripts,          │ ║
-                 ║ │   SafeDownload repo (sanitize symlinks, strip hooks)      │ ║
-                 ║ │   replacement refs, grafts, commit graphs removed         │ ║
-                 ║ │   root shallow state restored from pre-upload snapshot    │ ║
+                 ║ │   SafeDownload repo: sanitized, host settings restored    │ ║
+                 ║ │   hooks, symlinks and ancestry overrides removed          │ ║
+                 ║ │   downloaded Git config rebuilt from declared format      │ ║
+                 ║ │   shallow state restored from pre-upload snapshot         │ ║
                  ║ │ Post-agent secret scan (redact from extracted output).    │ ║
                  ║ │                                                           │ ║
                  ║ │ Post-script (scripts/post-code.sh, with PUSH_TOKEN):      │ ║

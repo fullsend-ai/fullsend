@@ -34,6 +34,31 @@ const PerRepoGuardVar = "FULLSEND_PER_REPO_INSTALL"
 // silently diverge.
 const ChangesRequestedMarker = "<!-- fullsend:changes-requested -->"
 
+// Log-note markers the forge clients embed in the text returned by
+// GetWorkflowRunLogs (the behaviour-test ci.Driver exposes the same
+// call as GetRunLogs), in band and without an error, when a single job's log (or
+// the whole aggregate) could not be fetched in full. The GitHub and
+// GitLab clients write these prefixes and pkg/behaviourtest/steps
+// matches them (partialLogNotes) to tell a fetch failure or size cap
+// from a complete snapshot, so the markers live in this package — the
+// one both the writers and the reader import — to keep them from
+// drifting apart: a renamed marker is a compile error, not a silent
+// misdiagnosis of a run's logs.
+const (
+	// GitHub job-log notes.
+	LogNoteFailedToFetchLogs = "[failed to fetch logs:" // a job's logs could not be fetched
+	LogNoteLogsUnavailable   = "[logs unavailable:"     // the log endpoint answered non-200
+	LogNoteFailedToReadLogs  = "[failed to read logs:"  // the fetched body could not be read
+	LogNoteJobListTruncated  = "[job list truncated:"   // only one page of jobs was read
+	LogNoteLogTruncated      = "[log truncated:"        // a job log was cut at the byte cap
+
+	// GitLab trace notes.
+	LogNoteErrorFetchingTrace  = "error fetching trace:" // a job's trace could not be fetched
+	LogNoteErrorReadingTrace   = "error reading trace:"  // the fetched trace could not be read
+	LogNoteAggregateTraceLimit = "aggregate trace limit" // the aggregate byte cap was reached
+	LogNoteTraceTruncated      = "trace truncated at"    // a trace was cut at the remaining budget
+)
+
 // Repo management variable and secret names.
 //
 // These constants cover every FULLSEND_* name used by repos install,
@@ -150,6 +175,18 @@ const (
 	// never stored unmasked.
 	SecretJiraClientID     = "FULLSEND_JIRA_CLIENT_ID"
 	SecretJiraClientSecret = "FULLSEND_JIRA_CLIENT_SECRET"
+
+	// SecretTraceSigningKey is the trace-context signing key (ADR 0154).
+	// config.TraceSigningKeySecret is the same literal.
+	SecretTraceSigningKey = "FULLSEND_TRACE_SIGNING_KEY"
+	// VarTraceSigningKeyID is the repository variable in which repos install
+	// records which key SecretTraceSigningKey holds, because a secret cannot
+	// be read back: the key ID (tracecontext.FormatKeyID) of the seed install
+	// last confirmed writing (ADR 0154). Install deletes it before a seed
+	// write and sets it after, so it never names a key whose seed the secret
+	// no longer holds, apart from overlapping installs. It holds no key
+	// material. Install writes it on GitHub only.
+	VarTraceSigningKeyID = "FULLSEND_TRACE_SIGNING_KEY_ID"
 
 	// Legacy uninstall-only variables — GitLab.
 	VarLegacyBotTokenSecret = "FULLSEND_BOT_TOKEN_SECRET"
@@ -395,6 +432,16 @@ func IsTreeTruncated(err error) bool {
 	return errors.Is(err, ErrTreeTruncated)
 }
 
+// ErrDiffListingTruncated indicates that a forge returned a safety-capped
+// file-diff listing. Callers that need a complete diff must fail open, while
+// callers that only need the available hunks may still use the returned
+// entries.
+var ErrDiffListingTruncated = errors.New("pull request file diff listing truncated")
+
+// ErrPaginationLimit indicates that a listing reached its safety page cap
+// before the complete result could be retrieved.
+var ErrPaginationLimit = errors.New("pagination limit reached")
+
 // ErrNoChanges indicates that a change proposal could not be created
 // because there are no differences between the head and base branches.
 var ErrNoChanges = errors.New("no changes between branches")
@@ -563,8 +610,12 @@ type PullRequestInfo struct {
 	HeadRef  string
 	BaseRef  string
 	HeadSHA  string
-	AuthorID string
-	IsFork   bool
+	BaseSHA  string
+	// ChangedFiles is the forge-reported total used to prove that a paginated
+	// file-diff listing is complete. Zero means the forge did not report it.
+	ChangedFiles int
+	AuthorID     string
+	IsFork       bool
 }
 
 // WorkflowRun represents a CI/CD workflow execution.
@@ -577,6 +628,10 @@ type WorkflowRun struct {
 	Conclusion string // "success", "failure", "cancelled", etc.
 	HTMLURL    string
 	CreatedAt  string
+	// Path is the run's workflow file, e.g. ".github/workflows/fullsend.yaml".
+	// Only populated by ListRecentWorkflowRuns, which lists runs of every
+	// workflow; other run reads leave it empty.
+	Path string
 }
 
 // WorkflowJob represents a job within a workflow run.
@@ -619,6 +674,9 @@ type Annotation struct {
 
 // Issue represents a forge issue.
 type Issue struct {
+	// IsPullRequest identifies pull requests returned by GitHub's issues
+	// endpoint. Populated by GetIssue; issue lifecycle operations must reject them.
+	IsPullRequest bool
 	// Number is the display number: GitHub's per-repo issue number or
 	// GitLab's per-project IID. It is not a stable identity.
 	Number int
@@ -641,6 +699,9 @@ type Issue struct {
 	// or "duplicate" for a closed issue, "reopened" or empty otherwise.
 	// GitLab does not report one. Only populated by GetIssue.
 	StateReason string
+	// CreatedAt is the issue's creation time as the forge reports it
+	// (RFC 3339). Only populated by GitHub's GetIssue.
+	CreatedAt string
 }
 
 // PullRequestAuthorizationContext carries PR fields used by the e2e CI
@@ -667,12 +728,18 @@ type GitHubCollaboratorPermissionDetail struct {
 
 // IssueComment represents a comment on an issue.
 type IssueComment struct {
-	ID        int
-	NodeID    string
-	HTMLURL   string
-	Body      string
-	Author    string
-	CreatedAt string
+	ID      int
+	NodeID  string
+	HTMLURL string
+	Body    string
+	Author  string
+	// AppClientID is populated when the forge identifies the GitHub App that
+	// authored the comment. It is empty for other forges or ordinary users.
+	AppClientID string
+	CreatedAt   string
+	// IssueNumber is the issue or pull request number the comment belongs to.
+	// GitHub populates this from the comment's issue_url field.
+	IssueNumber int
 }
 
 // Reaction represents an emoji reaction on an issue, pull request,
@@ -691,6 +758,9 @@ type PullRequestReview struct {
 	State       string // "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"
 	Body        string
 	SubmittedAt string
+	// CommitID is the commit the review was submitted against, when the forge
+	// reports it.
+	CommitID string
 }
 
 // ReviewComment represents an inline comment on a specific line of a
@@ -787,9 +857,22 @@ type ReviewThreadPage struct {
 
 // PullRequestFileDiff represents a file changed in a pull request along
 // with its unified diff patch. The patch may be empty for binary files,
-// rename-only changes, or when GitHub truncates large diffs.
+// rename-only changes, or when the forge cannot represent the full diff.
+// PreviousPath is populated only for renames. Status is normalized across
+// forges to added, removed, renamed, or modified.
 type PullRequestFileDiff struct {
-	Path  string
+	Path string
+	// PreviousPath is set only when the file was renamed.
+	PreviousPath string
+	// Status is normalized across forges to added, removed, renamed, or modified.
+	Status string
+	// OldMode and NewMode are the Git tree modes for the old and new paths.
+	// ModesVerified is false when the forge could not provide mode metadata;
+	// hash consumers must fail open in that case.
+	OldMode       string
+	NewMode       string
+	ModesVerified bool
+	// Patch is the unified diff, when the forge can represent it.
 	Patch string
 }
 
@@ -1316,6 +1399,10 @@ type Client interface {
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)
+	// ListIssueComments returns all comments, or an error wrapping
+	// ErrPaginationLimit if the implementation reaches its pagination safety
+	// cap before the listing is complete. Callers that require a complete
+	// listing must fail open on that error.
 	ListIssueComments(ctx context.Context, owner, repo string, number int) ([]IssueComment, error)
 	CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*IssueComment, error)
 	// GetIssueComment fetches a single comment by ID. Returns ErrNotFound if
@@ -1384,6 +1471,10 @@ type Client interface {
 	// ListPullRequestFileDiffs returns the files changed by a pull request
 	// along with their unified diff patches. Use this when you need to
 	// determine which lines are within diff hunks (e.g. for inline comments).
+	// When a forge reaches its safety cap, it returns the entries collected so
+	// far together with forge.ErrDiffListingTruncated; callers that require a
+	// complete listing must fail open, while callers that can use partial hunks
+	// may continue with the returned entries.
 	ListPullRequestFileDiffs(ctx context.Context, owner, repo string, number int) ([]PullRequestFileDiff, error)
 
 	// Pull request review operations.
@@ -1391,6 +1482,10 @@ type Client interface {
 	// GitHub rejects the request if the commit is not the PR's current HEAD.
 	// comments, when non-nil, attaches inline diff comments to the review.
 	CreatePullRequestReview(ctx context.Context, owner, repo string, number int, event, body, commitSHA string, comments []ReviewComment) error
+	// ListPullRequestReviews returns all reviews, or an error wrapping
+	// ErrPaginationLimit if the implementation reaches its pagination safety
+	// cap before the listing is complete. Callers that require a complete
+	// listing must fail open on that error.
 	ListPullRequestReviews(ctx context.Context, owner, repo string, number int) ([]PullRequestReview, error)
 	// ListPullRequestReviewThreads returns review threads, including their
 	// resolution state and comments. It returns ErrNotSupported when the forge
@@ -1430,8 +1525,8 @@ type Client interface {
 	ListRepositoryArtifacts(ctx context.Context, owner, repo string, perPage int) ([]RepositoryArtifact, error)
 
 	// GetWorkflowRunLogs downloads the logs for a workflow run as plain text.
-	// On GitHub, this fetches the log of each job in the run that was not
-	// skipped.
+	// It fetches the log of each job in the run that was not skipped; a
+	// skipped job never ran and has no log to fetch.
 	GetWorkflowRunLogs(ctx context.Context, owner, repo string, runID int) (string, error)
 
 	// GetWorkflowRunAnnotations returns annotations (::notice::, ::warning::,
@@ -1792,6 +1887,26 @@ type OrgMembership struct {
 	Role  string // "admin" or "member"
 }
 
+// CommentActor is a comment's current-revision actor and the issue or pull
+// request it is on (#9602). ActorType is the actor's type (Bot, User, …)
+// and ActorLogin its login as the forge spells it (a GitHub Bot without
+// the REST "[bot]" suffix); both are empty for a deleted account.
+type CommentActor struct {
+	OnPullRequest bool
+	EntityNodeID  string
+	ActorType     string
+	ActorLogin    string
+}
+
+// IssueOrPullRequestNode is the GraphQL type ("Issue" or "PullRequest") and
+// node ID of an issue or pull request: the value type the fake records for
+// GetIssueOrPullRequestNodeID lookups. The interface method itself returns the
+// typename and node ID as strings.
+type IssueOrPullRequestNode struct {
+	Typename string
+	NodeID   string
+}
+
 // GitHubExtensions provides GitHub-specific operations that are not
 // part of the cross-forge Client interface. Callers should type-assert
 // to this interface when they need GitHub App installation features.
@@ -1800,6 +1915,28 @@ type GitHubExtensions interface {
 	ListOrgInstallations(ctx context.Context, org string) ([]Installation, error)
 	// GetAppClientID returns the OAuth client ID for the named GitHub App.
 	GetAppClientID(ctx context.Context, slug string) (string, error)
+
+	// GetIssueOrPullRequestNodeID returns the GraphQL type ("Issue" or
+	// "PullRequest") and node ID of issue or pull request number in
+	// owner/repo. The node ID is in GitHub's new global-ID format, which
+	// GitHub documents for github.com — on GitHub Enterprise Server the
+	// ID format follows the server — so on github.com long-lived issues
+	// and pull requests report the same ID from this
+	// lookup as newly created ones. REST honours the header too (observed
+	// on github.com, not documented), so a REST producer can request the
+	// new format by sending it; without the header a REST response on an
+	// older object still returns the legacy format, and webhook payloads,
+	// which cannot carry a request header, are fixed to whatever format
+	// GitHub sends. Which canonical format every producer can emit is not
+	// settled (see the normalized-entity spec,
+	// docs/normative/normalized-entity/v1/README.md).
+	// Returns forge.ErrNotFound when no such issue or pull request exists.
+	GetIssueOrPullRequestNodeID(ctx context.Context, owner, repo string, number int) (typename, nodeID string, err error)
+
+	// GetCommentActor reads a comment's current-revision actor and the
+	// issue or pull request it is on, failing closed when the actor cannot
+	// be attributed. Returns forge.ErrNotFound when no such comment exists.
+	GetCommentActor(ctx context.Context, commentID string) (CommentActor, error)
 
 	// GetCollaboratorPermission returns the effective GitHub base role
 	// (admin, maintain, write, triage, read or none) for username on
