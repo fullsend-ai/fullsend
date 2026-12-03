@@ -10,10 +10,10 @@
 # cannot leak to same-named paths at other depths.
 /experiments
 
-# Files reserved for maintainers. These set out the roles and the code
-# owners, so a writer's approval does not count on them (LADDER.md,
-# "Files reserved for maintainers"). They come after the wildcard
-# because the last matching entry wins.
+# Files reserved for maintainers. These set out the roles, the code
+# owners and the architecture decisions, so a writer's approval does not
+# count on them (LADDER.md, "Files reserved for maintainers"). They come
+# after the wildcard because the last matching entry wins.
 # .gitmodules maps submodule fetch URLs, so URL swaps must keep
 # @fullsend-ai/maintainers review (#6082).
 #
@@ -29,3 +29,4 @@
 /LADDER.md @fullsend-ai/maintainers
 /MAINTAINERS.md @fullsend-ai/maintainers
 /.gitmodules @fullsend-ai/maintainers
+/docs/ADRs/ @fullsend-ai/maintainers

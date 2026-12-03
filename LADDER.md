@@ -310,17 +310,22 @@ request issue or the removal issue, so the maintainer who commented
 
 ### Files reserved for maintainers
 
-A writer's approval allows a merge on every file except a short list
-of files that set out the roles and the code owners. These need a
-maintainer's approval:
+A writer's approval allows a merge on every file except a short list:
+the files that set out the roles and the code owners, and the
+architecture decision records. These need a maintainer's approval:
 
 - In this repository: `CODEOWNERS` (in each location GitHub reads it
   from), the test that guards these entries
   (`internal/owners/codeowners_repo_test.go`), `LADDER.md`,
-  `MAINTAINERS.md`, and `.gitmodules` (which sets where submodules are
-  fetched from)
+  `MAINTAINERS.md`, `.gitmodules` (which sets where submodules are
+  fetched from), and every file under `docs/ADRs/`
 - In [fullsend-ai/org](https://github.com/fullsend-ai/org): every file.
   There, an admin's approval also allows a merge.
+
+An ADR needs approval from two maintainers, as
+[Working with ADRs](CONTRIBUTING.md#working-with-adrs) says. GitHub
+requires one of them. The second is a project norm, and a writer's
+approval does not count toward the two.
 
 Workflow files under `.github/` and the agent configuration under
 `.fullsend/` are not on the list, so a writer's approval allows a merge

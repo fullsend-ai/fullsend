@@ -259,6 +259,8 @@ func TestRepoCodeownersRetainsOwnerForGitmodules(t *testing.T) {
 // so an unreserved location that is read before the current file would
 // let a writer-approved pull request replace every rule here. This
 // test file is on the list for the same reason: it is the guard.
+//
+// One ADR stands in for the "/docs/ADRs/" directory rule.
 func TestRepoCodeownersReservesGovernanceFiles(t *testing.T) {
 	content, loc := repoCodeowners(t)
 
@@ -269,6 +271,7 @@ func TestRepoCodeownersReservesGovernanceFiles(t *testing.T) {
 		"internal/owners/codeowners_repo_test.go",
 		"LADDER.md",
 		"MAINTAINERS.md",
+		"docs/ADRs/0001-use-adrs-for-decision-making.md",
 	} {
 		t.Run(relPath, func(t *testing.T) {
 			owners := codeownersOwners(content, relPath)
