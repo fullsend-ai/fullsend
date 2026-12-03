@@ -300,6 +300,18 @@ func TestRunPollJobScript_JiraModeRunsJiraPoller(t *testing.T) {
 	assert.Contains(t, got, "WEBHOOK_SECRET=unset")
 }
 
+// The jira-poll driver keeps no per-issue lock (ADR 0085), so on GitLab this
+// resource group is what keeps two poll cycles of one mode from overlapping.
+func TestPollJobResourceGroup(t *testing.T) {
+	var jobs map[string]struct {
+		ResourceGroup string `yaml:"resource_group"`
+	}
+	gitlabLastYAMLDocument(t, ".gitlab/ci/fullsend-poll.yml", &jobs)
+	job, ok := jobs["$[[ inputs.schedule_name | expand_vars ]]"]
+	require.True(t, ok, "the scheduled poll job must exist")
+	assert.Equal(t, "fullsend-poll-$FULLSEND_POLL_MODE", job.ResourceGroup)
+}
+
 // The same operator-supplied GitHub token used by the installer must survive
 // both shipped scripts and reach the Jira poll command. No GitLab credential
 // may be substituted when the operator leaves the GitHub token unset.
