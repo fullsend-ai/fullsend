@@ -228,6 +228,11 @@ func latestVerifiedReviewComment(comments []forge.IssueComment, owner, appSet, a
 
 func reviewHashAndHead(body string) (string, string) {
 	section := body
+	// Read-side shim: reviews posted by pre-#9334 CLIs folded prior
+	// results below a sticky:history-start sentinel; the diff-hash and
+	// head markers to compare live in the current section above it. The
+	// machinery that wrote the sentinel is gone (#9517) — keep reading
+	// it until those review comments have aged out of open PRs.
 	if idx := strings.Index(section, "<!-- sticky:history-start -->"); idx >= 0 {
 		section = section[:idx]
 	}

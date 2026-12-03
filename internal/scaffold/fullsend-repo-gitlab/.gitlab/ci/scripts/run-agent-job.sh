@@ -742,6 +742,10 @@ if [ "${STAGE}" = "review" ]; then
           echo "WARNING: Prior review body too large (${BYTE_COUNT} bytes), skipping anchoring"
           : > "${PRIOR_REVIEW_FILE}"
         elif [ "${BYTE_COUNT}" -gt 1 ]; then
+          # Read-side shim: pre-#9334 CLIs folded prior results below the
+          # <!-- sticky:history-start --> sentinel when they edited one
+          # comment in place; #9517 removed the writer, and this cut stays
+          # until those old review comments have aged out of open PRs.
           CURRENT_SECTION=$(awk '/<!-- sticky:history-start -->/{exit} {print}' "${PRIOR_REVIEW_FILE}")
           # sed -nE, not grep -oP — kept in lockstep with the GitHub
           # scaffold's pre-fetch-prior-review.sh (see its comment for why).

@@ -1174,12 +1174,6 @@ type perRepoConfig struct {
 	KillSwitch *bool           `yaml:"kill_switch,omitempty"`
 	Runtime    string          `yaml:"runtime,omitempty"`
 
-	// KeepHistory is deprecated and has no effect: sticky comments were
-	// removed (#9334); every result is a new comment. Kept until a
-	// cleanup removes the field. When nil (omitted), falls through to
-	// parent (code default true).
-	KeepHistory *bool `yaml:"keep_history,omitempty"`
-
 	Roles  []string     `yaml:"roles,omitempty"`
 	Agents []AgentEntry `yaml:"agents,omitempty"`
 	// AllowedRemoteResources holds the locally-set allowed remote
@@ -1356,7 +1350,6 @@ type perRepoConfigMarshal struct {
 	Tracker                *TrackingConfig             `yaml:"tracker,omitempty"`
 	KillSwitch             *bool                       `yaml:"kill_switch,omitempty"`
 	Runtime                string                      `yaml:"runtime,omitempty"`
-	KeepHistory            *bool                       `yaml:"keep_history,omitempty"`
 	Roles                  *[]string                   `yaml:"roles,omitempty"`
 	Agents                 []AgentEntry                `yaml:"agents,omitempty"`
 	AllowedRemoteResources *[]string                   `yaml:"allowed_remote_resources,omitempty"`
@@ -1386,7 +1379,6 @@ func (c *perRepoConfig) MarshalYAML() (interface{}, error) {
 		Tracker:             c.Tracker,
 		KillSwitch:          c.KillSwitch,
 		Runtime:             c.Runtime,
-		KeepHistory:         c.KeepHistory,
 		Agents:              c.Agents,
 		StatusNotifications: c.Notifications,
 		MintURL:             c.MintURL,

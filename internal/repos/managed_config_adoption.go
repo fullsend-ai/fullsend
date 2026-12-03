@@ -3,6 +3,7 @@ package repos
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -161,6 +162,114 @@ func nodeHasComments(n *yaml.Node) bool {
 	return false
 }
 
+// manifestHoldsKey reports whether the managed configuration knows a
+// top-level setting by this name, whatever it would say about the value:
+// the schema's yaml tags are the source of truth (the same tags
+// decodeManagedConfig's unknown-field error is derived from), so a key an
+// older configuration shipped and a newer one removed is dropped from the
+// proposal (named in a note) instead of suggesting a block the managed
+// validation rejects, while a live setting whose value the strict decode
+// rejects is kept — the combined-block note reports the actual error —
+// and the settings difference keeps pointing at the base layer or code
+// default. A key with a dedicated migration error (config.
+// ManagedRemovedKeyError, currently create_issues) is exempt from the drop:
+// the pair stays in the proposed block so the combined-block probe reports
+// the migration path, and the settings difference says where the setting
+// moved instead of a bare "no longer a setting".
+func manifestHoldsKey(key *yaml.Node) bool {
+	_, ok := yamlField(config.ManagedConfigSchema(), key.Value)
+	return ok
+}
+
+// settingPair is one top-level key/value candidate of the proposed entry.
+type settingPair struct {
+	key *yaml.Node
+	val *yaml.Node
+}
+
+// flattenedPairs lists the top-level pairs of the existing file with `<<`
+// merge keys resolved to the settings they merge in: a merge key is YAML
+// plumbing, not a setting name, and a pair carried into the proposed block
+// as-is would fail the managed validator's unknown-field check. Explicit
+// keys win over merged ones, and the first merge to name a key wins, per
+// the YAML merge-key rules; every alias is expanded first (a relocated
+// alias could otherwise precede the anchor it names). Each flattened pair
+// then goes through the same drop filter and combined-block probe as an
+// explicit one, so a merged setting the manifest no longer holds is
+// dropped with a note and one it holds is carried.
+func flattenedPairs(current *yaml.Node) []settingPair {
+	var explicit, merged []settingPair
+	for i := 0; i+1 < len(current.Content); i += 2 {
+		key, val := expandYAMLAliases(current.Content[i]), expandYAMLAliases(current.Content[i+1])
+		if key.ShortTag() == "!!merge" {
+			merged = append(merged, mergePairs(val)...)
+			continue
+		}
+		explicit = append(explicit, settingPair{key: key, val: val})
+	}
+	pairs := explicit
+	seen := make(map[string]bool, len(explicit)+len(merged))
+	for _, p := range explicit {
+		seen[p.key.Value] = true
+	}
+	for _, p := range merged {
+		if seen[p.key.Value] {
+			continue
+		}
+		seen[p.key.Value] = true
+		pairs = append(pairs, p)
+	}
+	return pairs
+}
+
+// mergePairs lists the pairs a `<<` merge key's value merges in: a mapping,
+// or a sequence of mappings with the first naming a key winning. A merge
+// key nested inside those mappings is flattened the same way, with the
+// same precedence, so a setting merged through an anchor that is itself
+// merged is carried as a plain pair instead of being left behind a
+// literal `<<` key the drop filter would misreport. A value of any other
+// shape merges nothing (the file's own decode would have rejected it as
+// a map-merge error).
+func mergePairs(val *yaml.Node) []settingPair {
+	var out []settingPair
+	seen := make(map[string]bool)
+	add := func(m *yaml.Node) {
+		if m == nil || m.Kind != yaml.MappingNode {
+			return
+		}
+		var explicit, merged []settingPair
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			key, v := m.Content[i], m.Content[i+1]
+			if key.ShortTag() == "!!merge" {
+				merged = append(merged, mergePairs(v)...)
+				continue
+			}
+			explicit = append(explicit, settingPair{key: key, val: v})
+		}
+		for _, p := range explicit {
+			seen[p.key.Value] = true
+			out = append(out, p)
+		}
+		for _, p := range merged {
+			if seen[p.key.Value] {
+				continue
+			}
+			seen[p.key.Value] = true
+			out = append(out, p)
+		}
+	}
+	switch {
+	case val == nil:
+	case val.Kind == yaml.SequenceNode:
+		for _, item := range val.Content {
+			add(item)
+		}
+	default:
+		add(val)
+	}
+	return out
+}
+
 // proposedManifestEntry renders the repos.yaml entry that carries every
 // top-level setting of the existing file under the entry's config.
 func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
@@ -168,21 +277,39 @@ func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
 	entryCfg := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	scalar := func(v string) *yaml.Node { return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v} }
 	entry.Content = append(entry.Content, scalar("name"), scalar(cfg.Owner+"/"+cfg.Repo))
-	for i := 0; i+1 < len(current.Content); i += 2 {
-		// Aliases are expanded before settings move under config: a
-		// relocated alias could otherwise precede the anchor it names.
-		key, val := expandYAMLAliases(current.Content[i]), expandYAMLAliases(current.Content[i+1])
+	var dropped []string
+	for _, pair := range flattenedPairs(current) {
+		key, val := pair.key, pair.val
+		// A key with a dedicated migration error is carried rather than
+		// dropped: the combined-block probe below then reports where the
+		// setting moved, which a plain dropped-key note would lose.
+		if !manifestHoldsKey(key) && config.ManagedRemovedKeyError(key.Value) == nil {
+			dropped = append(dropped, key.Value)
+			continue
+		}
 		entryCfg.Content = append(entryCfg.Content, key, val)
 	}
-	var note string
+	var notes []string
+	if len(dropped) > 0 {
+		// Each key is quoted: a YAML key can carry a decoded newline, and
+		// a raw one would end the comment early and add text that looks
+		// like an active repos.yaml entry to the advisory snippet.
+		quoted := make([]string, len(dropped))
+		for i, k := range dropped {
+			quoted[i] = strconv.Quote(k)
+		}
+		notes = append(notes, fmt.Sprintf("# note: dropped (repos.yaml holds no such setting): %s", strings.Join(quoted, ", ")))
+	}
 	if len(entryCfg.Content) > 0 {
 		entry.Content = append(entry.Content, scalar("config"), entryCfg)
-		// The manifest config block is decoded strictly: a key it cannot
-		// hold must be resolved by the operator before adoption.
+		// Every pair was probed on its own and only removed keys were
+		// dropped, so a block that still fails carries a value the
+		// strict decode rejects and must be resolved by the operator
+		// before adoption.
 		if body, err := yaml.Marshal(entryCfg); err == nil {
 			var probe config.ManagedConfig
 			if err := yaml.Unmarshal(body, &probe); err != nil {
-				note = fmt.Sprintf("\n# note: repos.yaml cannot hold these settings as written: %v", err)
+				notes = append(notes, fmt.Sprintf("# note: repos.yaml cannot hold these settings as written: %v", err))
 			}
 		}
 	}
@@ -190,7 +317,11 @@ func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
 	if err != nil {
 		return fmt.Sprintf("(unrenderable: %v)", err)
 	}
-	return strings.TrimRight(string(out), "\n") + note
+	suffix := ""
+	if len(notes) > 0 {
+		suffix = "\n" + strings.Join(notes, "\n")
+	}
+	return strings.TrimRight(string(out), "\n") + suffix
 }
 
 // effectiveMapping returns the effective settings of layer over base over
@@ -229,18 +360,35 @@ func effectiveDifference(existing, desired, currentBase, proposedBase []byte) (s
 	if err != nil {
 		return "", fmt.Errorf("managed configuration: %w", err)
 	}
-	return yamlDifference(current, next, "   # removed: no longer set"), nil
+	return yamlDifference(current, next, func(_, _ *yaml.Node) string { return "   # removed: no longer set" }), nil
 }
 
 // overlayDifference lists, in `- `/`+ ` lines, each top-level setting
 // that the existing file and the managed file render differently. A
-// setting only the existing file declares is reported as removed (it then
-// falls back to the base layer or code default).
+// setting only the existing file declares is reported as removed with
+// what that means (see removedSettingNote).
 func overlayDifference(current, next *yaml.Node) string {
-	return yamlDifference(current, next, "   # removed: falls back to the base layer or code default")
+	return yamlDifference(current, next, removedSettingNote)
 }
 
-func yamlDifference(current, next *yaml.Node, removedNote string) string {
+// removedSettingNote says what a top-level setting only the existing file
+// declares means once adoption drops it: a setting the manifest still
+// holds falls back to the base layer or code default, while one it no
+// longer holds has nothing to fall back to — the setting is gone, and the
+// file should drop it. A key with a dedicated migration error says where
+// the setting moved instead. A `<<` merge key is not a setting name; the
+// settings it merges in are live and fall back like any other.
+func removedSettingNote(key, _ *yaml.Node) string {
+	if key.ShortTag() != "!!merge" && !manifestHoldsKey(key) {
+		if mig := config.ManagedRemovedKeyError(key.Value); mig != nil {
+			return "   # removed: no longer a setting: " + mig.Error()
+		}
+		return "   # removed: no longer a setting"
+	}
+	return "   # removed: falls back to the base layer or code default"
+}
+
+func yamlDifference(current, next *yaml.Node, removedNote func(key, val *yaml.Node) string) string {
 	render := func(key, val *yaml.Node) string {
 		out, err := yaml.Marshal(&yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{key, val}})
 		if err != nil {
@@ -272,7 +420,7 @@ func yamlDifference(current, next *yaml.Node, removedNote string) string {
 		if w, ok := want[key]; ok {
 			prefix("+", w)
 		} else {
-			lines[len(lines)-1] += removedNote
+			lines[len(lines)-1] += removedNote(current.Content[i], current.Content[i+1])
 		}
 	}
 	for i := 0; i+1 < len(next.Content); i += 2 {

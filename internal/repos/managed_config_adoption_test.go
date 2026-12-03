@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -102,11 +103,161 @@ func TestAdoptionProposal_UnparseableAndNonMapping(t *testing.T) {
 	assert.Contains(t, got, "rendering the managed")
 }
 
-func TestAdoptionProposal_NotesSettingsTheManifestCannotHold(t *testing.T) {
+func TestAdoptionProposalDropsSettingsTheManifestCannotHold(t *testing.T) {
 	m := newConvergeManifest("acme/api")
+	m.Defaults.Config = mustManagedConfig(t, "kill_switch: true\n")
 	got := adoptionProposal(adoptionCfg(), []byte("not_a_real_setting: true\n"), desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "not_a_real_setting", "the dropped setting is named in the note")
+	assert.Contains(t, got, "repos.yaml holds no such setting")
+	assert.NotContains(t, got, "config:", "nothing the manifest cannot hold is suggested under config")
+
+	// A key an older configuration shipped and this one removed gets the
+	// same treatment, and the difference no longer points at a base layer
+	// or code default that no longer exists for it.
+	existing := []byte("keep_history: true\nkill_switch: false\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	current, err := overlayMapping(existing)
+	require.NoError(t, err)
+	entry := proposedManifestEntry(adoptionCfg(), current)
+	var parsed []map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &parsed))
+	require.Len(t, parsed, 1)
+	cfg, hasConfig := parsed[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "a live setting still moves under config")
+	assert.Equal(t, false, cfg["kill_switch"])
+	assert.NotContains(t, cfg, "keep_history", "a setting repos.yaml no longer holds is not suggested")
+	assert.Contains(t, got, "keep_history", "the dropped key is named in the note")
+	assert.Contains(t, got, "- kill_switch: false")
+	assert.Contains(t, got, "+ kill_switch: true")
+	assert.Contains(t, got, "- keep_history: true   # removed: no longer a setting")
+
+	// A live setting whose value the strict decode rejects is not a
+	// removed setting: the proposal keeps the pair and the combined-block
+	// note reports the actual error instead of claiming the setting does
+	// not exist.
+	existing = []byte("tracker:\n  github:\n    allowed_targetz: []\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "config:", "a live setting is still suggested under config")
+	assert.Contains(t, got, "tracker:", "the live setting is not dropped from the entry")
 	assert.Contains(t, got, "repos.yaml cannot hold these settings as written")
-	assert.Contains(t, got, "not_a_real_setting")
+	assert.Contains(t, got, "field allowed_targetz not found", "the note names the real problem")
+	assert.NotContains(t, got, "repos.yaml holds no such setting", "a live setting is not called removed")
+	assert.Contains(t, got, "# removed: falls back to the base layer or code default")
+
+	// A live setting is judged by the schema, not by a decode error that
+	// happens to name it: an agent entry with an unknown field sharing a
+	// top-level key's name must not drop the whole agents setting.
+	existing = []byte("agents:\n  - name: code\n    roles: x\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "config:", "a live setting is still suggested under config")
+	assert.Contains(t, got, "agents:", "the live agents setting is not dropped from the entry")
+	assert.Contains(t, got, "repos.yaml cannot hold these settings as written")
+	assert.Contains(t, got, `agents[0]: unknown field "roles"`, "the note names the real problem")
+	assert.NotContains(t, got, "repos.yaml holds no such setting", "a live setting is not called removed")
+
+	// A `<<` merge key is YAML plumbing, not a removed setting: its
+	// pairs are flattened into the proposed entry as plain top-level
+	// settings (so the proposal never carries a key the managed
+	// validator rejects as unknown), and the settings difference says
+	// its merged settings fall back, never that the key is no longer a
+	// setting.
+	existing = []byte("defaults: &d\n  kill_switch: false\n<<: *d\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`,
+		"the merge key must not make the proposal fail managed validation")
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	var mergedParse []map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig := mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "a merge key's settings still move under config")
+	assert.Equal(t, false, merged["kill_switch"], "the merged setting is carried, not dropped with its anchor key")
+	assert.NotContains(t, merged, "<<", "the merge key itself is never carried into the entry")
+	assert.Contains(t, got, "# removed: falls back to the base layer or code default")
+
+	// Explicit keys win over merged ones: the merge key cannot override
+	// a setting the file sets directly, and the first merge of a
+	// sequence to name a key wins over a later one.
+	existing = []byte("first: &f\n  kill_switch: true\n  roles: [triage]\nsecond: &s\n  kill_switch: false\n<<: [*f, *s]\nkill_switch: false\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`)
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	mergedParse = nil
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig = mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "the flattened settings still move under config")
+	assert.Equal(t, false, merged["kill_switch"], "an explicit key beats the merged ones")
+	assert.Equal(t, []any{"triage"}, merged["roles"], "a merged setting the file does not set is carried")
+	assert.NotContains(t, merged, "<<")
+
+	// Without an explicit key, the first merge of the sequence to name
+	// a key wins.
+	existing = []byte("first: &f\n  kill_switch: true\nsecond: &s\n  kill_switch: false\n<<: [*f, *s]\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`)
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	mergedParse = nil
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig = mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig)
+	assert.Equal(t, true, merged["kill_switch"], "the first merge to name a key wins")
+	assert.NotContains(t, merged, "<<")
+
+	// A merge key nested inside an anchor that is itself merged is
+	// flattened too: go-yaml resolves the doubly-merged setting as live,
+	// so the proposal carries it as a plain top-level setting and never
+	// leaves a literal `<<` pair behind to be dropped with a bogus
+	// "no such setting" note.
+	existing = []byte("inner: &i\n  kill_switch: false\nouter: &o\n  <<: *i\n<<: *o\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.NotContains(t, got, `unknown field "<<"`,
+		"a nested merge key must not make the proposal fail managed validation")
+	assert.NotContains(t, got, `repos.yaml holds no such setting: "<<"`,
+		"a nested merge key is plumbing, not a dropped setting")
+	current, err = overlayMapping(existing)
+	require.NoError(t, err)
+	entry = proposedManifestEntry(adoptionCfg(), current)
+	mergedParse = nil
+	require.NoError(t, yaml.Unmarshal([]byte(entry), &mergedParse))
+	require.Len(t, mergedParse, 1)
+	merged, hasConfig = mergedParse[0]["config"].(map[string]any)
+	require.True(t, hasConfig, "the doubly-merged settings still move under config")
+	assert.Equal(t, false, merged["kill_switch"], "a setting merged through a nested merge key is carried")
+	assert.NotContains(t, merged, "<<")
+
+	// A key with a dedicated migration error is not dropped like an
+	// unknown key: the proposal keeps the pair so the combined-block
+	// probe reports where the setting moved, and the settings difference
+	// carries the same migration text instead of a bare "no longer a
+	// setting" that loses the migration path.
+	existing = []byte("create_issues:\n  allow_targets:\n    orgs:\n      - acme\nkill_switch: false\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "create_issues:", "a migration-error key stays in the proposed config")
+	assert.Contains(t, got, "create_issues is no longer supported: move create_issues.allow_targets to tracker.<provider>.allowed_targets",
+		"the probe note carries the migration message")
+	assert.NotContains(t, got, "repos.yaml holds no such setting: create_issues", "a migration-error key is not called dropped")
+	assert.Contains(t, got, "# removed: no longer a setting: create_issues is no longer supported: move create_issues.allow_targets to tracker.<provider>.allowed_targets",
+		"the settings difference says where the setting moved")
+
+	// A dropped key is quoted: a YAML key can carry a decoded newline,
+	// and a raw one would end the comment early and add text that looks
+	// like an active repos.yaml entry to the advisory snippet.
+	existing = []byte("\"not-a-setting\\nroles: [triage]\": true\n")
+	got = adoptionProposal(adoptionCfg(), existing, desiredFor(t, m), nil, nil)
+	assert.Contains(t, got, "dropped (repos.yaml holds no such setting): "+strconv.Quote("not-a-setting\nroles: [triage]"),
+		"the dropped key is quoted with its newline escaped")
+	for _, line := range strings.Split(got, "\n") {
+		assert.NotEqual(t, "roles: [triage]", strings.TrimSpace(line),
+			"the injected text never becomes an active line")
+	}
 }
 
 func TestOverlayDifference_MultilineAndAdded(t *testing.T) {

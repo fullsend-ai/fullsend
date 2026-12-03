@@ -395,7 +395,7 @@ func TestStatus_MarkerlessOverlayErrorsAndGuidance(t *testing.T) {
 		m := newConvergeManifest("acme/api")
 		m.Defaults.ConfigBase = ConfigBase{Source: presetPath}
 		fc := newFakeClientForBatch("acme/api")
-		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
 		fc.FileContents["acme/api/"+preset.BasePath] = []byte(wideningPreset)
 		result, err := Status(ctx, m, newTestClientFactory(fc), 1, []string{"acme/api"})
 		require.NoError(t, err)
@@ -410,18 +410,19 @@ func TestStatus_MarkerlessOverlayErrorsAndGuidance(t *testing.T) {
 		require.NotEmpty(t, detail, "drifts: %+v", r.Drifts)
 		assert.Contains(t, detail, "file settings difference")
 		assert.Contains(t, detail, "effective layered configuration change")
-		// keep_history is dropped by adoption, so the layered default returns.
-		assert.Contains(t, detail, "- keep_history: false")
-		assert.Contains(t, detail, "+ keep_history: true")
+		// The overlay's kill_switch is dropped by adoption, so the
+		// layered default returns.
+		assert.Contains(t, detail, "- kill_switch: true")
+		assert.Contains(t, detail, "+ kill_switch: false")
 	})
 }
 
 func TestPreflightManagedConfig_AdoptionGuidanceUsesDeclaredPreset(t *testing.T) {
-	presetPath := writePresetFile(t, "version: \"1\"\nkeep_history: false\n")
+	presetPath := writePresetFile(t, "version: \"1\"\nkill_switch: false\n")
 	m := newConvergeManifest("acme/api")
 	m.Defaults.ConfigBase = ConfigBase{Source: presetPath}
 	fc := newFakeClientForBatch("acme/api")
-	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n")
+	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
 
 	adoption, err := PreflightManagedConfig(context.Background(), m, newTestClientFactory(fc), nil)
 	require.NoError(t, err)
@@ -429,9 +430,9 @@ func TestPreflightManagedConfig_AdoptionGuidanceUsesDeclaredPreset(t *testing.T)
 	msg := adoption[0].Guidance
 	assert.Contains(t, msg, "effective layered configuration change")
 	// The preset the install would add changes the effective value once the
-	// overlay stops declaring keep_history.
-	assert.Contains(t, msg, "- keep_history: true")
-	assert.Contains(t, msg, "+ keep_history: false")
+	// overlay stops declaring kill_switch.
+	assert.Contains(t, msg, "- kill_switch: true")
+	assert.Contains(t, msg, "+ kill_switch: false")
 }
 
 func TestAdoptionProposal_EffectiveChangeLayersBases(t *testing.T) {
@@ -440,7 +441,7 @@ func TestAdoptionProposal_EffectiveChangeLayersBases(t *testing.T) {
 	currentBase := []byte("version: \"1\"\nruntime: pi\n")
 	proposedBase := []byte("version: \"1\"\nruntime: claude\n")
 
-	got := adoptionProposal(adoptionCfg(), []byte("keep_history: true\n"), desired, currentBase, proposedBase)
+	got := adoptionProposal(adoptionCfg(), []byte("kill_switch: true\n"), desired, currentBase, proposedBase)
 	assert.Contains(t, got, "effective layered configuration change")
 	assert.Contains(t, got, "- runtime: pi")
 	assert.Contains(t, got, "+ runtime: claude")
@@ -454,7 +455,7 @@ func TestAdoptionProposal_EffectiveChangeLayersBases(t *testing.T) {
 
 	// An unparseable layer reports the comparison as unavailable instead of
 	// dropping the section.
-	bad := adoptionProposal(adoptionCfg(), []byte("keep_history: true\n"), desired, []byte(": bad ["), nil)
+	bad := adoptionProposal(adoptionCfg(), []byte("kill_switch: true\n"), desired, []byte(": bad ["), nil)
 	assert.Contains(t, bad, "effective layered configuration change")
 	assert.Contains(t, bad, "unavailable")
 

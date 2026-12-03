@@ -358,8 +358,8 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("markerless overlay needs adoption without a config key", func(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
-		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
 		require.NoError(t, err, "adoption is a per-repository failure, not a run-level one (#8511)")
 		require.Len(t, adoption, 2, "every offending repo is reported")
@@ -374,7 +374,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("one repo needs adoption and the other is clean", func(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
 		require.NoError(t, err)
 		require.Len(t, adoption, 1)
@@ -384,7 +384,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
 		fc.FileContents["acme/api/"+preset.BasePath] = []byte("version: \"1\"\n")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
 		require.Error(t, err)
 		assert.Nil(t, adoption)
@@ -394,7 +394,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("filter limits the check", func(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), []string{"acme/api"})
 		require.NoError(t, err)
 		assert.Empty(t, adoption)
@@ -408,7 +408,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("glob-covered filter name is checked", func(t *testing.T) {
 		m := &Manifest{Version: 1, Defaults: testInferenceDefaults(), GitHub: &PlatformConfig{Repos: []RepoEntry{{Name: "acme/*"}}}}
 		fc := newFakeClientForBatch()
-		fc.FileContents["acme/fork/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/fork/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), []string{"acme/fork"})
 		require.NoError(t, err)
 		require.Len(t, adoption, 1, "a glob-covered repo ListOrgRepos omits is still checked")
