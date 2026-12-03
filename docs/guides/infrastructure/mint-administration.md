@@ -151,6 +151,19 @@ Empty output means the release has no mint changes. Otherwise, redeploy with
 the new CLI. Use the same `--project`, `--region`, and mode (`--public` or
 not) as the existing deployment.
 
+`mint deploy` does not inherit other settings from the existing deployment.
+When you omit `--status-auth` it resets to `oidc`, and when you omit the OTLP
+tracing flags the mint is built with no tracing endpoint. Before you redeploy,
+find the settings the existing mint uses and pass them again:
+
+- `--status-auth` and `--status-github-group`, when the mint uses GitHub
+  status authentication.
+- `--otlp-traces-endpoint` or `--otlp-endpoint`, plus `--otlp-headers-file` or
+  `--otlp-no-headers`, when the mint exports traces.
+
+Otherwise a routine redeploy can silently turn off GitHub status
+authentication or telemetry.
+
 #### Hosted mint redeploys
 
 **Provisional:** maintainers have not yet confirmed who owns hosted mint

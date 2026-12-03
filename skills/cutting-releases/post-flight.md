@@ -140,8 +140,18 @@ newer `main`, or local edits while still reporting the release version:
 
 ```
 cd "$(mktemp -d)"
-<installed-binary> mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public
+<installed-binary> mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public [<retained-flags>]
 ```
+
+`mint deploy` does not inherit settings from the existing deployment: an
+omitted `--status-auth` resets to `oidc`, and omitted OTLP flags build the
+mint with no tracing endpoint. Replace `[<retained-flags>]` with the flags the
+existing hosted mint uses: `--status-auth` and `--status-github-group` when it
+uses GitHub status authentication, and `--otlp-traces-endpoint` or
+`--otlp-endpoint` plus `--otlp-headers-file` or `--otlp-no-headers` when it
+exports traces. Look them up before you deploy (see
+[When to redeploy](../../docs/guides/infrastructure/mint-administration.md#when-to-redeploy)).
+Leaving one out silently turns that feature off.
 
 The deploy output must not print `Using local mint source`. If it does,
 stop and rerun from a different directory.
