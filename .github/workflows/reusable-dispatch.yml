@@ -2729,6 +2729,26 @@ jobs:
           FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
         run: bash .github/scripts/setup-agent-env.sh
 
+      # Export the site URL only when one is configured. An empty step env
+      # entry still satisfies a harness ${JIRA_BASE_URL} reference, which
+      # would let Jira-filing scripts run with no site URL; a missing entry
+      # fails run validation early instead, naming JIRA_BASE_URL. A
+      # Jira-originated run would replace the value from tracker.jira, but
+      # retro never dispatches from Jira (#9860).
+      - name: Resolve Jira site URL
+        env:
+          JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${JIRA_BASE_URL_INPUT}" ]]; then
+            exit 0
+          fi
+          if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'* || "${JIRA_BASE_URL_INPUT}" == *$'\r'* ]]; then
+            echo "::error::JIRA_BASE_URL must not contain a newline"
+            exit 1
+          fi
+          printf 'JIRA_BASE_URL=%s\n' "${JIRA_BASE_URL_INPUT}" >> "${GITHUB_ENV}"
+
       - name: Run retro agent
         id: run-agent
         uses: ./.defaults/
@@ -2737,11 +2757,6 @@ jobs:
           RETRO_COMMENT: ${{ fromJSON(needs.route.outputs.event_payload).comment.body || '' }}
           REPO_FULL_NAME: ${{ github.repository }}
           MINT_REPOS: ${{ steps.workspace.outputs.repo_name }}
-          # A forge-originated retro that files in Jira reads the site URL
-          # from the repository variable (or the dispatch input); a
-          # Jira-originated run would replace it from tracker.jira, but retro
-          # never dispatches from Jira (#9860).
-          JIRA_BASE_URL: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
           OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
           OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}
           OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}

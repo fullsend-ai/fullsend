@@ -745,17 +745,17 @@ func TestHarnessEnvLookup_OptionalJiraEmail(t *testing.T) {
 func TestDropEmptyOptionalRunnerEnv(t *testing.T) {
 	for _, empty := range []string{"", "  \n"} {
 		env := map[string]string{"FULLSEND_JIRA_EMAIL": empty, "FULLSEND_JIRA_TOKEN": "tok", "OTHER": ""}
-		dropEmptyOptionalRunnerEnv(env, "jira")
+		dropEmptyOptionalRunnerEnv(env, "jira", false)
 		assert.NotContains(t, env, "FULLSEND_JIRA_EMAIL")
 		assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": "tok", "OTHER": ""}, env)
 	}
 
 	env := map[string]string{"FULLSEND_JIRA_EMAIL": "bot@example.com"}
-	dropEmptyOptionalRunnerEnv(env, "jira")
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Equal(t, "bot@example.com", env["FULLSEND_JIRA_EMAIL"])
 
 	env = map[string]string{}
-	dropEmptyOptionalRunnerEnv(env, "jira")
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Empty(t, env)
 }
 
@@ -806,20 +806,22 @@ func TestHarnessEnvLookup_OAuthClientCredentials(t *testing.T) {
 // TestHarnessEnvLookup_ForgeRunJiraTokenOptional verifies that a Jira
 // overlay declared on a forge-originated run may reference an absent
 // FULLSEND_JIRA_TOKEN without aborting the run, while a Jira-originated run
-// keeps requiring the credential (#9860).
+// or a harness that explicitly opts in with FULLSEND_TRACKER=jira keeps
+// requiring the credential (#9860).
 func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
 	}
-	h := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+	mapping := map[string]string{
 		"JIRA_TOKEN":      "${FULLSEND_JIRA_TOKEN}",
 		"JIRA_USER_EMAIL": "${FULLSEND_JIRA_EMAIL}",
-	}}}
+	}
+	h := &harness.Harness{Env: &harness.EnvConfig{Runner: mapping}}
 
 	for _, source := range []string{"github", "gitlab", "forgejo", ""} {
 		t.Run("forge/"+source, func(t *testing.T) {
-			lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, source) }
+			lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, source, false) }
 			v, ok := lookup("FULLSEND_JIRA_TOKEN")
 			assert.True(t, ok, "an unset FULLSEND_JIRA_TOKEN must resolve on a forge-originated run")
 			assert.Empty(t, v)
@@ -828,10 +830,29 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 		})
 	}
 
-	lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "jira") }
-	_, ok := lookup("FULLSEND_JIRA_TOKEN")
+	// An explicit FULLSEND_TRACKER=jira opt-in asks the agent to
+	// authenticate, so the credential is required again even on a forge
+	// event. Without it the pre-script would abort after the run started,
+	// losing the forge summary too (#9860 review).
+	filing := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"JIRA_TOKEN":       "${FULLSEND_JIRA_TOKEN}",
+		"JIRA_USER_EMAIL":  "${FULLSEND_JIRA_EMAIL}",
+		"FULLSEND_TRACKER": "jira",
+	}}}
+	require.True(t, harnessRequestsJiraFiling(filing))
+	require.False(t, harnessRequestsJiraFiling(h))
+	filingLookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "github", true) }
+	_, ok := filingLookup("FULLSEND_JIRA_TOKEN")
+	assert.False(t, ok, "FULLSEND_TRACKER=jira requires the token on a forge-originated run")
+	err := filing.ValidateRunnerEnvWith(filingLookup)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+	assert.NotContains(t, err.Error(), "FULLSEND_JIRA_EMAIL")
+
+	lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "jira", false) }
+	_, ok = lookup("FULLSEND_JIRA_TOKEN")
 	assert.False(t, ok, "a Jira-originated run still requires the token")
-	err := h.ValidateRunnerEnvWith(lookup)
+	err = h.ValidateRunnerEnvWith(lookup)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
 	assert.NotContains(t, err.Error(), "FULLSEND_JIRA_EMAIL")
@@ -845,15 +866,20 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 
 // TestDropEmptyOptionalRunnerEnvForgeRun verifies that an empty
 // FULLSEND_JIRA_TOKEN is omitted from the effective runner env on a
-// forge-originated run, so a script sees it absent instead of empty, while a
-// Jira-originated run keeps it (#9860).
+// forge-originated run that does not opt in to Jira filing, so a script sees
+// it absent instead of empty, while a Jira-originated run or an explicit
+// FULLSEND_TRACKER=jira opt-in keeps it (#9860).
 func TestDropEmptyOptionalRunnerEnvForgeRun(t *testing.T) {
 	env := map[string]string{"FULLSEND_JIRA_TOKEN": "", "OTHER": ""}
-	dropEmptyOptionalRunnerEnv(env, "github")
+	dropEmptyOptionalRunnerEnv(env, "github", false)
 	assert.Equal(t, map[string]string{"OTHER": ""}, env)
 
 	env = map[string]string{"FULLSEND_JIRA_TOKEN": ""}
-	dropEmptyOptionalRunnerEnv(env, "jira")
+	dropEmptyOptionalRunnerEnv(env, "github", true)
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "a Jira-filing opt-in keeps the token")
+
+	env = map[string]string{"FULLSEND_JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env)
 }
 
@@ -864,12 +890,12 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "")
 	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "")
 	env := map[string]string{"FULLSEND_JIRA_CLIENT_ID": "", "FULLSEND_JIRA_CLIENT_SECRET": " ", "FULLSEND_JIRA_TOKEN": ""}
-	dropEmptyOptionalRunnerEnv(env, "jira")
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "the token is not optional on a Jira-originated run without client credentials")
 
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "client-id")
 	env = map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id", "FULLSEND_JIRA_TOKEN": ""}
-	dropEmptyOptionalRunnerEnv(env, "jira")
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Equal(t, map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id"}, env)
 }
 

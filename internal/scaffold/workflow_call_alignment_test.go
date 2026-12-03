@@ -815,8 +815,17 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 					assert.Contains(t, section, "jira-client-id: ${{ "+expr("FULLSEND_JIRA_CLIENT_ID")+" }}", "%s must pass the OAuth client ID for the runs it serves", marker)
 					assert.Contains(t, section, "jira-client-secret: ${{ "+expr("FULLSEND_JIRA_CLIENT_SECRET")+" }}", "%s must pass the OAuth client secret for the runs it serves", marker)
 					if marker == "Run retro agent" {
-						assert.Contains(t, section, "JIRA_BASE_URL: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}",
-							"a forge-originated retro needs the Jira site URL")
+						// The site URL is exported through GITHUB_ENV only
+						// when configured. An empty step env entry would
+						// satisfy ${JIRA_BASE_URL} and let Jira-filing
+						// scripts run with no site URL (#9860 review).
+						assert.NotContains(t, section, "JIRA_BASE_URL:",
+							"the retro step must not export an empty Jira site URL")
+						resolve := extractStepSection(t, body, "Resolve Jira site URL")
+						assert.Contains(t, resolve, "JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}")
+						assert.Contains(t, resolve, `if [[ -z "${JIRA_BASE_URL_INPUT}" ]]; then`,
+							"an absent site URL must not reach the helper env")
+						assert.Contains(t, resolve, `>> "${GITHUB_ENV}"`)
 					}
 				})
 			}
