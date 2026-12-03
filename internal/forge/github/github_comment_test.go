@@ -524,6 +524,18 @@ func TestListCommentMinimizedStates_NoComments(t *testing.T) {
 	assert.Empty(t, got)
 }
 
+func TestListCommentMinimizedStates_MissingCursor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{}, true, ""))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing pagination cursor")
+}
+
 func TestListCommentMinimizedStates_NotFound(t *testing.T) {
 	for name, data := range map[string]map[string]any{
 		"missing issue or pull request": {"repository": map[string]any{"issueOrPullRequest": nil}},

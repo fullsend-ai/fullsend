@@ -1415,8 +1415,8 @@ type Client interface {
 	// ListCommentMinimizedStates reports, for every conversation comment
 	// on an issue or pull request, whether it is minimized (folded),
 	// keyed by IssueComment.NodeID. A missing issue or pull request
-	// returns an error wrapping ErrNotFound. Forges that cannot minimize
-	// comments return an error wrapping ErrNotSupported.
+	// returns an error. Forges that cannot minimize comments return an
+	// error wrapping ErrNotSupported.
 	ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error)
 
 	// AddIssueReaction adds an emoji reaction to an issue or pull request.

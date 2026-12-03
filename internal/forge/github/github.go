@@ -4201,8 +4201,9 @@ const commentMinimizedStatesQuery = `query($owner: String!, $name: String!, $num
 // ListCommentMinimizedStates reads the minimized state of every
 // conversation comment on an issue or pull request through the GitHub
 // GraphQL API (the REST comment payload does not carry it), keyed by
-// comment node ID. A missing issue or pull request returns an error
-// wrapping forge.ErrNotFound.
+// comment node ID. A null issueOrPullRequest returns an error wrapping
+// forge.ErrNotFound; github.com reports a missing number as a GraphQL
+// error instead, returned as a plain error.
 func (c *LiveClient) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
 	type commentPage struct {
 		Nodes []struct {
@@ -4257,8 +4258,11 @@ func (c *LiveClient) ListCommentMinimizedStates(ctx context.Context, owner, repo
 		for _, n := range comments.Nodes {
 			states[n.ID] = n.IsMinimized
 		}
-		if !comments.PageInfo.HasNextPage || comments.PageInfo.EndCursor == "" {
+		if !comments.PageInfo.HasNextPage {
 			return states, nil
+		}
+		if comments.PageInfo.EndCursor == "" {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: missing pagination cursor", number, page)
 		}
 		next := comments.PageInfo.EndCursor
 		cursor = &next
