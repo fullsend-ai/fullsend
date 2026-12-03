@@ -114,10 +114,10 @@ type PullRequestHeadSHAReader interface {
 }
 
 // CommentMinimizedReader is an optional extension of Driver that reads
-// whether a comment (by forge.IssueComment.NodeID) is minimized, folded
-// out of view on the forge. It is separate so external Driver
-// implementations keep compiling, and only forges that can minimize a
-// comment implement it.
+// which comments on an issue or change proposal are minimized, folded
+// out of view on the forge, keyed by forge.IssueComment.NodeID. It is
+// separate so external Driver implementations keep compiling, and only
+// forges that can minimize a comment implement it.
 type CommentMinimizedReader interface {
-	IsCommentMinimized(ctx context.Context, nodeID string) (bool, error)
+	ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error)
 }

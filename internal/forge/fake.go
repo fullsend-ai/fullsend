@@ -1950,19 +1950,23 @@ func (f *FakeClient) MinimizeComment(_ context.Context, nodeID, reason string) e
 	return nil
 }
 
-// IsCommentMinimized reports whether MinimizeComment has recorded nodeID.
-func (f *FakeClient) IsCommentMinimized(_ context.Context, nodeID string) (bool, error) {
+// ListCommentMinimizedStates maps the node ID of every comment in
+// IssueComments for the thread to whether MinimizeComment has recorded it.
+func (f *FakeClient) ListCommentMinimizedStates(_ context.Context, owner, repo string, number int) (map[string]bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if e := f.err("IsCommentMinimized"); e != nil {
-		return false, e
+	if e := f.err("ListCommentMinimizedStates"); e != nil {
+		return nil, e
 	}
+	minimized := map[string]bool{}
 	for _, m := range f.MinimizedComments {
-		if m.NodeID == nodeID {
-			return true, nil
-		}
+		minimized[m.NodeID] = true
 	}
-	return false, nil
+	states := map[string]bool{}
+	for _, c := range f.IssueComments[fmt.Sprintf("%s/%s/%d", owner, repo, number)] {
+		states[c.NodeID] = minimized[c.NodeID]
+	}
+	return states, nil
 }
 
 func (f *FakeClient) AddIssueReaction(_ context.Context, owner, repo string, number int, content string) (int64, error) {

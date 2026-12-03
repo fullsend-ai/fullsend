@@ -54,8 +54,10 @@ func TestPostComment_MinimizeSupersededFoldsOwnEarlierResults(t *testing.T) {
 	comments := client.IssueComments["o/r/1"]
 	newest := comments[len(comments)-1]
 	assert.Equal(t, id, newest.ID)
-	minimized, err := client.IsCommentMinimized(context.Background(), newest.NodeID)
+	states, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 1)
 	require.NoError(t, err)
+	minimized, ok := states[newest.NodeID]
+	require.True(t, ok)
 	assert.False(t, minimized, "the newest result stays visible")
 }
 

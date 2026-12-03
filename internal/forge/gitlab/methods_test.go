@@ -848,12 +848,12 @@ func TestMinimizeComment(t *testing.T) {
 	require.ErrorIs(t, err, forge.ErrNotSupported)
 }
 
-func TestIsCommentMinimized(t *testing.T) {
+func TestListCommentMinimizedStates(t *testing.T) {
 	client, _ := setupTest(t)
 
-	minimized, err := client.IsCommentMinimized(context.Background(), "node")
+	states, err := client.ListCommentMinimizedStates(context.Background(), "myorg", "myrepo", 1)
 	require.ErrorIs(t, err, forge.ErrNotSupported)
-	require.False(t, minimized)
+	require.Nil(t, states)
 }
 
 func TestListPullRequestReviewThreads_APIError(t *testing.T) {

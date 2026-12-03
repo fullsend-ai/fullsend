@@ -639,20 +639,20 @@ func TestGetPullRequestHeadSHA(t *testing.T) {
 	assert.Equal(t, "abc123", sha)
 }
 
-func TestIsCommentMinimized(t *testing.T) {
+func TestListCommentMinimizedStates(t *testing.T) {
 	fc := forge.NewFakeClient()
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"owner/repo/1": {{ID: 1, NodeID: "IC_1"}, {ID: 2, NodeID: "IC_2"}},
+	}
 	require.NoError(t, fc.MinimizeComment(context.Background(), "IC_1", "OUTDATED"))
 	d := New(fc).(*Driver)
 
-	minimized, err := d.IsCommentMinimized(context.Background(), "IC_1")
+	states, err := d.ListCommentMinimizedStates(context.Background(), "owner", "repo", 1)
 	require.NoError(t, err)
-	assert.True(t, minimized)
-	minimized, err = d.IsCommentMinimized(context.Background(), "IC_2")
-	require.NoError(t, err)
-	assert.False(t, minimized)
+	assert.Equal(t, map[string]bool{"IC_1": true, "IC_2": false}, states)
 
-	fc.Errors["IsCommentMinimized"] = errors.New("graphql failed")
-	_, err = d.IsCommentMinimized(context.Background(), "IC_1")
+	fc.Errors["ListCommentMinimizedStates"] = errors.New("graphql failed")
+	_, err = d.ListCommentMinimizedStates(context.Background(), "owner", "repo", 1)
 	assert.ErrorContains(t, err, "graphql failed")
 }
 

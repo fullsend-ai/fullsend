@@ -4175,39 +4175,95 @@ func (c *LiveClient) MinimizeComment(ctx context.Context, nodeID, reason string)
 	return nil
 }
 
-// IsCommentMinimized reads the minimized state of an issue or review
-// comment through the GitHub GraphQL API (the REST comment payload does
-// not carry it). A node ID that resolves to nothing returns an error
+// commentMinimizedStatesQuery pages through the conversation comments of
+// an issue or pull request with their minimized state. It reads the
+// comments from the thread rather than node(id:) so it also works on
+// servers whose node lookup does not cover comments.
+const commentMinimizedStatesQuery = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+	repository(owner: $owner, name: $name) {
+		issueOrPullRequest(number: $number) {
+			... on Issue {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+			... on PullRequest {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+		}
+	}
+}`
+
+// ListCommentMinimizedStates reads the minimized state of every
+// conversation comment on an issue or pull request through the GitHub
+// GraphQL API (the REST comment payload does not carry it), keyed by
+// comment node ID. A missing issue or pull request returns an error
 // wrapping forge.ErrNotFound.
-func (c *LiveClient) IsCommentMinimized(ctx context.Context, nodeID string) (bool, error) {
-	gqlPayload := map[string]any{
-		"query":     `query($id: ID!) { node(id: $id) { ... on Minimizable { isMinimized } } }`,
-		"variables": map[string]string{"id": nodeID},
+func (c *LiveClient) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	type commentPage struct {
+		Nodes []struct {
+			ID          string `json:"id"`
+			IsMinimized bool   `json:"isMinimized"`
+		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool   `json:"hasNextPage"`
+			EndCursor   string `json:"endCursor"`
+		} `json:"pageInfo"`
 	}
-	gqlResp, err := c.post(ctx, c.graphqlEndpoint(), gqlPayload)
-	if err != nil {
-		return false, fmt.Errorf("read minimized state of comment %s: %w", nodeID, err)
-	}
-	var gqlResult struct {
+	type gqlResponse struct {
 		Data struct {
-			Node *struct {
-				IsMinimized bool `json:"isMinimized"`
-			} `json:"node"`
+			Repository *struct {
+				IssueOrPullRequest *struct {
+					Comments commentPage `json:"comments"`
+				} `json:"issueOrPullRequest"`
+			} `json:"repository"`
 		} `json:"data"`
 		Errors []struct {
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
-	if err := decodeJSON(gqlResp, &gqlResult); err != nil {
-		return false, fmt.Errorf("decode minimized state response: %w", err)
+
+	states := map[string]bool{}
+	var cursor *string
+	for page := 1; page <= 100; page++ {
+		gqlPayload := map[string]any{
+			"query": commentMinimizedStatesQuery,
+			"variables": map[string]any{
+				"owner":  owner,
+				"name":   repo,
+				"number": number,
+				"cursor": cursor,
+			},
+		}
+		gqlResp, err := c.post(ctx, c.graphqlEndpoint(), gqlPayload)
+		if err != nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		var gqlResult gqlResponse
+		if err := decodeJSON(gqlResp, &gqlResult); err != nil {
+			return nil, fmt.Errorf("decode minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		if len(gqlResult.Errors) > 0 {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %s", number, gqlResult.Errors[0].Message)
+		}
+		if gqlResult.Data.Repository == nil || gqlResult.Data.Repository.IssueOrPullRequest == nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrNotFound)
+		}
+		comments := gqlResult.Data.Repository.IssueOrPullRequest.Comments
+		for _, n := range comments.Nodes {
+			states[n.ID] = n.IsMinimized
+		}
+		if !comments.PageInfo.HasNextPage || comments.PageInfo.EndCursor == "" {
+			return states, nil
+		}
+		next := comments.PageInfo.EndCursor
+		cursor = &next
 	}
-	if len(gqlResult.Errors) > 0 {
-		return false, fmt.Errorf("read minimized state of comment %s: %s", nodeID, gqlResult.Errors[0].Message)
-	}
-	if gqlResult.Data.Node == nil {
-		return false, fmt.Errorf("read minimized state of comment %s: %w", nodeID, forge.ErrNotFound)
-	}
-	return gqlResult.Data.Node.IsMinimized, nil
+	return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrPaginationLimit)
 }
 
 // validReactionContent lists the emoji reaction values accepted by the

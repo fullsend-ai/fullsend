@@ -3,6 +3,7 @@ package steps
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -317,24 +318,38 @@ func TestThenIssueCommentOtherThanLastContains(t *testing.T) {
 }
 
 // minimizedForgeStateSCM adds scm.CommentMinimizedReader to
-// fakeForgeStateSCM: node IDs in minimized read as folded.
+// fakeForgeStateSCM: node IDs in minimized read as folded, and node IDs
+// in unread are left out of the listing.
 type minimizedForgeStateSCM struct {
 	*fakeForgeStateSCM
 	minimized map[string]bool
+	unread    map[string]bool
 	readErr   error
+	reads     int
 }
 
-func (f *minimizedForgeStateSCM) IsCommentMinimized(_ context.Context, nodeID string) (bool, error) {
+func (f *minimizedForgeStateSCM) ListCommentMinimizedStates(_ context.Context, owner, repo string, number int) (map[string]bool, error) {
+	f.reads++
 	if f.readErr != nil {
-		return false, f.readErr
+		return nil, f.readErr
 	}
-	return f.minimized[nodeID], nil
+	if owner != "org" || repo != "repo" {
+		return nil, fmt.Errorf("unexpected repo %s/%s", owner, repo)
+	}
+	states := map[string]bool{}
+	for _, c := range f.comments[number] {
+		if !f.unread[c.NodeID] {
+			states[c.NodeID] = f.minimized[c.NodeID]
+		}
+	}
+	return states, nil
 }
 
 func minimizedWorld(comments []forge.IssueComment, minimized ...string) (*world.World, *minimizedForgeStateSCM) {
 	f := &minimizedForgeStateSCM{
 		fakeForgeStateSCM: &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{8: comments}},
 		minimized:         map[string]bool{},
+		unread:            map[string]bool{},
 	}
 	for _, id := range minimized {
 		f.minimized[id] = true
@@ -356,15 +371,25 @@ func TestThenTargetVisibleCommentCountContains(t *testing.T) {
 
 	w, f := minimizedWorld(reviewComments, "IC_1", "IC_3")
 	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"))
+	assert.Equal(t, 1, f.reads, "the thread's minimized states are read once, not once per comment")
 	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:risk-assessment -->"))
 	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 3, "<!-- fullsend:review-agent -->"),
 		`pull request #8 has 1 visible comments containing "<!-- fullsend:review-agent -->", want 3 (3 matching comments checked)`)
 
 	f.readErr = errors.New("HTTP 403")
 	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"),
-		"reading minimized state of comment 1 on pull request #8")
+		"reading minimized comment states on pull request #8")
 
+	// A matching comment the minimized-state listing lacks is an error,
+	// not a visible comment.
 	f.readErr = nil
+	f.unread["IC_3"] = true
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"),
+		`no minimized state read for comment 3 (node "IC_3") on pull request #8`)
+	// A comment that does not match the text needs no state.
+	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:risk-assessment -->"))
+
+	delete(f.unread, "IC_3")
 	f.err = errors.New("HTTP 500")
 	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "x"), "listing comments on pull request #8")
 
@@ -399,7 +424,7 @@ func TestThenTargetEarlierCommentsMinimized(t *testing.T) {
 	w, f := minimizedWorld(reviewComments)
 	f.readErr = errors.New("HTTP 403")
 	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker),
-		"reading minimized state of comment 1 on pull request #8")
+		"reading minimized comment states on pull request #8")
 }
 
 func TestThenPullRequestBodyContains(t *testing.T) {

@@ -337,20 +337,24 @@ func matchingCommentsMinimized(w *world.World, target, text string) ([]forge.Iss
 	if err != nil {
 		return nil, nil, number, err
 	}
+	var states map[string]bool
+	err = cleanupRetry(w.Logf, fmt.Sprintf("read minimized comment states on %s #%d", target, number), func() error {
+		var readErr error
+		states, readErr = reader.ListCommentMinimizedStates(context.Background(), w.RepoOwner, w.RepoName, number)
+		return readErr
+	})
+	if err != nil {
+		return nil, nil, number, fmt.Errorf("reading minimized comment states on %s #%d: %w", target, number, err)
+	}
 	var matched []forge.IssueComment
 	var minimized []bool
 	for _, c := range comments {
 		if !strings.Contains(c.Body, text) {
 			continue
 		}
-		var folded bool
-		err := cleanupRetry(w.Logf, fmt.Sprintf("read minimized state of comment %d on %s #%d", c.ID, target, number), func() error {
-			var readErr error
-			folded, readErr = reader.IsCommentMinimized(context.Background(), c.NodeID)
-			return readErr
-		})
-		if err != nil {
-			return nil, nil, number, fmt.Errorf("reading minimized state of comment %d on %s #%d: %w", c.ID, target, number, err)
+		folded, ok := states[c.NodeID]
+		if !ok {
+			return nil, nil, number, fmt.Errorf("no minimized state read for comment %d (node %q) on %s #%d", c.ID, c.NodeID, target, number)
 		}
 		matched = append(matched, c)
 		minimized = append(minimized, folded)

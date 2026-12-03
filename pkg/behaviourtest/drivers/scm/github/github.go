@@ -199,10 +199,10 @@ func (d *Driver) GetPullRequestHeadSHA(ctx context.Context, owner, repo string, 
 
 var _ scm.CommentMinimizedReader = (*Driver)(nil)
 
-// IsCommentMinimized reports whether the comment with the given node ID
-// is minimized.
-func (d *Driver) IsCommentMinimized(ctx context.Context, nodeID string) (bool, error) {
-	return d.Client.IsCommentMinimized(ctx, nodeID)
+// ListCommentMinimizedStates reports which comments on an issue or pull
+// request are minimized, keyed by comment node ID.
+func (d *Driver) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	return d.Client.ListCommentMinimizedStates(ctx, owner, repo, number)
 }
 
 // ParseRepo splits "owner/repo" into owner and repo name.
