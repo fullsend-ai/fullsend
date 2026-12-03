@@ -176,10 +176,10 @@ repository's concrete `repos.yaml` entry is the only managed layer that may
 declare it, and install renders the whole block into the managed overlay. See
 [Config Reference — `trace_context`](../../reference/config-reference.md#trace_context).
 
-### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `harness` on `agents:` entries
+### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `harness`, `entities` on `agents:` entries
 
 An `agents:` entry may set `runtime`, `model`, `effort`, `subagents`,
-`trigger` and a `harness:` block for that agent. The `ref` field records the
+`trigger`, a `harness:` block and `entities:` bindings for that agent. The `ref` field records the
 branch or tag that was resolved when the agent was adopted via `agent add`;
 `agent update` re-resolves against this ref instead of the default branch
 when it is present (empty for SHA-pinned or legacy entries).

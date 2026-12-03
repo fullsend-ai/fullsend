@@ -265,7 +265,7 @@ Roles do not scope agents registered with a `source`.
 
 Registered agent sources and per-agent tuning. Each entry identifies an agent
 by source URL or local path, with optional overrides for runtime, model,
-effort, sub-agent models, the trigger and harness settings.
+effort, sub-agent models, the trigger, harness settings and entity bindings.
 
 - **`source`** — URL (must include `#sha256=<64-hex-char>` integrity hash) or
   local path. URL sources must be covered by `allowed_remote_resources`.
@@ -1320,6 +1320,11 @@ copies the effective source list. Additional slots need an explicit,
 nonempty list. Every name must support the slot's kind, so a Jira source used
 with a change-proposal target needs an explicit `target: [native]`. Only the
 `source` slot schedules work.
+
+A non-empty `entities` map alone makes a valid override-only entry for a
+built-in agent, as a `runtime`, `model`, `effort`, `subagents`, `trigger` or
+`harness` setting does. An empty (`entities: {}`) or null (`entities: ~`) map
+sets nothing, so an entry with only a name and such a map is rejected.
 
 #### Legacy `tracker` translation
 
