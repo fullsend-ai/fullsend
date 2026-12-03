@@ -70,17 +70,21 @@ func (o TransitionOptions) Validate() error {
 // semantic lifecycle state was already satisfied; any requested comment is
 // still posted. Named transitions are explicit actions, including self-transitions.
 //
-// Skipped=true means nothing was written, not even the comment: more than one
-// available transition fits State and none is singled out by Jira's default
-// status names. Reason explains the skip and Candidates lists the transitions.
+// Skipped=true means nothing was written, not even the comment. Reason explains
+// the skip. Ambiguous=true marks the skip where more than one available
+// transition fits State and none is singled out by Jira's default status names;
+// Candidates lists those transitions. The command reports an ambiguous skip as a
+// failure, since it could not choose, while other skips stay successful.
 //
-// IssueType and HierarchyLevel describe the Jira issue when a semantic State
-// read it, so callers can leave epics and above alone without type names.
+// IssueType and HierarchyLevel report the kind of Jira issue the command acted
+// on when a semantic State read it. A moving run builds them after the
+// transition is applied, so they do not let a caller prevent a move.
 type TransitionResult struct {
 	Changed        bool
 	Transition     string
 	Status         string
 	Skipped        bool
+	Ambiguous      bool
 	Reason         string
 	Candidates     []TransitionCandidate
 	IssueType      string
@@ -217,6 +221,7 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 			}
 			return &TransitionResult{
 				Skipped:        true,
+				Ambiguous:      true,
 				Reason:         fmt.Sprintf("%d Jira transitions on %q fit lifecycle state %q and none reaches a unique default status (%s); choose one with --transition or --status", len(matches), key, opts.State, strings.Join(preferredStatuses[opts.State], ", ")),
 				Candidates:     candidates,
 				IssueType:      issueType,

@@ -57,11 +57,12 @@ action and accepts --resolution when the workflow requires it.
 
 On Jira, --state picks the available transition whose target status category is
 "indeterminate" (started) or "done" (closed), so no status names are configured.
---state started does nothing on an issue already in progress or done. When
-several transitions fit, the Jira default status name wins: In Progress for a
-start, then Done, Closed, Resolved for a close. If that still leaves more than
-one, nothing is written and the JSON result has "skipped": true and lists the
-candidates.
+--state started leaves the status unchanged on an issue already in progress or
+done, and still posts a requested comment. When several transitions fit, the
+Jira default status name wins: In Progress for a start, then Done, Closed,
+Resolved for a close. If that still leaves more than one, nothing is written,
+the JSON result with "skipped": true lists the candidates on stdout, and the
+command exits with code 11. Zero matching transitions is an ordinary error.
 
 A required resolution is selected automatically only when Jira offers exactly
 one valid allowed value and no default, or, for --state closed, when the site
@@ -136,7 +137,7 @@ func runIssuesTransition(ctx context.Context, cfg *issuesTransitionConfig) error
 	for _, c := range result.Candidates {
 		candidates = append(candidates, issueTransitionCandidate{Transition: c.Transition, Status: c.Status})
 	}
-	return json.NewEncoder(out).Encode(issueTransitionResult{
+	if err := json.NewEncoder(out).Encode(issueTransitionResult{
 		Changed:        result.Changed,
 		Transition:     result.Transition,
 		Status:         result.Status,
@@ -145,5 +146,31 @@ func runIssuesTransition(ctx context.Context, cfg *issuesTransitionConfig) error
 		Candidates:     candidates,
 		IssueType:      result.IssueType,
 		HierarchyLevel: result.HierarchyLevel,
-	})
+	}); err != nil {
+		return err
+	}
+	// The skip JSON is printed first so a caller can read the candidates. An
+	// ambiguous skip then fails with its own exit code, because the command could
+	// not choose and the issue was not moved. Other skips stay successful.
+	if result.Ambiguous {
+		return &transitionAmbiguousError{reason: result.Reason}
+	}
+	return nil
 }
+
+// TransitionAmbiguousExitCode is the process exit code used when --state matches
+// several Jira transitions and none is singled out by a default status name. The
+// skip JSON is still printed on stdout. It differs from 1 (any other error) and
+// StaleHeadExitCode so a script can handle the ambiguity on its own.
+const TransitionAmbiguousExitCode = 11
+
+// transitionAmbiguousError reports an ambiguous --state skip. It carries
+// TransitionAmbiguousExitCode through the ExitCode() hook in main.go.
+type transitionAmbiguousError struct{ reason string }
+
+func (e *transitionAmbiguousError) Error() string {
+	return "issue not transitioned: " + e.reason
+}
+
+// ExitCode returns TransitionAmbiguousExitCode.
+func (e *transitionAmbiguousError) ExitCode() int { return TransitionAmbiguousExitCode }

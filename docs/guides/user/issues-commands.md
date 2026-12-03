@@ -346,7 +346,7 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 | Flag | Meaning |
 |------|---------|
 | `--state closed` | Portable closure on GitHub, GitLab, and Jira. Jira selects the available transition whose destination has status category `done`. |
-| `--state started` | Jira only. Selects the available transition whose destination has status category `indeterminate` (in progress). Does nothing when the issue is already in progress or done. GitHub and GitLab return a not-supported error. |
+| `--state started` | Jira only. Selects the available transition whose destination has status category `indeterminate` (in progress). Leaves the status unchanged when the issue is already in progress or done, and still posts a requested comment. GitHub and GitLab return a not-supported error. |
 | `--transition NAME` | Exact, case-sensitive Jira transition name, such as `Review`. This names an action, not its destination status. |
 | `--status NAME` | Exact Jira destination status name. Requires one available transition to that status. |
 | `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value (or, for `--state closed`, does not allow the site default resolution). Not accepted with `--state started`. |
@@ -363,7 +363,10 @@ other projects are rejected before a client is built.
 The command prints JSON with `changed`, and, where available, `transition` and
 `status`. For Jira `--state`, it also prints `issue_type` and `hierarchy_level`
 (`-1` sub-task, `0` standard work, `1` epic, higher above epics) when Jira
-reports them, so a caller can leave epics alone without listing type names.
+reports them. They report the kind of issue the command acted on. A run that
+moves the issue builds them after the transition, so they cannot keep an epic
+from moving, and the command has no filter or dry run to check the level
+beforehand.
 Portable closure of an already closed issue returns `changed: false`,
 but still posts a requested comment. `--state started` on an issue already in
 progress or done also returns `changed: false` and posts a requested comment; a
@@ -383,8 +386,13 @@ When more than one available action reaches the category, the command prefers
 Jira's default status names: `In Progress` for a start, and `Done`, `Closed`,
 then `Resolved` for a close. If that does not leave exactly one action (none of
 the names is available, or several actions reach the same name), nothing is
-written, not even the comment. The command exits 0 and prints a skip that lists
-the candidates; choose one with `--transition` or `--status`:
+written, not even the comment. The command prints a skip that lists the
+candidates on stdout, then exits with code 11 so that a script checking only the
+exit code sees the issue was not moved. Choose one candidate with `--transition`
+or `--status`. Exit code 1 still means any other error, including zero matching
+transitions, and a failure to write the JSON takes precedence over code 11. A
+successful transition and an already-satisfied state still exit 0. Example skip
+output:
 
 ```json
 {"changed":false,"skipped":true,"reason":"2 Jira transitions on \"PROJ-42\" fit lifecycle state \"started\" ...","candidates":[{"transition":"Review","status":"Review"},{"transition":"Code","status":"Coding"}],"issue_type":"Bug","hierarchy_level":0}

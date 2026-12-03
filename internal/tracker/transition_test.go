@@ -350,6 +350,7 @@ func TestJiraTransitionSemanticState(t *testing.T) {
 			assert.Equal(t, intPtr(0), result.HierarchyLevel)
 			if tt.wantCandidates != nil {
 				assert.True(t, result.Skipped)
+				assert.True(t, result.Ambiguous)
 				assert.False(t, result.Changed)
 				assert.Contains(t, result.Reason, "--transition")
 				assert.Equal(t, tt.wantCandidates, result.Candidates)
@@ -358,6 +359,7 @@ func TestJiraTransitionSemanticState(t *testing.T) {
 				return
 			}
 			assert.False(t, result.Skipped)
+			assert.False(t, result.Ambiguous)
 			assert.True(t, result.Changed)
 			assert.Equal(t, tt.wantTransition, result.Transition)
 			assert.Equal(t, 1, f.calls)

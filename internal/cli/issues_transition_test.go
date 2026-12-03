@@ -113,6 +113,68 @@ func TestRunIssuesTransitionJSONContract(t *testing.T) {
 	}
 }
 
+// An ambiguous --state skip prints its JSON, then fails with its own exit code.
+// Zero matches stays an ordinary error and a non-ambiguous skip stays a success.
+func TestRunIssuesTransitionAmbiguousExitCode(t *testing.T) {
+	zeroLevel := 0
+	ambiguous := tracker.TransitionResult{
+		Skipped:        true,
+		Ambiguous:      true,
+		Reason:         "2 Jira transitions fit",
+		Candidates:     []tracker.TransitionCandidate{{Transition: "Review", Status: "Review"}, {Transition: "Code", Status: "Coding"}},
+		IssueType:      "Bug",
+		HierarchyLevel: &zeroLevel,
+	}
+	want := `{"changed":false,"skipped":true,"reason":"2 Jira transitions fit","candidates":[{"transition":"Review","status":"Review"},{"transition":"Code","status":"Coding"}],"issue_type":"Bug","hierarchy_level":0}`
+	for _, state := range []string{"started", "closed"} {
+		t.Run(state, func(t *testing.T) {
+			var out bytes.Buffer
+			cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: state}, testClient: &transitionTracker{result: &ambiguous}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+			err := runIssuesTransition(context.Background(), cfg)
+			require.ErrorContains(t, err, "2 Jira transitions fit")
+			var ec interface{ ExitCode() int }
+			require.True(t, errors.As(err, &ec))
+			assert.Equal(t, TransitionAmbiguousExitCode, ec.ExitCode())
+			assert.NotEqual(t, StaleHeadExitCode, ec.ExitCode())
+			assert.JSONEq(t, want, out.String(), "the skip JSON is printed before the failure")
+		})
+	}
+
+	t.Run("output write error takes precedence", func(t *testing.T) {
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "closed"}, testClient: &transitionTracker{result: &ambiguous}, testWriter: failingTransitionWriter{}, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		err := runIssuesTransition(context.Background(), cfg)
+		require.ErrorContains(t, err, "write failed")
+		var ec interface{ ExitCode() int }
+		assert.False(t, errors.As(err, &ec), "a write error must not carry the ambiguity exit code")
+	})
+
+	t.Run("zero matching transitions is an ordinary error", func(t *testing.T) {
+		var out bytes.Buffer
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "started"}, testClient: &transitionTracker{err: errors.New("no matching Jira transition")}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		err := runIssuesTransition(context.Background(), cfg)
+		require.ErrorContains(t, err, "no matching Jira transition")
+		var ec interface{ ExitCode() int }
+		assert.False(t, errors.As(err, &ec))
+		assert.Empty(t, out.String())
+	})
+
+	t.Run("a skip that is not ambiguous exits 0", func(t *testing.T) {
+		var out bytes.Buffer
+		res := tracker.TransitionResult{Skipped: true, Reason: "filtered by issue type"}
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "closed"}, testClient: &transitionTracker{result: &res}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		require.NoError(t, runIssuesTransition(context.Background(), cfg))
+		assert.JSONEq(t, `{"changed":false,"skipped":true,"reason":"filtered by issue type"}`, out.String())
+	})
+
+	t.Run("already satisfied exits 0", func(t *testing.T) {
+		var out bytes.Buffer
+		res := tracker.TransitionResult{Status: "In Progress"}
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "started"}, testClient: &transitionTracker{result: &res}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		require.NoError(t, runIssuesTransition(context.Background(), cfg))
+		assert.JSONEq(t, `{"changed":false,"status":"In Progress"}`, out.String())
+	})
+}
+
 func TestRunIssuesTransitionJiraProjectAuthorization(t *testing.T) {
 	for _, tt := range []struct {
 		name, project string
