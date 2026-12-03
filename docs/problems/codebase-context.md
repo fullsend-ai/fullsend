@@ -4,7 +4,11 @@ How do agents acquire sufficient understanding of a codebase to operate effectiv
 
 ## The context problem
 
-Agents are stateless — each session starts with zero codebase knowledge. The only guaranteed context is the agent instruction file (CLAUDE.md/AGENTS.md). Research from ETH Zürich (2026) found that auto-generated or verbose context files hurt agent performance while increasing costs by 20%+. Human-written, minimal files with specific non-obvious instructions showed consistent improvements.
+Agents can begin tasks with different levels of familiarity with a codebase.
+Research from ETH Zürich (2026) found that auto-generated or verbose context
+files hurt agent performance while increasing costs by 20%+. Human-written,
+minimal files with specific non-obvious instructions showed consistent
+improvements.
 
 The implication: context files are high-leverage but dangerous. Every bad line multiplies across every task. The question isn't whether to have them, but what goes in them and what doesn't.
 
@@ -23,10 +27,10 @@ Context comes from multiple levels. Each layer has different properties:
 ### Cross-agent harness context
 
 Fullsend also has a static, cross-agent context source: harnesses may declare
-peer guidance about their stable capabilities and limits, and Fullsend selects
+peer guidance about their stable capabilities and limits, and fullsend selects
 it using the recipient's effective entity slots. This guidance is distinct from
 repository-specific instructions and current run outcomes
-([ADR 0176](../ADRs/0176-give-agents-context-about-enabled-peers.md)).
+([ADR 0178](../ADRs/0178-give-agents-context-about-enabled-peers.md)).
 
 ## Per-repo context best practices
 

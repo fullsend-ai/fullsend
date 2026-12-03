@@ -1,5 +1,5 @@
 ---
-title: "176. Give Agents Context About Enabled Peers"
+title: "178. Give Agents Context About Enabled Peers"
 status: Accepted
 relates_to:
   - agent-architecture
@@ -10,7 +10,7 @@ topics:
   - entities
 ---
 
-# 176. Give Agents Context About Enabled Peers
+# 178. Give Agents Context About Enabled Peers
 
 Date: 2026-11-24
 
@@ -39,7 +39,7 @@ live run results.
 entity slots in harnesses and binds those slots to repository-owned sources.
 This ADR aims to give each run concise, trustworthy context about enabled peer
 agents that can handle the same kinds of entities, without introducing a
-coordinator or changing how Fullsend decides which agent should act.
+coordinator or changing how fullsend decides which agent should act.
 
 ## Options
 
@@ -87,14 +87,14 @@ unless that configuration provides it.
 ## Forge scope
 
 This decision is forge-neutral and filters on normalized entity kinds and
-harness slots. It applies where Fullsend has validated entity and model-context
+harness slots. It applies where fullsend has validated entity and model-context
 support: GitHub and GitLab work items and change proposals, and Jira work items
 under ADR 0079. Forgejo and additional entity kinds remain outside this scope
 until their entity, discovery, context, and execution support is validated.
 
 ## Consequences
 
-- Harness authors can describe stable capabilities once and have Fullsend
+- Harness authors can describe stable capabilities once and have fullsend
   include the note only for recipients with matching effective slots.
 - Slot-based filtering avoids using permission roles as context selectors while
   leaving authorization and entity-source policy unchanged.
