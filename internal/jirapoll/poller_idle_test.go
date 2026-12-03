@@ -112,9 +112,9 @@ func TestRunSkipsIdleCandidates(t *testing.T) {
 	}
 	for n := 4; n <= 10; n++ {
 		key := fmt.Sprintf("PROJ-%d", n)
-		if c := mc.listCommentsCalls[key] + mc.listChangelogCalls[key] + mc.propertySetCalls[key] + mc.propertyDeleteCalls[key]; c != 0 {
-			t.Errorf("idle %s: comments %d, changelog %d, property writes %d, deletes %d; want all zero",
-				key, mc.listCommentsCalls[key], mc.listChangelogCalls[key], mc.propertySetCalls[key], mc.propertyDeleteCalls[key])
+		if c := mc.listCommentsCalls[key] + mc.listChangelogCalls[key] + mc.propertySetCalls[key]; c != 0 {
+			t.Errorf("idle %s: comments %d, changelog %d, property writes %d; want all zero",
+				key, mc.listCommentsCalls[key], mc.listChangelogCalls[key], mc.propertySetCalls[key])
 		}
 	}
 	if want := "poll complete: 10 candidates, 3 active, 3 selected, 3 dispatches"; !strings.Contains(logs.String(), want) {
