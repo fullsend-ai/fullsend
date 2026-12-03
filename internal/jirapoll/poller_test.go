@@ -68,11 +68,10 @@ type mockClient struct {
 	userGroupsCalls map[string]int // accountID -> GetUserGroups call count
 
 	// Per-issue call counts, so a test can show an issue cost nothing,
-	// including a write or a delete that the end state would not show.
-	listCommentsCalls   map[string]int // issueKey -> ListComments calls
-	listChangelogCalls  map[string]int // issueKey -> ListChangelog calls
-	propertySetCalls    map[string]int // issueKey -> SetEntityProperty calls
-	propertyDeleteCalls map[string]int // issueKey -> DeleteEntityProperty calls
+	// including a write that the end state would not show.
+	listCommentsCalls  map[string]int // issueKey -> ListComments calls
+	listChangelogCalls map[string]int // issueKey -> ListChangelog calls
+	propertySetCalls   map[string]int // issueKey -> SetEntityProperty calls
 
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
@@ -96,10 +95,9 @@ func newMockClient() *mockClient {
 		statusErr:      make(map[string]error),
 		myselfUser:     &jira.User{AccountID: "poller-service-account", AccountType: "atlassian", Active: true},
 
-		listCommentsCalls:   make(map[string]int),
-		listChangelogCalls:  make(map[string]int),
-		propertySetCalls:    make(map[string]int),
-		propertyDeleteCalls: make(map[string]int),
+		listCommentsCalls:  make(map[string]int),
+		listChangelogCalls: make(map[string]int),
+		propertySetCalls:   make(map[string]int),
 	}
 }
 
@@ -208,17 +206,6 @@ func (m *mockClient) SetEntityProperty(_ context.Context, issueKey, propKey stri
 		return err
 	}
 	m.properties[issueKey][propKey] = data
-	return nil
-}
-
-func (m *mockClient) DeleteEntityProperty(_ context.Context, issueKey, propKey string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.propertyDeleteCalls[issueKey]++
-
-	if props, ok := m.properties[issueKey]; ok {
-		delete(props, propKey)
-	}
 	return nil
 }
 
@@ -1481,6 +1468,11 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 	const legacyLockKey = "fullsend.poll.acme.platform.lock"
 	legacyLock := json.RawMessage(`{"id":"other-poller-uuid","ts":"` + now.Format(time.RFC3339) + `","phase":"running"}`)
 	mc.properties["PROJ-123"] = map[string]json.RawMessage{legacyLockKey: legacyLock}
+	mc.getPropertyHook = func(issueKey, propKey string) {
+		if propKey == legacyLockKey {
+			t.Errorf("read the legacy lock of %s", issueKey)
+		}
+	}
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
@@ -1498,9 +1490,6 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 	}
 	if got := string(mc.properties["PROJ-123"][legacyLockKey]); got != string(legacyLock) {
 		t.Errorf("legacy lock = %s, want it untouched", got)
-	}
-	if mc.propertyDeleteCalls["PROJ-123"] != 0 {
-		t.Errorf("deleted %d properties, want 0", mc.propertyDeleteCalls["PROJ-123"])
 	}
 	var checked string
 	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckPropertyKey("acme", "platform")], &checked); err != nil {
