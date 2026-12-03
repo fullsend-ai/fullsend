@@ -484,6 +484,10 @@ An objection counts when a maintainer posts it before the `/fs-code`
 comment. Once a request is approved, it is finished. A concern raised
 after that goes through [Revoking access](#revoking-access).
 
+Your own approval does not count toward your request. You do not
+comment `/fs-code` on your own request, and you do not approve its pull
+request.
+
 A Triage request has no 48-hour wait and no objection step. Once one
 maintainer has approved it on the issue, a maintainer comments
 `/fs-code`, and steps 4 and 5 apply with that one approval as the only
