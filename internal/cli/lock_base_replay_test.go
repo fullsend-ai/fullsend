@@ -316,23 +316,103 @@ func TestResolveFromLock_URLBaseAPIServerScriptKeepsChildEntry(t *testing.T) {
 	assert.Equal(t, apiScript, got, "the base's api server script is the cached copy LoadWithBase fetched from its source")
 }
 
+// A raw.githubusercontent.com base fetches api_servers[].script with its
+// containing directory (the production shape for GitHub-hosted bases), so
+// fullsend lock records a directory-type dependency. The replay resolves the
+// named script inside the named directory — the write path's shape is pinned
+// by the directory row of TestResolveFromLock_APIServerScriptReplayContract —
+// and the slot keeps the path LoadWithBase resolved.
+func TestResolveFromLock_URLBaseAPIServerScriptDirectoryDependency(t *testing.T) {
+	apiScript := []byte("#!/bin/sh\necho base api\n")
+	skillFiles := map[string][]byte{"SKILL.md": []byte("---\nname: gamma\n---\ngamma body\n")}
+	treeFetcher := gitfetch.TreeFetchFunc(func(_ context.Context, _, p, _, _ string) (map[string][]byte, error) {
+		if path.Base(p) == "scripts" {
+			return map[string][]byte{"api.sh": apiScript}, nil
+		}
+		return skillFiles, nil
+	})
+
+	// The base is served from the cache, so its raw URL needs no network;
+	// its api server script comes through the tree fetcher, with its
+	// containing directory.
+	baseURL := "https://raw.githubusercontent.com/test-org/base-repo/main/harness/base.yaml"
+	baseContent := []byte("role: test\napi_servers:\n  - name: api\n    script: scripts/api.sh\n")
+	gammaURL := "https://github.com/test-org/skills-repo/tree/main/skills/gamma#sha256=" + fetch.ComputeTreeHash(skillFiles)
+	allowlist := []string{"https://raw.githubusercontent.com/test-org/", "https://github.com/test-org/"}
+
+	dir := t.TempDir()
+	require.NoError(t, fetch.CachePut(dir, baseURL, baseContent))
+	writeTestFiles(t, dir, map[string]string{
+		"agents/mine.md": "# my agent\n",
+		"harness/code.yaml": fmt.Sprintf("base: %q\nagent: agents/mine.md\nskills:\n  - %q\nallowed_remote_resources:\n  - %q\n  - %q\n",
+			baseURL+"#sha256="+fetch.ComputeSHA256(baseContent), gammaURL, allowlist[0], allowlist[1]),
+		"config.yaml": fmt.Sprintf("allowed_remote_resources:\n  - %q\n  - %q\n", allowlist[0], allowlist[1]),
+	})
+
+	before, after := lockThenReplay(t, dir, fetch.FetchPolicy{}, allowlist, treeFetcher)
+
+	// fullsend lock records the script as a directory-type dependency, the
+	// shape a raw.githubusercontent.com base produces for a script with a
+	// directory component.
+	lf, err := lock.Load(filepath.Join(dir, "lock.yaml"))
+	require.NoError(t, err)
+	entry := lf.Lookup("code")
+	require.NotNil(t, entry)
+	var scriptDep *lock.DependencyEntry
+	for i := range entry.Dependencies {
+		if entry.Dependencies[i].Field == "api_servers[0].script" {
+			scriptDep = &entry.Dependencies[i]
+		}
+	}
+	require.NotNil(t, scriptDep, "the lock must record api_servers[0].script as a dependency")
+	assert.Equal(t, "https://raw.githubusercontent.com/test-org/base-repo/main/scripts/api.sh", scriptDep.URL)
+	assert.Equal(t, "directory", scriptDep.Type)
+	assert.Equal(t, fetch.ComputeTreeHash(map[string][]byte{"api.sh": apiScript}), scriptDep.SHA256)
+
+	// The restored path names the script file inside the directory named
+	// after the script's source directory, not the anonymous cache tree.
+	require.Len(t, after.APIServers, 1)
+	assert.Equal(t, "api", after.APIServers[0].Name)
+	assert.False(t, harness.IsURL(after.APIServers[0].Script))
+	assert.Equal(t, "api.sh", filepath.Base(after.APIServers[0].Script))
+	assert.Equal(t, "scripts", filepath.Base(filepath.Dir(after.APIServers[0].Script)))
+	got, err := os.ReadFile(after.APIServers[0].Script)
+	require.NoError(t, err, "the replayed api_servers[0].script must name a readable local file")
+	assert.Equal(t, apiScript, got)
+	info, err := os.Stat(after.APIServers[0].Script)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&0o111, "the replayed api server script is executable")
+	assert.Equal(t, before.APIServers[0].Script, after.APIServers[0].Script,
+		"replay keeps the cached path LoadWithBase resolved")
+}
+
 // Each row pins one edge of the api_servers lock-replay contract, replaying a
 // hand-written entry against a hand-built harness (the recorder side is
 // compose's, pinned by the lockThenReplay tests above at index 0): an entry
 // dispatches on its recorded field name and replaces only a merged slot that
 // still holds the recorded URL, so it can never write a foreign slot — not at
-// another index, not through another field family's entry.
+// another index, not through another field family's entry, not with a
+// malformed or non-canonical index — and a directory-type entry resolves the
+// named script inside its named directory.
 func TestResolveFromLock_APIServerScriptReplayContract(t *testing.T) {
 	content := []byte("#!/bin/sh\necho locked\n")
 	hash := fetch.ComputeSHA256(content)
 	const slotURL = "https://example.com/scripts/api.sh"
 	const otherURL = "https://example.com/scripts/other.sh"
+	// A directory-type dependency, the shape a raw.githubusercontent.com base
+	// produces for a script with a directory component: its replay resolves
+	// the named script inside the named directory.
+	const dirURL = "https://example.com/scripts-dir"
+	const dirScriptURL = "https://example.com/scripts-dir/api.sh"
+	dirFiles := map[string][]byte{"api.sh": content}
+	dirTreeHash := fetch.ComputeTreeHash(dirFiles)
 
 	for name, tc := range map[string]struct {
-		entry     lock.DependencyEntry
-		slots     []harness.APIServer
-		hostFiles []harness.HostFile
-		changed   map[int]bool
+		entry      lock.DependencyEntry
+		slots      []harness.APIServer
+		hostFiles  []harness.HostFile
+		changed    map[int]bool
+		wantSuffix string
 	}{
 		"an entry at index 1 replaces merged slot 1": {
 			entry: lock.DependencyEntry{Field: "api_servers[1].script", URL: slotURL, SHA256: hash},
@@ -355,10 +435,32 @@ func TestResolveFromLock_APIServerScriptReplayContract(t *testing.T) {
 			slots:     []harness.APIServer{{Name: "api", Script: slotURL}},
 			hostFiles: []harness.HostFile{{Src: slotURL}},
 		},
+		"an api_servers entry never writes a host_files slot": {
+			entry:     lock.DependencyEntry{Field: "api_servers[0].script", URL: slotURL, SHA256: hash},
+			slots:     []harness.APIServer{{Name: "api", Script: slotURL}},
+			hostFiles: []harness.HostFile{{Src: slotURL}},
+			changed:   map[int]bool{0: true},
+		},
+		"a directory-type entry replaces the slot with the named script inside its named directory": {
+			entry:      lock.DependencyEntry{Field: "api_servers[0].script", URL: dirScriptURL, SHA256: dirTreeHash, Type: "directory"},
+			slots:      []harness.APIServer{{Name: "api", Script: dirScriptURL}},
+			changed:    map[int]bool{0: true},
+			wantSuffix: "/scripts-dir/api.sh",
+		},
+		"a malformed index is a no-op": {
+			entry: lock.DependencyEntry{Field: "api_servers[zero].script", URL: slotURL, SHA256: hash},
+			slots: []harness.APIServer{{Name: "api", Script: slotURL}},
+		},
+		"a non-canonical index format is a no-op": {
+			entry: lock.DependencyEntry{Field: "api_servers[+0].script", URL: slotURL, SHA256: hash},
+			slots: []harness.APIServer{{Name: "api", Script: slotURL}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			require.NoError(t, fetch.CachePut(root, slotURL, content))
+			_, err := fetch.CachePutDir(root, dirURL, dirFiles)
+			require.NoError(t, err)
 
 			h := &harness.Harness{
 				APIServers:             tc.slots,
@@ -374,13 +476,18 @@ func TestResolveFromLock_APIServerScriptReplayContract(t *testing.T) {
 				beforeHost = h.HostFiles[0].Src
 			}
 
+			wantSuffix := tc.wantSuffix
+			if wantSuffix == "" {
+				wantSuffix = "/content"
+			}
+
 			entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{tc.entry}}
-			_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
 			require.NoError(t, err)
 
 			for i, s := range h.APIServers {
 				if tc.changed[i] {
-					assert.True(t, strings.HasSuffix(s.Script, "/content"), "slot %d replaced by the cached copy", i)
+					assert.True(t, strings.HasSuffix(s.Script, wantSuffix), "slot %d replaced by the cached copy", i)
 					got, err := os.ReadFile(s.Script)
 					require.NoError(t, err)
 					assert.Equal(t, content, got, "slot %d", i)
@@ -392,7 +499,7 @@ func TestResolveFromLock_APIServerScriptReplayContract(t *testing.T) {
 				}
 			}
 			if len(h.HostFiles) > 0 {
-				assert.Equal(t, beforeHost, h.HostFiles[0].Src, "a host_files entry is verification-only")
+				assert.Equal(t, beforeHost, h.HostFiles[0].Src, "a host_files slot is only written by a host_files entry")
 			}
 		})
 	}

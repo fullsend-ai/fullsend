@@ -1301,6 +1301,7 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 	scriptFiles := map[string][]byte{"other.sh": []byte("#!/bin/sh\n")}
 	scriptHash := fetch.ComputeTreeHash(scriptFiles)
 	scriptURL := scriptsURL + "/missing.sh"
+	apiScriptURL := scriptsURL + "/other.sh"
 
 	pluginFiles := map[string][]byte{"plugin.json": []byte(`{"name": "broken"}`)}
 	pluginHash := fetch.ComputeTreeHash(pluginFiles)
@@ -1319,6 +1320,9 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 	tests := []struct {
 		name    string
 		failing lock.DependencyEntry
+		// extra entries are applied before the failing one; each must
+		// succeed, so the failure lands mid-replay, after a write.
+		extra   []lock.DependencyEntry
 		set     func(h *harness.Harness)
 		wantErr string
 	}{
@@ -1339,6 +1343,16 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 			failing: scriptDep("validation_loop.script"),
 			set:     func(h *harness.Harness) { h.ValidationLoop.Script = scriptURL },
 			wantErr: "cached validation_loop.script",
+		},
+		{
+			name:    "api_servers script write then pre_script chmod",
+			failing: scriptDep("pre_script"),
+			extra:   []lock.DependencyEntry{{Field: "api_servers[0].script", URL: apiScriptURL, SHA256: scriptHash, Type: "directory"}},
+			set: func(h *harness.Harness) {
+				h.APIServers = append(h.APIServers, harness.APIServer{Name: "api", Script: apiScriptURL})
+				h.PreScript = scriptURL
+			},
+			wantErr: "cached pre_script",
 		},
 		{
 			name:    "plugin chmodDirFiles",
@@ -1384,7 +1398,7 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 				return h
 			}
 
-			entry := &lock.HarnessLock{Dependencies: append(slices.Clone(commonDeps), tt.failing)}
+			entry := &lock.HarnessLock{Dependencies: append(append(slices.Clone(commonDeps), tt.extra...), tt.failing)}
 			h := newHarness()
 			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.ErrorContains(t, err, tt.wantErr)
