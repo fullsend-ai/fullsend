@@ -326,6 +326,11 @@ const (
 	// AuthProviderJira configures actor authorization for Jira-sourced
 	// events (jira-poll input driver).
 	AuthProviderJira = "jira"
+	// AuthProviderForgejo grants Fullsend roles to Forgejo users by plain
+	// username for one Forgejo repository. repos install renders it from
+	// the repository's own repos.yaml entry; it is never inherited from
+	// config.base.yaml.
+	AuthProviderForgejo = "forgejo"
 )
 
 // Values of the jira authorization provider's labels: field, which picks
@@ -352,19 +357,23 @@ func ValidJiraLabelModes() []string {
 // AuthorizationProvider identifies an opt-in authorization backend
 // that supplements the default collaborator-API permission check.
 //
-// Write, Triage, and Labels apply only to the jira provider: they map Jira
-// groups and account IDs to the Fullsend write and triage roles, and pick
-// the rule for Jira label-added events.
+// Write and Triage apply to the jira and forgejo providers. For jira they
+// map Jira groups and account IDs to the Fullsend write and triage roles,
+// and Labels picks the rule for Jira label-added events. For forgejo,
+// Triage, Write and Admin list plain Forgejo usernames (Users) granted the
+// Fullsend triage, write and admin roles.
 type AuthorizationProvider struct {
 	Provider string         `yaml:"provider"`
 	Write    *JiraActorList `yaml:"write,omitempty"`
 	Triage   *JiraActorList `yaml:"triage,omitempty"`
+	Admin    *JiraActorList `yaml:"admin,omitempty"`
 	Labels   string         `yaml:"labels,omitempty"`
 }
 
-// JiraActorList names the Jira actors granted one Fullsend role by the
-// jira authorization provider. Groups are Jira group names (or group IDs);
-// accounts are Jira account IDs.
+// JiraActorList names the actors granted one Fullsend role by the jira or
+// forgejo authorization provider. For jira, groups are Jira group names
+// (or group IDs) and accounts are Jira account IDs. For forgejo, users are
+// plain Forgejo usernames; the other fields are rejected.
 //
 // GroupsFrom and AccountsFrom name an environment variable that holds the
 // list instead, as comma-separated values, so the list stays out of a
@@ -376,12 +385,14 @@ type JiraActorList struct {
 	GroupsFrom   string   `yaml:"groups_from,omitempty"`
 	Accounts     []string `yaml:"accounts,omitempty"`
 	AccountsFrom string   `yaml:"accounts_from,omitempty"`
+	// Users lists plain Forgejo usernames (forgejo provider only).
+	Users []string `yaml:"users,omitempty"`
 }
 
-// IsEmpty reports whether l lists no group and no account, and names no
+// IsEmpty reports whether l lists no group, account or user, and names no
 // environment variable to read them from.
 func (l *JiraActorList) IsEmpty() bool {
-	return l == nil || (len(l.Groups) == 0 && len(l.Accounts) == 0 && l.GroupsFrom == "" && l.AccountsFrom == "")
+	return l == nil || (len(l.Groups) == 0 && len(l.Accounts) == 0 && len(l.Users) == 0 && l.GroupsFrom == "" && l.AccountsFrom == "")
 }
 
 // Resolved returns the groups and accounts l grants. Inline entries are
@@ -468,6 +479,34 @@ var jiraProviderKeys = map[string]bool{"provider": true, "write": true, "triage"
 // mapping.
 var jiraActorListKeys = map[string]bool{"groups": true, "groups_from": true, "accounts": true, "accounts_from": true}
 
+// forgejoProviderKeys are the keys allowed in a provider: forgejo entry.
+var forgejoProviderKeys = map[string]bool{"provider": true, "triage": true, "write": true, "admin": true}
+
+// forgejoRoleKeys are the forgejo provider's role lists, in role order.
+var forgejoRoleKeys = []string{"triage", "write", "admin"}
+
+// forgejoUserListKeys are the keys allowed in a forgejo provider
+// triage:/write:/admin: mapping.
+var forgejoUserListKeys = map[string]bool{"users": true}
+
+// forgejoUsernamePattern matches a plain Forgejo username: letters,
+// digits, '-', '_' and '.', starting with a letter or digit. Forgejo also
+// refuses a trailing or repeated '-', '_' or '.', which
+// ValidForgejoUsername checks.
+var forgejoUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+// forgejoUsernameSpecialRun matches what Forgejo refuses in a username
+// after the leading character: two consecutive '-', '_' or '.', or one at
+// the end.
+var forgejoUsernameSpecialRun = regexp.MustCompile(`[-._]{2,}|[-._]$`)
+
+// ValidForgejoUsername reports whether name is a plain Forgejo username,
+// as the forgejo authorization provider requires: no '@' prefix, e-mail
+// address, team or organization reference.
+func ValidForgejoUsername(name string) bool {
+	return len(name) <= 40 && forgejoUsernamePattern.MatchString(name) && !forgejoUsernameSpecialRun.MatchString(name)
+}
+
 // UnmarshalYAML implements yaml.Unmarshaler. Per-repo config is decoded
 // without strict field checking, so a jira provider entry's keys (and its
 // write:/triage: keys) are checked here: a misspelled key would otherwise
@@ -489,6 +528,21 @@ func (p *AuthorizationProvider) UnmarshalYAML(value *yaml.Node) error {
 		// A merge key can supply provider, labels or list keys from another
 		// mapping, bypassing the key checks below.
 		return managedFieldError(value, "authorization: merge keys (<<) are not supported in a provider entry")
+	}
+	if value.Kind == yaml.MappingNode && mappingValue(value, "provider") == AuthProviderForgejo {
+		if err := checkMappingKeys(value, forgejoProviderKeys, "authorization: forgejo provider"); err != nil {
+			return err
+		}
+		for _, key := range forgejoRoleKeys {
+			if v := mappingNode(value, key); v != nil && v.Kind == yaml.MappingNode {
+				if mappingNode(v, "<<") != nil {
+					return managedFieldError(v, "authorization: merge keys (<<) are not supported in forgejo provider "+key)
+				}
+				if err := checkMappingKeys(v, forgejoUserListKeys, "authorization: forgejo provider "+key); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if value.Kind == yaml.MappingNode && mappingValue(value, "provider") == AuthProviderJira {
 		if err := checkMappingKeys(value, jiraProviderKeys, "authorization: jira provider"); err != nil {
@@ -526,6 +580,20 @@ func (p *AuthorizationProvider) UnmarshalYAML(value *yaml.Node) error {
 			p.Triage = &JiraActorList{}
 		}
 		if err := validateJiraProvider(*p); err != nil {
+			return fmt.Errorf("authorization: %w", err)
+		}
+	}
+	if p.Provider == AuthProviderForgejo {
+		// A present but null role key grants no one, like an empty list.
+		for _, l := range []struct {
+			key  string
+			list **JiraActorList
+		}{{"triage", &p.Triage}, {"write", &p.Write}, {"admin", &p.Admin}} {
+			if *l.list == nil && yamlKeyIsNull(value, l.key) {
+				*l.list = &JiraActorList{}
+			}
+		}
+		if err := validateForgejoProvider(*p); err != nil {
 			return fmt.Errorf("authorization: %w", err)
 		}
 	}
@@ -622,6 +690,9 @@ func validateJiraProvider(p AuthorizationProvider) error {
 				return fmt.Errorf("jira provider %s.%s_from: invalid environment variable name %q: use letters, digits and underscores, not starting with a digit", l.name, f.field, f.from)
 			}
 		}
+		if l.list.Users != nil {
+			return fmt.Errorf("jira provider %s: users is only valid for provider %q", l.name, AuthProviderForgejo)
+		}
 		for _, g := range l.list.Groups {
 			if strings.TrimSpace(g) == "" {
 				return fmt.Errorf("jira provider %s.groups: empty group name", l.name)
@@ -631,6 +702,39 @@ func validateJiraProvider(p AuthorizationProvider) error {
 			if strings.TrimSpace(a) == "" {
 				return fmt.Errorf("jira provider %s.accounts: empty account ID", l.name)
 			}
+		}
+	}
+	return nil
+}
+
+// validateForgejoProvider checks a provider: forgejo entry: only users
+// lists under triage, write and admin, each entry a plain Forgejo username
+// listed once per role.
+func validateForgejoProvider(p AuthorizationProvider) error {
+	if p.Labels != "" {
+		return fmt.Errorf("forgejo provider: labels is only valid for provider %q", AuthProviderJira)
+	}
+	for _, l := range []struct {
+		name string
+		list *JiraActorList
+	}{{"triage", p.Triage}, {"write", p.Write}, {"admin", p.Admin}} {
+		if l.list == nil {
+			continue
+		}
+		if l.list.Groups != nil || l.list.Accounts != nil || l.list.GroupsFrom != "" || l.list.AccountsFrom != "" {
+			return fmt.Errorf("forgejo provider %s: only users is supported", l.name)
+		}
+		seen := make(map[string]bool, len(l.list.Users))
+		for _, u := range l.list.Users {
+			if !ValidForgejoUsername(u) {
+				return fmt.Errorf("forgejo provider %s.users: %q is not a plain Forgejo username (letters, digits, '-', '_' or '.', without '@', e-mail addresses or team names)", l.name, u)
+			}
+			// Forgejo usernames are case-insensitive.
+			k := strings.ToLower(u)
+			if seen[k] {
+				return fmt.Errorf("forgejo provider %s.users: %q is listed more than once", l.name, u)
+			}
+			seen[k] = true
 		}
 	}
 	return nil
@@ -794,7 +898,7 @@ func ValidEffort(level string) bool { return slices.Contains(validEffortLevels, 
 
 // ValidAuthorizationProviders returns the set of recognized authorization provider names.
 func ValidAuthorizationProviders() []string {
-	return []string{AuthProviderOwnersFile, AuthProviderJira}
+	return []string{AuthProviderOwnersFile, AuthProviderJira, AuthProviderForgejo}
 }
 
 // DefaultAgentRoles returns the standard set of agent roles installed
@@ -1474,12 +1578,23 @@ func (c *perRepoConfig) ValidateAuthorization() error {
 			return fmt.Errorf("authorization[%d]: duplicate provider %q", i, p.Provider)
 		}
 		seenProviders[p.Provider] = true
-		if p.Provider == AuthProviderJira {
+		switch p.Provider {
+		case AuthProviderJira:
+			if p.Admin != nil {
+				return fmt.Errorf("authorization[%d]: admin is only valid for provider %q", i, AuthProviderForgejo)
+			}
 			if err := validateJiraProvider(p); err != nil {
 				return fmt.Errorf("authorization[%d]: %w", i, err)
 			}
-		} else if p.Write != nil || p.Triage != nil || p.Labels != "" {
-			return fmt.Errorf("authorization[%d]: write, triage and labels are only valid for provider %q", i, AuthProviderJira)
+		case AuthProviderForgejo:
+			if err := validateForgejoProvider(p); err != nil {
+				return fmt.Errorf("authorization[%d]: %w", i, err)
+			}
+		default:
+			if p.Write != nil || p.Triage != nil || p.Admin != nil || p.Labels != "" {
+				return fmt.Errorf("authorization[%d]: write and triage are only valid for providers %q and %q, admin only for provider %q, and labels only for provider %q",
+					i, AuthProviderJira, AuthProviderForgejo, AuthProviderForgejo, AuthProviderJira)
+			}
 		}
 	}
 	return nil

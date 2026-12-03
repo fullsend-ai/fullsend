@@ -148,6 +148,25 @@ func (o ManagedConfig) WithTraceContext(tc *TraceContextConfig) ManagedConfig {
 	return ManagedConfig{cfg: cp}
 }
 
+// WithAuthorization returns a copy of o whose authorization list is a deep
+// copy of providers, preserving nil (inherit) versus empty (no providers).
+// The receiver is not modified.
+func (o ManagedConfig) WithAuthorization(providers []AuthorizationProvider) ManagedConfig {
+	cp := o.clone()
+	cp.Authorization = cloneAuthorizationSlice(providers)
+	return ManagedConfig{cfg: cp}
+}
+
+// DeclaresAuthorizationProvider reports whether this layer's own
+// authorization list names provider. Like the authorization accessors it
+// has no parent fallback.
+func (o ManagedConfig) DeclaresAuthorizationProvider(provider string) bool {
+	if o.cfg == nil {
+		return false
+	}
+	return slices.ContainsFunc(o.cfg.Authorization, func(p AuthorizationProvider) bool { return p.Provider == provider })
+}
+
 // ExplicitRoles returns the roles declared by this layer and whether the
 // layer declares roles at all. Unlike the layered ConfigRoles accessor it
 // does not fall back to code defaults, so an explicit value that equals a
@@ -322,6 +341,9 @@ func LayerOnBase(overlay PerRepoConfigWriter, baseYAML []byte) (PerRepoConfigWri
 	var base perRepoConfig
 	if err := yaml.Unmarshal(baseYAML, &base); err != nil {
 		return nil, fmt.Errorf("parsing base config: %w", err)
+	}
+	if err := rejectBaseForgejoGrants(&base); err != nil {
+		return nil, err
 	}
 	base.parent = &perRepoDefaults{}
 	cloned.parent = &base
@@ -650,8 +672,8 @@ func cloneAuthorizationSlice(in []AuthorizationProvider) []AuthorizationProvider
 	return out
 }
 
-// cloneAuthorizationProvider deep-copies p so the jira provider's lists
-// are not shared between layers.
+// cloneAuthorizationProvider deep-copies p so the jira and forgejo
+// providers' lists are not shared between layers.
 func cloneAuthorizationProvider(p AuthorizationProvider) AuthorizationProvider {
 	cloneList := func(l *JiraActorList) *JiraActorList {
 		if l == nil {
@@ -660,10 +682,12 @@ func cloneAuthorizationProvider(p AuthorizationProvider) AuthorizationProvider {
 		out := *l
 		out.Groups = slices.Clone(l.Groups)
 		out.Accounts = slices.Clone(l.Accounts)
+		out.Users = slices.Clone(l.Users)
 		return &out
 	}
 	p.Write = cloneList(p.Write)
 	p.Triage = cloneList(p.Triage)
+	p.Admin = cloneList(p.Admin)
 	return p
 }
 

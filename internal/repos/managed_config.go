@@ -310,6 +310,9 @@ func validateManifestManaged(m *Manifest) error {
 	if err := validateManagedBlock("defaults.config", m.Defaults.Config); err != nil {
 		return err
 	}
+	if err := rejectSharedForgejoGrants("defaults.config", m.Defaults.Config); err != nil {
+		return err
+	}
 	for _, p := range []struct {
 		name string
 		cfg  *PlatformConfig
@@ -321,6 +324,9 @@ func validateManifestManaged(m *Manifest) error {
 			return err
 		}
 		if err := validateManagedBlock(p.name+".config", p.cfg.Config); err != nil {
+			return err
+		}
+		if err := rejectSharedForgejoGrants(p.name+".config", p.cfg.Config); err != nil {
 			return err
 		}
 		if p.name == ForgeGitHub {
@@ -341,6 +347,9 @@ func validateManifestManaged(m *Manifest) error {
 			if err := validateManagedBlock(field, entry.Config); err != nil {
 				return err
 			}
+			if err := rejectSharedForgejoGrants(field, entry.Config); err != nil {
+				return err
+			}
 			if p.name == ForgeGitHub {
 				if err := rejectGitLabOnlyInferenceKeys(field, entry.Config); err != nil {
 					return err
@@ -359,6 +368,41 @@ func validateManifestManaged(m *Manifest) error {
 			}
 			if err := validateManagedMintAndWIF(merged); err != nil {
 				return fmt.Errorf("%s: merged managed configuration: %w", field, err)
+			}
+		}
+	}
+	return validateForgejoManaged(m)
+}
+
+// rejectSharedForgejoGrants refuses a forgejo authorization provider in a
+// managed-configuration layer other than a Forgejo repository entry's own
+// config: defaults.config and the github and gitlab sections are shared or
+// belong to another forge, and a Forgejo grant must stay scoped to the one
+// instance and repository that declares it.
+func rejectSharedForgejoGrants(field string, o config.ManagedConfig) error {
+	if o.DeclaresAuthorizationProvider(config.AuthProviderForgejo) {
+		return fmt.Errorf("%s: authorization provider %q grants Fullsend roles for one Forgejo repository and cannot be shared or inherited; declare it in that repository's forgejo.instances[].repos[].config.authorization",
+			field, config.AuthProviderForgejo)
+	}
+	return nil
+}
+
+// validateForgejoManaged checks the managed configuration a Forgejo
+// repository entry with its own config renders: defaults.config with the
+// entry's config over it.
+func validateForgejoManaged(m *Manifest) error {
+	if m.Forgejo == nil {
+		return nil
+	}
+	for i, inst := range m.Forgejo.Instances {
+		for j, r := range inst.Repos {
+			entryCfg := r.Config.managed()
+			if r.WorkflowHost || !entryCfg.IsSet() {
+				continue
+			}
+			merged := m.mergeManagedConfig(nil, RepoEntry{Config: entryCfg})
+			if err := config.ValidateMergedManaged(merged); err != nil {
+				return fmt.Errorf("forgejo.instances[%d].repos[%d].config: merged managed configuration: %w", i, j, err)
 			}
 		}
 	}

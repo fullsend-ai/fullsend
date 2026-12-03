@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
 )
 
 // ForgeForgejo names Forgejo repositories in selectors and results.
@@ -78,6 +80,74 @@ type ForgejoRepoEntry struct {
 	// repository receives its own copy of the workflow bundle and needs
 	// no workflow host.
 	Vendor *bool `yaml:"vendor,omitempty"`
+	// Config is this repository's own managed configuration (see
+	// ForgejoRepoConfig). A workflow host receives no managed
+	// configuration, so it cannot set one.
+	Config *ForgejoRepoConfig `yaml:"config,omitempty"`
+}
+
+// ForgejoRepoConfig is the config block of a Forgejo repository entry. It
+// accepts only authorization, and only the forgejo provider, which grants
+// Fullsend roles to plain Forgejo usernames:
+//
+//	config:
+//	  authorization:
+//	    - provider: forgejo
+//	      triage: {users: [carol]}
+//	      write: {users: [bob]}
+//	      admin: {users: [alice]}
+//
+// repos install renders it into this repository's managed
+// .fullsend/config.yaml over defaults.config. The grants belong to this
+// instance and path only: defaults.config, the github and gitlab sections
+// and config.base.yaml cannot declare a forgejo provider, and the same
+// path on another instance keeps its own entry and policy.
+type ForgejoRepoConfig struct {
+	// Authorization replaces the authorization list inherited from
+	// defaults.config. nil inherits it; an empty list renders none.
+	Authorization *[]config.AuthorizationProvider `yaml:"authorization,omitempty"`
+}
+
+// managed returns the block as a managed-configuration layer, or an unset
+// layer when it declares no authorization.
+func (c *ForgejoRepoConfig) managed() config.ManagedConfig {
+	if c == nil || c.Authorization == nil {
+		return config.ManagedConfig{}
+	}
+	return config.ManagedConfig{}.WithAuthorization(*c.Authorization)
+}
+
+// adminUsers returns the usernames the block grants the Fullsend admin
+// role.
+func (c *ForgejoRepoConfig) adminUsers() []string {
+	if c == nil || c.Authorization == nil {
+		return nil
+	}
+	for _, p := range *c.Authorization {
+		if p.Provider == config.AuthProviderForgejo && p.Admin != nil {
+			return p.Admin.Users
+		}
+	}
+	return nil
+}
+
+// validate checks the block of the repository entry at field.
+func (c *ForgejoRepoConfig) validate(field string, workflowHost bool) error {
+	if c == nil {
+		return nil
+	}
+	if workflowHost {
+		return fmt.Errorf("%s: a workflow host only publishes the workflow bundle and receives no managed configuration or grants; remove its config", field)
+	}
+	if c.Authorization == nil {
+		return nil
+	}
+	for i, p := range *c.Authorization {
+		if p.Provider != config.AuthProviderForgejo {
+			return fmt.Errorf("%s.authorization[%d]: provider %q is not supported on a Forgejo repository; use provider: %s", field, i, p.Provider, config.AuthProviderForgejo)
+		}
+	}
+	return validateManagedBlock(field, c.managed())
 }
 
 // ForgejoTarget is a declared Forgejo repository selected for an operation.
@@ -157,6 +227,9 @@ func (c *ForgejoConfig) validate() error {
 				return fmt.Errorf("%s %q is declared more than once on instance %q", rfield, r.Name, inst.Alias)
 			}
 			seen[k] = true
+			if err := r.Config.validate(fmt.Sprintf("%s.repos[%d].config", field, j), r.WorkflowHost); err != nil {
+				return err
+			}
 			if !r.WorkflowHost {
 				continue
 			}
@@ -242,6 +315,24 @@ func (m *Manifest) HasForgejo() bool {
 // any repository.
 func (m *Manifest) hasNonForgejoRepos() bool {
 	return m.TotalRepoCount() > 0
+}
+
+// forgejoEntry returns the manifest entry that declares t.
+func (m *Manifest) forgejoEntry(t ForgejoTarget) (ForgejoRepoEntry, bool) {
+	if m.Forgejo == nil {
+		return ForgejoRepoEntry{}, false
+	}
+	for _, inst := range m.Forgejo.Instances {
+		if !strings.EqualFold(inst.Alias, t.Alias) {
+			continue
+		}
+		for _, r := range inst.Repos {
+			if strings.EqualFold(r.Name, t.Path()) {
+				return r, true
+			}
+		}
+	}
+	return ForgejoRepoEntry{}, false
 }
 
 // forgejoTargets returns every declared Forgejo repository in manifest

@@ -751,7 +751,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return nil
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
-		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
+		lc := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo)
+		lc.ManifestPath = opts.manifest
+		lc.Warn = printer.StepWarn
+		lc.Confirm = forgejoConfirm(printer, opts.testForgejo)
+		results, err := lc.Install(ctx, sel.Targets)
 		printForgejoResults(os.Stdout, results)
 		if err != nil {
 			return fmt.Errorf("forgejo install: %w", err)

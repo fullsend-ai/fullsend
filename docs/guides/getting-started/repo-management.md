@@ -151,6 +151,14 @@ forgejo:
   and needs no host. Without either, install fails before any write and
   names the instance. `repos uninstall` refuses to remove the host while
   consumers declared in `repos.yaml` still depend on it.
+- **Human grants.** A repository entry's
+  `config.authorization` can list a `provider: forgejo` entry whose
+  `triage.users`, `write.users` and `admin.users` name plain Forgejo
+  usernames. `repos install` renders it into that repository's managed
+  `.fullsend/config.yaml` only. Before its first write, install warns
+  about each selected consumer or vendored repository that has no
+  `admin.users`; add your own username or a designated maintainer. See
+  [Forgejo human grants](../../cli/repos.md#forgejo-human-grants).
 - **Uninstall confirmation.** A selection that spans several repositories
   is confirmed once, as a whole, before anything is torn down.
 - **Compatibility.** `forgejo` is a new key in `repos.yaml`, and the

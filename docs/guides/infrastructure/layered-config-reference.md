@@ -547,7 +547,8 @@ The `status_notifications` field uses the same replace-if-set semantics as
 The `authorization` field is a list of authorization providers that
 supplement the default collaborator-API permission check. Native GitHub
 collaborator-API auth always runs implicitly; the list names additional
-backends. Two providers are supported, `owners_file` and `jira`:
+backends. Three providers are supported, `owners_file`, `jira` and
+`forgejo`:
 
 - `owners_file` — the dispatch routing logic checks the repo-root
   `OWNERS` file (and `OWNERS_ALIASES` if present) before falling back
@@ -567,6 +568,11 @@ backends. Two providers are supported, `owners_file` and `jira`:
   inherited from `config.base.yaml`, so there is no base fallback. See the
   [`authorization` field](../../reference/config-reference.md#authorization)
   for the keys and their effects.
+- `forgejo` — grants the Fullsend `triage`, `write` and `admin` roles to
+  plain Forgejo usernames for one Forgejo repository. `repos install`
+  renders it from that repository's own `repos.yaml` entry. A
+  `config.base.yaml` that declares it fails config loading. See
+  [Forgejo human grants](../../cli/repos.md#forgejo-human-grants).
 
 Both the bash routing path (built-in stages) and the Go harness-dispatch
 path (custom agents) consult OWNERS. The Go path keys the threshold on the

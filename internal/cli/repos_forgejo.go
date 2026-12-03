@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
 	"github.com/fullsend-ai/fullsend/internal/forge/forgejo"
@@ -20,6 +23,8 @@ type forgejoTestHooks struct {
 	lookupEnv   func(string) (string, bool)
 	oauth       repos.ForgejoOAuth
 	interactive bool
+	// stdin replaces os.Stdin for install's missing-admin question.
+	stdin io.Reader
 }
 
 // liveForgejoOAuth adapts forgejo.OAuth to repos.ForgejoOAuth.
@@ -97,6 +102,29 @@ func newForgejoLifecycle(m *repos.Manifest, dryRun bool, hooks *forgejoTestHooks
 		lc.Interactive = hooks.interactive
 	}
 	return lc
+}
+
+// forgejoConfirm returns the question install asks, after the
+// missing-admin advisory, in an interactive terminal. Only an explicit
+// "n" or "no" stops the install; an empty answer or end of input
+// continues, so the advisory never blocks by default.
+func forgejoConfirm(printer *ui.Printer, hooks *forgejoTestHooks) func(string) (bool, error) {
+	var in io.Reader = os.Stdin
+	if hooks != nil && hooks.stdin != nil {
+		in = hooks.stdin
+	}
+	return func(question string) (bool, error) {
+		printer.StepInfo(question)
+		line, err := bufio.NewReader(in).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "n", "no":
+			return false, nil
+		}
+		return true, nil
+	}
 }
 
 // othersFilter returns the selection for the github/gitlab lifecycle once

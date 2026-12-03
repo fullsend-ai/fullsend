@@ -94,6 +94,10 @@ authorization:                       # Extra sources of permission for triggerin
       groups_from: FULLSEND_JIRA_TRIAGE_GROUPS  # Or read a list from an environment variable (GitLab: use a name without the FULLSEND_ prefix)
       accounts: []
     labels: jira_editors             # Label-added events: jira_editors (default), allowlist, project_roles
+  - provider: forgejo                # Forgejo: Fullsend roles by plain username; rendered by repos install from the repo's own repos.yaml entry
+    triage: {users: [carol]}         # Fullsend role triage
+    write: {users: [bob]}            # Fullsend role write
+    admin: {users: [alice]}          # Fullsend role admin
 
 # ── Status notifications ─────────────────────────────────────
 status_notifications:
@@ -759,8 +763,9 @@ source. `--dry-run` reports the conversion without writing. Markerless
 
 ### `authorization`
 
-Lists extra sources of permission for triggering agents. There are two
-providers: `owners_file` for GitHub events and `jira` for Jira events.
+Lists extra sources of permission for triggering agents. There are three
+providers: `owners_file` for GitHub events, `jira` for Jira events, and
+`forgejo` for Forgejo repositories.
 
 #### `owners_file`
 
@@ -847,12 +852,46 @@ invalid `*_from` variable name fail config loading. See
 [Jira integration](../guides/user/jira-integration.md#actor-role-resolution)
 for the permissions each setting needs.
 
+#### `forgejo`
+
+Grants Fullsend roles to Forgejo users by plain username, for one Forgejo
+repository. Declare it in the repository's entry in `repos.yaml`
+(`forgejo.instances[].repos[].config.authorization`); `repos install` renders
+it into that repository's managed `.fullsend/config.yaml`. See
+[Forgejo human grants](../cli/repos.md#forgejo-human-grants).
+
+| Key | Meaning |
+|---|---|
+| `triage.users` | Forgejo usernames granted the fullsend `triage` role |
+| `write.users` | Forgejo usernames granted the fullsend `write` role |
+| `admin.users` | Forgejo usernames granted the fullsend `admin` role |
+
+- Each entry must be a plain Forgejo username: letters, digits, `-`, `_` and
+  `.`, starting with a letter or digit, with no trailing or repeated `-`,
+  `_` or `.`. An `@` prefix, an e-mail address, or a team or organization
+  name fails config loading. A name may appear once per list, compared
+  case-insensitively. Unknown keys, and `groups`, `accounts`, `*_from` or
+  `labels`, fail config loading.
+- A missing or empty list grants that role to no one.
+- The grant names a username, not an account. A renamed user loses the
+  grant until the list names the new username, and an account that later
+  takes the old username would match it. Update the lists when a user is
+  renamed or leaves.
+- The grants change only who may run Fullsend agents. They do not change
+  Forgejo repository permissions or the agents' workflow credentials.
+  Forgejo dispatch enforcement of the grants is tracked under
+  [#9642](https://github.com/fullsend-ai/fullsend/issues/9642).
+- A `config.base.yaml` that declares the `forgejo` provider fails config
+  loading. In `repos.yaml`, `defaults.config` and the `github` and `gitlab`
+  sections cannot declare it either.
+
 Default: absent (`owners_file` off; Jira resolves every event through the
 project role lookup). The field is
 not inherited from `config.base.yaml`: each repo opts in in its own
 `config.yaml`. Unknown or duplicate providers fail config validation, and also fail
-`jira-poll` and harness dispatch at load time, and
-`write`, `triage`, and `labels` are valid only on the `jira` provider. See
+`jira-poll` and harness dispatch at load time.
+`write` and `triage` are valid only on the `jira` and `forgejo` providers,
+`admin` only on `forgejo`, and `labels` only on `jira`. See
 [OWNERS file authorization](../guides/user/owners-file-authorization.md)
 for an `owners_file` setup walkthrough.
 
