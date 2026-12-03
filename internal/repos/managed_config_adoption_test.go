@@ -512,3 +512,44 @@ func TestProposedManifestEntry_ExpandsAliasesBeforeRelocation(t *testing.T) {
 	_, siblingRuntime := parsed[0]["runtime"]
 	assert.False(t, siblingRuntime, "no sibling runtime key is suggested")
 }
+
+func TestProposedManifestEntry_CommentsEveryLineOfMultilineNote(t *testing.T) {
+	noteLines := func(t *testing.T, existing string) []string {
+		t.Helper()
+		current, err := overlayMapping([]byte(existing))
+		require.NoError(t, err)
+		got := proposedManifestEntry(adoptionCfg(), current)
+
+		// The snippet must stay valid YAML holding only the entry.
+		var parsed []map[string]any
+		require.NoError(t, yaml.Unmarshal([]byte(got), &parsed))
+		require.Len(t, parsed, 1)
+
+		lines := strings.Split(got, "\n")
+		start := -1
+		for i, l := range lines {
+			if strings.HasPrefix(l, "# note: repos.yaml cannot hold these settings as written") {
+				start = i
+				break
+			}
+		}
+		require.GreaterOrEqual(t, start, 0, "snippet carries the note:\n%s", got)
+		for _, l := range lines[start:] {
+			assert.True(t, strings.HasPrefix(l, "#"), "note line %q is not commented out", l)
+		}
+		return lines[start:]
+	}
+
+	t.Run("two strict-decode failures", func(t *testing.T) {
+		lines := noteLines(t, "not_a_real_setting: true\nalso_not_real: 1\n")
+		assert.GreaterOrEqual(t, len(lines), 2)
+		note := strings.Join(lines, "\n")
+		assert.Contains(t, note, "not_a_real_setting")
+		assert.Contains(t, note, "also_not_real")
+	})
+
+	t.Run("single strict-decode failure", func(t *testing.T) {
+		lines := noteLines(t, "not_a_real_setting: true\n")
+		assert.Len(t, lines, 1)
+	})
+}

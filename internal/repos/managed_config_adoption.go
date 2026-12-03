@@ -309,7 +309,13 @@ func proposedManifestEntry(cfg ResolvedConfig, current *yaml.Node) string {
 		if body, err := yaml.Marshal(entryCfg); err == nil {
 			var probe config.ManagedConfig
 			if err := yaml.Unmarshal(body, &probe); err != nil {
-				notes = append(notes, fmt.Sprintf("# note: repos.yaml cannot hold these settings as written: %v", err))
+				// The error can span several lines (joined field
+				// errors, yaml.v3 type errors); comment out each one
+				// so none lands in the snippet as YAML.
+				text := fmt.Sprintf("note: repos.yaml cannot hold these settings as written: %v", err)
+				for _, l := range strings.Split(text, "\n") {
+					notes = append(notes, "# "+l)
+				}
 			}
 		}
 	}
