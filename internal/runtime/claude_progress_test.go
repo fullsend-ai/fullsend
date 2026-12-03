@@ -2107,6 +2107,38 @@ func TestProgressParserMultiResultSumsTurns(t *testing.T) {
 	}
 }
 
+// TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage: a result with
+// no modelUsage falls back to usage, which Claude Code 2.1.306 reports per
+// segment and 2.1.334 as a running total. Either way the last result's usage
+// is kept and never summed, so neither version is double-counted. The turns
+// and output tokens are those of a live 2.1.306 run with three segments.
+func TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"result","subtype":"success","num_turns":19,"total_cost_usd":0.61,"usage":{"input_tokens":40,"output_tokens":16717}}`,
+		`{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.62,"usage":{"input_tokens":3,"output_tokens":62}}`,
+		`{"type":"result","subtype":"success","num_turns":5,"total_cost_usd":0.70,"usage":{"input_tokens":9,"output_tokens":4661}}`,
+	}, "\n")
+
+	var buf bytes.Buffer
+	metrics := &RunMetrics{}
+	if err := progressParser(strings.NewReader(stream), ui.New(&buf), metrics); err != nil {
+		t.Fatalf("progressParser returned error: %v", err)
+	}
+	if metrics.NumTurns != 25 {
+		t.Errorf("num_turns = %d, want 25 (19+1+5, per segment)", metrics.NumTurns)
+	}
+	if metrics.InputTokens != 9 || metrics.OutputTokens != 4661 {
+		t.Errorf("in=%d out=%d, want 9 and 4661 (the last result's usage, not summed)",
+			metrics.InputTokens, metrics.OutputTokens)
+	}
+	if metrics.TotalCostUSD != 0.70 {
+		t.Errorf("cost = %v, want 0.70 (a running total)", metrics.TotalCostUSD)
+	}
+	if metrics.PerModelUsage != nil {
+		t.Errorf("PerModelUsage = %v, want nil without modelUsage", metrics.PerModelUsage)
+	}
+}
+
 // TestProgressParserMultiResultModelUsageNotDoubleCounted: modelUsage is a
 // session running total, so a steered or retried session with two results
 // records the last one, not their sum.

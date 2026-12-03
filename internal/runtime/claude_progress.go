@@ -165,8 +165,11 @@ type contentItem struct {
 // resultEvent represents a result NDJSON event from Claude Code's stream-json
 // output, containing execution metrics. A session writes one per segment: one
 // for the prompt, and one more each time a background task's completion
-// resumes it after its final answer. NumTurns and Usage cover that segment
-// only; TotalCostUSD and ModelUsage are running totals for the session.
+// resumes it after its final answer. NumTurns covers that segment only;
+// TotalCostUSD and ModelUsage are running totals for the session. Usage is per
+// segment, and for the top-level loop only, in Claude Code 2.1.306, the image
+// pin (seen in the agents nightly streams); 2.1.334 derives it from
+// modelUsage, a running total. Either way it is kept last-wins, never summed.
 type resultEvent struct {
 	Type         string  `json:"type"`
 	Subtype      string  `json:"subtype"`
@@ -180,9 +183,10 @@ type resultEvent struct {
 		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	} `json:"usage"`
-	// ModelUsage is keyed by model id and, unlike Usage (top-level loop
-	// only), includes sub-agent activity. Like TotalCostUSD it is a running
-	// total for the session, not a per-result delta.
+	// ModelUsage is keyed by model id and, unlike Usage on 2.1.306
+	// (top-level loop only), includes sub-agent activity. Like
+	// TotalCostUSD it is a running total for the session, not a
+	// per-result delta.
 	ModelUsage map[string]claudeModelUsage `json:"modelUsage"`
 }
 
@@ -699,7 +703,8 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 		// Authoritative totals from the result event overwrite the
 		// incremental snapshot. They are session running totals (NumTurns
 		// is made one by parseClaudeStream; the token counts are when the
-		// result carries modelUsage), so a later result (a session
+		// result carries modelUsage, and the last segment's without it on
+		// Claude Code 2.1.306; see resultEvent), so a later result (a session
 		// resumed by a background task, or a steered or retried run)
 		// replaces an earlier one — PerModelUsage included, which is
 		// assigned rather than merged so nothing is counted twice.
