@@ -30,6 +30,12 @@ type Config struct {
 	// any other marker. The pattern must be anchored with ^ and $.
 	TrustedLeadingLine     *regexp.Regexp
 	MaxTrustedLeadingLines int
+
+	// MinimizeSuperseded, when set, folds the earlier comments this result
+	// supersedes once the new comment is created: see MinimizeSuperseded.
+	// Callers set it for result markers whose newest comment replaces the
+	// earlier ones, not for notices that sit beside a result.
+	MinimizeSuperseded bool
 }
 
 // EffectiveMaxSize returns the size limit a comment body is capped at:
@@ -85,7 +91,67 @@ func PostComment(ctx context.Context, client forge.Client, owner, repo string, n
 		return "", 0, fmt.Errorf("creating comment: %w", err)
 	}
 	printer.StepDone("Comment created")
+	if cfg.MinimizeSuperseded {
+		MinimizeSuperseded(ctx, client, owner, repo, number, cfg.Marker, created, printer)
+	}
 	return created.HTMLURL, created.ID, nil
+}
+
+// MinimizeSuperseded folds, as OUTDATED, the comments on the thread that
+// the newly created comment newest supersedes: comments posted before it
+// whose body starts with marker and whose author is exactly newest's
+// author — the identity that just posted. newest itself stays visible, and
+// so does any comment from another author or one posted after newest.
+// When newest's author is unknown nothing is minimized: matching on the
+// marker alone would fold a comment anyone could write. Nothing is
+// minimized either when newest's ID is unknown (0).
+//
+// It is best effort and returns nothing: the new comment is already
+// posted, so a listing or minimize failure is logged and the earlier
+// comments stay visible. Forges that cannot minimize (GitLab, Forgejo)
+// leave every earlier comment as it is.
+func MinimizeSuperseded(ctx context.Context, client forge.Client, owner, repo string, number int, marker string, newest *forge.IssueComment, printer *ui.Printer) {
+	if newest == nil || newest.Author == "" || strings.TrimSpace(marker) == "" {
+		printer.StepInfo("Posting identity unknown; earlier comments left visible")
+		return
+	}
+	// Without newest's ID there is no way to tell older comments from newer.
+	if newest.ID == 0 {
+		printer.StepInfo("New comment ID unknown; earlier comments left visible")
+		return
+	}
+	comments, err := client.ListIssueComments(ctx, owner, repo, number)
+	if err != nil {
+		printer.StepWarn(fmt.Sprintf("Could not list comments to fold superseded results: %v", err))
+		return
+	}
+	var stale []forge.IssueComment
+	for _, c := range comments {
+		// Comment IDs increase, so a higher ID was posted later (by a
+		// concurrent run) and is not superseded. Comparing IDs holds even
+		// when a lagging listing lacks newest.
+		if c.ID >= newest.ID {
+			continue
+		}
+		if c.Author == newest.Author && c.NodeID != "" && strings.HasPrefix(c.Body, marker) {
+			stale = append(stale, c)
+		}
+	}
+	if len(stale) == 0 {
+		return
+	}
+
+	printer.StepStart(fmt.Sprintf("Minimizing %d superseded comment(s)", len(stale)))
+	for _, c := range stale {
+		if err := client.MinimizeComment(ctx, c.NodeID, "OUTDATED"); err != nil {
+			if forge.IsNotSupported(err) {
+				printer.StepInfo("Minimize not supported on this forge; earlier comments left visible")
+				return
+			}
+			printer.StepWarn(fmt.Sprintf("Could not minimize comment %d: %v", c.ID, err))
+		}
+	}
+	printer.StepDone("Superseded comments minimized")
 }
 
 // UpdateComment replaces the body of a comment created in this same run
