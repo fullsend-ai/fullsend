@@ -1,0 +1,149 @@
+---
+title: "101. Apply repos.yaml on merge under a mint installer role"
+status: Accepted
+relates_to:
+  - agent-infrastructure
+  - governance
+  - security-threat-model
+topics:
+  - installation
+  - repos
+  - mint
+  - upgrades
+---
+
+# 101. Apply repos.yaml on merge under a mint installer role
+
+Date: 2026-12-03
+
+## Status
+
+Accepted
+
+<!-- ADRs are point-in-time records, but not fully frozen after acceptance.
+     Minor annotations are welcome: cross-references to related ADRs, short
+     notes linking to newer decisions, or clarifying remarks. However, do not
+     substantially rewrite the Context, Decision, or Consequences sections. If
+     the decision itself needs to change, write a new ADR that supersedes this
+     one. For evolving design narrative, use docs/architecture.md. -->
+
+## Context
+
+[ADR 0057](0057-repos-management.md) makes `repos.yaml` the declared state of a
+per-repository installation.
+[ADR 0123](0123-tenant-configuration-from-repos-yaml.md) expects administrators
+to keep that file in git. But a person must still run `fullsend repos install`
+to apply the file, and that person must have admin rights on the repository.
+Install writes repository variables and secrets before it commits the scaffold
+(ordering from [#6122](https://github.com/fullsend-ai/fullsend/issues/6122)).
+Only an admin can write variables and secrets.
+
+Because of this, each first install, release upgrade and configuration change
+waits for an admin. Few people have admin rights. On 2026-12-02, GitHub stopped
+`pull_request_target` runs in public repositories
+([ADR 0164](0164-run-the-shim-on-pull-request-for-same-repo-prs.md)). Fullsend
+released a fix. But many repositories stayed broken until an admin ran install.
+Contributors who offered the fix could not deliver it
+([#10013](https://github.com/fullsend-ai/fullsend/issues/10013)).
+
+Automation for this task must have a privileged token. This token must not
+become a new secret in each repository.
+[ADR 0029](0029-central-token-mint-secretless-fullsend.md) gives the direction:
+App private keys are only in the mint. Workflows use OIDC to receive
+short-lived tokens. The mint gives tokens only to workflows with an accepted
+provenance. [ADR 0073](0073-named-mint-privilege-levels.md) gives each mint
+role named privilege levels.
+
+This ADR makes the merge of a reviewed change to `repos.yaml` the method to
+install, upgrade and configure fullsend in a repository. This method does not
+need a person with admin rights at that time. It does not keep an App private
+key in the repository.
+
+## Options
+
+- **Keep the admin-run install.** This option adds no new privileged
+  automation. But upgrades continue to wait for admins, and repositories
+  continue to drift.
+- **A per-repository or per-org App with its private key in a repository
+  secret.** `actions/create-github-app-token` can use this key. But each
+  adopting repository then holds a long-lived key that can write secrets and
+  workflows. This does not agree with ADR 0029.
+- **A hosted service that receives webhooks and applies changes.** The
+  repository holds no key. But fullsend must operate and secure one more
+  service. Actions already runs all other fullsend jobs.
+- **A managed workflow that receives an `installer` token from the mint.** The
+  keys stay in the mint. The workflow uses the provenance checks and privilege
+  levels that the mint has now. It runs where fullsend runs now.
+
+## Decision
+
+We use a managed `repos.yaml` workflow. This workflow applies the manifest
+after a merge, with a token from a new mint `installer` role. Thus a reviewed
+merge changes the installation of a repository, not an admin on a local
+computer.
+
+- **Managed workflow.** `repos install` adds a thin caller workflow next to the
+  shim. The caller calls a reusable workflow in `fullsend-ai/fullsend` at the
+  `fullsend_ref` of the repository. The workflow does these tasks:
+  - On a pull request that changes `repos.yaml`, it runs
+    `repos install --dry-run`. It writes the result in a comment. The result
+    also shows missing prerequisites.
+  - On a push to the default branch that changes `repos.yaml`, it runs
+    `repos install`.
+  - On a schedule, it runs `repos status`. When drift occurs, it opens one
+    issue or updates that issue.
+  - It installs the CLI release that agrees with `fullsend_ref`.
+- **Installer role.** The mint adds an `installer` role with two levels. The
+  `read` level is for dry runs and status checks. The `write` level is for
+  apply, with the Contents, Pull requests, Workflows, Variables and Secrets
+  permissions. The mint gives `write` only to the reusable apply workflow from
+  `fullsend-ai/fullsend`. That workflow must run on a push to the default
+  branch. The token is only for the calling repository. When a manifest lists
+  other repositories, this workflow does not apply the manifest to them.
+- **The merge of `repos.yaml` is privileged.** `repos install` adds a code
+  owners entry for `repos.yaml` and for the managed workflow files. Pull
+  requests from forks do not get a dry run, because the mint gives no token to
+  fork contexts.
+- **Install does not write to the default branch.** Sometimes apply must change
+  `repos.yaml` itself, for example `fullsend_ref` or generated defaults. Then
+  apply opens a pull request with that change. It does not push the change.
+  Thus apply cannot start itself again, and a person reviews each manifest
+  change.
+- **Secrets are not in git.** The workflow writes only secret values that it
+  can calculate or that it already has. It does not make credentials. The dry
+  run and `repos status` show missing secrets. An admin supplies each missing
+  secret one time.
+
+Admins can continue to run `repos install` directly. The scheduled status check
+then shows each difference from `repos.yaml`.
+
+## Forge scope
+
+- **GitHub:** This ADR decides GitHub.
+- **GitLab:** The same lifecycle applies through merge request pipelines,
+  default-branch pipelines and pipeline schedules. GitLab CI cannot receive
+  tokens from the mint now. Thus the identity is an `installer` role in the
+  GitLab role-credential registry. This role is a project access token with the
+  Maintainer role. A protected, masked variable holds the token. The rotation
+  of this token without an admin is an open question. A subsequent decision
+  will close it.
+- **Forgejo:** This ADR does not decide Forgejo. An operator continues to apply
+  Forgejo installations with `repos install`. A subsequent decision will examine
+  Forgejo Actions with the same workflow.
+
+## Consequences
+
+- A release upgrade or a configuration change goes into effect in a repository
+  when a person merges a pull request. Thus maintainers and onboarding teams
+  can deliver urgent fixes in a pull request.
+- The mint holds a role that can write secrets and workflows. Some orgs do not
+  accept this on a shared mint. These orgs must operate a self-managed mint, as
+  ADR 0029 already lets them do.
+- Each repository must install the `installer` App. An admin does this one
+  time. The repository must also keep a code owners rule on `repos.yaml`.
+- Apply with an App token has two dependencies: a sign-off identity
+  ([#8514](https://github.com/fullsend-ai/fullsend/issues/8514)) and
+  organization-level inference secrets
+  ([#9959](https://github.com/fullsend-ai/fullsend/issues/9959)).
+- An operator must continue to apply a multi-repository manifest to the
+  repositories other than the repository that holds the manifest.
