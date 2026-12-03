@@ -7514,8 +7514,12 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 		ext := strings.ToLower(filepath.Ext(path))
 
 		// JSONL and NDJSON are sanitized record by record so one record never
-		// rewrites another (#5705).
-		if ext == ".jsonl" || ext == ".ndjson" {
+		// rewrites another (#5705). Multi-document streams in files with other
+		// extensions (such as a .json file holding multiple records) are also
+		// recognized by content and handled per record rather than falling
+		// through to the plain-text scan.
+		isLines := ext == ".jsonl" || ext == ".ndjson" || (!security.IsJSONDocument(content) && security.IsJSONLines(content))
+		if isLines {
 			out, jsonLineFindings, scanErr := sanitizeLines(content, pipeline)
 			if scanErr != nil {
 				writeErrs = append(writeErrs, sanitizeFailure(path, relPath, scanErr, &unsanitizable))
@@ -7527,7 +7531,7 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 			// contains a marker-equal line (a re-scanned artifact, a fixture,
 			// or a line the agent wrote on purpose) does not raise a false
 			// error when this pass removed nothing.
-			if len(jsonLineFindings) > 0 {
+			if len(jsonLineFindings) > 0 || !bytes.Equal(out, content) {
 				alertOnRecordRemoval(printer, out)
 				findingCount += len(jsonLineFindings)
 				for _, f := range jsonLineFindings {
@@ -7557,7 +7561,7 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 				writeErrs = append(writeErrs, sanitizeFailure(path, relPath, jsonErr, &unsanitizable))
 				return nil
 			}
-			if len(jsonFindings) > 0 {
+			if len(jsonFindings) > 0 || !bytes.Equal(out, content) {
 				findingCount += len(jsonFindings)
 				for _, f := range jsonFindings {
 					if !quiet {
@@ -7745,7 +7749,7 @@ func alertOnRecordRemoval(printer *ui.Printer, sanitized []byte) {
 // The completion comment posts a count instead of the agent-chosen name at quiet
 // (failureStatusDetail, ADR 0163).
 func writeFailure(path, relPath string, writeErr error, unwritable *int) error {
-	*unwritable++
+	*unwritable = *unwritable + 1
 	quarantineErr := quarantineOutput(path)
 	return &outputFileFailure{path: path, err: errors.Join(
 		fmt.Errorf("could not write sanitized %s: %w", relPath, writeErr), quarantineErr)}
@@ -7758,7 +7762,7 @@ func writeFailure(path, relPath string, writeErr error, unwritable *int) error {
 // progress level; only the printed line is trimmed at quiet, and the completion
 // comment gets a count (failureStatusDetail, ADR 0163).
 func readFailure(path, relPath string, readErr error, unreadable *int) error {
-	*unreadable++
+	*unreadable = *unreadable + 1
 	quarantineErr := quarantineOutput(path)
 	return &outputFileFailure{path: path, err: errors.Join(
 		fmt.Errorf("could not read %s: %w", relPath, readErr), quarantineErr)}
@@ -7771,7 +7775,7 @@ func readFailure(path, relPath string, readErr error, unreadable *int) error {
 // progress level; only the printed line is trimmed at quiet, and the completion
 // comment gets a count (failureStatusDetail, ADR 0163).
 func walkFailure(outputDir, path string, walkErr error, unreadable *int) error {
-	*unreadable++
+	*unreadable = *unreadable + 1
 	relPath, err := filepath.Rel(outputDir, path)
 	if err != nil {
 		relPath = path
@@ -7786,7 +7790,7 @@ func walkFailure(outputDir, path string, walkErr error, unreadable *int) error {
 // and wraps the cause at every progress level; the completion comment gets a
 // count at quiet (failureStatusDetail, ADR 0163).
 func sanitizeFailure(path, relPath string, scanErr error, unsanitizable *int) error {
-	*unsanitizable++
+	*unsanitizable = *unsanitizable + 1
 	quarantineErr := quarantineOutput(path)
 	return &outputFileFailure{path: path, err: errors.Join(
 		fmt.Errorf("could not sanitize %s: %w", relPath, scanErr), quarantineErr)}
@@ -7811,7 +7815,7 @@ func quarantineOutput(path string) error {
 
 // unwritableOutputMarker replaces a file whose sanitized content could not be
 // computed or written. It is valid JSON so downstream parsers keep working.
-const unwritableOutputMarker = `{"error":"output removed because it could not be redacted"}`
+const unwritableOutputMarker = security.FailClosedUnwritableJSON
 
 // downloadFindingsFn extracts the sandbox-side findings directory. It is a
 // parameter of collectPostScanSecurityArtifacts rather than a package global so

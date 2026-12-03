@@ -593,7 +593,7 @@ func TestScanOutputFiles_HandlesJSONLAndNDJSON(t *testing.T) {
 		"{\"event\":\"body\",\"text\":\"MIIEpAIBAAKCAQEA0123456789abcdef\"}\n" +
 		"{\"event\":\"end\",\"text\":\"" + pemEnd + "\"}\n"
 
-	for _, ext := range []string{".jsonl", ".ndjson"} {
+	for _, ext := range []string{".jsonl", ".ndjson", ".json"} {
 		t.Run(ext, func(t *testing.T) {
 			t.Setenv("GITHUB_ACTIONS", "")
 			dir := t.TempDir()
@@ -612,6 +612,23 @@ func TestScanOutputFiles_HandlesJSONLAndNDJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings pins that
+// any byte change produced by the structural sanitizer is written to disk,
+// even if findings slice is empty, preventing silent data drops (#5705).
+func TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings(t *testing.T) {
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "doc.json")
+	require.NoError(t, os.WriteFile(docPath, []byte(`{"a": 1}`), 0o644))
+
+	stubDoc := func(in []byte, p *security.Pipeline) ([]byte, []security.Finding, error) {
+		return []byte(`{"a": 2}`), nil, nil
+	}
+	require.NoError(t, scanOutputFilesWithWriter(dir, "trace", "", ui.New(&bytes.Buffer{}), os.WriteFile, stubDoc, security.SanitizeJSONLines))
+	got, err := os.ReadFile(docPath)
+	require.NoError(t, err)
+	assert.Equal(t, `{"a": 2}`, string(got))
 }
 
 // TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine pins that a clean

@@ -304,6 +304,34 @@ func TestSanitizeJSONDocument_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T)
 	}
 }
 
+// TestSanitizeJSONDocument_SchemaFieldsInReversedOrderKept pins that schema
+// fields appearing in any key order (for example, "file" before "category" and
+// "severity") are recognized as structure rather than candidate key material,
+// so an all-caps filename like README before an enum like ssrf does not join into
+// an apparent mixed-upper run (#5705).
+func TestSanitizeJSONDocument_SchemaFieldsInReversedOrderKept(t *testing.T) {
+	p := OutputPipeline()
+	for _, file := range []string{"README", "LICENSE", "Makefile", "Makefile2"} {
+		t.Run(file, func(t *testing.T) {
+			doc := []byte(`{"action":"comment","repo":"acme/widgets","pr_number":12,` +
+				`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"quotes a key",` +
+				`"findings":[` +
+				`{"description":"quotes the ` + pemBegin + ` header","file":"a.go","category":"logic-error","severity":"high"},` +
+				`{"file":"` + file + `","category":"ssrf","severity":"critical","description":"quotes the ` + pemEnd + ` footer"}]}`)
+
+			out, findings, err := SanitizeJSONDocument(doc, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers themselves are masked")
+			assert.Contains(t, string(out), `"severity":"critical"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"file":"`+file+`"`, "a schema value is not body material")
+			assertReviewResultSchemaValid(t, out)
+		})
+	}
+}
+
 // TestSanitizeJSONDocument_ShortBodyChunksMasked pins that a body split into
 // chunks shorter than the material floor is still masked. Each chunk is too short
 // for the per-value test, so the run is decided on its joined text and every
@@ -738,6 +766,7 @@ func TestOutputRemoval(t *testing.T) {
 		"invalid json":  {failClosedInvalidJSON + "\n", "redaction would invalidate JSON", true},
 		"cross-record":  {failClosedCrossRecordJSON, "a secret spanned multiple records", true},
 		"spans members": {failClosedSpansMembersJSON, "a private key block spans JSON framing", true},
+		"unwritable":    {FailClosedUnwritableJSON, "it could not be redacted", true},
 		"bom prefixed":  {"\ufeff" + failClosedSpansMembersJSON, "a private key block spans JSON framing", true},
 		"bom and space": {"\ufeff " + failClosedInvalidJSON + "\r\n", "redaction would invalidate JSON", true},
 		"ordinary doc":  {`{"error":"not a removal marker"}`, "", false},
@@ -1433,6 +1462,16 @@ func TestSanitizeJSONDocument_LeavesUnsupportedInputAlone(t *testing.T) {
 	}
 }
 
+// TestIsJSONLines pins multi-document detection.
+func TestIsJSONLines(t *testing.T) {
+	assert.True(t, IsJSONLines([]byte("{\"a\":1}\n{\"b\":2}\n")))
+	assert.True(t, IsJSONLines([]byte("\ufeff{\"a\":1}\r\n{\"b\":2}\r\n")))
+	assert.False(t, IsJSONLines([]byte("{\"a\":1}\n")), "single record is not a multi-document stream")
+	assert.False(t, IsJSONLines([]byte("{\"a\":1}")), "single record without newline is not a stream")
+	assert.False(t, IsJSONLines([]byte("{\"a\":1}\nnot json\n")), "stream with non-JSON line is rejected")
+	assert.False(t, IsJSONLines([]byte("")), "empty content is not a stream")
+}
+
 // TestSanitizeJSONLines_NonJSONRecordsRedacted pins the text fallback for
 // records that are not valid JSON.
 func TestSanitizeJSONLines_NonJSONRecordsRedacted(t *testing.T) {
@@ -1923,6 +1962,34 @@ func TestSanitizeJSONLines_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
 			require.Len(t, lines, 3, "record count must not change")
 			assert.Contains(t, lines[1], `"category":"ssrf"`, "a schema value is not body material")
 			assert.Contains(t, lines[1], `"file":"`+file+`"`, "a schema value is not body material")
+			assert.NotContains(t, lines[0], "PRIVATE KEY-----")
+			assert.NotContains(t, lines[2], "PRIVATE KEY-----")
+			for _, line := range lines {
+				assert.True(t, json.Valid([]byte(line)), "every record must stay valid JSON: %s", line)
+			}
+		})
+	}
+}
+
+// TestSanitizeJSONLines_SchemaFieldsInReversedOrderKept is the JSONL record
+// counterpart of TestSanitizeJSONDocument_SchemaFieldsInReversedOrderKept.
+func TestSanitizeJSONLines_SchemaFieldsInReversedOrderKept(t *testing.T) {
+	p := OutputPipeline()
+	for _, file := range []string{"README", "LICENSE", "Makefile", "Makefile2"} {
+		t.Run(file, func(t *testing.T) {
+			content := []byte(
+				`{"note":"quotes the ` + pemBegin + ` header"}` + "\n" +
+					`{"file":"` + file + `","category":"ssrf","severity":"critical"}` + "\n" +
+					`{"note":"quotes the ` + pemEnd + ` footer"}` + "\n")
+
+			out, findings, err := SanitizeJSONLines(content, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			require.Len(t, lines, 3, "record count must not change")
+			assert.Contains(t, lines[1], `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, lines[1], `"file":"`+file+`"`, "a schema value is not body material")
+			assert.Contains(t, lines[1], `"severity":"critical"`, "a schema value is not body material")
 			assert.NotContains(t, lines[0], "PRIVATE KEY-----")
 			assert.NotContains(t, lines[2], "PRIVATE KEY-----")
 			for _, line := range lines {

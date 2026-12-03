@@ -22,6 +22,7 @@ const (
 	failClosedInvalidJSON      = `{"error":"output removed because redaction would invalidate JSON"}`
 	failClosedCrossRecordJSON  = `{"error":"output removed because output contained a cross-record secret"}`
 	failClosedSpansMembersJSON = `{"error":"output removed because a private key block spans JSON framing"}`
+	FailClosedUnwritableJSON   = `{"error":"output removed because it could not be redacted"}`
 )
 
 // privateKeyMask replaces each JSON string value that carries key material from a
@@ -43,6 +44,25 @@ func IsJSONDocument(doc []byte) bool {
 	return json.Valid(bytes.TrimSpace(bytes.TrimPrefix(doc, utf8BOM)))
 }
 
+// IsJSONLines reports whether content consists of two or more non-empty lines
+// where every non-empty line is a valid JSON document. Callers use it to detect
+// a multi-document JSON stream regardless of file extension (#5705).
+func IsJSONLines(content []byte) bool {
+	lines := bytes.Split(content, []byte("\n"))
+	nonEmpty := 0
+	for _, line := range lines {
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), utf8BOM))
+		if len(trimmed) == 0 {
+			continue
+		}
+		if !json.Valid(trimmed) {
+			return false
+		}
+		nonEmpty++
+	}
+	return nonEmpty >= 2
+}
+
 // restoreBOM puts back the UTF-8 BOM the structural path strips, so a
 // BOM-prefixed file keeps its encoding mark.
 func restoreBOM(original, sanitized []byte) []byte {
@@ -62,6 +82,7 @@ var outputRemovalMarkers = []struct {
 	{failClosedInvalidJSON, "redaction would invalidate JSON"},
 	{failClosedCrossRecordJSON, "a secret spanned multiple records"},
 	{failClosedSpansMembersJSON, "a private key block spans JSON framing"},
+	{FailClosedUnwritableJSON, "it could not be redacted"},
 }
 
 // OutputRemoval reports whether sanitized is a whole-file removal marker and
@@ -244,6 +265,37 @@ func pemBodyRuns(text []byte) []byte {
 	return material
 }
 
+// schemaConstrainedFields is the set of review schema keys whose values are
+// structural (enums, file paths, repository identifiers) rather than key material.
+// When a quoted marker pair covers a review result, these fields are protected
+// from joining candidate PEM body runs so schema validation is not broken (#5705).
+var schemaConstrainedFields = map[string]bool{
+	"action":     true,
+	"category":   true,
+	"severity":   true,
+	"file":       true,
+	"repo":       true,
+	"head_sha":   true,
+	"id":         true,
+	"dimension":  true,
+	"reason":     true,
+	"pr_number":  true,
+	"line":       true,
+	"actionable": true,
+}
+
+// isSchemaConstrainedField reports whether a value under memberKey is a
+// schema-constrained review field rather than candidate key material.
+func isSchemaConstrainedField(memberKey, value string) bool {
+	if !schemaConstrainedFields[memberKey] {
+		return false
+	}
+	if textCarriesKeyMaterial([]byte(value)) {
+		return false
+	}
+	return true
+}
+
 // jsonProvenance accumulates an order-preserving view of the decoded strings
 // in a document so a private-key block that spans members can be detected after
 // JSON decoding. The raw bytes are not usable for this: a member may encode a
@@ -255,7 +307,8 @@ type jsonProvenance struct {
 	// keys marks the entries in ranges that are object keys rather than string
 	// values. Key names are the document's structure, so a block that spans
 	// them is neutralized differently from a block that spans values.
-	keys []bool
+	keys       []bool
+	memberKeys []string
 }
 
 // decodedViewNormalizer normalizes decoded JSON text before it is matched for
@@ -265,13 +318,14 @@ var decodedViewNormalizer = NewUnicodeNormalizer()
 
 // addString appends one decoded key or string value to the view and records its
 // byte range so a match can be mapped back to the leaves that carry it.
-func (v *jsonProvenance) addString(s string, isKey bool) {
+func (v *jsonProvenance) addString(s string, isKey bool, memberKey string) {
 	s = decodedViewNormalizer.Scan(s).Sanitized
 	start := v.decoded.Len()
 	v.decoded.WriteString(s)
 	v.decoded.WriteByte('\n')
 	v.ranges = append(v.ranges, recordSpan{start: start, end: v.decoded.Len() - 1})
 	v.keys = append(v.keys, isKey)
+	v.memberKeys = append(v.memberKeys, memberKey)
 }
 
 // privateKeySpans is the result of looking for private-key blocks that span the
@@ -376,15 +430,13 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 	var group []int
 	var joined []byte
 	// bodySeeded says the current run was restarted at a recognized body line.
-	// Only then does a lowercase word break the run: before a body line, a
-	// lowercase fragment can still be part of a body split across members.
 	bodySeeded := false
 	flush := func() {
 		if len(group) == 0 {
 			bodySeeded = false
 			return
 		}
-		if pemBodyJoined(joined) {
+		if bodySeeded || pemBodyJoined(joined) {
 			for _, i := range group {
 				spans.covered[i] = true
 			}
@@ -403,7 +455,14 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			// the run (see the doc comment).
 			continue
 		}
-		material := pemBodyRuns(v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end])
+		valBytes := v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end]
+		if isSchemaConstrainedField(v.memberKeys[i], string(valBytes)) {
+			// A schema-constrained field (severity, category, file, etc.) is
+			// review structure, not key material: it never joins a candidate
+			// run and breaks any pending run (#5705).
+			flush()
+			continue
+		}
 		if v.valueCarriesKeyMaterial(i) {
 			// A value that is a complete body line on its own is covered by the
 			// main loop. It ends the preceding run — the structural values before
@@ -416,10 +475,8 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			flush()
 			bodySeeded = true
 		}
-		if material == nil || (bodySeeded && isLowerWord(material)) {
-			// A lowercase word after a recognized body line is a schema value or
-			// free text, not a body chunk: it breaks the run instead of joining
-			// it (#5705).
+		material := pemBodyRuns(valBytes)
+		if len(material) < 2 {
 			flush()
 			continue
 		}
@@ -427,22 +484,6 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 		joined = append(joined, material...)
 	}
 	flush()
-}
-
-// isLowerWord reports whether text is made only of lower-case ASCII letters, the
-// shape of a schema enum ("high", "critical", "ssrf") or a path segment. Such a
-// value cannot be a body chunk on its own — pemBodyJoined needs upper case — and
-// letting it join a run beside a recognized body line masked it (#5705).
-func isLowerWord(text []byte) bool {
-	if len(text) == 0 {
-		return false
-	}
-	for _, b := range text {
-		if b < 'a' || b > 'z' {
-			return false
-		}
-	}
-	return true
 }
 
 // valueCarriesKeyMaterial reports whether the decoded key or string value at
@@ -771,9 +812,10 @@ type jsonLineView struct {
 
 // jsonLineLeaf is one decoded object key or string value in a jsonLineView.
 type jsonLineLeaf struct {
-	record int
-	span   recordSpan
-	key    bool
+	record    int
+	span      recordSpan
+	key       bool
+	memberKey string
 }
 
 // newJSONLineView builds the decoded view of a stream whose non-empty records
@@ -790,9 +832,10 @@ func newJSONLineView(content []byte, spans []recordSpan) *jsonLineView {
 			view.decoded.Write(prov.decoded.Bytes())
 			for j, r := range prov.ranges {
 				view.leaves = append(view.leaves, jsonLineLeaf{
-					record: i,
-					span:   recordSpan{start: start + r.start, end: start + r.end},
-					key:    prov.keys[j],
+					record:    i,
+					span:      recordSpan{start: start + r.start, end: start + r.end},
+					key:       prov.keys[j],
+					memberKey: prov.memberKeys[j],
 				})
 			}
 		} else {
@@ -865,15 +908,13 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 	var group []int
 	var joined []byte
 	// bodySeeded says the current run was restarted at a recognized body line.
-	// Only then does a lowercase word break the run: before a body line, a
-	// lowercase fragment can still be part of a body split across records.
 	bodySeeded := false
 	flush := func() {
 		if len(group) == 0 {
 			bodySeeded = false
 			return
 		}
-		if pemBodyJoined(joined) {
+		if bodySeeded || pemBodyJoined(joined) {
 			for _, i := range group {
 				covered[v.leaves[i].record] = true
 			}
@@ -901,7 +942,12 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			}
 			continue
 		}
-		material := pemBodyRuns(text)
+		if isSchemaConstrainedField(leaf.memberKey, string(text)) {
+			// Schema-constrained review fields never join candidate runs and
+			// break any pending run (#5705).
+			flush()
+			continue
+		}
 		if textCarriesKeyMaterial(text) {
 			// A recognized body line covers its own record and ends the preceding
 			// run, so structural values before it are not joined into a mask with
@@ -911,10 +957,8 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			flush()
 			bodySeeded = true
 		}
-		if material == nil || (bodySeeded && isLowerWord(material)) {
-			// A lowercase word after a recognized body line is a schema value or
-			// free text, not a body chunk: it breaks the run instead of joining
-			// it (#5705).
+		material := pemBodyRuns(text)
+		if len(material) < 2 {
 			flush()
 			continue
 		}
@@ -940,8 +984,8 @@ func collectJSONLeaves(doc []byte) *jsonProvenance {
 	prov := &jsonProvenance{}
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.UseNumber()
-	var walkValue func()
-	walkValue = func() {
+	var walkValue func(memberKey string)
+	walkValue = func(memberKey string) {
 		tok, err := dec.Token()
 		if err != nil {
 			return
@@ -959,21 +1003,21 @@ func collectJSONLeaves(doc []byte) *jsonProvenance {
 					if !ok {
 						return
 					}
-					prov.addString(key, true)
-					walkValue()
+					prov.addString(key, true, "")
+					walkValue(key)
 				}
 				_, _ = dec.Token() // consume the closing delimiter
 			case '[':
 				for dec.More() {
-					walkValue()
+					walkValue("")
 				}
 				_, _ = dec.Token() // consume the closing delimiter
 			}
 		case string:
-			prov.addString(t, false)
+			prov.addString(t, false, memberKey)
 		}
 	}
-	walkValue()
+	walkValue("")
 	return prov
 }
 
