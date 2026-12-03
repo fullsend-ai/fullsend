@@ -553,9 +553,11 @@ maintainer whose own role is in question does not count.
 
 - **Stepping down.** You can give up a role at any time. Open the issue
   yourself, or ask a maintainer to open it and confirm in a comment.
-  You keep the roles below the one you give up unless you ask to give
-  those up too. For example, a maintainer who steps down stays a
-  writer. Giving up the Admin role changes none of your other roles.
+  Stepping down removes only the roles you name. You keep any other
+  role you are listed under in
+  [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml).
+  If you want a lower role that you are not listed under, request it as
+  [Requesting a role](#requesting-a-role) describes.
 - **Inactivity.** Any maintainer may open the issue for someone with no
   contributions or reviews for 6 months or more. The issue mentions the
   person by GitHub username, so that they are notified and can respond.

@@ -148,8 +148,9 @@ If you no longer wish to serve as a maintainer, open an issue in
 [fullsend-ai/org](https://github.com/fullsend-ai/org) that says so, as
 [Revoking access](LADDER.md#revoking-access) describes. A maintainer
 can open it for you if you confirm in a comment on it. You will be
-removed from the `@fullsend-ai/maintainers` team. You keep the Write
-role, and the code owner approval that comes with it, unless you ask to
-give that up too. Stepping down is normal
-and carries no stigma. Contributions are always welcome regardless of
-maintainer status.
+removed from the `@fullsend-ai/maintainers` team. Any other role you
+are listed under stays as it is. If you are not on the Write teams and
+want to keep approving pull requests, request the Write role as
+[Requesting a role](LADDER.md#requesting-a-role) describes. Stepping
+down is normal and carries no stigma. Contributions are always welcome
+regardless of maintainer status.
