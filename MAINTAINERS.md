@@ -150,7 +150,6 @@ If you no longer wish to serve as a maintainer, open an issue in
 can open it for you if you confirm in a comment on it. You will be
 removed from the `@fullsend-ai/maintainers` team. You keep the Write
 role, and the code owner approval that comes with it, unless you ask to
-give that up too. If you are not yet on the Write teams, the same pull
-request adds you to them. Stepping down is normal
+give that up too. Stepping down is normal
 and carries no stigma. Contributions are always welcome regardless of
 maintainer status.
