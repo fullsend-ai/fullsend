@@ -1488,12 +1488,13 @@ type JiraDiscoveryScope struct {
 // every supported Jira source whose discovery is enabled, whether it is
 // translated from tracker.jira (poll.enabled: true) or declared under
 // entity_sources (discovery defaults to true). The jira-poll driver is an
-// event poller: it forwards each Jira event to the agents whose triggers
-// accept it, so its scope does not depend on agents[].entities bindings,
-// which select work for entity dispatch. The selected sources must share
-// one connection and query; their projects are unioned. Different
-// connections or queries are reported as unsupported. With no Jira lookup
-// scope at all it returns an error naming the configuration to add.
+// event poller: it forwards each Jira event, except a comment (ADR 0096), to
+// the agents whose triggers accept it, so its scope does not depend on
+// agents[].entities bindings, which select work for entity dispatch. The
+// selected sources must share one connection and query; their projects are
+// unioned. Different connections or queries are reported as unsupported.
+// With no Jira lookup scope at all it returns an error naming the
+// configuration to add.
 func (ec *EntityConfig) JiraDiscoveryScope() (*JiraDiscoveryScope, error) {
 	if ec.legacySourceErr != nil {
 		return nil, ec.legacySourceErr

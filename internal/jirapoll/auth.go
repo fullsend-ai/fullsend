@@ -26,9 +26,10 @@ const (
 	// roster): to label-added events under the
 	// jira_editors rule, which the dispatch gate authorizes by Jira's Edit
 	// Issues permission, not by actor.role; and, when the entry sets no
-	// lists, to events that are neither slash commands nor label
-	// additions, so that they never require the admin-only project role
-	// roster. With no jira entry the roster resolves every event, so
+	// lists, to every event that is not a label addition, so that none
+	// requires the admin-only project role roster. A comment, typed
+	// command or not, starts no agent on Jira (ADR 0096), so it needs no
+	// role. With no jira entry the roster resolves every event, so
 	// nothing is left unresolved.
 	roleNotResolved
 )
@@ -49,12 +50,11 @@ const unresolvedRole = "none"
 //   - otherwise a label-added event follows the labels: rule (jira_editors: not
 //     resolved; allowlist: the lists; project_roles: the roster);
 //   - any other event uses the lists when any are configured;
-//   - otherwise a slash-command comment uses the project role roster,
-//     and every remaining event is not resolved.
+//   - otherwise the event is not resolved.
 //
 // Only roleFromProjectRoles events make the poller load the roster, so a
-// setup whose jira entry uses the lists without labels: project_roles, or
-// only label triggers under jira_editors, never calls GET /project/{key}/role.
+// setup whose jira entry does not select labels: project_roles never calls
+// GET /project/{key}/role.
 func (p *Poller) roleSourceFor(event JiraEvent) roleSource {
 	if !p.opts.Authorization.Configured {
 		return roleFromProjectRoles
@@ -75,11 +75,6 @@ func (p *Poller) roleSourceFor(event JiraEvent) roleSource {
 	}
 	if auth.HasLists() {
 		return roleFromLists
-	}
-	if event.Type == "comment_added" {
-		if cmd, _ := extractCommand(event.CommentBody); cmd != "" {
-			return roleFromProjectRoles
-		}
 	}
 	return roleNotResolved
 }

@@ -680,8 +680,10 @@ discovery setting: the managed config from `repos.yaml` layered over its
 Discovery is enabled by `tracker.jira.poll.enabled: true`, which is
 normalized in memory to the `jira` entity source, or by a Jira entity source
 with `discovery` enabled (the default). Agent `entities` bindings do not
-affect it: the `jira-poll` driver is an event poller that forwards each event
-to the agents whose triggers accept it. The Jira site, project, and query are
+affect it: the `jira-poll` driver is an event poller that forwards each event,
+except a comment, which starts no agent on Jira
+([ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md)), to the
+agents whose triggers accept it. The Jira site, project, and query are
 read only from that configuration. No flag or environment variable supplies
 them. Install does not rewrite the configuration: migrating `tracker` is a
 separate, explicit step.

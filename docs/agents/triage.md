@@ -53,6 +53,11 @@ webhook (or the polling backstop) still starts a dispatch, but the agent job exi
 without running triage. A Developer-or-higher member can then comment
 `/fs-triage` on the issue to start triage.
 
+On Jira, comments start no agent, so `/fs-triage` starts nothing there. To
+run triage on a Jira issue, add the `ready-for-triage` label, removing it
+first if the issue still has it. See
+[Ask for an agent with a label](../guides/user/jira-integration.md#ask-for-an-agent-with-a-label).
+
 ## Control labels
 
 These labels are managed by the triage agent. It decides the triage

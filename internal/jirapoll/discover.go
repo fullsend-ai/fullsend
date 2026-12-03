@@ -53,8 +53,8 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 	// filter by, so comments/changelog entries are bounded by a backfill
 	// window instead: only entries within FirstPollBackfillWindow of now
 	// produce events. This lets a poll cycle catch activity that happened
-	// shortly before the poller started watching an issue (e.g., a slash
-	// command left on an issue moments before setup) without flooding
+	// shortly before the poller started watching an issue (e.g., a label
+	// added to an issue moments before setup) without flooding
 	// dispatch for issues with a long history. maxSeen still tracks the
 	// true latest activity regardless of the window, so the checkpoint
 	// advances past all history and cycle two doesn't re-flood on it.
@@ -124,10 +124,9 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 		// comment is modified — observed Cloud behavior rather than a
 		// documented contract, and modifications other than body edits
 		// (e.g. visibility changes) may also bump it — so an edit to an
-		// already-seen comment (e.g. adding a slash command to an old
-		// comment) is still detected after lastCheck has moved past its
-		// creation time. Either timestamp alone is enough to consider
-		// the comment; skip only when neither parses.
+		// already-seen comment is still detected after lastCheck has
+		// moved past its creation time. Either timestamp alone is enough
+		// to consider the comment; skip only when neither parses.
 		activityAt, createdErr := parseJiraTimestamp(comment.Created)
 		edited := false
 		if comment.Updated != "" {
@@ -163,10 +162,9 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 		// Attribute the event to whoever's action surfaced it. For an
 		// edit-detected comment that is the editor (updateAuthor), NOT the
 		// original author: a user with Edit-All-Comments can rewrite
-		// someone else's comment to inject a slash command, and running
-		// that attacker-authored text under the original author's role
-		// would bypass the ADR 0054 authorization gate. Fall back to the
-		// author when updateAuthor is unset (Jira omits it on unedited
+		// someone else's comment, and that text must not carry the
+		// original author's role (ADR 0054). Fall back to the author
+		// when updateAuthor is unset (Jira omits it on unedited
 		// comments) or when the edit baseline was unusable.
 		author := comment.Author
 		if edited && comment.UpdateAuthor.AccountID != "" {
@@ -273,8 +271,8 @@ func (p *Poller) mapChangelogItem(ctx context.Context, item jira.ChangeItem, iss
 			// status endpoint) can never resolve by retrying, so drop the
 			// transition rather than propagating: a propagated error fails
 			// the whole issue every cycle, which would perpetually block
-			// dispatch of the issue's OTHER events (e.g. slash-command
-			// comments) to protect a transition kind no router consumes
+			// dispatch of the issue's OTHER events (e.g. label
+			// changes) to protect a transition kind no router consumes
 			// yet. Genuinely transient errors still propagate for a
 			// next-cycle retry.
 			if errors.Is(err, forge.ErrNotFound) || errors.Is(err, forge.ErrForbidden) {

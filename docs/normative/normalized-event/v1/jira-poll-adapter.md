@@ -11,7 +11,7 @@ extends [NormalizedEvent v1](README.md) for `jira-poll` input drivers.
 - **Out of scope:** Jira webhooks, Service Desk, sprint/board events, and forge
   change-proposal routing (e.g. `/fs-fix`) — those stages require a
   `change_proposal` entity and are triggered from forge webhooks or poll drivers
-  on the code repo, not from Jira issue comments alone.
+  on the code repo, not from Jira issues.
 
 ## Schema extensions
 
@@ -80,6 +80,13 @@ whitespace-delimited token of the first line; `instruction` is the remainder of
 the first line after the command (same rules as
 [README — execution ref projection](README.md)).
 
+The adapter still emits a `comment_added` event for a new or edited comment
+(an edited one has `source.raw_action: updated`), with or without a
+`command`. On Jira such an event starts no agent: the poller evaluates no
+harness trigger for it
+([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)). A
+person asks for an agent by adding a label.
+
 ## Actor mapping
 
 > **ADR 0107 target contract — not yet implemented:** The bot-role and
@@ -91,7 +98,7 @@ the first line after the command (same rules as
 |-------|--------|
 | `actor.id` | Jira `accountId` (preferred) or `name` when accountId unavailable |
 | `actor.kind` | For the target adapter contract, `bot` only when Jira's authoritative account metadata identifies an app or the adapter configuration identifies the authenticated poller as a verified service identity; otherwise `human`. A display-name automation pattern alone is insufficient. The current compatibility poller may retain its legacy heuristics until it adopts the ADR 0107 target implementation. |
-| `actor.role` | `none` for target bots; for humans, from the source the `jira` authorization provider selects ([Authorization v1](../../authorization/v1/README.md#forge-native-permission-mapping), [ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)): from its lists, `write` or `triage` for listed actors and `none` otherwise; from the Jira project role, `admin` for Administrators, `write` for Developers, `read` for other named project roles, `external` when the actor does not hold any project role; `none` when the role is not resolved (label additions under a `jira` entry's `labels: jira_editors`, and non-command events when a `jira` entry sets no lists and not `labels: project_roles`). With no `jira` entry, every event takes its role from the Jira project role. Cross-system identity resolution (Jira user → GitHub user → repo permission) is not performed; the Jira project is the authorization boundary for Jira-sourced events. |
+| `actor.role` | `none` for target bots; for humans, from the source the `jira` authorization provider selects ([Authorization v1](../../authorization/v1/README.md#forge-native-permission-mapping), [ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)): from its lists, `write` or `triage` for listed actors and `none` otherwise; from the Jira project role, `admin` for Administrators, `write` for Developers, `read` for other named project roles, `external` when the actor does not hold any project role; `none` when the role is not resolved (label additions under a `jira` entry's `labels: jira_editors`, and every event other than a label addition when a `jira` entry sets no lists and not `labels: project_roles`). With no `jira` entry, every event takes its role from the Jira project role. Cross-system identity resolution (Jira user → GitHub user → repo permission) is not performed; the Jira project is the authorization boundary for Jira-sourced events. |
 | `actor.bot_role` | Provider lookup of the verified bot identity; the canonical fullsend role when recognized, otherwise `null` |
 | `actor.role_verified` | `true` when bot-role or Jira project-role lookup completed, including a no-match result; `false` when resolution failed |
 | `actor.is_entity_author` | `true` when actor is the issue reporter |
@@ -142,20 +149,14 @@ than depending on either.
   [GitLab dispatch payload](README.md#gitlab-dispatch-payload), so user
   labels past the bound never reach the harness on this transport
   (fullsend's own control labels, `fullsend-fix` and `fullsend-no-fix`,
-  are kept past the bound, like on the GitLab transport); an `/fs-*`
-  command body that does not fit the dispatch budget fails the dispatch
-  instead of arriving shortened. On the GitLab target a command body is
-  carried whole through normalization so the door measures the complete
-  body; the GitHub target's transport has no fail-closed budget door
-  (its records travel whole through the dispatch file into the poll
-  job's matrix output), so there every body, command or not, keeps the
-  schema's 4096-code-point cap at normalization. A raw non-command body
-  past that cap is cut at normalization on both targets, before the
-  dispatch door sees it, so that guarantee covers what the schema
-  carries. Body-keyed triggers see the
-  adapter-truncated body, while the transported non-command body is
-  shortened further (the shortening ladder on the GitLab target; the
-  GitHub target carries the adapter-truncated body). On
+  are kept past the bound, like on the GitLab transport). No comment
+  reaches trigger matching or the dispatch door, because a comment starts
+  no agent on Jira
+  ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)),
+  so the comment body limits apply at normalization only: on the GitLab
+  target a command body is carried whole, and on the GitHub target every
+  body, command or not, keeps the schema's 4096-code-point cap. A raw
+  non-command body past that cap is cut on both targets. On
   the GitLab target the same labels bound is
   applied before trigger matching, so a trigger keyed on a label past the
   bound does not match: the matcher and the transported payload agree on
@@ -209,15 +210,15 @@ For forge-native events, `fullsend run` only fills in
 
 ## Example
 
-Issue comment with slash command:
+Label added to an issue:
 
 ```json
 {
   "repo": "acme/platform",
   "source": {
     "system": "jira",
-    "raw_type": "comment",
-    "raw_action": "created"
+    "raw_type": "changelog",
+    "raw_action": "updated"
   },
   "entity": {
     "kind": "work_item",
@@ -233,15 +234,14 @@ Issue comment with slash command:
     "is_entity_assignee": false
   },
   "transition": {
-    "kind": "comment_added",
-    "comment": {
-      "command": "/fs-triage",
-      "body": "/fs-triage check acceptance criteria",
-      "instruction": "check acceptance criteria"
+    "kind": "label_changed",
+    "label": {
+      "name": "ready-for-triage",
+      "action": "added"
     }
   },
   "state": {
-    "labels": ["needs-info", "bug"]
+    "labels": ["needs-info", "bug", "ready-for-triage"]
   }
 }
 ```
@@ -249,10 +249,12 @@ Issue comment with slash command:
 ## CEL triggers
 
 Harness `trigger` expressions use the same `event` root variable as GitHub
-events. Example:
+events. On Jira, a trigger that answers a person's request tests a label
+change, not a comment (see [Transition mapping](#transition-mapping)).
+Example:
 
 ```yaml
-trigger: event.source.system == 'jira' && event.transition.kind == 'comment_added' && event.transition.comment.command == '/fs-triage'
+trigger: event.source.system == 'jira' && event.transition.kind == 'label_changed' && event.transition.label.name == 'ready-for-triage' && event.transition.label.action == 'added'
 ```
 
 Routing logic lives on harness files per

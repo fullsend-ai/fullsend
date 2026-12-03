@@ -31,16 +31,16 @@ var jiraBuiltinTestRoles = map[string]string{
 	"fix": "coder", "retro": "retro", "prioritize": "prioritize",
 }
 
-// jiraCommandTrigger matches a Jira /<command> comment from a human, the
-// shape of the built-in triage and code triggers.
-func jiraCommandTrigger(command string) string {
+// jiraLabelTrigger matches label being added to a Jira work item, the
+// shape of the label arm of the built-in triage and code triggers. On
+// Jira a person asks for an agent only by adding a label (ADR 0096).
+func jiraLabelTrigger(label string) string {
 	return `trigger: >
   event.entity.kind == "work_item"
     && event.source.system == "jira"
-    && event.transition.kind == "comment_added"
-    && has(event.transition.comment.command)
-    && event.transition.comment.command == "` + command + `"
-    && event.actor.kind == "human"
+    && event.transition.kind == "label_changed"
+    && event.transition.label.name == "` + label + `"
+    && event.transition.label.action == "added"
 `
 }
 
@@ -51,12 +51,13 @@ func jiraBuiltinTestHarness(name, trigger string) string {
 		"\nmodel: opus\nimage: ghcr.io/fullsend-ai/fullsend-sandbox:latest\n" + trigger
 }
 
-// defaultJiraBuiltinTriggers gives triage and code their Jira command
-// triggers, as the agents release does.
+// defaultJiraBuiltinTriggers gives triage and code a trigger on the label
+// that starts each of them in the agents release: ready-for-triage and
+// ready-to-code.
 func defaultJiraBuiltinTriggers() map[string]string {
 	return map[string]string{
-		"triage": jiraCommandTrigger("/fs-triage"),
-		"code":   jiraCommandTrigger("/fs-code"),
+		"triage": jiraLabelTrigger("ready-for-triage"),
+		"code":   jiraLabelTrigger("ready-to-code"),
 	}
 }
 
@@ -92,25 +93,19 @@ func stubJiraBuiltins(t *testing.T, triggers map[string]string, unavailable ...s
 	return requested
 }
 
-// jiraCommandEvent returns the normative Jira /fs-triage comment example
-// with its command replaced by command.
-func jiraCommandEvent(t *testing.T, command string) *normevent.Event {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))
-	require.NoError(t, err)
-	ev, err := normevent.ParseJSON(raw)
-	require.NoError(t, err)
-	require.NotNil(t, ev.Transition.Comment)
-	ev.Transition.Comment.Command = command
-	ev.Transition.Comment.Body = command
+// jiraLabelEvent returns a Jira event in which a person with write access
+// adds label to a work item.
+func jiraLabelEvent(label string) *normevent.Event {
+	ev := jiraLabelAddedEvent(normevent.RoleWrite)
+	ev.Transition.Label.Name = label
 	return ev
 }
 
-// matchedAgents returns the agents m dispatches for a Jira comment with
-// command.
-func matchedAgents(t *testing.T, m *celMatcher, command string) []string {
+// matchedAgents returns the agents m dispatches when a person with write
+// access adds label to a Jira work item.
+func matchedAgents(t *testing.T, m *celMatcher, label string) []string {
 	t.Helper()
-	records, err := m.Match(context.Background(), jiraCommandEvent(t, command))
+	records, err := m.Match(context.Background(), jiraLabelEvent(label))
 	require.NoError(t, err)
 	var agents []string
 	for _, r := range records {
@@ -149,8 +144,8 @@ func TestNewCELMatcher_FreshInstallDispatchesBuiltins(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{"triage", "code"}, *requested, "only the Jira-capable built-ins are considered, once each")
 			assert.Equal(t, []string{"triage", "code"}, jiraCandidateNames(m))
-			assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
-			assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-code"))
+			assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
+			assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-code"))
 		})
 	}
 }
@@ -168,8 +163,8 @@ func TestNewCELMatcher_HonorsConfiguredRoles(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"triage"}, *requested, "an unselected built-in is not fetched")
 		assert.Equal(t, []string{"triage"}, jiraCandidateNames(m))
-		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
-		assert.Empty(t, matchedAgents(t, m, "/fs-code"))
+		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
+		assert.Empty(t, matchedAgents(t, m, "ready-to-code"))
 	})
 
 	t.Run("roles coder dispatches code", func(t *testing.T) {
@@ -180,8 +175,8 @@ func TestNewCELMatcher_HonorsConfiguredRoles(t *testing.T) {
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"code"}, jiraCandidateNames(m))
-		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-code"))
-		assert.Empty(t, matchedAgents(t, m, "/fs-triage"))
+		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-code"))
+		assert.Empty(t, matchedAgents(t, m, "ready-for-triage"))
 	})
 
 	t.Run("an explicitly disabled agent stays disabled", func(t *testing.T) {
@@ -217,8 +212,8 @@ agents:
 	assert.Equal(t, []string{"triage", "code"}, *requested)
 	require.Equal(t, []string{"triage", "code"}, jiraCandidateNames(m))
 	assert.Equal(t, "sonnet", m.Candidates[1].Harness.Model, "harness: block override applies")
-	assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
-	assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-code"))
+	assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
+	assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-code"))
 }
 
 // TestNewCELMatcher_CustomSourcesTakePrecedence covers a source entry
@@ -229,9 +224,9 @@ func TestNewCELMatcher_CustomSourcesTakePrecedence(t *testing.T) {
 	harnessDir := filepath.Join(dir, "harness")
 	require.NoError(t, os.MkdirAll(harnessDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(harnessDir, "code.yaml"),
-		[]byte(strings.Replace(jiraBuiltinTestHarness("code", jiraCommandTrigger("/fs-implement")), "model: opus", "model: haiku", 1)), 0o644))
+		[]byte(strings.Replace(jiraBuiltinTestHarness("code", jiraLabelTrigger("ready-to-implement")), "model: opus", "model: haiku", 1)), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(harnessDir, "docs-bot.yaml"),
-		[]byte("agent: agents/docs.md\nrole: triage\nslug: docs-bot\nmodel: opus\nimage: ghcr.io/fullsend-ai/fullsend-sandbox:latest\n"+jiraCommandTrigger("/fs-docs")), 0o644))
+		[]byte("agent: agents/docs.md\nrole: triage\nslug: docs-bot\nmodel: opus\nimage: ghcr.io/fullsend-ai/fullsend-sandbox:latest\n"+jiraLabelTrigger("ready-for-docs")), 0o644))
 	writeMatcherConfig(t, dir, `version: "1"
 agents:
   - name: code
@@ -247,10 +242,10 @@ agents:
 	assert.Equal(t, []string{"code", "docs-bot", "triage"}, jiraCandidateNames(m))
 	assert.Equal(t, "haiku", m.Candidates[0].Harness.Model, "the custom harness is used")
 
-	assert.Empty(t, matchedAgents(t, m, "/fs-code"), "the built-in code trigger is replaced")
-	assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-implement"))
-	assert.Equal(t, []string{"docs-bot"}, matchedAgents(t, m, "/fs-docs"))
-	assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
+	assert.Empty(t, matchedAgents(t, m, "ready-to-code"), "the built-in code trigger is replaced")
+	assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-implement"))
+	assert.Equal(t, []string{"docs-bot"}, matchedAgents(t, m, "ready-for-docs"))
+	assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
 }
 
 func TestNewCELMatcher_DisabledAgentsStayDisabled(t *testing.T) {
@@ -263,7 +258,7 @@ func TestNewCELMatcher_DisabledAgentsStayDisabled(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, *requested, "code")
 		assert.Equal(t, []string{"triage"}, jiraCandidateNames(m))
-		assert.Empty(t, matchedAgents(t, m, "/fs-code"))
+		assert.Empty(t, matchedAgents(t, m, "ready-to-code"))
 	})
 
 	t.Run("every candidate disabled", func(t *testing.T) {
@@ -279,8 +274,8 @@ func TestNewCELMatcher_DisabledAgentsStayDisabled(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, *requested, "the fallback does not reintroduce disabled built-ins")
 		assert.Empty(t, jiraCandidateNames(m))
-		assert.Empty(t, matchedAgents(t, m, "/fs-triage"))
-		assert.Empty(t, matchedAgents(t, m, "/fs-code"))
+		assert.Empty(t, matchedAgents(t, m, "ready-for-triage"))
+		assert.Empty(t, matchedAgents(t, m, "ready-to-code"))
 	})
 }
 
@@ -297,7 +292,7 @@ func TestNewCELMatcher_BuiltinResolutionFailures(t *testing.T) {
 		assert.Contains(t, err.Error(), "some agents could not be loaded")
 		assert.Contains(t, err.Error(), "built-in agent code")
 
-		// Once the built-in resolves again, its command dispatches.
+		// Once the built-in resolves again, the poll can dispatch it.
 		stubJiraBuiltins(t, nil)
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
@@ -352,9 +347,9 @@ func TestAgentsRepoBuiltinResolver_VersionPinned(t *testing.T) {
 		served.Add(1)
 		switch r.URL.Path {
 		case "/" + sha + "/harness/triage.yaml":
-			_, _ = w.Write([]byte(jiraBuiltinTestHarness("triage", jiraCommandTrigger("/fs-triage"))))
+			_, _ = w.Write([]byte(jiraBuiltinTestHarness("triage", jiraLabelTrigger("ready-for-triage"))))
 		case "/" + sha + "/harness/code.yaml":
-			_, _ = w.Write([]byte(jiraBuiltinTestHarness("code", jiraCommandTrigger("/fs-code"))))
+			_, _ = w.Write([]byte(jiraBuiltinTestHarness("code", jiraLabelTrigger("ready-to-code"))))
 		case "/" + sha + "/agents/triage.md", "/" + sha + "/agents/code.md":
 			_, _ = w.Write([]byte("# agent\n"))
 		default:
@@ -435,12 +430,13 @@ func TestNewJiraBuiltinResolver_Default(t *testing.T) {
 	assert.NotNil(t, newJiraBuiltinResolverFn())
 }
 
-// allJiraBuiltinTriggers gives every built-in a Jira command trigger, so a
-// test shows which of them the matcher leaves out on purpose.
+// allJiraBuiltinTriggers gives every built-in a Jira label trigger, each
+// on its own ready-for-<name> label for the built-ins beyond triage and
+// code, so a test shows which of them the matcher leaves out on purpose.
 func allJiraBuiltinTriggers() map[string]string {
 	triggers := defaultJiraBuiltinTriggers()
 	for _, name := range []string{"review", "fix", "retro", "prioritize"} {
-		triggers[name] = jiraCommandTrigger("/fs-" + name)
+		triggers[name] = jiraLabelTrigger("ready-for-" + name)
 	}
 	return triggers
 }
@@ -464,12 +460,12 @@ func TestNewCELMatcher_UnsupportedBuiltinsNotDispatched(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{"triage", "code"}, *requested)
 			assert.Equal(t, []string{"triage", "code"}, jiraCandidateNames(m))
-			assert.Empty(t, matchedAgents(t, m, "/fs-prioritize"), "prioritize has no Jira support yet")
-			for _, command := range []string{"/fs-review", "/fs-fix", "/fs-retro"} {
-				assert.Empty(t, matchedAgents(t, m, command), command)
+			assert.Empty(t, matchedAgents(t, m, "ready-for-prioritize"), "prioritize has no Jira support yet")
+			for _, label := range []string{"ready-for-review", "ready-for-fix", "ready-for-retro"} {
+				assert.Empty(t, matchedAgents(t, m, label), label)
 			}
-			assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
-			assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-code"))
+			assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
+			assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-code"))
 		})
 	}
 
@@ -478,14 +474,14 @@ func TestNewCELMatcher_UnsupportedBuiltinsNotDispatched(t *testing.T) {
 		harnessDir := filepath.Join(dir, "harness")
 		require.NoError(t, os.MkdirAll(harnessDir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(harnessDir, "prioritize.yaml"),
-			[]byte(jiraBuiltinTestHarness("prioritize", jiraCommandTrigger("/fs-prioritize"))), 0o644))
+			[]byte(jiraBuiltinTestHarness("prioritize", jiraLabelTrigger("ready-for-prioritize"))), 0o644))
 		writeMatcherConfig(t, dir, "version: \"1\"\nagents:\n  - name: prioritize\n    source: harness/prioritize.yaml\n")
 		stubJiraBuiltins(t, nil)
 
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"prioritize"}, matchedAgents(t, m, "/fs-prioritize"))
-		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
+		assert.Equal(t, []string{"prioritize"}, matchedAgents(t, m, "ready-for-prioritize"))
+		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
 	})
 }
 
@@ -501,8 +497,8 @@ func TestNewCELMatcher_UnrelatedBuiltinsCannotBlockPoll(t *testing.T) {
 
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
-		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-code"))
+		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
+		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-code"))
 	})
 
 	t.Run("a Jira-capable built-in unavailable still fails the poll", func(t *testing.T) {
@@ -522,7 +518,7 @@ func TestNewCELMatcher_UnrelatedBuiltinsCannotBlockPoll(t *testing.T) {
 		require.NoError(t, os.MkdirAll(harnessDir, 0o755))
 		for _, name := range []string{"triage", "code"} {
 			require.NoError(t, os.WriteFile(filepath.Join(harnessDir, name+".yaml"),
-				[]byte(jiraBuiltinTestHarness(name, jiraCommandTrigger("/fs-"+name))), 0o644))
+				[]byte(jiraBuiltinTestHarness(name, defaultJiraBuiltinTriggers()[name])), 0o644))
 		}
 		writeMatcherConfig(t, dir, "version: \"1\"\nagents:\n  - name: triage\n    source: harness/triage.yaml\n  - name: code\n    source: harness/code.yaml\n")
 		requested := stubJiraBuiltins(t, nil, config.ValidAgentNames()...)
@@ -530,8 +526,8 @@ func TestNewCELMatcher_UnrelatedBuiltinsCannotBlockPoll(t *testing.T) {
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
 		assert.Empty(t, *requested)
-		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
-		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-code"))
+		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
+		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-code"))
 	})
 }
 
@@ -555,7 +551,7 @@ func TestNewCELMatcher_RestrictedAgentSourceAccess(t *testing.T) {
 		require.NoError(t, os.MkdirAll(harnessDir, 0o755))
 		for _, name := range []string{"triage", "code"} {
 			require.NoError(t, os.WriteFile(filepath.Join(harnessDir, name+".yaml"),
-				[]byte(jiraBuiltinTestHarness(name, jiraCommandTrigger("/fs-"+name))), 0o644))
+				[]byte(jiraBuiltinTestHarness(name, defaultJiraBuiltinTriggers()[name])), 0o644))
 		}
 	}
 	const customSources = "agents:\n  - name: triage\n    source: harness/triage.yaml\n  - name: code\n    source: harness/code.yaml\n"
@@ -570,8 +566,8 @@ func TestNewCELMatcher_RestrictedAgentSourceAccess(t *testing.T) {
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
 		assert.Zero(t, client.getRef.Load(), "no built-in is looked up")
-		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "/fs-triage"))
-		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "/fs-code"))
+		assert.Equal(t, []string{"triage"}, matchedAgents(t, m, "ready-for-triage"))
+		assert.Equal(t, []string{"code"}, matchedAgents(t, m, "ready-to-code"))
 	})
 
 	t.Run("a built-in with the agents repository not allowed fails the poll", func(t *testing.T) {
