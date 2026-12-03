@@ -127,6 +127,24 @@ check:
   provision, app setup) behave differently. Check backward compat by
   verifying the old invocation still works.
 
+## C2. Check for hosted mint changes
+
+Merged mint fixes do not reach the hosted mint until someone redeploys
+it, and nothing else triggers that redeploy. List the mint code changes
+in this release:
+
+```
+git log --oneline v0..origin/main -- internal/mintcore/ internal/mint/ internal/dispatch/gcf/
+```
+
+These paths hold the Cloud Function source that `fullsend mint deploy`
+ships to the hosted mint (see
+[When to redeploy](../../docs/guides/infrastructure/mint-administration.md#when-to-redeploy)).
+Empty output means no redeploy is needed. Otherwise, the hosted mint
+needs a redeploy in post-flight step B4. The person cutting the release
+owns it. If that person has no access to the hosted mint project,
+identify now which maintainer will run the redeploy.
+
 ## D. Check CI on main
 
 ```
@@ -165,6 +183,8 @@ post-flight verification after the `v0` tag moves:
   fail on missing secrets.
 - **CLI default changes** → note migration steps for existing
   installs in the release summary.
+- **Mint code changes (step C2)** → redeploy and verify the hosted mint
+  in post-flight step B4.
 - **No reusable workflow changes** → post-flight can be limited to
   confirming the release artifacts built correctly.
 
@@ -182,6 +202,7 @@ Summarize findings to the user in a table:
 | Functional-tests gate pin | current / needs bump | — |
 | Scaffold templates | ... | No/Yes |
 | CLI / internal | ... | No/Yes |
+| Hosted mint | redeploy needed (owner) / none | — |
 
 List the post-flight check areas identified in step F.
 

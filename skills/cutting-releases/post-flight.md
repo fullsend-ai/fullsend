@@ -108,6 +108,38 @@ Expect one line per harness that pins an image, each with an RC digest.
 Empty output or an error means the check did not run — treat it as a
 failure, not a pass.
 
+## B4. Redeploy the hosted mint
+
+Skip this step for RC tags, and when pre-flight step C2 found no mint
+code changes. Otherwise, the hosted mint still runs the previous code
+until someone redeploys it. The person cutting the release owns this
+step.
+
+Redeploy with the binary from this release. The
+`scripts/install-binary.sh` script from SKILL.md step 12 downloads and
+verifies it. Take the project, region, and mode from
+[Hosted mint](../../docs/guides/infrastructure/mint-administration.md#hosted-mint):
+
+```
+fullsend mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public
+```
+
+The hosted mint is a public mint, so `--public` is required (see
+[Public mint deployment](../../docs/guides/infrastructure/mint-administration.md#public-mint-deployment)).
+Running the deploy needs the GCP roles listed for `mint deploy` in that
+guide.
+
+Then verify that the mint serves the new code, using the checks in
+[Verifying a redeploy](../../docs/guides/infrastructure/mint-administration.md#verifying-a-redeploy).
+When the release changes a role's permissions, check the
+`Granted scope:` line in the next agent run for that role.
+
+If the person cutting the release has no access to the hosted mint
+project, they hand the redeploy to a maintainer who has access. Before
+step E, open an issue for the redeploy. Link this release and the mint
+commits from pre-flight step C2. Keep the issue open until the redeploy
+is verified.
+
 ## C. Skip fullsend-ai repos
 
 The `fullsend-ai/.fullsend` repo references reusable workflows via
@@ -169,6 +201,8 @@ Note: `fullsend-ai` repos are excluded from this table — they use
 
 Also report B2 (repin included, `v0` moved on both repos) and B3
 (harness pins match the RC digests). A failure in either is a blocker.
+Report B4 as one of: not needed, redeployed and verified, or handed off
+with the tracking issue link.
 
 Distinguish between:
 - **Release-related failures** — workflow resolution errors, missing
