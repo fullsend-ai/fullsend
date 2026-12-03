@@ -778,7 +778,7 @@ func TestReviewDedupWorkflowGlue(t *testing.T) {
 // TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings runs the route
 // job's yq "Validate agents config" step: an entry without a source is valid
 // when it sets any setting config.AgentEntry.HasSettings counts, including
-// trigger (the review routing opt-in) and subagents.
+// trigger (the review routing opt-in), subagents, and entities bindings.
 func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	requireYQ(t)
 	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
@@ -789,6 +789,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	}{
 		{"trigger only", "agents:\n  - name: review\n    trigger: >-\n      event.transition.kind == \"comment_added\"\n", false},
 		{"subagents only", "agents:\n  - name: review\n    subagents:\n      default: sonnet\n", false},
+		{"entities only", "agents:\n  - name: code\n    entities:\n      source: [jira]\n      target: [native]\n", false},
 		{"model only", "agents:\n  - name: triage\n    model: opus\n", false},
 		{"name only", "agents:\n  - name: review\n", true},
 		{"unquoted boolean trigger", "agents:\n  - name: review\n    trigger: false\n", false},
@@ -798,6 +799,8 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		{"harness block as an alias", "agents:\n  - name: code\n    harness: &blk\n      timeout_minutes: 90\n  - name: fix\n    harness: *blk\n", false},
 		{"empty harness block", "agents:\n  - name: review\n    harness: {}\n", true},
 		{"null harness block", "agents:\n  - name: review\n    harness: ~\n", true},
+		{"empty entities block", "agents:\n  - name: code\n    entities: {}\n", true},
+		{"null entities block", "agents:\n  - name: code\n    entities: ~\n", true},
 		{"name only beside a bad merge key", "x: &s hello\nother:\n  <<: *s\nagents:\n  - name: review\n", true},
 	}
 	run := func(t *testing.T, base, config string) (string, error) {
@@ -835,6 +838,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
+		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
 		{"base source as a string", "agents:\n  - harness/lint.yaml\n", nameOnly, false},
 		{"base source in a map", "agents:\n  - source: https://example.com/harness/Lint.yaml#sha256=abc\n", nameOnly, false},
 		{"base turns the agent off", "agents:\n  - name: lint\n    enabled: false\n", nameOnly, false},
