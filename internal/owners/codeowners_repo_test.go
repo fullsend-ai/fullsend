@@ -77,18 +77,26 @@ func codeownerTokenValid(token string) bool {
 // matches a directory owns everything beneath it. That covers
 // directory-only rules ("docs/", "/internal/") and rules without a
 // trailing slash that name an ancestor directory ("/internal", "docs").
+// A directory-only rule may end in a wildcard segment ("/internal/*/",
+// "*/"): the trailing slash makes that segment match directories, so
+// the rule owns what is beneath each one.
 func codeownersPatternMatches(pattern, relPath string) bool {
 	if pattern == "" {
 		return false
 	}
-	if !strings.HasSuffix(pattern, "/") && codeownersPatternMatchesPath(pattern, relPath) {
+	dirOnly := strings.HasSuffix(pattern, "/")
+	if !dirOnly && codeownersPatternMatchesPath(pattern, relPath) {
 		return true
 	}
 	// Try the rule against each ancestor directory of relPath.
 	dirPattern := strings.TrimSuffix(pattern, "/")
-	if dirPattern == "" || dirPattern == "*" || strings.HasSuffix(dirPattern, "/*") {
-		// A final "*" segment matches files only: GitHub documents
-		// that "docs/*" does not own files nested deeper.
+	if dirPattern == "" {
+		return false
+	}
+	if !dirOnly && (dirPattern == "*" || strings.HasSuffix(dirPattern, "/*")) {
+		// Without a trailing slash, a final "*" segment matches files
+		// only: GitHub documents that "docs/*" does not own files
+		// nested deeper.
 		return false
 	}
 	for i, r := range relPath {
@@ -319,6 +327,10 @@ func TestCodeownersOwnersMatchesGitignoreVariants(t *testing.T) {
 		{"bare dir name owns files beneath it at depth", "owners", "internal/owners/x_test.go", revoked},
 		{"anchored dir /owners/ misses a nested dir", "/owners/", "internal/owners/x_test.go", core},
 		{"single star dir/* misses deeper files", "internal/*", "internal/owners/x_test.go", core},
+		{"dir-only wildcard /internal/*/ owns nested files", "/internal/*/", "internal/owners/x_test.go", revoked},
+		{"dir-only wildcard */ owns files in any directory", "*/", "internal/owners/x_test.go", revoked},
+		{"dir-only wildcard */ misses a root file", "*/", ".gitmodules", core},
+		{"dir-only wildcard /docs/*/ misses a file directly in docs", "/docs/*/", "docs/CODEOWNERS", core},
 		{"dir rule for another dir keeps owner", ".github/", "docs/CODEOWNERS", core},
 		{"invalid owner token line is skipped like GitHub", ".gitmodules core-team", ".gitmodules", core},
 		{"blank revokes when later invalid co-owner line is skipped", ".gitmodules\n.gitmodules @fullsend-ai/core core-team", ".gitmodules", revoked},

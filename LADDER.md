@@ -124,7 +124,7 @@ people with the Write role Writers.
 - Approving pull requests. Your approval counts as the code owner
   approval that a merge requires, except on the
   [files reserved for maintainers](#files-reserved-for-maintainers).
-  You do not approve [changes you drove](#changes-you-drove)
+  You do not approve [changes you drove](#changes-you-drove).
 - Merging approved pull requests
 - Vouching for new contributors by commenting `/vouch`
 - `/fs-code` and `/fs-fix` slash commands (mutation agents)
@@ -467,7 +467,8 @@ Write, Maintainer, and Admin requests follow the same steps:
    approval posted during the 48 hours counts. The wait gives every
    maintainer time to object.
 3. The request is ready when three things are true: it has the number
-   of approvals in the table, no objection stands against it, and it
+   of approvals in the table, no objection blocks it (a Write request
+   can pass over one, as [Objections](#objections) describes), and it
    has been open for 48 hours.
 4. A maintainer comments `/fs-code` on the issue. The request is
    approved at that moment, if the three conditions hold then. The code
@@ -482,8 +483,10 @@ An objection counts when a maintainer posts it before the `/fs-code`
 comment. Once a request is approved, it is finished. A concern raised
 after that goes through [Revoking access](#revoking-access).
 
-A Triage request follows steps 4 and 5 as soon as one maintainer has
-approved it on the issue.
+A Triage request has no 48-hour wait and no objection step. Once one
+maintainer has approved it on the issue, a maintainer comments
+`/fs-code`, and steps 4 and 5 apply with that one approval as the only
+condition.
 
 Maintainers aim to respond to a request within one week. The `/fs-code`
 comment must come within 30 days of the day you opened the request. A
@@ -548,8 +551,8 @@ maintainer whose own role is in question does not count.
   contributions or reviews for 6 months or more. The issue mentions the
   person by GitHub username, so that they are notified and can respond.
   Removal for inactivity covers every role the person holds above
-  Vouched, and the Admin role if they hold it. An inactive maintainer gets notice and a grace period first,
-  as described below.
+  Vouched, and the Admin role if they hold it. An inactive maintainer
+  gets notice and a grace period first, as described below.
 - **Removal for cause.** Causes include misuse of granted permissions
   and violation of project norms or the
   [contributing guidelines](CONTRIBUTING.md). The three maintainers who
