@@ -881,6 +881,11 @@ it into that repository's managed `.fullsend/config.yaml`. See
   Forgejo repository permissions or the agents' workflow credentials.
   Forgejo dispatch enforcement of the grants is tracked under
   [#9642](https://github.com/fullsend-ai/fullsend/issues/9642).
+- Upgrade the dispatch runtime or workflow bundle that the repository pins
+  before you use `config.authorization` on a Forgejo entry. A fullsend binary
+  or bundle that predates the `forgejo` provider rejects the rendered
+  `provider: forgejo` when it loads the config, which breaks dispatch in that
+  repository.
 - A `config.base.yaml` that declares the `forgejo` provider fails config
   loading. In `repos.yaml`, `defaults.config` and the `github` and `gitlab`
   sections cannot declare it either.
