@@ -173,6 +173,9 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 			}
 
 			secret := current[start:end]
+			if p.name == "json_field" && isExemptJSONField(current, loc[0], loc[1], secret) {
+				continue
+			}
 			masked := mask(secret)
 			result.Findings = append(result.Findings, Finding{
 				Scanner:  "secret_redactor",
@@ -192,6 +195,46 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 	}
 
 	return result
+}
+
+// authorPathValue matches the author values the json_field rule leaves
+// unmasked: an absolute path of at least 10 bytes made only of letters,
+// digits, '_', '.', '/' and '-'. Such a value has no quote, colon,
+// whitespace, backslash or '@', and mask would keep its first four bytes,
+// so the patterns that run after json_field match the same text whether
+// the value is kept or masked. Codex agent paths (/root, /morpheus, or
+// /root/ plus /-separated names of [a-z0-9_]) of 10 or more bytes qualify;
+// 8- and 9-byte paths such as /root/qa stay masked, as before #9944.
+var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
+
+// isExemptJSONKey reports whether a json_field match has the key "author",
+// in any case. "author" contains the trigger word "auth" but names a
+// sender, such as a codex child agent path (#9944). Only that one name is
+// exempt: "authors" and other keys that merely contain "auth" stay masked.
+// RE2 has no lookahead, so the exemption is checked here rather than in
+// the pattern. match starts with the key's opening quote, and the pattern
+// keeps that quote character out of the key.
+func isExemptJSONKey(match string) bool {
+	if match == "" {
+		return false
+	}
+	end := strings.IndexByte(match[1:], match[0])
+	if end < 0 {
+		return false
+	}
+	return strings.EqualFold(match[1:1+end], "author")
+}
+
+// isExemptJSONField reports whether the json_field match text[matchStart:
+// matchEnd], with captured value secret, is left unmasked: its key is exactly
+// "author" (see isExemptJSONKey), the key's opening quote does not follow a
+// backslash (so {"x\"author": ...} is a different key), and the value is an
+// agent-path-like string (see authorPathValue).
+func isExemptJSONField(text string, matchStart, matchEnd int, secret string) bool {
+	if matchStart > 0 && text[matchStart-1] == '\\' {
+		return false
+	}
+	return authorPathValue.MatchString(secret) && isExemptJSONKey(text[matchStart:matchEnd])
 }
 
 func mask(value string) string {

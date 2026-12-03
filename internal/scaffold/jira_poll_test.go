@@ -16,6 +16,17 @@ import (
 func TestRenderJiraPollCaller(t *testing.T) {
 	pinned := RenderOptions{UpstreamRef: "0123456789abcdef0123456789abcdef01234567", UpstreamTag: "v1.2.3"}
 
+	t.Run("configured upstream repository", func(t *testing.T) {
+		fork := pinned
+		fork.UpstreamRepo = "myorg/fullsend-fork"
+		out, err := RenderJiraPollCaller(fork, true, true, nil)
+		require.NoError(t, err)
+		s := string(out)
+		assert.Contains(t, s, "uses: myorg/fullsend-fork/.github/workflows/reusable-poll-jira.yml@"+pinned.UpstreamRef+"  # v1.2.3\n")
+		assert.Contains(t, s, "uses: myorg/fullsend-fork/.github/workflows/reusable-dispatch.yml@"+pinned.UpstreamRef+"  # v1.2.3\n")
+		assert.NotContains(t, s, "fullsend-ai/fullsend/.github/workflows/")
+	})
+
 	t.Run("with email", func(t *testing.T) {
 		out, err := RenderJiraPollCaller(pinned, true, true, nil)
 		require.NoError(t, err)

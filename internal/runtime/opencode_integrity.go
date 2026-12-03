@@ -50,9 +50,9 @@ func forgetOpenCodeTrustedEnv(sandboxName string) {
 	openCodeRunnerEnv.Delete(sandboxName)
 }
 
-func openCodeReadTrustedEnv(sandboxName string) (openCodeTrustedEnv, error) {
+func openCodeReadTrustedEnv(sandboxName string, hooksEnabled bool) (openCodeTrustedEnv, error) {
 	envFile := sandbox.SandboxWorkspace + "/.env"
-	cmd := openCodeTrustedEnvReadCommand(envFile)
+	cmd := openCodeTrustedEnvReadCommand(envFile, hooksEnabled)
 	stdout, stderr, exitCode, err := sandbox.Exec(sandboxName, cmd, 10*time.Second)
 	if err != nil {
 		return openCodeTrustedEnv{}, fmt.Errorf("reading the trusted OpenCode environment: %w", err)
@@ -67,8 +67,8 @@ func openCodeReadTrustedEnv(sandboxName string) (openCodeTrustedEnv, error) {
 // openCodeTrustedEnvReadCommand reads .env as data (envDataLoad, #8574), as
 // the launch does, and prints the two trusted values. The loader reports a
 // dropped line by file and line only, so its stderr can be shown on failure.
-func openCodeTrustedEnvReadCommand(envFile string) string {
-	return openCodeUtilityPin() + " && " + envDataTrustedPin() + " && " + envDataLoad(envFile, openCodeEnvDataDrop...) + ` && "$` + openCodePrintfVar + `" '%s' "${OPENCODE_CONFIG_CONTENT-}" ` +
+func openCodeTrustedEnvReadCommand(envFile string, hooksEnabled bool) string {
+	return openCodeUtilityPin() + " && " + envDataTrustedPin(hooksEnabled) + " && " + envDataLoad(envFile, openCodeEnvDataDrop...) + ` && "$` + openCodePrintfVar + `" '%s' "${OPENCODE_CONFIG_CONTENT-}" ` +
 		shellQuote(openCodeEnvReadSeparator) + ` "${GOOGLE_APPLICATION_CREDENTIALS-}"`
 }
 
