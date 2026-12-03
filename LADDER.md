@@ -546,7 +546,8 @@ maintainer whose own role is in question does not count.
   You keep the roles below the one you give up unless you ask to give
   those up too. For example, a maintainer who steps down stays a
   Writer. If you are not yet on the team for the role below, the same
-  pull request adds you to it.
+  pull request adds you to it. Giving up the Admin role changes none of
+  your other roles.
 - **Inactivity.** Any maintainer may open the issue for someone with no
   contributions or reviews for 6 months or more. The issue mentions the
   person by GitHub username, so that they are notified and can respond.
