@@ -1,10 +1,7 @@
 package sticky
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"testing"
 
@@ -17,7 +14,8 @@ import (
 
 // Issue #9957: every run appends its result (#9334), so a result that
 // supersedes earlier ones folds them as outdated, the way post-review
-// already minimizes the bot's earlier formal reviews.
+// already minimizes the bot's earlier formal reviews. The folding rules
+// are tested in internal/supersede; these tests cover sticky's use of it.
 
 const testMarker = "<!-- fullsend:test-result -->"
 
@@ -99,117 +97,4 @@ func TestMinimizeSuperseded_SkipsCommentsPostedAfterNewest(t *testing.T) {
 
 	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(io.Discard))
 	assert.Equal(t, []string{"IC_100"}, minimizedNodeIDs(client))
-}
-
-func TestMinimizeSuperseded_NewestMissingFromListing(t *testing.T) {
-	// A lagging listing that lacks newest still must not fold a comment a
-	// concurrent run posted after it.
-	client := forge.NewFakeClient()
-	client.IssueComments = map[string][]forge.IssueComment{
-		"o/r/1": {
-			{ID: 100, NodeID: "IC_100", Body: testMarker + "\nOlder.", Author: "bot"},
-			{ID: 102, NodeID: "IC_102", Body: testMarker + "\nA concurrent run posted later.", Author: "bot"},
-		},
-	}
-	newest := forge.IssueComment{ID: 101, NodeID: "IC_101", Author: "bot"}
-
-	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(io.Discard))
-	assert.Equal(t, []string{"IC_100"}, minimizedNodeIDs(client))
-}
-
-func TestMinimizeSuperseded_UnknownIDMinimizesNothing(t *testing.T) {
-	client := forge.NewFakeClient()
-	client.IssueComments = map[string][]forge.IssueComment{
-		"o/r/1": {{ID: 100, NodeID: "IC_100", Body: testMarker + "\nOlder.", Author: "bot"}},
-	}
-	newest := forge.IssueComment{NodeID: "IC_101", Author: "bot"}
-
-	var out bytes.Buffer
-	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(&out))
-	assert.Empty(t, client.MinimizedComments)
-	assert.Contains(t, out.String(), "New comment ID unknown")
-}
-
-func TestMinimizeSuperseded_UnknownAuthorMinimizesNothing(t *testing.T) {
-	for name, newest := range map[string]*forge.IssueComment{
-		"nil comment":  nil,
-		"empty author": {ID: 101, NodeID: "IC_101"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			client := forge.NewFakeClient()
-			client.IssueComments = map[string][]forge.IssueComment{
-				"o/r/1": {{ID: 100, NodeID: "IC_100", Body: testMarker + "\nOlder.", Author: ""}},
-			}
-			var out bytes.Buffer
-			MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, newest, ui.New(&out))
-			assert.Empty(t, client.MinimizedComments)
-			assert.Contains(t, out.String(), "Posting identity unknown")
-		})
-	}
-}
-
-func TestMinimizeSuperseded_EmptyMarkerMinimizesNothing(t *testing.T) {
-	client := forge.NewFakeClient()
-	client.IssueComments = map[string][]forge.IssueComment{
-		"o/r/1": {{ID: 100, NodeID: "IC_100", Body: "Older.", Author: "bot"}},
-	}
-	newest := forge.IssueComment{ID: 101, NodeID: "IC_101", Author: "bot"}
-	MinimizeSuperseded(context.Background(), client, "o", "r", 1, " ", &newest, ui.New(io.Discard))
-	assert.Empty(t, client.MinimizedComments)
-}
-
-func TestMinimizeSuperseded_ListFailureIsBestEffort(t *testing.T) {
-	client := forge.NewFakeClient()
-	client.Errors = map[string]error{"ListIssueComments": errors.New("boom")}
-	newest := forge.IssueComment{ID: 101, NodeID: "IC_101", Author: "bot"}
-
-	var out bytes.Buffer
-	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(&out))
-	assert.Empty(t, client.MinimizedComments)
-	assert.Contains(t, out.String(), "Could not list comments")
-}
-
-func TestMinimizeSuperseded_NotSupportedStopsAfterFirstAttempt(t *testing.T) {
-	client := &countingMinimizeClient{FakeClient: forge.NewFakeClient(), err: forge.ErrNotSupported}
-	client.IssueComments = map[string][]forge.IssueComment{
-		"o/r/1": {
-			{ID: 100, NodeID: "IC_100", Body: testMarker + "\nOlder.", Author: "bot"},
-			{ID: 101, NodeID: "IC_101", Body: testMarker + "\nOld.", Author: "bot"},
-		},
-	}
-	newest := forge.IssueComment{ID: 102, NodeID: "IC_102", Author: "bot"}
-
-	var out bytes.Buffer
-	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(&out))
-	assert.Equal(t, 1, client.calls, "an unsupported forge is not asked again for each comment")
-	assert.Contains(t, out.String(), "Minimize not supported")
-}
-
-func TestMinimizeSuperseded_MinimizeFailureContinues(t *testing.T) {
-	client := &countingMinimizeClient{FakeClient: forge.NewFakeClient(), err: fmt.Errorf("rate limited")}
-	client.IssueComments = map[string][]forge.IssueComment{
-		"o/r/1": {
-			{ID: 100, NodeID: "IC_100", Body: testMarker + "\nOlder.", Author: "bot"},
-			{ID: 101, NodeID: "IC_101", Body: testMarker + "\nOld.", Author: "bot"},
-		},
-	}
-	newest := forge.IssueComment{ID: 102, NodeID: "IC_102", Author: "bot"}
-
-	var out bytes.Buffer
-	MinimizeSuperseded(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(&out))
-	assert.Equal(t, 2, client.calls, "one failed minimize does not stop the rest")
-	assert.Contains(t, out.String(), "Could not minimize comment 100")
-}
-
-// countingMinimizeClient fails every MinimizeComment with err and counts
-// the calls.
-type countingMinimizeClient struct {
-	*forge.FakeClient
-	err   error
-	calls int
-}
-
-func (c *countingMinimizeClient) MinimizeComment(context.Context, string, string) error {
-	c.calls++
-	return c.err
 }

@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/supersede"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 // ForgeClient adapts a forge.Client to the tracker.Client interface. It
@@ -195,6 +197,27 @@ func (c *ForgeClient) DeleteCommentReaction(ctx context.Context, project string,
 		return fmt.Errorf("tracker: comment ID %q is not numeric: %w", commentID, err)
 	}
 	return c.forge.DeleteIssueCommentReaction(ctx, owner, repo, id, reactionID)
+}
+
+// MinimizeSuperseded implements SupersededMinimizer with the same rules as
+// sticky.MinimizeSuperseded (see supersede.Minimize). A forge that cannot
+// minimize, such as GitLab, leaves the earlier comments visible.
+func (c *ForgeClient) MinimizeSuperseded(ctx context.Context, project string, number int, marker string, newest *Comment, printer *ui.Printer) {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		printer.StepWarn(fmt.Sprintf("Could not fold superseded results: %v", err))
+		return
+	}
+	var fc *forge.IssueComment
+	if newest != nil {
+		// A non-numeric ID becomes 0, which minimizes nothing.
+		id, err := strconv.Atoi(newest.ID)
+		if err != nil {
+			id = 0
+		}
+		fc = &forge.IssueComment{ID: id, Author: newest.Author, Body: string(newest.Body), HTMLURL: newest.HTMLURL}
+	}
+	supersede.Minimize(ctx, c.forge, owner, repo, number, marker, fc, printer)
 }
 
 // MoveIssue implements Mover. Both forge-backed trackers have a native
