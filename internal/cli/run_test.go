@@ -5633,6 +5633,19 @@ func TestPostScriptGate(t *testing.T) {
 		assert.False(t, got.run)
 		assert.Contains(t, got.message, "agent run failed")
 	})
+	t.Run("no loop, failed agent and broken audit chain without a scan failure", func(t *testing.T) {
+		t.Parallel()
+		// The scan succeeded but the audit chain is broken. On main the chain
+		// error alone was the run error and skipped the post-script; the
+		// agent-failure branch must not post the result just because
+		// agent-result.json parses (#5705).
+		runErr := postScanRunError(agentFailed, &postScanArtifactsError{
+			chain: errors.New("audit log integrity check failed: hash mismatch"),
+		})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run, "a broken audit chain must skip the post-script even without a scan failure")
+		assert.Contains(t, got.message, "agent run failed")
+	})
 	t.Run("no loop, output scan failed, no result", func(t *testing.T) {
 		t.Parallel()
 		got := postScriptGate(noLoop, false, false, &outputScanError{err: errors.New("could not read notes.md"), files: 1}, t.TempDir())

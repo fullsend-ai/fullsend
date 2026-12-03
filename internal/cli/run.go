@@ -4507,6 +4507,13 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 		if scanFailed && !scanOnly {
 			return postScriptDecision{message: "Skipping post-script: agent run failed"}
 		}
+		// A broken audit chain or any other terminal cause joined with the
+		// agent failure must skip the post-script even when the output scan was
+		// clean: on main that chain error was the run error by itself, so the
+		// result was never posted (#5705).
+		if postScanBlocksAgentFailure(runErr) {
+			return postScriptDecision{message: "Skipping post-script: agent run failed"}
+		}
 		resultFile, ok := agentResultFile(h, outputDir)
 		if !ok {
 			return postScriptDecision{message: fmt.Sprintf("Skipping post-script: agent failed with exit code %d and left no result file that parses", agentErr.exitCode)}
@@ -4539,6 +4546,26 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 		return postScriptDecision{message: "Skipping post-script: agent reported error via transcript"}
 	}
 	return postScriptDecision{run: true}
+}
+
+// postScanBlocksAgentFailure reports whether a post-scan run error carries, next
+// to an agent failure, a cause that must skip the post-script: a broken audit
+// chain or any terminal cause other than the agent failure itself. A scan-only
+// post-scan error around the agent failure does not block; postScriptGate handles
+// that case itself so the intact result is still reported (#5705).
+func postScanBlocksAgentFailure(runErr error) bool {
+	var postScan *postScanError
+	if !errors.As(runErr, &postScan) {
+		return false
+	}
+	if postScan.chain != nil {
+		return true
+	}
+	if postScan.terminal == nil {
+		return false
+	}
+	var agentErr *agentFailedError
+	return !errors.As(postScan.terminal, &agentErr)
 }
 
 // scanOnlyRunError reports whether the output scan is the run's only failure, or

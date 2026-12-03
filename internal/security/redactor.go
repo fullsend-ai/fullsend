@@ -411,14 +411,18 @@ func defaultStructuralPatterns() []secretPattern {
 		// 'api_key': 'secret\' in a YAML flow mapping as an escape, running on to
 		// the next quote on the same line and swallowing the field that follows.
 		// That branch therefore matches only when the quote after the backslash is
-		// followed by a field or line boundary. The double-quoted branch likewise
-		// stops at a raw newline: a JSON double-quoted string cannot contain one, so
-		// a value ending in \" cannot run on to the next line's quote and swallow
-		// the field there (#9944). The last branch keeps a raw newline
-		// inside a single-quoted value matchable, as it was before the escape
-		// handling was added: it cannot cross a quote, so it never swallows the
-		// field that follows. The minimum length is enforced in scan, not here.
-		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)')`},
+		// followed by a field or line boundary. The strict double-quoted branch
+		// stops at a raw newline, so a JSON value ending in \" cannot run on to the
+		// next line's quote and swallow the field there (#9944). A double-quoted
+		// value that ends in a literal backslash right before its closing quote
+		// needs the same bounded fallback the single-quoted branch has, and a
+		// value folded across physical lines (a YAML or log string, not JSON) still
+		// needs to be matchable when its closing quote ends the field or the line:
+		// that last branch allows raw newlines but only at that boundary, so it
+		// cannot run on to a later field's quote. The single-quoted branch keeps a
+		// raw newline inside the value matchable, as it was before the escape
+		// handling was added. The minimum length is enforced in scan, not here.
+		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"((?:\\[\s\S]|[^"\\\r\n])*)"|"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|$)|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|$))`},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},

@@ -550,6 +550,35 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "abcdefg")
 	})
 
+	t.Run("json_field redacts a double-quoted value ending in a literal backslash", func(t *testing.T) {
+		// The strict double-quoted branch reads \" as an escaped quote and then
+		// needs another quote to close, so a value that ends in one literal
+		// backslash right before its closing quote matched no branch at all.
+		// Main's `"([^"]{8,})"` masked it, and a log line can carry a password
+		// with a trailing backslash (#5705).
+		result := r.Scan("\"password\": \"Abc123xyzQ\\\"\nnext line\n")
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "json_field"))
+		assert.NotContains(t, result.Sanitized, "Abc123xyzQ")
+	})
+
+	t.Run("json_field redacts a double-quoted value ending in a literal backslash before a field", func(t *testing.T) {
+		result := r.Scan(`{"password": "Abc123xyzQ\"}`)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "json_field"))
+		assert.NotContains(t, result.Sanitized, "Abc123xyzQ")
+	})
+
+	t.Run("json_field redacts a double-quoted value folded across lines", func(t *testing.T) {
+		// A YAML or log string can fold a double-quoted value across physical
+		// lines. The strict branch excludes raw CR/LF, so the value must still be
+		// matchable when its closing quote ends the field or the line (#5705).
+		result := r.Scan("\"password\": \"line1\nline2line3\"\nnext line\n")
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "json_field"))
+		assert.NotContains(t, result.Sanitized, "line2line3")
+	})
+
 	t.Run("json_field handles doubled apostrophe in YAML scalar", func(t *testing.T) {
 		result := r.Scan("'password': 'abcdefgh''remaining_secret'")
 		assert.True(t, hasFinding(result, "json_field"))

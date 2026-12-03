@@ -220,12 +220,43 @@ var privateKeyMarkerRe = regexp.MustCompile(`-----BEGIN|-----END|PRIVATE KEY----
 var privateKeyMaterialRe = regexp.MustCompile(`[A-Za-z0-9+/]{16,}=*`)
 
 // pemChunkCandidateRe matches a string value that could be one segment of a PEM
-// body: every byte is in the base64 alphabet. A value with whitespace, a hyphen,
-// a period or any other punctuation is free text or a structural token, so it
-// breaks a run of segments rather than joining one. Short segments are candidates
-// too: a body can be split so that every member holds only a few characters, and
-// the run is judged on its joined text rather than on any one segment.
+// body: every byte is in the base64 alphabet. A value with a hyphen, a period or
+// any other punctuation is free text or a structural token, so it breaks a run of
+// segments rather than joining one. Short segments are candidates too: a body can
+// be split so that every member holds only a few characters, and the run is
+// judged on its joined text rather than on any one segment.
 var pemChunkCandidateRe = regexp.MustCompile(`^[A-Za-z0-9+/]+=*$`)
+
+// pemChunkMaterial returns the base64 material of a candidate body segment, or
+// nil when the segment cannot be one.
+//
+// A PEM body line is 64 columns wide, and an agent can store the line together
+// with the newline that ended it inside the decoded string value, so whitespace
+// inside a segment is framing rather than body. It is stripped before the
+// segment is tested and joined, and must not break a run: otherwise a body split
+// into short chunks that each carry a newline slipped through as neither a
+// whole-line match nor a joined run, and the body was written back after the
+// markers were masked (#5705). Anything outside the base64 alphabet and ASCII
+// whitespace keeps the segment out of the run.
+func pemChunkMaterial(text []byte) []byte {
+	if len(text) == 0 {
+		return nil
+	}
+	if pemChunkCandidateRe.Match(text) {
+		return text
+	}
+	stripped := make([]byte, 0, len(text))
+	for _, b := range text {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		stripped = append(stripped, b)
+	}
+	if len(stripped) == 0 || !pemChunkCandidateRe.Match(stripped) {
+		return nil
+	}
+	return stripped
+}
 
 // jsonProvenance accumulates an order-preserving view of the decoded strings
 // in a document so a private-key block that spans members can be detected after
@@ -345,8 +376,9 @@ func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
 // the body back after the markers are masked, where the written-bytes rescan can
 // no longer see the block (#5705). Consecutive candidate segments are therefore
 // decided together, whatever their individual length: a segment is a candidate
-// when it is made only of base64 characters, and the joined run is what has to
-// look like a body line. An object key never joins the run — a key is structure,
+// when it is made only of base64 characters and ASCII whitespace (stripped as
+// framing, see pemChunkMaterial), and the joined run is what has to look like a
+// body line. An object key never joins the run — a key is structure,
 // and letting one into the joined text renames required schema keys (severity,
 // category, file) — but it does not break the run either: the values on either
 // side of a key are still consecutive body chunks once the key names are ignored,
@@ -355,13 +387,10 @@ func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
 // (spanningPrivateKeys).
 func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 	var group []int
+	var joined []byte
 	flush := func() {
 		if len(group) == 0 {
 			return
-		}
-		joined := make([]byte, 0, len(group)*16)
-		for _, i := range group {
-			joined = append(joined, v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end]...)
 		}
 		if pemBodyJoined(joined) {
 			for _, i := range group {
@@ -369,6 +398,7 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			}
 		}
 		group = group[:0]
+		joined = joined[:0]
 	}
 	for pos, i := range hit {
 		if pos == 0 || pos == len(hit)-1 {
@@ -380,7 +410,6 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			// the run (see the doc comment).
 			continue
 		}
-		chunk := v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end]
 		if v.valueCarriesKeyMaterial(i) {
 			// A value that is a complete body line on its own is covered by the
 			// main loop, and it ends the run: a structural value in the next
@@ -388,11 +417,13 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			flush()
 			continue
 		}
-		if len(chunk) == 0 || !pemChunkCandidateRe.Match(chunk) {
+		material := pemChunkMaterial(v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end])
+		if material == nil {
 			flush()
 			continue
 		}
 		group = append(group, i)
+		joined = append(joined, material...)
 	}
 	flush()
 }
@@ -463,21 +494,24 @@ func pemBodyRun(run []byte) bool {
 // A joined run is not automatically a body, though: consecutive schema values
 // read as concatenated words — a finding's "critical", "ssrf" and "Makefile" join
 // to "criticalssrfMakefile", which carries the case and base64 mix on its own. A
-// body line is base64 of binary key material, so it scatters digits and runs of
-// adjacent upper-case letters through the text, while the enum and path values
-// the schema constrains are lowercase words with one leading capital at most. A
-// digit anywhere in the run settles it; without one, the run must carry at least
-// two adjacent upper-case letters to be body material. A body split so that every
-// digit landed in a segment that broke the run, and that also has no adjacent
-// capitals, is not recognized here; such a body is still caught member by member
-// when a member is a whole body line (pemBodyRun), and the alternative — joining
-// every value between quoted markers — masked required schema fields and lost the
-// review (#5705).
+// body line is base64 of binary key material, so it scatters separate runs of
+// upper-case letters through the text, while an enum or a filename the schema
+// constrains is a word with a single upper-case run at most ("Makefile",
+// "README", "Makefile2"). A digit alone does not separate the two: the trailing
+// "2" of "Makefile2" is also a digit, and treating it as proof of key material
+// masked a finding's severity, category and file. A joined run therefore needs a
+// multi-letter upper-case run that is followed by lower case (hasMixedUpperRun)
+// to be body material. A body split so that every such run fell into one segment
+// that broke the run is not recognized
+// here; such a body is still caught member by member when a member is a whole
+// body line (pemBodyRun), and the alternative — treating every value between
+// quoted markers as body — masked required schema fields and lost the review
+// (#5705).
 func pemBodyJoined(joined []byte) bool {
 	if len(joined) < 16 {
 		return false
 	}
-	var upper, lower, digit, base64Only bool
+	var upper, lower, base64Only bool
 	for _, b := range joined {
 		switch {
 		case b >= 'a' && b <= 'z':
@@ -486,8 +520,6 @@ func pemBodyJoined(joined []byte) bool {
 		case b >= 'A' && b <= 'Z':
 			upper = true
 			base64Only = base64Only || b > 'F'
-		case b >= '0' && b <= '9':
-			digit = true
 		case b == '+' || b == '/' || b == '=':
 			base64Only = true
 		}
@@ -495,23 +527,31 @@ func pemBodyJoined(joined []byte) bool {
 	if !upper || !lower || !base64Only {
 		return false
 	}
-	return digit || hasUpperRun(joined, 2)
+	return hasMixedUpperRun(joined)
 }
 
-// hasUpperRun reports whether text contains min consecutive upper-case letters.
-// Base64 of binary material produces those runs often; a concatenation of schema
-// words ("critical", "ssrf", "Makefile") produces none, and free text does not
-// reach the joined-run test because whitespace and punctuation break the run.
-func hasUpperRun(text []byte, min int) bool {
+// hasMixedUpperRun reports whether text carries a run of at least two upper-case
+// letters that is immediately followed by a lower-case letter. That is the shape
+// base64 of binary material scatters through a line ("MIIEow", "QWERTYuiop"):
+// capitals recur inside a word and are followed by lower case. A schema word or
+// filename produces a single leading capital ("Makefile"), a trailing digit that
+// resets the run ("Makefile2"), or an all-capitals token at the end of the word
+// ("README"), and none of those is followed by lower case after a multi-letter
+// run. A digit alone therefore no longer settles the question, which is what let
+// "Makefile2" mask required schema fields (#5705).
+func hasMixedUpperRun(text []byte) bool {
 	run := 0
 	for _, b := range text {
-		if b < 'A' || b > 'Z' {
+		switch {
+		case b >= 'A' && b <= 'Z':
+			run++
+		case b >= 'a' && b <= 'z':
+			if run >= 2 {
+				return true
+			}
 			run = 0
-			continue
-		}
-		run++
-		if run >= min {
-			return true
+		default:
+			run = 0
 		}
 	}
 	return false
@@ -798,20 +838,19 @@ func (v *jsonLineView) spanningRecordPrivateKeys() ([]bool, []Finding) {
 // the lines are joined. A leaf joins a run at any length, since the joined text is
 // what has to look like a body line. An object key never joins the run, since a key
 // is structure rather than body, but it does not break the run either: a body
-// stored in separate object members of one record is still reconstructed. A value
-// with punctuation or whitespace breaks the run: those are structural tokens and
+// stored in separate object members of one record is still reconstructed. ASCII
+// whitespace inside a leaf is the line framing an agent kept with the body line,
+// so it is stripped before the leaf is tested (pemChunkMaterial); punctuation
+// outside the base64 alphabet breaks the run: those are structural tokens and
 // free text, not body lines. A key whose own name is a body line carries key
 // material, so its record is covered on its own.
 func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 	first, last := hit[0], hit[len(hit)-1]
 	var group []int
+	var joined []byte
 	flush := func() {
 		if len(group) == 0 {
 			return
-		}
-		joined := make([]byte, 0, len(group)*16)
-		for _, i := range group {
-			joined = append(joined, v.decoded.Bytes()[v.leaves[i].span.start:v.leaves[i].span.end]...)
 		}
 		if pemBodyJoined(joined) {
 			for _, i := range group {
@@ -819,6 +858,7 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			}
 		}
 		group = group[:0]
+		joined = joined[:0]
 	}
 	for i, leaf := range v.leaves {
 		// The boundary records are already covered, and their leaves neither
@@ -844,11 +884,13 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			flush()
 			continue
 		}
-		if len(text) == 0 || !pemChunkCandidateRe.Match(text) {
+		material := pemChunkMaterial(text)
+		if material == nil {
 			flush()
 			continue
 		}
 		group = append(group, i)
+		joined = append(joined, material...)
 	}
 	flush()
 }

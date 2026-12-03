@@ -279,21 +279,29 @@ func TestSanitizeJSONDocument_MarkerSplitAcrossMembersMasked(t *testing.T) {
 // the review — the outcome this change exists to prevent (#5705).
 func TestSanitizeJSONDocument_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
 	p := OutputPipeline()
-	doc := []byte(`{"action":"comment","repo":"acme/widgets","pr_number":12,` +
-		`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"quotes a key",` +
-		`"findings":[` +
-		`{"severity":"high","category":"logic-error","file":"a.go","description":"quotes the ` + pemBegin + ` header"},` +
-		`{"severity":"critical","category":"ssrf","file":"Makefile","description":"quotes the ` + pemEnd + ` footer"}]}`)
+	// A filename is a word, not key material: a trailing digit ("Makefile2") or
+	// an all-capitals name ("README") must not tip the joined run into a mask
+	// that drops severity, category and file and fails schema validation
+	// (#5705).
+	for _, file := range []string{"Makefile", "Makefile2", "README"} {
+		t.Run(file, func(t *testing.T) {
+			doc := []byte(`{"action":"comment","repo":"acme/widgets","pr_number":12,` +
+				`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"quotes a key",` +
+				`"findings":[` +
+				`{"severity":"high","category":"logic-error","file":"a.go","description":"quotes the ` + pemBegin + ` header"},` +
+				`{"severity":"critical","category":"ssrf","file":"` + file + `","description":"quotes the ` + pemEnd + ` footer"}]}`)
 
-	out, findings, err := SanitizeJSONDocument(doc, p)
-	require.NoError(t, err)
-	require.NotEmpty(t, findings)
-	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
-	assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers themselves are masked")
-	assert.Contains(t, string(out), `"severity":"critical"`, "a schema value is not body material")
-	assert.Contains(t, string(out), `"category":"ssrf"`, "a schema value is not body material")
-	assert.Contains(t, string(out), `"file":"Makefile"`, "a schema value is not body material")
-	assertReviewResultSchemaValid(t, out)
+			out, findings, err := SanitizeJSONDocument(doc, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers themselves are masked")
+			assert.Contains(t, string(out), `"severity":"critical"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, string(out), `"file":"`+file+`"`, "a schema value is not body material")
+			assertReviewResultSchemaValid(t, out)
+		})
+	}
 }
 
 // TestSanitizeJSONDocument_ShortBodyChunksMasked pins that a body split into
@@ -1588,7 +1596,7 @@ func TestSanitizeJSONDocument_DuplicateKeyWithSecretKey(t *testing.T) {
 
 // reviewResultSchemaPath is a pinned copy of the schema authored in
 // fullsend-ai/agents (schemas/review-result.schema.json, commit
-// 2a41318da40a0e5d24644225650d4718db69bee7). Vendoring it ties these tests to the
+// cec09212b99fcd78bf7afc7637d8fe0b2007e109). Vendoring it ties these tests to the
 // real constraints sanitization can break — the enums and patterns of the
 // structural fields, additionalProperties false, and the required members —
 // instead of a hand-maintained mirror that silently drifts when the upstream
@@ -1839,28 +1847,56 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysMasked(t *testing.T
 	assert.NotContains(t, string(out), "END RSA")
 }
 
+// TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked pins that a body split
+// into short chunks that each carry the newline that ended the line is still
+// masked. The whitespace is line framing, not body: it must not break the joined
+// run, where each chunk on its own is below the material floor (#5705).
+func TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked(t *testing.T) {
+	p := OutputPipeline()
+	chunks := []string{`MIIEowIB\n`, `AAKCAQEA\n`, `x9Kq2Lm0\n`}
+	quoted := []string{`"` + pemBegin + `"`}
+	for _, chunk := range chunks {
+		quoted = append(quoted, `"`+chunk+`"`)
+	}
+	quoted = append(quoted, `"`+pemEnd+`"`)
+	doc := []byte(`{"lines":[` + strings.Join(quoted, ",") + `]}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+	for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "x9Kq2Lm0"} {
+		assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
+	}
+}
+
 // TestSanitizeJSONLines_SchemaFieldsBetweenQuotedMarkersKept is the record-level
 // half of the joined-run rule: a middle record whose values are schema fields
 // joins into "criticalssrfMakefile" and must keep its content, so the review the
 // transcript describes is not discarded (#5705).
 func TestSanitizeJSONLines_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
 	p := OutputPipeline()
-	content := []byte(
-		`{"note":"quotes the ` + pemBegin + ` header"}` + "\n" +
-			`{"severity":"critical","category":"ssrf","file":"Makefile"}` + "\n" +
-			`{"note":"quotes the ` + pemEnd + ` footer"}` + "\n")
+	for _, file := range []string{"Makefile", "Makefile2", "README"} {
+		t.Run(file, func(t *testing.T) {
+			content := []byte(
+				`{"note":"quotes the ` + pemBegin + ` header"}` + "\n" +
+					`{"severity":"critical","category":"ssrf","file":"` + file + `"}` + "\n" +
+					`{"note":"quotes the ` + pemEnd + ` footer"}` + "\n")
 
-	out, findings, err := SanitizeJSONLines(content, p)
-	require.NoError(t, err)
-	require.NotEmpty(t, findings)
-	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
-	require.Len(t, lines, 3, "record count must not change")
-	assert.Contains(t, lines[1], `"category":"ssrf"`, "a schema value is not body material")
-	assert.Contains(t, lines[1], `"file":"Makefile"`, "a schema value is not body material")
-	assert.NotContains(t, lines[0], "PRIVATE KEY-----")
-	assert.NotContains(t, lines[2], "PRIVATE KEY-----")
-	for _, line := range lines {
-		assert.True(t, json.Valid([]byte(line)), "every record must stay valid JSON: %s", line)
+			out, findings, err := SanitizeJSONLines(content, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			require.Len(t, lines, 3, "record count must not change")
+			assert.Contains(t, lines[1], `"category":"ssrf"`, "a schema value is not body material")
+			assert.Contains(t, lines[1], `"file":"`+file+`"`, "a schema value is not body material")
+			assert.NotContains(t, lines[0], "PRIVATE KEY-----")
+			assert.NotContains(t, lines[2], "PRIVATE KEY-----")
+			for _, line := range lines {
+				assert.True(t, json.Valid([]byte(line)), "every record must stay valid JSON: %s", line)
+			}
+		})
 	}
 }
 
@@ -1879,6 +1915,30 @@ func TestSanitizeJSONLines_ShortBodyChunksCovered(t *testing.T) {
 	require.NotEmpty(t, findings)
 	for _, chunk := range []string{"MII", "Eow", "IB", "AAK", "CAQ", "EA"} {
 		assert.NotContains(t, string(out), `"`+chunk+`"`, "a short body chunk must not survive")
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 3, "record count must not change")
+	for _, line := range lines {
+		assert.True(t, json.Valid([]byte(line)), "each replaced record must stay valid JSON: %s", line)
+	}
+}
+
+// TestSanitizeJSONLines_BodyChunksWithLineFramingCovered is the record-level half
+// of TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked: each middle record
+// holds a short body chunk together with the newline that ended the line, and the
+// framing must not stop the chunks from being joined and masked (#5705).
+func TestSanitizeJSONLines_BodyChunksWithLineFramingCovered(t *testing.T) {
+	p := OutputPipeline()
+	content := []byte(
+		`{"note":"` + pemBegin + `"}` + "\n" +
+			`["MIIEowIB\n","AAKCAQEA\n","x9Kq2Lm0\n"]` + "\n" +
+			`{"note":"` + pemEnd + `"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "x9Kq2Lm0"} {
+		assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
 	}
 	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	require.Len(t, lines, 3, "record count must not change")
