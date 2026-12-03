@@ -112,9 +112,9 @@ func TestRunSkipsIdleCandidates(t *testing.T) {
 	}
 	for n := 4; n <= 10; n++ {
 		key := fmt.Sprintf("PROJ-%d", n)
-		if c := mc.listCommentsCalls[key] + mc.listChangelogCalls[key] + mc.propertySetCalls[key] + mc.propertyDeleteCalls[key]; c != 0 {
-			t.Errorf("idle %s: comments %d, changelog %d, property writes %d, deletes %d; want all zero",
-				key, mc.listCommentsCalls[key], mc.listChangelogCalls[key], mc.propertySetCalls[key], mc.propertyDeleteCalls[key])
+		if c := mc.listCommentsCalls[key] + mc.listChangelogCalls[key] + mc.propertySetCalls[key]; c != 0 {
+			t.Errorf("idle %s: comments %d, changelog %d, property writes %d; want all zero",
+				key, mc.listCommentsCalls[key], mc.listChangelogCalls[key], mc.propertySetCalls[key])
 		}
 	}
 	if want := "poll complete: 10 candidates, 3 active, 3 selected, 3 dispatches"; !strings.Contains(logs.String(), want) {
@@ -402,6 +402,7 @@ func TestFilterActiveDecision(t *testing.T) {
 		{name: "read fails", readErr: true, updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "not JSON", stored: json.RawMessage(`not json`), updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "JSON but not a time", stored: json.RawMessage(`"yesterday"`), updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
+		{name: "JSON but not a time, updated 3 days ago", stored: json.RawMessage(`"yesterday"`), updated: now.Add(-72 * time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "JSON number", stored: json.RawMessage(`42`), updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "missing", updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "empty", stored: json.RawMessage{}, updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},

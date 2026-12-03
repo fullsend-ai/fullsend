@@ -563,8 +563,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   input drivers to discover work from remote systems (Jira first), coordinates
   via source-native write-then-verify locks, and feeds the same dispatch pipeline
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
-  scope is per-repo mode only. In the target state the `jira-poll` driver no
-  longer uses those locks (see the next item).
+  scope is per-repo mode only. The `jira-poll` driver no longer uses those
+  locks (see the next item).
 - Jira poll candidate selection (target state): one poller per repository
   reads every issue that changed within the backfill window
   (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
