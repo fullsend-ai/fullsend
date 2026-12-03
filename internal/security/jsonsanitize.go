@@ -163,6 +163,15 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// written when the scan is clean, because re-encoding alone must not rewrite
 	// a clean file (#5705).
 	sanitizedOut, outputFindings := redactJSONOutput(rebuilt, p)
+	if len(findings) == 0 && len(outputFindings) == 0 {
+		// The rebuilt form compacts whitespace, so it differs from the original
+		// bytes even when nothing was redacted — and the original is what a clean
+		// document returns. A registered runtime value that spans JSON framing plus
+		// whitespace exists only in the original, so the bytes that will actually be
+		// written need their own scan before the document can be called clean
+		// (#10082).
+		sanitizedOut, outputFindings = redactJSONOutput(body, p)
+	}
 	findings = append(findings, outputFindings...)
 	if len(findings) == 0 {
 		// Nothing changed: hand the document back exactly as received. Running

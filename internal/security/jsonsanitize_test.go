@@ -201,6 +201,27 @@ func TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed(t *testing
 	assert.NotContains(t, string(out), secret)
 }
 
+// TestSanitizeJSONDocument_FramingSecretAcrossWhitespaceFailsClosed pins that a
+// registered runtime value that spans JSON framing plus whitespace in the
+// original document is still removed. The rebuilt form compacts whitespace, so
+// the value exists only in the bytes a clean document writes back, and the
+// backstop has to scan those too (#10082).
+func TestSanitizeJSONDocument_FramingSecretAcrossWhitespaceFailsClosed(t *testing.T) {
+	resetRuntimeSecrets()
+	t.Cleanup(resetRuntimeSecrets)
+	const secret = `foo", "b":"bar`
+	require.True(t, RegisterRuntimeSecret(secret))
+
+	p := OutputPipeline()
+	doc := []byte(`{"a":"foo", "b":"bar"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "a framing-spanning secret must produce a finding")
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), secret, "the value spanning whitespace must not survive")
+}
+
 // TestSanitizeJSONDocument_DuplicateKeySanitizedKeyCollision pins that a key a
 // redaction rewrote is disambiguated when its new name collides with a clean key:
 // the clean key keeps its value, the sanitized one moves to "<key>_1", and
