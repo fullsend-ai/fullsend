@@ -22,7 +22,9 @@ these additional responsibilities:
   in this repository, and every file in
   [fullsend-ai/org](https://github.com/fullsend-ai/org).
 - **Steward the project's direction.** Take part in architecture
-  decisions and roadmap discussions.
+  decisions and roadmap discussions. Approve architecture decision
+  records: each one needs two maintainers, as
+  [Working with ADRs](CONTRIBUTING.md#working-with-adrs) describes.
 - **Review work outside your own area.** Pick up cross-cutting changes
   and changes that no one else is placed to judge.
 - **Uphold standards and handle disputes.** Enforce the project's
