@@ -219,43 +219,29 @@ var privateKeyMarkerRe = regexp.MustCompile(`-----BEGIN|-----END|PRIVATE KEY----
 // instead (maskSpanBody).
 var privateKeyMaterialRe = regexp.MustCompile(`[A-Za-z0-9+/]{16,}=*`)
 
-// pemChunkCandidateRe matches a string value that could be one segment of a PEM
-// body: every byte is in the base64 alphabet. A value with a hyphen, a period or
-// any other punctuation is free text or a structural token, so it breaks a run of
-// segments rather than joining one. Short segments are candidates too: a body can
-// be split so that every member holds only a few characters, and the run is
-// judged on its joined text rather than on any one segment.
-var pemChunkCandidateRe = regexp.MustCompile(`^[A-Za-z0-9+/]+=*$`)
+// pemBodyRunRe matches a maximal run of base64 characters inside a leaf. A body
+// fragment can be embedded in surrounding text or line framing — "part: MIIEowIB",
+// or a chunk stored together with the newline that ended the line — so the runs,
+// not the whole value, are what join a body. The run is kept at any length: a
+// body split into one- to three-character chunks is only recognizable once the
+// chunks are joined, and pemBodyJoined decides whether the joined text is key
+// material or a concatenation of schema words.
+var pemBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+/]+=*`)
 
-// pemChunkMaterial returns the base64 material of a candidate body segment, or
-// nil when the segment cannot be one.
-//
-// A PEM body line is 64 columns wide, and an agent can store the line together
-// with the newline that ended it inside the decoded string value, so whitespace
-// inside a segment is framing rather than body. It is stripped before the
-// segment is tested and joined, and must not break a run: otherwise a body split
-// into short chunks that each carry a newline slipped through as neither a
-// whole-line match nor a joined run, and the body was written back after the
-// markers were masked (#5705). Anything outside the base64 alphabet and ASCII
-// whitespace keeps the segment out of the run.
-func pemChunkMaterial(text []byte) []byte {
-	if len(text) == 0 {
+// pemBodyRuns returns the base64 runs of a leaf's text concatenated, or nil when
+// the leaf carries no run at all. Surrounding prose, punctuation and whitespace
+// stay out of the joined text, while an embedded body fragment (a "part:" prefix,
+// a trailing newline) is still collected instead of breaking the run (#5705).
+func pemBodyRuns(text []byte) []byte {
+	runs := pemBodyRunRe.FindAll(text, -1)
+	if len(runs) == 0 {
 		return nil
 	}
-	if pemChunkCandidateRe.Match(text) {
-		return text
+	var material []byte
+	for _, run := range runs {
+		material = append(material, run...)
 	}
-	stripped := make([]byte, 0, len(text))
-	for _, b := range text {
-		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-			continue
-		}
-		stripped = append(stripped, b)
-	}
-	if len(stripped) == 0 || !pemChunkCandidateRe.Match(stripped) {
-		return nil
-	}
-	return stripped
+	return material
 }
 
 // jsonProvenance accumulates an order-preserving view of the decoded strings
@@ -375,10 +361,11 @@ func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
 // is short or digit-free; a per-member test then accepts none of them and writes
 // the body back after the markers are masked, where the written-bytes rescan can
 // no longer see the block (#5705). Consecutive candidate segments are therefore
-// decided together, whatever their individual length: a segment is a candidate
-// when it is made only of base64 characters and ASCII whitespace (stripped as
-// framing, see pemChunkMaterial), and the joined run is what has to look like a
-// body line. An object key never joins the run — a key is structure,
+// decided together, whatever their individual length: the base64 runs embedded in
+// a member are collected (pemBodyRuns), so surrounding prose, a "part:" prefix or
+// the newline an agent kept with a body line does not break the run, and the
+// joined text is what has to look like a body line. An object key never joins the
+// run — a key is structure,
 // and letting one into the joined text renames required schema keys (severity,
 // category, file) — but it does not break the run either: the values on either
 // side of a key are still consecutive body chunks once the key names are ignored,
@@ -388,8 +375,13 @@ func (v *jsonProvenance) spanningPrivateKeys() privateKeySpans {
 func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 	var group []int
 	var joined []byte
+	// bodySeeded says the current run was restarted at a recognized body line.
+	// Only then does a lowercase word break the run: before a body line, a
+	// lowercase fragment can still be part of a body split across members.
+	bodySeeded := false
 	flush := func() {
 		if len(group) == 0 {
+			bodySeeded = false
 			return
 		}
 		if pemBodyJoined(joined) {
@@ -399,6 +391,7 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 		}
 		group = group[:0]
 		joined = joined[:0]
+		bodySeeded = false
 	}
 	for pos, i := range hit {
 		if pos == 0 || pos == len(hit)-1 {
@@ -410,15 +403,23 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 			// the run (see the doc comment).
 			continue
 		}
+		material := pemBodyRuns(v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end])
 		if v.valueCarriesKeyMaterial(i) {
 			// A value that is a complete body line on its own is covered by the
-			// main loop, and it ends the run: a structural value in the next
-			// member must not be joined into a mask with it.
+			// main loop. It ends the preceding run — the structural values before
+			// it ("severity", "category", "file") must not be joined into a mask
+			// with it — but the run restarts at this leaf, so a short fragment
+			// that follows it ("AQAB", or "part: MIIEowIB") is still
+			// reconstructed and masked instead of surviving once the markers are
+			// gone (#5705).
+			spans.covered[i] = true
 			flush()
-			continue
+			bodySeeded = true
 		}
-		material := pemChunkMaterial(v.decoded.Bytes()[v.ranges[i].start:v.ranges[i].end])
-		if material == nil {
+		if material == nil || (bodySeeded && isLowerWord(material)) {
+			// A lowercase word after a recognized body line is a schema value or
+			// free text, not a body chunk: it breaks the run instead of joining
+			// it (#5705).
 			flush()
 			continue
 		}
@@ -426,6 +427,22 @@ func (v *jsonProvenance) maskSpanBody(hit []int, spans *privateKeySpans) {
 		joined = append(joined, material...)
 	}
 	flush()
+}
+
+// isLowerWord reports whether text is made only of lower-case ASCII letters, the
+// shape of a schema enum ("high", "critical", "ssrf") or a path segment. Such a
+// value cannot be a body chunk on its own — pemBodyJoined needs upper case — and
+// letting it join a run beside a recognized body line masked it (#5705).
+func isLowerWord(text []byte) bool {
+	if len(text) == 0 {
+		return false
+	}
+	for _, b := range text {
+		if b < 'a' || b > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 // valueCarriesKeyMaterial reports whether the decoded key or string value at
@@ -838,18 +855,22 @@ func (v *jsonLineView) spanningRecordPrivateKeys() ([]bool, []Finding) {
 // the lines are joined. A leaf joins a run at any length, since the joined text is
 // what has to look like a body line. An object key never joins the run, since a key
 // is structure rather than body, but it does not break the run either: a body
-// stored in separate object members of one record is still reconstructed. ASCII
-// whitespace inside a leaf is the line framing an agent kept with the body line,
-// so it is stripped before the leaf is tested (pemChunkMaterial); punctuation
-// outside the base64 alphabet breaks the run: those are structural tokens and
-// free text, not body lines. A key whose own name is a body line carries key
-// material, so its record is covered on its own.
+// stored in separate object members of one record is still reconstructed. Only the
+// base64 runs embedded in a leaf join the run (pemBodyRuns), so line framing, a
+// "part:" prefix and the punctuation around a fragment do not break it, while a
+// leaf with no base64 run at all breaks it. A key whose own name is a body line
+// carries key material, so its record is covered on its own.
 func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 	first, last := hit[0], hit[len(hit)-1]
 	var group []int
 	var joined []byte
+	// bodySeeded says the current run was restarted at a recognized body line.
+	// Only then does a lowercase word break the run: before a body line, a
+	// lowercase fragment can still be part of a body split across records.
+	bodySeeded := false
 	flush := func() {
 		if len(group) == 0 {
+			bodySeeded = false
 			return
 		}
 		if pemBodyJoined(joined) {
@@ -859,6 +880,7 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 		}
 		group = group[:0]
 		joined = joined[:0]
+		bodySeeded = false
 	}
 	for i, leaf := range v.leaves {
 		// The boundary records are already covered, and their leaves neither
@@ -879,13 +901,20 @@ func (v *jsonLineView) maskMiddleRecordBody(hit []int, covered []bool) {
 			}
 			continue
 		}
+		material := pemBodyRuns(text)
 		if textCarriesKeyMaterial(text) {
+			// A recognized body line covers its own record and ends the preceding
+			// run, so structural values before it are not joined into a mask with
+			// it. The run restarts at this leaf, so a short fragment that follows
+			// is reconstructed and its record masked with it (#5705).
 			covered[leaf.record] = true
 			flush()
-			continue
+			bodySeeded = true
 		}
-		material := pemChunkMaterial(text)
-		if material == nil {
+		if material == nil || (bodySeeded && isLowerWord(material)) {
+			// A lowercase word after a recognized body line is a schema value or
+			// free text, not a body chunk: it breaks the run instead of joining
+			// it (#5705).
 			flush()
 			continue
 		}

@@ -283,7 +283,7 @@ func TestSanitizeJSONDocument_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T)
 	// an all-capitals name ("README") must not tip the joined run into a mask
 	// that drops severity, category and file and fails schema validation
 	// (#5705).
-	for _, file := range []string{"Makefile", "Makefile2", "README"} {
+	for _, file := range []string{"Makefile", "Makefile2", "README", "LICENSE"} {
 		t.Run(file, func(t *testing.T) {
 			doc := []byte(`{"action":"comment","repo":"acme/widgets","pr_number":12,` +
 				`"head_sha":"abcdef0123456789abcdef0123456789abcdef01","body":"quotes a key",` +
@@ -1847,6 +1847,38 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysMasked(t *testing.T
 	assert.NotContains(t, string(out), "END RSA")
 }
 
+// TestSanitizeJSONDocument_ShortFragmentAfterBodyLineMasked pins that a recognized
+// body line does not end the run: a short final fragment beside it must be masked
+// too, or it survives once the markers are gone (#5705).
+func TestSanitizeJSONDocument_ShortFragmentAfterBodyLineMasked(t *testing.T) {
+	p := OutputPipeline()
+	longLine := "MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez"
+	doc := []byte(`{"a":"` + pemBegin + `","b":"` + longLine + `","c":"AQAB","d":"` + pemEnd + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), longLine)
+	assert.NotContains(t, string(out), "AQAB", "a short fragment beside a body line must not survive")
+}
+
+// TestSanitizeJSONDocument_PrefixedBodyFragmentsMasked pins that body fragments
+// embedded in surrounding text are masked. The "part:" prefix and the whitespace
+// used to break the run, so each 8-character fragment stayed below the material
+// floor and survived after the markers were masked (#5705).
+func TestSanitizeJSONDocument_PrefixedBodyFragmentsMasked(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `","b":"part: MIIEowIB","c":"part: AAKCAQEA","d":"` + pemEnd + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), "MIIEowIB", "a prefixed body fragment must not survive")
+	assert.NotContains(t, string(out), "AAKCAQEA", "a prefixed body fragment must not survive")
+}
+
 // TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked pins that a body split
 // into short chunks that each carry the newline that ended the line is still
 // masked. The whitespace is line framing, not body: it must not break the joined
@@ -1877,7 +1909,7 @@ func TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked(t *testing.T) {
 // transcript describes is not discarded (#5705).
 func TestSanitizeJSONLines_SchemaFieldsBetweenQuotedMarkersKept(t *testing.T) {
 	p := OutputPipeline()
-	for _, file := range []string{"Makefile", "Makefile2", "README"} {
+	for _, file := range []string{"Makefile", "Makefile2", "README", "LICENSE"} {
 		t.Run(file, func(t *testing.T) {
 			content := []byte(
 				`{"note":"quotes the ` + pemBegin + ` header"}` + "\n" +
@@ -1918,6 +1950,52 @@ func TestSanitizeJSONLines_ShortBodyChunksCovered(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	require.Len(t, lines, 3, "record count must not change")
+	for _, line := range lines {
+		assert.True(t, json.Valid([]byte(line)), "each replaced record must stay valid JSON: %s", line)
+	}
+}
+
+// TestSanitizeJSONLines_ShortFragmentAfterBodyLineCovered is the record-level half
+// of TestSanitizeJSONDocument_ShortFragmentAfterBodyLineMasked: a short fragment
+// beside a recognized body line must be covered with it (#5705).
+func TestSanitizeJSONLines_ShortFragmentAfterBodyLineCovered(t *testing.T) {
+	p := OutputPipeline()
+	longLine := "MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez"
+	content := []byte(
+		`{"note":"` + pemBegin + `"}` + "\n" +
+			`{"line":"` + longLine + `"}` + "\n" +
+			`{"tail":"AQAB"}` + "\n" +
+			`{"note":"` + pemEnd + `"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), longLine)
+	assert.NotContains(t, string(out), "AQAB", "a short fragment beside a body line must not survive")
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 4, "record count must not change")
+	for _, line := range lines {
+		assert.True(t, json.Valid([]byte(line)), "each replaced record must stay valid JSON: %s", line)
+	}
+}
+
+// TestSanitizeJSONLines_PrefixedBodyFragmentsCovered is the record-level half of
+// TestSanitizeJSONDocument_PrefixedBodyFragmentsMasked (#5705).
+func TestSanitizeJSONLines_PrefixedBodyFragmentsCovered(t *testing.T) {
+	p := OutputPipeline()
+	content := []byte(
+		`{"note":"` + pemBegin + `"}` + "\n" +
+			`{"part":"part: MIIEowIB"}` + "\n" +
+			`{"part":"part: AAKCAQEA"}` + "\n" +
+			`{"note":"` + pemEnd + `"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), "MIIEowIB", "a prefixed body fragment must not survive")
+	assert.NotContains(t, string(out), "AAKCAQEA", "a prefixed body fragment must not survive")
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 4, "record count must not change")
 	for _, line := range lines {
 		assert.True(t, json.Valid([]byte(line)), "each replaced record must stay valid JSON: %s", line)
 	}
