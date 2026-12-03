@@ -18,18 +18,9 @@ const DefaultMaxSize = 65000
 
 // Config controls how an agent result comment is marked and posted.
 type Config struct {
-	Marker       string // hidden HTML comment, e.g. "<!-- fullsend:review-agent -->"
-	FooterMarker string // optional footer delimiter, stripped before collapsing history
-	MaxSize      int    // max comment body size (default 65000)
-	DryRun       bool
-
-	// KeepHistory is deprecated and has no effect on posting: sticky
-	// comments were removed (#9334), so every result is a new comment and
-	// nothing is folded into "Previous run" blocks. It is still read by
-	// BuildUpdatedBody, which no posting path calls anymore; the flag and
-	// config field that set it stay accepted so existing callers keep
-	// working until a cleanup removes them.
-	KeepHistory bool
+	Marker  string // hidden HTML comment, e.g. "<!-- fullsend:review-agent -->"
+	MaxSize int    // max comment body size (default 65000)
+	DryRun  bool
 
 	// TrustedLeadingLine, when set, matches a marker line that the trusted
 	// caller places at the start of the body. Matching leading lines are
@@ -224,143 +215,6 @@ func FindMarkedComment(comments []forge.IssueComment, marker, botUser string) *f
 		}
 	}
 	return nil
-}
-
-// History blocks are wrapped with sentinel comments so extraction is safe
-// even when review content contains nested <details> tags.
-const (
-	historyStart = "<!-- sticky:history-start -->"
-	historyEnd   = "<!-- sticky:history-end -->"
-)
-
-// detailsRe matches history blocks using sentinel comment delimiters.
-var detailsRe = regexp.MustCompile(`(?s)<details>\s*<summary>Previous [^<]*</summary>\s*` + regexp.QuoteMeta(historyStart) + `\s*(.*?)\s*` + regexp.QuoteMeta(historyEnd) + `\s*</details>`)
-
-// legacyDetailsRe matches old-format history blocks without sentinel comments.
-var legacyDetailsRe = regexp.MustCompile(`(?s)<details>\s*<summary>Previous [^<]*</summary>\s*(.*?)\s*</details>`)
-
-// BuildUpdatedBody collapses the old comment body into a flat list of
-// <details> blocks and prepends the new body. Footer content (delimited
-// by FooterMarker) is stripped before collapsing and re-appended after.
-//
-// When cfg.KeepHistory is false, the old body is discarded entirely and
-// the new body is returned with footer re-appended (no "Previous run"
-// blocks).
-//
-// Deprecated: no posting path calls this anymore — sticky comments were
-// removed (#9334) and every result is posted as a new comment. It is kept
-// only until the cleanup deletes the history-folding machinery (#9517).
-func BuildUpdatedBody(oldBody, newBody string, cfg Config) string {
-	// When history is disabled, replace the body entirely. We still
-	// need to preserve the footer from the old body if configured.
-	if !cfg.KeepHistory {
-		var footer string
-		if cfg.FooterMarker != "" {
-			stripped, _ := strings.CutPrefix(oldBody, cfg.Marker+"\n")
-			stripped, _ = strings.CutPrefix(stripped, cfg.Marker)
-			if idx := strings.LastIndex(stripped, cfg.FooterMarker); idx >= 0 {
-				footer = stripped[idx:]
-			}
-		}
-		result := newBody
-		if footer != "" {
-			result += "\n\n" + footer
-		}
-		if len(result) > cfg.EffectiveMaxSize() {
-			result = TruncateBody(result, cfg.EffectiveMaxSize())
-		}
-		return result
-	}
-
-	// Strip marker from the old body (prefix-only to avoid matching
-	// the marker if it appears embedded in review content).
-	oldContent, _ := strings.CutPrefix(oldBody, cfg.Marker+"\n")
-	oldContent, _ = strings.CutPrefix(oldContent, cfg.Marker)
-
-	// Strip footer if configured. The footer is found by its last
-	// occurrence so a copy of the footer marker inside the content does
-	// not cut the old body short.
-	var footer string
-	if cfg.FooterMarker != "" {
-		if idx := strings.LastIndex(oldContent, cfg.FooterMarker); idx >= 0 {
-			footer = oldContent[idx:]
-			oldContent = strings.TrimRight(oldContent[:idx], "\n")
-		}
-	}
-
-	// Extract existing <details> blocks from old content to flatten history.
-	// Try sentinel-delimited blocks first, fall back to legacy format.
-	var historyBlocks []string
-	matches := detailsRe.FindAllStringSubmatch(oldContent, -1)
-	activeRe := detailsRe
-	if len(matches) == 0 {
-		matches = legacyDetailsRe.FindAllStringSubmatch(oldContent, -1)
-		activeRe = legacyDetailsRe
-	}
-	for _, m := range matches {
-		historyBlocks = append(historyBlocks, statuscomment.NeutralizeMarkers(m[1]))
-	}
-
-	// The "current" old content is everything minus the old <details> blocks.
-	currentOld := activeRe.ReplaceAllString(oldContent, "")
-	currentOld = strings.TrimSpace(currentOld)
-
-	// Escape marker syntax in each piece that moves into history. This
-	// runs after the runner's own marker and footer are removed above, so
-	// the exact-prefix strip keeps matching on later updates and no copy
-	// of the marker accumulates in history. It also runs after the
-	// <details> blocks are cut out, since removing a block can join the
-	// text on either side of it into a new marker opener.
-	currentOld = statuscomment.NeutralizeMarkers(currentOld)
-
-	// Assemble history entries and drop the oldest ones first if the
-	// combined body would exceed the size limit. This avoids blind
-	// byte-level truncation that could sever HTML sentinels and corrupt
-	// history on subsequent runs.
-	type histEntry struct {
-		summary string
-		content string
-	}
-	var entries []histEntry
-	if currentOld != "" {
-		entries = append(entries, histEntry{summary: "Previous run", content: currentOld})
-	}
-	for i, block := range historyBlocks {
-		entries = append(entries, histEntry{
-			summary: fmt.Sprintf("Previous run (%d)", i+2),
-			content: strings.TrimSpace(block),
-		})
-	}
-
-	formatHistory := func(ents []histEntry) string {
-		var b strings.Builder
-		for _, e := range ents {
-			b.WriteString(fmt.Sprintf("\n\n<details>\n<summary>%s</summary>\n\n", e.summary))
-			b.WriteString(historyStart + "\n")
-			b.WriteString(e.content)
-			b.WriteString("\n" + historyEnd)
-			b.WriteString("\n\n</details>")
-		}
-		return b.String()
-	}
-
-	footerStr := ""
-	if footer != "" {
-		footerStr = "\n\n" + footer
-	}
-
-	combined := newBody + formatHistory(entries) + footerStr
-
-	for len(combined) > cfg.EffectiveMaxSize() && len(entries) > 0 {
-		entries = entries[:len(entries)-1]
-		combined = newBody + formatHistory(entries) + footerStr
-	}
-
-	if len(combined) > cfg.EffectiveMaxSize() {
-		combined = TruncateBody(combined, cfg.EffectiveMaxSize())
-	}
-
-	return combined
 }
 
 // TruncateBody trims body to fit within maxSize, keeping the content at

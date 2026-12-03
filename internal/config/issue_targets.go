@@ -24,6 +24,19 @@ const (
 var errLegacyCreateIssues = errors.New("create_issues is no longer supported: move create_issues.allow_targets to tracker.<provider>.allowed_targets " +
 	"(tracker.github.allowed_targets.orgs/repos, tracker.gitlab.allowed_targets.groups/repos, or tracker.jira.allowed_targets.projects)")
 
+// ManagedRemovedKeyError returns the dedicated migration error for a
+// top-level key the managed configuration removed with a migration path
+// (currently create_issues), or nil when the key has none. Managed-config
+// decoding reports it instead of the generic unknown-field error, and the
+// adoption proposal keeps such a key in the suggested block so the operator
+// reads where the setting moved instead of a bare "no such setting".
+func ManagedRemovedKeyError(key string) error {
+	if key == "create_issues" {
+		return errLegacyCreateIssues
+	}
+	return nil
+}
+
 // errLegacyScalarTracker reports a scalar tracker value (tracker: jira),
 // which the provider-discriminated tracker mapping replaced (#9074).
 func errLegacyScalarTracker(value string) error {
