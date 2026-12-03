@@ -1041,6 +1041,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: fcErr}
 				return
 			}
+			// Read and rewrite refs of callers naming the configured
+			// github.fullsend_repo (see ForgeConfig.ForUpstreamRepo).
+			fc = fc.ForUpstreamRepo(resolved.Forge, resolved.FullsendRepo)
 			resolved.ForgeConfig = fc
 
 			// Resolve the effective FULLSEND_APP_SET value to persist
@@ -1285,7 +1288,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			// That read is kept as a snapshot the overlay gates reuse, so
 			// it adds no forge read.
 			var installedOverlay []byte
-			if pinnedFullsendRef(d.resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag) {
+			if pinnedFullsendRef(d.resolved.FullsendRepo, d.resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag) {
 				data, found, readErr := readManagedConfigOverlayFile(ctx, d.resolved)
 				if readErr != nil {
 					result.Results[i] = ConvergeResult{
@@ -1298,7 +1301,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				installedOverlay = data
 				d.overlay = &overlaySnapshot{data: data, found: found}
 			}
-			d.resolved.ConfigSchema = selectManagedConfigSchema(ctx, d.resolved, installedOverlay, cfg.UpstreamRef, cfg.UpstreamTag, refResolver)
+			d.resolved.ConfigSchema = selectManagedConfigSchema(ctx, d.resolved, installedOverlay, cfg.UpstreamRef, cfg.UpstreamTag, refResolver.ForRepo(d.resolved.FullsendRepo))
 			body, _, configErr := desiredManagedConfig(d.resolved)
 			if configErr != nil {
 				result.Results[i] = ConvergeResult{
@@ -1534,8 +1537,10 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			}
 			defer func() { <-sem }()
 
+			// Each GitHub repository resolves refs against, and fetches
+			// templates from, its configured github.fullsend_repo.
 			cr := convergeRepo(ctx, ci.discovery, ci.wifProvider, ci.cfg,
-				refResolver, commitScaffold, progress)
+				refResolver.ForRepo(ci.discovery.resolved.FullsendRepo), commitScaffold, progress)
 
 			mu.Lock()
 			result.Results[idx] = cr
@@ -1784,7 +1789,7 @@ func convergeRepo(ctx context.Context,
 		// on preview fidelity).
 		rref := resolveTargetRef(ctx, resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag, refResolver)
 		ref, tag, manifestRef := rref.ref, rref.tag, rref.manifestRef
-		jiraRender := scaffold.RenderOptions{UpstreamRef: ref, UpstreamTag: tag}
+		jiraRender := scaffold.RenderOptions{UpstreamRef: ref, UpstreamTag: tag, UpstreamRepo: resolved.FullsendRepo}
 
 		vendor := resolved.Vendor
 		if vendor && resolved.Forge == ForgeGitLab {
@@ -1820,6 +1825,7 @@ func convergeRepo(ctx context.Context,
 			InferenceRegion:   installRegion,
 			UpstreamRef:       ref,
 			UpstreamTag:       tag,
+			UpstreamRepo:      resolved.FullsendRepo,
 			Pinned:            manifestRef != "",
 			WIFProvider:       wifProvider,
 			ReviewAppClientID: d.reviewClientID,
@@ -1852,8 +1858,8 @@ func convergeRepo(ctx context.Context,
 		// binary being committed to the repo — no version-skew concern, so
 		// skip the remote fetch to avoid unnecessary API calls.
 		if manifestRef != "" && refResolver != nil && !vendor {
-			scaffoldFiles, fetchErr := FetchRemoteScaffold(
-				ctx, refResolver.client,
+			scaffoldFiles, fetchErr := refResolver.fetchScaffold(
+				ctx,
 				manifestRef, ref, resolved.Forge,
 				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
 				vendor,
@@ -2035,7 +2041,7 @@ func convergeRepo(ctx context.Context,
 	}
 	if d.jira.enabled {
 		rref := resolveTargetRef(ctx, resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag, refResolver)
-		jiraDelivery.render = scaffold.RenderOptions{UpstreamRef: rref.ref, UpstreamTag: rref.tag}
+		jiraDelivery.render = scaffold.RenderOptions{UpstreamRef: rref.ref, UpstreamTag: rref.tag, UpstreamRepo: resolved.FullsendRepo}
 	}
 	cr.Actions = append(cr.Actions, convergeJiraPoll(ctx, d, cfg, jiraDelivery, progress)...)
 
@@ -2227,7 +2233,7 @@ func checkPinnedOpenAICredentialContract(ctx context.Context, resolved ResolvedC
 		// templates, which always satisfy the contract.
 		return nil
 	}
-	files, err := FetchRemoteScaffold(ctx, refResolver.client,
+	files, err := refResolver.fetchScaffold(ctx,
 		rref.manifestRef, rref.ref, resolved.Forge,
 		gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), false)
 	if err != nil {
@@ -3190,7 +3196,9 @@ func convergeRefFiles(ctx context.Context,
 	// UpstreamTag (its distinct version tag) differ. Applied in both the
 	// dry-run and real paths, and reused by the GitLab template-rendering
 	// decision below.
-	isExplicitPin := targetRef != cfg.UpstreamRef && targetRef != cfg.UpstreamTag
+	// Only on the canonical workflow repository: a configured fork's tag
+	// of the same name is an explicit pin resolved against the fork.
+	isExplicitPin := !matchesRunningRelease(resolved.FullsendRepo, targetRef, cfg.UpstreamRef, cfg.UpstreamTag)
 
 	// DryRun path.
 	if cfg.DryRun {
@@ -3209,7 +3217,8 @@ func convergeRefFiles(ctx context.Context,
 				}
 			}
 			if dryTag == "" && (resolved.Forge == ForgeGitHub || resolved.Forge == "") {
-				sha, getRefErr := client.GetRef(ctx, shimOwner, shimRepo, "tags/"+targetRef)
+				upOwner, upRepo := upstreamOwnerRepo(resolved.FullsendRepo)
+				sha, getRefErr := client.GetRef(ctx, upOwner, upRepo, "tags/"+targetRef)
 				if getRefErr != nil {
 					actions = append(actions, ComponentAction{
 						Component: "ref",
@@ -3283,7 +3292,8 @@ func convergeRefFiles(ctx context.Context,
 		if sha != "" && sha != targetRef {
 			newRef, newTag = sha, targetRef
 		} else if resolved.Forge == ForgeGitHub || resolved.Forge == "" {
-			sha, err := client.GetRef(ctx, shimOwner, shimRepo, "tags/"+targetRef)
+			upOwner, upRepo := upstreamOwnerRepo(resolved.FullsendRepo)
+			sha, err := client.GetRef(ctx, upOwner, upRepo, "tags/"+targetRef)
 			if err != nil {
 				actions = append(actions, ComponentAction{
 					Component: "ref",
@@ -3457,6 +3467,7 @@ func convergeScaffoldFiles(ctx context.Context,
 		MintURL:           resolved.MintURL,
 		UpstreamRef:       ref,
 		UpstreamTag:       tag,
+		UpstreamRepo:      resolved.FullsendRepo,
 		AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
 		ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
 		Runtime:           resolved.Runtime,
@@ -3467,8 +3478,8 @@ func convergeScaffoldFiles(ctx context.Context,
 	// binary being committed to the repo — no version-skew concern, so
 	// skip the remote fetch to avoid unnecessary API calls.
 	if manifestRef != "" && refResolver != nil && !repairVendor {
-		scaffoldFiles, fetchErr := FetchRemoteScaffold(
-			ctx, refResolver.client,
+		scaffoldFiles, fetchErr := refResolver.fetchScaffold(
+			ctx,
 			manifestRef, ref, resolved.Forge,
 			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
 			repairVendor,
@@ -3617,8 +3628,8 @@ func convergeContentDriftFiles(ctx context.Context,
 	// binary being committed to the repo — no version-skew concern, so
 	// skip the remote fetch to avoid unnecessary API calls.
 	if manifestRef != "" && refResolver != nil && !installCfg.VendorBinary {
-		scaffoldFiles, fetchErr := FetchRemoteScaffold(
-			ctx, refResolver.client,
+		scaffoldFiles, fetchErr := refResolver.fetchScaffold(
+			ctx,
 			manifestRef, ref, resolved.Forge,
 			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
 			installCfg.VendorBinary,
@@ -3788,6 +3799,11 @@ type resolvedRef struct {
 // Its embedded templates already match the running binary, so no
 // remote fetch or upstream client is required — see the GitLab-only
 // guard in convergeRepo and InstallConfig.Pinned.
+//
+// That shortcut applies only when the resolver is bound to the canonical
+// fullsend-ai/fullsend (or is nil): the running release is a commit of
+// that repository, so a configured fork's same-named tag is an explicit
+// pin, resolved against the fork with its templates fetched from it.
 func resolveTargetRef(ctx context.Context, fullsendRef, upstreamRef, upstreamTag string, resolver *RefResolver) resolvedRef {
 	ref := fullsendRef
 	tag := upstreamTag
@@ -3795,7 +3811,7 @@ func resolveTargetRef(ctx context.Context, fullsendRef, upstreamRef, upstreamTag
 
 	if ref == "" && upstreamRef != "" {
 		ref = upstreamRef
-	} else if ref != "" && (ref == upstreamRef || ref == upstreamTag) {
+	} else if ref != "" && matchesRunningRelease(resolver.workflowRepo(), ref, upstreamRef, upstreamTag) {
 		// The manifest's fullsendRef is the generated release-default
 		// baseline, not a differing explicit pin (see doc comment
 		// above). Resolve to upstreamRef exactly as the unpinned branch

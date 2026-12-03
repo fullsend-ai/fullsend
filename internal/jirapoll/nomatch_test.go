@@ -159,11 +159,12 @@ func TestRun_NoMatchWarningSkipped(t *testing.T) {
 	t.Run("no events on the selected issue", func(t *testing.T) {
 		out := captureAnnotations(t)
 		captureLog(t)
-		// lastCheck is newer than all of the issue's activity, so the
-		// cycle selects the issue but evaluates no event.
+		// The issue changed a minute after its lastCheck, so the activity
+		// filter keeps it and the cycle selects it, but it has no comment
+		// or label change to evaluate.
 		mc := noMatchClient("/fs-code")
 		mc.comments = map[string][]jira.Comment{}
-		setLastCheck(mc, "PROJ-123", "acme", "platform", time.Now().Truncate(time.Second))
+		setLastCheck(mc, "PROJ-123", "acme", "platform", time.Now().Truncate(time.Second).Add(-time.Minute))
 		p := newTestPoller(mc, &reportingMatcher{}, Options{
 			TargetRepo:   "acme/platform",
 			JiraBaseURL:  "https://acme.atlassian.net",
@@ -172,6 +173,9 @@ func TestRun_NoMatchWarningSkipped(t *testing.T) {
 		})
 		if err := p.Run(context.Background()); err != nil {
 			t.Fatalf("Run() error: %v", err)
+		}
+		if c := mc.listCommentsCalls["PROJ-123"]; c != 1 {
+			t.Errorf("PROJ-123 looked at %d times, want 1", c)
 		}
 		if out.Len() != 0 {
 			t.Errorf("expected no annotation, got %q", out.String())
