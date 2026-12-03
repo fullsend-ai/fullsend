@@ -80,16 +80,10 @@ knows nothing about which source skills exist. Resolving `skill:`
 references in a configuration to those declarations is consumer glue
 (`repository_resolution.py`), not skill behavior.
 
-The consumer configuration shrinks to naming source skills:
-
-```yaml
-sources:
-  - skill: rhai-architecture-context
-  - skill: rhai-component-mapping
-repository_data:
-  source: rhai-architecture-context   # resolved to the skill's id
-  ...
-```
+The consumer configuration shrinks to naming source skills: instead
+of declaring URLs, refs, and paths inline, it lists the source skills
+and where repository data comes from; the declarations are read from
+those skills' frontmatter at load time.
 
 ## Consequences
 
