@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -112,6 +113,8 @@ type JiraTrackingConfig struct {
 	BaseURL string `yaml:"base_url,omitempty"`
 	// APIURL is the Jira API gateway URL; empty means DefaultJiraAPIURL.
 	APIURL string `yaml:"api_url,omitempty"`
+	// RunLabel is added at the start of Jira-sourced runs. Empty disables it.
+	RunLabel string `yaml:"run_label,omitempty"`
 	// Project is the key of the single Jira project configured for this
 	// repository. Required when any connection or poll setting is present.
 	Project        string             `yaml:"project,omitempty"`
@@ -133,7 +136,7 @@ type JiraPollConfig struct {
 // accepted in tracker.jira, tracker.jira.poll, and
 // tracker.jira.allowed_targets.
 var (
-	jiraTrackingKeys       = map[string]bool{"base_url": true, "api_url": true, "project": true, "allowed_targets": true, "poll": true}
+	jiraTrackingKeys       = map[string]bool{"base_url": true, "api_url": true, "run_label": true, "project": true, "allowed_targets": true, "poll": true}
 	jiraPollKeys           = map[string]bool{"enabled": true, "query": true}
 	jiraAllowedTargetsKeys = map[string]bool{"projects": true}
 )
@@ -211,9 +214,9 @@ func (j *JiraTrackingConfig) PollJQL() string {
 }
 
 // HasConnectionSettings reports whether the mapping sets any setting
-// beyond allowed_targets (base_url, api_url, project, or poll).
+// beyond allowed_targets (base_url, api_url, project, run_label, or poll).
 func (j *JiraTrackingConfig) HasConnectionSettings() bool {
-	return j != nil && (j.BaseURL != "" || j.APIURL != "" || j.Project != "" || j.Poll != nil)
+	return j != nil && (j.BaseURL != "" || j.APIURL != "" || j.Project != "" || j.RunLabel != "" || j.Poll != nil)
 }
 
 // jqlOrderByRe finds a trailing ORDER BY clause, case-insensitively.
@@ -226,10 +229,29 @@ var jqlOrderByRe = regexp.MustCompile(`(?i)\border\s+by\b`)
 // value is not split. An empty predicate (a query that is only an
 // ORDER BY clause) yields `project = "<project>"` plus the ORDER BY.
 func ScopeJQLToProject(project, query string) string {
+	return ScopeJQLToProjects([]string{project}, query)
+}
+
+// ScopeJQLToProjects scopes query to exactly projects the way
+// ScopeJQLToProject scopes it to one project. A one-item set yields the
+// same JQL as ScopeJQLToProject; a larger set uses
+// `project in ("<A>", "<B>") AND (<predicate>)`. The caller validates the
+// keys and the predicate's parentheses (see ValidJiraProjectKey and
+// JQLParensBalanced): this function only formats.
+func ScopeJQLToProjects(projects []string, query string) string {
 	predicate, orderBy := splitJQLOrderBy(query)
 	predicate = strings.TrimSpace(predicate)
-	// Quote the key so a reserved-word key (AND, OR, IN) stays a value.
-	scoped := fmt.Sprintf("project = %q", project)
+	// Quote each key so a reserved-word key (AND, OR, IN) stays a value.
+	quoted := make([]string, len(projects))
+	for i, project := range projects {
+		quoted[i] = fmt.Sprintf("%q", project)
+	}
+	var scoped string
+	if len(quoted) == 1 {
+		scoped = "project = " + quoted[0]
+	} else {
+		scoped = "project in (" + strings.Join(quoted, ", ") + ")"
+	}
 	if predicate != "" {
 		scoped += " AND (" + predicate + ")"
 	}
@@ -363,21 +385,13 @@ func (g targetGrants) coveredByScope(destination string) bool {
 	return false
 }
 
-// trackingWidened reports whether candidate grants issue-creation access
-// current does not. Scopes and targets are compared by what they grant,
-// not list by list: a candidate repository inside a current org or group
-// admits nothing new, so replacing an org with one of its repositories is
-// a narrowing. Switching to a different provider widens whenever the
-// candidate lists any destination.
-func trackingWidened(current, candidate *TrackingConfig) bool {
-	cur := current.grants()
-	cand := candidate.grants()
-	if cand.empty() {
-		return false
-	}
-	if cur.provider != cand.provider {
-		return true
-	}
+// grantsWidened reports whether cand grants issue-creation access cur does
+// not. Scopes and targets are compared by what they grant, not list by
+// list: a candidate repository inside a current org or group admits nothing
+// new, so replacing an org with one of its repositories is a narrowing.
+// The caller establishes that both grants apply to the same connection
+// identity (name, kind, and endpoint).
+func grantsWidened(cur, cand targetGrants) bool {
 	for _, scope := range cand.scopes {
 		if !cur.coveredByScope(scope) {
 			return true
@@ -404,19 +418,6 @@ func formatTrackingTargets(t *TrackingConfig) string {
 	return "unset"
 }
 
-// trackingSafetyKey names the allowed_targets key of the provider that
-// candidate selects (falling back to current's) in safety reports.
-func trackingSafetyKey(current, candidate *TrackingConfig) string {
-	provider := candidate.Provider()
-	if provider == "" {
-		provider = current.Provider()
-	}
-	if provider == "" {
-		return "tracker"
-	}
-	return "tracker." + provider + ".allowed_targets"
-}
-
 func cloneTracking(src *TrackingConfig) *TrackingConfig {
 	if src == nil {
 		return nil
@@ -436,9 +437,10 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 	}
 	if src.Jira != nil {
 		out.Jira = &JiraTrackingConfig{
-			BaseURL: src.Jira.BaseURL,
-			APIURL:  src.Jira.APIURL,
-			Project: src.Jira.Project,
+			BaseURL:  src.Jira.BaseURL,
+			APIURL:   src.Jira.APIURL,
+			RunLabel: src.Jira.RunLabel,
+			Project:  src.Jira.Project,
 			AllowedTargets: JiraAllowedTargets{
 				Projects: cloneStringSlice(src.Jira.AllowedTargets.Projects),
 			},
@@ -458,6 +460,12 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 // jiraProjectKeyRe matches a Jira project key: an uppercase letter
 // followed by uppercase letters, digits, or underscores.
 var jiraProjectKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+// ValidJiraProjectKey reports whether key is a Jira project key in the
+// form tracker.jira.project accepts (see jiraProjectKeyRe).
+func ValidJiraProjectKey(key string) bool {
+	return jiraProjectKeyRe.MatchString(key)
+}
 
 // validPathSegments reports whether p is a slash-separated path with at
 // least minSegments segments and no empty segment.
@@ -506,6 +514,9 @@ func validateTracking(cfg *TrackingConfig) error {
 		}
 	}
 	if jira := cfg.Jira; jira != nil {
+		if err := jira.ValidateRunLabel(); err != nil {
+			return err
+		}
 		if err := jira.ValidateConnection(); err != nil {
 			return err
 		}
@@ -514,6 +525,15 @@ func validateTracking(cfg *TrackingConfig) error {
 				return fmt.Errorf("tracker.jira: project %q in allowed_targets.projects must be a Jira project key (for example PROJ)", project)
 			}
 		}
+	}
+	return nil
+}
+
+// ValidateRunLabel checks the optional tracking label independently of Jira
+// connection settings so a malformed label cannot stop runs or polling.
+func (j *JiraTrackingConfig) ValidateRunLabel() error {
+	if j != nil && strings.ContainsFunc(j.RunLabel, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return fmt.Errorf("tracker.jira.run_label must not contain whitespace or control characters")
 	}
 	return nil
 }
@@ -545,16 +565,17 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	if !jiraProjectKeyRe.MatchString(j.Project) {
 		return fmt.Errorf("tracker.jira: project %q must be a Jira project key (for example PROJ)", j.Project)
 	}
-	if j.Poll != nil && !jqlParensBalanced(j.Poll.Query) {
+	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
 	}
 	return nil
 }
 
-// jqlParensBalanced reports whether the parentheses of query, ignoring
+// JQLParensBalanced reports whether the parentheses of query, ignoring
 // those inside quoted strings, are balanced and never close before they
-// open.
-func jqlParensBalanced(query string) bool {
+// open. A query that passes cannot close the parenthesis ScopeJQLToProjects
+// wraps it in, so it cannot widen the project scope.
+func JQLParensBalanced(query string) bool {
 	quoted := quotedRanges(query)
 	depth := 0
 	for i := 0; i < len(query); i++ {

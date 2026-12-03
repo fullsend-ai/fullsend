@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,6 +63,19 @@ const (
 	// (the hook plugin adapter lives under this dir at plugins/, integrity-
 	// gated before .env is sourced, mirroring pi's piHooksGuard).
 	SandboxOpenCodeConfig = "/sandbox/opencode-config" //nolint:gosec // not a credential
+	// SandboxJiraDir holds SandboxJiraTokenFile. Outside the cloned repo
+	// tree, so the target repo cannot pre-seed it and a workspace reset does
+	// not clear it.
+	SandboxJiraDir = "/sandbox/fullsend-jira" //nolint:gosec // not a credential
+	// SandboxJiraTokenFile holds the current JIRA_TOKEN placeholder when the
+	// runner mints the sandbox's Jira access token (the fullsend-jira
+	// provider with OAuth 2.0 client credentials, fullsend#9220). The runner
+	// rewrites it after every refresh, because a running process keeps the
+	// placeholder it started with and OpenShell resolves that one to the
+	// old, expired token (ADR 0092). Jira skills read the token from this
+	// file per call and fall back to $JIRA_TOKEN when it is absent. It holds
+	// only the placeholder, never the token.
+	SandboxJiraTokenFile = SandboxJiraDir + "/token" //nolint:gosec // not a credential
 
 	// KeepAliveCommand is the sandbox's canonical main process, started by
 	// createOnce so the sandbox stays Ready between `sandbox exec` calls
@@ -92,125 +104,12 @@ const (
 	// ("provider was modified concurrently").
 	providerRetries      = 3
 	providerRetryBackoff = 500 * time.Millisecond
-
-	// safeDownloadAttempts is the number of full download attempts
-	// SafeDownload makes into a fresh staging directory. OpenShell retries
-	// every tar-extraction failure internally, including deterministic
-	// failures, and directory retries unpack into the same destination. The
-	// outer attempt can recover only when the earlier failure was transient;
-	// a deterministic failure will repeat. Track NVIDIA/OpenShell#4805 and
-	// remove this workaround once upstream stages each directory retry.
-	safeDownloadAttempts = 2
 )
 
 // RetrySleepFn is the function called between retry attempts in
-// CreateWithRetry. It defaults to time.Sleep. Override in tests to
-// avoid real delays.
-var RetrySleepFn = time.Sleep
-
-// errSymlink wraps symlink-related os.Remove failures during
-// sanitizeDownload with the symlink path and target, so error messages
-// in cleanup reporting carry enough context to diagnose which symlink
-// failed and why.
-type errSymlink struct {
-	Path   string // filesystem path of the symlink
-	Target string // symlink target (empty if unreadable)
-	Err    error  // underlying error (e.g., from os.Remove)
-}
-
-func (e *errSymlink) Error() string {
-	if e.Target != "" {
-		return fmt.Sprintf("symlink %s -> %s: %v", e.Path, e.Target, e.Err)
-	}
-	return fmt.Sprintf("symlink %s: %v", e.Path, e.Err)
-}
-
-func (e *errSymlink) Unwrap() error {
-	return e.Err
-}
-
-func sanitizeDownload(localDir string) error {
-	absLocal, err := filepath.Abs(localDir)
-	if err != nil {
-		return err
-	}
-	absLocal, err = filepath.EvalSymlinks(absLocal)
-	if err != nil {
-		return err
-	}
-
-	return filepath.WalkDir(absLocal, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			target, readErr := os.Readlink(path)
-			if readErr != nil {
-				if rmErr := os.Remove(path); rmErr != nil {
-					return &errSymlink{Path: path, Err: rmErr}
-				}
-				return nil
-			}
-			// Absolute targets always point outside the repo root.
-			if filepath.IsAbs(target) {
-				if rmErr := os.Remove(path); rmErr != nil {
-					return &errSymlink{Path: path, Target: target, Err: rmErr}
-				}
-				return nil
-			}
-			// Use EvalSymlinks, not filepath.Clean: Clean is textual and misses
-			// chains where an in-repo dir-symlink is used as a component
-			// (e.g. "sub/link/../../etc/passwd" cleans to inside the repo but
-			// follows the link to outside). Fall back to remove on error
-			// (dangling or looping).
-			rawPath := filepath.Dir(path) + string(filepath.Separator) + target
-			resolved, evalErr := filepath.EvalSymlinks(rawPath)
-			if evalErr != nil {
-				if rmErr := os.Remove(path); rmErr != nil {
-					return &errSymlink{Path: path, Target: target, Err: rmErr}
-				}
-				return nil
-			}
-			if !strings.HasPrefix(resolved+string(filepath.Separator), absLocal+string(filepath.Separator)) {
-				if rmErr := os.Remove(path); rmErr != nil {
-					return &errSymlink{Path: path, Target: target, Err: rmErr}
-				}
-				return nil
-			}
-			return nil
-		}
-
-		if d.IsDir() && d.Name() == "hooks" && filepath.Base(filepath.Dir(path)) == ".git" {
-			if err := os.RemoveAll(path); err != nil {
-				return fmt.Errorf("removing .git/hooks: %w", err)
-			}
-			return filepath.SkipDir
-		}
-
-		// Remove AppleDouble (._*) files inside .git/ directories.
-		// These are created by macOS bsdtar when archiving files with
-		// extended attributes and corrupt git when extracted on Linux.
-		if !d.IsDir() && strings.HasPrefix(d.Name(), "._") && inGitDir(path, absLocal) {
-			return os.Remove(path)
-		}
-
-		return nil
-	})
-}
-
-// inGitDir reports whether path is inside a ".git" directory under root.
-func inGitDir(path, root string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	for _, component := range strings.Split(filepath.Dir(rel), string(filepath.Separator)) {
-		if component == ".git" {
-			return true
-		}
-	}
-	return false
-}
+// CreateWithRetry. When nil (the default) the backoff is a cancellable
+// timer. Override in tests to avoid real delays.
+var RetrySleepFn func(time.Duration)
 
 // ImportProfile imports a single openshell provider profile from a YAML
 // file. The profile defines a provider type schema (credentials, endpoints).
@@ -1027,6 +926,15 @@ func expandProviderValue(v string) string {
 	})
 }
 
+// ProviderCredentialEmpty reports whether a provider credential value
+// expands, as EnsureProvider would expand it, to nothing but whitespace.
+// The runner uses it to tell whether a definition has a static value or
+// needs one resolved in process (the fullsend-jira provider, fullsend#9220).
+// The expanded value itself is not returned.
+func ProviderCredentialEmpty(v string) bool {
+	return strings.TrimSpace(expandProviderValue(v)) == ""
+}
+
 // CredentialOnlyExpansionKeys marks environment variable names that provider
 // credential values may expand but provider config values may not.
 func CredentialOnlyExpansionKeys(keys ...string) {
@@ -1198,15 +1106,68 @@ func Create(name string, providers []string, image, policy string) error {
 // retried: retrying would require deleting the sandbox under the same name,
 // which destroys the state the caller asked to keep for inspection.
 func CreateWithRetry(name string, providers []string, image, policy string, maxAttempts int, readyTimeoutOverride time.Duration, keep bool) error {
+	return CreateWithRetryContext(context.Background(), name, providers, image, policy, maxAttempts, readyTimeoutOverride, keep)
+}
+
+// ErrCleanupFailed marks an error from CreateWithRetryContext whose failed
+// sandbox could not be deleted, so it may still exist.
+var ErrCleanupFailed = errors.New("cleanup failed")
+
+// waitBackoff waits for d, returning ctx.Err() as soon as ctx is cancelled.
+// By default it uses a timer, so no goroutine outlives the call. A test hook
+// in RetrySleepFn takes no context, so it runs in a goroutine that is waited
+// for beside ctx; the hook is read once, before the goroutine starts, so a
+// later reassignment of RetrySleepFn cannot race with it.
+func waitBackoff(ctx context.Context, d time.Duration) error {
+	if sleep := RetrySleepFn; sleep != nil {
+		slept := make(chan struct{})
+		go func() {
+			sleep(d)
+			close(slept)
+		}()
+		select {
+		case <-slept:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CreateWithRetryContext is CreateWithRetry with cancellation. Cancelling ctx
+// stops polling and further attempts, then deletes the sandbox (the delete
+// does not use ctx, so it still runs) and returns an error wrapping
+// ctx.Err(). A failure to delete the failed sandbox is reported on stderr
+// and in the returned error.
+func CreateWithRetryContext(ctx context.Context, name string, providers []string, image, policy string, maxAttempts int, readyTimeoutOverride time.Duration, keep bool) error {
 	if maxAttempts < 1 {
 		return fmt.Errorf("maxAttempts must be >= 1, got %d", maxAttempts)
 	}
 
 	timeout := effectiveReadyTimeout(readyTimeoutOverride)
 
+	// cleanup deletes the failed sandbox and folds a delete failure into err,
+	// so the caller learns the sandbox may still exist.
+	cleanup := func(err error) error {
+		delErr := Delete(name)
+		if delErr == nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "  Warning: cleanup of sandbox %s failed: %v\n", name, delErr)
+		return fmt.Errorf("%w (%w for sandbox %s: %v)", err, ErrCleanupFailed, name, delErr)
+	}
+
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		lastErr = createOnce(name, providers, image, policy, timeout)
+		lastErr = createOnceContext(ctx, name, providers, image, policy, timeout)
 		if lastErr == nil {
 			return nil
 		}
@@ -1221,14 +1182,14 @@ func CreateWithRetry(name string, providers []string, image, policy string, maxA
 		// the running sandbox (it reached Ready before verifyPolicy
 		// detected the mismatch) and return immediately.
 		if errors.Is(lastErr, errPolicyGlobal) {
-			if delErr := Delete(name); delErr != nil {
-				fmt.Fprintf(os.Stderr, "  Warning: cleanup of sandbox %s failed: %v\n", name, delErr)
-			}
-			return lastErr
+			return cleanup(lastErr)
 		}
 
-		if delErr := Delete(name); delErr != nil {
-			fmt.Fprintf(os.Stderr, "  Warning: cleanup of sandbox %s failed: %v\n", name, delErr)
+		lastErr = cleanup(lastErr)
+
+		// A cancelled caller wants no further attempts.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("sandbox creation canceled: %w: %w", ctxErr, lastErr)
 		}
 
 		if attempt < maxAttempts {
@@ -1241,7 +1202,9 @@ func CreateWithRetry(name string, providers []string, image, policy string, maxA
 				backoff = retryMaxBackoff
 			}
 			fmt.Fprintf(os.Stderr, "  Sandbox creation attempt %d/%d failed (%v), retrying in %s...\n", attempt, maxAttempts, lastErr, backoff)
-			RetrySleepFn(backoff)
+			if err := waitBackoff(ctx, backoff); err != nil {
+				return fmt.Errorf("sandbox creation canceled: %w: %w", err, lastErr)
+			}
 		}
 	}
 	return fmt.Errorf("sandbox creation failed after %d attempts: %w", maxAttempts, lastErr)
@@ -1294,7 +1257,13 @@ func terminalSandboxPhase(output string) string {
 // is non-empty, it is passed as --from to start the sandbox from a container
 // image. If policy is non-empty, it is applied at creation time via --policy.
 func createOnce(name string, providers []string, image, policy string, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout+readyCtxBuffer)
+	return createOnceContext(context.Background(), name, providers, image, policy, timeout)
+}
+
+// createOnceContext is createOnce bounded by parent: cancelling parent stops
+// the create command and the readiness polling.
+func createOnceContext(parent context.Context, name string, providers []string, image, policy string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(parent, timeout+readyCtxBuffer)
 	defer cancel()
 
 	args := []string{
@@ -1403,7 +1372,11 @@ func createOnce(name string, providers []string, image, policy string, timeout t
 					name, phase, createOutput, lastOutput, lastStderr, supervisorLogs, gatewayLogs, containerLogs)
 			}
 		}
-		time.Sleep(readyPoll)
+		select {
+		case <-time.After(readyPoll):
+		case <-parent.Done():
+			return fmt.Errorf("sandbox %q not ready: %w", name, parent.Err())
+		}
 	}
 
 	// Collect sandbox logs to help diagnose the failure.
@@ -1919,95 +1892,6 @@ func DownloadFile(sandboxName, remotePath, localPath string) error {
 	return nil
 }
 
-// SafeDownload copies a directory from a sandbox to the local machine and then
-// sanitizes the result by removing dangerous symlinks (absolute or
-// repo-escaping) and .git/hooks/. Each attempt downloads into a fresh staging
-// directory, so a partial extraction from a failed attempt cannot collide with
-// a later one. The sanitized staging directory replaces localDir only after
-// both download and sanitization succeed.
-func SafeDownload(sandboxName, remoteDir, localDir string) error {
-	localDir = filepath.Clean(localDir)
-	parent := filepath.Dir(localDir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return fmt.Errorf("creating download parent %s: %w", parent, err)
-	}
-
-	var errs []error
-	for attempt := 1; attempt <= safeDownloadAttempts; attempt++ {
-		stagingDir, err := os.MkdirTemp(parent, ".fullsend-safe-download-*")
-		if err != nil {
-			return fmt.Errorf("creating download staging directory: %w", err)
-		}
-
-		if err := Download(sandboxName, remoteDir, stagingDir); err != nil {
-			errs = append(errs, fmt.Errorf("attempt %d/%d: %w", attempt, safeDownloadAttempts, err))
-			if cleanupErr := cleanupStagingDir(stagingDir); cleanupErr != nil {
-				errs = append(errs, fmt.Errorf("cleaning staging directory after failed attempt: %w", cleanupErr))
-			}
-			continue
-		}
-
-		if err := sanitizeDownload(stagingDir); err != nil {
-			cleanupErr := cleanupStagingDir(stagingDir)
-			if cleanupErr == nil {
-				return fmt.Errorf("sanitizing downloaded directory: %w", err)
-			}
-			return errors.Join(
-				fmt.Errorf("sanitizing downloaded directory: %w", err),
-				fmt.Errorf("cleaning staging directory after sanitization failure: %w", cleanupErr),
-			)
-		}
-		if err := replaceDownload(stagingDir, localDir); err != nil {
-			cleanupErr := cleanupStagingDir(stagingDir)
-			if cleanupErr == nil {
-				return err
-			}
-			return errors.Join(err, fmt.Errorf("cleaning staging directory after publish failure: %w", cleanupErr))
-		}
-		fmt.Fprintf(os.Stderr, "  sandbox download succeeded on attempt %d/%d\n", attempt, safeDownloadAttempts)
-		return nil
-	}
-
-	return fmt.Errorf("safe download from sandbox failed after %d attempts: %w", safeDownloadAttempts, errors.Join(errs...))
-}
-
-// cleanupStagingDir removes a staging tree after restoring write permission
-// to its directories. Permission restoration is best effort and does not
-// follow symlinks; os.RemoveAll provides the authoritative cleanup result.
-func cleanupStagingDir(stagingDir string) error {
-	_ = filepath.WalkDir(stagingDir, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			parent := filepath.Dir(path)
-			if info, err := os.Lstat(parent); err == nil && info.IsDir() {
-				_ = os.Chmod(parent, 0o755)
-			}
-			return nil
-		}
-		if entry.IsDir() {
-			_ = os.Chmod(path, 0o755)
-		}
-		return nil
-	})
-	if err := os.RemoveAll(stagingDir); err != nil {
-		return fmt.Errorf("removing staging directory %s: %w", stagingDir, err)
-	}
-	return nil
-}
-
-// replaceDownload publishes a sanitized staging directory at localDir by
-// removing the existing destination and renaming the staged tree. The staging
-// directory is created in localDir's parent, so the rename stays on the same
-// filesystem; replacement is not failure-preserving.
-func replaceDownload(stagingDir, localDir string) error {
-	if err := os.RemoveAll(localDir); err != nil {
-		return fmt.Errorf("replacing existing download directory %s: %w", localDir, err)
-	}
-	if err := os.Rename(stagingDir, localDir); err != nil {
-		return fmt.Errorf("publishing downloaded directory to %s: %w", localDir, err)
-	}
-	return nil
-}
-
 // CollectLogs runs `openshell logs <name> --source <source> -n 0` and returns
 // the log output. The -n 0 flag requests all available log lines (no limit).
 // This is a host-side command that talks to the gateway — no SSH needed.
@@ -2091,7 +1975,12 @@ func collectPodmanLogs(sandboxName string) string {
 // extracted returns an error, so the caller does not report either as "no
 // output". The remote find still runs with "2>/dev/null || true", so a missing
 // or unreadable remoteDir reads as an empty listing and returns nil, nil.
-func ExtractOutputFiles(sandboxName, remoteDir, localDir string) ([]string, error) {
+//
+// Each file that is skipped or not copied prints a line with its path and
+// the error. With quiet set (the quiet progress level, ADR 0163) those
+// lines are left out, since the agent chose the names; one line gives the
+// count.
+func ExtractOutputFiles(sandboxName, remoteDir, localDir string, quiet bool) ([]string, error) {
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating local output dir: %w", err)
 	}
@@ -2123,6 +2012,18 @@ func ExtractOutputFiles(sandboxName, remoteDir, localDir string) ([]string, erro
 
 	var extracted []string
 	listed := 0
+	skipped := 0
+	skip := func(format string, args ...any) {
+		skipped++
+		if !quiet {
+			fmt.Fprintf(os.Stderr, format, args...)
+		}
+	}
+	defer func() {
+		if quiet && skipped > 0 {
+			fmt.Fprintf(os.Stderr, "  %d output file(s) skipped or failed to copy\n", skipped)
+		}
+	}()
 	for _, remotePath := range lines {
 		remotePath = strings.TrimSpace(remotePath)
 		if remotePath == "" {
@@ -2134,7 +2035,7 @@ func ExtractOutputFiles(sandboxName, remoteDir, localDir string) ([]string, erro
 
 		if dir := filepath.Dir(relPath); dir != "." {
 			if mkErr := root.MkdirAll(dir, 0o755); mkErr != nil {
-				fmt.Fprintf(os.Stderr, "  Skipping (dir rejected): %s: %v\n", relPath, mkErr)
+				skip("  Skipping (dir rejected): %s: %v\n", relPath, mkErr)
 				continue
 			}
 		}
@@ -2143,7 +2044,7 @@ func ExtractOutputFiles(sandboxName, remoteDir, localDir string) ([]string, erro
 		// the probe file so DownloadFile can write the actual content.
 		f, createErr := root.Create(relPath)
 		if createErr != nil {
-			fmt.Fprintf(os.Stderr, "  Skipping (path rejected): %s: %v\n", relPath, createErr)
+			skip("  Skipping (path rejected): %s: %v\n", relPath, createErr)
 			continue
 		}
 		f.Close()
@@ -2152,7 +2053,7 @@ func ExtractOutputFiles(sandboxName, remoteDir, localDir string) ([]string, erro
 		os.Remove(localPath)
 
 		if dlErr := DownloadFile(sandboxName, remotePath, localPath); dlErr != nil {
-			fmt.Fprintf(os.Stderr, "  Failed to copy %s: %v\n", relPath, dlErr)
+			skip("  Failed to copy %s: %v\n", relPath, dlErr)
 			continue
 		}
 		extracted = append(extracted, localPath)
