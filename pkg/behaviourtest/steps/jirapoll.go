@@ -17,95 +17,12 @@ import (
 
 	"github.com/cucumber/godog"
 
-	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
-	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/jiramock"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
-
-// defaultJiraAgents lists the agent names the router recognizes.
-// Matches defaultAgentsRepoKnownAgents in internal/cli/run.go.
-var defaultJiraAgents = []string{"triage", "code", "fix", "review", "retro", "prioritize"}
-
-// routerMatcher adapts a dispatch.HarnessRouter to the jirapoll.EventMatcher
-// interface for behaviour tests. It converts the normevent.Event to a
-// dispatch.NormalizedEvent for routing, then wraps matched stages as
-// DispatchRecords.
-type routerMatcher struct {
-	router *dispatch.HarnessRouter
-}
-
-func (m *routerMatcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.DispatchRecord, error) {
-	if !harnessdispatch.IsAuthorized(event) {
-		return nil, nil
-	}
-	// Convert normevent.Event → dispatch.NormalizedEvent for the legacy router.
-	de := dispatch.NormalizedEvent{
-		Repo: event.Repo,
-		Entity: dispatch.Entity{
-			Kind: string(event.Entity.Kind),
-			ID:   event.Entity.ID,
-			Key:  event.Entity.Key,
-			URL:  event.Entity.URL,
-		},
-		Transition: dispatch.Transition{
-			Kind: string(event.Transition.Kind),
-		},
-		Actor: dispatch.Actor{
-			ID:               event.Actor.ID,
-			Kind:             string(event.Actor.Kind),
-			Role:             string(event.Actor.Role),
-			IsEntityAuthor:   event.Actor.IsEntityAuthor,
-			IsEntityAssignee: event.Actor.IsEntityAssignee,
-		},
-		State: dispatch.State{
-			Labels: event.State.Labels,
-		},
-		Source: dispatch.Source{
-			System:    string(event.Source.System),
-			RawType:   event.Source.RawType,
-			RawAction: event.Source.RawAction,
-		},
-	}
-	if event.Transition.Comment != nil {
-		de.Transition.Comment = &dispatch.TransitionComment{
-			Command:     event.Transition.Comment.Command,
-			Body:        event.Transition.Comment.Body,
-			Instruction: event.Transition.Comment.Instruction,
-		}
-	}
-	if event.Transition.Label != nil {
-		de.Transition.Label = &dispatch.TransitionLabel{
-			Name:   event.Transition.Label.Name,
-			Action: event.Transition.Label.Action,
-		}
-	}
-
-	stages, err := m.router.Route(&de)
-	if err != nil {
-		return nil, err
-	}
-
-	// Marshal the NormalizedEvent as JSON for the event payload.
-	neJSON, _ := json.Marshal(de)
-
-	var records []jirapoll.DispatchRecord
-	for _, stage := range stages {
-		records = append(records, jirapoll.DispatchRecord{
-			Agent:        stage,
-			Role:         stage,
-			SourceRepo:   event.Repo,
-			EventType:    event.Source.RawType,
-			EventPayload: json.RawMessage(neJSON),
-			StatusRepo:   event.Repo,
-			StatusNumber: fmt.Sprintf("%d", event.Entity.ID),
-		})
-	}
-	return records, nil
-}
 
 func registerJiraPollSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^a mock Jira server$`, func(ctx context.Context) (context.Context, error) {
@@ -146,9 +63,6 @@ func registerJiraPollSteps(sc *godog.ScenarioContext) {
 	})
 	sc.Step(`^Jira user "([^"]+)" belongs to group "([^"]+)"$`, func(ctx context.Context, accountID, group string) (context.Context, error) {
 		return ctx, givenUserInGroup(world.FromContext(ctx), accountID, group)
-	})
-	sc.Step(`^a comment "([^"]*)" from Jira user "([^"]+)" is added to Jira issue "([^"]+)"$`, func(ctx context.Context, body, accountID, key string) (context.Context, error) {
-		return ctx, whenJiraCommentFromActor(world.FromContext(ctx), key, body, accountID)
 	})
 	sc.Step(`^the dispatch output attributes issue "([^"]+)" to actor "([^"]+)" with role "([^"]+)"$`, func(ctx context.Context, key, actorID, role string) (context.Context, error) {
 		return ctx, thenDispatchActorRole(world.FromContext(ctx), key, actorID, role)
@@ -228,7 +142,10 @@ func whenJiraPollerRuns(ctx context.Context, w *world.World) error {
 		return fmt.Errorf("create jira client: %w", err)
 	}
 
-	matcher := &routerMatcher{router: dispatch.NewHarnessRouter(defaultJiraAgents)}
+	matcher, err := localHarnessMatcher(ctx, w)
+	if err != nil {
+		return err
+	}
 
 	outputPath := filepath.Join(w.JiraConfigDir, "dispatches.json")
 	opts := jirapoll.Options{
@@ -394,14 +311,6 @@ func givenUserInGroup(w *world.World, accountID, group string) error {
 	return nil
 }
 
-func whenJiraCommentFromActor(w *world.World, key, body, accountID string) error {
-	if w.JiraMockState == nil {
-		return fmt.Errorf("mock Jira server not initialized")
-	}
-	w.JiraMockState.AddCommentFromActor(key, body, accountID, accountID)
-	return nil
-}
-
 func thenDispatchActorRole(w *world.World, issueKey, actorID, wantRole string) error {
 	dispatches, err := readDispatches(w)
 	if err != nil {
@@ -412,12 +321,15 @@ func thenDispatchActorRole(w *world.World, issueKey, actorID, wantRole string) e
 		if len(d.EventPayload) == 0 {
 			continue
 		}
-		var ne dispatch.NormalizedEvent
-		if err := json.Unmarshal(d.EventPayload, &ne); err != nil {
+		var payload struct {
+			Event normevent.Event `json:"_normalized_event"`
+		}
+		if err := json.Unmarshal(d.EventPayload, &payload); err != nil {
 			return fmt.Errorf("unmarshal payload: %w", err)
 		}
-		if ne.Actor.ID == actorID {
-			if ne.Actor.Role != wantRole {
+		ne := payload.Event
+		if ne.Entity.Key == issueKey && ne.Actor.ID == actorID {
+			if string(ne.Actor.Role) != wantRole {
 				return fmt.Errorf("actor %s role = %q, want %q", actorID, ne.Actor.Role, wantRole)
 			}
 			return nil
@@ -461,20 +373,23 @@ func thenPollLogSaysEventSkipped(w *world.World, issueKey string) error {
 }
 
 // dispatchMatchesIssue checks whether a DispatchRecord belongs to the given
-// Jira issue key by inspecting the entity.key field inside EventPayload.
+// Jira issue key by inspecting the entity.key field of the normalized event
+// the matcher embeds in EventPayload.
 func dispatchMatchesIssue(d jirapoll.DispatchRecord, issueKey string) bool {
 	if len(d.EventPayload) == 0 {
 		return false
 	}
 	var payload struct {
-		Entity struct {
-			Key string `json:"key"`
-		} `json:"entity"`
+		Event struct {
+			Entity struct {
+				Key string `json:"key"`
+			} `json:"entity"`
+		} `json:"_normalized_event"`
 	}
 	if err := json.Unmarshal(d.EventPayload, &payload); err != nil {
 		return false
 	}
-	return payload.Entity.Key == issueKey
+	return payload.Event.Entity.Key == issueKey
 }
 
 func readDispatches(w *world.World) ([]jirapoll.DispatchRecord, error) {

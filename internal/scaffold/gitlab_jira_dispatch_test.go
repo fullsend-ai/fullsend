@@ -167,10 +167,11 @@ func TestRunAgentJobScript_JiraDispatchRunsWithEventFile(t *testing.T) {
 }
 
 // TestRunAgentJobScript_JiraDispatchExportsCommentBody checks a Jira
-// dispatch hands fullsend run the trigger comment as COMMENT_BODY, so the
-// code pre-script sees /fs-code --force (#9187), that a label event runs
-// with it empty rather than with an inherited pipeline variable, and that
-// the untrusted body stays out of the job log.
+// dispatch hands fullsend run the payload's comment body as COMMENT_BODY,
+// that a label event runs with it empty rather than with an inherited
+// pipeline variable, and that the untrusted body stays out of the job log.
+// The Jira poller dispatches no comment (ADR 0096); the comment case keeps
+// the never-echo check on a body that could leak.
 func TestRunAgentJobScript_JiraDispatchExportsCommentBody(t *testing.T) {
 	tests := []struct {
 		name      string

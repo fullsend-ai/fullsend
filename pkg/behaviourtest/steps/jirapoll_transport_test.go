@@ -3,6 +3,8 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,10 +30,17 @@ const transportCodeTrigger = `event.source.system == "jira"
 
 const transportTriageTrigger = `event.source.system == "jira"
 && event.entity.kind == "work_item"
+&& ((event.transition.kind == "label_changed"
+    && event.transition.label.action == "added"
+    && event.transition.label.name == "ready-for-triage")
+  || (event.transition.kind == "comment_added"
+    && has(event.transition.comment.command)
+    && event.transition.comment.command == "/fs-triage"
+    && event.actor.kind == "human"))`
+
+const transportAcceptanceTrigger = `event.source.system == "jira"
 && event.transition.kind == "comment_added"
-&& has(event.transition.comment.command)
-&& event.transition.comment.command == "/fs-triage"
-&& event.actor.kind == "human"`
+&& event.transition.comment.body.contains("acceptance criteria")`
 
 func newTransportWorld(t *testing.T) *world.World {
 	t.Helper()
@@ -44,6 +53,19 @@ func newTransportWorld(t *testing.T) *world.World {
 	require.NoError(t, givenLocalHarness(w, "triage", "triage", transportTriageTrigger))
 	require.NoError(t, givenJiraGitLabTarget(w, "group/sub/project"))
 	return w
+}
+
+// TestLocalHarnessMatcher_HarnessThatFailsToLoadIsAnError checks the poller
+// steps refuse to run when a registered harness does not load, so a
+// scenario that expects no dispatch cannot pass because its harness is gone.
+func TestLocalHarnessMatcher_HarnessThatFailsToLoadIsAnError(t *testing.T) {
+	t.Parallel()
+	w := newTransportWorld(t)
+	path := filepath.Join(w.JiraConfigDir, ".fullsend", "harness", "triage.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent: [\n"), 0o644))
+
+	_, err := localHarnessMatcher(context.Background(), w)
+	require.ErrorContains(t, err, `local harness "triage" did not load`)
 }
 
 // TestJiraTransport_LabelPastBoundDoesNotFire mirrors "A trigger keyed on
@@ -71,24 +93,30 @@ func TestJiraTransport_LabelPastBoundDoesNotFire(t *testing.T) {
 	require.NoError(t, thenPipelineCreated(w, "PROJ-502"))
 }
 
-// TestJiraTransport_OversizedCommandProducesNoRun mirrors "An oversized
-// /fs-* command produces no run": the dispatch door refuses a command
-// payload that cannot fit the transport budget instead of dispatching a
-// shortened instruction, the refusal does not fail the poll cycle, and a
-// within-budget command on a sibling issue still dispatches.
-func TestJiraTransport_OversizedCommandProducesNoRun(t *testing.T) {
+// TestJiraTransport_CommentStartsNoAgent mirrors "A comment on a Jira issue
+// starts no agent, even when a trigger matches it": on Jira only a label
+// asks for an agent (ADR 0096), so neither the typed /fs-triage command the
+// triage trigger reads nor a comment the custom acceptance rule reads
+// creates a pipeline, while the triage trigger's label does.
+func TestJiraTransport_CommentStartsNoAgent(t *testing.T) {
 	t.Parallel()
 	w := newTransportWorld(t)
 
+	require.NoError(t, givenLocalHarness(w, "acceptance", "triage", transportAcceptanceTrigger))
 	require.NoError(t, givenJiraIssue(w, "PROJ-601", "bug"))
-	require.NoError(t, whenOversizedCommand(w, "/fs-triage", "PROJ-601"))
+	require.NoError(t, whenJiraComment(w, "PROJ-601", "/fs-triage"))
 	require.NoError(t, givenJiraIssue(w, "PROJ-602", "bug"))
-	require.NoError(t, whenJiraComment(w, "PROJ-602", "/fs-triage check acceptance criteria"))
+	require.NoError(t, whenJiraComment(w, "PROJ-602", "Please check the acceptance criteria"))
+	require.NoError(t, givenJiraIssue(w, "PROJ-603", "bug"))
+	require.NoError(t, whenJiraLabelAdded(w, "PROJ-603", "ready-for-triage"))
 
 	require.NoError(t, whenJiraGitLabPollerRuns(context.Background(), w))
 
 	require.NoError(t, thenNoPipelineCreated(w, "PROJ-601"))
-	require.NoError(t, thenPipelineCreated(w, "PROJ-602"))
+	require.NoError(t, thenNoPipelineCreated(w, "PROJ-602"))
+	require.NoError(t, thenPipelineCreated(w, "PROJ-603"))
+	require.Len(t, w.JiraTransport.Pipelines, 1)
+	require.Equal(t, "triage", w.JiraTransport.Pipelines[0].Stage)
 }
 
 // TestJiraTransport_PadLabelsFillBound pins the fixture arithmetic the
@@ -251,14 +279,12 @@ func TestJiraTransport_StepGuards(t *testing.T) {
 	require.ErrorContains(t, givenJiraGitLabTarget(bare, "group/project"), "mock Jira server")
 	require.ErrorContains(t, whenJiraGitLabPollerRuns(context.Background(), bare), "mock Jira server")
 	require.ErrorContains(t, givenPadLabels(bare, 30, 40, "PROJ-1"), "mock Jira server")
-	require.ErrorContains(t, whenOversizedCommand(bare, "/fs-triage", "PROJ-1"), "mock Jira server")
 	require.ErrorContains(t, thenPipelineCreated(bare, "PROJ-1"), "GitLab target")
 	require.ErrorContains(t, thenNoPipelineCreated(bare, "PROJ-1"), "GitLab target")
 
 	w := newTransportWorld(t)
 	require.NoError(t, givenJiraIssue(w, "PROJ-1", "bug"))
 	require.ErrorContains(t, givenPadLabels(w, 30, 0, "PROJ-1"), "width must be positive")
-	require.ErrorContains(t, whenOversizedCommand(w, "/nope", "PROJ-1"), "not a /fs-* command")
 	require.ErrorContains(t, givenLocalHarness(w, "code", "coder", "t"), "already registered")
 	require.ErrorContains(t, givenJiraGitLabTarget(w, "other/project"), "already set")
 

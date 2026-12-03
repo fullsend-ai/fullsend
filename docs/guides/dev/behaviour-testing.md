@@ -2203,4 +2203,18 @@ deliberately not treated as a breaking change: no function or signature
 changed, and a scenario that adds activity after creating the issue sees
 `updated` move with it.
 
+**Jira poll step change:** `the Jira poller runs` now matches events with the
+production Jira matcher over the harnesses the scenario registers with
+`a local harness "<name>" with role "<role>" and trigger:`, as
+`the Jira GitLab poller runs` does, instead of the built-in stage router. A
+scenario dispatches only the agents its triggers name, and each dispatch
+record carries the production payload, with the normalized event under
+`_normalized_event`. A Jira comment starts no agent
+([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)), so
+these steps are removed:
+`a comment "<body>" from Jira user "<id>" is added to Jira issue "<key>"` and
+`an oversized "<command>" command comment is added to Jira issue "<key>"`.
+This is deliberately not treated as a breaking change: no external suite is
+known to use the Jira poll steps.
+
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.

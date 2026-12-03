@@ -588,11 +588,13 @@ See [Base composition](#base-composition), [ADR 0045](ADRs/0045-forge-portable-h
 
 A comment in the form `/fs-triage`, `/fs-code`, `/fs-review`, and so on, that
 manually starts an agent. Slash commands work in comments on GitHub issues and
-PRs, on GitLab, and on Jira issues. The `/fs-` prefix namespaces fullsend
+PRs and on GitLab. The `/fs-` prefix namespaces fullsend
 commands to avoid collisions with other AI tools. The dispatch layer (see
 [entry point](#entry-point)) parses slash commands and checks the commenter's
 permission, so not every user can invoke every command. They provide an
 explicit human-initiated trigger alongside the automatic label-based triggers.
+On Jira issues, a person asks for an agent by adding a label instead
+([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 See [ADR 0002](ADRs/0002-initial-fullsend-design.md) building block 2 and
 [ADR 0042](ADRs/0042-fs-prefix-for-slash-commands.md).
 
@@ -645,7 +647,9 @@ normalized event; fullsend runs the agent when the expression matches. On
 GitHub, the dispatch workflow routes the built-in agents by stage, and harness
 triggers start the other registered agents. A `trigger:` on the `agents:`
 entry for review, retro, triage or prioritize decides whether that agent's
-built-in job starts. Jira polling also evaluates harness triggers. GitLab uses
+built-in job starts. Jira polling also evaluates harness triggers, but not for
+a comment, which starts no agent on Jira
+([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)). GitLab uses
 its own built-in router and does not evaluate `trigger` expressions. In
 discussions the term sometimes means the raw forge event instead.
 See [CEL Triggers Reference](guides/user/cel-triggers-reference.md) and

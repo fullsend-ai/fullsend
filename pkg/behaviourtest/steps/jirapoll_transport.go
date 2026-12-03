@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,7 +25,7 @@ import (
 
 // This file holds the transport-bounds scenarios for Jira-sourced GitLab
 // dispatch (R-005 behaviour coverage for the bounded transported event
-// fields and the permanent refusal of oversized /fs-* commands). The
+// fields, and ADR 0096's rule that a Jira comment starts no agent). The
 // scenarios run the real jirapoll.Poller against the mock Jira server with
 // the production CEL trigger matching and record dispatch (the shared
 // internal/jiradispatch matcher and GitLab dispatcher newCELMatcher and
@@ -166,9 +167,6 @@ func registerJiraTransportSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^(\d+) pad labels of (\d+) characters on Jira issue "([^"]+)"$`, func(ctx context.Context, count, width int, key string) (context.Context, error) {
 		return ctx, givenPadLabels(world.FromContext(ctx), count, width, key)
 	})
-	sc.Step(`^an oversized "([^"]+)" command comment is added to Jira issue "([^"]+)"$`, func(ctx context.Context, command, key string) (context.Context, error) {
-		return ctx, whenOversizedCommand(world.FromContext(ctx), command, key)
-	})
 	sc.Step(`^the Jira GitLab poller runs$`, func(ctx context.Context) (context.Context, error) {
 		return ctx, whenJiraGitLabPollerRuns(ctx, world.FromContext(ctx))
 	})
@@ -268,22 +266,30 @@ func givenPadLabels(w *world.World, count, width int, key string) error {
 	return nil
 }
 
-// whenOversizedCommand adds a one-line /fs-* command comment whose
-// escape-heavy instruction cannot fit the dispatch transport budget: the
-// adapter truncates comment text to 4096 runes, so the body and the
-// instruction each carry ~4k of '<' (which JSON escapes sixfold), a
-// payload far past the nine-chunk budget a command payload is never
-// shortened to fit.
-func whenOversizedCommand(w *world.World, command, key string) error {
-	if w.JiraMockState == nil {
-		return fmt.Errorf("mock Jira server not initialized")
+// localHarnessMatcher builds the production Jira matcher over the harnesses
+// the scenario registered with givenLocalHarness. Both Jira poller steps
+// match through it, so a scenario starts only the agents its triggers name.
+// ListTriggeredHarnesses skips a harness that fails to load, so a missing
+// registered harness is an error here: a scenario that expects no dispatch
+// would otherwise pass because the harness never loaded.
+func localHarnessMatcher(ctx context.Context, w *world.World) (*jiradispatch.Matcher, error) {
+	fsDir := filepath.Join(w.JiraConfigDir, ".fullsend")
+	cfg, err := config.LoadConfig(fsDir, config.LoadOpts{MissingOK: true})
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
 	}
-	if !strings.HasPrefix(command, "/fs-") {
-		return fmt.Errorf("command %q is not a /fs-* command", command)
+	candidates, err := harnessdispatch.ListTriggeredHarnesses(ctx, fsDir, cfg, nil)
+	if err != nil {
+		return nil, fmt.Errorf("list triggered harnesses: %w", err)
 	}
-	body := command + " " + strings.Repeat("<", 4090)
-	w.JiraMockState.AddComment(key, body)
-	return nil
+	if w.JiraTransport != nil {
+		for _, h := range w.JiraTransport.Harnesses {
+			if !slices.ContainsFunc(candidates, func(c harnessdispatch.TriggeredHarness) bool { return c.Name == h.Name }) {
+				return nil, fmt.Errorf("local harness %q did not load", h.Name)
+			}
+		}
+	}
+	return &jiradispatch.Matcher{Candidates: candidates}, nil
 }
 
 // whenJiraGitLabPollerRuns runs one poll cycle against the mock Jira
@@ -304,16 +310,10 @@ func whenJiraGitLabPollerRuns(ctx context.Context, w *world.World) error {
 		return fmt.Errorf("create jira client: %w", err)
 	}
 
-	fsDir := filepath.Join(w.JiraConfigDir, ".fullsend")
-	cfg, err := config.LoadConfig(fsDir, config.LoadOpts{MissingOK: true})
+	matcher, err := localHarnessMatcher(ctx, w)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return err
 	}
-	candidates, err := harnessdispatch.ListTriggeredHarnesses(ctx, fsDir, cfg, nil)
-	if err != nil {
-		return fmt.Errorf("list triggered harnesses: %w", err)
-	}
-	matcher := &jiradispatch.Matcher{Candidates: candidates}
 
 	glPoller := poll.New(&fakeGitLabAPI{w: w}, nil, w.JiraTransport.Project, poll.Options{
 		GitLabURL:      "https://gitlab.example.com",

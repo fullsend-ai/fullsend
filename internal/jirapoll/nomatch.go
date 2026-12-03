@@ -37,27 +37,21 @@ type unmatchedEvent struct {
 }
 
 // describeEvent summarizes a normalized event for the no-match warning: its
-// transition kind and, where present, the comment's slash command or the
-// label change.
+// transition kind and, for a label change, the label and its action.
 func describeEvent(ne *normevent.Event) string {
 	desc := string(ne.Transition.Kind)
-	switch {
-	case ne.Transition.Comment != nil && ne.Transition.Comment.Command != "":
-		desc += " " + ne.Transition.Comment.Command
-	case ne.Transition.Label != nil:
+	if ne.Transition.Label != nil {
 		desc += " " + ne.Transition.Label.Name + " " + ne.Transition.Label.Action
 	}
 	return desc
 }
 
 // looksLikeRequest reports whether an event reads as a request for an agent:
-// a comment carrying a /fs-* slash command, or a label change (a trigger
-// label). Other events, such as an ordinary comment, are expected to match
-// no agent, so they are not counted toward the no-match warning.
+// a label change (a trigger label). On Jira only a label asks for an agent
+// (ADR 0096), so other events, such as a comment, typed command or not, are
+// expected to match no agent and are not counted toward the no-match
+// warning.
 func looksLikeRequest(ne *normevent.Event) bool {
-	if ne.Transition.Comment != nil && ne.Transition.Comment.Command != "" {
-		return true
-	}
 	return ne.Transition.Label != nil
 }
 

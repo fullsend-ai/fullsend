@@ -1,14 +1,11 @@
 Feature: Jira dispatch transport bounds
 
-  The GitLab dispatch transport bounds what an agent run sees: state.labels
-  past a 1024-byte JSON prefix are dropped before trigger matching and
-  before encoding, and an oversized /fs-* command is refused outright
-  rather than dispatched shortened. These scenarios run the real Jira
-  poller against a local mock Jira server with the production CEL trigger
-  matching, dispatch through the real GitLab dispatch door
-  (poll.Poller.DispatchJiraEvent, including its transport budget), and
-  stand at the GitLab API boundary: a fake API records the agent pipelines
-  it is asked to create.
+  The GitLab dispatch transport drops state.labels past a 1024-byte JSON
+  prefix before trigger matching and before encoding. On Jira a person asks
+  for an agent with a label; a comment starts none, even one a trigger
+  matches (ADR 0096). The real Jira poller runs against a mock Jira server
+  with the production CEL trigger matching and the real GitLab dispatch
+  door, and a fake GitLab API records each agent pipeline it is asked to create.
 
   Background:
     Given a mock Jira server
@@ -24,10 +21,13 @@ Feature: Jira dispatch transport bounds
       """
       event.source.system == "jira"
       && event.entity.kind == "work_item"
-      && event.transition.kind == "comment_added"
-      && has(event.transition.comment.command)
-      && event.transition.comment.command == "/fs-triage"
-      && event.actor.kind == "human"
+      && ((event.transition.kind == "label_changed"
+          && event.transition.label.action == "added"
+          && event.transition.label.name == "ready-for-triage")
+        || (event.transition.kind == "comment_added"
+          && has(event.transition.comment.command)
+          && event.transition.comment.command == "/fs-triage"
+          && event.actor.kind == "human"))
       """
     And the Jira poller dispatches to the GitLab project "group/sub/project"
 
@@ -45,11 +45,20 @@ Feature: Jira dispatch transport bounds
     And an agent pipeline was created for issue "PROJ-503"
     And an agent pipeline was created for issue "PROJ-502"
 
-  Scenario: An oversized /fs-* command produces no run
-    Given a Jira issue "PROJ-601" with labels "bug"
-    And an oversized "/fs-triage" command comment is added to Jira issue "PROJ-601"
+  Scenario: A comment on a Jira issue starts no agent, even when a trigger matches it
+    Given a local harness "acceptance" with role "triage" and trigger:
+      """
+      event.source.system == "jira"
+      && event.transition.kind == "comment_added"
+      && event.transition.comment.body.contains("acceptance criteria")
+      """
+    And a Jira issue "PROJ-601" with labels "bug"
+    And a comment "/fs-triage" is added to Jira issue "PROJ-601"
     And a Jira issue "PROJ-602" with labels "bug"
-    And a comment "/fs-triage check acceptance criteria" is added to Jira issue "PROJ-602"
+    And a comment "Please check the acceptance criteria" is added to Jira issue "PROJ-602"
+    And a Jira issue "PROJ-603" with labels "bug"
+    And the label "ready-for-triage" is added to Jira issue "PROJ-603"
     When the Jira GitLab poller runs
     Then no agent pipeline was created for issue "PROJ-601"
-    And an agent pipeline was created for issue "PROJ-602"
+    And no agent pipeline was created for issue "PROJ-602"
+    And an agent pipeline was created for issue "PROJ-603"

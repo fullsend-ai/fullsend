@@ -156,8 +156,8 @@ func (p *Poller) Run(ctx context.Context) error {
 	// serves only with the Administer Projects permission) are not loaded
 	// here. processIssue loads an issue project's roster on first use,
 	// only when an event needs project-role resolution (see roleSourceFor),
-	// so a setup whose jira authorization entry uses the lists, or only
-	// label triggers under the jira_editors rule, never calls it. A load
+	// so a setup whose jira authorization entry does not select
+	// labels: project_roles never calls it. A load
 	// FAILURE for any project fails the whole cycle (see
 	// ensureRoleStructure), leaving checkpoints untouched so the next cron
 	// run retries.
@@ -774,9 +774,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID str
 				p.eventsMatchErrors++
 				continue
 			}
-			// Only an event that looks like a request (a /fs-* command
-			// or a label change) feeds the no-match warning; an ordinary
-			// comment is expected to match no agent.
+			// Only an event that looks like a request (a label change)
+			// feeds the no-match warning; a comment matches no agent on
+			// Jira.
 			if len(records) == 0 && looksLikeRequest(&ne) {
 				p.unmatched = append(p.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}

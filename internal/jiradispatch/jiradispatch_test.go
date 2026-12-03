@@ -132,6 +132,41 @@ func TestMatcher_MatchDropsUnauthorizedEventSilently(t *testing.T) {
 	assert.Empty(t, records)
 }
 
+func TestMatcher_MatchJiraCommentStartsNothing(t *testing.T) {
+	// ADR 0096: on Jira a person asks for an agent by adding a label. A
+	// comment starts nothing there, neither the typed command the
+	// built-in triage trigger reads nor text a custom rule reads, and an
+	// edited comment (raw_action "updated") is a comment too. The same
+	// comment from GitHub or GitLab still starts both, and a Jira label
+	// still starts its agent.
+	m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
+		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: `event.transition.kind == "comment_added" && has(event.transition.comment.command) && event.transition.comment.command == "/fs-triage"`}},
+		{Name: "custom", Harness: &harness.Harness{Role: "triage", Trigger: `event.transition.kind == "comment_added" && event.transition.comment.body.contains("acceptance")`}},
+		{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: `event.transition.kind == "label_changed" && event.transition.label.name == "ready-to-code"`}},
+	}}
+	comment := func(system normevent.SourceSystem, rawAction string) *normevent.Event {
+		ev := normativeExample(t, "jira-fs-triage-comment.json")
+		ev.Source.System = system
+		ev.Source.RawAction = rawAction
+		ev.Actor.Role = normevent.RoleWrite
+		return ev
+	}
+
+	for _, rawAction := range []string{"created", "updated"} {
+		records, err := m.Match(context.Background(), comment(normevent.SystemJira, rawAction))
+		require.NoError(t, err)
+		assert.Empty(t, records, "a Jira comment (%s) starts no agent", rawAction)
+	}
+	for _, system := range []normevent.SourceSystem{normevent.SystemGitHub, normevent.SystemGitLab} {
+		records, err := m.Match(context.Background(), comment(system, "created"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"triage", "custom"}, agents(records), "a %s comment still starts an agent", system)
+	}
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleWrite))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"code"}, agents(records), "a Jira label still starts an agent")
+}
+
 type fakeEventPipelineDispatcher struct {
 	stage string
 	event *normevent.Event

@@ -133,7 +133,7 @@ model: opus
 image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
 trigger: |
   event.source.system == "jira"
-  && event.transition.kind == "comment_added"
+  && event.transition.kind == "label_changed"
 `), 0o644))
 	cfg := config.NewPerRepoConfig(nil, "acme/platform")
 	cfg.SetAgents([]config.AgentEntry{{Name: "code", Source: "harness/code.yaml"}})
@@ -141,17 +141,11 @@ trigger: |
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), data, 0o644))
 
-	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))
-	require.NoError(t, err)
-	ev, err := normevent.ParseJSON(raw)
-	require.NoError(t, err)
-	require.Equal(t, normevent.SystemJira, ev.Source.System)
-
 	// The other built-ins resolve with no trigger, so only code matches.
 	stubJiraBuiltins(t, map[string]string{})
 	m, err := newCELMatcher(context.Background(), dir)
 	require.NoError(t, err)
-	records, err := m.Match(context.Background(), ev)
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleWrite))
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	assert.Equal(t, "code", records[0].Agent)
