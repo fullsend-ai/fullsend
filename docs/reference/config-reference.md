@@ -252,11 +252,23 @@ overlay that sets `roles` replaces the parent list entirely (no union).
 Omitting the key inherits the parent's roles. See
 [Layered Config Reference](../guides/infrastructure/layered-config-reference.md).
 
+Roles also select which built-in agents the Jira poller considers (see
+[Jira integration](../guides/user/jira-integration.md)). The poller considers
+only the built-in triage and code agents: `triage` enables triage and `coder`
+enables code. Review, fix, retro and prioritize are never fetched or
+dispatched from Jira, whatever the roles. A built-in agent that no configured
+role enables is never fetched or dispatched from Jira. Omitting `roles` falls
+back to the parent's roles or the default roles, which select every built-in
+agent, while an explicit empty list (`roles: []`) selects none, including over
+a parent that lists roles. `roles: null` and a bare `roles:` behave like
+omitting the key, as for other list settings that inherit from the parent.
+Roles do not scope agents registered with a `source`.
+
 ### `agents`
 
 Registered agent sources and per-agent tuning. Each entry identifies an agent
 by source URL or local path, with optional overrides for runtime, model,
-effort, sub-agent models, the trigger and harness settings.
+effort, sub-agent models, the trigger, harness settings and entity bindings.
 
 - **`source`** — URL (must include `#sha256=<64-hex-char>` integrity hash) or
   local path. URL sources must be covered by `allowed_remote_resources`.
@@ -268,7 +280,10 @@ effort, sub-agent models, the trigger and harness settings.
   against this ref. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
-  parent-layer agent by name.
+  parent-layer agent by name. The Jira poller evaluates the enabled,
+  role-selected built-in triage and code agents without an `agents:`
+  registration, so `- name: <agent>` with `enabled: false` is how you opt one
+  of them out of Jira dispatch (see [`roles`](#roles) for role selection).
 - **`runtime`**, **`model`**, **`effort`** — Per-agent overrides. An
   override-only entry (no source, at least one setting) tunes a built-in
   agent by name.
@@ -293,7 +308,9 @@ effort, sub-agent models, the trigger and harness settings.
   and
   [Choosing when triage and prioritize run](../guides/user/customizing-agents.md#choosing-when-triage-and-prioritize-run)).
   It does not change CEL dispatch: the harness `trigger:` keeps deciding when
-  custom agents run and what the Jira poller dispatches. A trigger alone
+  custom agents run and what the Jira poller dispatches for each agent it
+  considers (every enabled, role-selected built-in triage and code agent and
+  every registered agent). A trigger alone
   makes a valid override-only entry for a built-in agent. Validated when the
   agent list is validated: it must compile and return a boolean. Like an
   invalid `model` or `effort`, an invalid `trigger` makes every agent run in
@@ -620,12 +637,16 @@ enabled that an enabled agent binds in its `entities.source` list, and passes
 the source's whole `projects` list to the search. Sources bound only to other
 slots are not polled. The selected sources must share one Jira connection
 and one query, and their projects are combined. Sources with different
-connections or queries fail as unsupported. The poller reuses the job's Jira
-credentials only for the connection translated from `tracker.jira`, so a
-selected source on an explicit Jira connection is refused. Because `tracker`
-cannot be combined with entity sources, keep using `tracker.jira` for
-polling until explicit Jira connections have their own credential binding.
-The translated source is named `jira`. Because the poller
+connections or queries fail as unsupported. The poller uses the job's default
+Jira credentials (`FULLSEND_JIRA_*`) only for the default connection,
+`connections.jira`, whether it is declared explicitly or translated from
+`tracker.jira`. A selected source on a Jira connection with any other name is
+refused. Before reading the credentials, the poller checks that the
+connection's `base_url` and `api_url` are https URLs without credentials. It
+then looks up the site's cloud ID through the site's public `tenant_info`
+endpoint, without credentials, and sends the credentials only to that
+tenant's path on the `api_url` gateway. If the lookup fails, no credential is
+sent. The translated source is named `jira`. Because the poller
 applies one merged scope and does not yet apply each agent's own
 `entities.source` binding, every enabled agent must bind the same
 `entities.source` list when explicit sources are selected. Agents whose lists
@@ -1253,7 +1274,7 @@ credentials, never both. Validation rejects Jira connections whose names map
 to the same secret names, such as `site-b` and `site_b`. A connection never
 falls back to another connection's secrets. `fullsend repos` does not yet
 provision connection-scoped sets, and the Jira poller supports only the
-connection translated from `tracker.jira`.
+default connection, `connections.jira`.
 
 ### `entity_sources`
 
@@ -1282,9 +1303,9 @@ rejected.
   binds the source in its primary `source` slot. For a Jira source it also
   decides whether `fullsend repos install` provisions the Jira poll resources
   and credentials, as `tracker.jira.poll.enabled` does for the legacy block.
-  Install rejects an enabled Jira source whose connection is explicit, because
-  the `jira-poll` driver supports only the connection translated from
-  `tracker.jira`.
+  Install rejects an enabled Jira source on any connection other than
+  `connections.jira`, because install provisions, and the `jira-poll` driver
+  uses, only the default Jira credentials.
 
 An unbound reserved entry for a provider other than the configuration
 origin's is an inert preset. Unsupported providers or kinds are reported as
@@ -1302,6 +1323,11 @@ copies the effective source list. Additional slots need an explicit,
 nonempty list. Every name must support the slot's kind, so a Jira source used
 with a change-proposal target needs an explicit `target: [native]`. Only the
 `source` slot schedules work.
+
+A non-empty `entities` map alone makes a valid override-only entry for a
+built-in agent, as a `runtime`, `model`, `effort`, `subagents`, `trigger` or
+`harness` setting does. An empty (`entities: {}`) or null (`entities: ~`) map
+sets nothing, so an entry with only a name and such a map is rejected.
 
 #### Legacy `tracker` translation
 

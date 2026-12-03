@@ -2952,7 +2952,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	{
 		preflightStart := time.Now()
 		printer.StepStart("Checking GitHub API connectivity from sandbox")
-		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, printer)
+		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, h.SecurityEnabled(), printer)
 		if connectErr != nil {
 			printer.StepFail("GitHub API unreachable from sandbox")
 			return fmt.Errorf("pre-flight connectivity check: %w", connectErr)
@@ -5411,22 +5411,33 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 		stringAttr("gen_ai.provider.name", system),
 		boundedStringAttr("gen_ai.request.model", m.Model),
 		stringAttr("fullsend.runtime", runtimeName),
-		// The GenAI semconv (v1.40.0+) defines input_tokens as including
-		// cached tokens. RunMetrics.InputTokens is uncached input, so add the
-		// cache counters back; backends that price from the convention
-		// subtract them out again and would otherwise go negative (#9532).
-		attribute.Int("gen_ai.usage.input_tokens", m.InputTokens+m.CacheReadInputTokens+m.CacheCreationInputTokens),
-		// Marks input_tokens above as the inclusive count. Spans written
-		// before that change have no such attribute, which is how a reader
-		// tells the two apart. service.version cannot: a source build
-		// stamps "dev" or a git describe string (a bare commit id on CI's
-		// shallow clone), not a release number.
-		attribute.Bool("fullsend.usage.input_includes_cache", true),
-		attribute.Int("gen_ai.usage.output_tokens", outputTokens),
-		attribute.Int("gen_ai.usage.cache_creation.input_tokens", m.CacheCreationInputTokens),
-		attribute.Int("gen_ai.usage.cache_read.input_tokens", m.CacheReadInputTokens),
 		attribute.Float64("fullsend.cost_usd", roundUSD(m.TotalCostUSD)),
 		attribute.Int("fullsend.tool_calls", int(m.ToolCalls.Load())),
+	}
+	// Mixed-model iterations emit gen_ai.usage.* on per-model usage
+	// children instead of here, so a backend that auto-sums those keys
+	// (MLflow) cannot add this rollup to the components (#7550). The
+	// parent identity and fullsend.cost_usd stay. Components carry no
+	// reasoning attribute, so the reasoning count remains on this span.
+	if isMixedModelUsage(m) {
+		attrs = append(attrs, attribute.Bool(attrUsageRollup, true))
+	} else {
+		attrs = append(attrs,
+			// The GenAI semconv (v1.40.0+) defines input_tokens as including
+			// cached tokens. RunMetrics.InputTokens is uncached input, so add the
+			// cache counters back; backends that price from the convention
+			// subtract them out again and would otherwise go negative (#9532).
+			attribute.Int("gen_ai.usage.input_tokens", m.InputTokens+m.CacheReadInputTokens+m.CacheCreationInputTokens),
+			// Marks input_tokens above as the inclusive count. Spans written
+			// before that change have no such attribute, which is how a reader
+			// tells the two apart. service.version cannot: a source build
+			// stamps "dev" or a git describe string (a bare commit id on CI's
+			// shallow clone), not a release number.
+			attribute.Bool("fullsend.usage.input_includes_cache", true),
+			attribute.Int("gen_ai.usage.output_tokens", outputTokens),
+			attribute.Int("gen_ai.usage.cache_creation.input_tokens", m.CacheCreationInputTokens),
+			attribute.Int("gen_ai.usage.cache_read.input_tokens", m.CacheReadInputTokens),
+		)
 	}
 	if m.ReasoningTokens > 0 {
 		// gen_ai.usage.reasoning.output_tokens is the semconv key (v1.41.0+).
@@ -5801,6 +5812,13 @@ func finalizeAgentSpan(span trace.Span, runErr error, iteration, exitCode int, s
 	// SIGTERM handleRunCancellation names) still lands its unanswered calls
 	// in the file sink before the process goes.
 	recordToolSpanOverflow(span, toolSpans.Finish())
+	// Usage children end before the agent span so they reach the file
+	// sink on a cancelled iteration, the same way unanswered tool spans do.
+	var runnerEnv map[string]string
+	if toolSpans != nil {
+		runnerEnv = toolSpans.runnerEnv
+	}
+	emitPerModelUsageSpans(span, system, runtimeName, m, runnerEnv)
 	span.SetAttributes(agentSpanEndAttrs(iteration, exitCode, system, runtimeName, m)...)
 	switch {
 	case runErr != nil:
@@ -6915,13 +6933,14 @@ func buildScanContextCommand(repoDir, traceID string) string {
 	// with the trusted PATH recorded before .env, so a PATH that .env sets
 	// cannot choose it. The scanner is the binary bootstrapCommon uploaded,
 	// named by its absolute path so the version that runs matches the
-	// runner.
+	// runner. The scan runs only with security on (sandbox hooks on), so the
+	// read stops when the sandbox user owns /, as the launch does.
 	envFile := sandbox.SandboxWorkspace + "/.env"
 	scanner := sandbox.SandboxWorkspace + "/bin/fullsend"
 
 	return fmt.Sprintf(
 		"%s && FULLSEND_TRACE_ID='%s' PATH=\"$%s\" find '%s' -maxdepth %d -type f \\( %s \\) -exec %s scan context {} +",
-		agentruntime.EnvDataLoad(envFile), traceID, agentruntime.EnvDataTrustedPathVar, escapedDir, maxContextScanDepth, inameExpr, scanner,
+		agentruntime.EnvDataLoad(envFile, true), traceID, agentruntime.EnvDataTrustedPathVar, escapedDir, maxContextScanDepth, inameExpr, scanner,
 	)
 }
 
@@ -8556,19 +8575,50 @@ func fetchPinnedAgentsRepoFile(ctx context.Context, relPath string, forgeClient 
 	if forgeClient == nil {
 		return "", none, false
 	}
+	pin, ok := resolveAgentsRepoPin(ctx, forgeClient, printer)
+	if !ok {
+		return "", none, false
+	}
+	return fetchAgentsRepoFileAtPin(ctx, relPath, pin, forgeClient, composeOpts, printer, noun)
+}
 
-	allowlist := composeOpts.OrgAllowlist
+// agentsRepoPin is the fullsend-ai/agents commit a fallback fetch reads
+// from: the commit SHA resolveAgentsRef's ref pointed at, and that ref for
+// messages.
+type agentsRepoPin struct {
+	displayRef string
+	sha        string
+}
 
+// resolveAgentsRepoPin resolves the agents ref (resolveAgentsRef: the
+// release tag of a release build, main otherwise) to a commit SHA. A caller
+// that fetches several files resolves the pin once and passes it to
+// fetchAgentsRepoFileAtPin for each. Errors are non-fatal and reported as
+// warnings.
+func resolveAgentsRepoPin(ctx context.Context, forgeClient forge.Client, printer *ui.Printer) (agentsRepoPin, bool) {
 	displayRef, gitRef := resolveAgentsRef()
 	resolvedSHA, err := forgeClient.GetRef(ctx, defaultAgentsRepoOwner, defaultAgentsRepoName, gitRef)
 	if err != nil {
 		printer.StepWarn(fmt.Sprintf("Could not resolve %s/%s@%s: %v", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, err))
-		return "", none, false
+		return agentsRepoPin{}, false
 	}
 	if !commitSHAPattern.MatchString(resolvedSHA) {
 		printer.StepWarn(fmt.Sprintf("Invalid SHA from %s/%s@%s: %q", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, resolvedSHA))
+		return agentsRepoPin{}, false
+	}
+	return agentsRepoPin{displayRef: displayRef, sha: resolvedSHA}, true
+}
+
+// fetchAgentsRepoFileAtPin fetches relPath from fullsend-ai/agents at the
+// pinned commit, subject to the allowlist in composeOpts. All errors are
+// non-fatal.
+func fetchAgentsRepoFileAtPin(ctx context.Context, relPath string, pin agentsRepoPin, forgeClient forge.Client, composeOpts harness.ComposeOpts, printer *ui.Printer, noun string) (string, harness.Dependency, bool) {
+	var none harness.Dependency
+	if strings.Contains(relPath, "..") || strings.HasPrefix(relPath, "/") {
 		return "", none, false
 	}
+	allowlist := composeOpts.OrgAllowlist
+	displayRef, resolvedSHA := pin.displayRef, pin.sha
 
 	hostPrefix := agentsRepoHostURLPrefix(forgeClient)
 	rawURL := defaultAgentsRepoURLPrefix + resolvedSHA + "/" + relPath
@@ -8588,6 +8638,7 @@ func fetchPinnedAgentsRepoFile(ctx context.Context, relPath string, forgeClient 
 	printer.StepStart(fmt.Sprintf("Fetching %s from %s/%s@%s", noun, defaultAgentsRepoOwner, defaultAgentsRepoName, shortSHA))
 
 	var content []byte
+	var err error
 	if hostPrefix != "" {
 		// A host other than github.com has no raw.githubusercontent.com,
 		// so read the file through the same client that resolved the ref.

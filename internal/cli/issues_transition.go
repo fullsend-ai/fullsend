@@ -29,9 +29,20 @@ type issuesTransitionConfig struct {
 
 // issueTransitionResult is the CLI JSON representation of a tracker result.
 type issueTransitionResult struct {
-	Changed    bool   `json:"changed"`
-	Transition string `json:"transition,omitempty"`
-	Status     string `json:"status,omitempty"`
+	Changed        bool                       `json:"changed"`
+	Transition     string                     `json:"transition,omitempty"`
+	Status         string                     `json:"status,omitempty"`
+	Skipped        bool                       `json:"skipped,omitempty"`
+	Reason         string                     `json:"reason,omitempty"`
+	Candidates     []issueTransitionCandidate `json:"candidates,omitempty"`
+	IssueType      string                     `json:"issue_type,omitempty"`
+	HierarchyLevel *int                       `json:"hierarchy_level,omitempty"`
+}
+
+// issueTransitionCandidate is one Jira transition listed in a skipped result.
+type issueTransitionCandidate struct {
+	Transition string `json:"transition"`
+	Status     string `json:"status"`
 }
 
 func newIssuesTransitionCmd() *cobra.Command {
@@ -39,12 +50,24 @@ func newIssuesTransitionCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "transition",
 		Short: "Transition an issue through its tracker workflow",
-		Long: `Close an issue with --state closed, or select an exact Jira transition
-name with --transition or target status with --status. Exactly one selector
-is required. Jira resolves a unique available action and accepts --resolution
-when the workflow requires it. A required resolution is selected automatically
-only when Jira offers exactly one valid allowed value and no default. No arbitrary
-workflow action or resolution is chosen.
+		Long: `Close an issue with --state closed, start a Jira issue with --state started,
+or select an exact Jira transition name with --transition or target status with
+--status. Exactly one selector is required. Jira resolves a unique available
+action and accepts --resolution when the workflow requires it.
+
+On Jira, --state picks the available transition whose target status category is
+"indeterminate" (started) or "done" (closed), so no status names are configured.
+--state started leaves the status unchanged on an issue already in progress or
+done, and still posts a requested comment. When several transitions fit, the
+Jira default status name wins: In Progress for a start, then Done, Closed,
+Resolved for a close. If that still leaves more than one, nothing is written,
+the JSON result with "skipped": true lists the candidates on stdout, and the
+command exits with code 11. Zero matching transitions is an ordinary error.
+
+A required resolution is selected automatically only when Jira offers exactly
+one valid allowed value and no default, or, for --state closed, when the site
+default resolution is among the allowed values. No arbitrary workflow action or
+resolution is chosen.
 
 An optional --comment is sent in the same request as the Jira transition, or after closing
 on GitHub/GitLab. A comment failure on a forge leaves the issue closed and
@@ -59,7 +82,7 @@ returns an error. Inspect the issue after an uncertain failure before retrying.`
 	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
-	cmd.Flags().StringVar(&cfg.opts.State, "state", "", "semantic lifecycle state: closed")
+	cmd.Flags().StringVar(&cfg.opts.State, "state", "", "semantic lifecycle state: started (Jira only) or closed")
 	cmd.Flags().StringVar(&cfg.opts.Name, "transition", "", "exact Jira transition name")
 	cmd.Flags().StringVar(&cfg.opts.Status, "status", "", "exact Jira target status name")
 	cmd.Flags().StringVar(&cfg.opts.Resolution, "resolution", "", "Jira resolution ID or name allowed by the transition")
@@ -110,9 +133,44 @@ func runIssuesTransition(ctx context.Context, cfg *issuesTransitionConfig) error
 	if out == nil {
 		out = os.Stdout
 	}
-	return json.NewEncoder(out).Encode(issueTransitionResult{
-		Changed:    result.Changed,
-		Transition: result.Transition,
-		Status:     result.Status,
-	})
+	var candidates []issueTransitionCandidate
+	for _, c := range result.Candidates {
+		candidates = append(candidates, issueTransitionCandidate{Transition: c.Transition, Status: c.Status})
+	}
+	if err := json.NewEncoder(out).Encode(issueTransitionResult{
+		Changed:        result.Changed,
+		Transition:     result.Transition,
+		Status:         result.Status,
+		Skipped:        result.Skipped,
+		Reason:         result.Reason,
+		Candidates:     candidates,
+		IssueType:      result.IssueType,
+		HierarchyLevel: result.HierarchyLevel,
+	}); err != nil {
+		return err
+	}
+	// The skip JSON is printed first so a caller can read the candidates. An
+	// ambiguous skip then fails with its own exit code, because the command could
+	// not choose and the issue was not moved. Other skips stay successful.
+	if result.Ambiguous {
+		return &transitionAmbiguousError{reason: result.Reason}
+	}
+	return nil
 }
+
+// TransitionAmbiguousExitCode is the process exit code used when --state matches
+// several Jira transitions and none is singled out by a default status name. The
+// skip JSON is still printed on stdout. It differs from 1 (any other error) and
+// StaleHeadExitCode so a script can handle the ambiguity on its own.
+const TransitionAmbiguousExitCode = 11
+
+// transitionAmbiguousError reports an ambiguous --state skip. It carries
+// TransitionAmbiguousExitCode through the ExitCode() hook in main.go.
+type transitionAmbiguousError struct{ reason string }
+
+func (e *transitionAmbiguousError) Error() string {
+	return "issue not transitioned: " + e.reason
+}
+
+// ExitCode returns TransitionAmbiguousExitCode.
+func (e *transitionAmbiguousError) ExitCode() int { return TransitionAmbiguousExitCode }
