@@ -426,14 +426,15 @@ For --tracker jira, the marker is stored as an invisible comment
 entity property rather than embedded in the visible comment body,
 so marker character restrictions do not apply.
 
-For the review, review-skip, triage, prioritize and risk-assessment
-result markers ("<!-- fullsend:review-agent -->",
-"<!-- fullsend:review-skip -->", "<!-- fullsend:triage-agent -->",
-"<!-- fullsend:prioritize-agent -->" and
-"<!-- fullsend:risk-assessment -->"), the poster's earlier comments
-with the same marker are minimized as outdated once the new comment
-is posted, so only the newest result stays expanded. Only GitHub can
-minimize comments; on GitLab and Jira earlier comments stay visible.
+On GitHub, once the new comment is posted, this identity's earlier
+comments with the same marker are minimized as outdated (collapsed,
+still expandable) for these agent result markers:
+  "<!-- fullsend:review-agent -->"
+  "<!-- fullsend:review-skip -->"
+  "<!-- fullsend:triage-agent -->"
+  "<!-- fullsend:prioritize-agent -->"
+  "<!-- fullsend:risk-assessment -->"
+GitLab and Jira cannot minimize comments; other markers never do.
 
 With --only-if-exists, the comment is posted only when an earlier
 comment with this marker exists (written by the identity this
