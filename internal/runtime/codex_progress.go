@@ -489,13 +489,14 @@ func codexMcpResultText(item codexMcpToolCallItem) (text string, isError, partia
 // codexTextIsValue reports whether an MCP result's text, read as JSON, is
 // the same value as its structured_content. Numbers are compared as written,
 // so 1 and 1.0 differ: a mismatch only marks the result partial, while a
-// false match would pass a result off as whole.
+// false match would pass a result off as whole. Anything but space after the
+// value, a stray ] or } included, makes the text not that value.
 func codexTextIsValue(text string, raw json.RawMessage) bool {
 	decode := func(b []byte) (any, bool) {
 		d := json.NewDecoder(bytes.NewReader(b))
 		d.UseNumber()
 		var v any
-		if d.Decode(&v) != nil || d.More() {
+		if d.Decode(&v) != nil || len(bytes.TrimSpace(b[d.InputOffset():])) != 0 {
 			return nil, false
 		}
 		return v, true

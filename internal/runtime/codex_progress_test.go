@@ -1194,6 +1194,10 @@ func TestCodexTextIsValue_ComparesAsJSON(t *testing.T) {
 		{"1 and 1.0", `{"a":1.0}`, `{"a":1}`, false},
 		{"plain text", `done`, `{"a":1}`, false},
 		{"two values", `{"a":1}{"a":1}`, `{"a":1}`, false},
+		{"a trailing ]", `{"a":1}]`, `{"a":1}`, false},
+		{"a trailing }", `{}}`, `{}`, false},
+		{"a trailing comma", `[1],`, `[1]`, false},
+		{"trailing space", "{\"a\":1}\n ", `{"a":1}`, true},
 		{"empty text", ``, `{"a":1}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
