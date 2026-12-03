@@ -67,14 +67,39 @@ defaults are resolved. A declaration without a slot selector is invalid.
 Event-only harnesses without matching typed slots receive no peer context from
 this mechanism.
 
+After composition and default resolution, fullsend MUST validate each
+declaration from an enabled, effectively resolved harness before matching or
+dispatch. An unknown slot name or entity kind, a missing selector, or an empty
+or whitespace-only note is an invalid declaration. Validation MUST reject the
+effective configuration with a diagnostic identifying the harness and
+declaration, without exposing the note text. It MUST NOT silently drop an
+invalid declaration or broaden its audience. A known selector that does not
+match a recipient's effective, non-empty repository binding remains valid and
+simply selects no note for that recipient.
+
 Fullsend collects declarations only from enabled, effectively resolved
 harnesses and injects matching notes as informational context with their
-harness identity and revision. Notes describe capabilities and limits; they do
-not override the recipient's own harness or repository instructions. Repository
-bindings and slot kinds determine relevance only: peer context does not grant
-entity access, write destinations, credentials, or permissions. A `target`
-match means that the recipient has that effective default destination; it does
-not assert that the agent created an entity there.
+harness identity and revision. Each note MUST have a maximum byte length
+defined by the active content-filter contract and pass through the host-side
+text-safety pipeline defined by
+[ADR 0133](0133-actor-attributed-data-security-boundary.md). The pipeline
+includes Unicode and control-character handling, sensitive-data and secret
+redaction, prompt-injection scanning, size enforcement, and explicit data
+delimitation. Fullsend MUST render each filtered note inside a host-generated,
+explicitly delimited block marked as informational, non-authoritative peer
+context, with its harness identity and revision. Note text MUST NOT alter or
+escape those delimiters. A note that exceeds the bound or cannot be safely
+represented MUST be omitted; raw note text MUST NOT be passed to the model.
+These content-safety controls apply to peer notes; ADR 0133's source-record
+attribution and authorization requirements continue to apply to
+actor-attributed source-system records.
+
+Notes describe capabilities and limits; they do not override the recipient's
+own harness or repository instructions. Repository bindings and slot kinds
+determine relevance only: peer context does not grant entity access, write
+destinations, credentials, or permissions. A `target` match means that the
+recipient has that effective default destination; it does not assert that the
+agent created an entity there.
 
 Peer context describes stable harness capabilities and limits, not current run
 outcomes. It does not define dispatch conditions or an agent sequence. Eligibility
@@ -98,6 +123,8 @@ until their entity, discovery, context, and execution support is validated.
   include the note only for recipients with matching effective slots.
 - Slot-based filtering avoids using permission roles as context selectors while
   leaving authorization and entity-source policy unchanged.
+- Invalid declarations fail validation after composition, and peer-note text is
+  bounded, filtered, and delimited before model admission.
 - Repository-specific CI instructions and live CI results remain separate from
   portable peer context.
 - Harness owners must keep peer notes accurate when capabilities change;
