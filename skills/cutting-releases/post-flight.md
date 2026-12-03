@@ -120,9 +120,16 @@ says production deploys go only through GitOps, not the tenant CLI
 provisioner. It stays until the GitOps deploy in
 [#1263](https://github.com/fullsend-ai/fullsend/issues/1263) lands.
 
-Redeploy with the binary from this release. The
-`scripts/install-binary.sh` script from SKILL.md step 12 downloads and
-verifies it. Take the project, region, and mode from
+Redeploy with the binary from this release. SKILL.md step 12 comes after
+post-flight, so install the binary now, from the repository root:
+
+```
+bash skills/cutting-releases/scripts/install-binary.sh <tag> [install-dir]
+```
+
+The script prints `Installed: <path>`. Record that absolute path and use it
+as `<installed-binary>` below. The default install directory is
+`~/.local/bin`, but you can choose another. Take the project, region, and mode from
 [Hosted mint](../../docs/guides/infrastructure/mint-administration.md#hosted-mint).
 
 Run the version-qualified binary from a directory outside the repository
@@ -133,7 +140,7 @@ newer `main`, or local edits while still reporting the release version:
 
 ```
 cd "$(mktemp -d)"
-~/.local/bin/fullsend-<tag> mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public
+<installed-binary> mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public
 ```
 
 The deploy output must not print `Using local mint source`. If it does,
