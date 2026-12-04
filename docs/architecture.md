@@ -259,7 +259,7 @@ repo baseline and overrides)
 - Code run target branch (target state): fullsend resolves the branch before the sandbox
   starts, from a `--branch` flag on `/fs-code` or a `target-branch/<name>`
   label on the work item, and otherwise uses the repository's default
-  branch. It checks the branch against `branches.allowed_targets` in
+  branch. It checks the branch against `branches.allowed` in
   `config.yaml` and stops the run with a comment when the branch is not
   allowed; the agent does not choose
   ([ADR 0179](ADRs/0179-resolve-the-code-run-target-branch-before-the-sandbox.md),
