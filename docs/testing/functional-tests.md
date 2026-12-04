@@ -32,8 +32,8 @@ regression from a fullsend change shows up in the nightly within a day of
 merging, instead of on the PR.
 
 `release.yml` calls the agents workflow without a `tier` input. A cross-repo
-call defaults to the release tier, so a release runs one case per agent, not
-the full suite.
+call defaults to the release tier, so a release runs one case per agent with
+an eval suite, not the full suite.
 
 ## Writing and running cases
 
