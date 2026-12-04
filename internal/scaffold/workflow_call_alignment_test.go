@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
 )
 
 // reusableWorkflow represents the workflow_call interface of a reusable workflow.
@@ -33,12 +35,8 @@ func TestReviewWorkflowKeepsThreadFetchAgentOwned(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
 	workflow := string(content)
-	start := strings.Index(workflow, "\n  review:\n")
-	require.NotEqual(t, -1, start, "review job must be present")
-	section := workflow[start:]
-	if end := strings.Index(section, "\n  fix:\n"); end != -1 {
-		section = section[:end]
-	}
+	// The review stage runs in the agent job; check its run step.
+	section := extractStepSection(t, workflow, "Run review agent")
 
 	assert.Contains(t, section, "FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}")
 	assert.NotContains(t, section, "HUMAN_RESOLVED_FILE:")
@@ -57,11 +55,15 @@ func TestStartupFailureReportingGuards(t *testing.T) {
 	}
 	assert.Contains(t, dispatchText, "Report harness dispatch failure")
 	assert.Contains(t, dispatchText, "steps.dispatch.outcome != 'success'")
+	runOutcomeRe := regexp.MustCompile(`steps\.run-[a-z]+\.outcome`)
+	reporters := 0
 	for _, line := range strings.Split(dispatchText, "\n") {
-		if strings.Contains(line, "if: ${{ failure()") && strings.Contains(line, "steps.run-agent.outcome") {
+		if strings.Contains(line, "if: ${{") && strings.Contains(line, "failure()") && runOutcomeRe.MatchString(line) {
+			reporters++
 			assert.Contains(t, line, "!cancelled()", "startup failure reporters must not run after cancellation")
 		}
 	}
+	assert.GreaterOrEqual(t, reporters, 7, "every stage and harness-run must have a startup failure reporter")
 	assert.Contains(t, dispatchText, "id: fork_guard")
 	assert.Contains(t, dispatchText, "id: eligibility")
 	assert.Contains(t, dispatchText, "steps.fork_guard.outputs.policy_skip != 'true'")
@@ -182,29 +184,16 @@ var reusableAgentConcurrencyExpectations = map[string]stageConcurrencyExpectatio
 }
 
 var dispatchStageConcurrencyExpectations = map[string]stageConcurrencyExpectation{
-	"triage": {
-		groupPrefix: "fullsend-triage-",
-		groupMust:   []string{"github.repository", "github.event.issue.number", "github.event.pull_request.number"},
+	// The built-in stages run in two stage-matrix jobs. The group keeps one
+	// cancel-in-progress group per stage and work item, with the same values
+	// the former per-stage jobs used (fullsend-{stage}-{repo}-{number}).
+	"agent": {
+		groupPrefix: "fullsend-${{ matrix.stage }}-",
+		groupMust:   []string{"github.repository", "github.event.pull_request.number", "github.event.issue.number", "needs.route.outputs.pr_number"},
 	},
-	"code": {
-		groupPrefix: "fullsend-code-",
-		groupMust:   []string{"github.repository", "github.event.issue.number", "github.event.pull_request.number"},
-	},
-	"review": {
-		groupPrefix: "fullsend-review-",
-		groupMust:   []string{"github.repository", "github.event.pull_request.number", "github.event.issue.number"},
-	},
-	"fix": {
-		groupPrefix: "fullsend-fix-",
-		groupMust:   []string{"github.repository", "github.event.pull_request.number", "github.event.issue.number"},
-	},
-	"retro": {
-		groupPrefix: "fullsend-retro-",
-		groupMust:   []string{"github.repository", "github.event.pull_request.number", "github.event.issue.number"},
-	},
-	"prioritize": {
-		groupPrefix: "fullsend-prioritize-",
-		groupMust:   []string{"github.repository", "github.event.issue.number", "github.event.pull_request.number"},
+	"coder": {
+		groupPrefix: "fullsend-${{ matrix.stage }}-",
+		groupMust:   []string{"github.repository", "github.event.pull_request.number", "github.event.issue.number", "needs.route.outputs.pr_number"},
 	},
 	// harness-run pins today's group key. When #7475 changes the key, update
 	// these fragments in the same PR.
@@ -485,7 +474,7 @@ func TestReusableDispatchFixInstructionNormalizesCRLF(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(content, &workflow))
 
 	var script string
-	for _, step := range workflow.Jobs["fix"].Steps {
+	for _, step := range workflow.Jobs["coder"].Steps {
 		if step.Name == "Extract PR number and context" {
 			script = step.Run
 			break
@@ -1089,8 +1078,8 @@ func TestOTELVariableForwarding(t *testing.T) {
 	})
 }
 
-// TestReusableDispatchStageConcurrency validates per-role cancel-in-progress groups
-// on all stage jobs in reusable-dispatch.yml (#981, #982, ADR 0033).
+// TestReusableDispatchStageConcurrency validates per-stage cancel-in-progress
+// groups on the stage-matrix jobs in reusable-dispatch.yml (#981, #982, ADR 0033).
 func TestReusableDispatchStageConcurrency(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
@@ -1128,6 +1117,96 @@ func TestReusableDispatchStageConcurrency(t *testing.T) {
 	}
 }
 
+// TestReusableDispatchStageMatrixJobs pins how the built-in stages run in
+// reusable-dispatch.yml: two stage-matrix jobs whose check names include the
+// stage that ran. A static per-stage job (for example one named "Review") is
+// skipped on every event that routes elsewhere, and its skipped check
+// replaces a running check of the same name on the pull request, which
+// GitHub then treats as passing.
+func TestReusableDispatchStageMatrixJobs(t *testing.T) {
+	type matrixJob struct {
+		Name     string `yaml:"name"`
+		Needs    any    `yaml:"needs"`
+		If       string `yaml:"if"`
+		Strategy struct {
+			// any: harness-run's matrix is a single fromJSON expression.
+			Matrix any `yaml:"matrix"`
+		} `yaml:"strategy"`
+		Permissions map[string]string `yaml:"permissions"`
+		Steps       []struct {
+			Name string `yaml:"name"`
+			If   string `yaml:"if"`
+		} `yaml:"steps"`
+	}
+	var workflow struct {
+		Jobs map[string]matrixJob `yaml:"jobs"`
+	}
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
+	require.NoError(t, err)
+	require.NoError(t, yaml.Unmarshal(content, &workflow))
+
+	const stageMatrixExpr = `${{ fromJSON(format('{{"stage":[{0}]}}', toJSON(needs.route.outputs.stage))) }}`
+	stageJobs := map[string][]string{
+		"agent": {"triage", "review", "retro", "prioritize"},
+		"coder": {"code", "fix"},
+	}
+	var covered []string
+	for jobName, stages := range stageJobs {
+		covered = append(covered, stages...)
+		t.Run(jobName, func(t *testing.T) {
+			job, ok := workflow.Jobs[jobName]
+			require.True(t, ok, "job %q must exist", jobName)
+			want := strings.ToUpper(jobName[:1]) + jobName[1:] + " (${{ matrix.stage }})"
+			assert.Equal(t, want, job.Name, "the check name must include the stage that ran")
+			assert.Equal(t, "route", job.Needs)
+			// A whole-matrix expression is expanded after route finishes. A
+			// literal matrix whose values hold expressions can be expanded
+			// when the run is created, before route has an output (the CI
+			// GitHub emulator does this), losing the routed stage.
+			matrix, ok := job.Strategy.Matrix.(string)
+			require.True(t, ok, "job %q must declare its matrix as one expression", jobName)
+			assert.Equal(t, stageMatrixExpr, matrix, "the matrix must hold exactly the routed stage")
+			for _, stage := range stages {
+				assert.True(t, strings.Contains(job.If, "'"+stage+"'") || strings.Contains(job.If, `"`+stage+`"`),
+					"job %q must run for stage %q: %s", jobName, stage, job.If)
+				var run string
+				for _, step := range job.Steps {
+					if step.Name == "Run "+stage+" agent" {
+						run = step.If
+					}
+				}
+				assert.Equal(t, "matrix.stage == '"+stage+"'", run,
+					"the %s agent step must run only for its stage", stage)
+			}
+		})
+	}
+	sort.Strings(covered)
+	builtins := append([]string(nil), config.ValidAgentNames()...)
+	sort.Strings(builtins)
+	assert.Equal(t, builtins, covered, "every built-in stage must run in exactly one stage-matrix job")
+
+	// Complete permission maps: job permissions cannot vary per matrix entry,
+	// so each job's map is the job token of every stage it runs. agent keeps
+	// the former triage, retro and prioritize scopes (review writes to pull
+	// requests with its minted token); only code and fix receive
+	// contents: write and packages: read (ADR 0114).
+	assert.Equal(t, map[string]string{
+		"actions": "write", "contents": "read", "id-token": "write", "issues": "write",
+	}, workflow.Jobs["agent"].Permissions)
+	assert.Equal(t, map[string]string{
+		"actions": "write", "contents": "write", "id-token": "write", "issues": "write",
+		"packages": "read", "pull-requests": "write",
+	}, workflow.Jobs["coder"].Permissions)
+
+	for name, job := range workflow.Jobs {
+		for _, stage := range config.ValidAgentNames() {
+			assert.NotEqualf(t, strings.ToUpper(stage[:1])+stage[1:], job.Name,
+				"job %q has a static stage name; a skipped run of it hides a running one", name)
+			assert.NotEqualf(t, stage, name, "built-in stages must not run as static per-stage jobs")
+		}
+	}
+}
+
 // TestReusableAgentWorkflowConcurrency validates agent-scoped cancel-in-progress
 // groups on reusable stage workflows. Groups use a distinct -agent- prefix so
 // they do not collide with dispatch/thin-caller groups on workflow_call parents.
@@ -1149,9 +1228,12 @@ func TestReusableAgentWorkflowConcurrency(t *testing.T) {
 			assertLiteralTrue(t, wf.Concurrency.CancelInProgress,
 				fmt.Sprintf("reusable-%s.yml should cancel in-progress runs", stage))
 
-			callerExpect := dispatchStageConcurrencyExpectations[stage]
-			require.NotEmpty(t, callerExpect.groupPrefix, "missing dispatch expectation for %s", stage)
-			assert.NotEqual(t, callerExpect.groupPrefix, expect.groupPrefix,
+			// The dispatch stage-matrix job's group is fullsend-{stage}-…;
+			// expand it for this stage.
+			callerExpect := dispatchStageConcurrencyExpectations["agent"]
+			require.NotEmpty(t, callerExpect.groupPrefix, "missing dispatch expectation for the agent job")
+			callerPrefix := strings.ReplaceAll(callerExpect.groupPrefix, "${{ matrix.stage }}", stage)
+			assert.NotEqual(t, callerPrefix, expect.groupPrefix,
 				"reusable-%s.yml must use a distinct agent-scoped group prefix", stage)
 			assert.Contains(t, wf.Concurrency.Group, "-agent-",
 				"reusable-%s.yml group must be agent-scoped, not reuse dispatch/thin-caller prefix", stage)
@@ -2390,11 +2472,11 @@ func TestTriageAgentStepExportsAppSet(t *testing.T) {
 
 	const wantExpr = "${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}"
 
-	reviewEnv := agentStepEnv("review", "Run review agent")
+	reviewEnv := agentStepEnv("agent", "Run review agent")
 	require.Contains(t, reviewEnv, "FULLSEND_APP_SET",
 		"reference: the review job's run step exports FULLSEND_APP_SET")
 
-	triageEnv := agentStepEnv("triage", "Run triage agent")
+	triageEnv := agentStepEnv("agent", "Run triage agent")
 	require.Contains(t, triageEnv, "FULLSEND_APP_SET",
 		`the triage job's "Run triage agent" step must export FULLSEND_APP_SET`)
 	assert.Equal(t, wantExpr, triageEnv["FULLSEND_APP_SET"],

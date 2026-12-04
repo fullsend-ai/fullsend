@@ -14,9 +14,15 @@
 # caller-provided matrix. This enables reuse without extracting separate workflows
 # while preserving ADR 62's inlining decision.
 #
-# Concurrency: each stage job declares a per-role cancel-in-progress group
-# (fullsend-{stage}-…). Roles operate independently — review dispatches do
-# not cancel triage, code, fix, etc.
+# Built-in stages: route picks at most one stage per event, and it runs in
+# one of two stage-matrix jobs: agent (triage, review, retro, prioritize) or
+# coder (code, fix). Each check is named after the stage that ran, for example
+# "Agent (review)", so a no-op event cannot replace a running check with a
+# skipped one of the same name. See the comment above the agent job.
+#
+# Concurrency: the stage-matrix jobs declare a per-stage cancel-in-progress
+# group (fullsend-{stage}-…). Stages operate independently — review
+# dispatches do not cancel triage, code, fix, etc.
 #
 # Flow: shim (per-repo) → reusable-dispatch.yml (route + inlined stage logic)
 # Or: custom poller → reusable-dispatch.yml (pre-computed matrix → harness-run)
@@ -1711,14 +1717,41 @@ jobs:
             echo "${DELIM}"
           } >> "${GITHUB_OUTPUT}"
 
-  triage:
-    name: Triage
+  # Built-in stages run in two stage-matrix jobs instead of one static job per
+  # stage. route picks at most one stage per event; the job whose stages
+  # include it runs a one-entry matrix, so its check is named after the stage
+  # that ran ("Agent (review)", "Coder (fix)"). When no stage matches, the job
+  # is skipped and GitHub shows the unexpanded placeholder name
+  # ("Agent (${{ matrix.stage }})"). A no-op event therefore never produces a
+  # skipped check with the same name as a running one, which used to replace
+  # a running "Review" check on the pull request with a grey "skipped" one.
+  #
+  # Two jobs, not one, because job permissions cannot vary per matrix entry:
+  # code and fix need contents: write and packages: read (ADR 0114); the other
+  # stages keep their former read-only scopes. Stage-specific steps are gated on
+  # matrix.stage and are otherwise unchanged from the former per-stage jobs.
+  agent:
+    name: Agent (${{ matrix.stage }})
     needs: route
-    if: needs.route.outputs.stage == 'triage'
+    if: contains(fromJSON('["triage","review","retro","prioritize"]'), needs.route.outputs.stage)
+    strategy:
+      # One expression for the whole matrix, like harness-run: a matrix whose
+      # values hold expressions can be expanded before route has run, while
+      # a whole-matrix expression is expanded once this job's needs finish.
+      matrix: ${{ fromJSON(format('{{"stage":[{0}]}}', toJSON(needs.route.outputs.stage))) }}
     runs-on: ${{ inputs.runner_image }}
     concurrency:
-      group: fullsend-triage-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
+      # Same group values as the former per-stage jobs: one cancel-in-progress
+      # group per stage and work item (fullsend-{stage}-…), so a review
+      # dispatch never cancels triage, code, fix, etc.
+      group: fullsend-${{ matrix.stage }}-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}
       cancel-in-progress: true
+    # No pull-requests scope on the job token, as in the former triage, retro
+    # and prioritize jobs. Every stage writes to pull requests with its minted
+    # App token: the agent and its post-script run under it, status comments
+    # mint their own, and the review steps below use steps.app-token. Startup
+    # failure comments on a pull request are issue comments (issues: write),
+    # as retro has always posted them.
     permissions:
       actions: write
       contents: read
@@ -1747,21 +1780,133 @@ jobs:
             internal/scaffold/fullsend-repo/
             action.yml
 
+      # The review stage runs in a separate job from route, so it must install
+      # its own copy before using the CLI to supersede an earlier skip note.
+      - name: Detect review dedup CLI
+        if: matrix.stage == 'review'
+        id: review-cli-mode
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f .fullsend/bin/fullsend ]] && .fullsend/bin/fullsend review-dedup --help >/dev/null 2>&1; then
+            echo "mode=vendored" >> "${GITHUB_OUTPUT}"
+          else
+            echo "mode=upstream" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Restore fullsend CLI cache for review job
+        id: review-job-cli-cache
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'upstream')
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fullsend-cache
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+
+      - name: Validate cached fullsend CLI for review job
+        id: review-job-cli-cache-validation
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-job-cli-cache.outputs.cache-hit == 'true')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1; then
+            echo "valid=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "valid=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Install review dedup CLI (vendored)
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'vendored')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/fullsend-review-dedup"
+          cp .fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
+          chmod +x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
+
+      - name: Checkout review dedup CLI installer
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true'))
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          path: .review-dedup-actions
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/actions/install-fullsend-cli/
+          sparse-checkout-cone-mode: false
+
+      - name: Install review dedup CLI (upstream)
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true'))
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: ./.review-dedup-actions/.github/actions/install-fullsend-cli
+        with:
+          mode: upstream
+          install_dir: ${{ runner.temp }}/fullsend-review-dedup
+          add_to_path: 'false'
+          source_dir: ${{ runner.temp }}/fullsend-review-dedup-src
+          workflow_repository: ${{ job.workflow_repository }}
+          workflow_sha: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          github_token: ${{ github.token }}
+
+      - name: Expose cached fullsend CLI for review job
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-job-cli-cache-validation.outputs.valid == 'true')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_dir="${RUNNER_TEMP}/fullsend-review-dedup"
+          mkdir -p "${install_dir}"
+          cp "${RUNNER_TEMP}/fullsend-cache/fullsend" "${install_dir}/fullsend"
+          chmod +x "${install_dir}/fullsend"
+
+      - name: Prepare fullsend CLI cache artifact for review job
+        id: review-job-cli-cache-prepare
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true'))
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" ]]; then
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          mkdir -p "${RUNNER_TEMP}/fullsend-cache"
+          cp "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" "${RUNNER_TEMP}/fullsend-cache/fullsend"
+          "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1
+          echo "ready=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Save fullsend CLI cache for review job
+        if: matrix.stage == 'review' && (steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true') && steps.review-job-cli-cache-prepare.outcome == 'success' && steps.review-job-cli-cache-prepare.outputs.ready == 'true')
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fullsend-cache
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+
       - name: Prepare workspace
         id: workspace
         uses: ./.defaults/.github/actions/prepare-workspace
         with:
           source_repo: ${{ github.repository }}
 
-      - name: Mint triage token
+      - name: Mint agent token
+        if: matrix.stage != 'prioritize'
         id: app-token
         uses: ./.defaults/.github/actions/mint-token
         with:
-          role: triage
+          role: ${{ matrix.stage }}
           repos: ${{ steps.workspace.outputs.repo_name }}
           mint_url: ${{ inputs.mint_url }}
 
       - name: Checkout target repository
+        if: matrix.stage != 'prioritize'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
@@ -1774,7 +1919,52 @@ jobs:
           # default branch on pull_request (#9221).
           ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || '' }}
 
+      - name: Pre-fetch prior review context
+        if: matrix.stage == 'review'
+        id: prior-review
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SOURCE_REPO: ${{ github.repository }}
+          PR_NUM: >-
+            ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number
+             || fromJSON(needs.route.outputs.event_payload).issue.number }}
+          ORG_NAME: ${{ github.repository_owner }}
+          FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          REVIEW_APP_CLIENT_ID: ${{ vars.FULLSEND_REVIEW_CLIENT_ID }}
+          FULLSEND_DIR: .fullsend
+        run: bash "${FULLSEND_DIR:+$FULLSEND_DIR/}scripts/pre-fetch-prior-review.sh"
+
+      # A previous unchanged-diff run leaves a PR-visible status note. Once
+      # this full review is actually dispatched, that note must not continue
+      # to look like the current verdict. Keep the marker for provenance, but
+      # replace the stale message with an explicit superseded notice.
+      - name: Supersede prior review skip note
+        if: matrix.stage == 'review' && (steps.app-token.outcome == 'success')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SOURCE_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number || fromJSON(needs.route.outputs.event_payload).issue.number }}
+          FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          REVIEW_APP_CLIENT_ID: ${{ vars.FULLSEND_REVIEW_CLIENT_ID }}
+          REVIEW_HEAD_SHA: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" ]]; then
+            echo "::warning::Review deduplication CLI unavailable; skipping supersede"
+            exit 0
+          fi
+          "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" review-dedup \
+            --repo "${SOURCE_REPO}" \
+            --pr "${PR_NUMBER}" \
+            --app-set "${FULLSEND_APP_SET}" \
+            --app-client-id "${REVIEW_APP_CLIENT_ID}" \
+            --head-sha "${REVIEW_HEAD_SHA}" \
+            --supersede
+
       - name: Setup agent environment
+        if: matrix.stage == 'triage'
         env:
           AGENT_PREFIX: TRIAGE_
           TRIAGE_TARGET_REPO_DIR: target-repo
@@ -1786,7 +1976,8 @@ jobs:
         run: bash .github/scripts/setup-agent-env.sh
 
       - name: Run triage agent
-        id: run-agent
+        if: matrix.stage == 'triage'
+        id: run-triage
         uses: ./.defaults/
         env:
           GITHUB_ISSUE_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
@@ -1833,7 +2024,7 @@ jobs:
           pr-head-sha: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
 
       - name: Report triage launch failure
-        if: ${{ failure() && !cancelled() && steps.run-agent.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github' }}
+        if: ${{ matrix.stage == 'triage' && (failure() && !cancelled() && steps.run-triage.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github') }}
         env:
           GH_TOKEN: ${{ github.token }}
           MINT_OUTCOME: ${{ steps.app-token.outcome }}
@@ -1863,399 +2054,8 @@ jobs:
           export FULLSEND_FAILURE_CATEGORY
           bash "${script}"
 
-  code:
-    name: Code
-    needs: route
-    if: needs.route.outputs.stage == 'code'
-    runs-on: ${{ inputs.runner_image }}
-    concurrency:
-      group: fullsend-code-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
-      cancel-in-progress: true
-    permissions:
-      actions: write
-      contents: write
-      id-token: write
-      issues: write
-      packages: read
-      pull-requests: write
-
-    steps:
-      - name: Checkout caller repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.sha || github.sha }}
-          persist-credentials: false
-          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-
-      - name: Checkout upstream defaults
-        if: hashFiles('.defaults/action.yml', '.fullsend/.defaults/action.yml') == ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          path: .defaults
-          fetch-depth: 1
-          sparse-checkout: |
-            .github/actions/
-            .github/scripts/
-            internal/scaffold/fullsend-repo/
-            action.yml
-
-      - name: Prepare workspace
-        id: workspace
-        uses: ./.defaults/.github/actions/prepare-workspace
-        with:
-          source_repo: ${{ github.repository }}
-
-      - name: Mint coder token
-        id: app-token
-        uses: ./.defaults/.github/actions/mint-token
-        with:
-          role: coder
-          repos: ${{ steps.workspace.outputs.repo_name }}
-          mint_url: ${{ inputs.mint_url }}
-
-      - name: Checkout target repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository }}
-          token: ${{ steps.app-token.outputs.token }}
-          path: target-repo
-          fetch-depth: 0
-          persist-credentials: false
-          # With no ref, checkout uses github.ref: the default branch on
-          # pull_request_target, the PR merge commit on pull_request. Keep the
-          # default branch on pull_request (#9221).
-          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || '' }}
-
-      - name: Resolve bot identity
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          read -r BOT_LOGIN BOT_USER_ID < <(
-            gh api graphql -f query='{ viewer { login databaseId } }' \
-              | jq -r '.data.viewer | "\(.login) \(.databaseId)"'
-          )
-          GIT_BOT_EMAIL="${BOT_USER_ID}+${BOT_LOGIN}@users.noreply.github.com"
-          echo "Resolved bot identity: ${BOT_LOGIN} (${BOT_USER_ID})"
-          echo "GIT_BOT_EMAIL=${GIT_BOT_EMAIL}" >> "${GITHUB_ENV}"
-          git config --global user.email "${GIT_BOT_EMAIL}"
-          git config --global user.name "${BOT_LOGIN}"
-
       - name: Setup agent environment
-        env:
-          AGENT_PREFIX: CODE_
-          CODE_TARGET_REPO_DIR: target-repo
-          CODE_ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          CODE_CLOUD_ML_REGION: ${{ inputs.gcp_region }}
-          CODE_ISSUE_NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
-          # Per-run runtime/model/effort overrides from repository variables
-          # (FULLSEND_MODEL, CODE_FULLSEND_MODEL, ...); see docs/runtimes.md.
-          FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
-        run: bash .github/scripts/setup-agent-env.sh
-
-      - name: Run code agent
-        id: run-agent
-        uses: ./.defaults/
-        env:
-          GITHUB_ISSUE_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
-          FULLSEND_WORK_ITEM_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
-          FULLSEND_WORK_ITEM_KEY: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
-          ISSUE_NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
-          COMMENT_BODY: ${{ fromJSON(needs.route.outputs.event_payload).comment.body }}
-          REPO_FULL_NAME: ${{ github.repository }}
-          CODE_ALLOWED_TARGET_BRANCHES: ''
-          TARGET_BRANCH: main
-          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
-          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}
-          OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}
-          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
-          OTEL_EXPORTER_OTLP_CERTIFICATE: ${{ vars.OTEL_EXPORTER_OTLP_CERTIFICATE }}
-          OTEL_RESOURCE_ATTRIBUTES: ${{ vars.OTEL_RESOURCE_ATTRIBUTES }}
-          OTEL_SDK_DISABLED: ${{ vars.OTEL_SDK_DISABLED }}
-          OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: ${{ vars.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT }}
-          # OpenAI Workload Identity Federation for the pi runtime (ADR 0092):
-          # non-secret identifiers the runner exchanges the job's OIDC token
-          # against. Unset = the openai provider is not usable in this repo.
-          FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
-          FULLSEND_OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.FULLSEND_OPENAI_IDENTITY_PROVIDER_ID }}
-          FULLSEND_OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.FULLSEND_OPENAI_SERVICE_ACCOUNT_ID }}
-          # Opt-in static key, used only when the three variables above are unset (ADR 0092).
-          OPENAI_API_KEY: ${{ secrets.FULLSEND_OPENAI_API_KEY }}
-          # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
-          # read by the runner under its own name; unused in the oidc mode.
-          FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
-        with:
-          agent: code
-          role: coder
-          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
-          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
-          runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
-          fullsend-dir: .fullsend
-          version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          status-repo: ${{ github.repository }}
-          status-number: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
-          source-system: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github' }}
-          status-comment-id: ${{ fromJSON(needs.route.outputs.event_payload).comment.id }}
-          failure-trusted-bots: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          mint-url: ${{ inputs.mint_url }}
-          pr-head-sha: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
-
-      - name: Report code launch failure
-        if: ${{ failure() && !cancelled() && steps.run-agent.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MINT_OUTCOME: ${{ steps.app-token.outcome }}
-          FULLSEND_FAILURE_TRUSTED_BOTS: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          REPOSITORY: ${{ github.repository }}
-          NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          script=".defaults/.github/scripts/report-agent-startup-failure.sh"
-          [[ -f "${script}" ]] || script=".fullsend/.defaults/.github/scripts/report-agent-startup-failure.sh"
-          if [[ ! -f "${script}" ]]; then
-            script="${RUNNER_TEMP}/fullsend-agent-startup-failure.sh"
-            if encoded="$(gh api "repos/${{ job.workflow_repository }}/contents/.github/scripts/report-agent-startup-failure.sh?ref=${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}" --jq .content)"; then
-              printf '%s' "${encoded}" | base64 --decode > "${script}"
-              chmod +x "${script}"
-            else
-              echo "::warning::Startup failure reporter is unavailable"
-              exit 0
-            fi
-          fi
-          export FULLSEND_FAILURE_REPOSITORY="${REPOSITORY}"
-          export FULLSEND_FAILURE_NUMBER="${NUMBER}"
-          export FULLSEND_FAILURE_AGENT="code"
-          export FULLSEND_FAILURE_ROLE="coder"
-          export FULLSEND_FAILURE_RUN_URL="${RUN_URL}"
-          FULLSEND_FAILURE_CATEGORY="$([[ "${MINT_OUTCOME}" == "failure" ]] && echo 'token mint' || echo 'workflow setup')"
-          export FULLSEND_FAILURE_CATEGORY
-          bash "${script}"
-
-  review:
-    name: Review
-    needs: route
-    if: needs.route.outputs.stage == 'review'
-    runs-on: ${{ inputs.runner_image }}
-    concurrency:
-      group: fullsend-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}
-      cancel-in-progress: true
-    permissions:
-      actions: write
-      contents: read
-      id-token: write
-      issues: write
-      pull-requests: write
-
-    steps:
-      - name: Checkout caller repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.sha || github.sha }}
-          persist-credentials: false
-          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-
-      - name: Checkout upstream defaults
-        if: hashFiles('.defaults/action.yml', '.fullsend/.defaults/action.yml') == ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          path: .defaults
-          fetch-depth: 1
-          sparse-checkout: |
-            .github/actions/
-            .github/scripts/
-            internal/scaffold/fullsend-repo/
-            action.yml
-
-      # The review job is separate from route, so it must install its own
-      # copy before using the CLI to supersede an earlier skip note.
-      - name: Detect review dedup CLI
-        id: review-cli-mode
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -f .fullsend/bin/fullsend ]] && .fullsend/bin/fullsend review-dedup --help >/dev/null 2>&1; then
-            echo "mode=vendored" >> "${GITHUB_OUTPUT}"
-          else
-            echo "mode=upstream" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Restore fullsend CLI cache for review job
-        id: review-job-cli-cache
-        if: steps.review-cli-mode.outputs.mode == 'upstream'
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-
-      - name: Validate cached fullsend CLI for review job
-        id: review-job-cli-cache-validation
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-job-cli-cache.outputs.cache-hit == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1; then
-            echo "valid=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "valid=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Install review dedup CLI (vendored)
-        if: steps.review-cli-mode.outputs.mode == 'vendored'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/fullsend-review-dedup"
-          cp .fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
-          chmod +x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
-
-      - name: Checkout review dedup CLI installer
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true')
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          path: .review-dedup-actions
-          fetch-depth: 1
-          sparse-checkout: |
-            .github/actions/install-fullsend-cli/
-          sparse-checkout-cone-mode: false
-
-      - name: Install review dedup CLI (upstream)
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true')
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: ./.review-dedup-actions/.github/actions/install-fullsend-cli
-        with:
-          mode: upstream
-          install_dir: ${{ runner.temp }}/fullsend-review-dedup
-          add_to_path: 'false'
-          source_dir: ${{ runner.temp }}/fullsend-review-dedup-src
-          workflow_repository: ${{ job.workflow_repository }}
-          workflow_sha: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          github_token: ${{ github.token }}
-
-      - name: Expose cached fullsend CLI for review job
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-job-cli-cache-validation.outputs.valid == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          install_dir="${RUNNER_TEMP}/fullsend-review-dedup"
-          mkdir -p "${install_dir}"
-          cp "${RUNNER_TEMP}/fullsend-cache/fullsend" "${install_dir}/fullsend"
-          chmod +x "${install_dir}/fullsend"
-
-      - name: Prepare fullsend CLI cache artifact for review job
-        id: review-job-cli-cache-prepare
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true')
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" ]]; then
-            echo "ready=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          mkdir -p "${RUNNER_TEMP}/fullsend-cache"
-          cp "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" "${RUNNER_TEMP}/fullsend-cache/fullsend"
-          "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1
-          echo "ready=true" >> "${GITHUB_OUTPUT}"
-
-      - name: Save fullsend CLI cache for review job
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true') && steps.review-job-cli-cache-prepare.outcome == 'success' && steps.review-job-cli-cache-prepare.outputs.ready == 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-
-      - name: Prepare workspace
-        id: workspace
-        uses: ./.defaults/.github/actions/prepare-workspace
-        with:
-          source_repo: ${{ github.repository }}
-
-      - name: Mint review token
-        id: app-token
-        uses: ./.defaults/.github/actions/mint-token
-        with:
-          role: review
-          repos: ${{ steps.workspace.outputs.repo_name }}
-          mint_url: ${{ inputs.mint_url }}
-
-      - name: Checkout target repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository }}
-          token: ${{ steps.app-token.outputs.token }}
-          path: target-repo
-          fetch-depth: 1
-          persist-credentials: false
-          # With no ref, checkout uses github.ref: the default branch on
-          # pull_request_target, the PR merge commit on pull_request. Keep the
-          # default branch on pull_request (#9221).
-          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || '' }}
-
-      - name: Pre-fetch prior review context
-        id: prior-review
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          SOURCE_REPO: ${{ github.repository }}
-          PR_NUM: >-
-            ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number
-             || fromJSON(needs.route.outputs.event_payload).issue.number }}
-          ORG_NAME: ${{ github.repository_owner }}
-          FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          REVIEW_APP_CLIENT_ID: ${{ vars.FULLSEND_REVIEW_CLIENT_ID }}
-          FULLSEND_DIR: .fullsend
-        run: bash "${FULLSEND_DIR:+$FULLSEND_DIR/}scripts/pre-fetch-prior-review.sh"
-
-      # A previous unchanged-diff run leaves a PR-visible status note. Once
-      # this full review is actually dispatched, that note must not continue
-      # to look like the current verdict. Keep the marker for provenance, but
-      # replace the stale message with an explicit superseded notice.
-      - name: Supersede prior review skip note
-        if: steps.app-token.outcome == 'success'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          SOURCE_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number || fromJSON(needs.route.outputs.event_payload).issue.number }}
-          FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          REVIEW_APP_CLIENT_ID: ${{ vars.FULLSEND_REVIEW_CLIENT_ID }}
-          REVIEW_HEAD_SHA: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" ]]; then
-            echo "::warning::Review deduplication CLI unavailable; skipping supersede"
-            exit 0
-          fi
-          "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" review-dedup \
-            --repo "${SOURCE_REPO}" \
-            --pr "${PR_NUMBER}" \
-            --app-set "${FULLSEND_APP_SET}" \
-            --app-client-id "${REVIEW_APP_CLIENT_ID}" \
-            --head-sha "${REVIEW_HEAD_SHA}" \
-            --supersede
-
-      - name: Setup agent environment
+        if: matrix.stage == 'review'
         env:
           AGENT_PREFIX: REVIEW_
           REVIEW_TARGET_REPO_DIR: target-repo
@@ -2267,7 +2067,8 @@ jobs:
         run: bash .github/scripts/setup-agent-env.sh
 
       - name: Run review agent
-        id: run-agent
+        if: matrix.stage == 'review'
+        id: run-review
         uses: ./.defaults/
         env:
           GITHUB_ISSUE_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
@@ -2319,7 +2120,7 @@ jobs:
           pr-head-sha: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
 
       - name: Report review launch failure
-        if: ${{ failure() && !cancelled() && steps.run-agent.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github' }}
+        if: ${{ matrix.stage == 'review' && (failure() && !cancelled() && steps.run-review.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github') }}
         env:
           GH_TOKEN: ${{ github.token }}
           MINT_OUTCOME: ${{ steps.app-token.outcome }}
@@ -2349,13 +2150,203 @@ jobs:
           export FULLSEND_FAILURE_CATEGORY
           bash "${script}"
 
-  fix:
-    name: Fix
+      - name: Setup agent environment
+        if: matrix.stage == 'retro'
+        env:
+          AGENT_PREFIX: RETRO_
+          RETRO_TARGET_REPO_DIR: target-repo
+          RETRO_ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          RETRO_CLOUD_ML_REGION: ${{ inputs.gcp_region }}
+          # Per-run runtime/model/effort overrides from repository variables
+          # (FULLSEND_MODEL, RETRO_FULLSEND_MODEL, ...); see docs/runtimes.md.
+          FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
+        run: bash .github/scripts/setup-agent-env.sh
+
+      - name: Run retro agent
+        if: matrix.stage == 'retro'
+        id: run-retro
+        uses: ./.defaults/
+        env:
+          ORIGINATING_URL: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.html_url || fromJSON(needs.route.outputs.event_payload).issue.html_url }}
+          RETRO_COMMENT: ${{ fromJSON(needs.route.outputs.event_payload).comment.body || '' }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          MINT_REPOS: ${{ steps.workspace.outputs.repo_name }}
+          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}
+          OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}
+          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+          OTEL_EXPORTER_OTLP_CERTIFICATE: ${{ vars.OTEL_EXPORTER_OTLP_CERTIFICATE }}
+          OTEL_RESOURCE_ATTRIBUTES: ${{ vars.OTEL_RESOURCE_ATTRIBUTES }}
+          OTEL_SDK_DISABLED: ${{ vars.OTEL_SDK_DISABLED }}
+          OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: ${{ vars.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT }}
+          # OpenAI Workload Identity Federation for the pi runtime (ADR 0092):
+          # non-secret identifiers the runner exchanges the job's OIDC token
+          # against. Unset = the openai provider is not usable in this repo.
+          FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
+          FULLSEND_OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.FULLSEND_OPENAI_IDENTITY_PROVIDER_ID }}
+          FULLSEND_OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.FULLSEND_OPENAI_SERVICE_ACCOUNT_ID }}
+          # Opt-in static key, used only when the three variables above are unset (ADR 0092).
+          OPENAI_API_KEY: ${{ secrets.FULLSEND_OPENAI_API_KEY }}
+          # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
+          # read by the runner under its own name; unused in the oidc mode.
+          FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
+        with:
+          agent: retro
+          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
+          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
+          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
+          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
+          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
+          fullsend-dir: .fullsend
+          version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-repo: ${{ github.repository }}
+          status-number: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number || fromJSON(needs.route.outputs.event_payload).issue.number }}
+          source-system: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github' }}
+          status-comment-id: ${{ fromJSON(needs.route.outputs.event_payload).comment.id }}
+          failure-trusted-bots: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          mint-url: ${{ inputs.mint_url }}
+          pr-head-sha: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
+
+      - name: Report retro launch failure
+        if: ${{ matrix.stage == 'retro' && (failure() && !cancelled() && steps.run-retro.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINT_OUTCOME: ${{ steps.app-token.outcome }}
+          FULLSEND_FAILURE_TRUSTED_BOTS: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          REPOSITORY: ${{ github.repository }}
+          NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number || fromJSON(needs.route.outputs.event_payload).issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          script=".defaults/.github/scripts/report-agent-startup-failure.sh"
+          [[ -f "${script}" ]] || script=".fullsend/.defaults/.github/scripts/report-agent-startup-failure.sh"
+          if [[ ! -f "${script}" ]]; then
+            script="${RUNNER_TEMP}/fullsend-agent-startup-failure.sh"
+            if encoded="$(gh api "repos/${{ job.workflow_repository }}/contents/.github/scripts/report-agent-startup-failure.sh?ref=${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}" --jq .content)"; then
+              printf '%s' "${encoded}" | base64 --decode > "${script}"
+              chmod +x "${script}"
+            else
+              echo "::warning::Startup failure reporter is unavailable"
+              exit 0
+            fi
+          fi
+          export FULLSEND_FAILURE_REPOSITORY="${REPOSITORY}"
+          export FULLSEND_FAILURE_NUMBER="${NUMBER}"
+          export FULLSEND_FAILURE_AGENT="retro"
+          export FULLSEND_FAILURE_RUN_URL="${RUN_URL}"
+          FULLSEND_FAILURE_CATEGORY="$([[ "${MINT_OUTCOME}" == "failure" ]] && echo 'token mint' || echo 'workflow setup')"
+          export FULLSEND_FAILURE_CATEGORY
+          bash "${script}"
+
+      - name: Setup agent environment
+        if: matrix.stage == 'prioritize'
+        env:
+          AGENT_PREFIX: PRIORITIZE_
+          PRIORITIZE_ORG: ${{ github.repository_owner }}
+          PRIORITIZE_PROJECT_NUMBER: ${{ inputs.project_number }}
+          PRIORITIZE_ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          PRIORITIZE_CLOUD_ML_REGION: ${{ inputs.gcp_region }}
+          # Per-run runtime/model/effort overrides from repository variables
+          # (FULLSEND_MODEL, PRIORITIZE_FULLSEND_MODEL, ...); see docs/runtimes.md.
+          FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
+        run: bash .github/scripts/setup-agent-env.sh
+
+      - name: Create empty target-repo directory
+        if: matrix.stage == 'prioritize'
+        run: mkdir -p target-repo
+
+      - name: Run prioritize agent
+        if: matrix.stage == 'prioritize'
+        id: run-prioritize
+        uses: ./.defaults/
+        env:
+          GITHUB_ISSUE_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
+          FULLSEND_WORK_ITEM_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}
+          OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}
+          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+          OTEL_EXPORTER_OTLP_CERTIFICATE: ${{ vars.OTEL_EXPORTER_OTLP_CERTIFICATE }}
+          OTEL_RESOURCE_ATTRIBUTES: ${{ vars.OTEL_RESOURCE_ATTRIBUTES }}
+          OTEL_SDK_DISABLED: ${{ vars.OTEL_SDK_DISABLED }}
+          OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: ${{ vars.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT }}
+          # OpenAI Workload Identity Federation for the pi runtime (ADR 0092):
+          # non-secret identifiers the runner exchanges the job's OIDC token
+          # against. Unset = the openai provider is not usable in this repo.
+          FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
+          FULLSEND_OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.FULLSEND_OPENAI_IDENTITY_PROVIDER_ID }}
+          FULLSEND_OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.FULLSEND_OPENAI_SERVICE_ACCOUNT_ID }}
+          # Opt-in static key, used only when the three variables above are unset (ADR 0092).
+          OPENAI_API_KEY: ${{ secrets.FULLSEND_OPENAI_API_KEY }}
+          # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
+          # read by the runner under its own name; unused in the oidc mode.
+          FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
+        with:
+          agent: prioritize
+          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
+          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
+          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
+          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
+          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
+          fullsend-dir: .fullsend
+          version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-repo: ${{ github.repository }}
+          status-number: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
+          source-system: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github' }}
+          failure-trusted-bots: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          mint-url: ${{ inputs.mint_url }}
+
+      - name: Report prioritize launch failure
+        if: ${{ matrix.stage == 'prioritize' && (failure() && !cancelled() && steps.run-prioritize.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULLSEND_FAILURE_TRUSTED_BOTS: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          REPOSITORY: ${{ github.repository }}
+          NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number || fromJSON(needs.route.outputs.event_payload).pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          script=".defaults/.github/scripts/report-agent-startup-failure.sh"
+          [[ -f "${script}" ]] || script=".fullsend/.defaults/.github/scripts/report-agent-startup-failure.sh"
+          if [[ ! -f "${script}" ]]; then
+            script="${RUNNER_TEMP}/fullsend-agent-startup-failure.sh"
+            if encoded="$(gh api "repos/${{ job.workflow_repository }}/contents/.github/scripts/report-agent-startup-failure.sh?ref=${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}" --jq .content)"; then
+              printf '%s' "${encoded}" | base64 --decode > "${script}"
+              chmod +x "${script}"
+            else
+              echo "::warning::Startup failure reporter is unavailable"
+              exit 0
+            fi
+          fi
+          export FULLSEND_FAILURE_REPOSITORY="${REPOSITORY}"
+          export FULLSEND_FAILURE_NUMBER="${NUMBER}"
+          export FULLSEND_FAILURE_AGENT="prioritize"
+          export FULLSEND_FAILURE_RUN_URL="${RUN_URL}"
+          export FULLSEND_FAILURE_CATEGORY="workflow setup"
+          bash "${script}"
+
+  coder:
+    name: Coder (${{ matrix.stage }})
     needs: route
-    if: needs.route.outputs.stage == 'fix'
+    if: needs.route.outputs.stage == 'code' || needs.route.outputs.stage == 'fix'
+    strategy:
+      # One expression for the whole matrix, like harness-run: a matrix whose
+      # values hold expressions can be expanded before route has run, while
+      # a whole-matrix expression is expanded once this job's needs finish.
+      matrix: ${{ fromJSON(format('{{"stage":[{0}]}}', toJSON(needs.route.outputs.stage))) }}
     runs-on: ${{ inputs.runner_image }}
     concurrency:
-      group: fullsend-fix-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      # Same group values as the former per-stage jobs: one cancel-in-progress
+      # group per stage and work item (fullsend-{stage}-…), so a review
+      # dispatch never cancels triage, code, fix, etc.
+      group: fullsend-${{ matrix.stage }}-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}
       cancel-in-progress: true
     permissions:
       actions: write
@@ -2401,6 +2392,20 @@ jobs:
           repos: ${{ steps.workspace.outputs.repo_name }}
           mint_url: ${{ inputs.mint_url }}
 
+      - name: Checkout target repository
+        if: matrix.stage == 'code'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+          # With no ref, checkout uses github.ref: the default branch on
+          # pull_request_target, the PR merge commit on pull_request. Keep the
+          # default branch on pull_request (#9221).
+          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || '' }}
+
       - name: Resolve bot identity
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -2417,6 +2422,7 @@ jobs:
           git config --global user.name "${BOT_LOGIN}"
 
       - name: Block fork PRs
+        if: matrix.stage == 'fix'
         id: fork_guard
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -2451,6 +2457,7 @@ jobs:
           fi
 
       - name: Extract PR number and context
+        if: matrix.stage == 'fix'
         id: context
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -2520,6 +2527,7 @@ jobs:
           echo "iteration=${ITERATION}" >> "${GITHUB_OUTPUT}"
 
       - name: Check fix eligibility
+        if: matrix.stage == 'fix'
         id: eligibility
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -2530,6 +2538,7 @@ jobs:
         run: bash .defaults/.github/scripts/check-fix-eligibility.sh
 
       - name: Checkout target repository at PR HEAD
+        if: matrix.stage == 'fix'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
@@ -2540,6 +2549,7 @@ jobs:
           ref: ${{ steps.context.outputs.head_ref }}
 
       - name: Record pre-agent HEAD
+        if: matrix.stage == 'fix'
         id: pre-agent
         working-directory: target-repo
         run: |
@@ -2548,6 +2558,7 @@ jobs:
           echo "head=${SHA}" >> "${GITHUB_OUTPUT}"
 
       - name: Pre-fetch review body
+        if: matrix.stage == 'fix'
         id: review-body
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -2559,6 +2570,105 @@ jobs:
         run: bash .defaults/.github/scripts/pre-fetch-review-body.sh
 
       - name: Setup agent environment
+        if: matrix.stage == 'code'
+        env:
+          AGENT_PREFIX: CODE_
+          CODE_TARGET_REPO_DIR: target-repo
+          CODE_ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          CODE_CLOUD_ML_REGION: ${{ inputs.gcp_region }}
+          CODE_ISSUE_NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
+          # Per-run runtime/model/effort overrides from repository variables
+          # (FULLSEND_MODEL, CODE_FULLSEND_MODEL, ...); see docs/runtimes.md.
+          FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
+        run: bash .github/scripts/setup-agent-env.sh
+
+      - name: Run code agent
+        if: matrix.stage == 'code'
+        id: run-code
+        uses: ./.defaults/
+        env:
+          GITHUB_ISSUE_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
+          FULLSEND_WORK_ITEM_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
+          FULLSEND_WORK_ITEM_KEY: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
+          ISSUE_NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
+          COMMENT_BODY: ${{ fromJSON(needs.route.outputs.event_payload).comment.body }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          CODE_ALLOWED_TARGET_BRANCHES: ''
+          TARGET_BRANCH: main
+          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}
+          OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}
+          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+          OTEL_EXPORTER_OTLP_CERTIFICATE: ${{ vars.OTEL_EXPORTER_OTLP_CERTIFICATE }}
+          OTEL_RESOURCE_ATTRIBUTES: ${{ vars.OTEL_RESOURCE_ATTRIBUTES }}
+          OTEL_SDK_DISABLED: ${{ vars.OTEL_SDK_DISABLED }}
+          OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: ${{ vars.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT }}
+          # OpenAI Workload Identity Federation for the pi runtime (ADR 0092):
+          # non-secret identifiers the runner exchanges the job's OIDC token
+          # against. Unset = the openai provider is not usable in this repo.
+          FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
+          FULLSEND_OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.FULLSEND_OPENAI_IDENTITY_PROVIDER_ID }}
+          FULLSEND_OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.FULLSEND_OPENAI_SERVICE_ACCOUNT_ID }}
+          # Opt-in static key, used only when the three variables above are unset (ADR 0092).
+          OPENAI_API_KEY: ${{ secrets.FULLSEND_OPENAI_API_KEY }}
+          # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
+          # read by the runner under its own name; unused in the oidc mode.
+          FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
+        with:
+          agent: code
+          role: coder
+          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
+          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
+          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
+          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
+          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
+          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
+          fullsend-dir: .fullsend
+          version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-repo: ${{ github.repository }}
+          status-number: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
+          source-system: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github' }}
+          status-comment-id: ${{ fromJSON(needs.route.outputs.event_payload).comment.id }}
+          failure-trusted-bots: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          mint-url: ${{ inputs.mint_url }}
+          pr-head-sha: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
+
+      - name: Report code launch failure
+        if: ${{ matrix.stage == 'code' && (failure() && !cancelled() && steps.run-code.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINT_OUTCOME: ${{ steps.app-token.outcome }}
+          FULLSEND_FAILURE_TRUSTED_BOTS: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          REPOSITORY: ${{ github.repository }}
+          NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          script=".defaults/.github/scripts/report-agent-startup-failure.sh"
+          [[ -f "${script}" ]] || script=".fullsend/.defaults/.github/scripts/report-agent-startup-failure.sh"
+          if [[ ! -f "${script}" ]]; then
+            script="${RUNNER_TEMP}/fullsend-agent-startup-failure.sh"
+            if encoded="$(gh api "repos/${{ job.workflow_repository }}/contents/.github/scripts/report-agent-startup-failure.sh?ref=${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}" --jq .content)"; then
+              printf '%s' "${encoded}" | base64 --decode > "${script}"
+              chmod +x "${script}"
+            else
+              echo "::warning::Startup failure reporter is unavailable"
+              exit 0
+            fi
+          fi
+          export FULLSEND_FAILURE_REPOSITORY="${REPOSITORY}"
+          export FULLSEND_FAILURE_NUMBER="${NUMBER}"
+          export FULLSEND_FAILURE_AGENT="code"
+          export FULLSEND_FAILURE_ROLE="coder"
+          export FULLSEND_FAILURE_RUN_URL="${RUN_URL}"
+          FULLSEND_FAILURE_CATEGORY="$([[ "${MINT_OUTCOME}" == "failure" ]] && echo 'token mint' || echo 'workflow setup')"
+          export FULLSEND_FAILURE_CATEGORY
+          bash "${script}"
+
+      - name: Setup agent environment
+        if: matrix.stage == 'fix'
         env:
           AGENT_PREFIX: FIX_
           FIX_TARGET_REPO_DIR: target-repo
@@ -2575,7 +2685,8 @@ jobs:
         run: bash .github/scripts/setup-agent-env.sh
 
       - name: Run fix agent
-        id: run-agent
+        if: matrix.stage == 'fix'
+        id: run-fix
         uses: ./.defaults/
         env:
           PR_NUMBER: ${{ steps.context.outputs.pr_number }}
@@ -2627,7 +2738,7 @@ jobs:
           pr-head-sha: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
 
       - name: Report fix launch failure
-        if: ${{ failure() && !cancelled() && steps.run-agent.outcome == 'skipped' && steps.fork_guard.outputs.policy_skip != 'true' && steps.eligibility.outputs.policy_skip != 'true' && steps.review-body.outputs.policy_skip != 'true' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github' }}
+        if: ${{ matrix.stage == 'fix' && (failure() && !cancelled() && steps.run-fix.outcome == 'skipped' && steps.fork_guard.outputs.policy_skip != 'true' && steps.eligibility.outputs.policy_skip != 'true' && steps.review-body.outputs.policy_skip != 'true' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github') }}
         env:
           GH_TOKEN: ${{ github.token }}
           MINT_OUTCOME: ${{ steps.app-token.outcome }}
@@ -2656,288 +2767,6 @@ jobs:
           export FULLSEND_FAILURE_RUN_URL="${RUN_URL}"
           FULLSEND_FAILURE_CATEGORY="$([[ "${MINT_OUTCOME}" == "failure" ]] && echo 'token mint' || echo 'workflow setup')"
           export FULLSEND_FAILURE_CATEGORY
-          bash "${script}"
-
-  retro:
-    name: Retro
-    needs: route
-    if: needs.route.outputs.stage == 'retro'
-    runs-on: ${{ inputs.runner_image }}
-    concurrency:
-      group: fullsend-retro-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}
-      cancel-in-progress: true
-    permissions:
-      actions: write
-      contents: read
-      id-token: write
-      issues: write
-
-    steps:
-      - name: Checkout caller repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.sha || github.sha }}
-          persist-credentials: false
-          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-
-      - name: Checkout upstream defaults
-        if: hashFiles('.defaults/action.yml', '.fullsend/.defaults/action.yml') == ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          path: .defaults
-          fetch-depth: 1
-          sparse-checkout: |
-            .github/actions/
-            .github/scripts/
-            internal/scaffold/fullsend-repo/
-            action.yml
-
-      - name: Prepare workspace
-        id: workspace
-        uses: ./.defaults/.github/actions/prepare-workspace
-        with:
-          source_repo: ${{ github.repository }}
-
-      - name: Mint retro token
-        id: app-token
-        uses: ./.defaults/.github/actions/mint-token
-        with:
-          role: retro
-          repos: ${{ steps.workspace.outputs.repo_name }}
-          mint_url: ${{ inputs.mint_url }}
-
-      - name: Checkout target repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository }}
-          token: ${{ steps.app-token.outputs.token }}
-          path: target-repo
-          fetch-depth: 1
-          persist-credentials: false
-          # With no ref, checkout uses github.ref: the default branch on
-          # pull_request_target, the PR merge commit on pull_request. Keep the
-          # default branch on pull_request (#9221).
-          ref: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || '' }}
-
-      - name: Setup agent environment
-        env:
-          AGENT_PREFIX: RETRO_
-          RETRO_TARGET_REPO_DIR: target-repo
-          RETRO_ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          RETRO_CLOUD_ML_REGION: ${{ inputs.gcp_region }}
-          # Per-run runtime/model/effort overrides from repository variables
-          # (FULLSEND_MODEL, RETRO_FULLSEND_MODEL, ...); see docs/runtimes.md.
-          FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
-        run: bash .github/scripts/setup-agent-env.sh
-
-      - name: Run retro agent
-        id: run-agent
-        uses: ./.defaults/
-        env:
-          ORIGINATING_URL: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.html_url || fromJSON(needs.route.outputs.event_payload).issue.html_url }}
-          RETRO_COMMENT: ${{ fromJSON(needs.route.outputs.event_payload).comment.body || '' }}
-          REPO_FULL_NAME: ${{ github.repository }}
-          MINT_REPOS: ${{ steps.workspace.outputs.repo_name }}
-          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
-          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}
-          OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}
-          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
-          OTEL_EXPORTER_OTLP_CERTIFICATE: ${{ vars.OTEL_EXPORTER_OTLP_CERTIFICATE }}
-          OTEL_RESOURCE_ATTRIBUTES: ${{ vars.OTEL_RESOURCE_ATTRIBUTES }}
-          OTEL_SDK_DISABLED: ${{ vars.OTEL_SDK_DISABLED }}
-          OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: ${{ vars.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT }}
-          # OpenAI Workload Identity Federation for the pi runtime (ADR 0092):
-          # non-secret identifiers the runner exchanges the job's OIDC token
-          # against. Unset = the openai provider is not usable in this repo.
-          FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
-          FULLSEND_OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.FULLSEND_OPENAI_IDENTITY_PROVIDER_ID }}
-          FULLSEND_OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.FULLSEND_OPENAI_SERVICE_ACCOUNT_ID }}
-          # Opt-in static key, used only when the three variables above are unset (ADR 0092).
-          OPENAI_API_KEY: ${{ secrets.FULLSEND_OPENAI_API_KEY }}
-          # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
-          # read by the runner under its own name; unused in the oidc mode.
-          FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
-        with:
-          agent: retro
-          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
-          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
-          runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
-          fullsend-dir: .fullsend
-          version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          status-repo: ${{ github.repository }}
-          status-number: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number || fromJSON(needs.route.outputs.event_payload).issue.number }}
-          source-system: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github' }}
-          status-comment-id: ${{ fromJSON(needs.route.outputs.event_payload).comment.id }}
-          failure-trusted-bots: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          mint-url: ${{ inputs.mint_url }}
-          pr-head-sha: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
-
-      - name: Report retro launch failure
-        if: ${{ failure() && !cancelled() && steps.run-agent.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MINT_OUTCOME: ${{ steps.app-token.outcome }}
-          FULLSEND_FAILURE_TRUSTED_BOTS: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          REPOSITORY: ${{ github.repository }}
-          NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).pull_request.number || fromJSON(needs.route.outputs.event_payload).issue.number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          script=".defaults/.github/scripts/report-agent-startup-failure.sh"
-          [[ -f "${script}" ]] || script=".fullsend/.defaults/.github/scripts/report-agent-startup-failure.sh"
-          if [[ ! -f "${script}" ]]; then
-            script="${RUNNER_TEMP}/fullsend-agent-startup-failure.sh"
-            if encoded="$(gh api "repos/${{ job.workflow_repository }}/contents/.github/scripts/report-agent-startup-failure.sh?ref=${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}" --jq .content)"; then
-              printf '%s' "${encoded}" | base64 --decode > "${script}"
-              chmod +x "${script}"
-            else
-              echo "::warning::Startup failure reporter is unavailable"
-              exit 0
-            fi
-          fi
-          export FULLSEND_FAILURE_REPOSITORY="${REPOSITORY}"
-          export FULLSEND_FAILURE_NUMBER="${NUMBER}"
-          export FULLSEND_FAILURE_AGENT="retro"
-          export FULLSEND_FAILURE_RUN_URL="${RUN_URL}"
-          FULLSEND_FAILURE_CATEGORY="$([[ "${MINT_OUTCOME}" == "failure" ]] && echo 'token mint' || echo 'workflow setup')"
-          export FULLSEND_FAILURE_CATEGORY
-          bash "${script}"
-
-  prioritize:
-    name: Prioritize
-    needs: route
-    if: needs.route.outputs.stage == 'prioritize'
-    runs-on: ${{ inputs.runner_image }}
-    concurrency:
-      group: fullsend-prioritize-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
-      cancel-in-progress: true
-    permissions:
-      actions: write
-      contents: read
-      id-token: write
-      issues: write
-
-    steps:
-      - name: Checkout caller repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.sha || github.sha }}
-          persist-credentials: false
-          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-
-      - name: Checkout upstream defaults
-        if: hashFiles('.defaults/action.yml', '.fullsend/.defaults/action.yml') == ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          path: .defaults
-          fetch-depth: 1
-          sparse-checkout: |
-            .github/actions/
-            .github/scripts/
-            internal/scaffold/fullsend-repo/
-            action.yml
-
-      - name: Prepare workspace
-        id: workspace
-        uses: ./.defaults/.github/actions/prepare-workspace
-        with:
-          source_repo: ${{ github.repository }}
-
-      - name: Setup agent environment
-        env:
-          AGENT_PREFIX: PRIORITIZE_
-          PRIORITIZE_ORG: ${{ github.repository_owner }}
-          PRIORITIZE_PROJECT_NUMBER: ${{ inputs.project_number }}
-          PRIORITIZE_ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          PRIORITIZE_CLOUD_ML_REGION: ${{ inputs.gcp_region }}
-          # Per-run runtime/model/effort overrides from repository variables
-          # (FULLSEND_MODEL, PRIORITIZE_FULLSEND_MODEL, ...); see docs/runtimes.md.
-          FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
-        run: bash .github/scripts/setup-agent-env.sh
-
-      - name: Create empty target-repo directory
-        run: mkdir -p target-repo
-
-      - name: Run prioritize agent
-        id: run-agent
-        uses: ./.defaults/
-        env:
-          GITHUB_ISSUE_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
-          FULLSEND_WORK_ITEM_URL: ${{ fromJSON(needs.route.outputs.event_payload).issue.html_url }}
-          REPO_FULL_NAME: ${{ github.repository }}
-          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
-          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}
-          OTEL_EXPORTER_OTLP_TRACES_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_TRACES_HEADERS }}
-          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
-          OTEL_EXPORTER_OTLP_CERTIFICATE: ${{ vars.OTEL_EXPORTER_OTLP_CERTIFICATE }}
-          OTEL_RESOURCE_ATTRIBUTES: ${{ vars.OTEL_RESOURCE_ATTRIBUTES }}
-          OTEL_SDK_DISABLED: ${{ vars.OTEL_SDK_DISABLED }}
-          OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: ${{ vars.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT }}
-          # OpenAI Workload Identity Federation for the pi runtime (ADR 0092):
-          # non-secret identifiers the runner exchanges the job's OIDC token
-          # against. Unset = the openai provider is not usable in this repo.
-          FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
-          FULLSEND_OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.FULLSEND_OPENAI_IDENTITY_PROVIDER_ID }}
-          FULLSEND_OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.FULLSEND_OPENAI_SERVICE_ACCOUNT_ID }}
-          # Opt-in static key, used only when the three variables above are unset (ADR 0092).
-          OPENAI_API_KEY: ${{ secrets.FULLSEND_OPENAI_API_KEY }}
-          # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
-          # read by the runner under its own name; unused in the oidc mode.
-          FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
-        with:
-          agent: prioritize
-          gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
-          gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
-          runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
-          fullsend-dir: .fullsend
-          version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          status-repo: ${{ github.repository }}
-          status-number: ${{ fromJSON(needs.route.outputs.event_payload).issue.number }}
-          source-system: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github' }}
-          failure-trusted-bots: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          mint-url: ${{ inputs.mint_url }}
-
-      - name: Report prioritize launch failure
-        if: ${{ failure() && !cancelled() && steps.run-agent.outcome == 'skipped' && (fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system || 'github') == 'github' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FULLSEND_FAILURE_TRUSTED_BOTS: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          REPOSITORY: ${{ github.repository }}
-          NUMBER: ${{ fromJSON(needs.route.outputs.event_payload).issue.number || fromJSON(needs.route.outputs.event_payload).pull_request.number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          script=".defaults/.github/scripts/report-agent-startup-failure.sh"
-          [[ -f "${script}" ]] || script=".fullsend/.defaults/.github/scripts/report-agent-startup-failure.sh"
-          if [[ ! -f "${script}" ]]; then
-            script="${RUNNER_TEMP}/fullsend-agent-startup-failure.sh"
-            if encoded="$(gh api "repos/${{ job.workflow_repository }}/contents/.github/scripts/report-agent-startup-failure.sh?ref=${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}" --jq .content)"; then
-              printf '%s' "${encoded}" | base64 --decode > "${script}"
-              chmod +x "${script}"
-            else
-              echo "::warning::Startup failure reporter is unavailable"
-              exit 0
-            fi
-          fi
-          export FULLSEND_FAILURE_REPOSITORY="${REPOSITORY}"
-          export FULLSEND_FAILURE_NUMBER="${NUMBER}"
-          export FULLSEND_FAILURE_AGENT="prioritize"
-          export FULLSEND_FAILURE_RUN_URL="${RUN_URL}"
-          export FULLSEND_FAILURE_CATEGORY="workflow setup"
           bash "${script}"
 
   harness-dispatch:
