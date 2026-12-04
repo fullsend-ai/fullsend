@@ -7100,7 +7100,9 @@ func injectClaudeMDPointer(sandboxName, remoteRepositoryDir string, printer *ui.
 
 // doInjectClaudeMDPointer is the testable core of injectClaudeMDPointer.
 func doInjectClaudeMDPointer(sandboxName, remoteRepositoryDir string, printer *ui.Printer, execFn sandboxExecFunc) {
-	writeCmd := fmt.Sprintf("printf '%%s' %q > %s/CLAUDE.md", claudeMDPointerContent, remoteRepositoryDir)
+	// Single-quote the content so the shell passes its bytes through
+	// unchanged; %q would emit the trailing newline as a literal "\n".
+	writeCmd := fmt.Sprintf("printf '%%s' %s > %s/CLAUDE.md", shellQuote(claudeMDPointerContent), remoteRepositoryDir)
 	if _, _, _, err := execFn(sandboxName, writeCmd, 5*time.Second); err != nil {
 		printer.StepWarn("Could not inject CLAUDE.md: " + err.Error())
 		return
