@@ -367,6 +367,24 @@ func TestOpenCodeAdapterVersionMatchesImage(t *testing.T) {
 	data, err := os.ReadFile("../../images/sandbox/Containerfile")
 	require.NoError(t, err)
 	assert.Contains(t, string(data), "ARG OPENCODE_VERSION="+openCodeHookRuntimeVersion+"\n")
+	data, err = os.ReadFile("../../images/sandbox/opencode-sdk/package.json")
+	require.NoError(t, err)
+	var pkg struct {
+		Dependencies map[string]string `json:"dependencies"`
+	}
+	require.NoError(t, json.Unmarshal(data, &pkg))
+	assert.Equal(t, openCodeHookRuntimeVersion, pkg.Dependencies["@opencode-ai/plugin"])
+	data, err = os.ReadFile("../../images/sandbox/opencode-sdk/package-lock.json")
+	require.NoError(t, err)
+	var lock struct {
+		Packages map[string]struct {
+			Version      string            `json:"version"`
+			Dependencies map[string]string `json:"dependencies"`
+		} `json:"packages"`
+	}
+	require.NoError(t, json.Unmarshal(data, &lock))
+	assert.Equal(t, openCodeHookRuntimeVersion, lock.Packages[""].Dependencies["@opencode-ai/plugin"])
+	assert.Equal(t, openCodeHookRuntimeVersion, lock.Packages["node_modules/@opencode-ai/plugin"].Version)
 	assert.NotContains(t, OpenCodeRuntime{}.openCodeOverridePaths(false), shellQuote(OpenCodeRuntime{}.ConfigDir()+"/plugins"), "reset must retain the vetted adapter")
 }
 

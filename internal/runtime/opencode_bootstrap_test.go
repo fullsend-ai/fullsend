@@ -662,6 +662,7 @@ func TestOpenCodeRuntimeRun_IntegrityFailureDiagnostic(t *testing.T) {
 	}{
 		{"prompt", openCodePromptModifiedExit, "opencode prompt " + sandbox.SandboxWorkspace + "/" + openCodePromptFile + " missing or modified; refusing to run"},
 		{"agent", openCodeAgentModifiedExit, "opencode agent file /trusted/agent.md changed after .env was read; refusing to run"},
+		{"activation", openCodeHookActivationMissingExit, "opencode hook plugin did not activate for this iteration; detected an unhooked iteration"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			work := t.TempDir()

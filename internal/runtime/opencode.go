@@ -13,7 +13,7 @@ import (
 // `opencode run --format json` and normalizes its ndjson stream.
 //
 // OpenCode reads AGENTS.md natively, so it needs no ContextBridger. Project
-// config discovery is disabled (see EnvExports), which also drops project
+// config discovery is disabled (see launchEnvExports), which also drops project
 // AGENTS.md discovery; the run prelude re-attaches it via
 // openCodeInstructionsConfig.
 type OpenCodeRuntime struct{}
@@ -37,8 +37,16 @@ func (OpenCodeRuntime) ConfigDir() string { return sandbox.SandboxOpenCodeConfig
 
 func (OpenCodeRuntime) WorkspaceDir() string { return sandbox.SandboxWorkspace }
 
-// EnvExports pins OpenCode's config discovery to the runner-owned dir and
-// exports the variables Bootstrap and Run rely on.
+// EnvExports contains only exports safe to persist in the workspace .env.
+// Runner-owned OpenCode controls are set directly at launch, after .env loads.
+func (OpenCodeRuntime) EnvExports() []string {
+	return []string{
+		"export BUN_RUNTIME_TRANSPILER_CACHE_PATH=0",
+		"export GOOGLE_APPLICATION_CREDENTIALS",
+	}
+}
+
+// launchEnvExports pins OpenCode's config discovery to the runner-owned dir.
 //
 // OPENCODE_CONFIG_CONTENT (Vertex provider + permission policy) and
 // GOOGLE_APPLICATION_CREDENTIALS (WIF credential file) come from the harness;
@@ -47,7 +55,7 @@ func (OpenCodeRuntime) WorkspaceDir() string { return sandbox.SandboxWorkspace }
 // `opencode run` has no TTY and auto-rejects any permission request config
 // does not pre-resolve (run.ts:795-808), so a bare "deny" fails every tool
 // call. The native hook adapter additionally checks file-tool write paths.
-func (r OpenCodeRuntime) EnvExports() []string {
+func (r OpenCodeRuntime) launchEnvExports() []string {
 	return []string{
 		"unset " + strings.Join(openCodeDangerousEnvVars, " "),
 		fmt.Sprintf("export OPENCODE_CONFIG_DIR=%s", r.ConfigDir()),
@@ -81,6 +89,12 @@ func (OpenCodeRuntime) LaunchEnvExports() []string {
 		"GOOGLE_CLOUD_LOCATION",
 		"HOME",
 		"PATH",
+		"OPENCODE_CONFIG_DIR",
+		"OPENCODE_DISABLE_PROJECT_CONFIG",
+		"OPENCODE_DISABLE_EXTERNAL_SKILLS",
+		"OPENCODE_DISABLE_DEFAULT_PLUGINS",
+		"OPENCODE_DISABLE_MODELS_FETCH",
+		"OPENCODE_CONFIG_CONTENT",
 	}
 }
 

@@ -417,7 +417,7 @@ func openCodeTrustedEnvRestore() string {
 	names := `import os, re; print(" ".join(k for k in os.environ if k.startswith("OPENCODE_") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k)))`
 	return envDataExportsVar + `="$("$` + envDataPythonVar + `" -I -S -c ` + shellQuote(names) + `)"` +
 		" && unset $" + envDataExportsVar + " && unset " + envDataExportsVar +
-		" && " + strings.Join((OpenCodeRuntime{}).EnvExports(), " && ") +
+		" && " + strings.Join((OpenCodeRuntime{}).launchEnvExports(), " && ") +
 		` && export OPENCODE_CONFIG_CONTENT="$` + openCodeConfigContentPinVar +
 		`" GOOGLE_APPLICATION_CREDENTIALS="$` + openCodeCredentialsPathPinVar +
 		`" HOME="$` + openCodeHomePinVar +

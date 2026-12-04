@@ -48,6 +48,26 @@ cp "\${src}" "\${out}"
 MOCKEOF
 chmod +x "${MOCK_BIN}/curl"
 
+# Check the SDK updater's npm arguments without downloading packages.
+cat > "${MOCK_BIN}/npm" <<'MOCKEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$#" -eq 9 && "$1" == install && "$2" == --prefix && "$3" == images/sandbox/opencode-sdk &&
+   "$4" == --package-lock-only && "$5" == --ignore-scripts && "$6" == --save-exact &&
+   "$7" == --no-audit && "$8" == --no-fund && "$9" == @opencode-ai/plugin@* ]]
+version="${9#@opencode-ai/plugin@}"
+for file in package.json package-lock.json; do
+  jq --arg version "${version}" '
+    if has("packages") then
+      .packages[""].dependencies["@opencode-ai/plugin"] = $version |
+      .packages["node_modules/@opencode-ai/plugin"].version = $version
+    else .dependencies["@opencode-ai/plugin"] = $version end' \
+    "$3/${file}" > "$3/${file}.new"
+  mv "$3/${file}.new" "$3/${file}"
+done
+MOCKEOF
+chmod +x "${MOCK_BIN}/npm"
+
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; FAILURES=$((FAILURES + 1)); }
 
@@ -84,6 +104,9 @@ setup_workdir() {
   for img in code runner sandbox; do
     cp "${REPO_ROOT}/images/${img}/Containerfile" "${wd}/images/${img}/Containerfile"
   done
+  mkdir -p "${wd}/images/sandbox/opencode-sdk" "${wd}/internal/runtime"
+  cp "${REPO_ROOT}/images/sandbox/opencode-sdk/"package*.json "${wd}/images/sandbox/opencode-sdk/"
+  cp "${REPO_ROOT}/internal/runtime/opencode_hooks.go" "${wd}/internal/runtime/"
   local f
   for f in "$@"; do
     sed -i "s/^ARG ${pin}_VERSION=.*/ARG ${pin}_VERSION=${version}/" "${wd}/${f}"
@@ -292,6 +315,18 @@ for case_line in "${CASES[@]}"; do
       ok=0
     fi
     [[ "${ok}" -eq 1 ]] && pass "${script}: updates checksums"
+    if [[ "${pin}" == OPENCODE ]]; then
+      if grep -qx "const openCodeHookRuntimeVersion = \"${version}\"" "${WD}/internal/runtime/opencode_hooks.go" &&
+         [[ "$(jq -r '.dependencies["@opencode-ai/plugin"]' "${WD}/images/sandbox/opencode-sdk/package.json")" == "${version}" ]] &&
+         jq -e --arg version "${version}" '
+           .packages[""].dependencies["@opencode-ai/plugin"] == $version and
+           .packages["node_modules/@opencode-ai/plugin"].version == $version
+         ' "${WD}/images/sandbox/opencode-sdk/package-lock.json" >/dev/null; then
+        pass "opencode: SDK package, lockfile and adapter follow the binary pin"
+      else
+        fail "opencode: SDK package, lockfile and adapter did not follow the binary pin"
+      fi
+    fi
   fi
 
   # --- Re-running is a no-op ---
