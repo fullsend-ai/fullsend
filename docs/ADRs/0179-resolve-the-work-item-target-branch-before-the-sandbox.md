@@ -16,11 +16,11 @@ topics:
 
 Date: 2026-12-04
 
-Supersedes [ADR 0053](0053-agent-driven-branch-targeting.md)
-
 ## Status
 
 Accepted
+
+Supersedes [ADR 0053](0053-agent-driven-branch-targeting.md)
 
 ## Context
 
@@ -121,8 +121,8 @@ it.
 
 3. **The run starts on that branch or does not start.** fullsend checks the
    resolved branch against the list and checks it out on the runner. A
-   branch outside the list, a branch that does not exist, or more than
-   one `target-branch/` label stops the run before the sandbox and posts a
+   branch outside the list, a branch that does not exist, or, when no
+   flag is given, more than one `target-branch/` label stops the run before the sandbox and posts a
    comment on the work item that says what to change. fullsend never
    replaces a named branch with the default branch.
 
