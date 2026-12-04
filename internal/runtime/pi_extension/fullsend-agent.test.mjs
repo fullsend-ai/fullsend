@@ -68,7 +68,7 @@ process.stdin.on("data", (c) => { stdin += c; });
 process.stdin.on("end", () => run(stdin.trim()));
 process.stdin.resume();
 function run(prompt) {
-const usage = { input: 100, output: 20, cacheRead: 30, cacheWrite: 5, cost: { total: 0.25 } };
+const usage = { input: 100, output: 20, cacheRead: 30, cacheWrite: 5, reasoning: 7, cost: { total: 0.25 } };
 const line = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 line({ type: "session", version: 3, id: "child" });
 line({ type: "agent_start" });
@@ -529,7 +529,7 @@ test("run: success returns the child's final text, trimmed, and records usage", 
   assert.equal(usage[0].description, "unit child");
   assert.equal(usage[0].stopReason, "stop");
   assert.equal(usage[0].isError, false);
-  assert.deepEqual(usage[0].usage, { input: 200, output: 40, cacheRead: 60, cacheWrite: 10, cost: 0.5 }, "usage sums every assistant message");
+  assert.deepEqual(usage[0].usage, { input: 200, output: 40, cacheRead: 60, cacheWrite: 10, reasoning: 14, cost: 0.5 }, "usage sums every assistant message");
   assert.ok(typeof usage[0].durationMs === "number" && usage[0].durationMs >= 0);
   assert.match(usage[0].startedAt, /^\d{4}-\d{2}-\d{2}T/);
 
@@ -2118,7 +2118,7 @@ test("run: a child pinned to a fallback-chain id dispatches on its Vertex spec",
 });
 
 test("consumeLine: tool executions, tool results and tool-call or thinking blocks count as activity", () => {
-  const fresh = () => ({ text: "", stopReason: "", errorMessage: "", ended: false, assistantLost: false, activity: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } });
+  const fresh = () => ({ text: "", stopReason: "", errorMessage: "", ended: false, assistantLost: false, activity: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: 0 } });
   for (const evt of [
     { type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: {} },
     { type: "tool_execution_end", toolCallId: "c1", toolName: "bash", result: {}, isError: false },
@@ -2134,6 +2134,16 @@ test("consumeLine: tool executions, tool results and tool-call or thinking block
   for (const evt of notServedStream()) consumeLine(s, JSON.stringify(evt));
   assert.equal(s.activity, false, "a not-served error is no activity");
   assert.equal(s.ended, true);
+});
+
+test("consumeLine: reasoning is summed across assistant messages, an absent count is 0, and output is not touched", () => {
+  const s = { text: "", stopReason: "", errorMessage: "", ended: false, assistantLost: false, activity: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: 0 } };
+  const msg = (usage) => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], usage } });
+  consumeLine(s, msg({ output: 10, reasoning: 4 }));
+  consumeLine(s, msg({ output: 5 }));
+  consumeLine(s, msg({ output: 3, reasoning: 2 }));
+  assert.equal(s.usage.reasoning, 6);
+  assert.equal(s.usage.output, 18, "reasoning is inside output already and is not added to it");
 });
 
 test("run: no fallback once the child showed tool activity", async () => {
