@@ -929,3 +929,19 @@ func TestJiraClient_AddIssueLabel(t *testing.T) {
 		t.Fatal("expected missing issue error")
 	}
 }
+
+func TestJiraClient_RemoveIssueLabel(t *testing.T) {
+	fake := &FakeJiraClient{Issues: map[string]*jira.Issue{"PROJ-7": {Fields: jira.IssueFields{Labels: []string{"existing", "ready-to-code"}}}}}
+	client := newTestJiraClient(t, fake, "https://example.atlassian.net")
+	for range 2 {
+		if err := client.RemoveIssueLabel(context.Background(), "PROJ", 7, "ready-to-code"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if labels := fake.Issues["PROJ-7"].Fields.Labels; len(labels) != 1 || labels[0] != "existing" {
+		t.Fatalf("labels = %v", labels)
+	}
+	if err := client.RemoveIssueLabel(context.Background(), "PROJ", 999, "ready-to-code"); err == nil {
+		t.Fatal("expected missing issue error")
+	}
+}
