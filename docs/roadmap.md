@@ -107,10 +107,10 @@ The work below is what this edition focuses on.
 
 ### Community
 
-Gain additional contributors through the [maintainer process](https://github.com/fullsend-ai/fullsend/blob/main/MAINTAINERS.md).
+Gain additional contributors through the [contributor ladder](https://github.com/fullsend-ai/fullsend/blob/main/LADDER.md).
 Do not promise specific number of new maintainers. Keep contributor pull
 requests moving. Progress is tracked through PR review velocity and the
-maintainer process rather than dedicated issues.
+contributor ladder rather than dedicated issues.
 
 ### Platform
 
