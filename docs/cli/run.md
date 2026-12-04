@@ -82,16 +82,19 @@ nested-checkout target with a normal `.git` checkout or a plain directory.
 Reftable ref storage requires Git 2.53 or newer on the host running Fullsend.
 Fullsend rejects a downloaded `.git/packed-refs` larger than 32 MiB and a
 downloaded `.git/shallow` larger than 4 MiB.
+
 A shallow clone records its shallow boundary — the oldest commits kept in the
-clone, called cutoffs — in `.git/shallow`. You can run `git fetch --deepen`
-inside the sandbox along the checked-out history (in the root repo or a
-submodule): Fullsend accepts the change when it only moves cutoffs to older
-commits the host could not already see, and every exposed commit passes hash
-verification. A shallow fetch of another branch or tag (such as
+clone, called cutoffs — in `.git/shallow`. You can deepen the checked-out
+history inside the sandbox (in the root repo or a submodule) by running
+`git fetch --deepen=<n> origin <branch>`. Name the branch rather than running a
+bare `git fetch --deepen`: a bare fetch can pull other branches shallowly and
+make the run fail. Fullsend accepts the change when it only moves cutoffs to
+older commits the host could not already see and every exposed commit passes
+hash verification. A shallow fetch of another branch or tag (such as
 `git fetch origin <other> --depth=1`), or any other new cutoff that fails
-these checks, makes the run fail. To avoid the shallow boundary check altogether,
-set `GIT_DEPTH: "0"` on your GitLab job so the runner fetches full history
-before upload.
+these checks, makes the run fail. To avoid the shallow boundary check
+altogether, fetch full history before upload: set `GIT_DEPTH: "0"` on your
+GitLab job, or set `fetch-depth: 0` on `actions/checkout` in GitHub Actions.
 See [SafeDownload](../guides/dev/cli-internals.md#security-sanitizedownload).
 
 ## Plan block

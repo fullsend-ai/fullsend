@@ -1377,7 +1377,7 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ║ │   SafeDownload repo: sanitized, host settings restored    │ ║
                  ║ │   hooks, symlinks and ancestry overrides removed          │ ║
                  ║ │   downloaded Git config rebuilt from declared format      │ ║
-                 ║ │   shallow state restored from pre-upload snapshot         │ ║
+                 ║ │   shallow state restored, or verified deepen kept         │ ║
                  ║ │ Post-agent secret scan (redact from extracted output).    │ ║
                  ║ │                                                           │ ║
                  ║ │ Post-script (scripts/post-code.sh, with PUSH_TOKEN):      │ ║

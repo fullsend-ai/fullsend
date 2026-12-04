@@ -889,28 +889,34 @@ allowed.
 
 A sandbox `git fetch --deepen` that only moves the boundary to older commits
 the host could not already see is accepted. Fullsend rejects any new cutoff
-that was already visible before upload (or when the pre-upload visible commit
-set exceeded its cap), so a deepen cannot narrow history on a branch or merge
-the host already had. Fullsend then walks parents breadth-first from every
-trusted cutoff the sandbox removed until the queue is empty, treating returned
-cutoffs as leaves without expanding their parents. It reads commits with
-`git cat-file --batch` and re-hashes every exposed commit in Go against the
-trusted object format (SHA-1 or SHA-256), because Git's ancestry commands do
-not re-hash objects and a planted loose object could forge a parent. Every
-exposed commit must be present and hash to its object ID, and every new cutoff
-must be reached by that walk. On success the host writes the sorted,
-de-duplicated cutoffs so host post-steps see the deepened boundary.
+that was already visible before upload, so a deepen cannot narrow history on a
+branch or merge the host already had. If capturing the pre-upload visible
+commit set fails (for example on a dangling ref or timeout) or exceeds its cap,
+the run itself does not fail when the boundary stays unchanged, but any new
+cutoff returned by the sandbox is rejected. Fullsend walks parents
+breadth-first from every trusted cutoff the sandbox removed until the queue is
+empty, treating returned cutoffs as leaves without expanding their parents. It
+reads commits with `git cat-file --batch` and re-hashes every exposed commit
+in Go against the trusted object format (SHA-1 or SHA-256), because Git's
+ancestry commands do not re-hash objects and a planted loose object could
+forge a parent. Every exposed commit must be present and hash to its object
+ID, and every new cutoff must be reached by that walk. Verification is bounded
+to 65,536 entries in a returned shallow file, 200,000 commits walked, 200,000
+visible commits captured, 1 MiB per commit object, and 60 s per git dir. On
+success the host writes the sorted, de-duplicated cutoffs so host post-steps
+see the deepened boundary.
 
 Any other new boundary is rejected as a content failure before publication,
 because agent-chosen cutoffs cannot be trusted. This includes a shallow fetch
 of an unrelated branch, a new cutoff that was already visible before upload, a
 cutoff added when the trusted snapshot has no shallow marker or its visible
-commit set exceeded the cap, a missing, truncated, or forged commit, a
-malformed entry, and a walk that exceeds its commit-count or commit-size cap.
-A walk timeout is not a content rejection; it fails the download as a
-retryable error. The simple alternative is to prepare history before upload,
-for example by setting `GIT_DEPTH: "0"` on the GitLab job. Restoration does
-not undo history rewrites or recover missing objects.
+commit set failed capture or exceeded the cap, a missing, truncated, or forged
+commit, a malformed entry, and a walk that exceeds its entry-count,
+commit-count, or commit-size cap. A walk timeout is not a content rejection;
+it fails the download as a retryable error. The simple alternative is to
+prepare history before upload, for example by setting `GIT_DEPTH: "0"` on a
+GitLab job or `fetch-depth: 0` on `actions/checkout` in GitHub Actions.
+Restoration does not undo history rewrites or recover missing objects.
 
 A store the snapshot does not name fails the download when it returns a
 non-empty shallow boundary — a submodule cannot be shallow-initialized inside

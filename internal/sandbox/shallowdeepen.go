@@ -203,9 +203,9 @@ func captureTrustedVisibleCommits(cwd, gitDir string) (map[string]struct{}, bool
 	return visible, false, nil
 }
 
-// commitParents parses the parent IDs of a commit body the way Git does: a
-// tree header line, then contiguous parent header lines. A parent header
-// anywhere else in the header block fails closed instead of being ignored.
+// commitParents parses the parent IDs of a commit body: a tree header line,
+// then contiguous parent header lines. It is stricter than Git: a parent
+// header after other headers fails closed instead of being ignored.
 func commitParents(oid string, body []byte, hexLen int) ([]string, error) {
 	header, _, _ := bytes.Cut(body, []byte("\n\n"))
 	lines := strings.Split(string(header), "\n")
@@ -271,6 +271,7 @@ func startCommitReader(cwd, gitDir string) (*commitReader, error) {
 	}
 	stdout, err := r.cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		cancel()
 		return nil, fmt.Errorf("git cat-file: %w", err)
 	}
@@ -314,16 +315,22 @@ func (r *commitReader) failure(err error) error {
 }
 
 // readCommit returns the body of commit oid. A missing object, another object
-// type, an oversized object, or a truncated/unterminated body after cat-file
-// has announced a commit is a content failure. Timeouts, process start
-// failures, and pipe write failures stay untagged.
+// type, an oversized object, a stream failure before the header when the
+// deadline has not passed, or a truncated/unterminated body after cat-file has
+// announced a commit is a content failure. Timeouts, process start failures,
+// pipe write failures, and unexpected protocol responses stay untagged.
 func (r *commitReader) readCommit(oid string) ([]byte, error) {
 	if _, err := io.WriteString(r.stdin, oid+"\n"); err != nil {
 		return nil, r.failure(err)
 	}
 	line, err := r.stdout.ReadSlice('\n')
 	if err != nil {
-		return nil, r.failure(err)
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			r.close()
+			return nil, fmt.Errorf("git cat-file: %w", ctxErr)
+		}
+		r.close()
+		return nil, shallowContentErrorf("commit %s header is truncated or corrupt: %v", oid, err)
 	}
 	fields := strings.Fields(string(line))
 	if len(fields) == 2 && fields[0] == oid && fields[1] == "missing" {
@@ -379,6 +386,9 @@ func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedState shallowS
 		if trustedState.VisibleCapped {
 			return nil, shallowContentErrorf("trusted repository has more than %d visible commits, so new cutoffs cannot be verified", maxShallowVisibleCommits)
 		}
+		if trustedState.VisibleErr != "" {
+			return nil, shallowContentErrorf("trusted visible commits could not be captured: %s", trustedState.VisibleErr)
+		}
 		return nil, shallowContentErrorf("trusted visible commits were not captured, so new cutoffs cannot be verified")
 	}
 	trusted := make(map[string]bool)
@@ -425,7 +435,7 @@ func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedState shallowS
 		}
 	}
 	if len(pending) > 0 {
-		return nil, shallowContentErrorf("%d returned cutoff(s) are not ancestors of a trusted cutoff", len(pending))
+		return nil, shallowContentErrorf("%d returned cutoff(s) are not ancestors of a trusted cutoff; deepen only the checked-out branch (e.g. git fetch --deepen=<n> origin <branch>) or prepare full history before upload", len(pending))
 	}
 
 	sorted := make([]string, 0, len(returnedSet))

@@ -801,11 +801,22 @@ func restoreTrustedConfig(localDir string, snapshot RepositorySnapshot) error {
 // exists, its exact bytes, and (when it names cutoffs) the commits visible in
 // the trusted pre-upload repository. Git treats the commits listed there as
 // having no parents, so the file bounds the visible history.
+//
+// Invariants for Visible: a non-nil map holds the complete set of commits
+// visible in the trusted pre-upload repository (possibly empty). A nil map
+// means the trusted visible set is unknown, so any new cutoff returned by the
+// sandbox fails closed:
+//   - VisibleCapped == true: the repository exceeded maxShallowVisibleCommits.
+//   - VisibleErr != "": capturing the visible set failed (for example a
+//     dangling ref or timeout); VisibleErr holds the short reason.
+//   - Both zero: the visible set was not captured (for example a hand-built
+//     or non-cutoff snapshot).
 type shallowState struct {
 	Present       bool
 	Data          []byte
 	Visible       map[string]struct{}
 	VisibleCapped bool
+	VisibleErr    string
 }
 
 // RepositorySnapshot captures selected host repository state before upload for
@@ -821,13 +832,15 @@ type RepositorySnapshot struct {
 	stores     map[string]storeSnapshot
 }
 
-// restoreTrustedShallow replaces the downloaded repository's root .git/shallow
-// with the trusted snapshot. The sandbox may remove the boundary (unshallow).
-// A boundary entry it added survives only as a verified deepen: every new
-// cutoff must be a hash-verified ancestor of a trusted cutoff, and the file is
-// then rewritten in a canonical host-built form. Any other added entry fails
-// closed. Non-regular entries are rejected rather than written through, and a
-// trusted marker without a real .git directory fails closed rather than
+// restoreTrustedShallow reconciles the downloaded repository's root
+// .git/shallow with the trusted snapshot. If the sandbox removes entries or
+// removes the file (unshallow), the trusted marker is restored. A boundary
+// entry the sandbox added survives only as a verified deepen: every new cutoff
+// must be an ancestor of a removed trusted cutoff that was not already visible
+// before upload, every exposed commit must pass hash verification, and the
+// file is then rewritten in a canonical host-built form. Any other added entry
+// fails closed. Non-regular entries are rejected rather than written through,
+// and a trusted marker without a real .git directory fails closed rather than
 // creating git metadata in a non-repository. objectFormat is the trusted
 // object format.
 func restoreTrustedShallow(localDir string, trusted shallowState, objectFormat string) error {
@@ -914,7 +927,10 @@ func restoreTrustedShallowAt(cwd, gitDir string, trusted shallowState, objectFor
 // captureShallowState reads one git dir's shallow boundary: whether the file
 // exists and its exact bytes, bounded and regular like the root's. When the
 // boundary names cutoffs, it also records the trusted visible commits so a
-// later deepen cannot introduce a cutoff the host could already see.
+// later deepen cannot introduce a cutoff the host could already see. If
+// capturing the visible set fails or hits the cap, capture still succeeds with
+// Visible == nil so runs that do not deepen are unaffected, while any new
+// cutoff fails closed.
 func captureShallowState(cwd, gitDir string) (shallowState, error) {
 	path := filepath.Join(gitDir, "shallow")
 	info, err := os.Lstat(path)
@@ -938,10 +954,11 @@ func captureShallowState(cwd, gitDir string) (shallowState, error) {
 	if len(strings.Fields(string(data))) > 0 {
 		visible, capped, err := captureTrustedVisibleCommits(cwd, gitDir)
 		if err != nil {
-			return shallowState{}, fmt.Errorf("capturing trusted visible commits for %s: %w", path, err)
+			state.VisibleErr = err.Error()
+		} else {
+			state.Visible = visible
+			state.VisibleCapped = capped
 		}
-		state.Visible = visible
-		state.VisibleCapped = capped
 	}
 	return state, nil
 }

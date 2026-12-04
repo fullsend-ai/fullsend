@@ -104,6 +104,8 @@ func TestSafeDownload_RejectsUnrelatedShallowFetch(t *testing.T) {
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
 			assert.Contains(t, err.Error(), "not ancestors of a trusted cutoff")
+			assert.Contains(t, err.Error(), "git fetch --deepen=<n> origin <branch>")
+			assert.Contains(t, err.Error(), "prepare full history before upload")
 			assert.NoDirExists(t, localDir)
 		})
 	}
@@ -162,6 +164,44 @@ func TestSafeDownload_ModuleStoreShallowDeepen(t *testing.T) {
 		assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
 		assert.Contains(t, err.Error(), "restoring trusted module store .git/modules/dep")
 		assert.Contains(t, err.Error(), "not ancestors of a trusted cutoff")
+		assert.Contains(t, err.Error(), "git fetch --deepen=<n> origin <branch>")
+		assert.Contains(t, err.Error(), "prepare full history before upload")
+		assert.NoDirExists(t, localDir)
+	})
+
+	t.Run("narrowing to an already-visible commit is rejected", func(t *testing.T) {
+		dep := newGitRepo(t)
+		var commits []string
+		for i := 1; i <= 4; i++ {
+			commits = append(commits, dep.commitFile("dep.txt", fmt.Sprintf("dep %d", i)))
+		}
+		dep.git("tag", "pinned", commits[2])
+
+		super := newGitRepo(t)
+		super.commitFile("file.txt", "x")
+		super.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", "--depth", "1", "file://"+dep.dir, "dep")
+		super.git("commit", "--quiet", "-m", "add dep")
+		// Make commits[2] visible in the trusted module store (via tag pinned)
+		// while commits[3] and commits[1] are the trusted cutoffs.
+		fetchInStore(t, super, "--depth=2", "origin", "refs/tags/pinned:refs/tags/pinned")
+
+		snapshot, err := CaptureRepositorySnapshot(super.dir)
+		require.NoError(t, err)
+		_, ok := snapshot.stores[".git/modules/dep"].shallow.Visible[commits[2]]
+		require.True(t, ok, "module store must record commits[2] as visible")
+
+		// Sandbox removes trusted cutoff commits[3] and returns already-visible
+		// commits[2] as a new cutoff alongside commits[1].
+		shallowPath := filepath.Join(super.dir, ".git", "modules", "dep", "shallow")
+		require.NoError(t, os.WriteFile(shallowPath, []byte(lines(commits[2], commits[1])), 0o644))
+
+		serveDownloadFrom(t, super.dir)
+		localDir := filepath.Join(t.TempDir(), "repo")
+		err = SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir, snapshot)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+		assert.Contains(t, err.Error(), "restoring trusted module store .git/modules/dep")
+		assert.Contains(t, err.Error(), "already visible in the trusted repository")
 		assert.NoDirExists(t, localDir)
 	})
 }
@@ -270,6 +310,7 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 		objectFormat  *string  // nil means the fixture format
 		omitVisible   bool     // true leaves Visible nil (old/hand-built snapshot)
 		visibleCapped bool     // true marks the trusted visible set as capped
+		visibleErr    string   // non-empty marks visible-set capture as failed
 		extraVisible  []string // extra commits visible in the trusted snapshot
 	}
 	str := func(s string) *string { return &s }
@@ -374,18 +415,29 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 			wantErr: "more than 2 visible commits",
 		},
 		{
+			name: "visible-set capture failure rejects new cutoffs with reason",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				return setup{
+					trusted:    str(lines(fx.commits[3])),
+					returned:   lines(fx.commits[1]),
+					visibleErr: "git rev-list: exit status 128: fatal: bad object refs/heads/broken",
+				}
+			},
+			wantErr: "trusted visible commits could not be captured: git rev-list: exit status 128: fatal: bad object refs/heads/broken",
+		},
+		{
 			name: "cutoff that is not an ancestor is rejected",
 			setup: func(t *testing.T, fx *deepenFixture) setup {
 				return setup{trusted: str(lines(fx.commits[3])), returned: lines(fx.orphan)}
 			},
-			wantErr: "not ancestors of a trusted cutoff",
+			wantErr: "not ancestors of a trusted cutoff; deepen only the checked-out branch (e.g. git fetch --deepen=<n> origin <branch>) or prepare full history before upload",
 		},
 		{
 			name: "cutoff behind a retained trusted cutoff is rejected",
 			setup: func(t *testing.T, fx *deepenFixture) setup {
 				return setup{trusted: str(lines(fx.commits[3])), returned: lines(fx.commits[3], fx.commits[1])}
 			},
-			wantErr: "not ancestors of a trusted cutoff",
+			wantErr: "not ancestors of a trusted cutoff; deepen only the checked-out branch (e.g. git fetch --deepen=<n> origin <branch>) or prepare full history before upload",
 		},
 		{
 			name: "new cutoff without a trusted marker is rejected",
@@ -539,6 +591,34 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 			wantErr: "is a tree, not a commit",
 		},
 		{
+			name: "truncated packfile is rejected",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				fx.repo.git("repack", "-adq")
+				packs, err := filepath.Glob(filepath.Join(fx.repo.dir, ".git", "objects", "pack", "*.pack"))
+				require.NoError(t, err)
+				require.Len(t, packs, 1)
+				require.NoError(t, os.Chmod(packs[0], 0o644))
+				info, err := os.Stat(packs[0])
+				require.NoError(t, err)
+				require.NoError(t, os.Truncate(packs[0], info.Size()/2))
+				return setup{trusted: str(lines(fx.commits[3])), returned: lines(fx.commits[1])}
+			},
+			wantErr: "is missing",
+		},
+		{
+			name: "corrupt multi-pack-index killing cat-file before header is rejected",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				fx.repo.git("repack", "-adq")
+				fx.repo.git("multi-pack-index", "write")
+				midx := filepath.Join(fx.repo.dir, ".git", "objects", "pack", "multi-pack-index")
+				require.NoError(t, os.Chmod(midx, 0o644))
+				corrupt := append([]byte("MIDX"), make([]byte, 40)...)
+				require.NoError(t, os.WriteFile(midx, corrupt, 0o644))
+				return setup{trusted: str(lines(fx.commits[3])), returned: lines(fx.commits[1])}
+			},
+			wantErr: "header is truncated or corrupt",
+		},
+		{
 			name: "malformed trusted cutoff is rejected",
 			setup: func(t *testing.T, fx *deepenFixture) setup {
 				return setup{trusted: str(lines("HEAD")), returned: lines(fx.commits[1])}
@@ -558,8 +638,9 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 							Present:       true,
 							Data:          []byte(*s.trusted),
 							VisibleCapped: s.visibleCapped,
+							VisibleErr:    s.visibleErr,
 						}
-						if !s.omitVisible && !s.visibleCapped {
+						if !s.omitVisible && !s.visibleCapped && s.visibleErr == "" {
 							trusted.Visible = make(map[string]struct{})
 							for _, entry := range strings.Fields(*s.trusted) {
 								trusted.Visible[entry] = struct{}{}
@@ -618,13 +699,22 @@ func TestRestoreTrustedShallow_DeepenVerificationFailuresAreRetryable(t *testing
 		assert.Contains(t, err.Error(), "verifying sandbox shallow boundary change")
 	})
 
-	t.Run("git process failure", func(t *testing.T) {
+	t.Run("unexpected cat-file protocol response is retryable", func(t *testing.T) {
 		fx, trusted := prepare(t)
-		installGitShim(t, `case "$*" in *cat-file*) echo "cat-file broke" >&2; exit 3 ;; esac`)
+		installGitShim(t, `case "$*" in *cat-file*) read _; echo "cat-file broke" >&2; echo "unexpected"; exit 3 ;; esac`)
 		err := restoreTrustedShallow(fx.repo.dir, trusted, "sha1")
 		require.Error(t, err)
-		assert.False(t, errors.Is(err, ErrRepositoryRejected), "a Git failure is not a rejection: %v", err)
+		assert.False(t, errors.Is(err, ErrRepositoryRejected), "an unexpected protocol response is not a rejection: %v", err)
 		assert.Contains(t, err.Error(), "cat-file broke")
+	})
+
+	t.Run("cat-file exiting before header is a content rejection", func(t *testing.T) {
+		fx, trusted := prepare(t)
+		installGitShim(t, `case "$*" in *cat-file*) read _; echo "cat-file broke" >&2; exit 128 ;; esac`)
+		err := restoreTrustedShallow(fx.repo.dir, trusted, "sha1")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrRepositoryRejected), "a cat-file stream failure before header must be rejected: %v", err)
+		assert.Contains(t, err.Error(), "header is truncated or corrupt")
 	})
 
 	t.Run("git cannot start", func(t *testing.T) {
@@ -821,16 +911,136 @@ func TestSafeDownload_VisibleSetCapExceeded(t *testing.T) {
 	}
 }
 
-func TestCaptureRepositorySnapshot_ShallowDetachedHeadVisible(t *testing.T) {
-	clone, _ := newShallowCheckout(t, "sha1")
-	clone.git("checkout", "--quiet", "--detach", "HEAD")
-	detached := clone.commitFile("detached.txt", "detached")
+func TestSafeDownload_VisibleSetCaptureFailure(t *testing.T) {
+	for _, format := range shallowObjectFormats {
+		t.Run(format, func(t *testing.T) {
+			t.Run("dangling ref does not fail capture or unchanged download, rejects deepen", func(t *testing.T) {
+				clone, commits := newShallowCheckout(t, format)
+				missingOID := strings.Repeat("d", objectIDHexLen(format))
+				brokenRef := filepath.Join(clone.dir, ".git", "refs", "heads", "broken")
+				require.NoError(t, os.WriteFile(brokenRef, []byte(missingOID+"\n"), 0o644))
 
-	snapshot, err := CaptureRepositorySnapshot(clone.dir)
-	require.NoError(t, err)
-	require.NotNil(t, snapshot.shallow.Visible)
-	_, ok := snapshot.shallow.Visible[detached]
-	assert.True(t, ok, "detached HEAD commit must be recorded in trusted visible commits")
+				snapshot, err := CaptureRepositorySnapshot(clone.dir)
+				require.NoError(t, err)
+				require.True(t, snapshot.shallow.Present)
+				assert.Nil(t, snapshot.shallow.Visible)
+				assert.False(t, snapshot.shallow.VisibleCapped)
+				assert.Contains(t, snapshot.shallow.VisibleErr, "refs/heads/broken")
+
+				// An unchanged boundary still succeeds and restores trusted bytes.
+				serveDownloadFrom(t, clone.dir)
+				unchangedDir := filepath.Join(t.TempDir(), "unchanged")
+				require.NoError(t, SafeDownload("test-sandbox", "/sandbox/workspace/repo", unchangedDir, snapshot))
+				got, err := os.ReadFile(filepath.Join(unchangedDir, ".git", "shallow"))
+				require.NoError(t, err)
+				assert.Equal(t, commits[4]+"\n", string(got))
+
+				// A deepen fails closed and names the capture failure.
+				clone.git("fetch", "--quiet", "--deepen=1", "origin", "main")
+				serveDownloadFrom(t, clone.dir)
+				deepenedDir := filepath.Join(t.TempDir(), "deepened")
+				err = SafeDownload("test-sandbox", "/sandbox/workspace/repo", deepenedDir, snapshot)
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+				assert.Contains(t, err.Error(), "trusted visible commits could not be captured")
+				assert.Contains(t, err.Error(), "refs/heads/broken")
+				assert.NoDirExists(t, deepenedDir)
+			})
+
+			t.Run("capture timeout does not fail capture or unchanged download, rejects deepen", func(t *testing.T) {
+				clone, commits := newShallowCheckout(t, format)
+				var snapshot RepositorySnapshot
+				func() {
+					prev := shallowWalkTimeout
+					shallowWalkTimeout = time.Nanosecond
+					defer func() { shallowWalkTimeout = prev }()
+					var err error
+					snapshot, err = CaptureRepositorySnapshot(clone.dir)
+					require.NoError(t, err)
+				}()
+				require.True(t, snapshot.shallow.Present)
+				assert.Nil(t, snapshot.shallow.Visible)
+				assert.False(t, snapshot.shallow.VisibleCapped)
+				assert.Contains(t, snapshot.shallow.VisibleErr, "deadline exceeded")
+
+				serveDownloadFrom(t, clone.dir)
+				unchangedDir := filepath.Join(t.TempDir(), "unchanged")
+				require.NoError(t, SafeDownload("test-sandbox", "/sandbox/workspace/repo", unchangedDir, snapshot))
+				got, err := os.ReadFile(filepath.Join(unchangedDir, ".git", "shallow"))
+				require.NoError(t, err)
+				assert.Equal(t, commits[4]+"\n", string(got))
+
+				clone.git("fetch", "--quiet", "--deepen=1", "origin", "main")
+				serveDownloadFrom(t, clone.dir)
+				deepenedDir := filepath.Join(t.TempDir(), "deepened")
+				err = SafeDownload("test-sandbox", "/sandbox/workspace/repo", deepenedDir, snapshot)
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+				assert.Contains(t, err.Error(), "trusted visible commits could not be captured")
+				assert.Contains(t, err.Error(), "deadline exceeded")
+				assert.NoDirExists(t, deepenedDir)
+			})
+		})
+	}
+}
+
+func TestSafeDownload_ShallowVisibleRefOutsideHead(t *testing.T) {
+	for _, format := range shallowObjectFormats {
+		t.Run(format, func(t *testing.T) {
+			up := newFormatRepo(t, format)
+			var commits []string
+			for i := 1; i <= 5; i++ {
+				commits = append(commits, up.commitFile("main.txt", fmt.Sprintf("main %d", i)))
+			}
+			up.git("tag", "pinned", commits[3])
+
+			clone := &gitRepo{t: t, dir: t.TempDir(), env: up.env}
+			out, err := runGit(t, clone.dir, clone.env, "clone", "--quiet", "--depth=1", "--branch=main", "file://"+up.dir, ".")
+			require.NoError(t, err, out)
+			// Fetch tag pinned at depth 2: commits[3] is visible only from
+			// refs/tags/pinned (HEAD stops at cutoff commits[4]), and commits[2]
+			// becomes a second cutoff.
+			clone.git("fetch", "--quiet", "--depth=2", "origin", "refs/tags/pinned:refs/tags/pinned")
+			require.Equal(t, commits[4], clone.git("rev-list", "HEAD"),
+				"commits[3] must not be reachable from HEAD")
+
+			snapshot, err := CaptureRepositorySnapshot(clone.dir)
+			require.NoError(t, err)
+			_, ok := snapshot.shallow.Visible[commits[3]]
+			require.True(t, ok, "commit reachable only from a tag must be in trusted visible commits")
+
+			// Sandbox removes trusted cutoff commits[4] and returns already-visible
+			// commits[3] as a new cutoff alongside commits[2]. Without --all in
+			// captureTrustedVisibleCommits, the walk from commits[4] would reach
+			// commits[3] and accept it.
+			shallowPath := filepath.Join(clone.dir, ".git", "shallow")
+			require.NoError(t, os.WriteFile(shallowPath, []byte(lines(commits[3], commits[2])), 0o644))
+
+			serveDownloadFrom(t, clone.dir)
+			localDir := filepath.Join(t.TempDir(), "repo")
+			err = SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir, snapshot)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+			assert.Contains(t, err.Error(), "already visible in the trusted repository")
+			assert.NoDirExists(t, localDir)
+		})
+	}
+}
+
+func TestCaptureRepositorySnapshot_ShallowDetachedHeadVisible(t *testing.T) {
+	for _, format := range shallowObjectFormats {
+		t.Run(format, func(t *testing.T) {
+			clone, _ := newShallowCheckout(t, format)
+			clone.git("checkout", "--quiet", "--detach", "HEAD")
+			detached := clone.commitFile("detached.txt", "detached")
+
+			snapshot, err := CaptureRepositorySnapshot(clone.dir)
+			require.NoError(t, err)
+			require.NotNil(t, snapshot.shallow.Visible)
+			_, ok := snapshot.shallow.Visible[detached]
+			assert.True(t, ok, "detached HEAD commit must be recorded in trusted visible commits")
+		})
+	}
 }
 
 func TestCommitObjectID(t *testing.T) {
