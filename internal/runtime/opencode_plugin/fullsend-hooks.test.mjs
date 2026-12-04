@@ -446,6 +446,16 @@ test("native write paths resolve symlinks and protect runner state", async (t) =
   await assert.rejects(h.before("apply_patch", { patchText: "unrecognized" }), /unrecognized/);
 });
 
+test("snake-case write targets enforce the same path boundaries", async (t) => {
+  const h = await setup(t);
+  for (const tool of ["write", "edit", "multiedit"]) {
+    await h.before(tool, { file_path: "new/file" });
+    for (const file_path of ["../escape", ".env", ".fullsend/iteration.env"]) {
+      await assert.rejects(h.before(tool, { file_path }), /write path/);
+    }
+  }
+});
+
 test("relative tool paths cannot hide protected native destinations behind symlinks", async (t) => {
   const h = await setup(t);
   const repo = path.join(h.workspace, "repo");
@@ -683,6 +693,16 @@ test("script failure, malformed replies and tampering all fail closed", async (t
   await assert.rejects(other.before("read", {}), /directory changed/);
   const missing = await setup(t, { python: "/does-not-exist", groups: [{ Phase: "PreToolUse", Tools: ["*"], Scripts: ["hook.py"] }] }, { "hook.py": "pass" });
   await assert.rejects(missing.before("read", {}), /failed to execute/);
+});
+
+test("expected hook scripts cannot be symlinks even when their bytes match", async (t) => {
+  const h = await setup(t, {}, { "hook.py": "pass" });
+  await h.before("read", {});
+  const target = path.join(h.root, "hook.py");
+  writeFileSync(target, readFileSync(path.join(h.dir, "hook.py")));
+  rmSync(path.join(h.dir, "hook.py"));
+  symlinkSync(target, path.join(h.dir, "hook.py"));
+  await assert.rejects(h.before("read", {}), /hook script missing or modified/);
 });
 
 test("nonempty hook replies must satisfy the wire contract on every scan path", async (t) => {

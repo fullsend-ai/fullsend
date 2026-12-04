@@ -1043,15 +1043,16 @@ func TestOpenCodeHookActivationGuard(t *testing.T) {
 	activation := &openCodeHookActivation{Path: filepath.Join(t.TempDir(), "activation"), Token: "runner-held-token"}
 	for _, tt := range []struct {
 		name  string
-		write bool
+		token string
 		want  int
 	}{
-		{name: "active plugin signal", write: true},
+		{name: "active plugin signal", token: activation.Token},
+		{name: "mismatched plugin signal", token: "wrong-token", want: openCodeHookActivationMissingExit},
 		{name: "missing plugin signal", want: openCodeHookActivationMissingExit},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.write {
-				require.NoError(t, os.WriteFile(activation.Path, []byte(activation.Token), 0o600))
+			if tt.token != "" {
+				require.NoError(t, os.WriteFile(activation.Path, []byte(tt.token), 0o600))
 			}
 			out, err := exec.Command("sh", "-c", openCodeUtilityPin()+" && "+openCodeHookActivationGuard(activation)).CombinedOutput()
 			if tt.want == 0 {
@@ -1061,7 +1062,7 @@ func TestOpenCodeHookActivationGuard(t *testing.T) {
 				require.ErrorAs(t, err, &exit, "%s", out)
 				assert.Equal(t, tt.want, exit.ExitCode())
 			}
-			if tt.write {
+			if tt.token != "" {
 				require.NoError(t, os.Remove(activation.Path))
 			}
 		})
