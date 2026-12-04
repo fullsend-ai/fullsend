@@ -426,6 +426,16 @@ For --tracker jira, the marker is stored as an invisible comment
 entity property rather than embedded in the visible comment body,
 so marker character restrictions do not apply.
 
+On GitHub, once the new comment is posted, this identity's earlier
+comments with the same marker are minimized as outdated (collapsed,
+still expandable) for these agent result markers:
+  "<!-- fullsend:review-agent -->"
+  "<!-- fullsend:review-skip -->"
+  "<!-- fullsend:triage-agent -->"
+  "<!-- fullsend:prioritize-agent -->"
+  "<!-- fullsend:risk-assessment -->"
+GitLab and Jira cannot minimize comments; other markers never do.
+
 With --only-if-exists, the comment is posted only when an earlier
 comment with this marker exists (written by the identity this
 command posts as — the login on GitHub and GitLab, the account ID on
@@ -502,8 +512,9 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	printer.Header("Post Comment")
 
 	stickyCfg := sticky.Config{
-		Marker: cfg.marker,
-		DryRun: cfg.dryRun,
+		Marker:             cfg.marker,
+		DryRun:             cfg.dryRun,
+		MinimizeSuperseded: supersedingResultMarkers[cfg.marker],
 	}
 
 	// Jira stores markers as comment entity properties instead
@@ -603,6 +614,10 @@ func postJiraStickyComment(ctx context.Context, jc *tracker.JiraClient, project 
 // anyone could plant with the same marker is ignored). When that login
 // cannot be resolved (after a short retry) it returns an error and posts
 // nothing.
+//
+// With cfg.MinimizeSuperseded, a tracker implementing
+// tracker.SupersededMinimizer folds the poster's earlier comments with
+// this marker once the new one is created. Nothing posted, nothing folded.
 func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project string, number int, body string, cfg sticky.Config, onlyIfExists bool, printer *ui.Printer) (string, error) {
 	if strings.TrimSpace(body) == "" {
 		return "", fmt.Errorf("comment body is empty")
@@ -647,6 +662,10 @@ func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project st
 		return "", fmt.Errorf("creating comment: %w", err)
 	}
 	printer.StepDone("Comment created")
+	// Only trackers that can fold comments do; the rest leave them visible.
+	if m, ok := tc.(tracker.SupersededMinimizer); ok && cfg.MinimizeSuperseded {
+		m.MinimizeSuperseded(ctx, project, number, cfg.Marker, created, printer)
+	}
 	return created.HTMLURL, nil
 }
 

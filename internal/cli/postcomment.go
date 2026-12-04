@@ -12,21 +12,6 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-// supersedingResultMarkers are the agent result markers whose newest
-// comment replaces the earlier ones on the thread. When a comment with one
-// of them is posted, the poster's earlier comments with the same marker are
-// minimized as outdated (#9957). The review result and review-skip note
-// are posted by post-review and review-dedup; triage, prioritize and the
-// risk assessment are posted through post-comment by the agents' post
-// scripts. Other markers (notices, custom agents) are left visible.
-var supersedingResultMarkers = map[string]bool{
-	reviewMarker:                         true,
-	reviewSkipMarker:                     true,
-	"<!-- fullsend:risk-assessment -->":  true,
-	"<!-- fullsend:triage-agent -->":     true,
-	"<!-- fullsend:prioritize-agent -->": true,
-}
-
 func newPostCommentCmd() *cobra.Command {
 	var (
 		repo   string
@@ -54,10 +39,15 @@ the thread itself is the history.
 The --marker flag identifies this agent's comments. Each agent should
 use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
 
-For the triage, prioritize and risk-assessment result markers, the
-poster's earlier comments with the same marker are minimized as
-outdated once the new comment is posted, so only the newest result
-stays expanded.
+On GitHub, once the new comment is posted, this identity's earlier
+comments with the same marker are minimized as outdated (collapsed,
+still expandable) for these agent result markers:
+  "<!-- fullsend:review-agent -->"
+  "<!-- fullsend:review-skip -->"
+  "<!-- fullsend:triage-agent -->"
+  "<!-- fullsend:prioritize-agent -->"
+  "<!-- fullsend:risk-assessment -->"
+Other markers never minimize anything.
 
 The --result flag accepts a file path or "-" for stdin.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
