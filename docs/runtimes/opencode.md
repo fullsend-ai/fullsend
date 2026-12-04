@@ -15,6 +15,13 @@ the pinned OpenCode binary and SDK dependencies. Use a sandbox image that includ
 OpenCode 1.19.1 and the matching SDK. Hook changes travel with the
 runner and do not require baking those scripts into the image.
 
+Before deployment, complete the [OpenCode validation
+requirements](../contributing/runtime-implementation.md#opencode-native-hook-probe-7824). These
+include a pinned-image build, live OpenShell checks, and the capability-gated
+end-to-end scenario. Local hook probes alone do not establish deployment
+readiness. Fleet image rollout is tracked in
+[agents#1820](https://github.com/fullsend-ai/agents/issues/1820).
+
 ## Run it locally
 
 Complete [Running agents locally](../guides/user/running-agents-locally.md) first. The CLI,
