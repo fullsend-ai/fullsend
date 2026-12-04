@@ -745,3 +745,102 @@ forgejo:
 	require.Len(t, m.Forgejo.Instances[0].Repos, 1)
 	assert.Equal(t, "fullsend/workflows", m.Forgejo.Instances[0].Repos[0].Name, "the retained host stays declared")
 }
+
+func TestReposForgejo_InstallRendersGrantsAndAdvisesMissingAdmin(t *testing.T) {
+	home := newForgejoServer(t, "/forgejo")
+	other := newForgejoServer(t, "")
+	manifest := `version: 1
+defaults:
+  vendor: true
+forgejo:
+  instances:
+    - alias: home
+      url: ` + home.url() + `
+      repos:
+        - name: org/app
+          config:
+            authorization:
+              - provider: forgejo
+                admin:
+                  users: [alice]
+        - name: org/lib
+    - alias: other
+      url: ` + other.url() + `
+      repos:
+        - name: org/app
+          config:
+            authorization:
+              - provider: forgejo
+                write:
+                  users: [bob]
+`
+	manifestPath := writeTestManifest(t, manifest)
+	env := map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "home-tok", "FULLSEND_FORGEJO_OTHER_TOKEN": "other-tok"}
+	install := func(hooks *forgejoTestHooks, dryRun bool, filter ...string) (string, error) {
+		var runErr error
+		out := captureStdout(t, func() {
+			runErr = runReposInstall(context.Background(), &reposInstallConfig{
+				manifest: manifestPath, concurrency: 4, repoFilter: filter, testForgejo: hooks, dryRun: dryRun,
+			})
+		})
+		return out, runErr
+	}
+
+	// A dry run reports the advisory and writes nothing, without asking.
+	interactive := forgejoEnv(env)
+	interactive.interactive = true
+	interactive.stdin = strings.NewReader("n\n")
+	out, err := install(interactive, true)
+	require.NoError(t, err)
+	assert.Contains(t, out, "no Fullsend admin configured")
+	assert.Contains(t, out, "forgejo:home/org/lib")
+	assert.Contains(t, out, "forgejo:other/org/app")
+	assert.Contains(t, out, manifestPath)
+	assert.NotContains(t, out, "Continue installing")
+	assert.Zero(t, home.writes+other.writes)
+
+	// Declining the interactive question stops before any write.
+	interactive.stdin = strings.NewReader("n\n")
+	out, err = install(interactive, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "install stopped before any Forgejo write")
+	assert.Contains(t, out, "Continue installing without a Fullsend admin? [Y/n]")
+	assert.Zero(t, home.writes+other.writes)
+
+	// An unattended install warns and proceeds.
+	out, err = install(forgejoEnv(env), false)
+	require.NoError(t, err)
+	assert.Contains(t, out, "no Fullsend admin configured")
+	assert.NotContains(t, out, "Continue installing")
+	assert.Contains(t, home.files["org/app/.fullsend/config.yaml"], "provider: forgejo")
+	assert.Contains(t, home.files["org/app/.fullsend/config.yaml"], "alice")
+	assert.NotContains(t, home.files["org/app/.fullsend/config.yaml"], "bob")
+	assert.Contains(t, other.files["org/app/.fullsend/config.yaml"], "bob", "the same path on another instance renders its own grants")
+	assert.NotContains(t, other.files["org/app/.fullsend/config.yaml"], "alice")
+	assert.NotContains(t, home.files["org/lib/.fullsend/config.yaml"], "authorization")
+
+	// Selecting only a repository with an admin gets no advisory, and the
+	// manifest never gains a user or a credential.
+	interactive.stdin = strings.NewReader("n\n")
+	out, err = install(interactive, false, "forgejo:home/org/app")
+	require.NoError(t, err)
+	assert.NotContains(t, out, "no Fullsend admin configured")
+	data, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, manifest, string(data))
+}
+
+func TestForgejoConfirm(t *testing.T) {
+	printer := ui.New(&bytes.Buffer{})
+	for answer, want := range map[string]bool{"\n": true, "": true, "y\n": true, "No\n": false, " n \n": false} {
+		ok, err := forgejoConfirm(printer, &forgejoTestHooks{stdin: strings.NewReader(answer)})("q")
+		require.NoError(t, err)
+		assert.Equal(t, want, ok, "%q", answer)
+	}
+	_, err := forgejoConfirm(printer, &forgejoTestHooks{stdin: errReader{}})("q")
+	assert.Error(t, err)
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, fmt.Errorf("read failed") }

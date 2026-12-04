@@ -2278,9 +2278,49 @@ forgejo:
 - **Install order.** A host selected in the same run is published before its consumers, so the consumers pin the new version. When the host is not selected, install only reads its tag. If the current bundle version has not been published, the consumer fails and names the `repos install` command for the host.
 - **Uninstall protection.** `repos uninstall` refuses to remove a workflow host's bundle while any non-vendored repository on the same instance is still declared in `repos.yaml`. It lists those consumers and keeps the host's manifest entry. Uninstalling the consumers in the same run, or removing them from the manifest first, releases the host. A consumer whose workflow files are left in place (for example because its index lost the ownership marker) does not release the host. Only consumers declared in `repos.yaml` can be checked; repositories outside the manifest that call the host are not detected. Version tags are kept on uninstall, so a pinned commit stays reachable.
 
+### Forgejo human grants
+
+A Forgejo repository entry can declare who holds each Fullsend role in that repository. The entry's `config` block accepts only `authorization`, and only `provider: forgejo`, whose `triage.users`, `write.users` and `admin.users` lists hold plain Forgejo usernames:
+
+```yaml
+forgejo:
+  instances:
+    - alias: home
+      url: https://git.example.com/forgejo
+      repos:
+        - name: fullsend/workflows
+          workflow_host: true       # publishes the bundle; needs no grant
+        - name: org/app
+          config:
+            authorization:
+              - provider: forgejo
+                triage:
+                  users: [carol]
+                write:
+                  users: [bob]
+                admin:
+                  users: [alice]
+    - alias: codeberg
+      url: https://codeberg.org
+      repos:
+        - name: org/app             # same path, separate policy
+          config:
+            authorization:
+              - provider: forgejo
+                admin:
+                  users: [dave]
+```
+
+- **Rendering.** `repos install` renders `defaults.config` with the entry's `config` over it into that repository's managed `.fullsend/config.yaml`. The entry's `authorization` list replaces any list inherited from `defaults.config`. `repos status` reports a hand edit of the rendered grants as `drift`, and the next install restores them. Ownership checks, idempotence and `--dry-run` behave as described in [Forgejo lifecycle](#forgejo-lifecycle).
+- **Scope.** Grants apply only to the instance and repository whose entry declares them. The same path on two instances keeps two independent policies. `defaults.config`, the `github` and `gitlab` sections, and `config.base.yaml` cannot declare a `forgejo` provider, and a workflow host cannot set `config`. Any other provider in a Forgejo entry is rejected.
+- **Usernames.** Each entry must be a plain Forgejo username, without an `@` prefix, e-mail address, team or organization. The grant follows the username, not the account. When a user is renamed, the grant stops matching until the list names the new username. An account that later takes the old username would match the old entry, so update or remove entries when users are renamed or leave.
+- **Authority.** The grants change only who may run Fullsend agents in the repository. They do not change Forgejo repository permissions, and agents keep using the workflow's built-in token. Forgejo dispatch enforcement of these grants is tracked under [#9642](https://github.com/fullsend-ai/fullsend/issues/9642).
+- **Rollout order.** `repos install` writes `provider: forgejo` into the managed `.fullsend/config.yaml`. A fullsend binary or pinned workflow bundle that predates the `forgejo` provider rejects that value when it loads the config, which breaks dispatch in that repository. Upgrade the dispatch runtime or workflow bundle that the repository pins before you add `config.authorization` to a Forgejo entry and run `repos install`.
+- **Missing-admin advisory.** Before its first Forgejo write, `repos install` lists each selected consumer or vendored repository with an empty or missing `admin.users`. It names the manifest file and prints an `admin.users` example. Add your own Forgejo username or a designated maintainer. In an interactive terminal, install then asks `Continue installing without a Fullsend admin? [Y/n]`; only `n` stops it, before any write. An unattended install, or a `--dry-run`, prints the advisory without waiting for input. Install never adds a user or writes a credential to `repos.yaml`.
+
 ### Forgejo lifecycle
 
-The Fullsend-managed resources on Forgejo are the managed `.fullsend/config.yaml`, which carries the ownership marker and `defaults.config`, and the workflow files above. A workflow host receives only the bundle. `.fullsend/forgejo-workflows.yaml` lists the workflow files Fullsend owns in each repository; only files it lists are updated or removed, and it can claim only paths under `.forgejo/workflows/fullsend` or `.fullsend/forgejo` (which includes the index itself). It can never claim `.fullsend/config.yaml`, which keeps its own ownership marker check. The index carries a `version` field (currently `1`); a newer version makes install and uninstall stop with an upgrade hint. A workflow update is committed together with a conditional rewrite of the index revision that authorized it, so ownership withdrawn concurrently rejects the commit. Install verifies every bundle file at a newly created tag before any consumer is pinned to it, and a shim's workflow reference is pinned to a full commit SHA.
+The Fullsend-managed resources on Forgejo are the managed `.fullsend/config.yaml`, which carries the ownership marker, `defaults.config` and the repository entry's own `config` (see [Forgejo human grants](#forgejo-human-grants)), and the workflow files above. A workflow host receives only the bundle. `.fullsend/forgejo-workflows.yaml` lists the workflow files Fullsend owns in each repository; only files it lists are updated or removed, and it can claim only paths under `.forgejo/workflows/fullsend` or `.fullsend/forgejo` (which includes the index itself). It can never claim `.fullsend/config.yaml`, which keeps its own ownership marker check. The index carries a `version` field (currently `1`); a newer version makes install and uninstall stop with an upgrade hint. A workflow update is committed together with a conditional rewrite of the index revision that authorized it, so ownership withdrawn concurrently rejects the commit. Install verifies every bundle file at a newly created tag before any consumer is pinned to it, and a shim's workflow reference is pinned to a full commit SHA.
 
 - `repos install` creates missing files and rewrites drifted ones. Running it again makes no changes. A `.fullsend/config.yaml` without the ownership marker, or a workflow file that exists but is not listed in `.fullsend/forgejo-workflows.yaml`, is never overwritten: install reports an error for that repository before writing anything to it. Updates and deletes are conditional on the revision that was checked, so a file replaced in between causes a conflict error instead of an overwrite or delete. The workflow files of a repository change together in one commit. `--dry-run` reports what would change without writing.
 - `repos status` is read-only. Each selected repository is reported as `up-to-date`, `drift`, `not-installed`, `unmanaged` (a file Fullsend does not own), or `error`, in a `FORGEJO REPO` table or in the `forgejo` array of `--json` output. A workflow host also reports drift when the current bundle version is not tagged, and a consumer when its shim is not pinned to the current version. Each `--json` result carries a `role` of `workflow-host` or `vendored` (omitted for a consumer). A non-vendored repository whose instance declares no workflow host is reported as `error` by `repos status`, not only by `repos install`; this includes repositories installed before workflow hosts existed. To migrate, declare the instance's host with `workflow_host: true`, or set `vendor: true` on the repository (or `defaults.vendor: true`). Any state other than `up-to-date` gives a non-zero exit code. In `--json` output, `summary` covers only the `github`/`gitlab` repositories; Forgejo results appear only in the separate `forgejo` array, so a run that selects only Forgejo repositories has an empty `repos` array and a zeroed `summary` even when a Forgejo repository errored. Check the `forgejo` array or the exit code.
