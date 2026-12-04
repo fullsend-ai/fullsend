@@ -1392,6 +1392,11 @@ type Client interface {
 	// Issue operations
 	CreateIssue(ctx context.Context, owner, repo, title, body string, labels ...string) (*Issue, error)
 	AddIssueLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
+	// AddMergeRequestLabels appends labels to a change proposal (PR/MR).
+	// It exists separately from AddIssueLabels because a forge's issue
+	// label endpoint may not address change proposals: on GitLab, MR
+	// labels are a different API resource from issue labels.
+	AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
 	// EnsureLabel creates a repository label with the given name. It
 	// returns nil when a label with that name already exists. Unlike
 	// creating an issue that carries the label, it fires no issue event.

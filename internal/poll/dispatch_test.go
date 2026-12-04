@@ -120,6 +120,75 @@ func TestDispatch_CreatesAPIpipelineAndAppendsRecord(t *testing.T) {
 	}
 }
 
+// TestDispatch_FixStopAppliesNoFixLabel covers the /fs-fix-stop control
+// stage: it applies fullsend-no-fix to the merge request (GitLab creates
+// the label when it does not exist) and launches no pipeline.
+func TestDispatch_FixStopAppliesNoFixLabel(t *testing.T) {
+	mc := newMockClient()
+	p := newTestPoller(mc, Options{})
+
+	event := RoutableEvent{
+		Type:         "mr_note",
+		IID:          7,
+		UpdatedAt:    time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC),
+		NoteBody:     "/fs-fix-stop",
+		NoteID:       100,
+		NoteAuthorID: 88,
+	}
+
+	if err := p.dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage, event, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mc.pipelineCounter != 0 {
+		t.Errorf("pipelines created = %d, want 0 (control stage launches no agent)", mc.pipelineCounter)
+	}
+	if got := mc.mrLabels[7]; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
+		t.Errorf("MR !7 labels = %v, want [%s]", got, dispatch.NoFixLabel)
+	}
+	if got := mc.postedMRNotes[7]; !slices.Equal(got, []string{fixStopConfirmation}) {
+		t.Errorf("MR !7 notes = %v, want [%s]", got, fixStopConfirmation)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("dispatch records = %+v, want none", p.dispatches)
+	}
+}
+
+func TestDispatch_FixStopFailures(t *testing.T) {
+	event := RoutableEvent{Type: "mr_note", IID: 7, NoteBody: "/fs-fix-stop"}
+
+	t.Run("non-MR event", func(t *testing.T) {
+		err := newTestPoller(newMockClient(), Options{}).dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage,
+			RoutableEvent{Type: "issue_note", IID: 7, NoteBody: "/fs-fix-stop"}, nil)
+		if err == nil || !strings.Contains(err.Error(), "non-merge-request") {
+			t.Fatalf("err = %v, want non-merge-request refusal", err)
+		}
+	})
+
+	t.Run("label add fails", func(t *testing.T) {
+		mc := newMockClient()
+		mc.mrLabelErr = errors.New("boom")
+		err := newTestPoller(mc, Options{}).dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage, event, nil)
+		if err == nil || !strings.Contains(err.Error(), "apply") {
+			t.Fatalf("err = %v, want apply-label error", err)
+		}
+		if len(mc.postedMRNotes[7]) != 0 {
+			t.Errorf("MR !7 notes = %v, want none after label failure", mc.postedMRNotes[7])
+		}
+	})
+
+	t.Run("confirmation note failure is non-fatal", func(t *testing.T) {
+		mc := newMockClient()
+		mc.postedMRNoteErr = errors.New("boom")
+		err := newTestPoller(mc, Options{}).dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage, event, nil)
+		if err != nil {
+			t.Fatalf("err = %v, want nil: the label was applied and a failed note must not fail the action", err)
+		}
+		if got := mc.mrLabels[7]; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
+			t.Errorf("MR !7 labels = %v, want [%s]", got, dispatch.NoFixLabel)
+		}
+	})
+}
+
 // TestDispatch_SelectsTransportFromTargetRepositoryContract guards the
 // breaking-config bug where dispatch() called CreatePipelineWithInputs
 // unconditionally regardless of the target repository's own installed

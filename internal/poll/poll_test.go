@@ -746,6 +746,73 @@ func TestRunEntityDedup_MultipleNotesOnSameIssue(t *testing.T) {
 	}
 }
 
+func TestRunEntityDedup_TwoFixStopNotesKeepLabelApplied(t *testing.T) {
+	// Two /fs-fix-stop notes on one MR in a single cycle: the second note
+	// is skipped by entity dedup and recorded as handled, but the first
+	// dispatch already applied fullsend-no-fix, so the kill switch is
+	// engaged at the end of the cycle. This locks the ordering invariant
+	// that makes the dedup safe for the control stage.
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-20 * time.Minute)
+	mc := newMockClient()
+	mc.setSlashState(persistedPollState{LastPollAtFast: since.Format(time.RFC3339)})
+	mc.projectPaths[7] = "group/project"
+	mc.mr[3] = &MergeRequest{
+		IID: 3, State: "opened",
+		SourceProjectID: 7, TargetProjectID: 7,
+		SourceBranch: "feat", TargetBranch: "main",
+		Author:    UserRef{ID: 42, Username: "alice"},
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now,
+	}
+	mc.memberLevel[42] = 30
+	mc.events = []ProjectEvent{
+		{
+			ID:        1,
+			Author:    UserRef{ID: 42, Username: "alice"},
+			CreatedAt: now.Add(-time.Minute),
+			Note:      EventNote{ID: 31, NoteableType: "MergeRequest", NoteableIID: 3, Body: "/fs-fix-stop"},
+		},
+		{
+			ID:        2,
+			Author:    UserRef{ID: 42, Username: "alice"},
+			CreatedAt: now,
+			Note:      EventNote{ID: 32, NoteableType: "MergeRequest", NoteableIID: 3, Body: "/fs-fix-stop"},
+		},
+	}
+
+	router := dispatch.NewHarnessRouter([]string{"triage", "code", "review", "fix", "retro"})
+	p := New(mc, router, "group/project", withTestSecret(Options{
+		Mode:        "slash",
+		PipelineRef: "main",
+		GitLabURL:   "https://gitlab.example.com",
+	}))
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+
+	if len(mc.pipelineCalls) != 0 {
+		t.Errorf("pipeline calls = %d, want 0 (control stage launches no agent)", len(mc.pipelineCalls))
+	}
+	if len(mc.mrLabels[3]) != 1 || mc.mrLabels[3][0] != dispatch.NoFixLabel {
+		t.Errorf("MR !3 labels = %v, want [%s]", mc.mrLabels[3], dispatch.NoFixLabel)
+	}
+	if len(mc.postedMRNotes[3]) != 1 {
+		t.Errorf("MR !3 notes = %v, want exactly one confirmation (second note deduped)", mc.postedMRNotes[3])
+	}
+
+	// Both occurrences are recorded as handled while the label stays set.
+	got, ok := mc.getSlashState()
+	if !ok {
+		t.Fatal("slash state was not persisted")
+	}
+	for _, key := range []string{"fix-stop:note-31", "fix-stop:note-32"} {
+		if _, ok := got.DispatchedKeysFast[key]; !ok {
+			t.Errorf("dispatched keys = %v, want %s recorded", got.DispatchedKeysFast, key)
+		}
+	}
+}
+
 func TestRunEntityDedup_DifferentIssues(t *testing.T) {
 	// Notes on different issues should each dispatch their own pipeline.
 	now := time.Now().Truncate(time.Second)
