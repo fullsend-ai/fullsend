@@ -197,14 +197,21 @@
       }
     },
     {
-      "description": "OpenCode runtime (#8201): not automerged, for the same reason as pi and codex — a bump must re-verify the stream fixtures under internal/runtime/testdata/opencode. After a bump, refresh OPENCODE_SHA256_{AMD64,ARM64} in the sandbox Containerfile; opencode ships no checksum file, so the download is checked against the digest GitHub records for each release asset (#9121)",
+      "description": "OpenCode runtime (#8201): require review of stream fixtures and the native hook probe. The binary pin drives the SDK package/lockfile and Go adapter version; refresh release-verified checksums in the same update (#7824, #9121).",
       "matchPackageNames": ["anomalyco/opencode"],
       "automerge": false,
       "postUpgradeTasks": {
         "commands": ["bash scripts/renovate/update-opencode-checksums.sh"],
-        "fileFilters": ["images/sandbox/Containerfile"],
+        "fileFilters": ["images/sandbox/Containerfile", "images/sandbox/opencode-sdk/package*.json", "internal/runtime/opencode_hooks.go"],
         "executionMode": "branch"
       }
+    },
+    {
+      "description": "Update the OpenCode plugin SDK only through the binary pin's postUpgradeTasks so the native hook contract stays version-matched.",
+      "matchFileNames": ["images/sandbox/opencode-sdk/package.json"],
+      "matchPackageNames": ["@opencode-ai/plugin"],
+      "enabled": false,
+      "automerge": false
     },
     {
       "description": "After an ONNX Runtime bump, refresh ORT_SHA256 in the runner Containerfile. The NuGet package is checked against the SHA512 NuGet records for it before its sha256 is written (#9121, #9759)",

@@ -423,7 +423,7 @@ func openCodeInstructionsConfig(repoDir string) string {
 // loaded as mode "primary". It catches a silent fallback to the default agent
 // (*:allow) from a frontmatter parse failure or mode:subagent.
 func openCodeVerifyAgent(sandboxName, agentName string, r OpenCodeRuntime) error {
-	cmd := codexHookScriptsGuard(r.ConfigDir()+"/plugins", map[string]string{openCodeHooksExtensionFile: codexAssetSHA256(openCodeHookAdapter)}) + " && " + strings.Join(r.EnvExports(), " && ") + " && " + fmt.Sprintf("cd %s && ", shellQuote(r.WorkspaceDir())) +
+	cmd := codexHookScriptsGuard(r.ConfigDir()+"/plugins", map[string]string{openCodeHooksExtensionFile: codexAssetSHA256(openCodeHookAdapter)}) + " && " + strings.Join(r.launchEnvExports(), " && ") + " && " + fmt.Sprintf("cd %s && ", shellQuote(r.WorkspaceDir())) +
 		openCodePinnedCommand("OPENCODE_CONFIG_DIR="+shellQuote(r.ConfigDir())+" ", " debug agent "+shellQuote(openCodeValidatedArg(agentName))+" 2>/dev/null")
 	stdout, stderr, exitCode, err := sandbox.Exec(sandboxName, cmd, 30*time.Second)
 	if err != nil {

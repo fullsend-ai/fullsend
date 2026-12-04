@@ -68,7 +68,7 @@ function bashCommands(command, cfg, allowParameterExpansion = false) {
       if (!allowParameterExpansion && first.includes("/")) deny("Bash policy rejects path-qualified program names with trusted patterns");
       if (!/^[A-Za-z0-9_./-]+$/.test(first) ||
           (cfg.bashBuiltins.includes(first) && !cfg.bashSafeBuiltins.includes(first)) ||
-          ["sh", "bash", "env", "nohup", "nice", "timeout", "xargs"].includes(first)) {
+          ["sh", "bash", "dash", "ash", "zsh", "ksh", "fish", "env", "nohup", "nice", "timeout", "xargs", "stdbuf", "setsid", "ionice", "chroot", "flock"].includes(first)) {
         deny("Bash policy rejects environment assignments and shell wrappers");
       }
       if (first === "printf") {

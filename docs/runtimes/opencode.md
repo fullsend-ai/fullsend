@@ -150,7 +150,11 @@ example above.
   `[...]`) and tilde expansion (`~`) for the same reason. Quote these
   characters to pass them literally.
   Program-name allowlists restrict executable names, not every capability of an
-  allowed program.
+  allowed program. Known shells and execution wrappers, including `dash`,
+  `stdbuf`, `setsid`, `ionice`, `chroot`, and `flock`, are rejected under either
+  restriction. A wildcard allow with argument-specific denies cannot constrain
+  code run by `python3 -c` or `node -e`. Use a narrow program-name allowlist and
+  admit interpreters only when their capabilities are intended.
   Unlike pi's advisory default, OpenCode enforces the declared list without an
   opt-in switch. Agent instructions must use the commands they declare; see
   [agents#1821](https://github.com/fullsend-ai/agents/issues/1821) for the scribe
@@ -169,7 +173,9 @@ example above.
   missing signal detects an unhooked iteration after it exits; it does not prevent that iteration's
   side effects. Verification still runs when transcript or exit-status
   persistence fails; missing activation takes precedence as exit 99.
-  Preflight activation prevention remains follow-up hardening alongside #9022.
+  Preflight activation prevention is tracked in
+  [#9207](https://github.com/fullsend-ai/fullsend/issues/9207); trusted adapter
+  storage is tracked in [#9022](https://github.com/fullsend-ai/fullsend/issues/9022).
   Each intercepted tool call rechecks the script directory. Native
   write/edit/patch tools cannot write outside the workspace or into `.env`,
   `.env.d`, `.fullsend`, `.security`, `bin` or `runner-state`, including via symlinks.
@@ -206,6 +212,8 @@ At launch, the runner drops every `OPENCODE_*` assignment from agent-writable
 environment files and clears inherited variables with that prefix. It then
 restores its own config directory, isolation settings, and the trusted policy
 captured at bootstrap. There are no exceptions for agent-supplied names.
+The runner sets these controls directly at launch rather than writing them to
+the workspace `.env`, so ordinary launches produce no override warnings.
 Initial trusted `OPENCODE_CONFIG_CONTENT` configuration still follows steps 1
 and 2 above. Experimental modes, including background subagents, are disabled;
 ordinary foreground Tasks still follow the configured permissions.

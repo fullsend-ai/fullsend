@@ -66,6 +66,25 @@ test("restricted Bash rejects variable-setting and shell-state builtins", async 
   }
 });
 
+test("restricted Bash rejects shells and execution wrappers even when named in the allowlist", async (t) => {
+  const commands = [
+    "sh -c 'rm -rf x'", "bash -c 'rm -rf x'", "dash -c 'rm -rf x'",
+    "ash -c 'rm -rf x'", "zsh -c 'rm -rf x'", "ksh -c 'rm -rf x'",
+    "fish -c 'rm -rf x'", "env rm -rf x", "nohup rm -rf x", "nice rm -rf x",
+    "timeout 1 rm -rf x", "xargs rm -rf x", "stdbuf -oL rm -rf x",
+    "setsid rm -rf x", "ionice rm -rf x", "chroot / rm -rf x", "flock lock rm -rf x",
+  ];
+  for (const policy of [
+    { bashAllowlist: commands.map((command) => command.split(" ")[0]) },
+    { permission: { bash: { "*": "allow", "rm *": "deny" } } },
+  ]) {
+    const h = await setup(t, policy);
+    for (const command of commands) {
+      await assert.rejects(h.before("bash", { command }), /environment assignments and shell wrappers/, command);
+    }
+  }
+});
+
 test("restricted Bash permits only vetted builtins from the shared inventory", async (t) => {
   const blocked = bashPolicy.bashBuiltins.filter((name) => !bashPolicy.bashSafeBuiltins.includes(name));
   for (const policy of [

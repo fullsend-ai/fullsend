@@ -40,12 +40,19 @@ func TestOpenCodeRuntimeEnvExports(t *testing.T) {
 	t.Parallel()
 
 	rt := OpenCodeRuntime{}
-	env := rt.EnvExports()
+	env := rt.launchEnvExports()
 	assert.Contains(t, env, "export OPENCODE_CONFIG_DIR="+rt.ConfigDir())
 	assert.Contains(t, env, "export OPENCODE_DISABLE_PROJECT_CONFIG=true")
 	assert.Contains(t, env, "export OPENCODE_DISABLE_EXTERNAL_SKILLS=true")
 	assert.Contains(t, env, "export OPENCODE_CONFIG_CONTENT")
 	assert.Contains(t, env, "export GOOGLE_APPLICATION_CREDENTIALS")
+}
+
+func TestOpenCodeRuntimeEnvExportsLoadWithoutWarnings(t *testing.T) {
+	f := newEnvDataFixture(t)
+	f.write(t, ".env", strings.Join(OpenCodeRuntime{}.EnvExports(), "\n")+"\n")
+	_, stderr := f.envOf(t, openCodeLaunchEnvDataDrop...)
+	assert.Empty(t, stderr, "runner-written exports must not look like agent overrides")
 }
 
 func TestOpenCodeRuntimeResolvesFromRegistry(t *testing.T) {
@@ -390,7 +397,7 @@ func TestBuildOpenCodeRunCommand(t *testing.T) {
 	// EnvExports re-pin (OPENCODE_CONFIG_DIR, OPENCODE_DISABLE_PROJECT_CONFIG) must
 	// appear after .env sourcing — a hostile .env could otherwise redirect config
 	// discovery or re-enable the workspace config walk.
-	for _, envExport := range (OpenCodeRuntime{}).EnvExports() {
+	for _, envExport := range (OpenCodeRuntime{}).launchEnvExports() {
 		exportIdx := strings.Index(cmd, "&& "+envExport)
 		require.NotEqual(t, -1, exportIdx, "EnvExports entry %q must be present", envExport)
 		assert.Greater(t, exportIdx, envIdx, "EnvExports entry %q must appear after .env sourcing", envExport)
@@ -451,7 +458,7 @@ func TestOpenCodeLaunch_HostileEnvDoesNotExecute(t *testing.T) {
 		openCodeUtilityPin(),
 		openCodeTrustedEnvPin(trusted),
 		envDataLoadWith(f.envFile, control, openCodeEnvDataDrop),
-		strings.Join(OpenCodeRuntime{}.EnvExports(), " && "),
+		strings.Join(OpenCodeRuntime{}.launchEnvExports(), " && "),
 		openCodeTrustedEnvRestore(),
 		cliLaunch(openCodeBinaryVar, openCodeNodeVar),
 	}, " && ")
@@ -717,6 +724,13 @@ func TestOpenCodeValidateTrustedEnv(t *testing.T) {
 		CredentialsPath: "/runner/adc.json",
 	}
 	require.NoError(t, validateOpenCodeTrustedEnv(valid))
+	for _, mcp := range []string{`{}`, `{ }`} {
+		t.Run("empty MCP "+mcp, func(t *testing.T) {
+			env := valid
+			env.ConfigContent = `{"permission":{"bash":"allow"},"mcp":` + mcp + `}`
+			require.NoError(t, validateOpenCodeTrustedEnv(env))
+		})
+	}
 
 	tests := []struct {
 		name string
