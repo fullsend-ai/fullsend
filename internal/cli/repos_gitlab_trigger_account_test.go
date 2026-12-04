@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"net/http"
 	"strings"
 	"testing"
@@ -30,21 +31,81 @@ func TestMaybeConvergeGitLabTriggerAccount_SkipsNonLiveClient(t *testing.T) {
 	assert.Nil(t, st.GitLabTriggerAccount)
 }
 
-// A dry run reports what would happen and calls GitLab for nothing: the server
-// catch-all route fails the test on any request.
-func TestMaybeConvergeGitLabTriggerAccount_DryRunMakesNoRequests(t *testing.T) {
+// gitlabDryRunServer answers the read-only requests a dry run makes: the
+// project (default branch "main") and committed files (rootCI for the root
+// .gitlab-ci.yml when non-empty; every other file is absent). Any other method
+// fails the test, so the dry run makes no mutation. projectStatus overrides
+// the project response status when non-zero.
+func gitlabDryRunServer(t *testing.T, rootCI string, projectStatus int) forge.Client {
+	t.Helper()
 	s := newSATestServer(t)
-	s.handle("/", func(_ http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected request %s %s during a dry run", r.Method, r.URL.Path)
+	s.handle("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected request %s %s during a dry run", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+			return
+		}
+		const proj = "/api/v4/projects/g%2Fp"
+		p := r.URL.EscapedPath()
+		switch {
+		case p == proj && projectStatus != 0:
+			w.WriteHeader(projectStatus)
+			writeSAJSON(w, map[string]any{"message": "boom"})
+		case p == proj:
+			writeSAJSON(w, map[string]any{"id": 1, "path_with_namespace": "g/p", "default_branch": "main"})
+		case p == proj+"/repository/files/.gitlab-ci.yml" && rootCI != "":
+			writeSAJSON(w, map[string]any{"content": base64.StdEncoding.EncodeToString([]byte(rootCI)), "encoding": "base64"})
+		case strings.HasPrefix(p, proj+"/repository/files/"):
+			w.WriteHeader(http.StatusNotFound)
+			writeSAJSON(w, map[string]any{"message": "404 File Not Found"})
+		default:
+			t.Errorf("unexpected request %s %s during a dry run", r.Method, p)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		}
 	})
-	var buf bytes.Buffer
-	var client forge.Client = s.client("admin-token")
-	_, isLive := client.(*gitlab.LiveClient)
+	client := s.client("admin-token")
+	var fc forge.Client = client
+	_, isLive := fc.(*gitlab.LiveClient)
 	require.True(t, isLive)
+	return fc
+}
 
+// A dry run reports what would happen and only reads from GitLab. A project
+// with no committed unrelated work prints no warning.
+func TestMaybeConvergeGitLabTriggerAccount_DryRunMakesNoMutations(t *testing.T) {
+	client := gitlabDryRunServer(t, "lint:\n  script: [./lint.sh]\n  rules:\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n", 0)
+	var buf bytes.Buffer
 	err := maybeConvergeGitLabTriggerAccount(context.Background(), &reposInstallConfig{dryRun: true}, client, ui.New(&buf), "g", "p", false, false, nil)
 	require.NoError(t, err)
 	assert.Contains(t, buf.String(), "Would converge the GitLab trigger account")
+	assert.NotContains(t, buf.String(), "Unrelated CI work")
+	assert.NotContains(t, buf.String(), "Could not verify")
+}
+
+// A dry run previews the unrelated-CI-work scan the real install runs
+// (#10113): a committed root job guarded only by the default branch would run
+// in the managed scheduled pipelines, so the preview warns and names it.
+func TestMaybeConvergeGitLabTriggerAccount_DryRunReportsUnrelatedCIWork(t *testing.T) {
+	client := gitlabDryRunServer(t, "deploy:\n  script: [./deploy.sh]\n  rules:\n    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH\n", 0)
+	var buf bytes.Buffer
+	err := maybeConvergeGitLabTriggerAccount(context.Background(), &reposInstallConfig{dryRun: true}, client, ui.New(&buf), "g", "p", false, false, nil)
+	require.NoError(t, err)
+	out := buf.String()
+	assert.Contains(t, out, "Would converge the GitLab trigger account")
+	assert.Contains(t, out, "[g/p] Unrelated CI work would run in Fullsend pipelines on the protected default branch, including the managed polling schedules this install would run there")
+	assert.Contains(t, out, "These findings would also defer trigger dispatch activation")
+	assert.Contains(t, out, `the committed .gitlab-ci.yml has job "deploy"`)
+	assert.Contains(t, out, "scheduled pipeline (source=schedule)")
+}
+
+// A dry run whose default branch cannot be read warns and still succeeds.
+func TestMaybeConvergeGitLabTriggerAccount_DryRunRepoReadFailureWarns(t *testing.T) {
+	client := gitlabDryRunServer(t, "", http.StatusForbidden)
+	var buf bytes.Buffer
+	err := maybeConvergeGitLabTriggerAccount(context.Background(), &reposInstallConfig{dryRun: true}, client, ui.New(&buf), "g", "p", false, false, nil)
+	require.NoError(t, err)
+	assert.Contains(t, buf.String(), "Would converge the GitLab trigger account")
+	assert.Contains(t, buf.String(), "[g/p] Could not verify that unrelated CI jobs are excluded")
 }
 
 // --reactivate-schedules reaches the trigger account lifecycle only while the

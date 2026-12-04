@@ -1178,7 +1178,11 @@ reason and resource IDs.
   per finding, about every committed CI job or include that a trigger, agent
   child (`source=pipeline`) or scheduled (`source=schedule`) pipeline would run
   besides fullsend's own, because the managed polling schedules run on the
-  protected default branch whichever route dispatches. `repos status` lists
+  protected default branch whichever route dispatches. `--dry-run` runs the
+  same read-only scan against the CI files committed on the default branch,
+  which on a project with no installation yet means the root `.gitlab-ci.yml`,
+  and prints the same findings. A default branch or file that cannot be read
+  produces a warning and does not fail the preview. `repos status` lists
   the same findings under `gitlab_unrelated_ci_work` whatever the trigger
   account's state. They are a warning and add no drift. The check only reads:
   every managed polling schedule (`fullsend slash poll`, `fullsend event poll`)
