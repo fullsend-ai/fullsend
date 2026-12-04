@@ -79,7 +79,9 @@ permission or higher; `/fs-code`, `/fs-fix`, and `/fs-retro` require
 write-level permission or higher (admin, maintain, or write). The PR
 author may always run `/fs-fix-stop` on their own PR; everyone else
 needs write-level permission or higher, and bot-authored comments
-cannot use it. In a repo that enables `owners_file`
+cannot use it. The `/fs-fix-stop` comment must contain only the
+command — no other text and no trailing punctuation — and it works on
+PRs only. In a repo that enables `owners_file`
 [authorization](../../reference/config-reference.md#authorization),
 `OWNERS` approvers can run every command and reviewers can run
 `/fs-triage` and `/fs-review`. Bot-to-bot agent handoffs are not affected because
