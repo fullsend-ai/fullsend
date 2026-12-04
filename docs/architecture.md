@@ -256,13 +256,14 @@ repo baseline and overrides)
   harness file. It cannot add `env` variables the harness does not declare,
   and run, lint, lock and dispatch all compose it
   ([ADR 0162](ADRs/0162-agent-entries-may-carry-harness-overrides.md)).
-- Code run target branch (target state): fullsend resolves the branch before the sandbox
-  starts, from a `--branch` flag on `/fs-code` or a `target-branch/<name>`
-  label on the work item, and otherwise uses the repository's default
-  branch. It checks the branch against `branches.allowed` in
-  `config.yaml` and stops the run with a comment when the branch is not
-  allowed; the agent does not choose
-  ([ADR 0179](ADRs/0179-resolve-the-code-run-target-branch-before-the-sandbox.md),
+- Work item target branch (target state): for every run that starts from a
+  work item, fullsend resolves the branch before the sandbox starts, from a
+  `--target-branch` flag on the starting command or a `target-branch/<name>` label
+  on the work item, and otherwise uses the repository's default branch. It
+  checks the branch against `target_branches.allowed` in `config.yaml` and stops
+  the run with a comment when the branch is not allowed; agents do not
+  choose. Runs that start from a pull request keep using its base branch
+  ([ADR 0179](ADRs/0179-resolve-the-work-item-target-branch-before-the-sandbox.md),
   superseding [ADR 0053](ADRs/0053-agent-driven-branch-targeting.md)).
 - Harness trigger expressions: each harness may declare an optional CEL
   `trigger` boolean evaluated against a required forge-neutral normalized

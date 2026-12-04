@@ -16,7 +16,7 @@ Date: 2026-06-17
 
 ## Status
 
-Superseded by [ADR 0179](0179-resolve-the-code-run-target-branch-before-the-sandbox.md)
+Superseded by [ADR 0179](0179-resolve-the-work-item-target-branch-before-the-sandbox.md)
 
 ## Context
 
