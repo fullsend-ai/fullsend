@@ -1302,6 +1302,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// credentials (#5832, #6649).
 		return harnessEnvExpand(key)
 	}
+	// A harness that opts in to Jira filing (FULLSEND_TRACKER=jira) needs the
+	// credential before it can authenticate, so a forge-originated run with
+	// that overlay refuses validation instead of starting and then exiting in
+	// the pre-script with no forge summary (#9860).
+	jiraFilingRequested := harnessRequestsJiraFiling(h)
 	lookup := func(key string) (string, bool) {
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
@@ -1310,7 +1315,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// Unlike expander (which silently returns "" to produce an empty
 		// expansion), lookup returns false so ValidateRunnerEnvWith treats
 		// the reference as an unresolvable variable and fails validation.
-		return harnessEnvLookup(key)
+		// The run source and the harness's Jira-filing opt-in decide whether
+		// the Jira credential is required (#9860).
+		return harnessEnvLookupForSource(key, sOpts.trackerSource, jiraFilingRequested)
 	}
 	// Runner secrets (ADR 0136) may be referenced only from env.runner.
 	// Refuse every other reference first, so the secret-aware lookup below
@@ -1412,8 +1419,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}
 	// An optional key such as FULLSEND_JIRA_EMAIL that resolved empty is
-	// omitted, so scripts see it absent rather than empty (#9079).
-	dropEmptyOptionalRunnerEnv(effectiveRunnerEnv)
+	// omitted, so scripts see it absent rather than empty (#9079). On a
+	// forge-originated run that does not opt in to Jira filing,
+	// FULLSEND_JIRA_TOKEN is optional too (#9860).
+	dropEmptyOptionalRunnerEnv(effectiveRunnerEnv, sOpts.trackerSource, jiraFilingRequested)
 	// NOTE: after this point h.RunnerEnv contains the merged effective set
 	// (runner_env + env.runner), not just the declared runner_env entries.
 	h.RunnerEnv = effectiveRunnerEnv
@@ -3875,13 +3884,53 @@ func isOptionalHarnessEnvKey(key string) bool {
 		(strings.TrimSpace(os.Getenv(jira.ClientIDEnvVar)) != "" || strings.TrimSpace(os.Getenv(jira.ClientSecretEnvVar)) != "")
 }
 
-// dropEmptyOptionalRunnerEnv removes isOptionalHarnessEnvKey entries whose
-// value is empty or whitespace from runnerEnv, so a host-side script gets
-// no variable rather than an empty one. The shared Jira client trims the
+// isOptionalHarnessEnvKeyForSource reports whether key may be unset for a run
+// whose normalized source is source and whose harness does or does not ask to
+// file results in Jira (jiraFiling). It extends isOptionalHarnessEnvKey with
+// the forge-originated Jira case: a harness overlay may declare
+// FULLSEND_JIRA_TOKEN to file results in Jira from a GitHub or GitLab event,
+// and a repository that has no Jira credential must still run the agent and
+// post its forge results instead of aborting validation (#9860). A
+// Jira-originated run keeps the credential required, and so does a harness
+// that opts in with FULLSEND_TRACKER=jira: it asks the agent to authenticate
+// before it can post anything, so validation refuses the run instead of
+// letting the pre-script exit with no forge summary (#9860 review).
+func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool {
+	if isOptionalHarnessEnvKey(key) {
+		return true
+	}
+	if key != jira.TokenEnvVar {
+		return false
+	}
+	return !isJiraRunSource(source) && !jiraFiling
+}
+
+// isJiraRunSource reports whether source names the Jira tracker. An unknown
+// source is treated as non-Jira: only an explicit Jira provenance makes the
+// Jira token required.
+func isJiraRunSource(source string) bool {
+	return strings.EqualFold(strings.TrimSpace(source), string(normevent.SystemJira))
+}
+
+// harnessRequestsJiraFiling reports whether the harness sets
+// FULLSEND_TRACKER=jira in env.runner. That is the documented opt-in for
+// filing results in Jira from a run that did not originate there (the retro
+// overlay), so it decides whether a forge-originated run must carry the Jira
+// credential.
+func harnessRequestsJiraFiling(h *harness.Harness) bool {
+	if h == nil || h.Env == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(h.Env.Runner["FULLSEND_TRACKER"]), "jira")
+}
+
+// dropEmptyOptionalRunnerEnv removes isOptionalHarnessEnvKeyForSource entries
+// whose value is empty or whitespace from runnerEnv, so a host-side script
+// gets no variable rather than an empty one. The shared Jira client trims the
 // credentials the same way before choosing the auth mode.
-func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string) {
+func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jiraFiling bool) {
 	for k, v := range runnerEnv {
-		if isOptionalHarnessEnvKey(k) && strings.TrimSpace(v) == "" {
+		if isOptionalHarnessEnvKeyForSource(k, source, jiraFiling) && strings.TrimSpace(v) == "" {
 			delete(runnerEnv, k)
 		}
 	}
@@ -4004,15 +4053,25 @@ func expandRunnerEntry(key, v string, expander func(string) string) string {
 	return os.Expand(v, expander)
 }
 
-// harnessEnvLookup is the lookup used by ValidateRunnerEnvWith. Denied keys
-// return false so a harness that references them fails validation rather
-// than expanding empty. Keys isOptionalHarnessEnvKey matches always
-// resolve, to their value or empty.
+// harnessEnvLookup is the lookup used by ValidateRunnerEnvWith for callers
+// with no run source (tests, and the strict default). Denied keys return
+// false so a harness that references them fails validation rather than
+// expanding empty. Keys isOptionalHarnessEnvKey matches always resolve, to
+// their value or empty.
 func harnessEnvLookup(key string) (string, bool) {
+	return harnessEnvLookupForSource(key, string(normevent.SystemJira), false)
+}
+
+// harnessEnvLookupForSource is harnessEnvLookup for a run whose normalized
+// source is source and whose harness does or does not opt in to Jira filing.
+// It is the lookup fullsend run uses, so a Jira overlay on a forge-originated
+// run may reference an absent FULLSEND_JIRA_TOKEN unless the overlay asks to
+// file in Jira (#9860).
+func harnessEnvLookupForSource(key, source string, jiraFiling bool) (string, bool) {
 	if harnessExpansionDenied(key) {
 		return "", false
 	}
-	if isOptionalHarnessEnvKey(key) {
+	if isOptionalHarnessEnvKeyForSource(key, source, jiraFiling) {
 		return os.Getenv(key), true
 	}
 	return os.LookupEnv(key)

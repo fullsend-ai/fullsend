@@ -2732,6 +2732,26 @@ jobs:
           FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
         run: bash .github/scripts/setup-agent-env.sh
 
+      # Export the site URL only when one is configured. An empty step env
+      # entry still satisfies a harness ${JIRA_BASE_URL} reference, which
+      # would let Jira-filing scripts run with no site URL; a missing entry
+      # fails run validation early instead, naming JIRA_BASE_URL. A
+      # Jira-originated run would replace the value from tracker.jira, but
+      # retro never dispatches from Jira (#9860).
+      - name: Resolve Jira site URL
+        env:
+          JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${JIRA_BASE_URL_INPUT}" ]]; then
+            exit 0
+          fi
+          if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'* || "${JIRA_BASE_URL_INPUT}" == *$'\r'* ]]; then
+            echo "::error::JIRA_BASE_URL must not contain a newline"
+            exit 1
+          fi
+          printf 'JIRA_BASE_URL=%s\n' "${JIRA_BASE_URL_INPUT}" >> "${GITHUB_ENV}"
+
       - name: Run retro agent
         id: run-agent
         uses: ./.defaults/
@@ -2763,10 +2783,15 @@ jobs:
           agent: retro
           gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
           gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          # Retro files its proposals in Jira when the repo opts in with
+          # FULLSEND_TRACKER=jira, and that path starts from a forge event
+          # (a closed PR/MR or /fs-retro). Forward the credential set on
+          # every retro run; when the secrets are absent the inputs stay
+          # empty and the credential is optional at run validation (#9860).
+          jira-token: ${{ secrets.FULLSEND_JIRA_TOKEN }}
+          jira-email: ${{ secrets.FULLSEND_JIRA_EMAIL }}
+          jira-client-id: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
+          jira-client-secret: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}
           runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
           fullsend-dir: .fullsend
           version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
@@ -3377,10 +3402,15 @@ jobs:
           agent: ${{ matrix.agent }}
           gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
           gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          # Jira-originated runs need the credential set for Jira work-item
+          # status. Retro runs need it even when the event came from the
+          # forge, because retro may file proposals in Jira when the repo
+          # opts in with FULLSEND_TRACKER=jira (#9860). Other forge-originated
+          # agents get no Jira credential.
+          jira-token: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_TOKEN || '' }}
+          jira-email: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_EMAIL || '' }}
+          jira-client-id: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
+          jira-client-secret: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
           role: ${{ matrix.role }}
           runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
           version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
