@@ -21,6 +21,12 @@ A fourth consumer, **devmint** (used in e2e tests), also constructs
 `NewJWKSVerifier` and passes its own PEM accessor via the same
 `NewHandler` interface.
 
+Merging a change to mint code does not update a deployed mint, including
+the hosted mint. The change goes live only after an operator redeploys the
+mint with a CLI that contains it. In the PR description of a mint fix, say
+that the hosted mint needs a redeploy after the next release. See
+[When to redeploy](../guides/infrastructure/mint-administration.md#when-to-redeploy).
+
 ## Layering
 
 ```
