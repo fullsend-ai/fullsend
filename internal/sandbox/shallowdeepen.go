@@ -7,7 +7,9 @@ import (
 	"crypto/sha1" //nolint:gosec // Git's SHA-1 object format: object IDs are SHA-1 by definition
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -18,22 +20,26 @@ import (
 )
 
 // This file verifies a sandbox shallow deepen. A returned .git/shallow cutoff
-// the host did not capture is accepted only when the host proves it is an
-// ancestor of a trusted cutoff the sandbox moved, walking commit objects whose
-// bytes hash to their object IDs. Git's own ancestry commands do not re-hash
-// objects, so a planted loose object with a forged parent line could otherwise
-// make an unrelated commit look like an ancestor.
+// the host did not capture is accepted only when it was not already visible to
+// the host and the host proves it is an ancestor of a trusted cutoff the
+// sandbox moved, walking every commit exposed behind every removed trusted
+// cutoff and verifying its bytes hash to its object ID. Git's own ancestry
+// commands do not re-hash objects, so a planted loose object with a forged
+// parent line could otherwise make an unrelated commit look like an ancestor.
 
 // Limits on the deepen verification. They are variables so tests can lower
 // them.
 var (
 	// maxShallowEntries caps the entries in a returned shallow file.
 	maxShallowEntries = 65536
-	// maxShallowWalkCommits caps the commit objects the walk reads.
+	// maxShallowWalkCommits caps the commit objects the walk queues and reads.
 	maxShallowWalkCommits = 200000
+	// maxShallowVisibleCommits caps the pre-upload visible commits recorded for
+	// a shallow repository.
+	maxShallowVisibleCommits = 200000
 	// maxShallowCommitBytes caps the size of one commit object.
 	maxShallowCommitBytes = int64(1 << 20)
-	// shallowWalkTimeout bounds one git dir's walk.
+	// shallowWalkTimeout bounds one git dir's walk and visible-commit capture.
 	shallowWalkTimeout = 60 * time.Second
 )
 
@@ -105,19 +111,96 @@ func parseShallowEntries(data []byte, hexLen int) ([]string, error) {
 
 // commitObjectID returns the object ID of a commit with this body in the
 // trusted object format.
-func commitObjectID(objectFormat string, body []byte) string {
-	header := "commit " + strconv.Itoa(len(body)) + "\x00"
-	if objectFormat == "sha256" {
-		h := sha256.New()
-		h.Write([]byte(header))
-		h.Write(body)
-		return hex.EncodeToString(h.Sum(nil))
+func commitObjectID(objectFormat string, body []byte) (string, error) {
+	var h hash.Hash
+	switch objectFormat {
+	case "sha1":
+		// nosemgrep: go.lang.security.audit.crypto.use-of-sha1
+		h = sha1.New() //nolint:gosec // Git's SHA-1 object format: object IDs are SHA-1 by definition
+	case "sha256":
+		h = sha256.New()
+	default:
+		return "", shallowContentErrorf("unsupported trusted object format %q", objectFormat)
 	}
-	// nosemgrep: go.lang.security.audit.crypto.use-of-sha1
-	h := sha1.New() //nolint:gosec // Git's SHA-1 object format: object IDs are SHA-1 by definition
+	header := "commit " + strconv.Itoa(len(body)) + "\x00"
 	h.Write([]byte(header))
 	h.Write(body)
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// captureTrustedVisibleCommits lists every commit visible in a trusted shallow
+// git dir (all refs plus HEAD, respecting its .git/shallow boundary and
+// ignoring replacement refs). If the count exceeds maxShallowVisibleCommits it
+// returns (nil, true, nil) so any later new cutoff fails closed.
+func captureTrustedVisibleCommits(cwd, gitDir string) (map[string]struct{}, bool, error) {
+	if maxShallowVisibleCommits < 0 {
+		return nil, true, nil
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil, false, err
+	}
+	absGitDir, err := filepath.Abs(gitDir)
+	if err != nil {
+		return nil, false, err
+	}
+
+	args := []string{
+		"--no-replace-objects",
+		"--git-dir=" + absGitDir,
+		"rev-list",
+		fmt.Sprintf("--max-count=%d", maxShallowVisibleCommits+1),
+		"--all",
+	}
+	// Include HEAD explicitly so a detached HEAD is covered alongside --all.
+	// An unborn HEAD exits 1 from rev-parse --verify and is omitted.
+	headOut, headErr := runBoundedGit(absCwd, absGitDir, nil, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+	if headErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(headErr, &exitErr) || exitErr.ExitCode() != 1 {
+			return nil, false, fmt.Errorf("resolving trusted HEAD in %s: %w", absGitDir, headErr)
+		}
+	} else if headOID := strings.TrimSpace(string(headOut)); headOID != "" {
+		args = append(args, headOID)
+	}
+	args = append(args, "--")
+
+	ctx, cancel := context.WithTimeout(context.Background(), shallowWalkTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = absCwd
+	cmd.Env = isolatedGitEnv()
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, false, fmt.Errorf("git rev-list: %w", ctxErr)
+	}
+	if runErr != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, false, fmt.Errorf("git rev-list: %w: %s", runErr, msg)
+		}
+		return nil, false, fmt.Errorf("git rev-list: %w", runErr)
+	}
+
+	visible := make(map[string]struct{})
+	scanner := bufio.NewScanner(&stdout)
+	for scanner.Scan() {
+		oid := strings.TrimSpace(scanner.Text())
+		if oid == "" {
+			continue
+		}
+		if len(visible) >= maxShallowVisibleCommits {
+			return nil, true, nil
+		}
+		visible[oid] = struct{}{}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, false, fmt.Errorf("reading git rev-list output: %w", err)
+	}
+	return visible, false, nil
 }
 
 // commitParents parses the parent IDs of a commit body the way Git does: a
@@ -231,7 +314,9 @@ func (r *commitReader) failure(err error) error {
 }
 
 // readCommit returns the body of commit oid. A missing object, another object
-// type, or an oversized object is a content failure.
+// type, an oversized object, or a truncated/unterminated body after cat-file
+// has announced a commit is a content failure. Timeouts, process start
+// failures, and pipe write failures stay untagged.
 func (r *commitReader) readCommit(oid string) ([]byte, error) {
 	if _, err := io.WriteString(r.stdin, oid+"\n"); err != nil {
 		return nil, r.failure(err)
@@ -259,10 +344,16 @@ func (r *commitReader) readCommit(oid string) ([]byte, error) {
 	}
 	buf := make([]byte, size+1)
 	if _, err := io.ReadFull(r.stdout, buf); err != nil {
-		return nil, r.failure(err)
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			r.close()
+			return nil, fmt.Errorf("git cat-file: %w", ctxErr)
+		}
+		r.close()
+		return nil, shallowContentErrorf("commit %s is truncated or corrupt: %v", oid, err)
 	}
 	if buf[size] != '\n' {
-		return nil, r.failure(fmt.Errorf("unterminated object %s", oid))
+		r.close()
+		return nil, shallowContentErrorf("commit %s has an unterminated object body", oid)
 	}
 	return buf[:size], nil
 }
@@ -270,10 +361,12 @@ func (r *commitReader) readCommit(oid string) ([]byte, error) {
 // verifyShallowDeepen checks a returned shallow file that names cutoffs absent
 // from the trusted one and returns the canonical file to write: the returned
 // entries, sorted and de-duplicated, rebuilt by the host. Every new cutoff must
-// be reached by walking parents back from the trusted cutoffs the sandbox
-// removed, and every commit read on the way must hash to its object ID. The
-// walk stops at returned cutoffs, whose parents a shallow repository lacks.
-func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedData, returnedData []byte) ([]byte, error) {
+// not have been visible in the trusted pre-upload repository, and must be
+// reached by walking parents breadth-first from every trusted cutoff the
+// sandbox removed until the queue is empty. Returned cutoffs are read and
+// hash-checked as leaves without expanding their parents, and every commit
+// exposed by the walk must hash to its object ID.
+func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedState shallowState, returnedData []byte) ([]byte, error) {
 	hexLen := objectIDHexLen(objectFormat)
 	if hexLen == 0 {
 		return nil, shallowContentErrorf("the trusted object format %q is not known, so new cutoffs cannot be verified", objectFormat)
@@ -282,9 +375,15 @@ func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedData, returned
 	if err != nil {
 		return nil, err
 	}
+	if trustedState.Visible == nil {
+		if trustedState.VisibleCapped {
+			return nil, shallowContentErrorf("trusted repository has more than %d visible commits, so new cutoffs cannot be verified", maxShallowVisibleCommits)
+		}
+		return nil, shallowContentErrorf("trusted visible commits were not captured, so new cutoffs cannot be verified")
+	}
 	trusted := make(map[string]bool)
 	var trustedOrder []string
-	for _, entry := range strings.Fields(string(trustedData)) {
+	for _, entry := range strings.Fields(string(trustedState.Data)) {
 		if !trusted[entry] {
 			trusted[entry] = true
 			trustedOrder = append(trustedOrder, entry)
@@ -295,6 +394,9 @@ func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedData, returned
 	for _, entry := range returned {
 		returnedSet[entry] = true
 		if !trusted[entry] {
+			if _, visible := trustedState.Visible[entry]; visible {
+				return nil, shallowContentErrorf("returned cutoff %s was already visible in the trusted repository", entry)
+			}
 			pending[entry] = true
 		}
 	}
@@ -309,6 +411,9 @@ func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedData, returned
 		}
 		if !validObjectID(entry, hexLen) {
 			return nil, shallowContentErrorf("a trusted cutoff is not a %d-character lowercase hex object ID", hexLen)
+		}
+		if len(visited) >= maxShallowWalkCommits {
+			return nil, shallowContentErrorf("verifying new cutoffs needs more than %d commits", maxShallowWalkCommits)
 		}
 		visited[entry] = true
 		queue = append(queue, entry)
@@ -336,27 +441,30 @@ func verifyShallowDeepen(cwd, gitDir, objectFormat string, trustedData, returned
 	return out.Bytes(), nil
 }
 
-// walkToCutoffs walks parents breadth-first from queue, removing each new
-// cutoff it reaches from pending. It stops once pending is empty.
+// walkToCutoffs walks parents breadth-first from every removed trusted cutoff
+// in queue until the queue is empty, reading and hash-checking every commit
+// exposed. Returned cutoffs are read and hash-checked as leaves without
+// expanding their parents, and each reached new cutoff is removed from pending.
+// Every queued commit counts against maxShallowWalkCommits.
 func walkToCutoffs(cwd, gitDir, objectFormat string, hexLen int, queue []string, visited, returned, pending map[string]bool) error {
 	reader, err := startCommitReader(cwd, gitDir)
 	if err != nil {
 		return err
 	}
 	defer reader.close()
-	visits := 0
-	for len(queue) > 0 && len(pending) > 0 {
+	for len(queue) > 0 {
 		oid := queue[0]
+		queue[0] = ""
 		queue = queue[1:]
-		visits++
-		if visits > maxShallowWalkCommits {
-			return shallowContentErrorf("verifying new cutoffs needs more than %d commits", maxShallowWalkCommits)
-		}
 		body, err := reader.readCommit(oid)
 		if err != nil {
 			return err
 		}
-		if commitObjectID(objectFormat, body) != oid {
+		actualOID, err := commitObjectID(objectFormat, body)
+		if err != nil {
+			return err
+		}
+		if actualOID != oid {
 			return shallowContentErrorf("commit object %s does not hash to its object ID", oid)
 		}
 		if returned[oid] {
@@ -371,12 +479,10 @@ func walkToCutoffs(cwd, gitDir, objectFormat string, hexLen int, queue []string,
 			if visited[parent] {
 				continue
 			}
-			visited[parent] = true
-			if returned[parent] && !pending[parent] {
-				// A still-trusted returned cutoff: Git already treats it as a
-				// boundary, so there is nothing to verify behind it.
-				continue
+			if len(visited) >= maxShallowWalkCommits {
+				return shallowContentErrorf("verifying new cutoffs needs more than %d commits", maxShallowWalkCommits)
 			}
+			visited[parent] = true
 			queue = append(queue, parent)
 		}
 	}

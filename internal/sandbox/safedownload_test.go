@@ -4116,8 +4116,12 @@ func TestSafeDownload_PreservesTrustedShallowBoundary(t *testing.T) {
 			trusted := RepositorySnapshot{}
 			if tc.trusted != "" {
 				trusted = RepositorySnapshot{
-					shallow: shallowState{Present: true, Data: []byte(oid(tc.trusted) + "\n")},
-					format:  gitConfigFormat{version: "0", objectFormat: "sha1", refStorage: "files"},
+					shallow: shallowState{
+						Present: true,
+						Data:    []byte(oid(tc.trusted) + "\n"),
+						Visible: map[string]struct{}{oid(tc.trusted): {}},
+					},
+					format: gitConfigFormat{version: "0", objectFormat: "sha1", refStorage: "files"},
 				}
 			}
 			serveDownloadFrom(t, r.dir)

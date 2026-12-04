@@ -878,31 +878,43 @@ operations use a temporary Git directory with host-created configuration, so
 downloaded configuration cannot run hooks during sanitization.
 
 Shallow state is handled separately from sanitization. Fullsend snapshots the
-root repository's and every module store's trusted `.git/shallow` state
-immediately before upload, then restores its exact bytes (or absence) before
-publication, host validation, and the post-script. Removing entries or
-unshallowing is allowed, but the original trusted marker is restored; fetching
-objects without changing the boundary is also allowed.
+root repository's and every module store's trusted `.git/shallow` state — and,
+when cutoffs are present, the set of commits already visible to the host —
+immediately before upload. Before publication, host validation, and the
+post-script, Fullsend restores the trusted `.git/shallow` bytes (or absence)
+unless a verified deepen moved the boundary, in which case the host writes the
+verified cutoffs. Removing entries or unshallowing is allowed, and restores the
+original trusted marker; fetching objects without changing the boundary is also
+allowed.
 
 A sandbox `git fetch --deepen` that only moves the boundary to older commits
-is accepted. Fullsend walks parents back from each trusted cutoff the sandbox
-moved, reading commits with `git cat-file --batch` and re-hashing every object
-in Go against the trusted object format (SHA-1 or SHA-256), because Git's
-ancestry commands do not re-hash objects and a planted loose object could
-forge a parent. Each new cutoff must be reached by that walk. On success the
-marker is rewritten as the sorted, de-duplicated cutoffs, built by the host,
-so host post-steps see the deepened boundary. Any other new boundary is
-rejected before publication, because agent-chosen cutoffs cannot be trusted.
-This includes a shallow fetch of an unrelated branch, a cutoff added when the
-trusted snapshot has no shallow marker, a missing or forged commit, a
-malformed entry, and a walk that exceeds its commit-count, commit-size or
-time limits. A timeout is not a content rejection. The simple alternative is
-to prepare history before upload, for example by setting `GIT_DEPTH: "0"` on
-the GitLab job. Restoration does not undo history rewrites or recover missing
-objects. A store
-the snapshot does not name fails the download when it returns a non-empty
-shallow boundary — a submodule cannot be shallow-initialized inside the
-sandbox — and an empty marker is removed; a plain target contributes no
+the host could not already see is accepted. Fullsend rejects any new cutoff
+that was already visible before upload (or when the pre-upload visible commit
+set exceeded its cap), so a deepen cannot narrow history on a branch or merge
+the host already had. Fullsend then walks parents breadth-first from every
+trusted cutoff the sandbox removed until the queue is empty, treating returned
+cutoffs as leaves without expanding their parents. It reads commits with
+`git cat-file --batch` and re-hashes every exposed commit in Go against the
+trusted object format (SHA-1 or SHA-256), because Git's ancestry commands do
+not re-hash objects and a planted loose object could forge a parent. Every
+exposed commit must be present and hash to its object ID, and every new cutoff
+must be reached by that walk. On success the host writes the sorted,
+de-duplicated cutoffs so host post-steps see the deepened boundary.
+
+Any other new boundary is rejected as a content failure before publication,
+because agent-chosen cutoffs cannot be trusted. This includes a shallow fetch
+of an unrelated branch, a new cutoff that was already visible before upload, a
+cutoff added when the trusted snapshot has no shallow marker or its visible
+commit set exceeded the cap, a missing, truncated, or forged commit, a
+malformed entry, and a walk that exceeds its commit-count or commit-size cap.
+A walk timeout is not a content rejection; it fails the download as a
+retryable error. The simple alternative is to prepare history before upload,
+for example by setting `GIT_DEPTH: "0"` on the GitLab job. Restoration does
+not undo history rewrites or recover missing objects.
+
+A store the snapshot does not name fails the download when it returns a
+non-empty shallow boundary — a submodule cannot be shallow-initialized inside
+the sandbox — and an empty marker is removed; a plain target contributes no
 trusted marker, so a checkout created in the sandbox must not introduce a
 shallow boundary.
 

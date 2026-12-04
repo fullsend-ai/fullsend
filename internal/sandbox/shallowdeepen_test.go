@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -196,6 +198,39 @@ func (fx *deepenFixture) removeObject(t *testing.T, oid string) {
 	require.NoError(t, os.Remove(fx.objectPath(oid)))
 }
 
+// truncateCommit replaces the loose object for oid with a zlib stream whose
+// header inflates cleanly (so git cat-file --batch prints "<oid> commit N")
+// but whose body is cut off before N bytes.
+func (fx *deepenFixture) truncateCommit(t *testing.T, oid string) {
+	t.Helper()
+	body := make([]byte, 512)
+	for i := range body {
+		body[i] = byte(33 + (i*73+i*i*19)%90)
+	}
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	_, err := fmt.Fprintf(zw, "commit %d\x00", len(body))
+	require.NoError(t, err)
+	_, err = zw.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	compressed := buf.Bytes()
+	require.Greater(t, len(compressed), 40)
+
+	fx.removeObject(t, oid)
+	require.NoError(t, os.WriteFile(fx.objectPath(oid), compressed[:len(compressed)/2], 0o444))
+
+	cmd := exec.Command("git", "--git-dir="+filepath.Join(fx.repo.dir, ".git"), "cat-file", "--batch")
+	cmd.Env = fx.repo.env
+	cmd.Stdin = strings.NewReader(oid + "\n")
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	err = cmd.Run()
+	require.Error(t, err, "git cat-file --batch must fail on a truncated loose object")
+	require.True(t, strings.HasPrefix(stdout.String(), fmt.Sprintf("%s commit %d\n", oid, len(body))),
+		"git cat-file --batch must announce the commit header before failing, got %q", stdout.String())
+}
+
 // forgeCommit replaces the loose object for oid with a commit whose parent is
 // parent. The bytes do not hash to oid, but Git reads them without checking.
 func (fx *deepenFixture) forgeCommit(t *testing.T, oid, parent string) {
@@ -230,9 +265,12 @@ func setShallowLimit[T any](t *testing.T, limit *T, value T) {
 
 func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 	type setup struct {
-		trusted      *string // nil means no trusted marker
-		returned     string
-		objectFormat *string // nil means the fixture format
+		trusted       *string // nil means no trusted marker
+		returned      string
+		objectFormat  *string  // nil means the fixture format
+		omitVisible   bool     // true leaves Visible nil (old/hand-built snapshot)
+		visibleCapped bool     // true marks the trusted visible set as capped
+		extraVisible  []string // extra commits visible in the trusted snapshot
 	}
 	str := func(s string) *string { return &s }
 	cases := []struct {
@@ -262,6 +300,78 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 				}
 				return lines(fx.orphan, fx.commits[1])
 			},
+		},
+		{
+			name: "removed trusted cutoff with genuine complete ancestry is accepted",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				// orphan is a root commit (complete ancestry behind it); dropping it
+				// while deepening commits[3] -> commits[1] verifies both sides.
+				return setup{
+					trusted:  str(lines(fx.commits[3], fx.orphan)),
+					returned: lines(fx.commits[1]),
+				}
+			},
+			wantShallow: func(fx *deepenFixture) string { return lines(fx.commits[1]) },
+		},
+		{
+			name: "removed trusted cutoff with forged parent is rejected",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				side1 := fx.repo.git("commit-tree", fx.tree, "-m", "side1")
+				side2 := fx.repo.git("commit-tree", fx.tree, "-p", side1, "-m", "side2")
+				fx.forgeCommit(t, side1, fx.orphan)
+				return setup{
+					trusted:  str(lines(fx.commits[3], side2)),
+					returned: lines(fx.commits[2]),
+				}
+			},
+			wantErr: "does not hash to its object ID",
+		},
+		{
+			name: "removed trusted cutoff with missing parent is rejected",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				side1 := fx.repo.git("commit-tree", fx.tree, "-m", "side1")
+				side2 := fx.repo.git("commit-tree", fx.tree, "-p", side1, "-m", "side2")
+				fx.removeObject(t, side1)
+				return setup{
+					trusted:  str(lines(fx.commits[3], side2)),
+					returned: lines(fx.commits[2]),
+				}
+			},
+			wantErr: "is missing",
+		},
+		{
+			name: "returned cutoff already visible in trusted repo is rejected",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				return setup{
+					trusted:      str(lines(fx.commits[3])),
+					returned:     lines(fx.commits[1]),
+					extraVisible: []string{fx.commits[1]},
+				}
+			},
+			wantErr: "already visible in the trusted repository",
+		},
+		{
+			name: "snapshot without visible set rejects new cutoffs",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				return setup{
+					trusted:     str(lines(fx.commits[3])),
+					returned:    lines(fx.commits[1]),
+					omitVisible: true,
+				}
+			},
+			wantErr: "trusted visible commits were not captured",
+		},
+		{
+			name: "visible-set cap exceeded rejects new cutoffs",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				setShallowLimit(t, &maxShallowVisibleCommits, 2)
+				return setup{
+					trusted:       str(lines(fx.commits[3])),
+					returned:      lines(fx.commits[1]),
+					visibleCapped: true,
+				}
+			},
+			wantErr: "more than 2 visible commits",
 		},
 		{
 			name: "cutoff that is not an ancestor is rejected",
@@ -310,6 +420,14 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 				return setup{trusted: str(lines(fx.commits[3])), returned: lines(fx.orphan)}
 			},
 			wantErr: "does not hash to its object ID",
+		},
+		{
+			name: "truncated commit object is rejected",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				fx.truncateCommit(t, fx.commits[2])
+				return setup{trusted: str(lines(fx.commits[3])), returned: lines(fx.commits[1])}
+			},
+			wantErr: "truncated or corrupt",
 		},
 		{
 			name: "missing parent object is rejected",
@@ -394,6 +512,18 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 			wantErr: "more than 2 commits",
 		},
 		{
+			name: "queue cap bounds octopus parents",
+			setup: func(t *testing.T, fx *deepenFixture) setup {
+				p1 := fx.repo.git("commit-tree", fx.tree, "-m", "p1")
+				p2 := fx.repo.git("commit-tree", fx.tree, "-m", "p2")
+				p3 := fx.repo.git("commit-tree", fx.tree, "-m", "p3")
+				oct := fx.repo.git("commit-tree", fx.tree, "-p", p1, "-p", p2, "-p", p3, "-m", "octopus")
+				setShallowLimit(t, &maxShallowWalkCommits, 3)
+				return setup{trusted: str(lines(oct)), returned: lines(p1)}
+			},
+			wantErr: "more than 3 commits",
+		},
+		{
 			name: "commit size cap is enforced",
 			setup: func(t *testing.T, fx *deepenFixture) setup {
 				setShallowLimit(t, &maxShallowCommitBytes, int64(16))
@@ -424,7 +554,20 @@ func TestRestoreTrustedShallow_VerifiesDeepen(t *testing.T) {
 					s := tc.setup(t, fx)
 					trusted := shallowState{}
 					if s.trusted != nil {
-						trusted = shallowState{Present: true, Data: []byte(*s.trusted)}
+						trusted = shallowState{
+							Present:       true,
+							Data:          []byte(*s.trusted),
+							VisibleCapped: s.visibleCapped,
+						}
+						if !s.omitVisible && !s.visibleCapped {
+							trusted.Visible = make(map[string]struct{})
+							for _, entry := range strings.Fields(*s.trusted) {
+								trusted.Visible[entry] = struct{}{}
+							}
+							for _, entry := range s.extraVisible {
+								trusted.Visible[entry] = struct{}{}
+							}
+						}
 					}
 					objectFormat := format
 					if s.objectFormat != nil {
@@ -458,7 +601,11 @@ func TestRestoreTrustedShallow_DeepenVerificationFailuresAreRetryable(t *testing
 	prepare := func(t *testing.T) (*deepenFixture, shallowState) {
 		fx := newDeepenFixture(t, "sha1")
 		require.NoError(t, os.WriteFile(filepath.Join(fx.repo.dir, ".git", "shallow"), []byte(lines(fx.commits[1])), 0o644))
-		return fx, shallowState{Present: true, Data: []byte(lines(fx.commits[3]))}
+		return fx, shallowState{
+			Present: true,
+			Data:    []byte(lines(fx.commits[3])),
+			Visible: map[string]struct{}{fx.commits[3]: {}},
+		}
 	}
 
 	t.Run("timeout", func(t *testing.T) {
@@ -488,6 +635,219 @@ func TestRestoreTrustedShallow_DeepenVerificationFailuresAreRetryable(t *testing
 		assert.False(t, errors.Is(err, ErrRepositoryRejected), "a missing Git is not a rejection: %v", err)
 		assert.Contains(t, err.Error(), "git cat-file")
 	})
+
+	t.Run("unterminated commit body is a content rejection", func(t *testing.T) {
+		fx, trusted := prepare(t)
+		installGitShim(t, fmt.Sprintf(`case "$*" in *cat-file*) read oid; printf '%%s commit 5\n12345X' "$oid"; exit 0 ;; esac`))
+		err := restoreTrustedShallow(fx.repo.dir, trusted, "sha1")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrRepositoryRejected), "an unterminated body must be rejected: %v", err)
+		assert.Contains(t, err.Error(), "unterminated object body")
+	})
+}
+
+func sortedShallowLines(s string) string {
+	f := strings.Fields(s)
+	sort.Strings(f)
+	return strings.Join(f, "\n") + "\n"
+}
+
+// newMergeNarrowingCheckout builds an upstream with main commits c[0]..c[7],
+// a side branch forked from c[2] merged back into main, and a depth-5 clone
+// whose trusted cutoffs are {c[0], c[4]}. Commit c[2] is visible before upload
+// via the side branch while also being an ancestor of cutoff c[4].
+func newMergeNarrowingCheckout(t *testing.T, objectFormat string) (*gitRepo, []string, RepositorySnapshot) {
+	t.Helper()
+	up := newFormatRepo(t, objectFormat)
+	var c []string
+	for i := 1; i <= 8; i++ {
+		c = append(c, up.commitFile("main.txt", fmt.Sprintf("main %d", i)))
+	}
+	up.git("checkout", "--quiet", "-b", "side", c[2])
+	up.commitFile("side.txt", "side")
+	up.git("checkout", "--quiet", "main")
+	up.git("merge", "--quiet", "--no-ff", "-m", "merge", "side")
+
+	clone := &gitRepo{t: t, dir: t.TempDir(), env: up.env}
+	out, err := runGit(t, clone.dir, clone.env, "clone", "--quiet", "--depth=5", "--branch=main", "file://"+up.dir, ".")
+	require.NoError(t, err, out)
+	trusted, err := os.ReadFile(filepath.Join(clone.dir, ".git", "shallow"))
+	require.NoError(t, err)
+	require.Equal(t, sortedShallowLines(lines(c[0], c[4])), sortedShallowLines(string(trusted)))
+	require.Equal(t, "9", clone.git("rev-list", "--count", "HEAD"))
+
+	snapshot, err := CaptureRepositorySnapshot(clone.dir)
+	require.NoError(t, err)
+	return clone, c, snapshot
+}
+
+func TestSafeDownload_ShallowMergeNarrowing(t *testing.T) {
+	for _, format := range shallowObjectFormats {
+		t.Run(format, func(t *testing.T) {
+			t.Run("narrowing via SafeDownload is rejected", func(t *testing.T) {
+				clone, c, snapshot := newMergeNarrowingCheckout(t, format)
+				clone.git("fetch", "--quiet", "--deepen=1", "origin", "main")
+				shallowPath := filepath.Join(clone.dir, ".git", "shallow")
+				// Cutoff c[4] removed; already-visible c[2] listed as a "new cutoff".
+				require.NoError(t, os.WriteFile(shallowPath, []byte(lines(c[0], c[2])), 0o644))
+
+				serveDownloadFrom(t, clone.dir)
+				localDir := filepath.Join(t.TempDir(), "repo")
+				err := SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir, snapshot)
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+				assert.Contains(t, err.Error(), "already visible in the trusted repository")
+				assert.NoDirExists(t, localDir)
+			})
+
+			t.Run("narrowing directly via restoreTrustedShallow is rejected", func(t *testing.T) {
+				clone, c, snapshot := newMergeNarrowingCheckout(t, format)
+				clone.git("fetch", "--quiet", "--deepen=1", "origin", "main")
+				shallowPath := filepath.Join(clone.dir, ".git", "shallow")
+				require.NoError(t, os.WriteFile(shallowPath, []byte(lines(c[0], c[2])), 0o644))
+
+				err := restoreTrustedShallow(clone.dir, snapshot.shallow, snapshot.format.objectFormat)
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+				assert.Contains(t, err.Error(), "already visible in the trusted repository")
+			})
+
+			t.Run("genuine deepen in the same merge topology is accepted", func(t *testing.T) {
+				clone, c, snapshot := newMergeNarrowingCheckout(t, format)
+				clone.git("fetch", "--quiet", "--deepen=1", "origin", "main")
+
+				serveDownloadFrom(t, clone.dir)
+				localDir := filepath.Join(t.TempDir(), "repo")
+				require.NoError(t, SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir, snapshot))
+
+				got, err := os.ReadFile(filepath.Join(localDir, ".git", "shallow"))
+				require.NoError(t, err)
+				// Deepening by 1 moves cutoff c[4] to c[3] and drops root cutoff c[0].
+				assert.Equal(t, lines(c[3]), string(got))
+				assert.Equal(t, "10", shallowCommitCount(t, localDir, clone.env))
+			})
+		})
+	}
+}
+
+func TestRestoreTrustedShallow_DrainsRemovedMergeCutoff(t *testing.T) {
+	for _, format := range shallowObjectFormats {
+		t.Run(format, func(t *testing.T) {
+			newMergeFixture := func(t *testing.T) (*deepenFixture, string, string, string, shallowState) {
+				fx := newDeepenFixture(t, format)
+				// P1 side: commits[3] -> commits[2] -> commits[1] -> commits[0]
+				// P2 side: b2 -> b1 (root), two hops from merge M
+				b1 := fx.repo.git("commit-tree", fx.tree, "-m", "b1")
+				b2 := fx.repo.git("commit-tree", fx.tree, "-p", b1, "-m", "b2")
+				merge := fx.repo.git("commit-tree", fx.tree, "-p", fx.commits[3], "-p", b2, "-m", "merge")
+				trusted := shallowState{
+					Present: true,
+					Data:    []byte(lines(merge)),
+					Visible: map[string]struct{}{merge: {}},
+				}
+				return fx, merge, b1, b2, trusted
+			}
+
+			t.Run("genuine other parent side is accepted", func(t *testing.T) {
+				fx, _, _, _, trusted := newMergeFixture(t)
+				shallowPath := filepath.Join(fx.repo.dir, ".git", "shallow")
+				// Returned cutoff is commits[3] (1 hop on P1's side); P2's side
+				// (b2 -> b1) is exposed down to root b1 and must be verified.
+				require.NoError(t, os.WriteFile(shallowPath, []byte(lines(fx.commits[3])), 0o644))
+
+				require.NoError(t, restoreTrustedShallow(fx.repo.dir, trusted, format))
+				got, err := os.ReadFile(shallowPath)
+				require.NoError(t, err)
+				assert.Equal(t, lines(fx.commits[3]), string(got))
+			})
+
+			t.Run("forged object on other parent side is rejected", func(t *testing.T) {
+				fx, _, b1, _, trusted := newMergeFixture(t)
+				fx.forgeCommit(t, b1, fx.orphan)
+				shallowPath := filepath.Join(fx.repo.dir, ".git", "shallow")
+				require.NoError(t, os.WriteFile(shallowPath, []byte(lines(fx.commits[3])), 0o644))
+
+				err := restoreTrustedShallow(fx.repo.dir, trusted, format)
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+				assert.Contains(t, err.Error(), "does not hash to its object ID")
+			})
+
+			t.Run("missing object on other parent side is rejected", func(t *testing.T) {
+				fx, _, b1, _, trusted := newMergeFixture(t)
+				fx.removeObject(t, b1)
+				shallowPath := filepath.Join(fx.repo.dir, ".git", "shallow")
+				require.NoError(t, os.WriteFile(shallowPath, []byte(lines(fx.commits[3])), 0o644))
+
+				err := restoreTrustedShallow(fx.repo.dir, trusted, format)
+				require.Error(t, err)
+				assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+				assert.Contains(t, err.Error(), "is missing")
+			})
+		})
+	}
+}
+
+func TestSafeDownload_VisibleSetCapExceeded(t *testing.T) {
+	for _, format := range shallowObjectFormats {
+		t.Run(format, func(t *testing.T) {
+			clone, commits := newShallowCheckout(t, format)
+			setShallowLimit(t, &maxShallowVisibleCommits, 0)
+
+			snapshot, err := CaptureRepositorySnapshot(clone.dir)
+			require.NoError(t, err)
+			require.True(t, snapshot.shallow.Present)
+			assert.Nil(t, snapshot.shallow.Visible)
+			assert.True(t, snapshot.shallow.VisibleCapped)
+
+			// An unchanged boundary still succeeds and restores trusted bytes.
+			serveDownloadFrom(t, clone.dir)
+			unchangedDir := filepath.Join(t.TempDir(), "unchanged")
+			require.NoError(t, SafeDownload("test-sandbox", "/sandbox/workspace/repo", unchangedDir, snapshot))
+			got, err := os.ReadFile(filepath.Join(unchangedDir, ".git", "shallow"))
+			require.NoError(t, err)
+			assert.Equal(t, commits[4]+"\n", string(got))
+
+			// A deepen fails closed once the trusted visible set was capped.
+			clone.git("fetch", "--quiet", "--deepen=1", "origin", "main")
+			serveDownloadFrom(t, clone.dir)
+			deepenedDir := filepath.Join(t.TempDir(), "deepened")
+			err = SafeDownload("test-sandbox", "/sandbox/workspace/repo", deepenedDir, snapshot)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
+			assert.Contains(t, err.Error(), "visible commits")
+			assert.NoDirExists(t, deepenedDir)
+		})
+	}
+}
+
+func TestCaptureRepositorySnapshot_ShallowDetachedHeadVisible(t *testing.T) {
+	clone, _ := newShallowCheckout(t, "sha1")
+	clone.git("checkout", "--quiet", "--detach", "HEAD")
+	detached := clone.commitFile("detached.txt", "detached")
+
+	snapshot, err := CaptureRepositorySnapshot(clone.dir)
+	require.NoError(t, err)
+	require.NotNil(t, snapshot.shallow.Visible)
+	_, ok := snapshot.shallow.Visible[detached]
+	assert.True(t, ok, "detached HEAD commit must be recorded in trusted visible commits")
+}
+
+func TestCommitObjectID(t *testing.T) {
+	body := []byte("tree " + strings.Repeat("a", 40) + "\n\nmsg\n")
+	sha1ID, err := commitObjectID("sha1", body)
+	require.NoError(t, err)
+	assert.Len(t, sha1ID, 40)
+
+	sha256ID, err := commitObjectID("sha256", body)
+	require.NoError(t, err)
+	assert.Len(t, sha256ID, 64)
+
+	_, err = commitObjectID("md5", body)
+	require.Error(t, err)
+	var contentErr *shallowContentError
+	assert.True(t, errors.As(err, &contentErr), "want *shallowContentError, got %v", err)
+	assert.Contains(t, err.Error(), "unsupported trusted object format")
 }
 
 func TestCommitParents(t *testing.T) {
@@ -502,6 +862,20 @@ func TestCommitParents(t *testing.T) {
 	}{
 		{name: "root commit", body: "tree " + tree + "\nauthor x\n\nmsg\n"},
 		{name: "merge commit", body: "tree " + tree + "\nparent " + p1 + "\nparent " + p2 + "\nauthor x\n\nparent " + p1 + "\n", want: []string{p1, p2}},
+		{
+			name: "gpgsig multi-line header",
+			body: "tree " + tree + "\nparent " + p1 + "\nauthor Test <t@e> 0 +0000\ncommitter Test <t@e> 0 +0000\n" +
+				"gpgsig -----BEGIN PGP SIGNATURE-----\n \n parent " + p2 + "\n iQIzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n\n" +
+				"signed commit\n",
+			want: []string{p1},
+		},
+		{
+			name: "mergetag multi-line header",
+			body: "tree " + tree + "\nparent " + p1 + "\nparent " + p2 + "\nauthor Test <t@e> 0 +0000\ncommitter Test <t@e> 0 +0000\n" +
+				"mergetag object " + p2 + "\n type commit\n tag v1.0\n tagger Test <t@e> 0 +0000\n \n parent " + tree + "\n -----BEGIN PGP SIGNATURE-----\n \n iQIz\n -----END PGP SIGNATURE-----\n\n" +
+				"Merge tag 'v1.0'\n",
+			want: []string{p1, p2},
+		},
 		{name: "missing tree", body: "parent " + p1 + "\n\nmsg\n", wantErr: "malformed tree header"},
 		{name: "malformed parent", body: "tree " + tree + "\nparent " + p1[:39] + "\n\nmsg\n", wantErr: "malformed parent header"},
 		{name: "late parent", body: "tree " + tree + "\nauthor x\nparent " + p1 + "\n\nmsg\n", wantErr: "parent header after other headers"},
