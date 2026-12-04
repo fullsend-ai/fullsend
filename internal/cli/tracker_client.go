@@ -149,6 +149,31 @@ func newJiraTrackerClientFromConn(j jiraConn) (tracker.Client, error) {
 // gateway with Basic auth when an email is set, and Bearer auth with the
 // token or an OAuth 2.0 access token otherwise.
 func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, error) {
+	jc, err := newJiraLiveClient(conn)
+	if err != nil {
+		return nil, err
+	}
+	tc, err := tracker.NewJiraClient(jc, conn.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("creating Jira tracker client: %w", err)
+	}
+	return tc, nil
+}
+
+// newJiraLiveClient builds the raw Jira client the tracker client and
+// the jira grant commands share: connection settings from the validated
+// Jira connection, credentials from FULLSEND_JIRA_TOKEN and the optional
+// FULLSEND_JIRA_EMAIL, or from FULLSEND_JIRA_CLIENT_ID and
+// FULLSEND_JIRA_CLIENT_SECRET, via jira.CredentialsFromEnv. Built with
+// jira.NewScoped, so requests go through the configured API gateway
+// with Basic auth when an email is set, and Bearer auth with the token
+// or an OAuth 2.0 access token otherwise.
+//
+// The two callers build different connections on purpose: the tracker
+// path resolves connections.jira from config, while the jira grant
+// commands pass a connection built from --jira-url (see
+// jiraProjectConfig.client for why they never read the config).
+func newJiraLiveClient(conn config.ResolvedConnection) (*jira.LiveClient, error) {
 	creds, err := jira.CredentialsFromEnv(nil)
 	if err != nil {
 		if os.Getenv("JIRA_TOKEN") != "" && os.Getenv(jira.TokenEnvVar) == "" &&
@@ -161,18 +186,10 @@ func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, 
 	maskActionsValue(creds.Token)
 	maskActionsValue(creds.ClientID)
 	maskActionsValue(creds.ClientSecret)
-	jc, err := jira.NewScoped(jira.ScopedConfig{
+	return jira.NewScoped(jira.ScopedConfig{
 		BaseURL: conn.BaseURL,
 		APIURL:  conn.EffectiveAPIURL(),
 	}, creds, jiraScopedTestOptions...)
-	if err != nil {
-		return nil, fmt.Errorf("creating Jira client: %w", err)
-	}
-	tc, err := tracker.NewJiraClient(jc, conn.BaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("creating Jira tracker client: %w", err)
-	}
-	return tc, nil
 }
 
 // resolveEntityConfig resolves the canonical entity-source model of the

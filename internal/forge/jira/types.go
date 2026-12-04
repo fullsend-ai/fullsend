@@ -3,6 +3,7 @@ package jira
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 )
 
@@ -281,6 +282,36 @@ type UserGroupInfo struct {
 type ProjectRoleActors struct {
 	DirectUsers map[string]bool // accountIDs directly assigned to this role
 	GroupIDs    []string        // group IDs assigned to this role
+}
+
+// ProjectRoleMembership is what one role-detail lookup found for an
+// account: whether it is a direct user actor of the role, and the
+// role's group actors, which may grant the account the role
+// indirectly. Whether the account belongs to any of the groups is not
+// resolved — that needs a separate per-user lookup these commands'
+// callers cannot rely on — so a caller reporting on a non-direct
+// member with groups present must say the account may still hold the
+// role, not that it does not.
+type ProjectRoleMembership struct {
+	// Direct reports whether the account is an actor listed as a user.
+	Direct bool
+	// Groups are the role's group actors, in response order.
+	Groups []RoleActorGroup
+}
+
+// GroupNames names the membership's group actors — each group's name,
+// or its ID where the name is absent — sorted, for reporting.
+func (m ProjectRoleMembership) GroupNames() []string {
+	names := make([]string, 0, len(m.Groups))
+	for _, g := range m.Groups {
+		if g.Name != "" {
+			names = append(names, g.Name)
+		} else {
+			names = append(names, g.GroupID)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // changelogPage is the paginated response from the changelog API.
