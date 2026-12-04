@@ -30,7 +30,9 @@ func lockThenReplay(t *testing.T, dir string, policy fetch.FetchPolicy, allowlis
 
 	// The global policy is flipped only for the lock run and restored right
 	// after, so the helper never touches package state past this point; the
-	// loads below take their policy through ComposeOpts.FetchPolicy.
+	// loads below take their policy through ComposeOpts.FetchPolicy. Tests
+	// in this suite must not use t.Parallel while fetch.DefaultPolicy is
+	// global package state.
 	prevPolicy := fetch.DefaultPolicy
 	fetch.DefaultPolicy = policy
 	lockErr := runLock(context.Background(), "code", dir, "", false, resolveFlags{treeFetcher: treeFetcher}, printer)
@@ -499,7 +501,7 @@ func TestResolveFromLock_APIServerScriptReplayContract(t *testing.T) {
 				}
 			}
 			if len(h.HostFiles) > 0 {
-				assert.Equal(t, beforeHost, h.HostFiles[0].Src, "a host_files slot is only written by a host_files entry")
+				assert.Equal(t, beforeHost, h.HostFiles[0].Src, "the replay never writes host_files slots; LoadWithBase already set the cached path")
 			}
 		})
 	}

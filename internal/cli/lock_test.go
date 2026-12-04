@@ -1355,6 +1355,14 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 			wantErr: "cached pre_script",
 		},
 		{
+			name:    "api_servers script chmod",
+			failing: scriptDep("api_servers[0].script"),
+			set: func(h *harness.Harness) {
+				h.APIServers = append(h.APIServers, harness.APIServer{Name: "api", Script: scriptURL})
+			},
+			wantErr: "cached api_servers[0].script",
+		},
+		{
 			name:    "plugin chmodDirFiles",
 			failing: lock.DependencyEntry{Field: "plugins[1]", URL: pluginURL, SHA256: pluginHash, Type: "directory"},
 			set: func(h *harness.Harness) {
