@@ -541,15 +541,15 @@ func TestProposedManifestEntry_CommentsEveryLineOfMultilineNote(t *testing.T) {
 	}
 
 	t.Run("two strict-decode failures", func(t *testing.T) {
-		lines := noteLines(t, "not_a_real_setting: true\nalso_not_real: 1\n")
+		lines := noteLines(t, "tracker:\n  github:\n    allowed_targetz: []\n    also_not_real: 1\n")
 		assert.GreaterOrEqual(t, len(lines), 2)
 		note := strings.Join(lines, "\n")
-		assert.Contains(t, note, "not_a_real_setting")
+		assert.Contains(t, note, "allowed_targetz")
 		assert.Contains(t, note, "also_not_real")
 	})
 
 	t.Run("single strict-decode failure", func(t *testing.T) {
-		lines := noteLines(t, "not_a_real_setting: true\n")
+		lines := noteLines(t, "create_issues: true\n")
 		assert.Len(t, lines, 1)
 	})
 }
