@@ -154,20 +154,7 @@
                   "$ref": "#/$defs/always"
                 },
                 {
-                  "allOf": [
-                    {
-                      "$ref": "#/$defs/conditional"
-                    },
-                    {
-                      "not": {
-                        "enum": [
-                          "FULLSEND_EGRESS_ALLOWLIST",
-                          "TIRITH_FAIL_ON",
-                          "TIRITH_REQUIRED"
-                        ]
-                      }
-                    }
-                  ]
+                  "$ref": "#/$defs/conditional"
                 },
                 {
                   "$ref": "#/$defs/harness_delivered"
@@ -246,7 +233,7 @@
       "oneOf": [
         {
           "const": "FULLSEND_EGRESS_ALLOWLIST",
-          "description": "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode"
+          "description": "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; OpenCode passes hook env to hook subprocesses through the plugin config"
         },
         {
           "const": "FULLSEND_FETCH_TOKEN",
@@ -290,11 +277,11 @@
         },
         {
           "const": "TIRITH_FAIL_ON",
-          "description": "security.sandbox_hooks.tirith.fail_on is set; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode"
+          "description": "security.sandbox_hooks.tirith.fail_on is set; OpenCode passes hook env to hook subprocesses through the plugin config"
         },
         {
           "const": "TIRITH_REQUIRED",
-          "description": "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode"
+          "description": "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); OpenCode passes hook env to hook subprocesses through the plugin config"
         },
         {
           "const": "TRACEPARENT",
