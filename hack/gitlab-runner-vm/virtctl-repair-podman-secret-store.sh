@@ -18,6 +18,7 @@ readonly PREFIX="fullsend-gitlab-runner"
 NAMESPACE="${NAMESPACE:-}"
 VM_NAME="${VM_NAME:-}"
 VM_USER="${VM_USER:-fedora}"
+KNOWN_HOSTS_FILE="${XDG_CACHE_HOME:-${HOME}/.cache}/fullsend/virtctl-runner-vm/known_hosts"
 CONFIRM_RUNNER_PAUSED="${CONFIRM_RUNNER_PAUSED:-}"
 
 usage() {
@@ -54,6 +55,7 @@ fi
 for command_name in oc virtctl; do
   command -v "${command_name}" >/dev/null 2>&1 || die "${command_name} is required"
 done
+mkdir -p -- "$(dirname "${KNOWN_HOSTS_FILE}")"
 
 if ! oc -n "${NAMESPACE}" get vm "${VM_NAME}" -o name >/dev/null; then
   die "could not find ${VM_NAME} in namespace ${NAMESPACE}"
@@ -392,6 +394,7 @@ printf 'Repair target: %s in namespace %s\n' "${VM_NAME}" "${NAMESPACE}"
 if ! virtctl -n "${NAMESPACE}" ssh "${VM_USER}@vm/${VM_NAME}" \
   -t "-o BatchMode=yes" \
   -t "-o StrictHostKeyChecking=accept-new" \
+  -t "-o UserKnownHostsFile=${KNOWN_HOSTS_FILE}" \
   -t "-o ConnectTimeout=10" \
   -c "${remote_script}"; then
   die "repair did not complete successfully; inspect the remote output above"

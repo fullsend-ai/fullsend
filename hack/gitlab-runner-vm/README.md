@@ -594,6 +594,24 @@ pass. A broken `secrets.json` also breaks `podman secret ls`, while a broken
 
 ### OpenShift
 
+Before either repair path, let an active `fullsend-os-update.service` finish;
+it can reboot the VM while the runner is held. If a failed update leaves the
+runner held, follow the `--resume` instructions in
+[Daily Fedora package updates](#daily-fedora-package-updates).
+
+The `virtctl` scripts accept new VM host keys and store them separately from
+your regular SSH keys at `$XDG_CACHE_HOME/fullsend/virtctl-runner-vm/known_hosts`
+(or `$HOME/.cache/fullsend/virtctl-runner-vm/known_hosts` if
+`XDG_CACHE_HOME` is unset). If you recreate a VM with the same name, remove its
+old key before connecting again:
+
+```bash
+VM_NAME=fullsend-gitlab-runner-01
+NAMESPACE=my-namespace
+known_hosts="${XDG_CACHE_HOME:-${HOME}/.cache}/fullsend/virtctl-runner-vm/known_hosts"
+ssh-keygen -R "vm.${VM_NAME}.${NAMESPACE}" -f "${known_hosts}"
+```
+
 Pause the shared runner in GitLab and wait for assigned jobs to finish. Check
 the pool, repeating after a minute until affected VMs show `✓`:
 
@@ -602,7 +620,9 @@ NAMESPACE=my-namespace ./virtctl-check-runner-vms-drained.sh
 ```
 
 `✓` means the VM has no executor process or `runner-*` / `openshell-*`
-container. `x` means it is busy or could not be checked.
+container. `x` means it is busy or the remote check could not confirm it is
+drained. `? (SSH failed)` means the SSH command failed before returning a
+drain result.
 
 For an agent-review bundle, stop the target VM's runner service, then run:
 
@@ -631,9 +651,6 @@ failed post-repair check leaves the runner stopped.
 
 Set `CONFIRM_RUNNER_PAUSED=yes` only after pausing the runner in GitLab; the
 script cannot verify the pause state.
-
-Keep GitLab paused until every affected VM is active, then unpause the shared
-runner.
 
 ### GCE
 
@@ -672,10 +689,7 @@ sudo systemctl start gitlab-runner
 
 Keep the `.broken-*` backups on the VM until you know why they were emptied.
 
-For either platform, let an active `fullsend-os-update.service` finish before
-repairing; it can reboot the VM while holding the runner stopped. If a failed
-update leaves the runner held, follow the `--resume` instructions in
-[Daily Fedora package updates](#daily-fedora-package-updates).
+After all affected VMs are active, unpause the shared runner in GitLab.
 
 ## Daily Fedora package updates
 

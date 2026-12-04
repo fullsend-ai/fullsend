@@ -11,6 +11,7 @@ set -euo pipefail
 readonly PREFIX="fullsend-gitlab-runner"
 NAMESPACE="${NAMESPACE:-}"
 VM_USER="${VM_USER:-fedora}"
+KNOWN_HOSTS_FILE="${XDG_CACHE_HOME:-${HOME}/.cache}/fullsend/virtctl-runner-vm/known_hosts"
 
 die() {
   echo "ERROR: $*" >&2
@@ -23,6 +24,7 @@ die() {
 for command_name in oc virtctl; do
   command -v "${command_name}" >/dev/null 2>&1 || die "${command_name} is required"
 done
+mkdir -p -- "$(dirname "${KNOWN_HOSTS_FILE}")"
 
 if ! vm_resources="$(oc -n "${NAMESPACE}" get vm -o name)"; then
   die "could not list VMs in namespace ${NAMESPACE}"
@@ -40,48 +42,60 @@ done <<< "${vm_resources}"
 remote_check=$(cat <<'REMOTE'
 set -uo pipefail
 
+not_drained() {
+  printf '__NOT_DRAINED__\n'
+  exit 0
+}
+
 service_state="$(systemctl is-active gitlab-runner.service 2>&1)"
 main_pid="$(systemctl show -p MainPID --value gitlab-runner.service 2>&1)"
 runner_user="$(systemctl show -p User --value gitlab-runner.service 2>&1)"
 
 if [[ ! "${runner_user}" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]; then
-  exit 1
+  not_drained
 fi
 
 if [[ "${main_pid}" == "0" ]]; then
   case "${service_state}" in
     inactive|failed) ;;
-    *) exit 1 ;;
+    *) not_drained ;;
   esac
 elif [[ "${main_pid}" =~ ^[1-9][0-9]*$ && "${service_state}" == "active" ]]; then
   if pgrep -P "${main_pid}" >/dev/null 2>&1; then
-    exit 1
+    not_drained
   else
     pgrep_rc=$?
-    [[ "${pgrep_rc}" -eq 1 ]] || exit 1
+    [[ "${pgrep_rc}" -eq 1 ]] || not_drained
   fi
 else
-  exit 1
+  not_drained
 fi
 
 containers="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}|{{.Labels}}' 2>&1)"
-[[ "$?" -eq 0 ]] || exit 1
+[[ "$?" -eq 0 ]] || not_drained
 while IFS= read -r container_line; do
   case "${container_line}" in
-    runner-*|openshell-*|*openshell.managed=true*|*openshell.managed:true*) exit 1 ;;
+    runner-*|openshell-*|*openshell.managed=true*|*openshell.managed:true*) not_drained ;;
   esac
 done <<< "${containers}"
+printf '__DRAINED__\n'
 REMOTE
 )
 
 for vm_name in "${vm_names[@]}"; do
-  if virtctl -n "${NAMESPACE}" ssh "${VM_USER}@vm/${vm_name}" \
+  remote_output=""
+  if remote_output="$(virtctl -n "${NAMESPACE}" ssh "${VM_USER}@vm/${vm_name}" \
     -t "-o BatchMode=yes" \
     -t "-o StrictHostKeyChecking=accept-new" \
+    -t "-o UserKnownHostsFile=${KNOWN_HOSTS_FILE}" \
     -t "-o ConnectTimeout=10" \
-    -c "${remote_check}" >/dev/null 2>&1; then
-    printf '%s ✓\n' "${vm_name}"
+    -c "${remote_check}" 2>/dev/null)"; then
+    case "${remote_output}" in
+      *__DRAINED__*) printf '%s ✓\n' "${vm_name}" ;;
+      *__NOT_DRAINED__*) printf '%s x\n' "${vm_name}" ;;
+      *) printf '%s ? (unexpected SSH response)\n' "${vm_name}" ;;
+    esac
   else
-    printf '%s x\n' "${vm_name}"
+    printf '%s ? (SSH failed)\n' "${vm_name}"
   fi
 done

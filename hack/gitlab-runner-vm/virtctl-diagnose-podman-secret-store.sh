@@ -22,6 +22,7 @@ readonly PREFIX="fullsend-gitlab-runner"
 NAMESPACE="${NAMESPACE:-}"
 VM_USER="${VM_USER:-fedora}"
 OUTPUT_DIR="${OUTPUT_DIR:-}"
+KNOWN_HOSTS_FILE="${XDG_CACHE_HOME:-${HOME}/.cache}/fullsend/virtctl-runner-vm/known_hosts"
 
 usage() {
   cat <<EOF
@@ -53,6 +54,7 @@ fi
 for command_name in oc virtctl mktemp date awk; do
   command -v "${command_name}" >/dev/null 2>&1 || die "${command_name} is required"
 done
+mkdir -p -- "$(dirname "${KNOWN_HOSTS_FILE}")"
 
 vm_names=()
 if [[ "$#" -gt 0 ]]; then
@@ -403,6 +405,7 @@ for vm_name in "${vm_names[@]}"; do
   if virtctl -n "${NAMESPACE}" ssh "${VM_USER}@vm/${vm_name}" \
     -t "-o BatchMode=yes" \
     -t "-o StrictHostKeyChecking=accept-new" \
+    -t "-o UserKnownHostsFile=${KNOWN_HOSTS_FILE}" \
     -t "-o ConnectTimeout=10" \
     -c "${remote_script}" >> "${diagnostics_file}" 2> "${ssh_stderr_file}"; then
     finding="$(awk -F= '$1 == "FINDING" { value=$2 } END { print value }' "${diagnostics_file}")"
