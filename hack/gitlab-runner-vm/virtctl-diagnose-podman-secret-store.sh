@@ -179,13 +179,13 @@ containers_output=""
 containers_rc=1
 containers_state="unknown"
 if [[ "${runner_user_valid}" == "1" ]]; then
-  containers_output="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}' 2>&1)"
+  containers_output="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}|{{.Labels}}' 2>&1)"
   containers_rc=$?
   if [[ "${containers_rc}" -eq 0 ]]; then
     containers_state="clear"
-    while IFS= read -r container_name; do
-      case "${container_name}" in
-        runner-*|openshell-*) containers_state="busy" ;;
+    while IFS= read -r container_line; do
+      case "${container_line}" in
+        runner-*|openshell-*|*openshell.managed=true*|*openshell.managed:true*) containers_state="busy" ;;
       esac
     done <<< "${containers_output}"
   fi
@@ -278,8 +278,12 @@ inspect_json_file() {
 
   if sudo -n -u "${runner_user}" python3 -c '
 import collections, json, sys
-with open(sys.argv[1], encoding="utf-8") as stream:
-    data = json.load(stream)
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        data = json.load(stream)
+except ValueError as error:
+    print(error, file=sys.stderr)
+    sys.exit(3)
 if isinstance(data, dict):
     values = list(data.values())
     root_kind = "object"
@@ -302,9 +306,16 @@ print("JSON_CHILD_TYPES={}".format(child_types or "none"))
     cat "${work_dir}/${label}.json.shape"
     if [[ "${label}" == "secrets.json" ]]; then index_json_state="valid"; else data_json_state="valid"; fi
   else
+    # Exit 3 means the file was read but is not valid JSON. Any other
+    # failure (sudo, missing python3, I/O error) leaves the state unknown.
+    parse_rc=$?
     parse_error="$(tr '\n' ' ' < "${work_dir}/${label}.json.stderr")"
-    printf 'JSON_STATE=invalid\nJSON_ERROR=%s\n' "${parse_error}"
-    if [[ "${label}" == "secrets.json" ]]; then index_json_state="invalid"; else data_json_state="invalid"; fi
+    if [[ "${parse_rc}" -eq 3 ]]; then
+      printf 'JSON_STATE=invalid\nJSON_ERROR=%s\n' "${parse_error}"
+      if [[ "${label}" == "secrets.json" ]]; then index_json_state="invalid"; else data_json_state="invalid"; fi
+    else
+      printf 'JSON_STATE=unknown (parser failed with exit %s)\nJSON_ERROR=%s\n' "${parse_rc}" "${parse_error}"
+    fi
   fi
 }
 

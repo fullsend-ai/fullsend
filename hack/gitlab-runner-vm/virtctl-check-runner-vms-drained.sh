@@ -64,11 +64,11 @@ else
   exit 1
 fi
 
-containers="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}' 2>&1)"
+containers="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}|{{.Labels}}' 2>&1)"
 [[ "$?" -eq 0 ]] || exit 1
-while IFS= read -r container_name; do
-  case "${container_name}" in
-    runner-*|openshell-*) exit 1 ;;
+while IFS= read -r container_line; do
+  case "${container_line}" in
+    runner-*|openshell-*|*openshell.managed=true*|*openshell.managed:true*) exit 1 ;;
   esac
 done <<< "${containers}"
 REMOTE

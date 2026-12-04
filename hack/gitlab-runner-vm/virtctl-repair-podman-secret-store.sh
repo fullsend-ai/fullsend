@@ -96,14 +96,17 @@ else
   abort "Could not confirm gitlab-runner is idle; service state is ${service_state}"
 fi
 
-containers="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}' 2>&1)"
+containers="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}|{{.Labels}}' 2>&1)"
 containers_rc=$?
 if [[ "${containers_rc}" -ne 0 ]]; then
   abort "Could not inspect running Podman containers: ${containers}"
 fi
-while IFS= read -r container_name; do
-  case "${container_name}" in
-    runner-*|openshell-*) abort "Job container is still running: ${container_name}" ;;
+while IFS= read -r container_line; do
+  container_name="${container_line%%|*}"
+  case "${container_line}" in
+    runner-*|openshell-*|*openshell.managed=true*|*openshell.managed:true*)
+      abort "Job container is still running: ${container_name}"
+      ;;
   esac
 done <<< "${containers}"
 
@@ -142,15 +145,16 @@ if [[ "${main_pid}" != "0" ]]; then
   abort "gitlab-runner stopped with unexpected MainPID ${main_pid}"
 fi
 
-containers="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}' 2>&1)"
+containers="$(sudo -n -u "${runner_user}" podman ps --format '{{.Names}}|{{.Labels}}' 2>&1)"
 containers_rc=$?
 if [[ "${containers_rc}" -ne 0 ]]; then
   keep_runner_stopped=1
   abort "Could not recheck Podman containers after stopping the runner: ${containers}"
 fi
-while IFS= read -r container_name; do
-  case "${container_name}" in
-    runner-*|openshell-*)
+while IFS= read -r container_line; do
+  container_name="${container_line%%|*}"
+  case "${container_line}" in
+    runner-*|openshell-*|*openshell.managed=true*|*openshell.managed:true*)
       keep_runner_stopped=1
       abort "A job container remains after stopping the runner: ${container_name}"
       ;;
@@ -201,7 +205,7 @@ fi
 
 inspection_state="unknown"
 inspect_json_file() {
-  local label="$1" path="$2" stat_output stat_rc file_size parse_error
+  local label="$1" path="$2" stat_output stat_rc file_size parse_error parse_rc
   stat_output="$(sudo -n -u "${runner_user}" stat -c 'size=%s mode=%a owner=%U:%G' -- "${path}" 2>&1)"
   stat_rc=$?
   printf '%s_STAT_EXIT=%s\n%s_STAT=%s\n' "${label}" "${stat_rc}" "${label}" "${stat_output}"
@@ -226,14 +230,28 @@ inspect_json_file() {
     return
   fi
 
-  if sudo -n -u "${runner_user}" python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' \
-    "${path}" 2>"${work_dir}/${label}.json.stderr"; then
+  # Exit 3 means the file was read but is not valid JSON. Any other failure
+  # (sudo, missing python3, I/O error) leaves the state unknown.
+  sudo -n -u "${runner_user}" python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        json.load(stream)
+except ValueError as error:
+    print(error, file=sys.stderr)
+    sys.exit(3)
+' "${path}" 2>"${work_dir}/${label}.json.stderr"
+  parse_rc=$?
+  parse_error="$(tr '\n' ' ' < "${work_dir}/${label}.json.stderr" 2>&1)"
+  if [[ "${parse_rc}" -eq 0 ]]; then
     inspection_state="valid"
     printf '%s_JSON_STATE=valid\n' "${label}"
-  else
+  elif [[ "${parse_rc}" -eq 3 ]]; then
     inspection_state="invalid"
-    parse_error="$(tr '\n' ' ' < "${work_dir}/${label}.json.stderr")"
     printf '%s_JSON_STATE=invalid\n%s_JSON_ERROR=%s\n' "${label}" "${label}" "${parse_error}"
+  else
+    inspection_state="unknown"
+    printf '%s_JSON_STATE=unknown\n%s_JSON_ERROR=%s\n' "${label}" "${label}" "${parse_error}"
   fi
 }
 
