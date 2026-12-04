@@ -100,6 +100,16 @@ computer.
   `fullsend-ai/fullsend`. That workflow must run on a push to the default
   branch. The token is only for the calling repository. When a manifest lists
   other repositories, this workflow does not apply the manifest to them.
+- **No foreign grants for `installer`.** Today a repository can let another
+  repository receive tokens for it. It lists that repository in a
+  `FULLSEND_FOREIGN_<ROLE>_REPOS` variable
+  ([ADR 0083](0083-repo-level-foreign-allow-list.md)). An org can do the same
+  with an org variable of that name
+  ([ADR 0060](0060-cross-org-mint-authorization-via-org-variables.md)). The
+  mint must not use these grants for the `installer` role.
+  Thus a request for a repository that is not the calling repository always
+  fails. A merge in one repository cannot change the installation of a
+  different repository.
 - **The merge of `repos.yaml` is privileged.** `repos install` adds a code
   owners entry for `repos.yaml` and for the managed workflow files. Pull
   requests from forks do not get a dry run, because the mint gives no token to
@@ -146,4 +156,10 @@ then shows each difference from `repos.yaml`.
   organization-level inference secrets
   ([#9959](https://github.com/fullsend-ai/fullsend/issues/9959)).
 - An operator must continue to apply a multi-repository manifest to the
-  repositories other than the repository that holds the manifest.
+  repositories other than the repository that holds the manifest. A foreign
+  grant cannot change this, because the mint refuses foreign grants for the
+  `installer` role.
+- The mint must change before this workflow can operate. It must refuse
+  foreign grants for one role. Experiment 0033 in `fullsend-ai/experiments`
+  found that today a foreign grant gives `installer` tokens to another
+  repository.
