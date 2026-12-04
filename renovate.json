@@ -248,8 +248,13 @@
     "enabled": true
   },
   "pre-commit": {
-    "enabled": true
+    "enabled": true,
+    "managerFilePatterns": [
+      "/(^|/)\\.pre-commit-config\\.ya?ml$/",
+      "/^images/code/pre-commit-seed\\.yaml$/"
+    ]
   },
+
   "github-actions": {
     "managerFilePatterns": [
       "/^internal/scaffold/.*\\.github/workflows/[^/]+\\.ya?ml$/"

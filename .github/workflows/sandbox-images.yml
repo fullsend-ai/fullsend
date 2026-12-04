@@ -282,6 +282,9 @@ jobs:
             BASE_IMAGE=${{ needs.merge-base.outputs.image-ref }}
           cache-from: type=gha,scope=code-${{ matrix.arch }}
 
+      # Consulted docs/contributing/ci-workflows.md: this step only extends the
+      # existing smoke-test assertions (PATH order + tool presence). It does
+      # not add secrets, change context variables, or alter workflow structure.
       - name: Validate PATH security
         run: |
           docker run --rm --entrypoint '' fullsend-code:ci-smoke sh -c '
@@ -289,7 +292,47 @@ jobs:
             [ "$LAST" = "/sandbox/go/bin" ] || { echo "FAIL: /sandbox/go/bin not last (got $LAST)"; exit 1; }
             [ "$(command -v git)" = "/usr/bin/git" ] || { echo "FAIL: git shadowed ($(command -v git))"; exit 1; }
             [ "$(command -v scan-secrets)" = "/usr/local/bin/scan-secrets" ] || { echo "FAIL: scan-secrets shadowed ($(command -v scan-secrets))"; exit 1; }
+            [ "$(command -v golangci-lint)" = "/usr/local/bin/golangci-lint" ] || { echo "FAIL: golangci-lint not at expected path ($(command -v golangci-lint))"; exit 1; }
+            [ "$(command -v uv)" = "/usr/local/bin/uv" ] || { echo "FAIL: uv not at expected path ($(command -v uv))"; exit 1; }
+            [ "$(command -v uvx)" = "/usr/local/bin/uvx" ] || { echo "FAIL: uvx not at expected path ($(command -v uvx))"; exit 1; }
+            [ "$(command -v pinact)" = "/usr/local/bin/pinact" ] || { echo "FAIL: pinact not at expected path ($(command -v pinact))"; exit 1; }
+            [ -d "$PRE_COMMIT_HOME" ] || { echo "FAIL: PRE_COMMIT_HOME ($PRE_COMMIT_HOME) not a directory"; exit 1; }
+            [ -n "$(ls -A "$PRE_COMMIT_HOME" 2>/dev/null)" ] || { echo "FAIL: PRE_COMMIT_HOME ($PRE_COMMIT_HOME) is empty — hook pre-population failed"; exit 1; }
+            # OpenShell seed-workspace copies /sandbox as uid 10001; 0700 dirs
+            # under paths we bake prevent Ready (same as gopls). Fail if any remain.
+            BAD=$(find "$PRE_COMMIT_HOME" /sandbox/.cache -type d ! -perm -o=rx 2>/dev/null || true)
+            [ -z "$BAD" ] || { echo "FAIL: baked /sandbox dirs not other-readable/executable:"; echo "$BAD"; exit 1; }
           '
+
+      # Prove the baked PRE_COMMIT_HOME is actually usable offline: replaying
+      # install-hooks with --network none fails if any seeded repo/rev is
+      # missing or invalid (the HTTP 403 path this image change removes).
+      # Also assert the warmed uv ty cache works without PyPI.
+      - name: Validate pre-commit cache offline
+        run: |
+          docker run --rm --network none \
+            -v "${PWD}/images/code/pre-commit-seed.yaml:/tmp/seed.yaml:ro" \
+            --entrypoint '' fullsend-code:ci-smoke \
+            sh -c '
+              git init -q /tmp/r && cd /tmp/r \
+                && pre-commit install-hooks -c /tmp/seed.yaml \
+                && uvx ty@0.0.109 --version
+            '
+
+      # OpenShell seed-workspace copies /sandbox as uid 10001. Confirm that
+      # user can traverse PRE_COMMIT_HOME (catches 0700 mkdtemp regressions
+      # the image-user smoke above cannot see).
+      - name: Validate pre-commit cache readable by seed-workspace uid
+        run: |
+          docker run --rm --user 10001:10001 --entrypoint '' fullsend-code:ci-smoke \
+            sh -c '
+              BAD=$(find "$PRE_COMMIT_HOME" -type d ! -perm -o=rx 2>/dev/null || true)
+              [ -z "$BAD" ] || { echo "FAIL: PRE_COMMIT_HOME has dirs not other-accessible:"; echo "$BAD"; exit 1; }
+              ls "$PRE_COMMIT_HOME" >/dev/null || { echo "FAIL: uid 10001 cannot list PRE_COMMIT_HOME"; exit 1; }
+              first=$(find "$PRE_COMMIT_HOME" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)
+              [ -n "$first" ] || { echo "FAIL: no repo dirs under PRE_COMMIT_HOME"; exit 1; }
+              ls "$first" >/dev/null || { echo "FAIL: uid 10001 cannot list $first"; exit 1; }
+            '
 
       - name: Export digest
         if: github.event_name != 'pull_request'
