@@ -1420,7 +1420,12 @@ When the trigger account defers instead, the gate is not reached, but install
 still warns, one line per finding, about every committed CI job or include that
 a trigger, agent child (`source=pipeline`) or scheduled (`source=schedule`)
 pipeline would run besides fullsend's own: the managed polling schedules run on
-the protected default branch whichever route dispatches. `repos status` reports
+the protected default branch whichever route dispatches. `--dry-run` runs the
+same read-only scan against the CI files committed on the default branch and
+prints the same findings, so a preview shows them before any polling schedule
+exists. On a project with no installation yet, that is the root
+`.gitlab-ci.yml`. A default branch or file that cannot be read produces a
+warning and does not fail the preview. `repos status` reports
 the same findings whatever the trigger account's state (see
 `gitlab_unrelated_ci_work` below). The recheck lists every
 unmet prerequisite: managed scheduled polling no longer uses
