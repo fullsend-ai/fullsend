@@ -77,6 +77,12 @@ do not receive journal-write credentials. CI finalization is a best-effort
 checkpoint, not the recovery guarantee. Its implementation remains separate
 from the decision. A local database test is not distributed acceptance.
 
+[ADR 0166](../ADRs/0166-descriptor-driven-planning-workloads.md) applies
+the same shape inside a consuming pipeline. An atomically persisted,
+locally locked intent journal gates Jira submission: intent is saved
+before creation, reruns reconcile known effects, and an ambiguous
+create is never blindly retried.
+
 Entity-first discovery must also find eligible work whose trigger was lost
 before admission. Trackers retain business and handled state; the journal
 records mechanical progress after admission. Publish-only retry from retained
