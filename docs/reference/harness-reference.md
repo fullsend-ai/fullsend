@@ -15,6 +15,17 @@ description: One-line summary       # Human-readable description
 doc: docs/agents/my-agent.md        # Source-repo-only; not resolved at runtime
 trigger: "event.entity.kind == 'work_item'"  # Optional CEL expression over NormalizedEvent (see CEL Triggers Reference)
 
+# ── Entity slots (entity-source configuration v1) ─────────────
+# entity_kinds:                     # Absent = event-only harness; {} = default source/target work_item slots
+#   source: work_item               # work_item or change_proposal; missing source = work_item
+#   target: change_proposal         # missing target = the effective source kind
+#   related_work: work_item         # additional slots must name their kind
+# entity_filters:                   # Per slot, per provider (github, gitlab, jira) native query
+#   source:
+#     github: 'is:open label:"needs-code" no:assignee'
+#     gitlab: open
+#     jira: 'statusCategory != Done'
+
 # ── Input source ──────────────────────────────────────────────
 input_source: external              # Who wrote the text the agent reads: external or maintainer; absent = FULLSEND_INPUT_SOURCE, else maintainer
 # allow_forge_write: true           # Let an external-input run attach a forge-write provider (type fullsend-github, fullsend-gitlab-rw or fullsend-gitlab-forge)
@@ -542,6 +553,29 @@ silently ignored. A child harness that leaves it out inherits `external`
 from its `base:`. A base that declares `maintainer` is not inherited, so a
 child without the field still reads `FULLSEND_INPUT_SOURCE`.
 
+**`entity_kinds`** — Maps the harness's entity slot names to a normalized
+kind, `work_item` or `change_proposal`, as defined by
+[entity-source configuration v1](../normative/entity-source-configuration/v1/README.md).
+`source` and `target` are reserved slots; any other slot must name its kind.
+After `base:` and `harness:` block composition, a missing `source` is
+`work_item` and a missing `target` is the effective source kind. A harness
+that declares no `entity_kinds` in any layer stays on the event-only path;
+`entity_kinds: {}` is an explicit declaration of the default slots. Slot
+names must match `^[a-z][a-z0-9_]*$`. **Top level only** (a key under
+`overlays:`/`forge:` is silently ignored).
+
+**`entity_filters`** — Maps slot names to provider kinds (`github`,
+`gitlab`, `jira`) and the provider-native query that narrows that slot's
+sources of that provider. Queries use the same language and kind validation
+as `entity_sources` queries. The composed harness fails validation when a
+filter names a slot that its effective `entity_kinds` lacks (including when
+it declares no `entity_kinds`), an unknown provider, a provider that does not
+support the slot's kind (such as `jira` on a `change_proposal` slot), or an
+invalid query. An omitted provider adds no restriction; use an empty query
+(`all` for GitLab) to clear an inherited one. `target` filters never default
+from `source` filters. **Top level only** (a key under
+`overlays:`/`forge:` is silently ignored).
+
 **`allow_forge_write`** — Lets a run whose input source is `external` attach
 a provider that can write to the forge (see the table above), or a declared
 provider with no definition. Set it only when an agent that reads external
@@ -802,6 +836,8 @@ More-specific entries go last so they override broader defaults.
 | `validation_loop` | Field-level merge; child/overlay non-zero values win, omitted fields inherit |
 | `security` | Child replaces entirely |
 | `input_source` | Child wins if set; inherited when absent only if the base sets `external`. Top-level only — an `input_source` key under `overlays:`/`forge:` is silently ignored |
+| `entity_kinds` | Merged by slot name; child slots win. Defaults apply after composition, so an inherited explicit `target` stays explicit. A declaration in any layer, including `{}`, is inherited. Top-level only — a key under `overlays:`/`forge:` is silently ignored |
+| `entity_filters` | Merged by slot and provider; a child query, including an empty one, replaces that slot/provider's query. Top-level only — a key under `overlays:`/`forge:` is silently ignored |
 | `allow_forge_write` | NOT inherited (the child must declare its own). Top-level only — a key under `overlays:`/`forge:` is silently ignored |
 | `allow_ci_variable_credential` | NOT inherited (child must declare its own). Top-level only — a key under `overlays:`/`forge:` is silently ignored |
 | `allowed_remote_resources`, `allow_runtime_fetch`, `max_runtime_fetches` | NOT inherited (child must declare its own); however, the config-level `allowed_remote_resources` from repository-local configuration acts as a fallback for URL resolution and as the ceiling every harness-level `allowed_remote_resources` is validated against (see `allow_runtime_fetch` above) |

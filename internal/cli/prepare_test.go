@@ -764,6 +764,47 @@ func TestPrepare_ImageMatchesRunComposition(t *testing.T) {
 	assert.Equal(t, prepareSourceHarness, source)
 }
 
+// The run composition carries entity_kinds and entity_filters from the base
+// chain and the agents: entry's harness: block on the shared harness model.
+func TestComposeRunHarness_EntityFields(t *testing.T) {
+	dir := writePrepareFixture(t, "image: "+prepareTestImage+`
+entity_kinds:
+  source: work_item
+  target: change_proposal
+entity_filters:
+  source:
+    github: 'is:open'
+  target:
+    github: 'is:open draft:false'`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`agents:
+  - source: harness/code.yaml
+    harness:
+      entity_filters:
+        source:
+          github: ''
+`), 0o644))
+
+	orgCfg, err := loadLockConfig(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	composed, err := composeRunHarness(context.Background(), runHarnessInput{
+		agentName:      "code",
+		fullsendDir:    dir,
+		absFullsendDir: dir,
+		orgConfigPath:  filepath.Join(dir, "config.yaml"),
+		orgCfg:         orgCfg,
+		composeOpts:    newRunComposeOpts(dir, fetch.DefaultPolicy, "github", orgCfg.AllowedResources(), nil, "", nil, orgCfg),
+	}, ui.New(io.Discard))
+	require.NoError(t, err)
+	kinds, err := composed.h.EffectiveEntityKinds()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"source": "work_item", "target": "change_proposal"}, kinds)
+	q, ok := composed.h.EntityFilter("source", "github")
+	assert.True(t, ok)
+	assert.Empty(t, q, "the block's empty query clears the inherited source filter")
+	q, _ = composed.h.EntityFilter("target", "github")
+	assert.Equal(t, "is:open draft:false", q)
+}
+
 func TestPrepareCmd_TextOutput(t *testing.T) {
 	fake, _, _ := setupImagePull(t)
 	fake.respond("image", "", nil)
