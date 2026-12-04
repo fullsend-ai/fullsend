@@ -1,6 +1,6 @@
 ---
 title: "53. Agent-driven branch targeting for the code agent"
-status: Accepted
+status: Superseded
 relates_to:
   - agent-architecture
 topics:
@@ -16,7 +16,7 @@ Date: 2026-06-17
 
 ## Status
 
-Accepted
+Superseded by [ADR 0179](0179-resolve-the-code-run-target-branch-before-the-sandbox.md)
 
 ## Context
 
