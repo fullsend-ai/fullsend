@@ -1571,9 +1571,8 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 // changing h. It shares nothing with h that the replay writes: the skills
 // slice and each skill's override map, the plugins, providers and api_servers
 // slices, and the openshell and validation_loop structs are copied. Scalar
-// fields are
-// copied by value. Anything else is shared, so a field the replay starts to
-// write must be copied here too.
+// fields are copied by value. Anything else is shared, so a field the replay
+// starts to write must be copied here too.
 func lockReplayCopy(h *harness.Harness) *harness.Harness {
 	c := *h
 	if h.Skills != nil {

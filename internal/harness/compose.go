@@ -1218,13 +1218,13 @@ func isFullsendCachePath(p, workspaceRoot string) bool {
 // resolveBaseScripts fetches script fields from a URL-referenced base harness.
 // For each script field (pre_script, post_script, validation_loop.script,
 // api_servers[].script) that is a non-empty relative path, the script's
-// containing directory is fetched
-// (via git sparse checkout) so that companion files are co-located at the
-// BASH_SOURCE-relative path. When the URL cannot be parsed for directory-level
-// fetching (e.g., non-raw.githubusercontent.com URLs), the script is fetched
-// as a single file via fetchBaseFile as a fallback.
-// Forge-level scripts are also resolved. agent_input is excluded because
-// runtime treats it as a directory (uploaded recursively).
+// containing directory is fetched (via git sparse checkout) so that companion
+// files are co-located at the BASH_SOURCE-relative path. When the URL cannot
+// be parsed for directory-level fetching (e.g., non-raw.githubusercontent.com
+// URLs), the script is fetched as a single file via fetchBaseFile as a
+// fallback. validation_loop.schema is always fetched as a single file via
+// fetchBaseFile. Forge-level scripts are also resolved. agent_input is
+// excluded because runtime treats it as a directory (uploaded recursively).
 //
 // A field is skipped (left unchanged) when it's a URL or already resolved to
 // a path inside fullsend's own cache (see isFullsendCachePath) — both cases
