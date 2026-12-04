@@ -101,6 +101,17 @@ func TestSandboxImageRelevanceGuard(t *testing.T) {
 	// No fixture commits, signing setup, or hooks are needed. An empty tree
 	// provides a distinct base with relevant changes against this checkout.
 	base := gitRun(checkout, "", "mktree")
+	// Keep every entry except README.md unchanged, so this is a nonempty
+	// irrelevant diff without creating a commit or invoking commit hooks.
+	readmeBlob := gitRun(checkout, "image relevance fixture\n", "hash-object", "-w", "--stdin")
+	entries := strings.Split(gitRun(checkout, "", "ls-tree", head), "\n")
+	for i, entry := range entries {
+		if strings.HasSuffix(entry, "\tREADME.md") {
+			entries[i] = "100644 blob " + readmeBlob + "\tREADME.md"
+		}
+	}
+	readmeTree := gitRun(checkout, strings.Join(entries, "\n")+"\n", "mktree")
+	require.Equal(t, "README.md", gitRun(checkout, "", "diff", "--name-only", head, readmeTree))
 	for _, tt := range []struct {
 		name       string
 		nonRepo    bool
@@ -108,11 +119,13 @@ func TestSandboxImageRelevanceGuard(t *testing.T) {
 		missingGit bool
 		external   bool
 		unchanged  bool
+		readmeOnly bool
 		want       string
 		warning    bool
 	}{
 		{name: "detached relevant checkout", want: "true"},
 		{name: "unchanged checkout", unchanged: true, want: "false"},
+		{name: "README-only change", readmeOnly: true, want: "false"},
 		{name: "missing CI refs", missingRef: true, want: "true", warning: true},
 		{name: "non-repository", nonRepo: true, want: "true", warning: true},
 		{name: "git unavailable", missingGit: true, want: "true", warning: true},
@@ -123,6 +136,9 @@ func TestSandboxImageRelevanceGuard(t *testing.T) {
 			old, next := base, head
 			if tt.unchanged {
 				old = head
+			}
+			if tt.readmeOnly {
+				old, next = head, readmeTree
 			}
 			if tt.missingRef {
 				old, next = "", ""
