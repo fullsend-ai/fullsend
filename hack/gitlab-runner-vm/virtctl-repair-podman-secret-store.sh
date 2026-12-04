@@ -274,12 +274,19 @@ secret_ls_rc=$?
 printf 'SECRET_LS_EXIT=%s\n' "${secret_ls_rc}"
 if [[ "${secret_ls_rc}" -ne 0 ]]; then
   case "${secret_ls}" in
+    *"No space left on device"*|*"no space left on device"*)
+      abort "Podman reports no space left on device; free space before repair"
+      ;;
     *"unexpected end of JSON input"*)
       corruption_confirmed=1
       printf 'SECRET_LS_ERROR=%s\n' "${secret_ls}"
       ;;
-    *"No space left on device"*|*"no space left on device"*)
-      abort "Podman reports no space left on device; free space before repair"
+    *"invalid character "*)
+      if [[ "${corruption_confirmed}" -eq 1 ]]; then
+        printf 'SECRET_LS_ERROR=%s\n' "${secret_ls}"
+      else
+        abort "Podman secret ls failed for a reason not confirmed as store corruption: ${secret_ls}"
+      fi
       ;;
     *) abort "Podman secret ls failed for a reason not confirmed as store corruption: ${secret_ls}" ;;
   esac
