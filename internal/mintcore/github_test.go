@@ -1004,6 +1004,82 @@ func TestReadForeignAllowlist(t *testing.T) {
 	assert.Equal(t, 1, tokenCalls)
 }
 
+// policyToken422Message is the GitHub message the policy-token tests expect
+// to see in returned errors (and, through the handler, in the service log).
+const policyToken422Message = "There is at least one repository that does not exist or is not accessible to the parent installation."
+
+// newPolicyToken422Server answers every installation token POST with a 422
+// whose body spans several lines, and fails the test on any other request.
+func newPolicyToken422Server(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/access_tokens") && r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte("{\n  \"message\": \"" + policyToken422Message + "\",\n  \"status\": \"422\"\n}\n"))
+			return
+		}
+		t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestReadForeignAllowlist_PolicyTokenErrorKeepsGitHubMessage(t *testing.T) {
+	mockGH := newPolicyToken422Server(t)
+
+	for name, read := range map[string]func() ([]string, error){
+		"org": func() ([]string, error) {
+			return ReadForeignAllowlist(t.Context(), mockGH.URL, "app-jwt", 42, "pool-org", "e2e")
+		},
+		"repo": func() ([]string, error) {
+			return ReadForeignAllowlistFromRepo(t.Context(), mockGH.URL, "app-jwt", 42, "pool-org", "gone-repo", "e2e")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := read()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "status 422")
+			assert.Contains(t, err.Error(), policyToken422Message)
+			assert.NotContains(t, err.Error(), "\n", "upstream body must stay on one log line")
+
+			var statusErr *installationTokenStatusError
+			require.True(t, errors.As(err, &statusErr), "status error must survive the policy-token wrapper")
+			assert.Equal(t, http.StatusUnprocessableEntity, statusErr.status)
+			assert.Equal(t, "creating installation token returned status 422", statusErr.telemetryMessage())
+		})
+	}
+}
+
+func TestCreateInstallationTokenWithPermissions_BoundsErrorBody(t *testing.T) {
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte("first\r\nforged log line\x1b[0m " + strings.Repeat("x", 8192)))
+	}))
+	defer mockGH.Close()
+
+	_, err := createInstallationTokenWithPermissions(t.Context(), mockGH.URL, "app-jwt", 42, appsLookupPermissions, []string{"repo"})
+	require.Error(t, err)
+	msg := err.Error()
+	assert.True(t, strings.HasPrefix(msg, "creating installation token returned status 422: first forged log line [0m xxx"), msg)
+	assert.True(t, strings.HasSuffix(msg, "…"), "oversized body must be truncated")
+	assert.NotContains(t, msg, "\n")
+	assert.NotContains(t, msg, "\r")
+	assert.NotContains(t, msg, "\x1b")
+	assert.Less(t, len(msg), 400)
+}
+
+func TestCreateInstallationTokenWithPermissions_TransportErrorUnchanged(t *testing.T) {
+	SetMintHTTPForTest(t, func(req *http.Request) (*http.Response, error) {
+		return nil, errors.New("boom")
+	})
+	_, err := createInstallationTokenWithPermissions(t.Context(), "http://example.invalid", "app-jwt", 42, appsLookupPermissions, nil)
+	require.Error(t, err)
+	assert.Equal(t, "creating installation token: boom", err.Error())
+	var statusErr *installationTokenStatusError
+	assert.False(t, errors.As(err, &statusErr))
+}
+
 func TestReadForeignAllowlist_EmptyVariable(t *testing.T) {
 	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
