@@ -146,8 +146,15 @@ that removes it.
 
 `target_branches.allowed` applies to this repository, the `native` scope of
 [ADR 0079](0079-bind-entity-execution-through-named-sources.md), and does
-not depend on that model. It is separate from an agent's `entities`
-bindings and from a connection's `allowed_targets`. If that model later
+not depend on that model. "Target" here is the forges' word for the branch
+a merge request merges into, not that model's `target` slot. The two agree
+where they meet: for an agent that opens pull requests, the slot binds the
+destination scope, such as `[native]`, and the target branch names the
+branch in this repository. For a read-only run, the target branch still
+sets the branch checked out here, whatever the agent's `target` slot
+binds. The list is
+separate from an agent's `entities` bindings and from a connection's
+`allowed_targets`. If that model later
 adds branch rules, `target_branches.allowed` can be read into it in memory, as the
 `tracker` block is, so no repository has to move the list.
 
