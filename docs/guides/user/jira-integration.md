@@ -892,6 +892,16 @@ warning and is used for now, like other reserved ids. The ids of the per-site
 copies (`fullsend-jira-` followed by 12 hex digits) are reserved in every
 mode: `fullsend run` refuses a harness profile with such an id.
 
+Where a deployment runs the separate fullsend Jira gateway — a secretless
+proxy, distinct from the Atlassian API gateway (`api.atlassian.com`)
+described above, that authorizes repositories against a Jira project — a
+Jira project manager connects the two with the
+[`fullsend jira grant`](../../cli/jira.md) and
+[`fullsend jira service-account`](../../cli/jira.md) commands: they add,
+show, and remove repositories' grants in the project's
+`fullsend.grants` entity property and manage the gateway service
+account's membership in the project's Developers role.
+
 ## Repo configuration
 
 The Jira poller produces the same

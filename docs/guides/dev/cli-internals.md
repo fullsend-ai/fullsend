@@ -203,6 +203,31 @@ fullsend
 │       ├── --comment <text>                 #     Optional Markdown explanation
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
+├── jira                                      # Jira project configuration for the Jira gateway
+│   ├── grant                                 #   Manage the fullsend.grants project entity property
+│   │   ├── add <project-key>                 #     Grant a repository access to a Jira project (merges)
+│   │   │   ├── --jira-url <url>              #       Jira site URL (required; no config file is read)
+│   │   │   ├── --repository <owner/name>     #       Granted repository (e.g. acme/widget)
+│   │   │   ├── --repository-id <id>          #       Repository's numeric database ID
+│   │   │   ├── --repository-owner-id <id>    #       Repository owner's numeric database ID
+│   │   │   ├── --level <read|write>          #       Access level through the gateway
+│   │   │   ├── --force                       #       Change a repository granted at other values, or overwrite an unreadable property
+│   │   │   └── --dry-run                     #       Print what would change without writing
+│   │   ├── show <project-key>                #     Print the project's grants, validating their shape
+│   │   │   └── --jira-url <url>              #       Jira site URL (required; no config file is read)
+│   │   └── remove <project-key>              #     Remove one repository's grant
+│   │       ├── --jira-url <url>              #       Jira site URL (required; no config file is read)
+│   │       ├── --repository <owner/name>     #       Granted repository to remove (required)
+│   │       └── --dry-run                     #       Print what would change without writing
+│   └── service-account                       #   Gateway service account's Developers role membership
+│       ├── add <project-key>                 #     Add the service account to the project's Developers role
+│       │   ├── --jira-url <url>              #       Jira site URL (required; no config file is read)
+│       │   ├── --email <email>               #       Service account's email, resolved to a Jira account (required)
+│       │   └── --dry-run                     #       Print what would change without writing
+│       └── remove <project-key>              #     Remove the service account from the Developers role
+│           ├── --jira-url <url>              #       Jira site URL (required; no config file is read)
+│           ├── --email <email>               #       Service account's email, resolved to a Jira account (required)
+│           └── --dry-run                     #       Print what would change without writing
 ├── post-review                              # Post PR/MR review comments (formal review is best-effort)
 │   ├── --forge <forge>                      #   Forge backend: github (default) or gitlab
 │   ├── --base-url <url>                     #   Forge instance URL (e.g. https://gitlab.example.com)
@@ -1058,6 +1083,9 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/jira.go` | ~115 | `jira` command group and the shared project config (Jira gateway project configuration; the `grant` and `service-account` subcommands are in their own files) |
+| `internal/cli/jira_grant.go` | ~315 | `fullsend jira grant add/show/remove` — the `fullsend.grants` project entity property, an object of grants keyed by repository |
+| `internal/cli/jira_serviceaccount.go` | ~170 | `fullsend jira service-account add/remove` — the gateway service account's Developers role membership |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
 | `internal/mint/main.go` | ~95 | GCF token mint entry point (wiring only) |
