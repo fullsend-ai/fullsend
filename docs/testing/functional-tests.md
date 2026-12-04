@@ -21,8 +21,8 @@ the broader testing problem, see
 
 | Run | Where | Tier | Cases |
 |-----|-------|------|-------|
-| Release gate | `release.yml` here, calling the agents `functional-tests.yml` | release | Each agent's `release: true` case (for triage, case 001) |
-| Nightly | agents `functional-tests-nightly.yml`, against fullsend `main` | full | Every case for every agent |
+| Release gate | `release.yml` here, calling the agents `functional-tests.yml` | release | The `release: true` case of each agent with an eval suite (for triage, case 001) |
+| Nightly | agents `functional-tests-nightly.yml`, against fullsend `main` | full | Every case for every agent with an eval suite |
 | Agents changes | agents PRs and merge queue | release on PRs, full in the merge queue | Per the agents workflow |
 
 A fullsend PR does not run functional tests. Before ADR 0139, this repo ran
@@ -32,8 +32,8 @@ regression from a fullsend change shows up in the nightly within a day of
 merging, instead of on the PR.
 
 `release.yml` calls the agents workflow without a `tier` input. A cross-repo
-call defaults to the release tier, so a release runs one case per agent, not
-the full suite.
+call defaults to the release tier, so a release runs one case per agent with
+an eval suite, not the full suite.
 
 ## Writing and running cases
 
