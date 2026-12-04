@@ -25,6 +25,7 @@ import (
 //	stage           → durable CF mint at stage-mint.fullsend.sh
 //	github-emulator → GitHub emulator at BEHAVIOUR_GITHUB_URL, mint at FULLSEND_MINT_URL
 //	forgejo-dev     → managed local Forgejo + Runner stack (repo allocation not implemented)
+//	forgejo-ext     → client of an external Forgejo instance at BEHAVIOUR_FORGEJO_URL (repo allocation not implemented)
 //
 // Any other environment is an error, so an unrecognised value never
 // falls back to the GitHub pool drivers.
@@ -38,6 +39,8 @@ func installFactoryFor(environment string) (install.Factory, error) {
 		return install.NewRepoPoolGitHubEmulator, nil
 	case env.EnvironmentForgejoDev:
 		return install.NewForgejoDev, nil
+	case env.EnvironmentForgejoExt:
+		return install.NewForgejoExt, nil
 	default:
 		return nil, fmt.Errorf("no install driver for ENVIRONMENT %q", environment)
 	}
@@ -52,12 +55,12 @@ func installFactoryFor(environment string) (install.Factory, error) {
 // concurrency, log description and default org from the driver
 // (install.BootstrapFor).
 //
-// forgejo-dev has no GitHub pool: the config carries only the binary,
-// GCP project and logger, with no layout, token source or client
-// constructor, so a Forgejo run never enumerates the GitHub pool, mints
-// GitHub tokens or builds GitHub clients.
+// forgejo-dev and forgejo-ext have no GitHub pool: the config carries
+// only the binary, GCP project and logger, with no layout, token source
+// or client constructor, so a Forgejo run never enumerates the GitHub
+// pool, mints GitHub tokens or builds GitHub clients.
 func poolConfigFor(environment string, e2eCfg e2etest.EnvConfig, binary string, logf func(string, ...any)) install.PoolConfig {
-	if environment == env.EnvironmentForgejoDev {
+	if env.IsForgejoEnvironment(environment) {
 		return install.PoolConfig{
 			Binary:       binary,
 			GCPProjectID: e2eCfg.GCPProjectID,
