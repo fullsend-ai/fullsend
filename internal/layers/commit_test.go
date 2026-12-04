@@ -1617,7 +1617,7 @@ func TestCommitScaffoldViaPR_UninstallReusesInstallBranch_LeavesExistingPRTitle(
 	}
 	printer, buf := newTestPrinter()
 
-	meta := repos.UninstallPRMetadata()
+	meta := repos.UninstallPRMetadata(repos.ForgeGitHub)
 	require.Equal(t, repos.DefaultScaffoldBranch, meta.Branch,
 		"uninstall must reuse the install branch to stay excluded from dispatch")
 
