@@ -1302,11 +1302,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// credentials (#5832, #6649).
 		return harnessEnvExpand(key)
 	}
+	// env.runner values expand with the runner-secret bundle as well as the
+	// process environment, so the Jira-filing opt-in must use the same
+	// expander: FULLSEND_TRACKER: "${RETRO_TRACKER}" with RETRO_TRACKER=jira
+	// supplied through the bundle still selects the strict credential path
+	// (#9860 review).
+	runnerExpander := withRunnerSecretExpander(runnerSecrets, expander)
 	// A harness that opts in to Jira filing (FULLSEND_TRACKER=jira) needs the
 	// credential before it can authenticate, so a forge-originated run with
 	// that overlay refuses validation instead of starting and then exiting in
 	// the pre-script with no forge summary (#9860).
-	jiraFilingRequested := harnessRequestsJiraFiling(h, expander)
+	jiraFilingRequested := harnessRequestsJiraFiling(h, runnerExpander)
 	lookup := func(key string) (string, bool) {
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
@@ -1354,7 +1360,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// Only env.runner resolves runner secrets; keys of the bundle that the
 	// harness does not reference reach nothing.
 	if h.Env != nil {
-		runnerExpander := withRunnerSecretExpander(runnerSecrets, expander)
 		for k, v := range h.Env.Runner {
 			h.Env.Runner[k] = expandRunnerEntry(k, v, runnerExpander)
 		}
@@ -3913,17 +3918,28 @@ func isJiraRunSource(source string) bool {
 }
 
 // harnessRequestsJiraFiling reports whether the harness sets
-// FULLSEND_TRACKER=jira in env.runner. That is the documented opt-in for
-// filing results in Jira from a run that did not originate there (the retro
-// overlay), so it decides whether a forge-originated run must carry the Jira
-// credential. The value is expanded the same way env.runner is, so
-// FULLSEND_TRACKER: "${SOME_VAR}" with SOME_VAR=jira counts as the opt-in; a
-// nil expander leaves the raw value (#9860 review).
+// FULLSEND_TRACKER=jira in env.runner (or the deprecated top-level
+// runner_env). That is the documented opt-in for filing results in Jira from
+// a run that did not originate there (the retro overlay), so it decides
+// whether a forge-originated run must carry the Jira credential. The value is
+// expanded the same way env.runner is, so FULLSEND_TRACKER: "${SOME_VAR}"
+// with SOME_VAR=jira counts as the opt-in; a nil expander leaves the raw
+// value (#9860 review).
 func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) bool {
-	if h == nil || h.Env == nil {
+	if h == nil {
 		return false
 	}
-	tracker := h.Env.Runner["FULLSEND_TRACKER"]
+	// env.runner wins over the deprecated runner_env in the effective set,
+	// so consult it first and fall back to the legacy field.
+	tracker := ""
+	if h.Env != nil {
+		if v, ok := h.Env.Runner["FULLSEND_TRACKER"]; ok {
+			tracker = v
+		}
+	}
+	if tracker == "" {
+		tracker = h.RunnerEnv["FULLSEND_TRACKER"]
+	}
 	if expand != nil {
 		tracker = expandRunnerEntry("FULLSEND_TRACKER", tracker, expand)
 	}

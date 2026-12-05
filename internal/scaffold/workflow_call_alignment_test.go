@@ -830,6 +830,14 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 						assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
 							"an absent or whitespace-only site URL must not reach the helper env")
 						assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
+						assert.Contains(t, resolve, "::notice::",
+							"the skip path must announce an unset site URL")
+						// GITHUB_ENV reaches only later steps in the same
+						// job, so the resolve step must precede the retro
+						// step for the export to take effect.
+						assert.Less(t, strings.Index(body, "- name: Resolve Jira site URL"),
+							strings.Index(body, "- name: Run retro agent"),
+							"the site URL must be resolved before the retro step runs")
 					}
 				})
 			}
@@ -845,6 +853,11 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 				assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
 					"an absent or whitespace-only site URL must not reach the helper env")
 				assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
+				assert.Contains(t, resolve, "::notice::",
+					"the matrix skip path must announce an unset site URL")
+				assert.Less(t, strings.Index(body, "- name: Resolve matrix Jira site URL"),
+					strings.Index(body, "- name: Run harness agent"),
+					"the matrix site URL must be resolved before the agent step runs")
 			}
 		})
 	}

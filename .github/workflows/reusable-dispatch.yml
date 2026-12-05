@@ -2747,6 +2747,10 @@ jobs:
           trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"
           trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
           if [[ -z "${trimmed}" ]]; then
+            # Distinguish an intentionally-unset site URL from a mis-set
+            # repository variable: a later validation names JIRA_BASE_URL,
+            # and this notice explains why it was not exported.
+            echo "::notice::JIRA_BASE_URL is not configured; skipping export"
             exit 0
           fi
           printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"
@@ -3383,6 +3387,10 @@ jobs:
           trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"
           trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
           if [[ -z "${trimmed}" ]]; then
+            # Distinguish an intentionally-unset site URL from a mis-set
+            # repository variable: a later validation names JIRA_BASE_URL,
+            # and this notice explains why it was not exported.
+            echo "::notice::JIRA_BASE_URL is not configured; skipping export"
             exit 0
           fi
           printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"
