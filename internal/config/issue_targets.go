@@ -3,10 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"gopkg.in/yaml.v3"
@@ -111,8 +113,27 @@ const DefaultJiraAPIURL = "https://api.atlassian.com"
 
 // DefaultJiraPollQuery is the JQL predicate the Jira poller uses when
 // tracker.jira.poll.query is unset. It is always scoped to the configured
-// project (see JiraTrackingConfig.PollJQL).
-const DefaultJiraPollQuery = "statusCategory != Done ORDER BY updated DESC"
+// project (see JiraTrackingConfig.PollJQL). It carries no ORDER BY, so the
+// poller serves the oldest change first (ADR 0085, Decision item 2).
+const DefaultJiraPollQuery = "statusCategory != Done"
+
+// Bounds and default of tracker.jira.poll.max_dispatches_per_cycle (ADR 0085,
+// Decision items 3 and 4). The maximum is GitHub's 256-job matrix limit less
+// a small margin.
+const (
+	DefaultJiraPollMaxDispatchesPerCycle = 100
+	MinJiraPollMaxDispatchesPerCycle     = 1
+	MaxJiraPollMaxDispatchesPerCycle     = 250
+)
+
+// Bounds and default of tracker.jira.poll.backfill_window_hours (ADR 0085,
+// Decision items 2 and 4). The ADR sets no upper limit; the maximum here is
+// the longest window a time.Duration holds, about 292 years.
+const (
+	DefaultJiraPollBackfillWindowHours = 24
+	MinJiraPollBackfillWindowHours     = 1
+	MaxJiraPollBackfillWindowHours     = int(math.MaxInt64 / time.Hour)
+)
 
 // JiraTrackingConfig holds Jira issue-tracking settings: the Jira site and
 // project this repository is connected to, the cross-project issue
@@ -143,6 +164,13 @@ type JiraPollConfig struct {
 	// Query is the JQL the poller runs, before project scoping; empty
 	// means DefaultJiraPollQuery.
 	Query string `yaml:"query,omitempty"`
+	// MaxDispatchesPerCycle is the number of dispatch records at which a
+	// poll cycle stops reading issues; nil means
+	// DefaultJiraPollMaxDispatchesPerCycle.
+	MaxDispatchesPerCycle *int `yaml:"max_dispatches_per_cycle,omitempty"`
+	// BackfillWindowHours is the length of the poller's backfill window in
+	// hours; nil means DefaultJiraPollBackfillWindowHours.
+	BackfillWindowHours *int `yaml:"backfill_window_hours,omitempty"`
 }
 
 // jiraTrackingKeys, jiraPollKeys, and jiraAllowedTargetsKeys are the keys
@@ -150,7 +178,7 @@ type JiraPollConfig struct {
 // tracker.jira.allowed_targets.
 var (
 	jiraTrackingKeys       = map[string]bool{"base_url": true, "api_url": true, "run_label": true, "project": true, "allowed_targets": true, "poll": true}
-	jiraPollKeys           = map[string]bool{"enabled": true, "query": true}
+	jiraPollKeys           = map[string]bool{"enabled": true, "query": true, "max_dispatches_per_cycle": true, "backfill_window_hours": true}
 	jiraAllowedTargetsKeys = map[string]bool{"projects": true}
 )
 
@@ -194,6 +222,15 @@ func (j *JiraTrackingConfig) UnmarshalYAML(n *yaml.Node) error {
 				}
 			}
 		}
+		// yaml.v3 decodes 2.5 into an int field as 2, so a value that is not
+		// a whole number is rejected here instead of being rounded down.
+		if poll := mappingNode(r, "poll"); poll != nil && poll.Kind == yaml.MappingNode {
+			for _, key := range []string{"max_dispatches_per_cycle", "backfill_window_hours"} {
+				if v := mappingNode(poll, key); v != nil && v.ShortTag() != "!!int" && v.ShortTag() != "!!null" {
+					return managedFieldError(v, "tracker.jira.poll."+key+" must be a whole number")
+				}
+			}
+		}
 	}
 	return n.Decode((*jiraTrackingPlain)(j))
 }
@@ -218,6 +255,24 @@ func (j *JiraTrackingConfig) PollQuery() string {
 		return DefaultJiraPollQuery
 	}
 	return j.Poll.Query
+}
+
+// PollMaxDispatchesPerCycle returns poll.max_dispatches_per_cycle, or
+// DefaultJiraPollMaxDispatchesPerCycle when it is unset.
+func (j *JiraTrackingConfig) PollMaxDispatchesPerCycle() int {
+	if j == nil || j.Poll == nil || j.Poll.MaxDispatchesPerCycle == nil {
+		return DefaultJiraPollMaxDispatchesPerCycle
+	}
+	return *j.Poll.MaxDispatchesPerCycle
+}
+
+// PollBackfillWindowHours returns poll.backfill_window_hours, or
+// DefaultJiraPollBackfillWindowHours when it is unset.
+func (j *JiraTrackingConfig) PollBackfillWindowHours() int {
+	if j == nil || j.Poll == nil || j.Poll.BackfillWindowHours == nil {
+		return DefaultJiraPollBackfillWindowHours
+	}
+	return *j.Poll.BackfillWindowHours
 }
 
 // PollJQL returns the poller's JQL: the configured (or default) query
@@ -252,7 +307,7 @@ func ScopeJQLToProject(project, query string) string {
 // keys and the predicate's parentheses (see ValidJiraProjectKey and
 // JQLParensBalanced): this function only formats.
 func ScopeJQLToProjects(projects []string, query string) string {
-	predicate, orderBy := splitJQLOrderBy(query)
+	predicate, orderBy := SplitJQLOrderBy(query)
 	predicate = strings.TrimSpace(predicate)
 	// Quote each key so a reserved-word key (AND, OR, IN) stays a value.
 	quoted := make([]string, len(projects))
@@ -274,9 +329,9 @@ func ScopeJQLToProjects(projects []string, query string) string {
 	return scoped
 }
 
-// splitJQLOrderBy splits query at its last ORDER BY that is outside a
+// SplitJQLOrderBy splits query at its last ORDER BY that is outside a
 // quoted string, returning the predicate and the ORDER BY clause.
-func splitJQLOrderBy(query string) (string, string) {
+func SplitJQLOrderBy(query string) (string, string) {
 	query = strings.TrimSpace(query)
 	quoted := quotedRanges(query)
 	matches := jqlOrderByRe.FindAllStringIndex(query, -1)
@@ -464,6 +519,14 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 				enabled := *p.Enabled
 				poll.Enabled = &enabled
 			}
+			if p.MaxDispatchesPerCycle != nil {
+				limit := *p.MaxDispatchesPerCycle
+				poll.MaxDispatchesPerCycle = &limit
+			}
+			if p.BackfillWindowHours != nil {
+				hours := *p.BackfillWindowHours
+				poll.BackfillWindowHours = &hours
+			}
 			out.Jira.Poll = poll
 		}
 	}
@@ -580,6 +643,12 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	}
 	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
+	}
+	if limit := j.PollMaxDispatchesPerCycle(); limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
+		return fmt.Errorf("tracker.jira: poll.max_dispatches_per_cycle must be a whole number from %d to %d (got %d)", MinJiraPollMaxDispatchesPerCycle, MaxJiraPollMaxDispatchesPerCycle, limit)
+	}
+	if hours := j.PollBackfillWindowHours(); hours < MinJiraPollBackfillWindowHours || hours > MaxJiraPollBackfillWindowHours {
+		return fmt.Errorf("tracker.jira: poll.backfill_window_hours must be a whole number of hours from %d to %d (got %d)", MinJiraPollBackfillWindowHours, MaxJiraPollBackfillWindowHours, hours)
 	}
 	return nil
 }
