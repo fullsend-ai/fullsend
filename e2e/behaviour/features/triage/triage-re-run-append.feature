@@ -19,7 +19,7 @@ Feature: Re-running triage appends a new comment
     And an issue
     When the issue is labeled "ready-for-triage"
     Then the triage agent completes successfully
-    And the issue has label "ready-to-code"
+    And the issue has label "fs:code:ready"
     And the issue has 1 comment containing "<!-- fullsend:triage-agent -->"
     When a dummy agent that would:
       | description      | op            | args                                                              |

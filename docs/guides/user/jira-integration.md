@@ -187,8 +187,13 @@ allowed to ask for that agent. See
 
    | Built-in agent | Jira events its trigger matches | From |
    |---|---|---|
-   | triage | The `ready-for-triage` label being added, or a human opening or editing an issue | The agents release that follows v0.49.0 |
-   | code | The `ready-to-code` label being added | The agents release that follows v0.52.0 ([agents#1842](https://github.com/fullsend-ai/agents/pull/1842)) |
+   | triage | The `fs:triage:ready` label being added, or a human opening or editing an issue | The agents release that follows v0.49.0 |
+   | code | The `fs:code:ready` label being added | The agents release that follows v0.52.0 ([agents#1842](https://github.com/fullsend-ai/agents/pull/1842)) |
+
+   The versions above introduced the routes with the legacy names
+   `ready-for-triage` and `ready-to-code`. Canonical `fs:*` names require
+   the compatibility readers described in [Migrating agent labels](migrating-agent-labels.md).
+   Both names remain accepted after that upgrade.
 
    A comment starts no agent on Jira, typed command or not. See
    [Ask for an agent with a label](#ask-for-an-agent-with-a-label).
@@ -242,10 +247,10 @@ allowed to ask for that agent. See
    > harness, or composes it with `base:`, and sets no trigger of its own
    > inherits the default trigger when you re-pin its ref to a release that
    > ships one. For code (from the agents release that follows v0.52.0), an
-   > added `ready-to-code` label on a Jira issue then dispatches it. For
+   > added `fs:code:ready` label on a Jira issue then dispatches it. For
    > triage (from the agents release that follows v0.49.0), every Jira issue
    > that a person with triage access or above opens or edits dispatches
-   > triage, not only an added `ready-for-triage` label, and on GitHub an
+   > triage, not only an added `fs:triage:ready` label, and on GitHub an
    > entry registered under another name, such
    > as `my-triage`, is dispatched on every issue a person opens or edits.
    > Set your own trigger to keep a narrower one.
@@ -278,9 +283,9 @@ On Jira, these actions start the built-in agents (see
 
 | Jira action | Agent triggered |
 |---|---|
-| Label `ready-for-triage` added | triage |
+| Label `fs:triage:ready` added | triage |
 | A person with triage access or above opens or edits an issue | triage |
-| Label `ready-to-code` added | code |
+| Label `fs:code:ready` added | code |
 
 After the code agent has opened a pull request or merge request, see
 [Changing direction after a pull request
@@ -304,7 +309,7 @@ that identity from Jira's `/myself` endpoint during the auth preflight, so a
 dedicated regular Atlassian account (plain display name,
 `accountType: atlassian`) is recognized without renaming it or adding
 display-name heuristics. This is the invariant that a mutation performed by
-fullsend — applying `needs-info`, posting a triage comment, writing a
+fullsend — applying `fs:triage:needs-info`, posting a triage comment, writing a
 run-status update — cannot trigger the same agent again. A person's label
 changes still dispatch the agents whose triggers match them. Filtered
 self-authored events still advance the per-issue checkpoint, so they are not
@@ -454,7 +459,7 @@ has it.
 
 ### Labels present when an issue is created
 
-A label-added trigger, such as the code agent's `ready-to-code`, does not fire
+A label-added trigger, such as the code agent's `fs:code:ready`, does not fire
 for an issue that was created with the label already applied. The poller
 builds `label_changed` events from the issue's changelog, and Jira records no
 changelog entry for labels set at creation. On an issue's first poll, the
@@ -464,7 +469,7 @@ issue was created within the backfill window, 24 hours by default (see
 [Poll coordination](#poll-coordination)). The default triage trigger matches
 that `opened` event. The default code trigger does not.
 
-To start the code agent on such an issue, remove the `ready-to-code` label,
+To start the code agent on such an issue, remove the `fs:code:ready` label,
 then add it again. The person who re-adds the label must be allowed to ask
 for the code agent, as for any other label. See
 [Actor role resolution](#actor-role-resolution).
@@ -533,7 +538,7 @@ the pipeline in GitLab.
    ended](#check-whether-a-code-run-has-ended). The newest run-status comment
    on the Jira issue must not start with `🤖 Code · Started`.
 2. Close the pull request.
-3. On the Jira issue, add the `ready-to-code` label. If the issue still has
+3. On the Jira issue, add the `fs:code:ready` label. If the issue still has
    it, remove it first.
 4. Wait for the code agent's comment on the Jira issue. It now carries the URL
    of the new pull request.
@@ -567,7 +572,7 @@ comment nor the run log names the blocking commit yet
 the pull request's commit list for a commit that is not the code agent's.
 
 You cannot choose the outcome. To adjust the pull request, comment `/fs-fix`
-on it. To start over, close the pull request, then add the `ready-to-code` label to
+on it. To start over, close the pull request, then add the `fs:code:ready` label to
 the Jira issue again, removing it first if the issue still has it.
 
 #### If the code agent skips the run
@@ -586,10 +591,10 @@ cause of the skip instead:
 
 - **Open pull request by a person:** close it, or edit its title and
   description so they no longer name the issue key. Then add the
-  `ready-to-code` label to the Jira issue again, removing it first if the
+  `fs:code:ready` label to the Jira issue again, removing it first if the
   issue still has it.
 - **Child issues:** ask for the code agent on the child issues instead, by
-  adding `ready-to-code` to each of them.
+  adding `fs:code:ready` to each of them.
 
 On GitLab, a merge request counts as bot-written when its author's username
 starts with `fullsend`, or ends in `[bot]` or `_bot`.
@@ -1255,7 +1260,7 @@ trigger: >
     && !has(event.entity.linked_change_proposal)
     && event.source.system in ["github", "gitlab", "jira"]
     && event.transition.kind == "label_changed"
-    && event.transition.label.name == "ready-to-code"
+    && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
     && event.transition.label.action == "added"
     && (event.actor.is_entity_author || event.actor.is_entity_assignee)
 ```
@@ -1264,10 +1269,10 @@ Register it with `name: code` and `source: harness/code.yaml` under `agents:`
 in `.fullsend/config.yaml`. The override changes Jira runs only: on GitHub, a
 harness `trigger` on the built-in `code` agent does not change how GitHub
 starts it. A child `trigger` replaces the base trigger, so the expression
-above keeps the default code trigger's `ready-to-code` label arm and adds the
-author-or-assignee clause to it. It leaves out the default trigger's
-`/fs-code` arm, which never matches on Jira (see
-[Ask for an agent with a label](#ask-for-an-agent-with-a-label)).
+above keeps the default code trigger's `fs:code:ready` label arm (and the
+legacy `ready-to-code` spelling) and adds the author-or-assignee clause to
+it. It leaves out the default trigger's `/fs-code` arm, which never matches
+on Jira (see [Ask for an agent with a label](#ask-for-an-agent-with-a-label)).
 
 The clause only narrows who the trigger accepts. The person must still be
 allowed to add the label (see
@@ -1276,7 +1281,7 @@ to assign issues can assign themselves. The poller reads the assignee when it
 polls, so a reassignment between the poll and the run does not change a run
 that was already dispatched.
 
-To check it works, add `ready-to-code` to an issue assigned to someone else,
+To check it works, add `fs:code:ready` to an issue assigned to someone else,
 as a user who is neither its reporter nor its assignee: after the next poll,
 no Code run starts. Then, as the assignee, remove the label and add it again:
 the next poll starts a Code run.
@@ -2094,7 +2099,7 @@ If your Jira project's membership is broader than your GitHub repo's collaborato
 
 The same applies to the `jira` lists and to label triggers. Under a `jira`
 entry's default `labels: jira_editors`, anyone with Edit Issues on the project can
-add a label such as `ready-to-code` and dispatch the agent whose trigger
+add a label such as `fs:code:ready` and dispatch the agent whose trigger
 matches it. Use `labels: allowlist` if that group is broader than you want.
 
 ## Upgrading the Jira poller

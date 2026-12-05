@@ -110,7 +110,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - name: Add fullsend-no-fix label and notify
+      - name: Add fs:fix:no-fix label and notify
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
@@ -161,10 +161,10 @@ jobs:
             echo "::notice::User $COMMENT_USER_LOGIN is not authorized to stop the fix agent (requires write access or PR authorship)"
             exit 0
           fi
-          gh label create "fullsend-no-fix" --repo "$REPO" \
+          gh label create "fs:fix:no-fix" --repo "$REPO" \
             --description "Skip bot-triggered fix agent runs" --color "FBCA04" \
             2>/dev/null || true
           gh pr edit "$PR_NUMBER" --repo "$REPO" \
-            --add-label "fullsend-no-fix"
+            --add-label "fs:fix:no-fix"
           gh pr comment "$PR_NUMBER" --repo "$REPO" \
-            --body "Fix agent disabled for this PR. Remove the \`fullsend-no-fix\` label or use \`/fs-fix\` to re-engage."
+            --body "Fix agent disabled for this PR. Remove both \`fs:fix:no-fix\` and any legacy \`fullsend-no-fix\` label, or use \`/fs-fix\` to re-engage."
