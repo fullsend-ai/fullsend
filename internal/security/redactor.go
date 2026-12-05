@@ -372,11 +372,11 @@ func isExemptJSONField(text string, matchStart, matchEnd int, secret string) boo
 // mask returns a redacted representation of a secret value.
 //
 // The returned text is safe to splice into a JSON or YAML string value, but not
-// into arbitrary byte ranges: it keeps the first four bytes unless they contain
-// an escape or a quote delimiter, in which case it returns "***". Callers that
-// write it back must place it inside a string literal (writeJSONString does this
-// for the structural path); a caller that rebuilds raw framing must re-escape
-// the surrounding text itself.
+// into arbitrary byte ranges: it keeps the first four bytes unless they are not
+// a valid UTF-8 boundary or contain an escape or a quote delimiter, in which
+// case it returns "***". Callers that write it back must place it inside a
+// string literal (writeJSONString does this for the structural path); a caller
+// that rebuilds raw framing must re-escape the surrounding text itself.
 func mask(value string) string {
 	if len(value) < 10 {
 		return "***"
@@ -387,7 +387,13 @@ func mask(value string) string {
 	// quoting and break the document (#5705). The quote case covers a YAML
 	// single-quoted value whose doubled quote ('') falls inside the prefix:
 	// keeping half of the pair leaves a lone quote that ends the string early.
-	if strings.ContainsAny(prefix, "\\'\"") {
+	//
+	// A four-byte prefix that lands inside a multi-byte rune cannot be written
+	// back either: it is invalid UTF-8, and a JSON parser rejects the document
+	// just as it rejects a broken escape (#10082). The text-path callers write
+	// the mask into the surrounding bytes without re-encoding them, so the
+	// check has to happen here.
+	if !utf8.ValidString(prefix) || strings.ContainsAny(prefix, "\\'\"") {
 		return "***"
 	}
 	return prefix + "..."
@@ -481,16 +487,21 @@ func defaultStructuralPatterns() []secretPattern {
 		// (#9944). A value folded across physical lines (a YAML or log string, not
 		// JSON) still needs to be matchable when its closing quote ends the field or
 		// the line: the sixth branch allows raw newlines but only at that boundary,
-		// so it cannot run on to a later field's quote. A value that ends in a
-		// literal backslash and is followed by neither a field nor a line end — a
-		// log line such as "password": "Abc123xyzQ\" (rotated) — is matched by the
+		// so it cannot run on to a later field's quote. The seventh branch keeps a
+		// multiline value matchable when prose follows its closing quote on the
+		// last line — a log line such as "password": "firs...\n...cret" (rotated):
+		// the prose must run to the end of the line and carry no quote character of
+		// its own, so the branch cannot run on to a later field's quote and swallow
+		// the separator between two fields. A value that ends in a literal
+		// backslash and is followed by neither a field nor a line end — a log line
+		// such as "password": "Abc123xyzQ\" (rotated) — is matched by the
 		// last-resort branch, which takes any trailing-backslash value so it can
 		// never fall through unmasked. That branch is last so it can only win when
 		// no bounded or escape-reading branch matches. The single-quoted branch
 		// keeps a raw newline inside the value matchable, as it was before the
 		// escape handling was added. The minimum length is enforced in scan, not
 		// here.
-		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|"([^"\r\n]*\\)")`},
+		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|"([^"\r\n]*\\)")`},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},
