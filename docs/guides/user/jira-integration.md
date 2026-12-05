@@ -123,8 +123,13 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
 
    | Built-in agent | Jira events its trigger matches | From |
    |---|---|---|
-   | triage | A `/fs-triage` comment from a human, the `ready-for-triage` label being added, or a human opening or editing an issue | The agents release that follows v0.49.0 |
-   | code | A `/fs-code` comment from a human, or the `ready-to-code` label being added | The agents release that follows v0.52.0 ([agents#1842](https://github.com/fullsend-ai/agents/pull/1842)) |
+   | triage | A `/fs-triage` comment from a human, the `fs:triage:ready` label being added, or a human opening or editing an issue | The agents release that follows v0.49.0 |
+   | code | A `/fs-code` comment from a human, or the `fs:code:ready` label being added | The agents release that follows v0.52.0 ([agents#1842](https://github.com/fullsend-ai/agents/pull/1842)) |
+
+   The versions above introduced the routes with the legacy names
+   `ready-for-triage` and `ready-to-code`. Canonical `fs:*` names require
+   the compatibility readers described in [Migrating agent labels](migrating-agent-labels.md).
+   Both names remain accepted after that upgrade.
 
    The actor still needs the role the agent requires. See
    [Actor role resolution](#actor-role-resolution). The built-in prioritize
@@ -177,7 +182,7 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    > harness, or composes it with `base:`, and sets no trigger of its own
    > inherits the default trigger when you re-pin its ref to a release that
    > ships one. For code (from the agents release that follows v0.52.0), a
-   > `/fs-code` comment or an added `ready-to-code` label on a Jira issue then
+   > `/fs-code` comment or an added `fs:code:ready` label on a Jira issue then
    > dispatches it. For triage (from the agents release that follows
    > v0.49.0), every Jira issue that a person with triage access or above
    > opens or edits dispatches triage, not only
@@ -208,7 +213,7 @@ The same conventions work across forges:
 |---|---|
 | Comment starting with `/fs-triage` | triage |
 | Comment starting with `/fs-code` | code |
-| Label `ready-to-code` added | code |
+| Label `fs:code:ready` added | code |
 
 After the code agent has opened a pull request or merge request, see
 [Changing direction after a pull request
@@ -228,7 +233,7 @@ comment on the issue. A custom agent's `trigger` can test
 `event.transition.comment.instruction`.
 A command buried mid-sentence ("please /fs-triage this") or on a later line does not trigger. Slash commands follow the `/fs-{agent}` pattern for stages that can legitimately run against a bare Jira issue. `review`, `fix`, and `retro` are **not** among them: per the [jira-poll adapter spec](../../normative/normalized-event/v1/jira-poll-adapter.md#state), those stages are change-proposal-scoped (they act on an existing PR) and harness CEL triggers for them MUST require `entity.kind == 'change_proposal'` — which a Jira issue comment alone never has. A `/fs-review` comment on a Jira issue is not expected to dispatch anything.
 
-Comments and changelog entries from the **authenticated poller account** are classified as `actor.kind: bot` and do not dispatch agents. The poller learns that identity from Jira's `/myself` endpoint during the auth preflight, so a dedicated regular Atlassian account (plain display name, `accountType: atlassian`) is recognized without renaming it or adding display-name heuristics. This is the invariant that a mutation performed by fullsend — applying `needs-info`, posting a triage comment, writing a run-status update — cannot trigger the same agent again. Human comments, including `/fs-triage`, still dispatch. Filtered self-authored events still advance the per-issue checkpoint, so they are not reconsidered on the next poll.
+Comments and changelog entries from the **authenticated poller account** are classified as `actor.kind: bot` and do not dispatch agents. The poller learns that identity from Jira's `/myself` endpoint during the auth preflight, so a dedicated regular Atlassian account (plain display name, `accountType: atlassian`) is recognized without renaming it or adding display-name heuristics. This is the invariant that a mutation performed by fullsend — applying `fs:triage:needs-info`, posting a triage comment, writing a run-status update — cannot trigger the same agent again. Human comments, including `/fs-triage`, still dispatch. Filtered self-authored events still advance the per-issue checkpoint, so they are not reconsidered on the next poll.
 
 The poller also classifies an actor as a bot, and drops its events, when
 either of these holds:
@@ -338,7 +343,7 @@ another account dispatch agents again. If the token belongs to a person:
 
 ### Labels present when an issue is created
 
-A label-added trigger, such as the code agent's `ready-to-code`, does not fire
+A label-added trigger, such as the code agent's `fs:code:ready`, does not fire
 for an issue that was created with the label already applied. The poller
 builds `label_changed` events from the issue's changelog, and Jira records no
 changelog entry for labels set at creation. On an issue's first poll, the
@@ -351,7 +356,7 @@ that `opened` event. The default code trigger does not.
 To start the code agent on such an issue, do one of the following:
 
 1. Comment `/fs-code` on the issue.
-2. Remove the `ready-to-code` label, then add it again.
+2. Remove the `fs:code:ready` label, then add it again.
 
 The person who comments or re-adds the label needs the role the code agent
 requires, as for any other trigger. See
@@ -427,7 +432,7 @@ the pipeline in GitLab.
    /fs-code
    ```
 
-   Removing the `ready-to-code` label and adding it again starts a run too.
+   Removing the `fs:code:ready` label and adding it again starts a run too.
 4. Wait for the code agent's comment on the Jira issue. It now carries the URL
    of the new pull request.
 
@@ -480,7 +485,7 @@ To run the code agent anyway, comment on the Jira issue:
 ```
 
 Put `--force` directly after `/fs-code` on the first line of the comment. It
-is ignored anywhere else. A run started by the `ready-to-code` label has no
+is ignored anywhere else. A run started by the `fs:code:ready` label has no
 comment, so it cannot be forced.
 
 The forced run then behaves like any code run: a `🤖 Code · Started` comment
@@ -978,7 +983,7 @@ trigger: >
         && event.actor.kind == "human"
         && (event.actor.is_entity_author || event.actor.is_entity_assignee))
       || (event.transition.kind == "label_changed"
-        && event.transition.label.name == "ready-to-code"
+        && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
         && event.transition.label.action == "added"))
 ```
 
@@ -987,11 +992,11 @@ in `.fullsend/config.yaml`. The override changes Jira runs only: on GitHub, a
 harness `trigger` on the built-in `code` agent does not change how GitHub
 starts it. A child `trigger` replaces the base trigger, so
 the expression above copies the default code trigger and adds the
-author-or-assignee clause to its `/fs-code` arm. The `ready-to-code` label arm
+author-or-assignee clause to its `/fs-code` arm. The `fs:code:ready` label arm
 is unchanged, because triage applies that label when it promotes an issue.
 
 The clause only narrows who can start Code with `/fs-code`. Anyone the label
-rules allow can still start Code by adding `ready-to-code`. To limit that path
+rules allow can still start Code by adding `fs:code:ready`. To limit that path
 too, add the same author-or-assignee clause to the label arm.
 
 The actor still needs the role that
@@ -1216,7 +1221,7 @@ typed pipeline inputs signed by the `FULLSEND_DISPATCH_SECRET` HMAC:
 | `originating_url` | The Jira browse URL |
 | `repo_full_name` | The full GitLab project path |
 | `is_fork` | `false` |
-| event payload | `{"type": ..., "_normalized_event": ...}`. The comment body and instruction are shortened, ending in `[…truncated]` when shortened and dropped entirely (no marker) at the shortening ladder's last step, when needed to fit the dispatch chunk budget — except a `/fs-*` command body, which is carried untruncated and fails the dispatch when it does not fit, exactly as on the GitLab transport. On this transport the carried event's `state.labels` is bounded to a 1024-byte JSON prefix (entries past the bound are dropped, except fullsend's control labels `fullsend-fix` and `fullsend-no-fix`, which are kept), like on the GitLab transport, so an overlay keyed on a user label past the bound does not match |
+| event payload | `{"type": ..., "_normalized_event": ...}`. The comment body and instruction are shortened, ending in `[…truncated]` when shortened and dropped entirely (no marker) at the shortening ladder's last step, when needed to fit the dispatch chunk budget — except a `/fs-*` command body, which is carried untruncated and fails the dispatch when it does not fit, exactly as on the GitLab transport. On this transport the carried event's `state.labels` is bounded to a 1024-byte JSON prefix (entries past the bound are dropped, except fullsend's control labels `fs:fix:opt-in` and `fs:fix:no-fix`, which are kept), like on the GitLab transport, so an overlay keyed on a user label past the bound does not match |
 
 `actor_id` and `status_iid` are empty: a Jira actor has no GitLab user ID, and
 a Jira issue has no GitLab IID.
@@ -1710,7 +1715,7 @@ If your Jira project's membership is broader than your GitHub repo's collaborato
 
 The same applies to the `jira` lists and to label triggers. Under a `jira`
 entry's default `labels: jira_editors`, anyone with Edit Issues on the project can
-add a label such as `ready-to-code` and dispatch the agent whose trigger
+add a label such as `fs:code:ready` and dispatch the agent whose trigger
 matches it. Use `labels: allowlist` if that group is broader than you want.
 
 ## Poll coordination

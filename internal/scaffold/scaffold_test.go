@@ -281,6 +281,11 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 				// and the permission API is never consulted.
 				out, labeled := runScenario(t, script, "alice", "alice", `{"role_name":"read"}`)
 				assert.True(t, labeled, "PR author must be able to stop the fix agent")
+				assert.Contains(t, out, "label create fs:fix:no-fix")
+				assert.Contains(t, out, "--add-label fs:fix:no-fix")
+				assert.NotContains(t, out, "--add-label fullsend-no-fix")
+				assert.Contains(t, out, "any legacy `fullsend-no-fix` label",
+					"resume guidance must account for a legacy stop label")
 				assert.NotContains(t, out, "api repos/", "author hatch must skip the permission API")
 			})
 

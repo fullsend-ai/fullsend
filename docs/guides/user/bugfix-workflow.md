@@ -14,13 +14,13 @@ When someone files a bug, fullsend's agent pipeline processes it through four st
 Each stage is triggered by labels and can be restarted with slash commands. The pipeline uses GitHub's native primitives (issues, PRs, labels, branch protection) as its coordination layer — there is no central orchestrator.
 
 ```
-Issue filed → Triage → ready-to-code → Code Agent → PR opened → Review → ready-for-merge → Merge
+Issue filed → Triage → fs:code:ready → Code Agent → PR opened → Review → fs:review:ready-for-merge → Merge
                 │                                                  │ ↑
                 │                                                  │ │
                 │                                           Fix ───┘ └─── Re-review
-                ├── blocked → waiting for dependency
-                ├── duplicate → closed
-                └── needs-info → waiting for info
+                ├── fs:triage:blocked → waiting for dependency
+                ├── fs:triage:duplicate → closed
+                └── fs:triage:needs-info → waiting for info
 ```
 
 ## What you need to know as a developer
@@ -40,25 +40,25 @@ These labels track where an issue is in the pipeline:
 
 | Label | Meaning | What happens next |
 |-------|---------|-------------------|
-| `blocked` | Progress depends on another issue or PR | Triage comment links to the blocker; re-triage on edit checks if blocker is resolved |
-| `duplicate` | Same issue already tracked elsewhere | Issue closed, link to canonical issue |
-| `needs-info` | Missing information | Triage comment explains what's needed; add a comment with the requested details and use `/fs-triage` to re-trigger triage |
-| `feature` | Issue categorized as a feature request | Waits for human prioritization before coding |
-| `triaged` | Triage passed but not auto-promoted | Waits for human review (applies to features and uncategorized issues) |
-| `ready-to-code` | Triage passed (bug, docs, performance) | Code agent picks it up |
-| `ready-for-review` | PR ready for review | Per-repo: triggers review when applied to a PR; also runs automatically via PR events |
-| `ready-for-merge` | All reviewers unanimously approved | PR can be merged per governance policy |
-| `requires-manual-review` | Reviewers disagreed or flagged security concerns | Human must decide |
+| `fs:triage:blocked` | Progress depends on another issue or PR | Triage comment links to the blocker; re-triage on edit checks if blocker is resolved |
+| `fs:triage:duplicate` | Same issue already tracked elsewhere | Issue closed, link to canonical issue |
+| `fs:triage:needs-info` | Missing information | Triage comment explains what's needed; add a comment with the requested details and use `/fs-triage` to re-trigger triage |
+| `fs:triage:category/feature` | Issue categorized as a feature request | Waits for human prioritization before coding |
+| `fs:triage:triaged` | Triage passed but not auto-promoted | Waits for human review (applies to features and uncategorized issues) |
+| `fs:code:ready` | Triage passed (bug, docs, performance) | Code agent picks it up |
+| `fs:review:ready` | PR ready for review | Per-repo: triggers review when applied to a PR; also runs automatically via PR events |
+| `fs:review:ready-for-merge` | All reviewers unanimously approved | PR can be merged per governance policy |
+| `fs:review:manual-review` | Reviewers disagreed or flagged security concerns | Human must decide |
 
-Labels are mutually exclusive where it matters — the pipeline enforces this. You generally don't need to manage labels manually.
+Labels are mutually exclusive where it matters — the pipeline enforces this. You generally don't need to manage labels manually. Existing installations must first follow the [label migration guide](migrating-agent-labels.md); legacy aliases remain accepted, and existing bare taxonomy labels need an explicit ownership decision before cleanup.
 
-On PRs, a separate set of control labels governs the [fix agent](../../agents/fix.md#control-labels). These are not pipeline state — you apply `fullsend-fix` or `fullsend-no-fix` to steer fix runs, and the fix agent applies `needs-human` when it needs you:
+On PRs, a separate set of control labels governs the [fix agent](../../agents/fix.md#control-labels). These are not pipeline state — you apply `fs:fix:opt-in` or `fs:fix:no-fix` to steer fix runs, and the fix agent applies `fs:fix:needs-human` when it needs you:
 
 | Label | Meaning | What happens next |
 |-------|---------|-------------------|
-| `fullsend-fix` | Opts a PR in to automatic fix runs (manual `/fs-fix` works without it) | Bot-triggered fixes run on review feedback; code-agent PRs are always eligible without it |
-| `fullsend-no-fix` | Stops bot-triggered fix runs; applied by `/fs-fix-stop` | Takes priority over `fullsend-fix`; human `/fs-fix` still works. Remove the label to re-enable |
-| `needs-human` | The fix loop is approaching its iteration cap | A human should give direction, e.g. `/fs-fix <instruction>` or push commits |
+| `fs:fix:opt-in` | Opts a PR in to automatic fix runs (manual `/fs-fix` works without it) | Bot-triggered fixes run on review feedback; code-agent PRs are always eligible without it |
+| `fs:fix:no-fix` | Stops bot-triggered fix runs; applied by `/fs-fix-stop` | Takes priority over `fs:fix:opt-in`; human `/fs-fix` still works. Remove both this label and legacy `fullsend-no-fix`, if present, to re-enable automatic fixes |
+| `fs:fix:needs-human` | The fix loop is approaching its iteration cap | A human should give direction, e.g. `/fs-fix <instruction>` or push commits |
 
 ### Slash commands
 
@@ -66,8 +66,8 @@ You can control the pipeline from issue or PR comments:
 
 | Command | Where | Effect |
 |---------|-------|--------|
-| `/fs-triage` | Issue comment | Re-runs triage from scratch (clears all labels, reopens if closed) |
-| `/fs-code` | Issue comment | Hands off to the code agent (expects `ready-to-code` or forces with human ack) |
+| `/fs-triage` | Issue comment | Re-runs triage from scratch (clears managed workflow labels, preserves repository taxonomy, and reopens if closed) |
+| `/fs-code` | Issue comment | Hands off to the code agent (expects `fs:code:ready` or forces with human ack) |
 | `/fs-review` | PR comment | Enqueues a new review round for the current PR head |
 | `/fs-fix` | PR comment | Triggers the [fix agent](../../agents/fix.md) on the PR; accepts optional free-text instruction |
 | `/fs-fix-stop` | PR comment | Disables bot-triggered fix runs for this PR (human `/fs-fix` still works) |
@@ -105,11 +105,11 @@ Agent PRs go through the same review process as human PRs:
 
 The review stage runs N independent review agents in parallel. One is randomly selected as coordinator. The coordinator collects verdicts and applies one of three outcomes:
 
-- **Unanimous approve:** All reviewers agree the PR is good. Label `ready-for-merge` is applied. The PR can be merged per your org's governance policy.
+- **Unanimous approve:** All reviewers agree the PR is good. Label `fs:review:ready-for-merge` is applied. The PR can be merged per your org's governance policy.
 - **Unanimous rework:** All reviewers agree changes are needed. The [fix agent](../../agents/fix.md) triggers automatically, reads the consolidated review body, and pushes fixes to the existing PR. After the fix, a new review round begins.
-- **Split or conflicting:** Reviewers disagree, or there are conflicting security assessments. Label `requires-manual-review` is applied. A human must decide.
+- **Split or conflicting:** Reviewers disagree, or there are conflicting security assessments. Label `fs:review:manual-review` is applied. A human must decide.
 
-Every push that changes the effective diff of a GitHub PR in the review stage triggers a new review round. A GitHub synchronize event whose complete effective diff is unchanged from the previous approved review is skipped; use `/fs-review` to force a review. Reviews run normally when the prior hash or review cannot be verified, the file listing or tree metadata is incomplete/truncated, or a file has no representable patch. The `ready-for-merge` label is scoped to the PR head SHA at the time of review — it is cleared and re-evaluated on each new round.
+Every push that changes the effective diff of a GitHub PR in the review stage triggers a new review round. A GitHub synchronize event whose complete effective diff is unchanged from the previous approved review is skipped; use `/fs-review` to force a review. Reviews run normally when the prior hash or review cannot be verified, the file listing or tree metadata is incomplete/truncated, or a file has no representable patch. The `fs:review:ready-for-merge` label is scoped to the PR head SHA at the time of review — it is cleared and re-evaluated on each new round.
 
 ## The stages in detail
 
@@ -119,17 +119,17 @@ Every push that changes the effective diff of a GitHub PR in the review stage tr
 
 The triage agent:
 
-1. **Checks for duplicates.** Searches existing issues by title, body, and metadata. If it finds a match with high confidence, it labels `duplicate`, posts a comment linking the canonical issue, and closes this one.
-2. **Checks for blocking dependencies.** Searches for open issues or PRs (in this repo or upstream) that must be resolved before work can start. If a prerequisite is found, it labels `blocked` and posts a comment linking to it. When no upstream tracking issue exists, the triage agent can also create one in the upstream repo (controlled by `tracker.<provider>.allowed_targets` in config). On re-triage, it checks whether existing prerequisites have been resolved.
-3. **Checks information sufficiency.** If the issue body is missing steps to reproduce, expected behavior, or other critical details, it labels `needs-info` and posts a comment explaining what's missing.
+1. **Checks for duplicates.** Searches existing issues by title, body, and metadata. If it finds a match with high confidence, it labels `fs:triage:duplicate`, posts a comment linking the canonical issue, and closes this one.
+2. **Checks for blocking dependencies.** Searches for open issues or PRs (in this repo or upstream) that must be resolved before work can start. If a prerequisite is found, it labels `fs:triage:blocked` and posts a comment linking to it. When no upstream tracking issue exists, the triage agent can also create one in the upstream repo (controlled by `tracker.<provider>.allowed_targets` in config). On re-triage, it checks whether existing prerequisites have been resolved.
+3. **Checks information sufficiency.** If the issue body is missing steps to reproduce, expected behavior, or other critical details, it labels `fs:triage:needs-info` and posts a comment explaining what's missing.
 4. **Produces a test artifact.** When possible, writes a failing test case aligned with the repo's test framework.
-5. **Hands off.** Labels `ready-to-code` with a summary comment.
+5. **Hands off.** Labels `fs:code:ready` with a summary comment.
 
-**If triage gets it wrong:** Add a comment with the missing information, or edit the issue body. Edits to the title or body trigger triage automatically. You can also use `/fs-triage` to force a fresh run — this clears previous triage labels and re-evaluates, building on any prior triage analysis rather than discarding it. For `needs-info` issues, use `/fs-triage` after providing the requested clarification to re-trigger triage.
+**If triage gets it wrong:** Add a comment with the missing information, or edit the issue body. Edits to the title or body trigger triage automatically. You can also use `/fs-triage` to force a fresh run — this clears previous triage labels and re-evaluates, building on any prior triage analysis rather than discarding it. For `fs:triage:needs-info` issues, use `/fs-triage` after providing the requested clarification to re-trigger triage.
 
 ### Stage 2: Code
 
-**Triggered by:** `ready-to-code` label or `/fs-code` command.
+**Triggered by:** `fs:code:ready` label or `/fs-code` command.
 
 The code agent:
 
@@ -142,15 +142,15 @@ The code agent:
 
 ### Stage 3: Review
 
-**Triggered by:** `pull_request` events on same-repo PRs (PR opened, push to PR branch, marked ready for review, or labeled `ready-for-review`), or `/fs-review` on a PR comment. On GitHub, PRs from forks get the same automatic review through the managed `fullsend-fork-pr.yaml` workflow, which hands the event to the shim from the default branch (see [Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)); the author of an outside contributor's fork PR is not authorized, and the `ready-for-review` label does not start a fork PR review, so someone with triage access or higher comments `/fs-review`.
+**Triggered by:** `pull_request` events on same-repo PRs (PR opened, push to PR branch, marked ready for review, or labeled `fs:review:ready`), or `/fs-review` on a PR comment. On GitHub, PRs from forks get the same automatic review through the managed `fullsend-fork-pr.yaml` workflow, which hands the event to the shim from the default branch (see [Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)); the author of an outside contributor's fork PR is not authorized, and the `fs:review:ready` label does not start a fork PR review, so someone with triage access or higher comments `/fs-review`.
 
 The review swarm:
 
 1. **N independent reviewers** evaluate the PR in parallel (configurable count).
 2. **One coordinator** (randomly selected) collects verdicts and posts a consolidated comment.
-3. **Outcome** is applied as a label (`ready-for-merge` or `requires-manual-review`) or triggers the [fix agent](../../agents/fix.md) (rework).
+3. **Outcome** is applied as a label (`fs:review:ready-for-merge` or `fs:review:manual-review`) or triggers the [fix agent](../../agents/fix.md) (rework).
 
-Re-review happens automatically when a push changes the effective GitHub PR diff. Unchanged, complete synchronize diffs are skipped; `/fs-review` forces a fresh review. GitLab synchronized merge requests continue to use the poller’s existing review behavior. The `ready-for-merge` label is scoped to the PR head SHA at the time of review — it is cleared and re-evaluated on each new round.
+Re-review happens automatically when a push changes the effective GitHub PR diff. Unchanged, complete synchronize diffs are skipped; `/fs-review` forces a fresh review. GitLab synchronized merge requests continue to use the poller’s existing review behavior. The `fs:review:ready-for-merge` label is scoped to the PR head SHA at the time of review — it is cleared and re-evaluated on each new round.
 
 ### Stage 4: Fix
 
@@ -191,7 +191,7 @@ actor has Developer access.
 
 ### Stopping automation
 
-- Remove the triggering label (`ready-to-code`) to prevent the next stage from starting. Note: review is triggered automatically by PR events (`pull_request`), so closing the PR is the way to stop review dispatch.
+- Remove the triggering label (`fs:code:ready`) to prevent the next stage from starting. Note: review is triggered automatically by PR events (`pull_request`), so closing the PR is the way to stop review dispatch.
 - Close the issue. Agents don't act on closed issues (except `/fs-triage` which explicitly reopens).
 
 ### Restarting a stage
@@ -207,7 +207,7 @@ At any point you can:
 
 1. Push commits to the agent's PR branch — the review agents will re-review.
 2. Close the agent's PR and open your own — the issue labels are your entry point.
-3. Remove the `ready-to-code` label to prevent the code agent from starting, then implement the fix yourself.
+3. Remove the `fs:code:ready` label to prevent the code agent from starting, then implement the fix yourself.
 
 Fullsend does not lock you out. The labels are the state machine, and you have full control over them.
 

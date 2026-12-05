@@ -574,7 +574,7 @@ By default, the dispatch workflow decides when the review agent runs: when a
 pull request is opened, pushed to or marked ready (on GitHub a fork pull
 request through [`fullsend-fork-pr.yaml`](../getting-started/repo-management.md#fork-pull-requests); Dependabot pull
 requests need a `/fs-review` comment), when the
-`ready-for-review` label is added, and on a `/fs-review` comment. To decide it
+`fs:review:ready` label is added, and on a `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](cel-triggers-reference.md) over the event. The review still
 runs in the same `Review` job; the trigger only decides whether that job
@@ -640,7 +640,7 @@ in the CEL Triggers Reference.
 ## Choosing when triage and prioritize run
 
 By default, the dispatch workflow starts triage when an issue is opened or
-edited, when the `ready-for-triage` label is added to an issue, and on a
+edited, when the `fs:triage:ready` label is added to an issue, and on a
 `/fs-triage` comment. It starts prioritize on a `/fs-prioritize` comment. To
 decide it yourself, give the `triage` or `prioritize` entry in
 `.fullsend/config.yaml` a `trigger`. Each agent opts in on its own: a `triage`
@@ -660,7 +660,7 @@ agents:
       && event.actor.kind == "human"
 ```
 
-This trigger leaves out the `ready-for-triage` label, which the triage agent
+This trigger leaves out the `fs:triage:ready` label, which the triage agent
 adds to each sub-issue it creates when it splits an issue. For a label arm
 that keeps splits triaged, which trigger decides each event, and the built-in
 triage rules written as a trigger, see

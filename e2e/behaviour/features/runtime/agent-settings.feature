@@ -5,7 +5,7 @@
 # entry beat the repo-wide key without any inference: the runner records which config entry
 # decided in metrics.json (`runtime_source` ends with `agents.triage`).
 #
-# `code` is pinned too because triage hands off with `ready-to-code`, which
+# `code` is pinned too because triage hands off with `fs:code:ready`, which
 # dispatches the code stage on the same repo; without its own entry that run
 # would start on the repo-wide runtime for real.
 Feature: Per-agent runtime and model on agents: entries in config.yaml
@@ -28,7 +28,7 @@ Feature: Per-agent runtime and model on agents: entries in config.yaml
     Then the triage workflow completes successfully
     And the run selected the "dummy" runtime from "agents.triage"
     And the agent will succeed to Emit triage JSON
-    And the issue has label "ready-to-code"
+    And the issue has label "fs:code:ready"
 
   # Real-runtime half: the repo stays on the install default (dummy) and a
   # single custom agent is put on pi with its own model through

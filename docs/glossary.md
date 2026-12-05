@@ -316,8 +316,8 @@ detected, when loop limits are exceeded, or when the work falls outside the
 authorized scope (for example, a change that looks like a feature when only
 bug fixes are authorized). Agents escalate on the issue or PR itself, with
 labels that humans can filter on: the review agent applies
-`requires-manual-review` when a review needs human judgment, and the fix agent
-applies `needs-human` as it nears its iteration cap. Fullsend has no separate
+`fs:review:manual-review` when a review needs human judgment, and the fix agent
+applies `fs:fix:needs-human` as it nears its iteration cap. Fullsend has no separate
 escalation queue.
 See [autonomy-spectrum.md](problems/autonomy-spectrum.md) and [agent-architecture.md](problems/agent-architecture.md).
 
@@ -386,13 +386,13 @@ See [How fullsend authenticates](guides/user/how-fullsend-authenticates.md).
 ### Label State Machine
 
 The labels on issues and PRs that encode workflow state, and the transitions
-between them. Labels like `ready-for-triage`, `ready-to-code`, and
-`ready-for-review` drive dispatch of the built-in agents; others such as
-`ready-for-merge` and `requires-manual-review` encode review outcomes. The
-built-in routing labels carry the `ready-` prefix, but not every `ready-`
-label routes: `ready-for-merge` is a review outcome that reaches dispatch
+between them. Labels like `fs:triage:ready`, `fs:code:ready`, and
+`fs:review:ready` drive dispatch of the built-in agents; others such as
+`fs:review:ready-for-merge` and `fs:review:manual-review` encode review outcomes.
+The built-in queues use `fs:<agent>:ready`; legacy queue names remain accepted
+during migration. `fs:review:ready-for-merge` is a review outcome that reaches dispatch
 without matching a stage. Custom agents route on any label through a CEL
-[trigger](#trigger); no prefix is required. `ready-for-review` on a PR also
+[trigger](#trigger); no prefix is required. `fs:review:ready` on a PR also
 triggers review; applying it to a standalone issue does not. No single
 component validates transitions. The agents' host-side scripts add and remove
 the labels for their own stage — for example, a triage run clears downstream
@@ -499,14 +499,14 @@ See [ADR 0017](ADRs/0017-credential-isolation-for-sandboxed-agents.md), [ADR 002
 
 ### Ready to Code
 
-A label indicating that an issue has passed triage and is cleared for the code
+The `fs:code:ready` label (legacy `ready-to-code`) indicates that an issue has passed triage and is cleared for the code
 agent. It is a key transition point in the
 [label state machine](#label-state-machine). With the default settings, the
 triage post-script applies it when the triage agent finds the issue fully
 specified and the issue's category is on the auto-promotion list
 (`TRIAGE_AUTO_CODE_CATEGORIES`; `bug`, `documentation` and `performance` by
 default). Other fully specified issues, such as feature requests, receive
-`triaged` and wait for a human. The label triggers the code agent.
+`fs:triage:triaged` and wait for a human. The label triggers the code agent.
 See [Triage agent](agents/triage.md) and
 [Ready-to-code promotion](https://github.com/fullsend-ai/agents/blob/main/docs/triage.md#ready-to-code-promotion).
 
@@ -627,9 +627,9 @@ It determines whether the issue is a duplicate, classifies it (for example as
 a bug, a feature request, documentation or a question), and checks whether it
 has enough detail for the code agent. It does not attempt reproduction. Its
 only output is a structured result. The post-script applies that result as
-labels and a comment: for example `needs-info` with clarifying questions,
-`duplicate`, `not-planned`, `triaged` for work that waits for a human, or
-[`ready-to-code`](#ready-to-code). The scope of triage has been a recurring
+labels and a comment: for example `fs:triage:needs-info` with clarifying questions,
+`fs:triage:duplicate`, `fs:triage:not-planned`, `fs:triage:triaged` for work that waits for a human, or
+[`fs:code:ready`](#ready-to-code). The scope of triage has been a recurring
 discussion point, particularly around whether reproducibility and test
 generation belong in triage or implementation.
 See [Triage agent](agents/triage.md),

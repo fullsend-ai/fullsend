@@ -10,7 +10,7 @@ Implementation specialist that reads triaged GitHub issues, implements fixes or 
 
 ## How the agent works
 
-Triggered when the `ready-to-code` label is applied to an issue or via `/fs-code`.
+Triggered when the `fs:code:ready` label is applied to an issue or via `/fs-code`.
 
 The code agent follows a three-phase pipeline: pre-script, sandbox execution, post-script.
 
@@ -36,14 +36,14 @@ Requires write-level repository permission (admin, maintain, or write).
 
 The `/fs-code` command accepts an optional `--force` flag. It can only be used
 on issues (not PRs). The code agent is also triggered automatically when the
-`ready-to-code` label is applied to an issue.
+`fs:code:ready` label is applied to an issue.
 
 ## Control labels
 
 | Label | Meaning |
 |-------|---------|
-| `ready-to-code` | Triggers the code agent. Applied by the [triage](triage.md) post-script for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. |
-| `ready-for-review` | Applied by the code agent's post-script after pushing a PR. In per-repo installs, triggers review when applied to a PR; also marks workflow state for humans and the retro agent. |
+| `fs:code:ready` | Triggers the code agent. Applied by the [triage](triage.md) post-script for low-risk categories (bug, documentation, performance), or manually by a human for feature work after prioritization. |
+| `fs:review:ready` | Applied by the code agent's post-script after pushing a PR. In per-repo installs, triggers review when applied to a PR; also marks workflow state for humans and the retro agent. |
 
 ## Configuration and extension
 

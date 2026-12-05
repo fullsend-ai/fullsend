@@ -64,7 +64,7 @@ threshold for a GitHub `/fs-retro` command.
 
 | Label | Meaning |
 |-------|---------|
-| `ready-for-triage` | Applied by the post-script to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
+| `fs:triage:ready` | Applied by the post-script to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
 
 ## Configuration and extension
 

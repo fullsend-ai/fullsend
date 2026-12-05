@@ -1110,7 +1110,7 @@ What it does:
    | Closed or merged | Retro | Whoever closed or merged it: write access |
 
 For any other fork PR, such as an outside contributor's, someone with
-triage access or higher comments `/fs-review`. The `ready-for-review`
+triage access or higher comments `/fs-review`. The `fs:review:ready`
 label does not start a fork PR review: nothing GitHub records ties a
 label to the commit it was added on.
 

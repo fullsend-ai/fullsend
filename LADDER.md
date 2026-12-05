@@ -68,7 +68,7 @@ repository.
 
 - `/fs-triage` and `/fs-review` slash commands (observation agents)
 - Ability to label, close, and reopen issues. A triage user can apply
-  labels such as `ready-to-code`, but that label only dispatches the code
+  labels such as `fs:code:ready`, but that label only dispatches the code
   agent when applied by a user with `write` access or by an agent bot.
   A `/ok-to-test <sha>` comment from a triage user does not authorize the
   optional Forgejo behaviour suite in this repository. Ask someone with

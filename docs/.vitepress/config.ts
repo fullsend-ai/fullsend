@@ -296,6 +296,7 @@ export default defineConfig({
             },
             { text: "Using an inference gateway", link: "/guides/user/inference-gateway" },
             { text: "Bugfix Workflow", link: "/guides/user/bugfix-workflow" },
+            { text: "Migrating Agent Labels", link: "/guides/user/migrating-agent-labels" },
             { text: "Issue Commands", link: "/guides/user/issues-commands" },
             {
               text: "Customizing Agents",
