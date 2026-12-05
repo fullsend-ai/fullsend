@@ -82,7 +82,7 @@ func TestLoadJiraPollSettings_Defaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, config.DefaultJiraAPIURL, got.apiURL)
 	assert.Equal(t, config.DefaultJiraPollQuery, got.query)
-	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`,
+	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done)`,
 		config.ScopeJQLToProjects(got.projects, got.query))
 	assert.False(t, got.enabled, "an omitted poll mapping leaves polling disabled")
 }
