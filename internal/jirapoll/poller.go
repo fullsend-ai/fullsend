@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -66,14 +68,17 @@ type Poller struct {
 
 // New creates a Jira Poller with the given options.
 func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
-	if opts.M == 0 {
-		opts.M = 50
-	}
 	if opts.N == 0 {
 		opts.N = 5
 	}
 	if opts.FirstPollBackfillWindow == 0 {
 		opts.FirstPollBackfillWindow = 24 * time.Hour
+	}
+	if opts.CycleTimeLimit == 0 {
+		opts.CycleTimeLimit = 5 * time.Minute
+	}
+	if opts.IssueTimeLimit == 0 {
+		opts.IssueTimeLimit = 2 * time.Minute
 	}
 	return &Poller{
 		client:  client,
@@ -86,6 +91,14 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 // cycles for one target repository from overlapping: with no lock, they
 // would dispatch the same requests twice (ADR 0085, Decision item 1).
 func (p *Poller) Run(ctx context.Context) error {
+	// Reading (the preflight, the search, the activity filter and every
+	// issue) must finish within CycleTimeLimit of the cycle's start, and
+	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). The
+	// dispatch and checkpoint commit after it use ctx, so they get the rest
+	// of the job's time.
+	readCtx, cancelRead := context.WithTimeout(ctx, p.opts.CycleTimeLimit)
+	defer cancelRead()
+
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
 	p.unmatched = nil
@@ -96,7 +109,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// Validate the project set and build the scoped search before the
 	// first Jira request, so an empty or malformed set (or a predicate that
 	// could escape the scope) never reaches Jira.
-	jql, err := p.searchJQL()
+	scoped, err := p.searchJQL()
 	if err != nil {
 		return fmt.Errorf("invalid poll scope: %w", err)
 	}
@@ -105,7 +118,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// checkpoint operations. Without this, bad credentials cause Jira to
 	// treat the request as unauthenticated and return empty results —
 	// indistinguishable from a genuinely quiet project.
-	myself, err := p.client.GetMyself(ctx)
+	myself, err := p.client.GetMyself(readCtx)
 	if err != nil {
 		return fmt.Errorf("authentication preflight failed: %w", err)
 	}
@@ -119,16 +132,24 @@ func (p *Poller) Run(ctx context.Context) error {
 	// as human follow-up re-dispatches the same agent in a loop.
 	p.selfAccountID = userID(*myself)
 
-	// Step 1: Execute JQL to get candidate issues.
-	candidates, err := p.searchCandidates(ctx, jql)
+	// Step 1: Search for the issues that changed within the backfill
+	// window.
+	candidates, err := p.searchCandidates(readCtx, scoped)
 	if err != nil {
-		return fmt.Errorf("search candidates: %w", err)
+		if ctx.Err() != nil || !errors.Is(readCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("search candidates: %w", err)
+		}
+		// The cycle time limit includes the search. Reaching it stops the
+		// reading and the cycle exits normally (ADR 0085, Decision item 3):
+		// no issue was read, so nothing is dispatched or committed.
+		log.Printf("WARNING: the %s cycle time limit was reached during the search; no issue was read this cycle", p.opts.CycleTimeLimit)
+		candidates = nil
 	}
 
 	// Step 2: Drop the issues with nothing new since their lastCheck
 	// (ADR 0160), so an already-handled issue does not take a slot from a
 	// fresh request.
-	active := p.filterActive(ctx, candidates)
+	active := p.filterActive(candidates)
 
 	// Step 3: Randomly select min(N, len(active)) candidates.
 	selected := selectRandom(active, p.opts.N)
@@ -146,29 +167,84 @@ func (p *Poller) Run(ctx context.Context) error {
 	// Step 4: Process each selected issue. Checkpoint advances are not
 	// committed to Jira here — detectChanges/routing only compute the
 	// candidate checkpoint per issue; processIssue returns it (zero if
-	// there's nothing to advance) and Step 6 below commits it only after
-	// Step 5's dispatch-file write has durably succeeded. Committing here
-	// instead would mean a local write failure permanently loses every
-	// event this cycle found: the checkpoint would already be past them in
-	// Jira with no record of them ever written anywhere.
+	// there's nothing to advance) together with the issue's records, this
+	// loop adds the two to the cycle as one unit, and Step 6 below commits
+	// the checkpoint only after Step 5's dispatch-file write has durably
+	// succeeded. Committing here instead would mean a local write failure
+	// permanently loses every event this cycle found: the checkpoint would
+	// already be past them in Jira with no record of them ever written
+	// anywhere. An issue that times out, or that the cycle limit cuts off,
+	// contributes neither records nor a checkpoint, so its requests stay
+	// eligible next cycle.
 	var pending []pendingCheckpoint
-	var processErrors int
+	var failed, tried int
 	for _, issue := range selected {
-		start := len(p.dispatches)
-		checkpoint, err := p.processIssue(ctx, issue)
+		if readCtx.Err() != nil {
+			break
+		}
+		tried++
+		issueCtx, cancelIssue := context.WithTimeout(readCtx, p.opts.IssueTimeLimit)
+		seen, invalid, matchErrors, unmatched := p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors, len(p.unmatched)
+		pc, err := p.processIssue(issueCtx, issue)
+		issueTimedOut := errors.Is(issueCtx.Err(), context.DeadlineExceeded)
+		cancelIssue()
+		// A time limit that passed while the issue was read ends it the
+		// same way when processIssue reports no error. A matcher that
+		// honours its context fails the events it had left; processIssue
+		// drops an event whose match failed and advances past it, so
+		// taking the result would lose those requests.
+		if err == nil && issueTimedOut {
+			err = context.DeadlineExceeded
+		}
 		if err != nil {
+			// An issue whose result is not taken leaves the cycle's event
+			// counts as they were, so the all-dropped guard below judges
+			// only the events of the issues it commits. Otherwise an event
+			// this issue matched before it timed out would keep the guard
+			// from firing for another issue whose events were all dropped.
+			// Its unmatched events leave the no-match warning the same way:
+			// the events it had left were never tried against an agent.
+			p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = seen, invalid, matchErrors
+			p.unmatched = p.unmatched[:unmatched]
 			var rle *roleLoadError
-			if errors.As(err, &rle) {
+			switch {
+			case ctx.Err() != nil:
+				// The caller ended the cycle; reported after the loop.
+			case errors.Is(readCtx.Err(), context.DeadlineExceeded):
+				// Not a failure: the issue is unfinished and waits.
+				log.Printf("WARNING: the %s cycle time limit cut off reading %s; it waits for the next cycle", p.opts.CycleTimeLimit, issue.Key)
+			case issueTimedOut:
+				log.Printf("WARNING: reading %s took longer than %s; none of its records were taken and its lastCheck was not advanced", issue.Key, p.opts.IssueTimeLimit)
+				failed++
+			case errors.As(err, &rle):
 				return fmt.Errorf("load project roles for %s: %w", rle.project, rle.err)
+			default:
+				log.Printf("WARNING: processing %s: %v", issue.Key, err)
+				failed++
 			}
-			log.Printf("WARNING: processing %s: %v", issue.Key, err)
-			processErrors++
 			continue
 		}
-		pending = append(pending, pendingCheckpoint{issueKey: issue.Key, t: checkpoint, records: p.dispatches[start:len(p.dispatches):len(p.dispatches)]})
+		p.dispatches = append(p.dispatches, pc.records...)
+		pending = append(pending, pc)
 	}
-	if processErrors > 0 && processErrors == len(selected) {
-		return fmt.Errorf("all %d selected issues failed to process", processErrors)
+	// The caller's context ended, not a time limit of this cycle: stop
+	// before anything is dispatched or committed.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("poll cycle interrupted: %w", err)
+	}
+	if left := len(selected) - tried; left > 0 {
+		log.Printf("WARNING: the %s cycle time limit was reached with %d selected issue(s) not read; they wait for the next cycle", p.opts.CycleTimeLimit, left)
+	}
+	// A cycle in which every issue it read failed or timed out ends in an
+	// error, so a poller blocked by failing or slow issues shows as a failed
+	// run. Reaching the cycle time limit is not a failure by itself: what
+	// was finished is dispatched and committed below, and the rest waits
+	// (ADR 0085, Decision item 3).
+	if failed > 0 && len(pending) == 0 {
+		if failed == len(selected) {
+			return fmt.Errorf("all %d selected issues failed to process", failed)
+		}
+		return fmt.Errorf("all %d issues read before the %s cycle time limit failed or timed out; the other %d selected issues wait for the next cycle", failed, p.opts.CycleTimeLimit, len(selected)-failed)
 	}
 
 	// Step 5: Write dispatch records.
@@ -288,9 +364,10 @@ func (p *Poller) Run(ctx context.Context) error {
 	return nil
 }
 
-// pendingCheckpoint holds a computed lastCheck value for an issue, deferred
-// until the dispatch file write succeeds (see Run), together with the
-// dispatch records the issue produced this cycle. A zero t means there is
+// pendingCheckpoint is what one look at an issue produced: its dispatch
+// records and the lastCheck value to commit once the dispatch file write
+// succeeds (see Run). Run takes or leaves it whole, so an issue's records
+// never go out without its checkpoint or in part. A zero t means there is
 // no checkpoint to advance.
 type pendingCheckpoint struct {
 	issueKey       string
@@ -394,6 +471,10 @@ func (p *Poller) resolveActorRoles(ctx context.Context, roster *projectRoster, a
 	return nil
 }
 
+// newestChangeFirstRe matches an ORDER BY clause whose first key is the
+// updated time, newest first.
+var newestChangeFirstRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(date)?\s+desc\b`)
+
 // validateProjectSet checks that projects is a non-empty set of distinct
 // Jira project keys, each in the form tracker.jira.project accepts. Keys
 // are validated before they are interpolated into JQL.
@@ -433,11 +514,20 @@ func (p *Poller) searchJQL() (string, error) {
 	return config.ScopeJQLToProjects(p.opts.JiraProjects, query), nil
 }
 
-// searchCandidates runs the scoped search jql once, so the M limit and the
-// client's pagination budget apply across the whole project set, and
-// drops repeated rows of the same canonical issue (see uniqueIssues).
-func (p *Poller) searchCandidates(ctx context.Context, jql string) ([]jira.Issue, error) {
-	issues, err := p.client.SearchIssues(ctx, jql, p.opts.M)
+// searchCandidates runs the scoped search once and returns every issue that
+// changed within the backfill window, with no row limit, in the query's sort
+// order, or oldest change first when the query has none (ADR 0085, Decision
+// item 2). The client's pagination budget applies across the whole project
+// set, and repeated rows of the same canonical issue are dropped (see
+// uniqueIssues).
+func (p *Poller) searchCandidates(ctx context.Context, scoped string) ([]jira.Issue, error) {
+	// The search returns each candidate's lastCheck, so the activity
+	// filter reads no property per candidate (ADR 0085, Decision item 2).
+	issues, err := p.client.SearchIssues(ctx, p.windowJQL(scoped), 0, p.lastCheckKey())
+	if errors.Is(err, jira.ErrSearchTruncated) {
+		log.Printf("WARNING: the search stopped after %d issues with more remaining; the issues beyond them were not examined this cycle. Narrow the poll query so that fewer issues match", len(issues))
+		err = nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -467,15 +557,36 @@ func uniqueIssues(issues []jira.Issue) []jira.Issue {
 	return unique
 }
 
+// windowJQL limits query to the issues whose updated value falls within the
+// backfill window, the window that already bounds a first poll and clamps an
+// old lastCheck. It keeps the query's ORDER BY and adds oldest change first
+// when the query has none. A query that sorts newest change first draws a
+// WARNING, once per cycle: under a backlog that order can leave older
+// requests waiting until they leave the window.
+func (p *Poller) windowJQL(query string) string {
+	predicate, orderBy := config.SplitJQLOrderBy(query)
+	windowed := fmt.Sprintf(`updated >= "-%dh"`, int(math.Ceil(p.opts.FirstPollBackfillWindow.Hours())))
+	if predicate = strings.TrimSpace(predicate); predicate != "" {
+		windowed = "(" + predicate + ") AND " + windowed
+	}
+	switch {
+	case orderBy == "":
+		orderBy = "ORDER BY updated ASC"
+	case newestChangeFirstRe.MatchString(orderBy):
+		log.Print("WARNING: the poll query sorts newest change first (ORDER BY updated DESC); oldest change first is recommended, because under a backlog older requests can wait until they leave the backfill window. Remove the ORDER BY clause or use ORDER BY updated ASC")
+	}
+	return windowed + " " + orderBy
+}
+
 // filterActive keeps the candidates with new activity (see hasNewActivity)
 // and logs the cycle's clamped lastCheck values once. It neither reads nor
 // writes lock properties, including those left by earlier versions
 // (ADR 0085, Decision item 1).
-func (p *Poller) filterActive(ctx context.Context, issues []jira.Issue) []jira.Issue {
+func (p *Poller) filterActive(issues []jira.Issue) []jira.Issue {
 	var active []jira.Issue
 	var clamped clampReport
 	for _, issue := range issues {
-		if p.hasNewActivity(ctx, issue, &clamped) {
+		if p.hasNewActivity(issue, &clamped) {
 			active = append(active, issue)
 		}
 	}
@@ -484,23 +595,22 @@ func (p *Poller) filterActive(ctx context.Context, issues []jira.Issue) []jira.I
 }
 
 // hasNewActivity reports whether issue has activity after its lastCheck:
-// its updated value from the search row is after its lastCheck, clamped
-// exactly as processIssue's read clamps it (ADR 0160, Decision item 1).
+// its updated value from the search row is after the lastCheck the search
+// returned with it (ADR 0085, Decision item 2), clamped exactly as
+// processIssue's read clamps it (ADR 0160, Decision item 1).
 // So a lastCheck older than the backfill window, clamped to the window's
 // start, leaves the issue idle unless updated is inside the window. ADR
 // 0160's Option B and Consequences say a floored lastCheck makes the issue
 // active; Decision item 1 governs here, and #9956 tracks the correction.
-// It fails open: an issue whose lastCheck cannot be read or parsed, has no
-// usable lastCheck, or has no usable updated value is active, so neither a
-// broken read nor an editor writing garbage can hide an issue. A read
-// error is not reported here; processIssue reports it if the issue is
-// picked. A clamped lastCheck is added to clamped instead of logged, so a
-// quiet project logs one line per cycle rather than one per idle issue.
-func (p *Poller) hasNewActivity(ctx context.Context, issue jira.Issue, clamped *clampReport) bool {
-	lc, err := p.loadLastCheck(ctx, issue.Key)
-	if err != nil {
-		return true
-	}
+// The search's value only decides whether to skip the issue; processing
+// reads lastCheck from the issue again. It fails open: an issue whose
+// lastCheck the search did not return or that is not a timestamp, or that
+// has no usable updated value, is active, so neither a search that drops
+// the property nor an editor writing garbage can hide an issue. A clamped
+// lastCheck is added to clamped instead of logged, so a quiet project logs
+// one line per cycle rather than one per idle issue.
+func (p *Poller) hasNewActivity(issue jira.Issue, clamped *clampReport) bool {
+	lc := p.parseLastCheck(issue.Properties[p.lastCheckKey()])
 	updated, updatedErr := parseJiraTimestamp(issue.Fields.Updated)
 	active := lc.value.IsZero() || updatedErr != nil || updated.After(lc.value)
 	switch lc.clamp {
@@ -579,27 +689,30 @@ func selectRandom(items []jira.Issue, n int) []jira.Issue {
 	return items[:n]
 }
 
-// processIssue confirms write access, detects changes, converts, routes,
-// and dispatches. It returns the checkpoint value the caller should advance
-// lastCheck to once the dispatch file has been durably written (zero if
-// there is nothing to advance) — it does not commit the checkpoint itself.
-func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (time.Time, error) {
+// processIssue confirms write access, detects changes, converts and
+// matches. It returns the issue's dispatch records with the checkpoint value
+// the caller should advance lastCheck to once the dispatch file has been
+// durably written (zero if there is nothing to advance). It neither adds the
+// records to the cycle nor commits the checkpoint: the caller takes the
+// result whole or not at all.
+func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingCheckpoint, error) {
+	pc := pendingCheckpoint{issueKey: issue.Key}
 	// Confirm write access before reading the issue's comments and history
 	// (ADR 0085, Decision item 1). A failure yields no records: Run warns
 	// and goes on, and a cycle in which every issue fails ends in an error.
 	if err := p.checkWriteAccess(ctx, issue.Key); err != nil {
-		return time.Time{}, fmt.Errorf("check write access to %s: %w", issue.Key, err)
+		return pendingCheckpoint{}, fmt.Errorf("check write access to %s: %w", issue.Key, err)
 	}
 
 	// Read lastCheck.
 	lastCheck, err := p.readLastCheck(ctx, issue.Key)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("read lastCheck for %s: %w", issue.Key, err)
+		return pendingCheckpoint{}, fmt.Errorf("read lastCheck for %s: %w", issue.Key, err)
 	}
 	// Detect changes.
 	result, err := p.detectChanges(ctx, issue, lastCheck)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("detect changes for %s: %w", issue.Key, err)
+		return pendingCheckpoint{}, fmt.Errorf("detect changes for %s: %w", issue.Key, err)
 	}
 
 	// The checkpoint is result.maxSeen and nothing else. maxSeen already
@@ -613,9 +726,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (time.Time,
 	// lastCheck, skip the advance entirely (return zero) rather than
 	// regressing the checkpoint; the next cycle re-detects the same
 	// in-margin activity — a harmless, self-correcting duplicate.
-	checkpoint := result.maxSeen
-	if !checkpoint.After(lastCheck) {
-		checkpoint = time.Time{}
+	pc.t = result.maxSeen
+	if !pc.t.After(lastCheck) {
+		pc.t = time.Time{}
 	}
 
 	if len(result.events) == 0 {
@@ -623,7 +736,7 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (time.Time,
 		// with unsupported fields; the checkpoint (zero if nothing was
 		// seen at all) still needs to advance past them so the poller
 		// does not re-scan the same updates every cycle.
-		return checkpoint, nil
+		return pc, nil
 	}
 
 	// Deduplicate.
@@ -666,9 +779,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (time.Time,
 	if err := p.resolveEventRoles(ctx, events); err != nil {
 		var rle *roleLoadError
 		if errors.As(err, &rle) {
-			return time.Time{}, err
+			return pendingCheckpoint{}, err
 		}
-		return time.Time{}, fmt.Errorf("resolve actor roles for %s: %w", issue.Key, err)
+		return pendingCheckpoint{}, fmt.Errorf("resolve actor roles for %s: %w", issue.Key, err)
 	}
 
 	// Convert, match harness triggers, dispatch. An event that fails
@@ -722,11 +835,11 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (time.Time,
 			if len(records) == 0 && looksLikeRequest(&ne) {
 				p.unmatched = append(p.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
-			p.dispatches = append(p.dispatches, records...)
+			pc.records = append(pc.records, records...)
 		}
 	}
 
-	return checkpoint, nil
+	return pc, nil
 }
 
 // deduplicate removes duplicate events based on their Key().
