@@ -54,11 +54,18 @@ func TestSanitizeJSONDocument_DuplicateKeysSurviveRewrite(t *testing.T) {
 	assert.NotContains(t, string(out), "ghp_FAKEtesttoken")
 }
 
-// TestSanitizeJSONDocument_ShortBodyChunksMasked pins that a private key whose
-// body is split across array members into short chunks is neutralized member by
-// member instead of dropping the whole document: no chunk of the body and no
-// marker survives (#5705).
-func TestSanitizeJSONDocument_ShortBodyChunksMasked(t *testing.T) {
+// TestSanitizeJSONDocument_ShortBodyChunksFailsClosed pins what this commit can
+// do with a private key whose body is split across array members into short
+// chunks: no single leaf holds a complete block, so the leaf walk cannot join
+// the members and the whole-value backstop only sees the rebuilt document, which
+// has no literal marker block either. The document therefore fails closed, and
+// no chunk of the body and no marker survives (#5705).
+//
+// Masking such a block member by member needs the decoded-view-before-rewrite
+// walk that #10084 adds; that PR turns this case into per-member masking and
+// replaces this test. The assertions below pin the fail-closed marker so the
+// test cannot pass by accident on a document that was merely rejected.
+func TestSanitizeJSONDocument_ShortBodyChunksFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	chunks := []string{"MII", "Eow", "IB", "AAK", "CAQ", "EA"}
 	quoted := []string{`"` + pemBegin + `"`}
@@ -76,15 +83,19 @@ func TestSanitizeJSONDocument_ShortBodyChunksMasked(t *testing.T) {
 		assert.NotContains(t, string(out), chunk, "a short body chunk must not survive")
 	}
 	assert.NotContains(t, string(out), "PRIVATE KEY-----")
+	reason, removed := OutputRemoval(out)
+	assert.True(t, removed, "an unjoinable block must fail closed: %s", out)
+	assert.Equal(t, "redaction would invalidate JSON", reason)
 }
 
-// TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersMasked pins the regression a
-// reviewer found: a body split across members into chunks that are each short,
-// digit-free, or hex-looking was written back after the boundary markers were
-// masked, where the written-bytes rescan can no longer see the block. The joined
-// text of consecutive values reconstructs the body, so every chunk is masked
-// (#5705).
-func TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersMasked(t *testing.T) {
+// TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersFailsClosed pins the
+// regression a reviewer found: a body split across members into chunks that are
+// each short, digit-free, or hex-looking was written back after the boundary
+// markers were masked, where the written-bytes rescan can no longer see the
+// block. At this commit nothing joins the members, so the document fails closed
+// instead of writing the chunks back (#5705). #10084 reconstructs the body from
+// consecutive values and masks every chunk; that PR replaces this test.
+func TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	begin := pemBegin
 	end := pemEnd
@@ -111,14 +122,19 @@ func TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersMasked(t *testing.T) {
 			for _, chunk := range chunks {
 				assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
 			}
+			_, removed := OutputRemoval(out)
+			assert.True(t, removed, "an unjoinable block must fail closed: %s", out)
 		})
 	}
 }
 
-// TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersMasked pins that a body
-// line used as an object key between BEGIN and END keys is masked as key
-// material, and that both marker keys are masked too (#5705).
-func TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersMasked(t *testing.T) {
+// TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersFailsClosed pins that a
+// body line used as an object key between BEGIN and END keys does not survive.
+// At this commit the decoded-view join that would mask the key as key material
+// arrives with #10084, so the document fails closed instead (#5705). The
+// assertions below pin that marker and the absence of the material, so the test
+// cannot pass on a document that was merely rejected.
+func TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	begin := pemBegin
 	end := pemEnd
@@ -132,6 +148,8 @@ func TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersMasked(t *testing.T) {
 	assert.NotContains(t, string(out), body, "a body line in a key name is key material")
 	assert.NotContains(t, string(out), "BEGIN RSA")
 	assert.NotContains(t, string(out), "END RSA")
+	_, removed := OutputRemoval(out)
+	assert.True(t, removed, "an unjoinable block must fail closed: %s", out)
 }
 
 // TestSanitizeJSONDocument_EscapedMarkersSplitAcrossLeavesFailsClosed pins that
@@ -336,6 +354,47 @@ func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepCleanRecord(t *testing.
 	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	require.Len(t, lines, 5, "record count must not change")
 	assert.Equal(t, `{"clean":"middle"}`, lines[2], "the clean record between two matches must survive")
+	for _, i := range []int{0, 1, 3, 4} {
+		assert.True(t, json.Valid([]byte(lines[i])), "each replaced record must stay valid JSON: %s", lines[i])
+		assert.Contains(t, lines[i], "output removed")
+	}
+}
+
+// TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepTrailingCleanRecords pins
+// that a clean record between two disjoint cross-record matches survives even
+// when the stream ends with a longer run of clean records. affectedRecords used
+// to anchor on the longest surviving run anywhere after the cursor and treat the
+// whole skipped prefix as affected, so the longer tail swallowed the clean middle
+// record (review finding on #10082).
+func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepTrailingCleanRecords(t *testing.T) {
+	resetRuntimeSecrets()
+	t.Cleanup(resetRuntimeSecrets)
+	const first = `one"}` + "\n" + `{"b`
+	const second = `three"}` + "\n" + `{"d`
+	require.True(t, RegisterRuntimeSecret(first))
+	require.True(t, RegisterRuntimeSecret(second))
+
+	p := OutputPipeline()
+	content := []byte(
+		"{\"a\":\"one\"}\n" +
+			"{\"b\":\"two\"}\n" +
+			"{\"clean\":\"middle\"}\n" +
+			"{\"c\":\"three\"}\n" +
+			"{\"d\":\"four\"}\n" +
+			"{\"clean\":\"tail1\"}\n" +
+			"{\"clean\":\"tail2\"}\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.NotContains(t, string(out), first)
+	assert.NotContains(t, string(out), second)
+
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	require.Len(t, lines, 7, "record count must not change")
+	assert.Equal(t, `{"clean":"middle"}`, lines[2], "the clean record between two matches must survive")
+	assert.Equal(t, `{"clean":"tail1"}`, lines[5], "clean records after the second match must survive")
+	assert.Equal(t, `{"clean":"tail2"}`, lines[6], "clean records after the second match must survive")
 	for _, i := range []int{0, 1, 3, 4} {
 		assert.True(t, json.Valid([]byte(lines[i])), "each replaced record must stay valid JSON: %s", lines[i])
 		assert.Contains(t, lines[i], "output removed")

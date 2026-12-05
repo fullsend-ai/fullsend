@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -733,6 +734,22 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "ijklmnop")
 	})
 
+	t.Run("json_field redacts a multiline double-quoted value followed by prose", func(t *testing.T) {
+		// Base matched `"([^"]{8,})"`, which crosses raw newlines, so a folded
+		// credential with an annotation after its closing quote was masked. The
+		// escape-aware pattern narrowed that to values whose closing quote ends
+		// the field or the line, leaving `"password": "firs...\n...cret"
+		// (rotated)` unmasked (review finding on #10082). The multiline-prose
+		// branch restores it: both lines go and the annotation survives.
+		input := "\"password\": \"firstlineSECRET\nsecondlineSECRET\" (rotated)\n"
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "json_field"))
+		assert.NotContains(t, result.Sanitized, "firstlineSECRET")
+		assert.NotContains(t, result.Sanitized, "secondlineSECRET")
+		assert.Contains(t, result.Sanitized, " (rotated)", "the annotation must survive: %s", result.Sanitized)
+	})
+
 	t.Run("json_field minimum counts runes, not bytes", func(t *testing.T) {
 		// Three CJK characters are nine bytes. The {8,} quantifier the value
 		// pattern used before it spanned escaped quotes counted characters, so
@@ -743,6 +760,8 @@ func TestSecretRedactor(t *testing.T) {
 		exact := r.Scan(`{"password": "秘密の鍵ですよね"}`) // 8 runes
 		assert.False(t, exact.Safe)
 		assert.True(t, hasFinding(exact, "json_field"))
+		assert.True(t, utf8.ValidString(exact.Sanitized),
+			"the mask must not split a multi-byte rune: %q", exact.Sanitized)
 	})
 
 	t.Run("mask does not leave dangling escape sequence", func(t *testing.T) {

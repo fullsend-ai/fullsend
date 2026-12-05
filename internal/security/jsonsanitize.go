@@ -394,29 +394,42 @@ func affectedRecords(original, redacted []string) []bool {
 	}
 
 	budget := anchorSearchBudget
-	i, j := 0, 0
-	for i < len(original) {
-		if j < len(redacted) && original[i] == redacted[j] {
-			i++
-			j++
+	alignRecords(original, redacted, positions, 0, len(original), 0, len(redacted), affected, &budget)
+	return affected
+}
+
+// alignRecords marks the original records in [i0, i1) that no record in
+// redacted[j0, j1) carries verbatim.
+//
+// A record that appears at the front of both ranges is paired first. Once the
+// streams diverge, the longest run of records that survives in both is taken as
+// the next anchor and the ranges before it are aligned recursively rather than
+// written off as affected: a cross-record replacement changes the bytes it
+// covers, not every record that happens to sit before a later untouched run, so
+// a clean record between two disjoint matches must survive. The recursion is
+// bounded by the same anchor budget, which is why running out marks the
+// remainder affected.
+func alignRecords(original, redacted []string, positions map[string][]int, i0, i1, j0, j1 int, affected []bool, budget *int) {
+	for i0 < i1 {
+		if j0 < j1 && original[i0] == redacted[j0] {
+			i0++
+			j0++
 			continue
 		}
-		k, l, run, ok := nextAnchor(original, redacted, positions, i, j, &budget)
+		k, l, run, ok := nextAnchor(original, redacted, positions, i0, i1, j0, j1, budget)
 		if !ok {
-			// No anchor left in either stream, so every remaining record was
+			// No anchor left in either range, so every remaining record was
 			// rewritten (or cannot be told apart from one that was).
-			for ; i < len(original); i++ {
-				affected[i] = true
+			for ; i0 < i1; i0++ {
+				affected[i0] = true
 			}
-			return affected
+			return
 		}
-		for ; i < k; i++ {
-			affected[i] = true
+		if k > i0 || l > j0 {
+			alignRecords(original, redacted, positions, i0, k, j0, l, affected, budget)
 		}
-		i += run
-		j = l + run
+		i0, j0 = k+run, l+run
 	}
-	return affected
 }
 
 // anchorSearchBudget bounds the record comparisons one resynchronization may
@@ -427,20 +440,24 @@ func affectedRecords(original, redacted []string) []bool {
 const anchorSearchBudget = 1 << 16
 
 // nextAnchor returns the longest run of consecutive records that survives
-// verbatim in both streams at or after the given cursors. On a tie it prefers
-// the later original record: when a cross-record match covers one of several
+// verbatim in both streams inside the given ranges. On a tie it prefers the
+// later original record: when a cross-record match covers one of several
 // identical records, the copy the redacted stream still carries is the one
 // after the break, so pairing it with an earlier copy would keep the record the
 // match covered and replace the clean later one (#10082).
-func nextAnchor(original, redacted []string, positions map[string][]int, i, j int, budget *int) (int, int, int, bool) {
+func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1, j0, j1 int, budget *int) (int, int, int, bool) {
 	bestK, bestL, bestRun := 0, 0, 0
-	for k := i; k < len(original); k++ {
+	for k := i0; k < i1; k++ {
 		for _, l := range positions[original[k]] {
-			if l < j {
+			if l < j0 || l >= j1 {
 				continue
 			}
+			*budget--
+			if *budget < 0 {
+				return 0, 0, 0, false
+			}
 			run := 0
-			for k+run < len(original) && l+run < len(redacted) && original[k+run] == redacted[l+run] {
+			for k+run < i1 && l+run < j1 && original[k+run] == redacted[l+run] {
 				*budget--
 				if *budget < 0 {
 					return 0, 0, 0, false
