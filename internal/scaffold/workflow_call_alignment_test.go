@@ -823,11 +823,28 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 							"the retro step must not export an empty Jira site URL")
 						resolve := extractStepSection(t, body, "Resolve Jira site URL")
 						assert.Contains(t, resolve, "JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}")
-						assert.Contains(t, resolve, `if [[ -z "${JIRA_BASE_URL_INPUT}" ]]; then`,
-							"an absent site URL must not reach the helper env")
-						assert.Contains(t, resolve, `>> "${GITHUB_ENV}"`)
+						assert.Contains(t, resolve, `if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'*`,
+							"a newline in the site URL must be rejected")
+						assert.Contains(t, resolve, `trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"`,
+							"the site URL must be trimmed before the emptiness check")
+						assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
+							"an absent or whitespace-only site URL must not reach the helper env")
+						assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
 					}
 				})
+			}
+			if wf == ".github/workflows/reusable-dispatch.yml" {
+				// The matrix path can carry a retro role on a forge event,
+				// so it gets the same conditional site URL export instead
+				// of a set-but-empty entry (#9860 review).
+				section := extractStepSection(t, body, "Run harness agent")
+				assert.NotContains(t, section, "JIRA_BASE_URL:",
+					"the matrix agent step must not export an empty Jira site URL")
+				resolve := extractStepSection(t, body, "Resolve matrix Jira site URL")
+				assert.Contains(t, resolve, "JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}")
+				assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
+					"an absent or whitespace-only site URL must not reach the helper env")
+				assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
 			}
 		})
 	}

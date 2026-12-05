@@ -839,8 +839,20 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 		"JIRA_USER_EMAIL":  "${FULLSEND_JIRA_EMAIL}",
 		"FULLSEND_TRACKER": "jira",
 	}}}
-	require.True(t, harnessRequestsJiraFiling(filing))
-	require.False(t, harnessRequestsJiraFiling(h))
+	require.True(t, harnessRequestsJiraFiling(filing, nil))
+	require.False(t, harnessRequestsJiraFiling(h, nil))
+
+	// The tracker value is expanded like env.runner, so an indirection
+	// through another variable still selects the strict credential path
+	// instead of letting the pre-script fail after the run started.
+	t.Setenv("RETRO_TRACKER", "jira")
+	indirect := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"FULLSEND_TRACKER": "${RETRO_TRACKER}",
+	}}}
+	expand := func(key string) string { return os.Getenv(key) }
+	require.True(t, harnessRequestsJiraFiling(indirect, expand))
+	require.False(t, harnessRequestsJiraFiling(indirect, nil),
+		"the raw, unexpanded value alone is not the opt-in")
 	filingLookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "github", true) }
 	_, ok := filingLookup("FULLSEND_JIRA_TOKEN")
 	assert.False(t, ok, "FULLSEND_TRACKER=jira requires the token on a forge-originated run")
@@ -870,9 +882,22 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 // it absent instead of empty, while a Jira-originated run or an explicit
 // FULLSEND_TRACKER=jira opt-in keeps it (#9860).
 func TestDropEmptyOptionalRunnerEnvForgeRun(t *testing.T) {
+	// Neutralize ambient OAuth client credentials: when set, they make the
+	// token optional on every run and would mask the source/opt-in behavior
+	// this test pins.
+	for _, key := range []string{"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+
 	env := map[string]string{"FULLSEND_JIRA_TOKEN": "", "OTHER": ""}
 	dropEmptyOptionalRunnerEnv(env, "github", false)
 	assert.Equal(t, map[string]string{"OTHER": ""}, env)
+
+	env = map[string]string{"FULLSEND_JIRA_TOKEN": "  \n"}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.NotContains(t, env, "FULLSEND_JIRA_TOKEN",
+		"a whitespace-only token is dropped on a non-filing forge run")
 
 	env = map[string]string{"FULLSEND_JIRA_TOKEN": ""}
 	dropEmptyOptionalRunnerEnv(env, "github", true)

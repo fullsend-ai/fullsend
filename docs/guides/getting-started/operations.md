@@ -398,9 +398,9 @@ review reconciliation:
 | `mint-url` | URL of the token mint service used to obtain fresh tokens for posting comments |
 | `role` | Mint role selected by dispatch, used to reconcile an interrupted run before the agent reports its resolved role (default: empty) |
 | `pr-head-sha` | PR head commit SHA for per-repo workflows whose event payload does not include it; takes precedence over native PR and workflow dispatch event extraction (default: empty) |
-| `jira-token` | Scoped Jira API token for status notifications on Jira-originated runs; forwarded only when the event source is Jira |
-| `jira-email` | Optional account email for a scoped user token; leave empty for a service-account token |
-| `jira-client-id` / `jira-client-secret` | Optional OAuth 2.0 client credentials of an Atlassian service account, used instead of `jira-token`; reusable workflows pass them to Fullsend only for Jira-originated runs and only when set |
+| `jira-token` | Scoped Jira API token for status notifications on Jira-originated runs, and for the retro stage so it can file proposals in Jira when the repository opts in; forwarded only when the secret is set |
+| `jira-email` | Optional account email for a scoped user token; leave empty for a service-account token. Forwarded to the same runs as `jira-token` |
+| `jira-client-id` / `jira-client-secret` | Optional OAuth 2.0 client credentials of an Atlassian service account, used instead of `jira-token`; reusable workflows pass them to Fullsend for Jira-originated and retro runs, and only when set |
 
 Reusable workflows pass the inputs they need to each action invocation.
 

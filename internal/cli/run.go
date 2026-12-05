@@ -1306,7 +1306,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// credential before it can authenticate, so a forge-originated run with
 	// that overlay refuses validation instead of starting and then exiting in
 	// the pre-script with no forge summary (#9860).
-	jiraFilingRequested := harnessRequestsJiraFiling(h)
+	jiraFilingRequested := harnessRequestsJiraFiling(h, expander)
 	lookup := func(key string) (string, bool) {
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
@@ -3916,12 +3916,18 @@ func isJiraRunSource(source string) bool {
 // FULLSEND_TRACKER=jira in env.runner. That is the documented opt-in for
 // filing results in Jira from a run that did not originate there (the retro
 // overlay), so it decides whether a forge-originated run must carry the Jira
-// credential.
-func harnessRequestsJiraFiling(h *harness.Harness) bool {
+// credential. The value is expanded the same way env.runner is, so
+// FULLSEND_TRACKER: "${SOME_VAR}" with SOME_VAR=jira counts as the opt-in; a
+// nil expander leaves the raw value (#9860 review).
+func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) bool {
 	if h == nil || h.Env == nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(h.Env.Runner["FULLSEND_TRACKER"]), "jira")
+	tracker := h.Env.Runner["FULLSEND_TRACKER"]
+	if expand != nil {
+		tracker = expandRunnerEntry("FULLSEND_TRACKER", tracker, expand)
+	}
+	return strings.EqualFold(strings.TrimSpace(tracker), "jira")
 }
 
 // dropEmptyOptionalRunnerEnv removes isOptionalHarnessEnvKeyForSource entries

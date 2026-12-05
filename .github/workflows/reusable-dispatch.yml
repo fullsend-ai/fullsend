@@ -2740,14 +2740,16 @@ jobs:
           JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
         run: |
           set -euo pipefail
-          if [[ -z "${JIRA_BASE_URL_INPUT}" ]]; then
-            exit 0
-          fi
           if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'* || "${JIRA_BASE_URL_INPUT}" == *$'\r'* ]]; then
             echo "::error::JIRA_BASE_URL must not contain a newline"
             exit 1
           fi
-          printf 'JIRA_BASE_URL=%s\n' "${JIRA_BASE_URL_INPUT}" >> "${GITHUB_ENV}"
+          trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"
+          trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+          if [[ -z "${trimmed}" ]]; then
+            exit 0
+          fi
+          printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"
 
       - name: Run retro agent
         id: run-agent
@@ -3365,6 +3367,26 @@ jobs:
             echo "artifact_name=${ARTIFACT_NAME}"
           } >> "${GITHUB_OUTPUT}"
 
+      # Export the site URL only when one is configured, matching the retro
+      # stage: an empty step env entry would satisfy a harness
+      # ${JIRA_BASE_URL} reference, so a retro role in the matrix could run
+      # Jira work with no site URL instead of failing validation (#9860).
+      - name: Resolve matrix Jira site URL
+        env:
+          JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'* || "${JIRA_BASE_URL_INPUT}" == *$'\r'* ]]; then
+            echo "::error::JIRA_BASE_URL must not contain a newline"
+            exit 1
+          fi
+          trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"
+          trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+          if [[ -z "${trimmed}" ]]; then
+            exit 0
+          fi
+          printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"
+
       - name: Run harness agent
         id: run-agent
         uses: ./.defaults/
@@ -3394,7 +3416,6 @@ jobs:
           # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
           # read by the runner under its own name; unused in the oidc mode.
           FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
-          JIRA_BASE_URL: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
         with:
           agent: ${{ matrix.agent }}
           gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
