@@ -3929,15 +3929,20 @@ func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) b
 	if h == nil {
 		return false
 	}
-	// env.runner wins over the deprecated runner_env in the effective set,
-	// so consult it first and fall back to the legacy field.
+	// env.runner wins over the deprecated runner_env in the effective set
+	// (see the effective-env merge in runCommand), so consult it first and
+	// only fall back to the legacy field when the key is absent. An explicit
+	// empty env.runner value overrides the legacy field and must not fall
+	// back to it.
 	tracker := ""
+	found := false
 	if h.Env != nil {
 		if v, ok := h.Env.Runner["FULLSEND_TRACKER"]; ok {
 			tracker = v
+			found = true
 		}
 	}
-	if tracker == "" {
+	if !found {
 		tracker = h.RunnerEnv["FULLSEND_TRACKER"]
 	}
 	if expand != nil {

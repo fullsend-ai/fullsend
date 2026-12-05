@@ -875,6 +875,15 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 	legacy := &harness.Harness{RunnerEnv: map[string]string{"FULLSEND_TRACKER": "jira"}}
 	require.True(t, harnessRequestsJiraFiling(legacy, nil),
 		"the deprecated runner_env field also opts in")
+
+	// An explicit empty env.runner value overrides the legacy runner_env
+	// field in the effective-env merge, so it must not fall back to it.
+	overridden := &harness.Harness{
+		Env:       &harness.EnvConfig{Runner: map[string]string{"FULLSEND_TRACKER": ""}},
+		RunnerEnv: map[string]string{"FULLSEND_TRACKER": "jira"},
+	}
+	require.False(t, harnessRequestsJiraFiling(overridden, nil),
+		"an explicit empty env.runner value must not fall back to runner_env")
 	filingLookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "github", true) }
 	_, ok := filingLookup("FULLSEND_JIRA_TOKEN")
 	assert.False(t, ok, "FULLSEND_TRACKER=jira requires the token on a forge-originated run")

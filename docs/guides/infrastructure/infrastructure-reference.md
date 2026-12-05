@@ -358,8 +358,8 @@ Secrets and variables are deployed on the target repository.
 - `FULLSEND_INFERENCE_GATEWAY_API_KEY` — inference gateway API key for repos
   whose `inference.gateway.auth` is `api-key` (set by the repository admin,
   not by `github setup`)
-- `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL` — Jira API token and optional account email for repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a bound Jira entity source has `discovery` enabled), used by the poller and Jira-originated agent status updates (written by `repos install --jira-token` / `--jira-email`; an omitted flag keeps the existing secret; deleted by `repos uninstall`; not set by `github setup`)
-- `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` — a service account's OAuth 2.0 credential, an alternative to `FULLSEND_JIRA_TOKEN` (never both). GitHub poll and Jira-originated dispatch workflows forward them to the Jira client, and `repos install` writes them on GitHub and GitLab; `repos uninstall` deletes them
+- `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL` — Jira API token and optional account email for repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a bound Jira entity source has `discovery` enabled), used by the poller and Jira-originated agent status updates, and forwarded to the retro stage so it can file proposals when the repo opts in with `FULLSEND_TRACKER=jira` (written by `repos install --jira-token` / `--jira-email`; an omitted flag keeps the existing secret; deleted by `repos uninstall`; not set by `github setup`)
+- `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` — a service account's OAuth 2.0 credential, an alternative to `FULLSEND_JIRA_TOKEN` (never both). GitHub poll, Jira-originated dispatch, and retro workflows forward them to the Jira client, and `repos install` writes them on GitHub and GitLab; `repos uninstall` deletes them
 - `FULLSEND_JIRA_WRITE_GROUPS`, `FULLSEND_JIRA_WRITE_ACCOUNTS`,
   `FULLSEND_JIRA_TRIAGE_GROUPS`, `FULLSEND_JIRA_TRIAGE_ACCOUNTS` — optional,
   set by you: the Jira group or account IDs that the `jira` authorization
