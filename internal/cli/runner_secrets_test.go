@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -429,6 +430,7 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 		Name string            `yaml:"name"`
 		Env  map[string]string `yaml:"env"`
 		With map[string]any    `yaml:"with"`
+		Run  string            `yaml:"run"`
 	}
 	stepEnvKeys := func(steps []step, keep func(step) bool) []string {
 		var keys []string
@@ -438,6 +440,18 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 					keys = append(keys, k)
 				}
 			}
+		}
+		return keys
+	}
+	// githubEnvExportedNames returns the variable names a run script writes to
+	// $GITHUB_ENV, e.g. printf 'JIRA_BASE_URL=%s\n' ... >> "${GITHUB_ENV}".
+	// Those names are set on every later step in the same job, including the
+	// harness-run step, even though they do not appear in its literal env block.
+	githubEnvExport := regexp.MustCompile(`(?m)(?:echo|printf)\s+['"]?([A-Za-z_][A-Za-z0-9_]*)=[^\n]*>>\s*"?\$\{?GITHUB_ENV`)
+	githubEnvExportedNames := func(run string) []string {
+		var keys []string
+		for _, m := range githubEnvExport.FindAllStringSubmatch(run, -1) {
+			keys = append(keys, m[1])
 		}
 		return keys
 	}
@@ -452,7 +466,18 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 		}
 		require.NoError(t, yaml.Unmarshal(raw, &doc), wf)
 		for _, job := range doc.Jobs {
-			names = append(names, stepEnvKeys(job.Steps, func(st step) bool { _, ok := st.With["agent"]; return ok })...)
+			harnessRun := func(st step) bool { _, ok := st.With["agent"]; return ok }
+			names = append(names, stepEnvKeys(job.Steps, harnessRun)...)
+			// A step that exports a name to GITHUB_ENV sets it on every later
+			// step, so include exports from steps before the harness-run step.
+			for i, st := range job.Steps {
+				if !harnessRun(st) {
+					continue
+				}
+				for _, prev := range job.Steps[:i] {
+					names = append(names, githubEnvExportedNames(prev.Run)...)
+				}
+			}
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
