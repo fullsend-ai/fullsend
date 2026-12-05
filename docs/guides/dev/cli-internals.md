@@ -183,7 +183,6 @@ fullsend
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
 │   │   ├── --number <int>                   #     Issue number
 │   │   ├── --marker <string>                #     Marker identifying this agent's comments (HTML comment or Jira property)
-│   │   ├── --keep-history                   #     Deprecated: no effect (every result is a new comment)
 │   │   ├── --only-if-exists                 #     Post only when an earlier marked comment exists
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory
 │   ├── link                                 #   Create a typed link between two issues (Jira only)
@@ -196,7 +195,8 @@ fullsend
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
 │       ├── --number <int>                   #     Issue number
-│       ├── --state closed                   #     Portable closure; one selector required
+│       ├── --state started                  #     Jira only: move to an in-progress status; one selector required
+│       ├── --state closed                   #     Portable closure on all trackers; one selector required
 │       ├── --transition <name>              #     Exact Jira transition name
 │       ├── --status <name>                  #     Exact Jira destination status
 │       ├── --resolution <id-or-name>        #     Jira resolution allowed by the transition
@@ -211,9 +211,7 @@ fullsend
 │   ├── --result <path>                      #   Path to review result file, or '-' for stdin
 │   ├── --token <string>                     #   Forge token (default: $GH_TOKEN / $GITHUB_TOKEN / gh auth token, or $GITLAB_TOKEN)
 │   ├── --head-sha <sha>                     #   Expected PR HEAD SHA (skips review if HEAD moved)
-│   ├── --dry-run                            #   Print what would be posted without API calls
-│   ├── --keep-history                       #   Deprecated: no effect (every result is a new comment)
-│   └── --fullsend-dir <path>                #   .fullsend config directory (default: $FULLSEND_DIR)
+│   └── --dry-run                            #   Print what would be posted without API calls
 ├── review-dedup                             # Skip unchanged synchronize reviews or supersede prior skip notes
 │   ├── --repo <owner/repo>                  #   Repository in owner/repo format (required)
 │   ├── --pr <int>                           #   Pull request number (required)
@@ -880,18 +878,49 @@ operations use a temporary Git directory with host-created configuration, so
 downloaded configuration cannot run hooks during sanitization.
 
 Shallow state is handled separately from sanitization. Fullsend snapshots the
-root repository's and every module store's trusted `.git/shallow` state
-immediately before upload, then restores its exact bytes (or absence) before
-publication, host validation, and the post-script. Returned markers containing
-boundary commits absent from that snapshot are rejected before publication:
-agent-chosen cutoffs cannot be trusted. This includes sandbox `git fetch
---depth` or `--deepen` operations that introduce a new boundary. Removing
-entries or unshallowing is allowed, but the original trusted marker is
-restored; fetching objects without changing the boundary is also allowed.
-Restoration does not undo history rewrites or recover missing objects. A store
-the snapshot does not name fails the download when it returns a non-empty
-shallow boundary — a submodule cannot be shallow-initialized inside the
-sandbox — and an empty marker is removed; a plain target contributes no
+root repository's and every module store's trusted `.git/shallow` state — and,
+when cutoffs are present, the set of commits already visible to the host —
+immediately before upload. Before publication, host validation, and the
+post-script, Fullsend restores the trusted `.git/shallow` bytes (or absence)
+unless a verified deepen moved the boundary, in which case the host writes the
+verified cutoffs. Removing entries or unshallowing is allowed, and restores the
+original trusted marker; fetching objects without changing the boundary is also
+allowed.
+
+A sandbox `git fetch --deepen` that only moves the boundary to older commits
+the host could not already see is accepted. Fullsend rejects any new cutoff
+that was already visible before upload, so a deepen cannot narrow history on a
+branch or merge the host already had. If capturing the pre-upload visible
+commit set fails (for example on a dangling ref or timeout) or exceeds its cap,
+the run itself does not fail when the boundary stays unchanged, but any new
+cutoff returned by the sandbox is rejected. Fullsend walks parents
+breadth-first from every trusted cutoff the sandbox removed until the queue is
+empty, treating returned cutoffs as leaves without expanding their parents. It
+reads commits with `git cat-file --batch` and re-hashes every exposed commit
+in Go against the trusted object format (SHA-1 or SHA-256), because Git's
+ancestry commands do not re-hash objects and a planted loose object could
+forge a parent. Every exposed commit must be present and hash to its object
+ID, and every new cutoff must be reached by that walk. Verification is bounded
+to 65,536 entries in a returned shallow file, 200,000 commits walked, 200,000
+visible commits captured, 1 MiB per commit object, and 60 s per git dir. On
+success the host writes the sorted, de-duplicated cutoffs so host post-steps
+see the deepened boundary.
+
+Any other new boundary is rejected as a content failure before publication,
+because agent-chosen cutoffs cannot be trusted. This includes a shallow fetch
+of an unrelated branch, a new cutoff that was already visible before upload, a
+cutoff added when the trusted snapshot has no shallow marker or its visible
+commit set failed capture or exceeded the cap, a missing, truncated, or forged
+commit, a malformed entry, and a walk that exceeds its entry-count,
+commit-count, or commit-size cap. A walk timeout is not a content rejection;
+it fails the download as a retryable error. The simple alternative is to
+prepare history before upload, for example by setting `GIT_DEPTH: "0"` on a
+GitLab job or `fetch-depth: 0` on `actions/checkout` in GitHub Actions.
+Restoration does not undo history rewrites or recover missing objects.
+
+A store the snapshot does not name fails the download when it returns a
+non-empty shallow boundary — a submodule cannot be shallow-initialized inside
+the sandbox — and an empty marker is removed; a plain target contributes no
 trusted marker, so a checkout created in the sandbox must not introduce a
 shallow boundary.
 
