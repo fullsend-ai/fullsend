@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,8 @@ type mockClient struct {
 	searchErr    error
 	lastQuery    string
 	lastLimit    int
+
+	lastSearchProperties []string
 
 	issues   map[string]*jira.Issue
 	issueErr map[string]error
@@ -98,9 +101,10 @@ func newMockClient() *mockClient {
 	}
 }
 
-func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int) ([]jira.Issue, error) {
+func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
 	m.lastQuery = jql
 	m.lastLimit = limit
+	m.lastSearchProperties = properties
 	if m.searchErr != nil {
 		return nil, m.searchErr
 	}
@@ -112,10 +116,25 @@ func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int) ([]j
 			m.searchResult[i].Fields.Labels = []string{}
 		}
 	}
-	if limit > 0 && len(m.searchResult) > limit {
-		return m.searchResult[:limit], nil
+	rows := m.searchResult
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
 	}
-	return m.searchResult, nil
+	// Like Jira, return each requested entity property the issue has.
+	out := make([]jira.Issue, len(rows))
+	for i, issue := range rows {
+		for _, key := range properties {
+			if v, ok := m.properties[issue.Key][key]; ok {
+				issue.Properties = maps.Clone(issue.Properties)
+				if issue.Properties == nil {
+					issue.Properties = map[string]json.RawMessage{}
+				}
+				issue.Properties[key] = v
+			}
+		}
+		out[i] = issue
+	}
+	return out, nil
 }
 
 func (m *mockClient) GetIssue(_ context.Context, key string) (*jira.Issue, error) {
@@ -288,6 +307,9 @@ func TestNew(t *testing.T) {
 	}
 	if p.opts.N != 5 {
 		t.Errorf("N = %d, want default 5", p.opts.N)
+	}
+	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
+		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
 }
 
@@ -718,18 +740,40 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 			Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
 	}
-	checkpoint, err := p.processIssue(context.Background(), issue)
+	pc, err := p.processIssue(context.Background(), issue)
 	if err != nil {
 		t.Fatalf("processIssue() error: %v", err)
 	}
 	// The clamp puts maxSeen ~10s before now, which is before the stored
 	// lastCheck — the returned checkpoint must be zero (skip advance), not
 	// an earlier-than-stored value.
-	if !checkpoint.IsZero() && checkpoint.Before(storedLastCheck) {
-		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", checkpoint, storedLastCheck)
+	if !pc.t.IsZero() && pc.t.Before(storedLastCheck) {
+		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", pc.t, storedLastCheck)
 	}
-	if len(p.dispatches) == 0 {
+	if len(pc.records) == 0 {
 		t.Error("expected the comment after lastCheck to still dispatch")
+	}
+}
+
+// processIssue hands back an issue's records together with its checkpoint
+// and adds nothing to the cycle itself, so Run takes or leaves an issue's
+// records as one unit.
+func TestProcessIssueReturnsRecordsAsOneUnit(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	addTriageComment(mc, "PROJ-1", "501", now.Add(-2*time.Minute))
+	addTriageComment(mc, "PROJ-1", "502", now.Add(-time.Minute))
+	p := idleTestPoller(mc, t)
+
+	pc, err := p.processIssue(context.Background(), idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute)))
+	if err != nil {
+		t.Fatalf("processIssue() error: %v", err)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("processIssue added %d records to the cycle, want 0", len(p.dispatches))
+	}
+	if pc.issueKey != "PROJ-1" || pc.t.IsZero() || len(pc.records) != 2 {
+		t.Errorf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both comments' records", pc.issueKey, pc.t, len(pc.records))
 	}
 }
 
@@ -1058,7 +1102,7 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if _, err := p.processIssue(context.Background(), jira.Issue{
+	pc, err := p.processIssue(context.Background(), jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
 		Fields: jira.IssueFields{
@@ -1066,13 +1110,14 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 			Reporter: jira.User{AccountID: "reporter-id"},
 			Created:  now.Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		// seed a lastCheck so it's not a first poll
 		_ = lastCheck
 		t.Fatalf("processIssue() error: %v", err)
 	}
-	if len(p.dispatches) != maxEventsPerIssue {
-		t.Errorf("dispatched %d records, want capped at %d", len(p.dispatches), maxEventsPerIssue)
+	if len(pc.records) != maxEventsPerIssue {
+		t.Errorf("dispatched %d records, want capped at %d", len(pc.records), maxEventsPerIssue)
 	}
 }
 
