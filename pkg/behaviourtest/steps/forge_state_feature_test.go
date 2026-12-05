@@ -67,3 +67,33 @@ func TestTriageReRunAppendFeature_StepsMatchPatterns(t *testing.T) {
 	}
 	assert.Equal(t, 1, markerScoped, "exactly one marker-scoped last-comment assertion")
 }
+
+// TestReviewReRunMinimizeFeature_StepsMatchPatterns checks that every
+// minimized-comment assertion of the review re-run scenario (#9957)
+// matches a pattern registerForgeStateSteps registers, for the same
+// reason as the triage re-run check above.
+func TestReviewReRunMinimizeFeature_StepsMatchPatterns(t *testing.T) {
+	t.Parallel()
+
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "review", "review-re-run-minimize.feature"))
+	require.NoError(t, err)
+
+	visible := regexp.MustCompile(stepTargetVisibleCommentCountContains)
+	minimized := regexp.MustCompile(stepTargetEarlierCommentsMinimized)
+	var visibleSteps, minimizedSteps int
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "And ") && !strings.HasPrefix(line, "Then ") {
+			continue
+		}
+		step := line[strings.Index(line, " ")+1:]
+		if visible.MatchString(step) {
+			visibleSteps++
+		}
+		if minimized.MatchString(step) {
+			minimizedSteps++
+		}
+	}
+	assert.Equal(t, 4, visibleSteps, "one visible review and one visible risk-assessment comment after each run")
+	assert.Equal(t, 2, minimizedSteps, "the first run's review and risk-assessment comments are minimized")
+}

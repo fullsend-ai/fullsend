@@ -253,6 +253,20 @@ HTML comment in the body. For Jira, the marker is stored as a comment
 entity property (Jira has no HTML comments, so a body-embedded marker
 would be visible to users).
 
+On GitHub, when you post with one of these agent result markers, your
+identity's earlier comments with the same marker are minimized as
+outdated. They collapse, and a reader can still expand them.
+
+- `<!-- fullsend:review-agent -->`
+- `<!-- fullsend:review-skip -->`
+- `<!-- fullsend:triage-agent -->`
+- `<!-- fullsend:prioritize-agent -->`
+- `<!-- fullsend:risk-assessment -->`
+
+Minimizing is best effort: if it fails, the earlier comments stay
+expanded. GitLab and Jira cannot minimize comments, and other markers
+never minimize anything.
+
 ```bash
 echo "Triage complete. See PR #99." | fullsend issues post-comment \
   --fullsend-dir .fullsend \
