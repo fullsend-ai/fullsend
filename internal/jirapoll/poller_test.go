@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,8 @@ type mockClient struct {
 	searchErr    error
 	lastQuery    string
 	lastLimit    int
+
+	lastSearchProperties []string
 
 	issues   map[string]*jira.Issue
 	issueErr map[string]error
@@ -98,9 +101,10 @@ func newMockClient() *mockClient {
 	}
 }
 
-func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int) ([]jira.Issue, error) {
+func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
 	m.lastQuery = jql
 	m.lastLimit = limit
+	m.lastSearchProperties = properties
 	if m.searchErr != nil {
 		return nil, m.searchErr
 	}
@@ -112,10 +116,25 @@ func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int) ([]j
 			m.searchResult[i].Fields.Labels = []string{}
 		}
 	}
-	if limit > 0 && len(m.searchResult) > limit {
-		return m.searchResult[:limit], nil
+	rows := m.searchResult
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
 	}
-	return m.searchResult, nil
+	// Like Jira, return each requested entity property the issue has.
+	out := make([]jira.Issue, len(rows))
+	for i, issue := range rows {
+		for _, key := range properties {
+			if v, ok := m.properties[issue.Key][key]; ok {
+				issue.Properties = maps.Clone(issue.Properties)
+				if issue.Properties == nil {
+					issue.Properties = map[string]json.RawMessage{}
+				}
+				issue.Properties[key] = v
+			}
+		}
+		out[i] = issue
+	}
+	return out, nil
 }
 
 func (m *mockClient) GetIssue(_ context.Context, key string) (*jira.Issue, error) {
@@ -283,11 +302,11 @@ func TestNew(t *testing.T) {
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if p.opts.M != 50 {
-		t.Errorf("M = %d, want default 50", p.opts.M)
+	if p.opts.MaxDispatchesPerCycle != 100 {
+		t.Errorf("MaxDispatchesPerCycle = %d, want default 100", p.opts.MaxDispatchesPerCycle)
 	}
-	if p.opts.N != 5 {
-		t.Errorf("N = %d, want default 5", p.opts.N)
+	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
+		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
 }
 
@@ -718,18 +737,40 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 			Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
 	}
-	checkpoint, err := p.processIssue(context.Background(), issue)
+	pc, err := p.processIssue(context.Background(), issue)
 	if err != nil {
 		t.Fatalf("processIssue() error: %v", err)
 	}
 	// The clamp puts maxSeen ~10s before now, which is before the stored
 	// lastCheck — the returned checkpoint must be zero (skip advance), not
 	// an earlier-than-stored value.
-	if !checkpoint.IsZero() && checkpoint.Before(storedLastCheck) {
-		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", checkpoint, storedLastCheck)
+	if !pc.t.IsZero() && pc.t.Before(storedLastCheck) {
+		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", pc.t, storedLastCheck)
 	}
-	if len(p.dispatches) == 0 {
+	if len(pc.records) == 0 {
 		t.Error("expected the comment after lastCheck to still dispatch")
+	}
+}
+
+// processIssue hands back an issue's records together with its checkpoint
+// and adds nothing to the cycle itself, so Run takes or leaves an issue's
+// records as one unit.
+func TestProcessIssueReturnsRecordsAsOneUnit(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	addTriageComment(mc, "PROJ-1", "501", now.Add(-2*time.Minute))
+	addTriageComment(mc, "PROJ-1", "502", now.Add(-time.Minute))
+	p := idleTestPoller(mc, t)
+
+	pc, err := p.processIssue(context.Background(), idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute)))
+	if err != nil {
+		t.Fatalf("processIssue() error: %v", err)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("processIssue added %d records to the cycle, want 0", len(p.dispatches))
+	}
+	if pc.issueKey != "PROJ-1" || pc.t.IsZero() || len(pc.records) != 2 {
+		t.Errorf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both comments' records", pc.issueKey, pc.t, len(pc.records))
 	}
 }
 
@@ -1058,7 +1099,7 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if _, err := p.processIssue(context.Background(), jira.Issue{
+	pc, err := p.processIssue(context.Background(), jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
 		Fields: jira.IssueFields{
@@ -1066,13 +1107,14 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 			Reporter: jira.User{AccountID: "reporter-id"},
 			Created:  now.Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		// seed a lastCheck so it's not a first poll
 		_ = lastCheck
 		t.Fatalf("processIssue() error: %v", err)
 	}
-	if len(p.dispatches) != maxEventsPerIssue {
-		t.Errorf("dispatched %d records, want capped at %d", len(p.dispatches), maxEventsPerIssue)
+	if len(pc.records) != maxEventsPerIssue {
+		t.Errorf("dispatched %d records, want capped at %d", len(pc.records), maxEventsPerIssue)
 	}
 }
 
@@ -1552,7 +1594,7 @@ func TestRunWriteAccessCheck(t *testing.T) {
 		mc := newMC()
 		p := poller(writeDeniedClient{mc, map[string]bool{"PROJ-1": true, "PROJ-2": true}})
 		err := p.Run(context.Background())
-		if err == nil || !strings.Contains(err.Error(), "all 2 selected issues failed to process") {
+		if err == nil || !strings.Contains(err.Error(), "all 2 active issues failed to process") {
 			t.Fatalf("Run() error = %v, want the all-failed guard", err)
 		}
 		if len(p.dispatches) != 0 {
@@ -1578,32 +1620,113 @@ func TestSearchCandidatesQuotesProjectKey(t *testing.T) {
 
 	// The default predicate is config.DefaultJiraPollQuery, scoped exactly
 	// as the CLI's tracker.jira.poll default is.
-	want := `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`
+	want := `(project = "PROJ" AND (statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`
 	if mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
 }
 
-// TestSearchCandidatesBoundsBySettingM checks that searchCandidates asks
-// SearchIssues to stop paginating once M results are collected, instead of
-// exhausting the full JQL match set and truncating client-side.
-func TestSearchCandidatesBoundsBySettingM(t *testing.T) {
+// TestSearchCandidatesHasNoRowLimit checks that searchCandidates reads every
+// row of the search instead of the first 50 (ADR 0085, Decision item 2).
+func TestSearchCandidatesHasNoRowLimit(t *testing.T) {
 	mc := newMockClient()
 	mc.searchResult = make([]jira.Issue, 200)
 	for i := range mc.searchResult {
 		mc.searchResult[i] = jira.Issue{ID: fmt.Sprintf("%d", i+1), Key: fmt.Sprintf("PROJ-%d", i+1)}
 	}
-	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}, M: 50})
+	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}})
 
 	candidates, err := p.searchCandidates(context.Background(), `project = "PROJ"`)
 	if err != nil {
 		t.Fatalf("searchCandidates() error: %v", err)
 	}
-	if len(candidates) != 50 {
-		t.Errorf("len(candidates) = %d, want 50", len(candidates))
+	if len(candidates) != 200 {
+		t.Errorf("len(candidates) = %d, want all 200", len(candidates))
 	}
-	if mc.lastLimit != 50 {
-		t.Errorf("SearchIssues called with limit %d, want 50 (p.opts.M)", mc.lastLimit)
+	if mc.lastLimit != 0 {
+		t.Errorf("SearchIssues called with limit %d, want 0 (no row limit)", mc.lastLimit)
+	}
+}
+
+// TestWindowJQL: the search is limited to the backfill window, keeps the
+// query's own ORDER BY, defaults to oldest change first, and warns only
+// when the query sorts newest change first (ADR 0085, Decision item 2).
+func TestWindowJQL(t *testing.T) {
+	cases := []struct {
+		name   string
+		query  string
+		window time.Duration
+		want   string
+		warn   bool
+	}{
+		{name: "no order by", query: `project = "PROJ" AND (labels = "fullsend")`, want: `(project = "PROJ" AND (labels = "fullsend")) AND updated >= "-24h" ORDER BY updated ASC`},
+		{name: "newest change first", query: `project = "PROJ" ORDER BY updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated DESC`, warn: true},
+		{name: "newest change first, lowercase alias and a second key", query: `project = "PROJ" order by updatedDate desc, key`, want: `(project = "PROJ") AND updated >= "-24h" order by updatedDate desc, key`, warn: true},
+		{name: "oldest change first", query: `project = "PROJ" ORDER BY updated ASC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated ASC`},
+		{name: "updated without a direction", query: `project = "PROJ" ORDER BY updated`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated`},
+		{name: "another order", query: `project = "PROJ" ORDER BY created DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY created DESC`},
+		{name: "updated as a later key", query: `project = "PROJ" ORDER BY priority, updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY priority, updated DESC`},
+		{name: "order by inside quotes", query: `summary ~ "order by updated desc"`, want: `(summary ~ "order by updated desc") AND updated >= "-24h" ORDER BY updated ASC`},
+		{name: "only an order by", query: `ORDER BY key`, want: `updated >= "-24h" ORDER BY key`},
+		{name: "longer window", query: `project = "PROJ"`, window: 72 * time.Hour, want: `(project = "PROJ") AND updated >= "-72h" ORDER BY updated ASC`},
+		{name: "part of an hour rounds up", query: `project = "PROJ"`, window: 90 * time.Minute, want: `(project = "PROJ") AND updated >= "-2h" ORDER BY updated ASC`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			p := newTestPoller(newMockClient(), nil, Options{JiraProjects: []string{"PROJ"}, FirstPollBackfillWindow: tc.window})
+			if got := p.windowJQL(tc.query); got != tc.want {
+				t.Errorf("windowJQL() = %q, want %q", got, tc.want)
+			}
+			if got := strings.Contains(logs.String(), "WARNING: the poll query sorts newest change first"); got != tc.warn {
+				t.Errorf("warned = %v, want %v:\n%s", got, tc.warn, logs)
+			}
+		})
+	}
+}
+
+// truncatedSearchClient serves the mock's rows as a search the client cut
+// short at its page cap.
+type truncatedSearchClient struct {
+	*mockClient
+}
+
+func (c truncatedSearchClient) SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
+	issues, err := c.mockClient.SearchIssues(ctx, jql, limit, properties...)
+	if err != nil {
+		return nil, err
+	}
+	return issues, jira.ErrSearchTruncated
+}
+
+// A search cut short at the client's page cap is not silent: the cycle
+// warns, serves the rows it has, and exits normally. A query that sorts
+// newest change first draws its warning once per cycle.
+func TestRunSearchWarnings(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	logs := captureLog(t)
+	mc := newMockClient()
+	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute))}
+	addTriageComment(mc, "PROJ-1", "501", now.Add(-time.Minute))
+	p := newTestPoller(truncatedSearchClient{mc}, &stubMatcher{agents: []string{"triage"}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		JQL:          `project = "PROJ" ORDER BY updated DESC`,
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
+	})
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(p.dispatches) != 1 {
+		t.Errorf("dispatched %d, want the returned row served", len(p.dispatches))
+	}
+	if want := "WARNING: the search stopped after 1 issues with more remaining"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log lacks %q:\n%s", want, logs)
+	}
+	if n := strings.Count(logs.String(), "WARNING: the poll query sorts newest change first"); n != 1 {
+		t.Errorf("newest-first warning logged %d times, want once per cycle:\n%s", n, logs)
 	}
 }
 
@@ -1738,23 +1861,6 @@ func TestRunMultipleEvents(t *testing.T) {
 
 	if len(dispatches) < 2 {
 		t.Errorf("expected at least 2 dispatches (comment + label), got %d: %+v", len(dispatches), dispatches)
-	}
-}
-
-func TestSelectRandom(t *testing.T) {
-	issues := make([]jira.Issue, 10)
-	for i := range issues {
-		issues[i] = jira.Issue{Key: "PROJ-" + string(rune('0'+i))}
-	}
-
-	selected := selectRandom(issues, 3)
-	if len(selected) != 3 {
-		t.Errorf("selected %d, want 3", len(selected))
-	}
-
-	all := selectRandom(make([]jira.Issue, 2), 5)
-	if len(all) != 2 {
-		t.Errorf("selected %d, want 2", len(all))
 	}
 }
 
@@ -1959,6 +2065,47 @@ func TestDetectChanges_FirstPoll_BackfillWindow(t *testing.T) {
 	// re-flood on cycle two.
 	if !result.maxSeen.Equal(recent) {
 		t.Errorf("maxSeen = %v, want %v (latest activity overall, regardless of backfill window)", result.maxSeen, recent)
+	}
+}
+
+// The window's length is a setting (ADR 0085, Decision item 2). With a
+// 72-hour window, a first poll reads a comment 48 hours old and a lastCheck
+// 48 hours old is kept; a lastCheck older than the window is floored at 72
+// hours. TestWindowJQL covers the search.
+func TestBackfillWindowLength(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	inside := now.Add(-48 * time.Hour)
+	mc := newMockClient()
+	mc.comments["PROJ-1"] = []jira.Comment{
+		{ID: "1", Created: inside.Format(jiraTimeLayout), Author: jira.User{AccountID: "human"}},
+	}
+	p := New(mc, nil, Options{
+		TargetRepo:              "acme/platform",
+		JiraBaseURL:             "https://acme.atlassian.net",
+		JiraProjects:            []string{"PROJ"},
+		FirstPollBackfillWindow: 72 * time.Hour,
+	})
+
+	issue := jira.Issue{ID: "10001", Key: "PROJ-1", Fields: jira.IssueFields{Created: now.Add(-96 * time.Hour).Format(jiraTimeLayout)}}
+	result, err := p.detectChanges(context.Background(), issue, time.Time{})
+	if err != nil {
+		t.Fatalf("detectChanges() error: %v", err)
+	}
+	if len(result.events) != 1 || result.events[0].CommentID != "1" {
+		t.Errorf("first poll events = %+v, want only the comment 48 hours old", result.events)
+	}
+
+	for key, stored := range map[string]time.Time{"PROJ-2": inside, "PROJ-3": now.Add(-96 * time.Hour)} {
+		if err := p.advanceLastCheck(context.Background(), key, stored); err != nil {
+			t.Fatalf("seed lastCheck for %s: %v", key, err)
+		}
+	}
+	if got, err := p.readLastCheck(context.Background(), "PROJ-2"); err != nil || !got.Equal(inside) {
+		t.Errorf("lastCheck inside the window = %v, %v; want %v unchanged", got, err, inside)
+	}
+	floor := now.Add(-72 * time.Hour)
+	if got, err := p.readLastCheck(context.Background(), "PROJ-3"); err != nil || got.Sub(floor).Abs() > time.Minute {
+		t.Errorf("lastCheck before the window = %v, %v; want it floored at about %v", got, err, floor)
 	}
 }
 

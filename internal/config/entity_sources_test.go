@@ -582,7 +582,7 @@ func TestEffectiveYAML_NormalizedTracker(t *testing.T) {
             connection: jira
             projects:
                 - PROJ
-            query: statusCategory != Done ORDER BY updated DESC
+            query: statusCategory != Done
             discovery: true
             origin: translated
     command_default:
