@@ -387,6 +387,28 @@ func TestCheckOrphanVars_GitLabWebhookVarsManagedButGenuineOrphanReported(t *tes
 	}
 }
 
+// Install writes the Jira polling credentials as masked GitLab CI/CD
+// variables, so the variable listing returns them. They are managed, not
+// orphans, while an unknown FULLSEND_ variable beside them still is.
+func TestCheckOrphanVars_GitLabJiraCredentialsNotFlagged(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.VariableValues["owner/repo/"+forge.VarLastPollAtFast] = "2025-01-01T00:00:00Z"
+	fc.VariableValues["owner/repo/"+forge.SecretDispatch] = "dispatch-secret"
+	fc.VariableValues["owner/repo/"+forge.SecretJiraToken] = "jira-token"
+	fc.VariableValues["owner/repo/"+forge.SecretJiraEmail] = "bot@example.com"
+	fc.VariableValues["owner/repo/"+forge.SecretJiraClientID] = "client-id"
+	fc.VariableValues["owner/repo/"+forge.SecretJiraClientSecret] = "client-secret"
+	fc.VariableValues["owner/repo/FULLSEND_UNKNOWN_LEFTOVER"] = "x"
+
+	orphans, err := CheckOrphanVars(context.Background(), fc, "owner", "repo", InstallConfig{Forge: ForgeGitLab}, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(orphans) != 1 || orphans[0].Name != "FULLSEND_UNKNOWN_LEFTOVER" {
+		t.Errorf("expected only the genuine orphan, got %v", orphans)
+	}
+}
+
 // Install writes FULLSEND_TRACE_SIGNING_KEY_ID on GitHub only (ADR 0154), so
 // status counts it as managed there, while an unknown FULLSEND_ variable
 // beside it is still an orphan. On GitLab install writes no such variable,

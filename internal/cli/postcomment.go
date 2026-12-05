@@ -39,6 +39,16 @@ the thread itself is the history.
 The --marker flag identifies this agent's comments. Each agent should
 use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
 
+On GitHub, once the new comment is posted, this identity's earlier
+comments with the same marker are minimized as outdated (collapsed,
+still expandable) for these agent result markers:
+  "<!-- fullsend:review-agent -->"
+  "<!-- fullsend:review-skip -->"
+  "<!-- fullsend:triage-agent -->"
+  "<!-- fullsend:prioritize-agent -->"
+  "<!-- fullsend:risk-assessment -->"
+Other markers never minimize anything.
+
 The --result flag accepts a file path or "-" for stdin.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			printer := ui.New(os.Stdout)
@@ -69,8 +79,9 @@ The --result flag accepts a file path or "-" for stdin.`,
 			printer.Header("Post Comment")
 
 			cfg := sticky.Config{
-				Marker: marker,
-				DryRun: dryRun,
+				Marker:             marker,
+				DryRun:             dryRun,
+				MinimizeSuperseded: supersedingResultMarkers[marker],
 			}
 			_, err = sticky.Post(cmd.Context(), client, owner, repoName, number, body, cfg, printer)
 			return err

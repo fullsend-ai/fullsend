@@ -101,9 +101,12 @@ not reported as a workflow Failure.
 
 Every run adds a new comment with a hidden HTML marker at the end of
 the thread: nothing is edited in place and there are no collapsed
-"Previous run" sections — the thread itself is the history. Stale
-formal reviews by the same user are minimized before submitting a
-new one.
+"Previous run" sections — the thread itself is the history. Once the
+new review comment is posted, the same user's earlier review comments
+are minimized as outdated, and stale formal reviews by the same user
+are minimized before submitting a new one. Stale-head and failure
+notices never minimize a review. Forges without comment minimization
+(GitLab) leave earlier comments visible.
 
 The --result flag accepts a file path containing a JSON review result
 (with action, body, and optionally head_sha fields), or reads from
@@ -315,8 +318,10 @@ func (e *staleHeadError) ExitCode() int { return StaleHeadExitCode }
 func postStaleHeadNotice(ctx context.Context, client forge.Client, owner, repo string, pr int, reviewedSHA, currentSHA string, cfg sticky.Config, printer *ui.Printer) error {
 	// The notice carries its own marker, not the review marker, so the
 	// prior-review fetchers keep selecting the last real review instead
-	// of this notice (see reviewNoticeMarker).
+	// of this notice (see reviewNoticeMarker). A notice replaces no
+	// review, so it folds nothing (#9957).
 	cfg.Marker = reviewNoticeMarker
+	cfg.MinimizeSuperseded = false
 
 	body := fmt.Sprintf(`## Review
 
@@ -336,8 +341,11 @@ func postFailureNotice(ctx context.Context, client forge.Client, owner, repo str
 
 	// The notice carries its own marker, not the review marker, so the
 	// prior-review fetchers keep selecting the last real review instead
-	// of this notice (see reviewNoticeMarker).
+	// of this notice (see reviewNoticeMarker). A notice replaces no
+	// review, so it folds nothing: a blocking review stays visible until
+	// a later review replaces it (#9957).
 	cfg.Marker = reviewNoticeMarker
+	cfg.MinimizeSuperseded = false
 
 	reason := parsed.Reason
 	if reason == "" {
@@ -371,6 +379,12 @@ This PR was NOT reviewed. Do not count this as an approval.`, reason)
 func postReviewContent(ctx context.Context, client forge.Client, owner, repo string, pr int, parsed ReviewResult, cfg sticky.Config, dryRun bool, printer *ui.Printer) error {
 	cfg.TrustedLeadingLine = reviewProjectionMarkerRe
 	cfg.MaxTrustedLeadingLines = 1
+	// A new review replaces the earlier ones, request-changes included, so
+	// fold the bot's earlier review comments as outdated (#9957). Only
+	// this path sets it: the stale-head and failure notices carry their
+	// own marker and never fold a review, so a blocking review stays
+	// visible until a later review replaces it.
+	cfg.MinimizeSuperseded = true
 	var diffHash string
 	var diffListing *pullRequestFileDiffListing
 	if !dryRun && parsed.HeadSHA != "" && strings.EqualFold(parsed.Action, "approve") {
