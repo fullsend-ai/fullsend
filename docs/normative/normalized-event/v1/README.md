@@ -542,13 +542,20 @@ two forms:
   `state.change_proposal` (including `head_sha` where the poller discovered
   it). `run-agent-job.sh` passes it to `fullsend run --event-file`, so
   overlays and root-span telemetry see the same fields as on GitHub — with
-  two bounds: `state.labels` is truncated to a 1024-byte JSON prefix
-  (entries past the bound are dropped, except fullsend's own control
-  labels, `fullsend-fix` and `fullsend-no-fix`, which the bound keeps
-  so the fix kill switch survives it), and each other attacker-shaped
+  two bounds: `state.labels` stays unchanged when its JSON fits 1024 bytes.
+  On overflow, the bound reserves one copy of each exact control label
+  (`fullsend-no-fix`, `fs:fix:no-fix`, `fullsend-fix`, `fs:fix:opt-in`,
+  `skip-triage`, `fs:triage:skip`) and the smallest valid budget across
+  `fullsend-fix-budget/N` and `fs:fix:budget/N`. Valid budgets are positive
+  one-to-nine-digit ASCII integers without leading zeroes. These controls
+  use at most 129 JSON bytes. Other valid budgets fill remaining space,
+  followed by the longest fitting prefix of ordinary labels; retained
+  labels keep their input order and never exceed 1024 bytes. No label
+  is renamed or case-folded, and arbitrary `fs:*` labels get no reservation.
+  Each other attacker-shaped
   single string the event carries (branch refs, the head_repo/base_repo
   paths, logins,
-  the label name) to a 258-byte JSON prefix — a same-project MR carries
+  the label name) is truncated to a 258-byte JSON prefix — a same-project MR carries
   the project's own path in head_repo/base_repo, and it stays cut there
   even though `repo` travels whole — both like the
   comment-body bound below, so a trigger or overlay keyed on a value past

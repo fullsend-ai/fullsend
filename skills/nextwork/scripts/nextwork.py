@@ -37,6 +37,29 @@ REF_URL_RE = re.compile(
 REF_REPO_HASH_RE = re.compile(r"^([^/#\s]+/[^/#\s]+)#(\d+)$")
 REF_BARE_RE = re.compile(r"^#?(\d+)$")
 
+# Read canonical labels through the existing classifications without changing
+# the original names shown in output or sent to mutation commands.
+LABEL_ALIASES = {
+    "fs:triage:needs-info": "needs-info",
+    "fs:triage:ready": "ready-for-triage",
+    "fs:triage:triaged": "triaged",
+    "fs:triage:duplicate": "duplicate",
+    "fs:triage:question": "question",
+    "fs:code:ready": "ready-to-code",
+    "fs:review:ready": "ready-for-review",
+    "fs:review:ready-for-merge": "ready-for-merge",
+    "fs:review:manual-review": "requires-manual-review",
+    "fs:fix:no-fix": "fullsend-no-fix",
+    "fs:fix:needs-human": "needs-human",
+}
+
+
+def classification_labels(item: dict[str, Any]) -> set[str]:
+    """Recognize both spellings, without rewriting the entity's actual labels."""
+    labels = set(item.get("labels") or [])
+    return labels | {LABEL_ALIASES[label] for label in labels if label in LABEL_ALIASES}
+
+
 # Control labels that indicate an issue is already on a known automation path.
 # Note: "blocked" is intentionally omitted — the label alone does not change
 # readiness; only open structured blockedBy links yield blocked_by.
@@ -504,7 +527,7 @@ def launch_signal_at(
     if cmd_at:
         return cmd_at
     label = spec["label"]
-    if label and label in item.get("labels", []):
+    if label and label in classification_labels(item):
         return item.get("updated_at")
     if extra_label:
         return item.get("updated_at")
@@ -701,7 +724,7 @@ def classify_issue(
     triage_stale_hours: float = TRIAGE_STALE_HOURS,
 ) -> Classification | None:
     """Classify a normalized open issue. Returns None if it should be dropped entirely."""
-    labels = set(item["labels"])
+    labels = classification_labels(item)
     assignees = item["assignees"]
     comments = item.get("comments") or []
 
@@ -908,7 +931,7 @@ def _classify_fix_from_threads(
     now: datetime,
 ) -> Classification:
     """All unresolved threads are from the review bot → fix launch wait / trigger."""
-    if "fullsend-no-fix" in item.get("labels", []):
+    if "fullsend-no-fix" in classification_labels(item):
         return Classification(
             status="needs_review_decision",
             reason="Unresolved review-bot threads but fullsend-no-fix is set",
@@ -939,7 +962,7 @@ def classify_pr(
     item: dict[str, Any], user: str, stale_hours: float, now: datetime
 ) -> Classification | None:
     """Classify a normalized open pull request. Returns None if it should be dropped."""
-    labels = set(item["labels"])
+    labels = classification_labels(item)
     assignees = item["assignees"]
     comments = item.get("comments") or []
 
@@ -1156,12 +1179,10 @@ def annotate_orphaned_blocked_label(
         return classification
     labels = item.get("labels") or []
     blockers = item.get("blockers") or []
-    already = REMOVE_BLOCKED_LABEL in classification.suggested_actions
-    if "blocked" in labels and not blockers and not already:
-        classification.suggested_actions = [
-            *classification.suggested_actions,
-            REMOVE_BLOCKED_LABEL,
-        ]
+    for label in ("blocked", "fs:triage:blocked"):
+        action = f"remove-label:{label}"
+        if label in labels and not blockers and action not in classification.suggested_actions:
+            classification.suggested_actions = [*classification.suggested_actions, action]
     return classification
 
 
@@ -2070,7 +2091,10 @@ def apply_trivial_actions(
 
         # Orphaned blocked label — trivial side-action for any primary status,
         # but only on issues the current user owns (or that are unassigned).
-        if REMOVE_BLOCKED_LABEL in suggested:
+        for label in ("blocked", "fs:triage:blocked"):
+            action = f"remove-label:{label}"
+            if action not in suggested:
+                continue
             assignees = item.get("assignees") or []
             if not assignees or user in assignees:
                 if (
@@ -2082,7 +2106,7 @@ def apply_trivial_actions(
                             "--repo",
                             item["repo"],
                             "--remove-label",
-                            "blocked",
+                            label,
                         ],
                         quiet=quiet,
                     )
@@ -2092,11 +2116,11 @@ def apply_trivial_actions(
                         {
                             **base,
                             "action": "error",
-                            "detail": f"failed {REMOVE_BLOCKED_LABEL}",
+                            "detail": f"failed {action}",
                         }
                     )
                 else:
-                    applied.append({**base, "action": REMOVE_BLOCKED_LABEL})
+                    applied.append({**base, "action": action})
     return applied
 
 

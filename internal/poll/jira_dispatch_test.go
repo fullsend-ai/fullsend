@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
@@ -64,6 +65,41 @@ func decodeJiraPayload(t *testing.T, encoded string) (string, *normevent.Event) 
 		t.Fatalf("parse normalized event: %v", err)
 	}
 	return payload.Type, ev
+}
+
+func TestEncodeJiraEventPayload_ControlAliasesSurviveOverflow(t *testing.T) {
+	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
+		t.Run(stop, func(t *testing.T) {
+			event := jiraTestEvent("group/sub/project")
+			labels := make([]string, 2000)
+			for i := range labels {
+				labels[i] = "fs:custom:padding/" + strings.Repeat("<", 30)
+			}
+			controls := []string{stop, "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fullsend-fix-budget/2"}
+			labels = append(labels, "fs:fix:budget/9", "fs:fix:budget/01")
+			labels = append(labels, controls...)
+			event.State.Labels = labels
+			encoded, err := encodeJiraEventPayload("jira_comment", event)
+			if err != nil {
+				t.Fatalf("encodeJiraEventPayload: %v", err)
+			}
+			if len(encoded) > maxEventPayloadChunks*dispatchPayloadChunkSize {
+				t.Fatalf("payload exceeds the transport budget: %d", len(encoded))
+			}
+			_, got := decodeJiraPayload(t, encoded)
+			for _, label := range controls {
+				if !slices.Contains(got.State.Labels, label) {
+					t.Errorf("required control %q lost", label)
+				}
+			}
+			if !slices.Equal(got.State.Labels, dispatch.BoundTransportLabels(labels)) {
+				t.Error("transported labels differ from the pre-routing bound")
+			}
+			if !slices.Equal(event.State.Labels, labels) || got.Transition.Comment.Body != event.Transition.Comment.Body {
+				t.Error("input labels or transported command were changed")
+			}
+		})
+	}
 }
 
 func TestDispatchJiraEvent_NestedProjectThroughAPIRoute(t *testing.T) {

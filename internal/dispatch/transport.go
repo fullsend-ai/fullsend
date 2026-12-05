@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"slices"
+	"strings"
 )
 
 // ErrTransportBudget marks a dispatch refused because its payload cannot
@@ -42,46 +42,88 @@ var ErrTransportBudget = errors.New("dispatch transport budget exceeded")
 const TransportLabelsLimit = 1024
 
 // BoundTransportLabels returns labels unchanged when their JSON
-// serialization fits TransportLabelsLimit, and otherwise the longest
-// prefix that does — plus every control label the prefix dropped
-// (IsControlLabel): the router's no-fix gate and the shipped agent
-// triggers evaluate the bounded list, so a stop label pushed past the
-// byte cap by padding labels would fail that gate open, and a kill
-// switch must survive its own transport bound. The kept control labels
-// (~32 JSON bytes for both) ride inside the worst-case budget margin
-// (TestBoundTransportLabels_KeepsControlLabels pins both the keep and
-// the budget fit), and keeping one can only suppress or enable what the
-// gates already decided — anyone who can label the work item can add or
-// remove the label itself.
+// serialization fits TransportLabelsLimit. On overflow it first reserves
+// one copy of each exact control label (IsControlLabel) and the smallest
+// valid fix budget across both spellings. These finite controls together
+// use at most 129 JSON bytes, so padding can never displace a stop label
+// or increase the effective bot budget. Other valid budgets fill remaining
+// space before the longest fitting prefix of ordinary labels. Retained
+// labels stay in input order. Labels are neither
+// renamed nor case-folded, and the result stays within the same byte cap.
 func BoundTransportLabels(labels []string) []string {
 	if labels == nil {
 		return nil
 	}
-	size := 2 // the brackets
-	kept := 0
+	size := 1 // brackets minus the last comma; an empty array also fits
+	costs := make([]int, len(labels))
+	minBudget := 0
+	minBudgetLabel := ""
 	for i, label := range labels {
 		// json.Marshal of a string cannot fail; it quotes and escapes.
 		enc, _ := json.Marshal(label)
-		if kept > 0 {
-			size++ // the comma
+		costs[i] = len(enc) + 1 // quoted string and comma
+		size += costs[i]
+		if budget := fixBudgetLabelValue(label); budget > 0 && (minBudget == 0 || budget < minBudget) {
+			minBudget, minBudgetLabel = budget, label
 		}
-		if size+len(enc) > TransportLabelsLimit {
+	}
+	if size <= TransportLabelsLimit {
+		return labels
+	}
+
+	selected := make([]bool, len(labels))
+	reserved := make(map[string]bool)
+	size = 1
+	for i, label := range labels {
+		if (IsControlLabel(label) || (minBudget > 0 && label == minBudgetLabel)) && !reserved[label] {
+			selected[i], reserved[label] = true, true
+			size += costs[i]
+		}
+	}
+	for i, label := range labels {
+		if !reserved[label] && fixBudgetLabelValue(label) > 0 && size+costs[i] <= TransportLabelsLimit {
+			selected[i] = true
+			size += costs[i]
+		}
+	}
+	for i, label := range labels {
+		if reserved[label] || fixBudgetLabelValue(label) > 0 {
+			continue
+		}
+		if size+costs[i] > TransportLabelsLimit {
 			break
 		}
-		size += len(enc)
-		kept = i + 1
+		selected[i] = true
+		size += costs[i]
 	}
-	bounded := labels[:kept]
-	var control []string
-	for _, label := range labels[kept:] {
-		if IsControlLabel(label) && !slices.Contains(bounded, label) && !slices.Contains(control, label) {
-			control = append(control, label)
+	bounded := make([]string, 0)
+	for i, label := range labels {
+		if selected[i] {
+			bounded = append(bounded, label)
 		}
 	}
-	if len(control) == 0 {
-		return bounded
+	return bounded
+}
+
+// fixBudgetLabelValue accepts only positive one-to-nine-digit ASCII
+// values without leading zeroes, matching the fix harness's parser.
+// Zero means the label is not a valid budget, so it gets no reservation.
+func fixBudgetLabelValue(label string) int {
+	value, ok := strings.CutPrefix(label, "fullsend-fix-budget/")
+	if !ok {
+		value, ok = strings.CutPrefix(label, "fs:fix:budget/")
 	}
-	return append(slices.Clone(bounded), control...)
+	if !ok || len(value) == 0 || len(value) > 9 || value[0] == '0' {
+		return 0
+	}
+	budget := 0
+	for i := range value {
+		if value[i] < '0' || value[i] > '9' {
+			return 0
+		}
+		budget = budget*10 + int(value[i]-'0')
+	}
+	return budget
 }
 
 // LogBoundTransportLabels bounds labels like BoundTransportLabels and

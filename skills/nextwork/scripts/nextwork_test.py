@@ -3240,5 +3240,61 @@ class TestResolveResultsInOutput(unittest.TestCase):
         self.assertIn("resolved", out)
 
 
+class TestCanonicalLabels(unittest.TestCase):
+    def test_issue_aliases_preserve_classification_and_input(self):
+        pairs = [
+            ("needs-info", "fs:triage:needs-info"),
+            ("ready-for-triage", "fs:triage:ready"),
+            ("triaged", "fs:triage:triaged"),
+            ("duplicate", "fs:triage:duplicate"),
+            ("question", "fs:triage:question"),
+            ("ready-to-code", "fs:code:ready"),
+        ]
+        for old, new in pairs:
+            for labels in ([new], [old, new], [new, old]):
+                with self.subTest(labels=labels):
+                    item = make_issue(labels=labels.copy())
+                    expected = classify_issue(make_issue(labels=[old]), "alice", 6, NOW)
+                    self.assertEqual(classify_issue(item, "alice", 6, NOW), expected)
+                    self.assertEqual(item["labels"], labels)
+
+    def test_review_and_fix_aliases_preserve_classification(self):
+        pairs = [
+            ("ready-for-review", "fs:review:ready"),
+            ("ready-for-merge", "fs:review:ready-for-merge"),
+            ("requires-manual-review", "fs:review:manual-review"),
+            ("needs-human", "fs:fix:needs-human"),
+        ]
+        for old, new in pairs:
+            for labels in ([new], [old, new]):
+                with self.subTest(labels=labels):
+                    expected = classify_pr(make_pr(labels=[old]), "alice", 6, NOW)
+                    self.assertEqual(
+                        classify_pr(make_pr(labels=labels), "alice", 6, NOW), expected
+                    )
+
+    def test_canonical_stop_preserves_manual_fix_suggestion(self):
+        threads = [{"author": "fullsend-ai-review[bot]", "body": "Please fix", "created_at": "2024-01-09T00:00:00Z"}]
+        old = make_pr(labels=["fullsend-no-fix"], unresolved_threads=threads)
+        new = make_pr(labels=["fs:fix:no-fix", "fullsend-fix"], unresolved_threads=threads)
+        self.assertEqual(classify_pr(new, "alice", 6, NOW), classify_pr(old, "alice", 6, NOW))
+        self.assertEqual(classify_pr(new, "alice", 6, NOW).status, "needs_review_decision")
+
+    def test_orphaned_canonical_blocked_removes_actual_name(self):
+        item = make_issue(labels=["fs:triage:blocked", "fs:triage:triaged"], assignees=["alice"])
+        result = classify_item(item, "alice", 6, NOW)
+        self.assertIn("remove-label:fs:triage:blocked", result.suggested_actions)
+        self.assertNotIn(REMOVE_BLOCKED_LABEL, result.suggested_actions)
+        item.update(status=result.status, eliminated=result.eliminated, suggested_actions=result.suggested_actions)
+        with patch("nextwork.run_gh_soft", return_value="") as run:
+            applied = apply_trivial_actions([item], "alice", quiet=True)
+        self.assertTrue(any(call.args[0][-2:] == ["--remove-label", "fs:triage:blocked"] for call in run.call_args_list))
+        self.assertTrue(any(row["action"] == "remove-label:fs:triage:blocked" for row in applied))
+
+    def test_repository_label_prefixes_are_not_implicitly_owned(self):
+        result = classify_issue(make_issue(labels=["fs:custom:needs-info"]), "alice", 6, NOW)
+        self.assertNotEqual(result.status, "needs_info_self")
+
+
 if __name__ == "__main__":
     unittest.main()

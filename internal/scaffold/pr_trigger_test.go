@@ -307,12 +307,15 @@ func TestDetermineStagePullRequest(t *testing.T) {
 		warning   bool
 	}{
 		{"same-repo label", pr("pull_request", "labeled", "ready-for-review", "acme/widgets"), "review", false},
+		{"same-repo canonical label", pr("pull_request", "labeled", "fs:review:ready", "acme/widgets"), "review", false},
 		{"same-repo closed", pr("pull_request", "closed", "", "acme/widgets"), "retro", false},
 		{"same-repo other label", pr("pull_request", "labeled", "documentation", "acme/widgets"), "", false},
 		{"fork label", pr("pull_request", "labeled", "ready-for-review", "someone/widgets"), "", false},
+		{"fork canonical label", pr("pull_request", "labeled", "fs:review:ready", "someone/widgets"), "", false},
 		{"fork closed", pr("pull_request", "closed", "", "someone/widgets"), "", false},
 		{"deleted head repo", pr("pull_request", "closed", "", ""), "", false},
 		{"pull_request_target label", pr("pull_request_target", "labeled", "ready-for-review", "acme/widgets"), "review", true},
+		{"pull_request_target canonical label", pr("pull_request_target", "labeled", "fs:review:ready", "acme/widgets"), "review", true},
 		{"pull_request_target fork closed", pr("pull_request_target", "closed", "", "someone/widgets"), "retro", true},
 		{"same-repo bot opened", botOpened, "review", false},
 		{"dependabot opened", dependabot("pull_request", "opened"), "", false},

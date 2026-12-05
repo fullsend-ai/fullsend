@@ -48,7 +48,7 @@ gh run view <run-id> --log-failed 2>&1 | grep -iE "(FAIL|--- FAIL|Error|panic|ti
 Read the matched lines and provide a brief explanation of why the run failed. Common failure categories:
 
 - **Flaky test** — timing-dependent or non-deterministic failure
-- **Mint / auth** — OIDC or mint token exchange failure, FOREIGN allowlist misconfiguration, or triage dispatch not firing (check `ready-for-triage` label path)
+- **Mint / auth** — OIDC or mint token exchange failure, FOREIGN allowlist misconfiguration, or triage dispatch not firing (check both `ready-for-triage` and `fs:triage:ready` label paths)
 - **Infrastructure** — GCP auth, runner issues, pool org lock contention
 - **Rate limits** — GitHub API exhaustion during harness waits; run the
   [rate-limit evidence scan](#rate-limit-evidence-scan) for per-run evidence
