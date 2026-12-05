@@ -788,17 +788,76 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 			for _, marker := range markers {
 				t.Run(marker, func(t *testing.T) {
 					section := extractStepSection(t, body, marker)
-					payloadExpr := "fromJSON(needs.route.outputs.event_payload)"
-					if marker == "Run harness agent" {
-						payloadExpr = "matrix.event_payload"
-					} else if wf == ".github/workflows/reusable-prioritize.yml" {
-						payloadExpr = "fromJSON(inputs.event_payload)"
+					// The retro stage always receives the credential set:
+					// it may file proposals in Jira from a forge event
+					// (#9860). The harness matrix path forwards it for a
+					// retro role or a Jira-originated run. Every other
+					// stage forwards it only for Jira-originated runs.
+					var expr func(name string) string
+					switch marker {
+					case "Run retro agent":
+						expr = func(name string) string { return "secrets." + name }
+					case "Run harness agent":
+						expr = func(name string) string {
+							return "(matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets." + name + " || ''"
+						}
+					default:
+						payloadExpr := "fromJSON(needs.route.outputs.event_payload)"
+						if wf == ".github/workflows/reusable-prioritize.yml" {
+							payloadExpr = "fromJSON(inputs.event_payload)"
+						}
+						expr = func(name string) string {
+							return payloadExpr + "._normalized_event.source.system == 'jira' && secrets." + name + " || ''"
+						}
 					}
-					assert.Contains(t, section, "jira-token: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+token+" || '' }}", "%s must pass the Jira token only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-email: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+email+" || '' }}", "%s must pass the optional Jira email only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-client-id: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}", "%s must pass the OAuth client ID only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-client-secret: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}", "%s must pass the OAuth client secret only for Jira-originated runs", marker)
+					assert.Contains(t, section, "jira-token: ${{ "+expr(token)+" }}", "%s must pass the Jira token for the runs it serves", marker)
+					assert.Contains(t, section, "jira-email: ${{ "+expr(email)+" }}", "%s must pass the optional Jira email for the runs it serves", marker)
+					assert.Contains(t, section, "jira-client-id: ${{ "+expr("FULLSEND_JIRA_CLIENT_ID")+" }}", "%s must pass the OAuth client ID for the runs it serves", marker)
+					assert.Contains(t, section, "jira-client-secret: ${{ "+expr("FULLSEND_JIRA_CLIENT_SECRET")+" }}", "%s must pass the OAuth client secret for the runs it serves", marker)
+					if marker == "Run retro agent" {
+						// The site URL is exported through GITHUB_ENV only
+						// when configured. An empty step env entry would
+						// satisfy ${JIRA_BASE_URL} and let Jira-filing
+						// scripts run with no site URL (#9860 review).
+						assert.NotContains(t, section, "JIRA_BASE_URL:",
+							"the retro step must not export an empty Jira site URL")
+						resolve := extractStepSection(t, body, "Resolve Jira site URL")
+						assert.Contains(t, resolve, "JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}")
+						assert.Contains(t, resolve, `if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'*`,
+							"a newline in the site URL must be rejected")
+						assert.Contains(t, resolve, `trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"`,
+							"the site URL must be trimmed before the emptiness check")
+						assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
+							"an absent or whitespace-only site URL must not reach the helper env")
+						assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
+						assert.Contains(t, resolve, "::notice::",
+							"the skip path must announce an unset site URL")
+						// GITHUB_ENV reaches only later steps in the same
+						// job, so the resolve step must precede the retro
+						// step for the export to take effect.
+						assert.Less(t, strings.Index(body, "- name: Resolve Jira site URL"),
+							strings.Index(body, "- name: Run retro agent"),
+							"the site URL must be resolved before the retro step runs")
+					}
 				})
+			}
+			if wf == ".github/workflows/reusable-dispatch.yml" {
+				// The matrix path can carry a retro role on a forge event,
+				// so it gets the same conditional site URL export instead
+				// of a set-but-empty entry (#9860 review).
+				section := extractStepSection(t, body, "Run harness agent")
+				assert.NotContains(t, section, "JIRA_BASE_URL:",
+					"the matrix agent step must not export an empty Jira site URL")
+				resolve := extractStepSection(t, body, "Resolve matrix Jira site URL")
+				assert.Contains(t, resolve, "JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}")
+				assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
+					"an absent or whitespace-only site URL must not reach the helper env")
+				assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
+				assert.Contains(t, resolve, "::notice::",
+					"the matrix skip path must announce an unset site URL")
+				assert.Less(t, strings.Index(body, "- name: Resolve matrix Jira site URL"),
+					strings.Index(body, "- name: Run harness agent"),
+					"the matrix site URL must be resolved before the agent step runs")
 			}
 		})
 	}
@@ -982,8 +1041,8 @@ func TestJiraSecretsActionWiring(t *testing.T) {
 		"jira-client-id":     "FULLSEND_JIRA_CLIENT_ID",
 		"jira-client-secret": "FULLSEND_JIRA_CLIENT_SECRET",
 	} {
-		assert.Contains(t, with, fmt.Sprintf("          %s: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.%s || '' }}", input, secretName),
-			"Run harness agent must pass %s as the %s action input only for Jira events", secretName, input)
+		assert.Contains(t, with, fmt.Sprintf("          %s: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.%s || '' }}", input, secretName),
+			"Run harness agent must pass %s as the %s action input for retro and Jira events", secretName, input)
 	}
 
 	shim := string(loadScaffoldFile("templates/shim-per-repo.yaml")(t))

@@ -745,17 +745,17 @@ func TestHarnessEnvLookup_OptionalJiraEmail(t *testing.T) {
 func TestDropEmptyOptionalRunnerEnv(t *testing.T) {
 	for _, empty := range []string{"", "  \n"} {
 		env := map[string]string{"FULLSEND_JIRA_EMAIL": empty, "FULLSEND_JIRA_TOKEN": "tok", "OTHER": ""}
-		dropEmptyOptionalRunnerEnv(env)
+		dropEmptyOptionalRunnerEnv(env, "jira", false)
 		assert.NotContains(t, env, "FULLSEND_JIRA_EMAIL")
 		assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": "tok", "OTHER": ""}, env)
 	}
 
 	env := map[string]string{"FULLSEND_JIRA_EMAIL": "bot@example.com"}
-	dropEmptyOptionalRunnerEnv(env)
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Equal(t, "bot@example.com", env["FULLSEND_JIRA_EMAIL"])
 
 	env = map[string]string{}
-	dropEmptyOptionalRunnerEnv(env)
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Empty(t, env)
 }
 
@@ -803,6 +803,142 @@ func TestHarnessEnvLookup_OAuthClientCredentials(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestHarnessEnvLookup_ForgeRunJiraTokenOptional verifies that a Jira
+// overlay declared on a forge-originated run may reference an absent
+// FULLSEND_JIRA_TOKEN without aborting the run, while a Jira-originated run
+// or a harness that explicitly opts in with FULLSEND_TRACKER=jira keeps
+// requiring the credential (#9860).
+func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+	mapping := map[string]string{
+		"JIRA_TOKEN":      "${FULLSEND_JIRA_TOKEN}",
+		"JIRA_USER_EMAIL": "${FULLSEND_JIRA_EMAIL}",
+	}
+	h := &harness.Harness{Env: &harness.EnvConfig{Runner: mapping}}
+
+	for _, source := range []string{"github", "gitlab", "forgejo", ""} {
+		t.Run("forge/"+source, func(t *testing.T) {
+			lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, source, false) }
+			v, ok := lookup("FULLSEND_JIRA_TOKEN")
+			assert.True(t, ok, "an unset FULLSEND_JIRA_TOKEN must resolve on a forge-originated run")
+			assert.Empty(t, v)
+			require.NoError(t, h.ValidateRunnerEnvWith(lookup),
+				"a forge-originated run must not abort on an absent Jira credential")
+		})
+	}
+
+	// An explicit FULLSEND_TRACKER=jira opt-in asks the agent to
+	// authenticate, so the credential is required again even on a forge
+	// event. Without it the pre-script would abort after the run started,
+	// losing the forge summary too (#9860 review).
+	filing := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"JIRA_TOKEN":       "${FULLSEND_JIRA_TOKEN}",
+		"JIRA_USER_EMAIL":  "${FULLSEND_JIRA_EMAIL}",
+		"FULLSEND_TRACKER": "jira",
+	}}}
+	require.True(t, harnessRequestsJiraFiling(filing, nil))
+	require.False(t, harnessRequestsJiraFiling(h, nil))
+
+	// The tracker value is expanded like env.runner, so an indirection
+	// through another variable still selects the strict credential path
+	// instead of letting the pre-script fail after the run started.
+	t.Setenv("RETRO_TRACKER", "jira")
+	indirect := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"FULLSEND_TRACKER": "${RETRO_TRACKER}",
+	}}}
+	expand := func(key string) string { return os.Getenv(key) }
+	require.True(t, harnessRequestsJiraFiling(indirect, expand))
+	require.False(t, harnessRequestsJiraFiling(indirect, nil),
+		"the raw, unexpanded value alone is not the opt-in")
+
+	// env.runner also expands with the runner-secret bundle, so a tracker
+	// selector that resolves through the bundle must count as the opt-in.
+	// The bundle-only name has no process-environment value here, so only
+	// the secret-aware expander can see it (#9860 review).
+	bundleIndirect := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"FULLSEND_TRACKER": "${BUNDLE_TRACKER}",
+	}}}
+	secretExpander := withRunnerSecretExpander(
+		map[string]string{"BUNDLE_TRACKER": "jira"},
+		func(string) string { return "" },
+	)
+	require.True(t, harnessRequestsJiraFiling(bundleIndirect, secretExpander),
+		"a tracker selector from the runner-secret bundle must count as the opt-in")
+	require.False(t, harnessRequestsJiraFiling(bundleIndirect, func(string) string { return "" }),
+		"the bundle-only selector is not visible without the runner-secret expander")
+
+	// The deprecated top-level runner_env field also feeds the effective
+	// runner environment, so it opts in too.
+	legacy := &harness.Harness{RunnerEnv: map[string]string{"FULLSEND_TRACKER": "jira"}}
+	require.True(t, harnessRequestsJiraFiling(legacy, nil),
+		"the deprecated runner_env field also opts in")
+
+	// An explicit empty env.runner value overrides the legacy runner_env
+	// field in the effective-env merge, so it must not fall back to it.
+	overridden := &harness.Harness{
+		Env:       &harness.EnvConfig{Runner: map[string]string{"FULLSEND_TRACKER": ""}},
+		RunnerEnv: map[string]string{"FULLSEND_TRACKER": "jira"},
+	}
+	require.False(t, harnessRequestsJiraFiling(overridden, nil),
+		"an explicit empty env.runner value must not fall back to runner_env")
+	filingLookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "github", true) }
+	_, ok := filingLookup("FULLSEND_JIRA_TOKEN")
+	assert.False(t, ok, "FULLSEND_TRACKER=jira requires the token on a forge-originated run")
+	err := filing.ValidateRunnerEnvWith(filingLookup)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+	assert.NotContains(t, err.Error(), "FULLSEND_JIRA_EMAIL")
+
+	lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "jira", false) }
+	_, ok = lookup("FULLSEND_JIRA_TOKEN")
+	assert.False(t, ok, "a Jira-originated run still requires the token")
+	err = h.ValidateRunnerEnvWith(lookup)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+	assert.NotContains(t, err.Error(), "FULLSEND_JIRA_EMAIL")
+
+	t.Setenv("FULLSEND_JIRA_TOKEN", "scoped-token")
+	v, ok := lookup("FULLSEND_JIRA_TOKEN")
+	assert.True(t, ok)
+	assert.Equal(t, "scoped-token", v)
+	require.NoError(t, h.ValidateRunnerEnvWith(lookup))
+}
+
+// TestDropEmptyOptionalRunnerEnvForgeRun verifies that an empty
+// FULLSEND_JIRA_TOKEN is omitted from the effective runner env on a
+// forge-originated run that does not opt in to Jira filing, so a script sees
+// it absent instead of empty, while a Jira-originated run or an explicit
+// FULLSEND_TRACKER=jira opt-in keeps it (#9860).
+func TestDropEmptyOptionalRunnerEnvForgeRun(t *testing.T) {
+	// Neutralize ambient OAuth client credentials: when set, they make the
+	// token optional on every run and would mask the source/opt-in behavior
+	// this test pins.
+	for _, key := range []string{"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+
+	env := map[string]string{"FULLSEND_JIRA_TOKEN": "", "OTHER": ""}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.Equal(t, map[string]string{"OTHER": ""}, env)
+
+	env = map[string]string{"FULLSEND_JIRA_TOKEN": "  \n"}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.NotContains(t, env, "FULLSEND_JIRA_TOKEN",
+		"a whitespace-only token is dropped on a non-filing forge run")
+
+	env = map[string]string{"FULLSEND_JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "github", true)
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "a Jira-filing opt-in keeps the token")
+
+	env = map[string]string{"FULLSEND_JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env)
+}
+
 // TestDropEmptyOptionalRunnerEnv_OAuth verifies that empty OAuth client
 // credentials are omitted, and an empty FULLSEND_JIRA_TOKEN is omitted on a
 // deployment that uses the client credentials (#9176).
@@ -810,13 +946,65 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "")
 	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "")
 	env := map[string]string{"FULLSEND_JIRA_CLIENT_ID": "", "FULLSEND_JIRA_CLIENT_SECRET": " ", "FULLSEND_JIRA_TOKEN": ""}
-	dropEmptyOptionalRunnerEnv(env)
-	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "the token is not optional without client credentials")
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "the token is not optional on a Jira-originated run without client credentials")
 
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "client-id")
 	env = map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id", "FULLSEND_JIRA_TOKEN": ""}
-	dropEmptyOptionalRunnerEnv(env)
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Equal(t, map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id"}, env)
+}
+
+// TestRunAgent_ForgeJiraTokenOptionality drives the runAgent wiring, not
+// just the helpers: a forge-originated run with an overlay that references
+// an absent FULLSEND_JIRA_TOKEN reaches its pre-script, while a harness that
+// opts in to Jira filing or a Jira-originated run fails validation before
+// the pre-script (#9860).
+func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
+	usePreScriptStub(t)
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+
+	overlay := "env:\n  runner:\n    JIRA_TOKEN: \"${FULLSEND_JIRA_TOKEN}\"\n"
+	run := func(t *testing.T, dir, source string) error {
+		t.Helper()
+		return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "",
+			"", "", resolveFlags{maxDepth: 10, maxResources: 50},
+			statusOpts{trackerSource: source}, ui.New(io.Discard), false, runOverrideFlags{})
+	}
+
+	t.Run("forge run reaches the pre-script", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, overlay, "touch "+marker+"\n")
+		require.NoError(t, run(t, dir, "github"))
+		assert.FileExists(t, marker, "an absent Jira token must not abort a forge-originated run")
+	})
+
+	t.Run("filing opt-in fails before the pre-script", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, overlay+"    FULLSEND_TRACKER: jira\n", "touch "+marker+"\n")
+		err := run(t, dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+		assert.NoFileExists(t, marker, "validation must refuse before the pre-script runs")
+	})
+}
+
+// TestJiraFilingHelpers pins the helper branches the runAgent wiring relies
+// on: the nil-harness and nil-Env returns and the case/whitespace
+// normalization of the run source (#9860 review).
+func TestJiraFilingHelpers(t *testing.T) {
+	assert.False(t, harnessRequestsJiraFiling(nil, nil))
+	assert.False(t, harnessRequestsJiraFiling(&harness.Harness{}, nil))
+	assert.False(t, harnessRequestsJiraFiling(&harness.Harness{Env: &harness.EnvConfig{}}, nil))
+
+	assert.True(t, isJiraRunSource("jira"))
+	assert.True(t, isJiraRunSource(" JIRA "))
+	assert.True(t, isJiraRunSource("\tJira\n"))
+	assert.False(t, isJiraRunSource("github"))
+	assert.False(t, isJiraRunSource(""))
 }
 
 func TestAgentSpanStartAttrs(t *testing.T) {

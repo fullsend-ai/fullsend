@@ -243,7 +243,11 @@ when the variable is unset, and an `env.runner` entry for it that resolves empty
 the script sees no variable rather than an empty one. `FULLSEND_JIRA_CLIENT_ID` and
 `FULLSEND_JIRA_CLIENT_SECRET` (a service account's OAuth 2.0 credential) are optional the same
 way, and `FULLSEND_JIRA_TOKEN` is optional too while the client credentials are set. A harness can
-therefore declare both credential types. Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
+therefore declare both credential types. On a GitHub- or GitLab-originated run, `FULLSEND_JIRA_TOKEN`
+is optional even without client credentials unless the harness sets `FULLSEND_TRACKER: jira` under
+`env.runner`, which opts in to filing results in Jira and makes the token required. Without that
+opt-in an absent reference resolves empty and the entry is dropped instead of aborting the run; a
+Jira-originated run still requires the token (#9860). Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
 overriding any `env.runner` value, so bytecode never breaks the hash-verified fetch cache.
 
 Outside `env.runner`, the Jira repository secrets expand as follows:
