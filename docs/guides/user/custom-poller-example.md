@@ -32,6 +32,13 @@ permissions:
 jobs:
   poll:
     runs-on: ubuntu-24.04
+    # The jira-poll driver keeps no per-issue lock: two overlapping cycles
+    # for one repository dispatch the same requests twice. This group queues
+    # the runs of this workflow; do not poll the same repository from a
+    # second workflow.
+    concurrency:
+      group: ${{ github.workflow }}-poll
+      cancel-in-progress: false
     outputs:
       matrix: ${{ steps.dispatch.outputs.matrix }}
     steps:
@@ -49,6 +56,7 @@ jobs:
       - name: Poll Jira and build dispatch matrix
         id: dispatch
         env:
+          GH_TOKEN: ${{ github.token }}
           FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}
           FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}
           FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}

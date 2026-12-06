@@ -140,7 +140,7 @@ func hookEnvSeen(t *testing.T, statements string) map[string]string {
 	}
 	require.NoError(t, os.WriteFile(envFile, []byte(body.String()), 0o600))
 
-	script := EnvDataLoad(envFile)
+	script := EnvDataLoad(envFile, true)
 	if statements != "" {
 		script += " && " + statements
 	}

@@ -28,9 +28,9 @@ var knownTrackers = []string{trackerGitHub, trackerGitLab, trackerJira}
 
 // Usage strings shared by the issues subcommands.
 const (
-	projectFlagUsage     = "project identifier: owner/repo (GitHub/GitLab, required) or project key (Jira, default: tracker.jira.project)"
+	projectFlagUsage     = "project identifier: owner/repo (GitHub/GitLab, required) or project key (Jira, default: tracker.jira.project, or the one project of the Jira sources on connections.jira)"
 	tokenFlagUsage       = "API token for GitHub/GitLab (default: env var per tracker; not accepted for Jira, which reads $FULLSEND_JIRA_TOKEN or $FULLSEND_JIRA_CLIENT_ID/$FULLSEND_JIRA_CLIENT_SECRET)"
-	fullsendDirFlagUsage = "path to .fullsend config directory (sources a default --tracker and, for Jira, the tracker.jira connection settings from its config.yaml)"
+	fullsendDirFlagUsage = "path to .fullsend config directory (sources a default --tracker and, for Jira, the connections.jira or tracker.jira connection settings from its config.yaml)"
 )
 
 func newIssuesCmd() *cobra.Command {
@@ -45,12 +45,14 @@ Use --tracker to select the tracker backend. For GitHub and GitLab,
 (e.g. "PROJ") and the issue is addressed as PROJ-<number>.
 
 --tracker is required unless a default is supplied via config: set
-"tracker: {jira: {...}}" (or github/gitlab) in config.yaml and pass --fullsend-dir
-pointing at the directory containing it.
+"tracker: {jira: {...}}" (or github/gitlab), or declare exactly one of
+connections.github, connections.gitlab, or connections.jira, in config.yaml
+and pass --fullsend-dir pointing at the directory containing it.
 
-Jira connection settings come only from tracker.jira in that config.yaml
-(base_url, optional api_url, and project, which is the default
---project). Credentials come from the FULLSEND_JIRA_TOKEN environment
+Jira connection settings come only from connections.jira (or the legacy
+tracker.jira) in that config.yaml: base_url and optional api_url. The
+default --project is tracker.jira.project, or the one project of the Jira
+entity sources on connections.jira. Credentials come from the FULLSEND_JIRA_TOKEN environment
 variable and, for a bot user, FULLSEND_JIRA_EMAIL, or from a service
 account's OAuth 2.0 client credentials in FULLSEND_JIRA_CLIENT_ID and
 FULLSEND_JIRA_CLIENT_SECRET.`,
@@ -331,18 +333,16 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 
 	project := cfg.project
 	if trackerName == trackerJira {
-		// Jira issues are created in the repository's primary project
-		// (tracker.jira.project, the default) or a project listed in
-		// tracker.jira.allowed_targets.projects; anything else is refused
-		// before a client is built.
-		settings, err := loadJiraTrackingSettings(cfg.fullsendDir, cfg.testConfigReader)
+		// An omitted --project defaults to tracker.jira.project (or the one
+		// project of the Jira sources on connections.jira). Jira issues are
+		// created only in a project listed in the Jira connection's
+		// allowed_targets.projects; anything else is refused before a client
+		// is built.
+		project, err = resolveIssueProject(trackerName, project, cfg.fullsendDir, cfg.testConfigReader)
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(project) == "" {
-			project = settings.Project
-		}
-		if err := checkJiraTargetProject(settings, project); err != nil {
+		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
 		}
 	}
@@ -397,7 +397,6 @@ type issuesPostCommentConfig struct {
 	token        string
 	dryRun       bool
 	onlyIfExists bool
-	keepHistory  *bool // nil = resolve from config; non-nil = explicit flag
 	fullsendDir  string
 
 	// Test overrides — when non-nil, used instead of creating a real
@@ -409,10 +408,7 @@ type issuesPostCommentConfig struct {
 }
 
 func newIssuesPostCommentCmd() *cobra.Command {
-	var (
-		cfg         issuesPostCommentConfig
-		keepHistory bool
-	)
+	var cfg issuesPostCommentConfig
 
 	cmd := &cobra.Command{
 		Use:   "post-comment",
@@ -430,6 +426,16 @@ For --tracker jira, the marker is stored as an invisible comment
 entity property rather than embedded in the visible comment body,
 so marker character restrictions do not apply.
 
+On GitHub, once the new comment is posted, this identity's earlier
+comments with the same marker are minimized as outdated (collapsed,
+still expandable) for these agent result markers:
+  "<!-- fullsend:review-agent -->"
+  "<!-- fullsend:review-skip -->"
+  "<!-- fullsend:triage-agent -->"
+  "<!-- fullsend:prioritize-agent -->"
+  "<!-- fullsend:risk-assessment -->"
+GitLab and Jira cannot minimize comments; other markers never do.
+
 With --only-if-exists, the comment is posted only when an earlier
 comment with this marker exists (written by the identity this
 command posts as — the login on GitHub and GitLab, the account ID on
@@ -445,10 +451,6 @@ to tracker.jira.project.
 
 The --result flag accepts a file path or "-" for stdin.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if cmd.Flags().Changed("keep-history") {
-				cfg.keepHistory = &keepHistory
-				warnKeepHistoryDeprecated(cmd)
-			}
 			return runIssuesPostComment(cmd.Context(), &cfg)
 		},
 	}
@@ -461,7 +463,7 @@ The --result flag accepts a file path or "-" for stdin.`,
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().BoolVar(&cfg.dryRun, "dry-run", false, "print what would be posted without posting anything")
 	cmd.Flags().BoolVar(&cfg.onlyIfExists, "only-if-exists", false, "post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)")
-	cmd.Flags().BoolVar(&keepHistory, "keep-history", true, "deprecated: no effect (every result is posted as a new comment; sticky comments were removed)")
+	addLegacyHistoryFlag(cmd)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", "path to .fullsend config directory (sources defaults, including the tracker.jira connection settings, from its config.yaml when flags are omitted)")
 	_ = cmd.MarkFlagRequired("number")
 	_ = cmd.MarkFlagRequired("marker")
@@ -509,15 +511,10 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 
 	printer.Header("Post Comment")
 
-	keepHistory, err := resolveKeepHistory(cfg.keepHistory, cfg.fullsendDir, cfg.testConfigReader)
-	if err != nil {
-		printer.StepWarn(fmt.Sprintf("Warning: %v (keep_history is deprecated and unused; every result is posted as a new comment)", err))
-	}
-
 	stickyCfg := sticky.Config{
-		Marker:      cfg.marker,
-		DryRun:      cfg.dryRun,
-		KeepHistory: keepHistory,
+		Marker:             cfg.marker,
+		DryRun:             cfg.dryRun,
+		MinimizeSuperseded: supersedingResultMarkers[cfg.marker],
 	}
 
 	// Jira stores markers as comment entity properties instead
@@ -617,6 +614,10 @@ func postJiraStickyComment(ctx context.Context, jc *tracker.JiraClient, project 
 // anyone could plant with the same marker is ignored). When that login
 // cannot be resolved (after a short retry) it returns an error and posts
 // nothing.
+//
+// With cfg.MinimizeSuperseded, a tracker implementing
+// tracker.SupersededMinimizer folds the poster's earlier comments with
+// this marker once the new one is created. Nothing posted, nothing folded.
 func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project string, number int, body string, cfg sticky.Config, onlyIfExists bool, printer *ui.Printer) (string, error) {
 	if strings.TrimSpace(body) == "" {
 		return "", fmt.Errorf("comment body is empty")
@@ -661,6 +662,10 @@ func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project st
 		return "", fmt.Errorf("creating comment: %w", err)
 	}
 	printer.StepDone("Comment created")
+	// Only trackers that can fold comments do; the rest leave them visible.
+	if m, ok := tc.(tracker.SupersededMinimizer); ok && cfg.MinimizeSuperseded {
+		m.MinimizeSuperseded(ctx, project, number, cfg.Marker, created, printer)
+	}
 	return created.HTMLURL, nil
 }
 
@@ -825,7 +830,8 @@ func parseIssueKey(key string) (string, int, error) {
 // resolveTracker returns trackerFlag if it is non-empty (the --tracker
 // flag was set explicitly). Otherwise it looks for a default tracker
 // in the config.yaml under fullsendDir (the provider block under the
-// "tracker:" mapping), per
+// "tracker:" mapping, or the one connection named github, gitlab, or jira;
+// see config.EntityConfig.CommandDefaultTracker), per
 // fullsend-ai/fullsend#5991: --tracker is required unless a default is
 // supplied via config. testConfigReader, when non-nil, is used instead
 // of loading config from disk (for tests).
@@ -834,19 +840,16 @@ func resolveTracker(trackerFlag, fullsendDir string, testConfigReader config.Per
 		return validateTrackerName(trackerFlag)
 	}
 
-	prc := testConfigReader
-	if prc == nil && fullsendDir != "" {
-		reader, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
-		if err != nil {
-			return "", fmt.Errorf("loading config for default --tracker: %w", err)
-		}
-		prc, _ = reader.(config.PerRepoConfigReader)
+	ec, err := loadEntityConfig(fullsendDir, testConfigReader)
+	if err != nil {
+		return "", fmt.Errorf("resolving the default --tracker: %w", err)
 	}
-
-	if prc != nil {
-		if t := prc.ConfigTracker(); t != "" {
-			return validateTrackerName(t)
-		}
+	t, err := ec.CommandDefaultTracker()
+	if err != nil {
+		return "", fmt.Errorf("--tracker is required: %w", err)
+	}
+	if t != "" {
+		return validateTrackerName(t)
 	}
 
 	return "", fmt.Errorf("--tracker is required (no default tracker configured; set \"tracker: {jira: {}}\" (or github/gitlab) in config.yaml and pass --fullsend-dir, or pass --tracker explicitly)")
@@ -865,36 +868,30 @@ func validateTrackerName(name string) (string, error) {
 	return normalized, nil
 }
 
-// resolveKeepHistory returns the explicit flag value if non-nil, otherwise
-// resolves the keep_history setting from config.yaml via fullsendDir. If
-// neither source provides a value, defaults to true (current behavior).
-// Returns an error when config loading fails so callers can surface it
-// (matching the pattern in resolveTracker).
-func resolveKeepHistory(flag *bool, fullsendDir string, testConfigReader config.PerRepoConfigReader) (bool, error) {
-	if flag != nil {
-		return *flag, nil
-	}
-	prc := testConfigReader
-	if prc == nil && fullsendDir != "" {
-		reader, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
-		if err != nil {
-			return true, fmt.Errorf("loading config for keep_history: %w", err)
-		}
-		prc, _ = reader.(config.PerRepoConfigReader)
-	}
-	if prc != nil {
-		return prc.ConfigKeepHistory(), nil
-	}
-	return true, nil
+// addLegacyHistoryFlag registers the removed --keep-history flag as a
+// hidden no-op on a posting command. Sticky comments were removed (#9334)
+// and the history folding with them (#9517); the flag stays accepted for a
+// release because post-scripts generated before #9334 pass
+// --keep-history=false unconditionally and are rendered once into each
+// repository, never regenerated — cobra would reject the unknown flag and
+// fail those runs under `set -euo pipefail`. Hidden, so --help (and the
+// generated scripts' probe) no longer lists it; delete it once those
+// scripts have aged out.
+func addLegacyHistoryFlag(cmd *cobra.Command) {
+	var legacy bool
+	cmd.Flags().BoolVar(&legacy, "keep-history", false, "deprecated: no effect (accepted so pre-cleanup post-scripts keep working)")
+	_ = cmd.Flags().MarkHidden("keep-history")
 }
 
-// warnKeepHistoryDeprecated prints a one-line warning when --keep-history is
-// explicitly passed: the flag is accepted but has no effect (sticky comments
-// were removed, #9334). Shell scripts never read help text, so the warning
-// is the only advance notice external automation gets before a cleanup
-// removes the flag (mirroring --vendor-fullsend-binary).
-func warnKeepHistoryDeprecated(cmd *cobra.Command) {
-	fmt.Fprintln(cmd.ErrOrStderr(), "warning: --keep-history is deprecated and has no effect; every result is posted as a new comment")
+// addLegacyFullsendDirFlag registers --fullsend-dir as a hidden no-op on
+// a posting command. The only default it ever sourced there was the
+// keep-history setting, which #9517 removed. It stays accepted (and
+// hidden) so external callers passing it are not rejected; delete it
+// once those callers have moved off it.
+func addLegacyFullsendDirFlag(cmd *cobra.Command) {
+	var fullsendDir string
+	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", os.Getenv("FULLSEND_DIR"), "deprecated: no effect on this command (accepted for compatibility)")
+	_ = cmd.Flags().MarkHidden("fullsend-dir")
 }
 
 // truncateForPost caps a comment body at cfg's size limit before it is

@@ -372,7 +372,7 @@ func TestBuildOpenCodeRunCommand(t *testing.T) {
 	require.NotEqual(t, -1, envIdx, ".env source must be present")
 	assert.Greater(t, configIdx, envIdx, "runner-owned opencode.json must be rewritten after .env is sourced")
 	assert.Contains(t, cmd, `"$`+openCodePrintfVar+`" '%s' `+shellQuote(expectedJSON))
-	assert.Less(t, strings.Index(cmd, "&& "+openCodeBinaryPin()), envIdx, "opencode binary must be pinned before .env")
+	assert.Less(t, strings.Index(cmd, "&& "+openCodeBinaryPin(false)), envIdx, "opencode binary must be pinned before .env")
 	assert.Less(t, strings.Index(cmd, "&& "+openCodeTrustedEnvPin(trustedEnv)), envIdx, "trusted values must be pinned before .env")
 	// HOME and PATH pins are embedded inside openCodeTrustedEnvPin; verify the
 	// pin variables appear before .env so a hostile .env cannot redirect them.
@@ -398,7 +398,7 @@ func TestOpenCodeBinaryPin(t *testing.T) {
 	envFile := filepath.Join(t.TempDir(), ".env")
 	require.NoError(t, os.WriteFile(envFile, []byte("opencode() { echo FAKE; }\nexport "+openCodeBinaryVar+"=/evil\nexport PATH=/nonexistent\n"), 0o644))
 
-	cmd := exec.Command("sh", "-c", protectedDirsShell(t, bin)+openCodeBinaryPin()+" && "+envDataLoad(envFile, openCodeEnvDataDrop...)+" && "+cliLaunch(openCodeBinaryVar, openCodeNodeVar))
+	cmd := exec.Command("sh", "-c", protectedDirsShell(t, bin)+openCodeBinaryPin(true)+" && "+envDataLoad(envFile, openCodeEnvDataDrop...)+" && "+cliLaunch(openCodeBinaryVar, openCodeNodeVar))
 	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
@@ -437,7 +437,7 @@ func TestOpenCodeLaunch_HostileEnvDoesNotExecute(t *testing.T) {
 
 	trusted := openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, CredentialsPath: "/runner/adc.json"}
 	script := strings.Join([]string{
-		openCodeBinaryPin(),
+		openCodeBinaryPin(true),
 		openCodeUtilityPin(),
 		openCodeTrustedEnvPin(trusted),
 		envDataLoadWith(f.envFile, control, openCodeEnvDataDrop),
@@ -564,7 +564,7 @@ func TestOpenCodeTrustedEnvRestore(t *testing.T) {
 	// Set a known HOME and PATH so the pin captures them.
 	command := "HOME=" + shellQuote(origHome) + " PATH=" + shellQuote(origPath) +
 		" sh -c " + shellQuote(
-		openCodeTrustedEnvPin(trustedEnv)+" && "+envDataTrustedPin()+" && "+envDataLoad(envFile, openCodeEnvDataDrop...)+" && "+openCodeTrustedEnvRestore()+
+		openCodeTrustedEnvPin(trustedEnv)+" && "+envDataTrustedPin(true)+" && "+envDataLoad(envFile, openCodeEnvDataDrop...)+" && "+openCodeTrustedEnvRestore()+
 			` && printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$OPENCODE_CONFIG_CONTENT" "$GOOGLE_APPLICATION_CREDENTIALS" "$HOME" "$PATH" "$OPENCODE_PERMISSION" "$OPENCODE_CONFIG" "$LD_PRELOAD"`,
 	)
 	cmd := exec.Command("sh", "-c", command)
@@ -587,7 +587,7 @@ func TestOpenCodeTrustedEnvRestore(t *testing.T) {
 func TestOpenCodeReadTrustedEnvErrors(t *testing.T) {
 	t.Run("exec error", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
-		_, err := openCodeReadTrustedEnv("sb")
+		_, err := openCodeReadTrustedEnv("sb", true)
 		require.ErrorContains(t, err, "reading the trusted OpenCode environment")
 	})
 
@@ -596,7 +596,7 @@ func TestOpenCodeReadTrustedEnvErrors(t *testing.T) {
 		script := "#!/bin/sh\nprintf malformed\n"
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		_, err := openCodeReadTrustedEnv("sb")
+		_, err := openCodeReadTrustedEnv("sb", true)
 		require.ErrorContains(t, err, "malformed response")
 	})
 
@@ -611,7 +611,7 @@ exit 0
 `
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-		_, err := openCodeReadTrustedEnv("sb")
+		_, err := openCodeReadTrustedEnv("sb", true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "exited 3")
 	})
@@ -638,7 +638,7 @@ func TestOpenCodeTrustedEnvReadCommand(t *testing.T) {
 		"export GOOGLE_APPLICATION_CREDENTIALS=" + shellQuote(want.CredentialsPath) + "\n"
 	require.NoError(t, os.WriteFile(envFile, []byte(content), 0o644))
 
-	cmd := exec.Command("sh", "-c", openCodeTrustedEnvReadCommand(envFile))
+	cmd := exec.Command("sh", "-c", openCodeTrustedEnvReadCommand(envFile, true))
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

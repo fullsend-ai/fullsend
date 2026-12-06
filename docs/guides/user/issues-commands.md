@@ -50,6 +50,34 @@ tracker:
   `allowed_targets.projects`. Any other project is refused before Jira is
   called.
 
+The same settings can be declared as a
+[`connections.jira`](../../reference/config-reference.md#connections) entry
+instead of `tracker.jira`. The commands read the resolved connection either
+way. With `connections.jira`, the Jira entity sources on that connection
+supply the default `--project`. If they scope exactly one project, that
+project is the default. If they scope several projects, the default is
+ambiguous and `--project` is required. Only the connection's
+`allowed_targets.projects` lists the projects that `issues create` and
+`issues transition` may target. The default project only fills in an omitted
+`--project` and grants no destination, so list it in
+`allowed_targets.projects` too if it must be targetable:
+
+```yaml
+connections:
+  jira:
+    kind: jira
+    base_url: https://myteam.atlassian.net
+    allowed_targets:
+      projects: [PROJ, OPS]
+entity_sources:
+  jira:
+    projects: [PROJ]
+    query: 'statusCategory != Done'
+```
+
+Only the connection named `jira` uses the `FULLSEND_JIRA_*` credentials
+below. A Jira connection under another name is refused.
+
 Credentials come only from the environment:
 
 - `FULLSEND_JIRA_TOKEN` (required unless client credentials are set) is a
@@ -225,6 +253,20 @@ HTML comment in the body. For Jira, the marker is stored as a comment
 entity property (Jira has no HTML comments, so a body-embedded marker
 would be visible to users).
 
+On GitHub, when you post with one of these agent result markers, your
+identity's earlier comments with the same marker are minimized as
+outdated. They collapse, and a reader can still expand them.
+
+- `<!-- fullsend:review-agent -->`
+- `<!-- fullsend:review-skip -->`
+- `<!-- fullsend:triage-agent -->`
+- `<!-- fullsend:prioritize-agent -->`
+- `<!-- fullsend:risk-assessment -->`
+
+Minimizing is best effort: if it fails, the earlier comments stay
+expanded. GitLab and Jira cannot minimize comments, and other markers
+never minimize anything.
+
 ```bash
 echo "Triage complete. See PR #99." | fullsend issues post-comment \
   --fullsend-dir .fullsend \
@@ -244,7 +286,6 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
 | `--result` | No | Path to comment body file, or `-` for stdin (default: `-`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--dry-run` | No | Print what would be posted without posting anything |
-| `--keep-history` | No | Deprecated: no effect. Every result is posted as a new comment; the flag stays accepted so existing callers keep working |
 | `--only-if-exists` | No | Post only when an earlier comment with this marker exists, so a run with no earlier comment posts nothing. Use it for an all-clear result, so it follows earlier findings at the end of the thread while a clean first run posts nothing. Only a comment whose author is exactly the identity posting matches; if that identity cannot be resolved, the command fails without posting. |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies defaults from its `config.yaml` when flags are omitted, including the [Jira connection settings](#jira-connection-settings) |
 
@@ -294,11 +335,15 @@ created in the type's outward direction: the example above records that
 
 ## `fullsend issues transition`
 
-Close an issue through its tracker, or execute a named Jira workflow action:
+Close an issue through its tracker, start a Jira issue, or execute a named Jira
+workflow action:
 
 ```bash
 fullsend issues transition --tracker github --project owner/repo \
   --number 42 --state closed --comment "Triage complete."
+
+fullsend issues transition --fullsend-dir .fullsend --tracker jira \
+  --project PROJ --number 42 --state started
 
 fullsend issues transition --fullsend-dir .fullsend --tracker jira \
   --project PROJ --number 42 --transition "Review"
@@ -313,10 +358,11 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 
 | Flag | Meaning |
 |------|---------|
-| `--state closed` | Portable closure on GitHub, GitLab, and Jira. Jira selects a unique available transition whose destination has status category `done`. |
+| `--state closed` | Portable closure on GitHub, GitLab, and Jira. Jira selects the available transition whose destination has status category `done`. |
+| `--state started` | Jira only. Selects the available transition whose destination has status category `indeterminate` (in progress). Leaves the status unchanged when the issue is already in progress or done, and still posts a requested comment. GitHub and GitLab return a not-supported error. |
 | `--transition NAME` | Exact, case-sensitive Jira transition name, such as `Review`. This names an action, not its destination status. |
 | `--status NAME` | Exact Jira destination status name. Requires one available transition to that status. |
-| `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value. |
+| `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value (or, for `--state closed`, does not allow the site default resolution). Not accepted with `--state started`. |
 | `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
 
 `--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token`
@@ -328,8 +374,16 @@ its connection settings in the configuration directory. The target project must 
 other projects are rejected before a client is built.
 
 The command prints JSON with `changed`, and, where available, `transition` and
-`status`. Portable closure of an already closed issue returns `changed: false`,
-but still posts a requested comment. For Jira, supplying `--resolution` on an
+`status`. For Jira `--state`, it also prints `issue_type` and `hierarchy_level`
+(`-1` sub-task, `0` standard work, `1` epic, higher above epics) when Jira
+reports them. They report the kind of issue the command acted on. A run that
+moves the issue builds them after the transition, so they cannot keep an epic
+from moving, and the command has no filter or dry run to check the level
+beforehand.
+Portable closure of an already closed issue returns `changed: false`,
+but still posts a requested comment. `--state started` on an issue already in
+progress or done also returns `changed: false` and posts a requested comment; a
+start never reopens a closed issue. For Jira, supplying `--resolution` on an
 already closed issue instead returns an error before posting a comment: no
 transition would run to apply that resolution. Explicit named transitions always execute,
 including self-transitions. The command does not infer that an unavailable action
@@ -337,11 +391,31 @@ means the issue is already at the desired destination.
 
 Jira controls allowed source states and account permissions. The account needs
 issue visibility and Transition Issues permission (and permission to add a comment
-when one is requested). Zero or multiple matching actions fail without a write.
+when one is requested). Zero matching actions fail without a write. Multiple
+actions matching `--transition` or `--status` also fail without a write.
+
+`--state` selects by Jira status category, so no status names are configured.
+When more than one available action reaches the category, the command prefers
+Jira's default status names: `In Progress` for a start, and `Done`, `Closed`,
+then `Resolved` for a close. If that does not leave exactly one action (none of
+the names is available, or several actions reach the same name), nothing is
+written, not even the comment. The command prints a skip that lists the
+candidates on stdout, then exits with code 11 so that a script checking only the
+exit code sees the issue was not moved. Choose one candidate with `--transition`
+or `--status`. Exit code 1 still means any other error, including zero matching
+transitions, and a failure to write the JSON takes precedence over code 11. A
+successful transition and an already-satisfied state still exit 0. Example skip
+output:
+
+```json
+{"changed":false,"skipped":true,"reason":"2 Jira transitions on \"PROJ-42\" fit lifecycle state \"started\" ...","candidates":[{"transition":"Review","status":"Review"},{"transition":"Code","status":"Coding"}],"issue_type":"Bug","hierarchy_level":0}
+```
+
 When Jira requires a resolution without a default, the command selects it
 automatically only if the allowed-values list contains exactly one valid ID.
-Otherwise, supply `--resolution`; the command never chooses among different
-resolution meanings. A supplied `--comment` satisfies a required comment on the
+For `--state closed`, it otherwise sends the site default resolution when the
+transition allows it. Otherwise, supply `--resolution`; the command never
+chooses among different resolution meanings. A supplied `--comment` satisfies a required comment on the
 transition screen. Jira validates other required fields against the existing
 issue values. If a required field is missing, Jira rejects the transition and
 the command reports the API error. Complete those fields in Jira before retrying.
@@ -372,6 +446,10 @@ tracker:
 The provider block that is present under `tracker` selects the default.
 For Jira the same block also supplies the
 [connection settings](#jira-connection-settings).
+Without `tracker`, the one entity connection named `github`, `gitlab`, or
+`jira` under `connections` selects the default. If more than one of those
+connections is declared, the default is ambiguous and `--tracker` is
+required.
 Existing configs that use the scalar form (`tracker: jira`) must be migrated
 to this form; the scalar is rejected.
 

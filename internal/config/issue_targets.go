@@ -24,6 +24,19 @@ const (
 var errLegacyCreateIssues = errors.New("create_issues is no longer supported: move create_issues.allow_targets to tracker.<provider>.allowed_targets " +
 	"(tracker.github.allowed_targets.orgs/repos, tracker.gitlab.allowed_targets.groups/repos, or tracker.jira.allowed_targets.projects)")
 
+// ManagedRemovedKeyError returns the dedicated migration error for a
+// top-level key the managed configuration removed with a migration path
+// (currently create_issues), or nil when the key has none. Managed-config
+// decoding reports it instead of the generic unknown-field error, and the
+// adoption proposal keeps such a key in the suggested block so the operator
+// reads where the setting moved instead of a bare "no such setting".
+func ManagedRemovedKeyError(key string) error {
+	if key == "create_issues" {
+		return errLegacyCreateIssues
+	}
+	return nil
+}
+
 // errLegacyScalarTracker reports a scalar tracker value (tracker: jira),
 // which the provider-discriminated tracker mapping replaced (#9074).
 func errLegacyScalarTracker(value string) error {
@@ -385,21 +398,13 @@ func (g targetGrants) coveredByScope(destination string) bool {
 	return false
 }
 
-// trackingWidened reports whether candidate grants issue-creation access
-// current does not. Scopes and targets are compared by what they grant,
-// not list by list: a candidate repository inside a current org or group
-// admits nothing new, so replacing an org with one of its repositories is
-// a narrowing. Switching to a different provider widens whenever the
-// candidate lists any destination.
-func trackingWidened(current, candidate *TrackingConfig) bool {
-	cur := current.grants()
-	cand := candidate.grants()
-	if cand.empty() {
-		return false
-	}
-	if cur.provider != cand.provider {
-		return true
-	}
+// grantsWidened reports whether cand grants issue-creation access cur does
+// not. Scopes and targets are compared by what they grant, not list by
+// list: a candidate repository inside a current org or group admits nothing
+// new, so replacing an org with one of its repositories is a narrowing.
+// The caller establishes that both grants apply to the same connection
+// identity (name, kind, and endpoint).
+func grantsWidened(cur, cand targetGrants) bool {
 	for _, scope := range cand.scopes {
 		if !cur.coveredByScope(scope) {
 			return true
@@ -424,19 +429,6 @@ func formatTrackingTargets(t *TrackingConfig) string {
 		return "jira: projects=" + formatStringList(t.Jira.AllowedTargets.Projects)
 	}
 	return "unset"
-}
-
-// trackingSafetyKey names the allowed_targets key of the provider that
-// candidate selects (falling back to current's) in safety reports.
-func trackingSafetyKey(current, candidate *TrackingConfig) string {
-	provider := candidate.Provider()
-	if provider == "" {
-		provider = current.Provider()
-	}
-	if provider == "" {
-		return "tracker"
-	}
-	return "tracker." + provider + ".allowed_targets"
 }
 
 func cloneTracking(src *TrackingConfig) *TrackingConfig {

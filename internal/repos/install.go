@@ -73,6 +73,10 @@ type InstallConfig struct {
 	UpstreamRef string
 	// UpstreamTag is the version tag corresponding to UpstreamRef (e.g., "v0.42.0").
 	UpstreamTag string
+	// UpstreamRepo is the owner/repo slug hosting the reusable workflows
+	// non-vendored GitHub callers reference (github.fullsend_repo). Empty
+	// uses config.DefaultUpstreamRepo. Ignored for GitLab.
+	UpstreamRepo string
 
 	// Pinned reports whether UpstreamRef came from an explicit manifest
 	// fullsend_ref pin (resolveTargetRef's manifestRef) rather than the
@@ -489,6 +493,7 @@ func driftInstallConfig(resolved ResolvedConfig, dcfg DriftConfig) InstallConfig
 		MintURL:           resolved.MintURL,
 		UpstreamRef:       ref,
 		UpstreamTag:       ref,
+		UpstreamRepo:      resolved.FullsendRepo,
 		Runtime:           resolved.Runtime,
 		VendorBinary:      resolved.Vendor,
 		InferenceAuth:     resolved.InferenceAuth,
@@ -522,7 +527,7 @@ func ExpectedScaffoldContent(ctx context.Context, resolved ResolvedConfig, dcfg 
 	if resolved.FullsendRef == "" {
 		return nil, nil
 	}
-	matchingRelease := resolved.FullsendRef == dcfg.UpstreamRef || resolved.FullsendRef == dcfg.UpstreamTag
+	matchingRelease := matchesRunningRelease(resolved.FullsendRepo, resolved.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag)
 	if resolved.Forge == ForgeGitLab && (resolved.Vendor || (refResolver == nil && !matchingRelease)) {
 		return nil, fmt.Errorf("matching pinned GitLab templates require an upstream client and non-vendored runtime")
 	}
@@ -557,8 +562,8 @@ func ExpectedScaffoldContent(ctx context.Context, resolved ResolvedConfig, dcfg 
 				installCfg.UpstreamRef = ref
 			}
 		}
-		scaffoldFiles, fetchErr := FetchRemoteScaffold(
-			ctx, refResolver.client,
+		scaffoldFiles, fetchErr := refResolver.fetchScaffold(
+			ctx,
 			manifestRef, ref, resolved.Forge,
 			dcfg.AgentRunnerTags, dcfg.ControlRunnerTags,
 			installCfg.VendorBinary,
@@ -636,7 +641,9 @@ func BuildScaffoldFiles(cfg InstallConfig) ([]forge.TreeFile, error) {
 	} else {
 		switch cfg.Forge {
 		case ForgeGitHub:
-			installFiles, err = scaffold.CollectPerRepoInstallFiles(cfg.VendorBinary, cfg.UpstreamRef, cfg.UpstreamTag)
+			opts := scaffold.RenderOptionsForInstall(cfg.VendorBinary, cfg.UpstreamRef, cfg.UpstreamTag)
+			opts.UpstreamRepo = cfg.UpstreamRepo
+			installFiles, err = scaffold.CollectPerRepoInstallFilesWith(opts)
 		case ForgeGitLab:
 			installFiles, err = scaffold.CollectGitLabPerRepoInstallFiles(cfg.AgentRunnerTags, cfg.ControlRunnerTags, cfg.UpstreamRef, cfg.UpstreamTag)
 		default:

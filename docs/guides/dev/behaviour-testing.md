@@ -429,6 +429,8 @@ once `the pull request head branch matches` has found it.
 | `the last comment on the issue contains "<text>"` | The last (newest) comment on the issue contains the text |
 | `the last comment on the issue containing "<marker>" contains "<text>"` | The newest comment on the issue carrying the marker (an agent's result marker) contains the text |
 | `a comment on the issue other than the last contains "<text>"` | Some comment before the last on the issue contains the text |
+| `the pull request has <n> visible comments containing "<text>"` | Exactly <n> comments on the pull request contain the text and are not minimized (issue form: `the issue has <n> visible comments containing "<text>"`). Requires an SCM driver that implements the optional `scm.CommentMinimizedReader`. The GitHub driver does. |
+| `every comment on the pull request containing "<text>" other than the last is minimized` | At least two comments on the pull request contain the text, all of them except the newest are minimized, and the newest is not. This is what an agent re-run leaves behind (issue form: `every comment on the issue containing ...`). Requires `scm.CommentMinimizedReader`. |
 | `the pull request body contains "<text>"` | The PR body contains the text. `<issue>` expands, so `"Closes #<issue>"` checks the closing reference |
 | `an issue with label "<label>" and title containing "<text>" exists` | An open issue other than the scenario's own carries the label and has a matching title, such as an issue an agent filed. `<issue>` expands; use it in the title so a leftover from an earlier run cannot match. The matched issue is closed at cleanup |
 
@@ -1915,7 +1917,7 @@ A scope denial must be a 403 with one of the mint's repos-scope messages (`valid
 
 The control rules out an OIDC failure common to both requests, but not one specific to the subject's token. So each probe job also verifies its own OIDC token before it calls the mint: the RS256 signature against GitHub's published signing keys, the issuer, the `fullsend-mint` audience, and `exp`/`nbf`. A token that fails is reported as an OIDC failure and the mint is not called. The result carries `oidc_verified`, and a 401 `authentication failed` counts as a host denial only when it is `true`. The mint's 401 stays generic on purpose, so no mint-side denial reason is needed. The step log prints only the outcome, error class, HTTP status and `oidc_verified`; the mint's message is kept in the artifact alone.
 
-A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read`) may be absent. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at both levels.
+A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read`) may be absent, and ones it may downgrade (`review`'s `contents:write`) may be granted at a lower level. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at both levels.
 
 ### Budget
 
@@ -2189,5 +2191,18 @@ as a breaking change: no external suite is known to rely on a null labels
 field. The poller itself treats an issue served without a labels array as
 unlabeled — `state.labels` becomes an empty list — so neither shape an issue
 arrives in loses events; the unit tests serve each shape directly.
+
+**`jiramock` updated change:** an issue added with `AddIssue` now starts
+with `updated` equal to `created`, instead of the time of the call.
+`AddCommentFromActorAt` and `AddLabelChangeAt` (and so `AddComment`,
+`AddCommentFromActor` and `AddLabelChange`) move it forward to the activity
+time, never back; entity property calls leave it alone, as Jira does.
+`SetIssueLabels` leaves it alone too and adds no changelog entry, unlike a
+label edit in Jira, so use `AddLabelChange` when a label change should count
+as activity. The Jira poller skips an issue whose `updated` is not after its
+`lastCheck`, so the mock must serve it the way Jira does. This is
+deliberately not treated as a breaking change: no function or signature
+changed, and a scenario that adds activity after creating the issue sees
+`updated` move with it.
 
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.

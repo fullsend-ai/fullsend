@@ -567,6 +567,12 @@ func (c *LiveClient) MinimizeComment(_ context.Context, _, _ string) error {
 	return forge.ErrNotSupported
 }
 
+// ListCommentMinimizedStates is not supported on GitLab, which cannot
+// minimize comments (see MinimizeComment).
+func (c *LiveClient) ListCommentMinimizedStates(_ context.Context, _, _ string, _ int) (map[string]bool, error) {
+	return nil, forge.ErrNotSupported
+}
+
 // ListIssueReactions is not yet implemented for GitLab. See AddIssueReaction.
 func (c *LiveClient) ListIssueReactions(_ context.Context, _, _ string, _ int) ([]forge.Reaction, error) {
 	return nil, forge.ErrNotSupported

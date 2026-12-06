@@ -1837,14 +1837,22 @@ func (f *FakeClient) CreateIssueComment(_ context.Context, owner, repo string, n
 	if e := f.err("CreateIssueComment"); e != nil {
 		return nil, e
 	}
+	// New comment IDs exceed every existing one, as on GitHub, so code
+	// that orders comments by ID sees the new comment as the newest.
+	for _, comments := range f.IssueComments {
+		for _, c := range comments {
+			f.commentCounter = max(f.commentCounter, c.ID)
+		}
+	}
 	f.commentCounter++
 	comment := IssueComment{
-		ID:        f.commentCounter,
-		NodeID:    fmt.Sprintf("IC_fake_%d", f.commentCounter),
-		HTMLURL:   fmt.Sprintf("https://github.com/%s/%s/issues/%d#issuecomment-%d", owner, repo, number, f.commentCounter),
-		Body:      body,
-		Author:    f.AuthenticatedUser,
-		CreatedAt: "2026-01-01T00:00:00Z",
+		ID:          f.commentCounter,
+		NodeID:      fmt.Sprintf("IC_fake_%d", f.commentCounter),
+		HTMLURL:     fmt.Sprintf("https://github.com/%s/%s/issues/%d#issuecomment-%d", owner, repo, number, f.commentCounter),
+		Body:        body,
+		Author:      f.AuthenticatedUser,
+		CreatedAt:   "2026-01-01T00:00:00Z",
+		IssueNumber: number,
 	}
 	key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
 	if f.IssueComments == nil {
@@ -1969,6 +1977,25 @@ func (f *FakeClient) MinimizeComment(_ context.Context, nodeID, reason string) e
 		Reason: reason,
 	})
 	return nil
+}
+
+// ListCommentMinimizedStates maps the node ID of every comment in
+// IssueComments for the thread to whether MinimizeComment has recorded it.
+func (f *FakeClient) ListCommentMinimizedStates(_ context.Context, owner, repo string, number int) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("ListCommentMinimizedStates"); e != nil {
+		return nil, e
+	}
+	minimized := map[string]bool{}
+	for _, m := range f.MinimizedComments {
+		minimized[m.NodeID] = true
+	}
+	states := map[string]bool{}
+	for _, c := range f.IssueComments[fmt.Sprintf("%s/%s/%d", owner, repo, number)] {
+		states[c.NodeID] = minimized[c.NodeID]
+	}
+	return states, nil
 }
 
 func (f *FakeClient) AddIssueReaction(_ context.Context, owner, repo string, number int, content string) (int64, error) {

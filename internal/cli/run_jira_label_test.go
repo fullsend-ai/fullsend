@@ -71,9 +71,9 @@ func TestAddJiraRunLabel(t *testing.T) {
 				t.Setenv(jira.TokenEnvVar, "test-token")
 			}
 			tracking := jiraTracking(server.URL, server.URL)
-			tracking.Jira.RunLabel = tc.label
+			tracking.conn.JiraAgentStartLabel = tc.label
 			if tc.nilTracking {
-				tracking = nil
+				tracking = jiraConn{}
 			}
 			opts := statusOpts{trackerSource: tc.source, trackerProject: "PROJ", statusNum: 7}
 			if tc.missingIdentity {
@@ -92,7 +92,7 @@ func TestAddJiraRunLabel(t *testing.T) {
 
 func TestInvalidJiraRunLabelDoesNotBlockDiscovery(t *testing.T) {
 	cfg := jiraTracking(testJiraSite, "")
-	cfg.Jira.RunLabel = "not a label"
+	cfg.conn.JiraAgentStartLabel = "not a label"
 	discovered := false
 	env, err := resolveJiraRunEnv(context.Background(), "jira", cfg, false, func(context.Context, jira.ScopedConfig) (string, error) {
 		discovered = true

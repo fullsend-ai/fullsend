@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -454,6 +455,146 @@ func TestMinimizeComment_GraphQLError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "minimize comment IC_kwDOTest")
 	assert.Contains(t, err.Error(), "Could not resolve to a node")
+}
+
+// minimizedStatesPage builds one GraphQL page of comment minimized states
+// under repository.issueOrPullRequest.comments.
+func minimizedStatesPage(nodes []map[string]any, hasNext bool, endCursor string) map[string]any {
+	return map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"issueOrPullRequest": map[string]any{
+					"comments": map[string]any{
+						"nodes":    nodes,
+						"pageInfo": map[string]any{"hasNextPage": hasNext, "endCursor": endCursor},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestListCommentMinimizedStates_Paginates(t *testing.T) {
+	var cursors []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "POST", r.Method)
+		assert.Equal(t, "/graphql", r.URL.Path)
+
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		query := body["query"].(string)
+		assert.Contains(t, query, "issueOrPullRequest(number: $number)")
+		assert.Contains(t, query, "comments(first: 100, after: $cursor)")
+		assert.NotContains(t, query, "node(id:", "the emulator's node() does not resolve comments")
+		vars := body["variables"].(map[string]any)
+		assert.Equal(t, "o", vars["owner"])
+		assert.Equal(t, "r", vars["name"])
+		assert.EqualValues(t, 7, vars["number"])
+		cursors = append(cursors, vars["cursor"])
+
+		if vars["cursor"] == nil {
+			_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{
+				{"id": "IC_1", "isMinimized": true},
+				{"id": "IC_2", "isMinimized": false},
+			}, true, "c2"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{
+			{"id": "IC_3", "isMinimized": true},
+		}, false, "c3"))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	got, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"IC_1": true, "IC_2": false, "IC_3": true}, got)
+	assert.Equal(t, []any{nil, "c2"}, cursors, "the second page starts after the first page's end cursor")
+}
+
+func TestListCommentMinimizedStates_NoComments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{}, false, ""))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	got, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestListCommentMinimizedStates_MissingCursor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{}, true, ""))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing pagination cursor")
+}
+
+func TestListCommentMinimizedStates_NotFound(t *testing.T) {
+	for name, data := range map[string]map[string]any{
+		"missing issue or pull request": {"repository": map[string]any{"issueOrPullRequest": nil}},
+		"missing repository":            {"repository": nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+			}))
+			defer srv.Close()
+
+			client := newTestClient(t, srv)
+			_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+			assert.ErrorIs(t, err, forge.ErrNotFound)
+		})
+	}
+}
+
+func TestListCommentMinimizedStates_GraphQLError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{{"message": "Something went wrong"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read minimized comment states on #7")
+	assert.Contains(t, err.Error(), "Something went wrong")
+}
+
+func TestListCommentMinimizedStates_HTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read minimized comment states on #7")
+}
+
+func TestListCommentMinimizedStates_PaginationLimit(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{
+			{"id": fmt.Sprintf("IC_%d", requests), "isMinimized": false},
+		}, true, fmt.Sprintf("c%d", requests)))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	assert.ErrorIs(t, err, forge.ErrPaginationLimit)
+	assert.Equal(t, 100, requests)
 }
 
 func TestMinimizeComment_InvalidReason(t *testing.T) {

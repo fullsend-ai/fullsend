@@ -4052,11 +4052,12 @@ func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, co
 		return nil, fmt.Errorf("get issue comment %d: %w", commentID, err)
 	}
 	var result struct {
-		ID      int    `json:"id"`
-		NodeID  string `json:"node_id"`
-		HTMLURL string `json:"html_url"`
-		Body    string `json:"body"`
-		User    struct {
+		ID       int    `json:"id"`
+		NodeID   string `json:"node_id"`
+		HTMLURL  string `json:"html_url"`
+		IssueURL string `json:"issue_url"`
+		Body     string `json:"body"`
+		User     struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		CreatedAt string `json:"created_at"`
@@ -4065,13 +4066,28 @@ func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, co
 		return nil, fmt.Errorf("decode issue comment %d: %w", commentID, err)
 	}
 	return &forge.IssueComment{
-		ID:        result.ID,
-		NodeID:    result.NodeID,
-		HTMLURL:   result.HTMLURL,
-		Body:      result.Body,
-		Author:    result.User.Login,
-		CreatedAt: result.CreatedAt,
+		ID:          result.ID,
+		NodeID:      result.NodeID,
+		HTMLURL:     result.HTMLURL,
+		Body:        result.Body,
+		Author:      result.User.Login,
+		CreatedAt:   result.CreatedAt,
+		IssueNumber: parseGitHubIssueNumberFromURL(result.IssueURL),
 	}, nil
+}
+
+func parseGitHubIssueNumberFromURL(issueURL string) int {
+	const marker = "/issues/"
+	idx := strings.LastIndex(issueURL, marker)
+	if idx < 0 {
+		return 0
+	}
+	rest := strings.TrimSuffix(issueURL[idx+len(marker):], "/")
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // CreateIssueComment creates a new comment on an issue or pull request.
@@ -4164,6 +4180,101 @@ func (c *LiveClient) MinimizeComment(ctx context.Context, nodeID, reason string)
 		return fmt.Errorf("minimize comment %s: %s", nodeID, gqlResult.Errors[0].Message)
 	}
 	return nil
+}
+
+// commentMinimizedStatesQuery pages through the conversation comments of
+// an issue or pull request with their minimized state. It reads the
+// comments from the thread rather than node(id:) so it also works on
+// servers whose node lookup does not cover comments.
+const commentMinimizedStatesQuery = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+	repository(owner: $owner, name: $name) {
+		issueOrPullRequest(number: $number) {
+			... on Issue {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+			... on PullRequest {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+		}
+	}
+}`
+
+// ListCommentMinimizedStates reads the minimized state of every
+// conversation comment on an issue or pull request through the GitHub
+// GraphQL API (the REST comment payload does not carry it), keyed by
+// comment node ID. A null issueOrPullRequest returns an error wrapping
+// forge.ErrNotFound; github.com reports a missing number as a GraphQL
+// error instead, returned as a plain error.
+func (c *LiveClient) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	type commentPage struct {
+		Nodes []struct {
+			ID          string `json:"id"`
+			IsMinimized bool   `json:"isMinimized"`
+		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool   `json:"hasNextPage"`
+			EndCursor   string `json:"endCursor"`
+		} `json:"pageInfo"`
+	}
+	type gqlResponse struct {
+		Data struct {
+			Repository *struct {
+				IssueOrPullRequest *struct {
+					Comments commentPage `json:"comments"`
+				} `json:"issueOrPullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+
+	states := map[string]bool{}
+	var cursor *string
+	for page := 1; page <= 100; page++ {
+		gqlPayload := map[string]any{
+			"query": commentMinimizedStatesQuery,
+			"variables": map[string]any{
+				"owner":  owner,
+				"name":   repo,
+				"number": number,
+				"cursor": cursor,
+			},
+		}
+		gqlResp, err := c.post(ctx, c.graphqlEndpoint(), gqlPayload)
+		if err != nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		var gqlResult gqlResponse
+		if err := decodeJSON(gqlResp, &gqlResult); err != nil {
+			return nil, fmt.Errorf("decode minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		if len(gqlResult.Errors) > 0 {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %s", number, gqlResult.Errors[0].Message)
+		}
+		if gqlResult.Data.Repository == nil || gqlResult.Data.Repository.IssueOrPullRequest == nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrNotFound)
+		}
+		comments := gqlResult.Data.Repository.IssueOrPullRequest.Comments
+		for _, n := range comments.Nodes {
+			states[n.ID] = n.IsMinimized
+		}
+		if !comments.PageInfo.HasNextPage {
+			return states, nil
+		}
+		if comments.PageInfo.EndCursor == "" {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: missing pagination cursor", number, page)
+		}
+		next := comments.PageInfo.EndCursor
+		cursor = &next
+	}
+	return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrPaginationLimit)
 }
 
 // validReactionContent lists the emoji reaction values accepted by the

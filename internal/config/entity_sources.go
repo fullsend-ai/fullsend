@@ -801,18 +801,26 @@ func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityCo
 		// ParsePerRepoConfig does not validate connections semantically
 		// and callers may resolve without Validate, so check each
 		// effective explicit connection before it enters the model.
-		if err := validateSecretConnection(name, c); err != nil {
-			return nil, err
-		}
 		kind := c.Kind
 		if kind == "" && isReservedProvider(name) {
 			kind = name
+		}
+		// The optional Jira start label is checked on its own by
+		// ResolvedConnection.ValidateJiraAgentStartLabel, so a malformed
+		// label skips only the best-effort label write and never fails
+		// runtime connection resolution. Explicit config validation
+		// (Validate) still rejects it.
+		if err := validateSecretConnection(name, withoutJiraStartLabel(name, c)); err != nil {
+			return nil, err
 		}
 		ec.Connections[name] = ResolvedConnection{
 			Name: name, Kind: kind, BaseURL: c.BaseURL, APIURL: c.APIURL,
 			AllowedTargets: derefTargets(c.AllowedTargets), JiraAgentStartLabel: c.JiraAgentStartLabel,
 			Origin: EntryExplicit,
 		}
+	}
+	if err := validateJiraCredentialNamespaces(ec.Connections); err != nil {
+		return nil, err
 	}
 	if origin != nil {
 		conn, ok := ec.Connections[origin.Provider]
@@ -889,6 +897,27 @@ func validateJiraConnectionURLs(j *JiraTrackingConfig) error {
 		return validateJiraURL("api_url", j.APIURL)
 	}
 	return nil
+}
+
+// DeclaresEntityConfig reports whether r's effective configuration declares
+// entity-source configuration: a connections entry of an entity kind (or a
+// reserved provider name without a kind) or any entity_sources entry. Such a
+// configuration cannot also take a legacy tracker setting (see
+// checkLegacyTrackerMix).
+func DeclaresEntityConfig(r PerRepoConfigReader) bool {
+	if len(r.ConfigEntitySources()) > 0 {
+		return true
+	}
+	for name, c := range r.ConfigConnections() {
+		kind := c.Kind
+		if kind == "" && isReservedProvider(name) {
+			kind = name
+		}
+		if isEntityConnectionKind(kind) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkLegacyTrackerMix rejects an effective configuration that combines the
