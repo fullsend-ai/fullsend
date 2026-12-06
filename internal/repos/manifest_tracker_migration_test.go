@@ -1,0 +1,473 @@
+package repos
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
+)
+
+const trackerMigrationSafeManifest = `# Fleet manifest — keep this header.
+version: 1
+
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    runtime: claude # fleet runtime
+    connections:
+      vault:
+        kind: vault
+        vault_address: https://vault.example.com
+
+github:
+  config:
+    tracker:
+      github: {}
+  repos:
+    # The API service.
+    - name: acme/api
+      app_set: acme
+      config:
+        tracker:
+          github:
+            allowed_targets: {}
+    - name: "acme/*"
+
+gitlab:
+  url: https://gitlab.example.com
+  config:
+    tracker:
+      gitlab: {}
+  repos:
+    - name: group/project
+`
+
+// migrateTracker runs the migration on a manifest written to a temporary
+// directory and returns its result, the manifest path, and the bytes
+// before the run.
+func migrateTracker(t *testing.T, content string, opts TrackerMigrationOptions) (*TrackerMigration, string, error) {
+	t.Helper()
+	path := writeSetManifest(t, content)
+	if opts.LoadPreset == nil {
+		opts.LoadPreset = func(context.Context, string, string) ([]byte, error) {
+			t.Fatal("no preset is expected to be loaded")
+			return nil, nil
+		}
+	}
+	res, err := MigrateManifestTracker(context.Background(), path, opts)
+	return res, path, err
+}
+
+func blockersText(res *TrackerMigration) string {
+	return strings.Join(res.Blockers, "\n")
+}
+
+func TestMigrateManifestTracker_PreviewLeavesManifestByteIdentical(t *testing.T) {
+	res, path, err := migrateTracker(t, trackerMigrationSafeManifest, TrackerMigrationOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, res.Blockers)
+	assert.False(t, res.Written)
+	assert.Equal(t, trackerMigrationSafeManifest, readFile(t, path))
+
+	var paths []string
+	for _, l := range res.Layers {
+		paths = append(paths, l.Path)
+		require.NotNil(t, l.Replacement, l.Path)
+	}
+	assert.Equal(t, []string{"github.config", `github.repos["acme/api"].config`, "gitlab.config"}, paths)
+	assert.Equal(t, "gitlab", res.Layers[2].Replacement.Provider)
+}
+
+func TestMigrateManifestTracker_WriteMigratesAndIsIdempotent(t *testing.T) {
+	res, path, err := migrateTracker(t, trackerMigrationSafeManifest, TrackerMigrationOptions{Write: true})
+	require.NoError(t, err)
+	require.Empty(t, res.Blockers)
+	assert.True(t, res.Written)
+
+	got := readFile(t, path)
+	assert.NotContains(t, got, "tracker")
+	// Unrelated content, comments, and ordering are kept.
+	for _, keep := range []string{"# Fleet manifest — keep this header.", "runtime: claude # fleet runtime", "# The API service.", "app_set: acme", "vault_address: https://vault.example.com", "url: https://gitlab.example.com"} {
+		assert.Contains(t, got, keep)
+	}
+
+	m := loadSetManifest(t, path)
+	for _, layer := range manifestLayers(m) {
+		if layer.cfg.IsSet() {
+			assert.Nil(t, layer.cfg.Writer().IssueTracking(), layer.path)
+		}
+	}
+	assert.Contains(t, m.Defaults.Config.Writer().ConfigConnections(), "vault")
+	assert.Contains(t, m.GitHub.Config.Writer().ConfigConnections(), "github")
+	assert.Contains(t, m.GitHub.Repos[0].Config.Writer().ConfigConnections(), "github")
+	assert.Contains(t, m.GitLab.Config.Writer().ConfigConnections(), "gitlab")
+	assert.Empty(t, m.GitHub.Repos[0].Config.Writer().ConfigEntitySources())
+
+	// A second run finds nothing to migrate and leaves the file alone.
+	again, err := MigrateManifestTracker(context.Background(), path, TrackerMigrationOptions{Write: true})
+	require.NoError(t, err)
+	assert.Empty(t, again.Layers)
+	assert.Empty(t, again.Blockers)
+	assert.False(t, again.Written)
+	assert.Equal(t, got, readFile(t, path))
+}
+
+func TestMigrateManifestTracker_WriteIsAtomicAndTouchesOnlyTheManifest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "repos.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(trackerMigrationSafeManifest), 0o600))
+	workflow := filepath.Join(dir, ".github", "workflows", "fullsend.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(workflow), 0o755))
+	require.NoError(t, os.WriteFile(workflow, []byte("on: push\n"), 0o644))
+	link := filepath.Join(dir, "link.yaml")
+	require.NoError(t, os.Symlink("repos.yaml", link))
+
+	res, err := MigrateManifestTracker(context.Background(), link, TrackerMigrationOptions{Write: true})
+	require.NoError(t, err)
+	require.True(t, res.Written)
+
+	// The symlink target is replaced in place, keeping its permissions.
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink)
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	assert.NotContains(t, readFile(t, path), "tracker")
+
+	// No temporary file is left behind and no other file is changed.
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.ElementsMatch(t, []string{".github", "link.yaml", "repos.yaml"}, names)
+	assert.Equal(t, "on: push\n", readFile(t, workflow))
+}
+
+func TestMigrateManifestTracker_NoTrackerIsNoOp(t *testing.T) {
+	const manifest = "version: 1\ndefaults:\n  inference:\n    auth: vertex-wif\ngithub:\n  repos:\n    - name: acme/api\n"
+	res, path, err := migrateTracker(t, manifest, TrackerMigrationOptions{Write: true})
+	require.NoError(t, err)
+	assert.Empty(t, res.Layers)
+	assert.Empty(t, res.Blockers)
+	assert.False(t, res.Written)
+	assert.Equal(t, manifest, readFile(t, path))
+}
+
+// assertRefused checks that a migration with --write was refused with a
+// blocker containing want and that the manifest was not changed.
+func assertRefused(t *testing.T, content string, opts TrackerMigrationOptions, want ...string) *TrackerMigration {
+	t.Helper()
+	opts.Write = true
+	res, path, err := migrateTracker(t, content, opts)
+	require.NoError(t, err)
+	assert.False(t, res.Written)
+	require.NotEmpty(t, res.Blockers)
+	for _, w := range want {
+		assert.Contains(t, blockersText(res), w)
+	}
+	assert.Equal(t, content, readFile(t, path), "a refused migration leaves the manifest byte-identical")
+	return res
+}
+
+func TestMigrateManifestTracker_RefusesAllowedTargets(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  repos:
+    - name: acme/api
+      config:
+        runtime: claude
+        tracker:
+          github:
+            allowed_targets:
+              orgs: [acme-labs]
+              repos: [other/repo, acme/tools]
+`
+	res := assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config: tracker.github.allowed_targets`, "fullsend-ai/agents#2240")
+	// The planned connection carries exactly the same grants.
+	require.Len(t, res.Layers, 1)
+	require.NotNil(t, res.Layers[0].Replacement)
+	assert.Equal(t, &config.ConnectionAllowedTargets{Orgs: []string{"acme-labs"}, Repos: []string{"other/repo", "acme/tools"}}, res.Layers[0].Replacement.Connection.AllowedTargets)
+}
+
+const trackerMigrationJiraManifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+    tracker:
+      jira:
+        base_url: https://acme.atlassian.net
+        project: PROJ
+        run_label: fullsend
+        poll:
+          enabled: true
+          query: 'labels = fullsend'
+  repos:
+    - name: acme/api
+`
+
+func TestMigrateManifestTracker_RefusesJiraPolling(t *testing.T) {
+	res := assertRefused(t, trackerMigrationJiraManifest, TrackerMigrationOptions{},
+		"github.config: tracker.jira.poll.enabled is true",
+		"implicit grant for tracker.jira.project")
+	require.Len(t, res.Layers, 1)
+	rep := res.Layers[0].Replacement
+	require.NotNil(t, rep)
+	assert.Equal(t, "jira", rep.Connection.Kind)
+	assert.Equal(t, "https://acme.atlassian.net", rep.Connection.BaseURL)
+	assert.Equal(t, "fullsend", rep.Connection.JiraAgentStartLabel)
+	require.NotNil(t, rep.Source)
+	assert.Equal(t, []string{"PROJ"}, rep.Source.Projects)
+	assert.Equal(t, "labels = fullsend", *rep.Source.Query)
+	assert.True(t, rep.Source.DiscoveryEnabled())
+}
+
+func TestMigrateManifestTracker_RefusesTrackerReferences(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+    tracker:
+      github: {}
+  repos:
+    - name: acme/api
+      config:
+        agents:
+          - name: triage
+            harness:
+              overlays:
+                - when: 'has(config.tracker) && has(config.tracker.github)'
+                  env:
+                    sandbox:
+                      X: y
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config: agents "triage" reference config.tracker`)
+}
+
+func TestMigrateManifestTracker_RefusesPresetTracker(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: https://presets.example.com/base.yaml
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+`
+	preset := []byte("tracker:\n  gitlab: {}\nagents:\n  - name: code\n    harness:\n      overlays:\n        - when: has(config.tracker)\n          env:\n            sandbox:\n              X: y\n")
+	var loaded []string
+	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(_ context.Context, source, _ string) ([]byte, error) {
+		loaded = append(loaded, source)
+		return preset, nil
+	}}, "config_base https://presets.example.com/base.yaml declares tracker settings", "move its tracker settings",
+		`config_base https://presets.example.com/base.yaml: agents "code" reference config.tracker`)
+	assert.Equal(t, []string{"https://presets.example.com/base.yaml"}, loaded)
+
+	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
+		return []byte("tracker: [unterminated\n"), nil
+	}}, "config_base https://presets.example.com/base.yaml cannot be parsed")
+}
+
+func TestMigrateManifestTracker_MigratesMixedConfiguration(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+      config:
+        connections:
+          jira:
+            kind: jira
+            base_url: https://acme.atlassian.net
+`
+	res, path, err := migrateTracker(t, manifest, TrackerMigrationOptions{Write: true})
+	require.NoError(t, err)
+	require.Empty(t, res.Blockers)
+	assert.True(t, res.Written)
+	m := loadSetManifest(t, path)
+	assert.Nil(t, m.Defaults.Config.Writer().IssueTracking())
+	assert.Contains(t, m.Defaults.Config.Writer().ConfigConnections(), "github")
+	assert.Contains(t, m.GitHub.Repos[0].Config.Writer().ConfigConnections(), "jira")
+}
+
+func TestMigrateManifestTracker_RefusesUnresolvableConfiguration(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+      config:
+        entity_sources:
+          extra:
+            connection: missing
+            query: ""
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"]: the migrated configuration would not resolve`)
+}
+
+func TestMigrateManifestTracker_RefusesUnresolvableCurrentConfiguration(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+      config:
+        agents:
+          - name: triage
+            entities:
+              source: [nope]
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"]: the current configuration does not resolve`)
+}
+
+func TestMigrateManifestTracker_RefusesUnreadablePreset(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: https://presets.example.com/base.yaml
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
+		return nil, errors.New("connection refused")
+	}}, "config_base https://presets.example.com/base.yaml cannot be read (connection refused)")
+}
+
+func TestMigrateManifestTracker_RefusesProviderChangeAcrossLayers(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    tracker:
+      github: {}
+gitlab:
+  url: https://gitlab.example.com
+  config:
+    tracker:
+      gitlab: {}
+  repos:
+    - name: group/project
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{}, `gitlab.repos["group/project"]: the migration would change connections.github`)
+}
+
+func TestMigrateManifestTracker_RefusesConflictsInLayer(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    tracker:
+      jira:
+        base_url: https://acme.atlassian.net
+        project: PROJ
+    connections:
+      jira:
+        kind: jira
+        base_url: https://acme.atlassian.net
+    entity_sources:
+      jira:
+        projects: [PROJ]
+        query: ""
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{},
+		"defaults.config: connections.jira is already set next to tracker.jira",
+		"defaults.config: entity_sources.jira is already set next to tracker.jira")
+}
+
+func TestMigrateManifestTracker_RefusesAliasedLayer(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config: &shared
+    tracker:
+      github: {}
+  repos:
+    - name: acme/api
+      config: *shared
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config`, "is not a mapping in the manifest")
+}
+
+func TestMigrateManifestTracker_RefusesScalarTrackerForm(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  repos:
+    - name: acme/api
+      config:
+        tracker: github
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos[acme/api].config: uses the removed scalar tracker or create_issues form`)
+}
+
+func TestMigrateManifestTracker_Errors(t *testing.T) {
+	_, err := MigrateManifestTracker(context.Background(), "https://example.com/repos.yaml", TrackerMigrationOptions{})
+	assert.ErrorContains(t, err, "is a URL")
+
+	_, err = MigrateManifestTracker(context.Background(), filepath.Join(t.TempDir(), "missing.yaml"), TrackerMigrationOptions{})
+	assert.ErrorContains(t, err, "does not exist")
+
+	const invalid = "version: 1\ndefaults:\n  config:\n    tracker:\n      jira:\n        base_url: https://acme.atlassian.net\n"
+	_, path, err := migrateTracker(t, invalid, TrackerMigrationOptions{Write: true})
+	assert.ErrorContains(t, err, "is invalid")
+	assert.Equal(t, invalid, readFile(t, path))
+
+	readOnly := writeSetManifest(t, trackerMigrationSafeManifest)
+	require.NoError(t, os.Chmod(readOnly, 0o444))
+	if os.Geteuid() != 0 {
+		_, err = MigrateManifestTracker(context.Background(), readOnly, TrackerMigrationOptions{Write: true})
+		assert.ErrorContains(t, err, "read-only")
+	}
+	// A preview of a read-only manifest still works.
+	res, err := MigrateManifestTracker(context.Background(), readOnly, TrackerMigrationOptions{})
+	require.NoError(t, err)
+	assert.Len(t, res.Layers, 3)
+}

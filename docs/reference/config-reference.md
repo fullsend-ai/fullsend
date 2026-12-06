@@ -1364,6 +1364,16 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   `tracker` block (`0` is the most specific layer) and the compatibility-only
   command default.
 
+**Explicit migration of `repos.yaml`.**
+[`fullsend repos migrate-tracker`](../cli/repos.md#repos-migrate-tracker)
+moves the `tracker` blocks of the managed `config:` layers in `repos.yaml` to
+the same provider-named `connections` entries and `entity_sources.jira`. By
+default it only previews the changes; `--write` applies them atomically. It
+refuses, and leaves the manifest unchanged, when any affected repository would
+behave differently. For example, it refuses when a layer grants
+`allowed_targets` or enables Jira polling, because some consumers still read
+only `tracker` for those settings.
+
 **Compatibility.** `entity_sources`, entity connection kinds, and
 `agents[].entities` need a Fullsend release that reads managed configuration
 schema 4. `fullsend repos` refuses to render them for a repository whose
