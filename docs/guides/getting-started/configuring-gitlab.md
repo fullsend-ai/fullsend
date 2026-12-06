@@ -170,7 +170,8 @@ bridges disable expansion, and creator/HMAC authentication precedes caller
 link logging and credential selection. Non-command note bodies, such as bot
 review notes, are bounded to 270 Unicode characters with a truncation marker,
 the event's `state.labels` to a 1024-byte JSON prefix (fullsend's own
-control labels, `fullsend-fix` and `fullsend-no-fix`, are kept past it),
+control labels, `fullsend-fix`, `fullsend-no-fix`, and
+`fullsend-no-review`, are kept past it),
 and each other
 attacker-shaped single string (branch refs, the head_repo/base_repo paths,
 logins, the label name) to a 258-byte JSON prefix — a same-project MR
