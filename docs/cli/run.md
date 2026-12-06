@@ -664,6 +664,8 @@ Once any of the first three variables is set, built-in agents resolve only from 
 
 Source checks still apply. Files are recorded under Forgejo raw URLs: `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/commit/<sha>/<path>`. These URLs must be admitted by `allowed_remote_resources`. The Forgejo host is not one of the default prefixes, so add `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/` to `config.yaml`. Content is cached by SHA-256 and recorded in the fetch audit log. In offline mode, the pinned URLs resolve from the cache. `fullsend lint`, `fullsend dispatch --route` and the eval measurement manifest lookup use the same source.
 
+`fullsend poll --input-driver jira-poll` uses it too. The poller loads the built-in triage and code harnesses, and their companion files, from this source at the pinned commit. It matches Jira events against those triggers, so the matched definition is the one the dispatched run loads. If the configuration is incomplete or invalid, or a harness cannot be read, the poll fails before checkpoints advance. It never falls back to GitHub. Add the source's raw URL prefix to `allowed_remote_resources` for the poll as well.
+
 ## Forgejo runs
 
 On `--forge forgejo` (or in a Forgejo Actions job, where the runner sets

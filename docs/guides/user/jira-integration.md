@@ -105,7 +105,13 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
      [GitLab requirements](#requirements)). With no token, the lookup is
      anonymous and shares GitHub's unauthenticated API rate limit with other
      jobs using the same public IP address. A refused lookup fails the poll
-     before checkpoints advance.
+     before checkpoints advance. When a Forgejo agent-definition source is
+     configured (`FULLSEND_FORGEJO_URL`, `FULLSEND_FORGEJO_AGENTS_REPO` and
+     `FULLSEND_FORGEJO_AGENTS_REF`), the poller instead reads the built-in
+     agents from that repository at its pinned commit, as `fullsend run`
+     does. An invalid or unreadable source fails the poll and never falls
+     back to GitHub (see
+     [Agent definitions from a Forgejo instance](../../cli/run.md#agent-definitions-from-a-forgejo-instance)).
    - Every agent registered under `agents:` with a `source:` harness. An
      entry with a `source:` that has a built-in agent's name replaces that
      built-in.
@@ -1129,7 +1135,16 @@ for issues and merge requests.
   dispatches.
 - The effective config sets `tracker.jira.base_url`, `tracker.jira.project`,
   and `tracker.jira.poll.enabled: true` (see [Custom JQL](#custom-jql)).
-- When using built-in agents, the poll job needs HTTPS access to github.com,
+- When using built-in agents with a Forgejo agent-definition source
+  (`FULLSEND_FORGEJO_URL`, `FULLSEND_FORGEJO_AGENTS_REPO` and
+  `FULLSEND_FORGEJO_AGENTS_REF`), the poll job reads them from that instance
+  and never from GitHub. It needs HTTPS access to the Forgejo instance, and
+  `allowed_remote_resources` must include
+  `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/`. The github.com and
+  `GITHUB_TOKEN` requirements in the rest of this bullet then do not apply to
+  built-in resolution.
+  Without a Forgejo source (the default), the job resolves built-in agents
+  from GitHub, as described next. It needs HTTPS access to github.com,
   including `api.github.com` and `raw.githubusercontent.com`, to resolve and
   fetch `fullsend-ai/agents`. Set a GitHub token as a **masked, protected
   `GITHUB_TOKEN` CI/CD variable** in the GitLab project. This is the same
@@ -1818,7 +1833,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | `jira: set either FULLSEND_JIRA_TOKEN or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both` | Both credential types are set | Keep one. `repos install` removes the other set when you supply new credentials |
 | 200 on `/myself` but 403 on issue search | Org restricts personal API tokens for project data | Ask your Atlassian org admin to allow API token access for project data |
 | `::warning::jira-poll: selected N issue(s) but no agent matched any of their events` | The poller evaluated a `/fs-*` command or label change on the selected issues, but none matched an agent (ordinary comments are not counted). The warning lists each issue key and event, for example `PROJ-1 (comment_added /fs-code)`, and the agents considered | If the agent is missing from the list, check that it is not disabled under `agents:`. Otherwise, compare the event with the agent's harness `trigger:`, and check that the actor has the role the agent requires. See [Actor role resolution](#actor-role-resolution) |
-| `list triggered harnesses: no agents could be loaded` or `list triggered harnesses: some agents could not be loaded` | The poller could not fetch or load the harness of every agent it considers (`no agents`) or of at least one of them (`some agents`). The poller fails in both cases, so an event only the unavailable agent could match is not dropped. One cause is a network failure reaching the `fullsend-ai/agents` repository. Another is an `allowed_remote_resources` list that leaves it out | Check the `::error::harness dispatch: skipping` lines for each agent. No checkpoint advances, so the next poll run retries the same events |
+| `list triggered harnesses: no agents could be loaded` or `list triggered harnesses: some agents could not be loaded` | The poller could not fetch or load the harness of every agent it considers (`no agents`) or of at least one of them (`some agents`). The poller fails in both cases, so an event only the unavailable agent could match is not dropped. One cause is a network failure reaching the `fullsend-ai/agents` repository. Another is an `allowed_remote_resources` list that leaves it out. With a Forgejo agent-definition source configured, a misconfigured, unreachable or unpermitted source (for example a mutable ref, a Forgejo instance that cannot be reached, or an `allowed_remote_resources` list without `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/`) produces the same error, reported as `built-in agent <name>: resolve failed: ...` | Check the `::error::harness dispatch: skipping` lines for each agent. No checkpoint advances, so the next poll run retries the same events |
 | No dispatches produced | No changes since last poll | Check the `lastCheck` entity property on the issue — the poller only dispatches for changes newer than this timestamp |
 | Agent comments or label changes re-dispatch in a loop | A different Jira account posted the agent output than the one the poller authenticates as | The poller classifies its own `/myself` account as `actor.kind: bot` and filters those events. The built-in agents post with the poller's own `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`. Confirm that a custom agent which posts comments or labels uses the same credential, not another account's token. Human follow-up, including `/fs-triage`, still dispatches |
 | Your own comments or label changes never dispatch | The poller's `FULLSEND_JIRA_TOKEN` belongs to your own Jira account | The poller classifies its own `/myself` account as `actor.kind: bot`, so that account's comments (including `/fs-triage`) and label changes are filtered with no error. Give the poller a dedicated account; see [Use a dedicated account for the poller](#use-a-dedicated-account-for-the-poller) |

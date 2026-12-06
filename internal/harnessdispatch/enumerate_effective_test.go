@@ -2,6 +2,7 @@ package harnessdispatch
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,10 +31,10 @@ func newBuiltinStub(t *testing.T, triggers map[string]string, unavailable ...str
 	return &builtinStub{t: t, dir: t.TempDir(), triggers: triggers, unavailable: unavailable}
 }
 
-func (s *builtinStub) resolve(_ context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool) {
+func (s *builtinStub) resolve(_ context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool, error) {
 	s.requested = append(s.requested, name)
 	if slices.Contains(s.unavailable, name) {
-		return "", opts, false
+		return "", opts, false, nil
 	}
 	body := "agent: agents/" + name + ".md\nrole: " + name + "\nslug: fullsend-ai-" + name +
 		"\nmodel: opus\nimage: ghcr.io/fullsend-ai/fullsend-sandbox:latest\n"
@@ -42,7 +43,7 @@ func (s *builtinStub) resolve(_ context.Context, name string, opts harness.Compo
 	}
 	path := filepath.Join(s.dir, name+".yaml")
 	require.NoError(s.t, os.WriteFile(path, []byte(body), 0o644))
-	return path, opts, true
+	return path, opts, true, nil
 }
 
 func loadYAMLConfig(t *testing.T, dir, yamlText string) config.ConfigReader {
@@ -192,14 +193,33 @@ func TestListEffectiveTriggeredHarnesses_ResolveFailures(t *testing.T) {
 		assert.Contains(t, err.Error(), "built-in agent triage: harness could not be resolved")
 	})
 
+	t.Run("resolver error is annotated and returned", func(t *testing.T) {
+		buf := captureAnnotations(t)
+		dir := t.TempDir()
+		cfg := loadYAMLConfig(t, dir, "version: \"1\"\n")
+		stub := newBuiltinStub(t, map[string]string{"triage": effectiveTestTrigger})
+		resolve := func(ctx context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool, error) {
+			if name == "code" {
+				return "", opts, false, errors.New("agent source misconfigured")
+			}
+			return stub.resolve(ctx, name, opts)
+		}
+		out, err := ListEffectiveTriggeredHarnesses(context.Background(), dir, cfg, nil, resolve)
+		require.Error(t, err)
+		assert.Nil(t, out, "an incomplete list is never returned")
+		assert.Contains(t, err.Error(), "some agents could not be loaded")
+		assert.Contains(t, err.Error(), "built-in agent code: resolve failed: agent source misconfigured")
+		assert.Contains(t, buf.String(), "::error::harness dispatch: skipping built-in agent code: resolve failed: agent source misconfigured")
+	})
+
 	t.Run("built-in load failure is annotated", func(t *testing.T) {
 		buf := captureAnnotations(t)
 		dir := t.TempDir()
 		cfg := loadYAMLConfig(t, dir, "version: \"1\"\n")
 		stub := newBuiltinStub(t, map[string]string{"triage": effectiveTestTrigger})
-		resolve := func(ctx context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool) {
+		resolve := func(ctx context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool, error) {
 			if name == "code" {
-				return filepath.Join(dir, "missing.yaml"), opts, true
+				return filepath.Join(dir, "missing.yaml"), opts, true, nil
 			}
 			return stub.resolve(ctx, name, opts)
 		}
