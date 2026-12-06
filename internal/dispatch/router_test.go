@@ -351,6 +351,69 @@ func TestHarnessRouter_OpenedReviewNotInValidSet(t *testing.T) {
 	}
 }
 
+func TestHarnessRouter_OpenedNoReviewLabelBlocked(t *testing.T) {
+	r := NewHarnessRouter([]string{"review"})
+
+	event := &NormalizedEvent{
+		Entity:     Entity{Kind: "change_proposal", ID: 8},
+		Transition: Transition{Kind: "opened"},
+		Actor:      Actor{ID: "alice", Role: "write"},
+		State:      State{Labels: []string{noReviewLabel}},
+	}
+
+	stages, reason, err := r.RouteWithReason(event)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("expected no stages when %s is set, got %v", noReviewLabel, stages)
+	}
+	if !strings.Contains(reason, noReviewLabel) {
+		t.Fatalf("reason = %q, want it to name %q", reason, noReviewLabel)
+	}
+}
+
+func TestHarnessRouter_SlashCommandReviewDespiteNoReviewLabel(t *testing.T) {
+	r := NewHarnessRouter([]string{"review"})
+
+	event := &NormalizedEvent{
+		Entity:     Entity{Kind: "change_proposal", ID: 8},
+		Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-review", Body: "/fs-review"}},
+		Actor:      Actor{ID: "alice", Role: "triage"},
+		State: State{
+			Labels:         []string{noReviewLabel},
+			ChangeProposal: &ChangeProposalState{IsFork: false},
+		},
+	}
+
+	stages, err := r.Route(event)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(stages) != 1 || stages[0] != "review" {
+		t.Fatalf("expected [review] for /fs-review on a labeled PR, got %v", stages)
+	}
+}
+
+func TestIsControlLabel(t *testing.T) {
+	tests := []struct {
+		label string
+		want  bool
+	}{
+		{noFixLabel, true},
+		{fixOptInLabel, true},
+		{noReviewLabel, true},
+		{"ready-for-review", false},
+		{"fullsend-no-review-extra", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := IsControlLabel(tt.label); got != tt.want {
+			t.Errorf("IsControlLabel(%q) = %v, want %v", tt.label, got, tt.want)
+		}
+	}
+}
+
 func TestHarnessRouter_Synchronized(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -360,6 +423,7 @@ func TestHarnessRouter_Synchronized(t *testing.T) {
 		want   []string
 	}{
 		{name: "same-project change proposal routes to review", agents: []string{"review", "fix"}, kind: "change_proposal", state: State{ChangeProposal: &ChangeProposalState{}}, want: []string{"review"}},
+		{name: "no-review label skips", agents: []string{"review", "fix"}, kind: "change_proposal", state: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{noReviewLabel}}, want: nil},
 		{name: "fork change proposal denied", agents: []string{"review", "fix"}, kind: "change_proposal", state: State{ChangeProposal: &ChangeProposalState{IsFork: true}}, want: nil},
 		{name: "unknown change proposal origin denied", agents: []string{"review", "fix"}, kind: "change_proposal", want: nil},
 		{name: "review not in valid set", agents: []string{"fix", "retro"}, kind: "change_proposal", state: State{ChangeProposal: &ChangeProposalState{}}, want: nil},
@@ -1205,10 +1269,13 @@ func TestHarnessRouter_RouteWithReason(t *testing.T) {
 		{name: "opened jira", agents: []string{"triage"}, event: &NormalizedEvent{Entity: issue, Source: Source{System: "jira"}, Transition: Transition{Kind: "opened"}}, wantReason: "opened jira work item is not routed"},
 		{name: "opened triage missing", agents: []string{"review"}, event: &NormalizedEvent{Entity: issue, Source: Source{System: "gitlab"}, Transition: Transition{Kind: "opened"}}, wantReason: `agent "triage" is not installed`},
 		{name: "opened review missing", agents: []string{"triage"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "opened"}}, wantReason: `agent "review" is not installed`},
+		{name: "opened no-review label", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "opened"}, State: State{Labels: []string{noReviewLabel}}}, wantReason: noReviewLabel},
 		{name: "opened other entity", agents: []string{"review"}, event: &NormalizedEvent{Entity: Entity{Kind: "other"}, Transition: Transition{Kind: "opened"}}, wantReason: "opened other is not routed"},
 		{name: "synchronized work item", agents: []string{"review"}, event: &NormalizedEvent{Entity: issue, Transition: Transition{Kind: "synchronized"}}, wantReason: "synchronized work_item is not routed"},
 		{name: "synchronized fork", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "synchronized"}, State: forkState}, wantReason: "use /fs-review"},
+		{name: "synchronized no-review label", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "synchronized"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{noReviewLabel}}}, wantReason: noReviewLabel},
 		{name: "synchronized review missing", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "synchronized"}, State: sameState}, wantReason: `agent "review" is not installed`},
+		{name: "fs-review on labeled PR", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "triage"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{noReviewLabel}}}, wantStages: []string{"review"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

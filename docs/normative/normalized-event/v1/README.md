@@ -544,8 +544,9 @@ two forms:
   overlays and root-span telemetry see the same fields as on GitHub — with
   two bounds: `state.labels` is truncated to a 1024-byte JSON prefix
   (entries past the bound are dropped, except fullsend's own control
-  labels, `fullsend-fix` and `fullsend-no-fix`, which the bound keeps
-  so the fix kill switch survives it), and each other attacker-shaped
+  labels, `fullsend-fix`, `fullsend-no-fix`, and `fullsend-no-review`,
+  which the bound keeps so those kill switches survive it), and each
+  other attacker-shaped
   single string the event carries (branch refs, the head_repo/base_repo
   paths, logins,
   the label name) to a 258-byte JSON prefix — a same-project MR carries
@@ -565,9 +566,9 @@ two forms:
   invisible, so a negative-label guard (`!("hold" in event.state.labels)`)
   is unsafe: any label the forge returns before the guarded one can push it
   past the bound and make the guard match. The control labels
-  `fullsend-fix` and `fullsend-no-fix` are the exception: the bound
-  keeps them, so the repo's own no-fix gate cannot be pushed out by
-  padding labels. The payload's flat top-level
+  `fullsend-fix`, `fullsend-no-fix`, and `fullsend-no-review` are the
+  exception: the bound keeps them, so the repo's own stop gates cannot
+  be pushed out by padding labels. The payload's flat top-level
   `labels` key is dropped in this form — labels travel only at
   `_normalized_event.state.labels`.
 - **Comment-only fallback.** Otherwise, for a note event, `_normalized_event`

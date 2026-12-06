@@ -317,7 +317,8 @@ falling back.
 In the complete form the
 event's `state.labels` is bounded to a 1024-byte JSON prefix; entries past
 the bound are dropped, except fullsend's own control labels (`fullsend-fix`,
-`fullsend-no-fix`), which the bound keeps so the fix kill switch survives it.
+`fullsend-no-fix`, `fullsend-no-review`), which the bound keeps so those
+kill switches survive it.
 A non-command comment body is bounded to 270 runes.
 Each other attacker-shaped single string (branch refs, the
 head_repo/base_repo paths, logins, the label name) is bounded to a 258-byte

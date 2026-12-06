@@ -345,6 +345,12 @@ jobs:
             [[ -z "${login}" || "${login}" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || skip "a login has an unexpected format"
           done
 
+          # Labels are not on the workflow_run payload. Read only whether
+          # fullsend-no-review is present from the PR already fetched
+          # above; do not put raw label names in GITHUB_OUTPUT.
+          HAS_NO_REVIEW=$(jq -r 'any(.labels[]?; .name == "fullsend-no-review")' "${PR_FILE}")
+          [[ "${HAS_NO_REVIEW}" == "true" || "${HAS_NO_REVIEW}" == "false" ]] || skip "the no-review label flag is malformed"
+
           # The same fields the issue_comment path merges into the event
           # payload (see "Resolve PR head for issue_comment events").
           PR_JSON=$(jq -c '{number, html_url,
@@ -359,6 +365,7 @@ jobs:
             echo "action=${ACTION}"
             echo "author=${AUTHOR}"
             echo "closer=${CLOSER}"
+            echo "no_review_label=${HAS_NO_REVIEW}"
             echo "pr_file=${PR_FILE}"
             echo "pr_json<<${DELIM}"
             echo "${PR_JSON}"
@@ -395,6 +402,7 @@ jobs:
           FORK_PR_ACTION: ${{ steps.fork-pr.outputs.action }}
           FORK_PR_AUTHOR: ${{ steps.fork-pr.outputs.author }}
           FORK_PR_CLOSER: ${{ steps.fork-pr.outputs.closer }}
+          FORK_PR_NO_REVIEW: ${{ steps.fork-pr.outputs.no_review_label }}
         run: |
           set -euo pipefail
 
@@ -630,8 +638,10 @@ jobs:
               fi
               case "${EVENT_ACTION}" in
                 opened|synchronize|ready_for_review)
-                  if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
-                    STAGE="review"
+                  if ! has_label "fullsend-no-review" "${PR_LABELS}"; then
+                    if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
+                      STAGE="review"
+                    fi
                   fi
                   ;;
                 labeled)
@@ -671,8 +681,10 @@ jobs:
                 else
                   ROUTED_ACTION="${FORK_PR_ACTION}"
                   ROUTED_SENDER="${FORK_PR_AUTHOR}"
-                  if is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
-                    STAGE="review"
+                  if [[ "${FORK_PR_NO_REVIEW}" != "true" ]]; then
+                    if is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
+                      STAGE="review"
+                    fi
                   fi
                 fi
                 {

@@ -44,11 +44,12 @@ const TransportLabelsLimit = 1024
 // BoundTransportLabels returns labels unchanged when their JSON
 // serialization fits TransportLabelsLimit, and otherwise the longest
 // prefix that does — plus every control label the prefix dropped
-// (IsControlLabel): the router's no-fix gate and the shipped agent
-// triggers evaluate the bounded list, so a stop label pushed past the
-// byte cap by padding labels would fail that gate open, and a kill
-// switch must survive its own transport bound. The kept control labels
-// (~32 JSON bytes for both) ride inside the worst-case budget margin
+// (IsControlLabel): the router's no-fix and no-review gates and the
+// shipped agent triggers evaluate the bounded list, so a stop label
+// pushed past the byte cap by padding labels would fail that gate open,
+// and a kill switch must survive its own transport bound. The kept
+// control labels (~50 JSON bytes for the three) ride inside the
+// worst-case budget margin
 // (TestBoundTransportLabels_KeepsControlLabels pins both the keep and
 // the budget fit), and keeping one can only suppress or enable what the
 // gates already decided — anyone who can label the work item can add or

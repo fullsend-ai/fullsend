@@ -52,7 +52,7 @@ These labels track where an issue is in the pipeline:
 
 Labels are mutually exclusive where it matters — the pipeline enforces this. You generally don't need to manage labels manually.
 
-On PRs, a separate set of control labels governs the [fix agent](../../agents/fix.md#control-labels). These are not pipeline state — you apply `fullsend-fix` or `fullsend-no-fix` to steer fix runs, and the fix agent applies `needs-human` when it needs you:
+On PRs, a separate set of control labels governs the [fix agent](../../agents/fix.md#control-labels). These are not pipeline state — you apply `fullsend-fix` or `fullsend-no-fix` to steer fix runs, and the fix agent applies `needs-human` when it needs you. To pause automatic review on one PR, apply `fullsend-no-review` ([review agent](../../agents/review.md#control-labels)).
 
 | Label | Meaning | What happens next |
 |-------|---------|-------------------|
@@ -142,7 +142,7 @@ The code agent:
 
 ### Stage 3: Review
 
-**Triggered by:** `pull_request` events on same-repo PRs (PR opened, push to PR branch, marked ready for review, or labeled `ready-for-review`), or `/fs-review` on a PR comment. On GitHub, PRs from forks get the same automatic review through the managed `fullsend-fork-pr.yaml` workflow, which hands the event to the shim from the default branch (see [Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)); the author of an outside contributor's fork PR is not authorized, and the `ready-for-review` label does not start a fork PR review, so someone with triage access or higher comments `/fs-review`.
+**Triggered by:** `pull_request` events on same-repo PRs (PR opened, push to PR branch, marked ready for review, or labeled `ready-for-review`), or `/fs-review` on a PR comment. Automatic dispatch from those `pull_request` events is paused while the PR has `fullsend-no-review`; `/fs-review` still runs ([review agent](../../agents/review.md#control-labels)). On GitHub, PRs from forks get the same automatic review through the managed `fullsend-fork-pr.yaml` workflow, which hands the event to the shim from the default branch (see [Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)); the author of an outside contributor's fork PR is not authorized, and the `ready-for-review` label does not start a fork PR review, so someone with triage access or higher comments `/fs-review`.
 
 The review swarm:
 
