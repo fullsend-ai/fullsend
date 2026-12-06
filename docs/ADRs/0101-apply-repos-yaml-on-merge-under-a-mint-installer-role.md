@@ -100,6 +100,25 @@ computer.
   `fullsend-ai/fullsend`. That workflow must run on a push to the default
   branch. The token is only for the calling repository. When a manifest lists
   other repositories, this workflow does not apply the manifest to them.
+- **Bind `installer`/`write` to one workflow run.** Today the mint has one list
+  of allowed workflow files for all roles. It does not read the event or the
+  ref of a run. Thus any allowed workflow, on any event and any branch, can
+  receive any role and level. The mint must add a policy for each role and
+  level:
+  - The policy names the workflow files that can receive the level, as full
+    paths. For `installer`/`write`, this is only the reusable apply workflow.
+  - The policy can limit the `event_name` claim. For `installer`/`write`, the
+    event must be `push`.
+  - The policy can require that the `ref` claim is the default branch of the
+    calling repository. The OIDC token does not contain the default branch.
+    Thus the mint reads it from the GitHub API with the role's App.
+  - Roles and levels without a policy do not change.
+
+  A deployment environment with a branch policy is not sufficient as the only
+  check. GitHub makes an environment with no protection rules when a job names
+  an environment that does not exist. An admin can also remove the branch
+  policy. The mint cannot see these settings. An environment check can be an
+  added check.
 - **No foreign grants for `installer`.** Today a repository can let another
   repository receive tokens for it. It lists that repository in a
   `FULLSEND_FOREIGN_<ROLE>_REPOS` variable
@@ -159,7 +178,12 @@ then shows each difference from `repos.yaml`.
   repositories other than the repository that holds the manifest. A foreign
   grant cannot change this, because the mint refuses foreign grants for the
   `installer` role.
-- The mint must change before this workflow can operate. It must refuse
-  foreign grants for one role. Experiment 0033 in `fullsend-ai/experiments`
-  found that today a foreign grant gives `installer` tokens to another
-  repository.
+- The mint must change before this workflow can operate. It must bind a role
+  and level to workflow files, events and the default branch. It must also
+  refuse foreign grants for one role. Experiment 0033 in
+  `fullsend-ai/experiments` found that the mint today gives `installer`/`write`
+  to other workflows, on pull requests and other branches, and to other
+  repositories through a foreign grant.
+- Each `installer`/`write` request costs four more GitHub API calls: an
+  installation lookup, a `metadata: read` token, a repository read and the
+  `installer` token. Apply runs only after a merge, so the cost is small.
