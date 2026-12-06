@@ -57,7 +57,7 @@ func TestBoundTransportLabels_SingleOverBoundLabelDropsAll(t *testing.T) {
 
 func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	pad := strings.Repeat("p", 40)
-	labels := make([]string, 0, 26)
+	labels := make([]string, 0, 27)
 	for i := 0; i < 24; i++ {
 		labels = append(labels, pad)
 	}
@@ -67,8 +67,8 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") || !slices.Contains(bounded, "fullsend-no-review") {
 		t.Fatalf("bounded labels = %v, want all control labels kept past the byte cap", bounded)
 	}
-	if enc, err := json.Marshal(bounded); err != nil || len(enc) > TransportLabelsLimit+40 {
-		t.Errorf("bounded labels with the control labels kept are %d JSON bytes (err %v), want at most the bound plus the control labels' ~32 bytes", len(enc), err)
+	if enc, err := json.Marshal(bounded); err != nil || len(enc) > TransportLabelsLimit+60 {
+		t.Errorf("bounded labels with the control labels kept are %d JSON bytes (err %v), want at most the bound plus the control labels' ~50 bytes", len(enc), err)
 	}
 	// The original slice is untouched: the keep builds a new slice rather
 	// than mutating the caller's backing array.
