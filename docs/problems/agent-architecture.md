@@ -261,7 +261,10 @@ The multi-agent framework space is expanding rapidly, with new entries appearing
   [ADR 0071](../ADRs/0071-share-github-api-cache-with-read-only-mint-tokens.md)
   permits equivalent read-only roles to share a minted token for the same
   authorized scope, with each request independently authorized and attributed;
-  write identities remain per-role.
+  write identities remain per-role. Repository-scoped role attestations use
+  Sigstore keyless signing with workflow OIDC to provide cross-agent identity
+  for non-label events across forges and Jira under
+  [ADR 0168](../ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md).
 - How do we test the interaction model? Can we simulate adversarial scenarios (injection attempts, unauthorized changes, agent disagreements) in a sandbox repo?
 - How does the two-phase review model work in practice? Does the code agent run all six sub-agents locally, or a subset? Is the pre-PR review a lighter version? (Depends on [agent-infrastructure.md](agent-infrastructure.md) — what compute is available where.)
 - What's the iteration limit before human escalation? Too low and humans get pulled in constantly. Too high and the system wastes resources on unresolvable conflicts.
