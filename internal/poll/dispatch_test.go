@@ -1865,11 +1865,12 @@ func TestBoundTransportLabelsSingleOverBoundLabelDropsAll(t *testing.T) {
 }
 
 // TestBoundTransportLabels_KeepsControlLabels pins the labels bound's
-// control-label keep (dispatch.IsControlLabel): fullsend-no-fix and
-// fullsend-fix survive the byte cap however much padding sorts ahead of
-// them, so the router's no-fix gate — which evaluates the bounded list
-// both doors hand it — can never fail open on its own kill switch, and
-// the worst-case payload with them kept still fits the chunk budget.
+// control-label keep (dispatch.IsControlLabel): fullsend-no-fix,
+// fullsend-fix, and fullsend-no-review survive the byte cap however much
+// padding sorts ahead of them, so the router's no-fix and no-review
+// gates — which evaluate the bounded list both doors hand it — can never
+// fail open on their own kill switch, and the worst-case payload with
+// them kept still fits the chunk budget.
 func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 	// Twenty-four forty-character pad labels overflow the 1024-byte JSON
 	// bound (2 + 24*42 + 23 = 1033 bytes with quotes and commas), pushing
@@ -1879,10 +1880,10 @@ func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		labels = append(labels, pad)
 	}
-	labels = append(labels, "fullsend-fix", "fullsend-no-fix")
+	labels = append(labels, "fullsend-fix", "fullsend-no-fix", "fullsend-no-review")
 	bounded := dispatch.LogBoundTransportLabels("test control labels", labels)
-	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") {
-		t.Fatalf("bounded labels = %v, want both control labels kept past the byte cap", bounded)
+	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") || !slices.Contains(bounded, "fullsend-no-review") {
+		t.Fatalf("bounded labels = %v, want all control labels kept past the byte cap", bounded)
 	}
 	if enc, err := json.Marshal(bounded); err != nil || len(enc) > dispatch.TransportLabelsLimit+40 {
 		t.Errorf("bounded labels with the control labels kept are %d JSON bytes (err %v), want at most the bound plus the control labels' ~32 bytes", len(enc), err)
@@ -1936,7 +1937,7 @@ func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 	// bound still transports as the complete form within the chunk
 	// budget, control labels carried.
 	event, worst := worstCaseAttackerEvent()
-	withControl := append(append([]string{}, worst.State.Labels...), "fullsend-fix", "fullsend-no-fix")
+	withControl := append(append([]string{}, worst.State.Labels...), "fullsend-fix", "fullsend-no-fix", "fullsend-no-review")
 	worst.State.Labels = withControl
 	event.Labels = withControl
 	data, err := buildEventPayload(event, &worst)
@@ -1947,7 +1948,7 @@ func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 		t.Errorf("worst-case payload with control labels kept is %d base64 characters, over the %d budget", n, maxEventPayloadChunks*dispatchPayloadChunkSize)
 	}
 	ev := payloadEvent(t, data)
-	if !slices.Contains(ev.State.Labels, "fullsend-no-fix") || !slices.Contains(ev.State.Labels, "fullsend-fix") {
+	if !slices.Contains(ev.State.Labels, "fullsend-no-fix") || !slices.Contains(ev.State.Labels, "fullsend-fix") || !slices.Contains(ev.State.Labels, "fullsend-no-review") {
 		t.Errorf("transported labels = %d entries, want the control labels carried in the complete form", len(ev.State.Labels))
 	}
 }

@@ -141,8 +141,9 @@ than depending on either.
   dispatch door bounds them to a 1024-byte JSON prefix, like the
   [GitLab dispatch payload](README.md#gitlab-dispatch-payload), so user
   labels past the bound never reach the harness on this transport
-  (fullsend's own control labels, `fullsend-fix` and `fullsend-no-fix`,
-  are kept past the bound, like on the GitLab transport); an `/fs-*`
+  (fullsend's own control labels, `fullsend-fix`, `fullsend-no-fix`,
+  and `fullsend-no-review`, are kept past the bound, like on the GitLab
+  transport); an `/fs-*`
   command body that does not fit the dispatch budget fails the dispatch
   instead of arriving shortened. On the GitLab target a command body is
   carried whole through normalization so the door measures the complete

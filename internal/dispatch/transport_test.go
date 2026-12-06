@@ -61,18 +61,18 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		labels = append(labels, pad)
 	}
-	labels = append(labels, "fullsend-fix", "fullsend-no-fix")
+	labels = append(labels, "fullsend-fix", "fullsend-no-fix", "fullsend-no-review")
 
 	bounded := BoundTransportLabels(labels)
-	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") {
-		t.Fatalf("bounded labels = %v, want both control labels kept past the byte cap", bounded)
+	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") || !slices.Contains(bounded, "fullsend-no-review") {
+		t.Fatalf("bounded labels = %v, want all control labels kept past the byte cap", bounded)
 	}
 	if enc, err := json.Marshal(bounded); err != nil || len(enc) > TransportLabelsLimit+40 {
 		t.Errorf("bounded labels with the control labels kept are %d JSON bytes (err %v), want at most the bound plus the control labels' ~32 bytes", len(enc), err)
 	}
 	// The original slice is untouched: the keep builds a new slice rather
 	// than mutating the caller's backing array.
-	if !slices.Equal(labels[len(labels)-2:], []string{"fullsend-fix", "fullsend-no-fix"}) {
+	if !slices.Equal(labels[len(labels)-3:], []string{"fullsend-fix", "fullsend-no-fix", "fullsend-no-review"}) {
 		t.Errorf("input labels mutated: %v", labels)
 	}
 
@@ -91,6 +91,9 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	}
 	if !slices.Contains(bounded, "fullsend-no-fix") {
 		t.Errorf("bounded labels = %v, want fullsend-no-fix kept past the cut", bounded)
+	}
+	if !slices.Contains(bounded, "fullsend-no-review") {
+		t.Errorf("bounded labels = %v, want fullsend-no-review kept past the cut", bounded)
 	}
 }
 
