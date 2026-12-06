@@ -261,6 +261,84 @@ github:
 	assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config: agents "triage" reference config.tracker`)
 }
 
+func TestMigrateManifestTracker_RefusesOtherTrackerExpressions(t *testing.T) {
+	for name, when := range map[string]string{
+		"bracket access": `config['tracker'].github != null`,
+		"membership":     `'tracker' in config`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+    tracker:
+      github: {}
+  repos:
+    - name: acme/api
+      config:
+        agents:
+          - name: triage
+            harness:
+              overlays:
+                - when: "` + strings.ReplaceAll(when, `"`, `\"`) + `"
+                  env:
+                    sandbox:
+                      X: y
+`
+			assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config: agents "triage" reference config.tracker`)
+		})
+	}
+}
+
+func TestMigrateManifestTracker_RefusesForgejoDefaultsTrackerReference(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    tracker:
+      github: {}
+    agents:
+      - name: triage
+        harness:
+          overlays:
+            - when: 'has(config.tracker)'
+              env:
+                sandbox:
+                  X: y
+forgejo:
+  instances:
+    - alias: home
+      url: https://git.example.com/forgejo
+      repos:
+        - name: org/app
+`
+	assertRefused(t, manifest, TrackerMigrationOptions{}, `defaults.config: agents "triage" reference config.tracker`)
+}
+
+func TestMigrateManifestTracker_PresetErrorsHideCredentials(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: https://user:s3cret@presets.example.com/base.yaml?token=q7secret
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+`
+	res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(_ context.Context, source, _ string) ([]byte, error) {
+		return nil, errors.New("fetching " + source + ": connection refused")
+	}}, `config_base "https://user:xxxxx@presets.example.com/base.yaml" cannot be read`)
+	assert.NotContains(t, blockersText(res), "s3cret")
+	assert.NotContains(t, blockersText(res), "q7secret")
+}
+
 func TestMigrateManifestTracker_RefusesPresetTracker(t *testing.T) {
 	const manifest = `version: 1
 defaults:
@@ -280,13 +358,13 @@ github:
 	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(_ context.Context, source, _ string) ([]byte, error) {
 		loaded = append(loaded, source)
 		return preset, nil
-	}}, "config_base https://presets.example.com/base.yaml declares tracker settings", "move its tracker settings",
-		`config_base https://presets.example.com/base.yaml: agents "code" reference config.tracker`)
+	}}, `config_base "https://presets.example.com/base.yaml" declares tracker settings`, "move its tracker settings",
+		`config_base "https://presets.example.com/base.yaml": agents "code" reference config.tracker`)
 	assert.Equal(t, []string{"https://presets.example.com/base.yaml"}, loaded)
 
 	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
 		return []byte("tracker: [unterminated\n"), nil
-	}}, "config_base https://presets.example.com/base.yaml cannot be parsed")
+	}}, `config_base "https://presets.example.com/base.yaml" cannot be parsed`)
 }
 
 func TestMigrateManifestTracker_MigratesMixedConfiguration(t *testing.T) {
@@ -372,7 +450,7 @@ github:
 `
 	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
 		return nil, errors.New("connection refused")
-	}}, "config_base https://presets.example.com/base.yaml cannot be read (connection refused)")
+	}}, `config_base "https://presets.example.com/base.yaml" cannot be read (connection refused)`)
 }
 
 func TestMigrateManifestTracker_RefusesProviderChangeAcrossLayers(t *testing.T) {

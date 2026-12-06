@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +34,16 @@ import (
 // trackerConfigReference is the harness CEL variable path that only legacy
 // tracker settings populate (internal/harness BuildConfigMap).
 const trackerConfigReference = "config.tracker"
+
+// trackerWordRE and configWordRE detect, in a harness scalar, the two
+// identifiers a CEL expression needs to depend on config.tracker. Matching
+// them independently (rather than the literal config.tracker) also catches
+// config['tracker'], 'tracker' in config, and optional-field forms, and
+// errs toward refusing when independence cannot be established.
+var (
+	trackerWordRE = regexp.MustCompile(`\btracker\b`)
+	configWordRE  = regexp.MustCompile(`\bconfig\b`)
+)
 
 // TrackerMigrationLayer is one config layer whose tracker block the
 // migration replaces.
@@ -135,7 +147,9 @@ func MigrateManifestTracker(ctx context.Context, manifestPath string, opts Track
 			continue
 		}
 		candidates[layer.path] = true
-		res.Layers = append(res.Layers, planTrackerLayer(layer, t, &res.Blockers))
+		planned, layerBlockers := planTrackerLayer(layer, t)
+		res.Layers = append(res.Layers, planned)
+		res.Blockers = append(res.Blockers, layerBlockers...)
 	}
 	if len(res.Layers) == 0 {
 		return res, nil
@@ -208,23 +222,24 @@ func entryConfigPath(forgeName, name string) string {
 	return forgeName + ".repos[" + strconv.Quote(name) + "].config"
 }
 
-// planTrackerLayer translates one layer's tracker block and appends the
-// reasons it cannot be migrated to blockers.
-func planTrackerLayer(layer manifestLayerRef, t *config.TrackingConfig, blockers *[]string) TrackerMigrationLayer {
+// planTrackerLayer translates one layer's tracker block and returns it with
+// the reasons it cannot be migrated.
+func planTrackerLayer(layer manifestLayerRef, t *config.TrackingConfig) (TrackerMigrationLayer, []string) {
+	var blockers []string
 	out := TrackerMigrationLayer{Path: layer.path, Tracker: t}
 	rep, err := config.TrackerLayerReplacementFor(t)
 	if err != nil {
-		*blockers = append(*blockers, fmt.Sprintf("%s.tracker: %v", layer.path, err))
-		return out
+		blockers = append(blockers, fmt.Sprintf("%s.tracker: %v", layer.path, err))
+		return out, blockers
 	}
 	out.Replacement = rep
 	provider := rep.Provider
 	if _, ok := layer.cfg.Writer().ConfigConnections()[provider]; ok {
-		*blockers = append(*blockers, fmt.Sprintf("%s: connections.%s is already set next to tracker.%s; remove one of them so the layer declares the %s connection once, then re-run the migration", layer.path, provider, provider, provider))
+		blockers = append(blockers, fmt.Sprintf("%s: connections.%s is already set next to tracker.%s; remove one of them so the layer declares the %s connection once, then re-run the migration", layer.path, provider, provider, provider))
 	}
 	if rep.Source != nil {
 		if _, ok := layer.cfg.Writer().ConfigEntitySources()[provider]; ok {
-			*blockers = append(*blockers, fmt.Sprintf("%s: entity_sources.%s is already set next to tracker.%s; remove one of them, then re-run the migration", layer.path, provider, provider))
+			blockers = append(blockers, fmt.Sprintf("%s: entity_sources.%s is already set next to tracker.%s; remove one of them, then re-run the migration", layer.path, provider, provider))
 		}
 	}
 	// The checks below cover behavior that current consumers derive only
@@ -235,12 +250,12 @@ func planTrackerLayer(layer manifestLayerRef, t *config.TrackingConfig, blockers
 		if provider == config.TrackingProviderJira {
 			grant += " (including the implicit grant for tracker.jira.project)"
 		}
-		*blockers = append(*blockers, fmt.Sprintf("%s: %s would move to connections.%s.allowed_targets, but the triage and retro agents read creation targets only from tracker settings (fullsend-ai/agents#2240), so cross-repository issue creation would stop; keep tracker.%s until those agents read connection allowed_targets", layer.path, grant, provider, provider))
+		blockers = append(blockers, fmt.Sprintf("%s: %s would move to connections.%s.allowed_targets, but the triage and retro agents read creation targets only from tracker settings (fullsend-ai/agents#2240), so cross-repository issue creation would stop; keep tracker.%s until those agents read connection allowed_targets", layer.path, grant, provider, provider))
 	}
 	if rep.Source != nil && rep.Source.DiscoveryEnabled() {
-		*blockers = append(*blockers, fmt.Sprintf("%s: tracker.jira.poll.enabled is true, but the Jira poller polls an explicit entity_sources.jira only when an enabled agent binds it in entities.source, and this migration does not create agent bindings, so Jira polling would stop; keep tracker.jira until the poller supports migrated sources", layer.path))
+		blockers = append(blockers, fmt.Sprintf("%s: tracker.jira.poll.enabled is true, but the Jira poller polls an explicit entity_sources.jira only when an enabled agent binds it in entities.source, and this migration does not create agent bindings, so Jira polling would stop; keep tracker.jira until the poller supports migrated sources", layer.path))
 	}
-	return out
+	return out, blockers
 }
 
 // applyTrackerLayerEdits returns orig with each translated layer's tracker
@@ -356,23 +371,24 @@ func checkAffectedRepos(ctx context.Context, before, after *Manifest, candidates
 			var preset []byte
 			if resolved.Config != "" {
 				source := firstNonEmpty(entry.ConfigBase.Source, before.Defaults.ConfigBase.Source)
+				display := displayPresetSource(source)
 				data, err := loadPreset(ctx, resolved.Config, resolved.ConfigHash)
 				if err != nil {
-					report("preset-load\x00"+source, fmt.Sprintf("%s: config_base %s cannot be read (%v), so it cannot be checked for inherited tracker settings; make it readable, then re-run the migration", label, source, err))
+					report("preset-load\x00"+source, fmt.Sprintf("%s: config_base %q cannot be read (%s), so it cannot be checked for inherited tracker settings; make it readable, then re-run the migration", label, display, sanitizeSourceError(err, source)))
 					continue
 				}
 				preset = data
 				presetCfg, err := config.ParsePerRepoConfigWriter(preset)
 				if err != nil {
-					report("preset-parse\x00"+source, fmt.Sprintf("%s: config_base %s cannot be parsed (%v); fix it, then re-run the migration", label, source, err))
+					report("preset-parse\x00"+source, fmt.Sprintf("%s: config_base %q cannot be parsed (%s); fix it, then re-run the migration", label, display, sanitizeSourceError(err, source)))
 					continue
 				}
 				if presetCfg.IssueTracking() != nil {
-					report("preset-tracker\x00"+source, fmt.Sprintf("%s: config_base %s declares tracker settings, which the repository would inherit next to the migrated connections once repos.yaml no longer overrides them; "+
-						"this command cannot rewrite the preset: move its tracker settings to connections and entity_sources in the preset source, then re-run the migration", label, source))
+					report("preset-tracker\x00"+source, fmt.Sprintf("%s: config_base %q declares tracker settings, which the repository would inherit next to the migrated connections once repos.yaml no longer overrides them; "+
+						"this command cannot rewrite the preset: move its tracker settings to connections and entity_sources in the preset source, then re-run the migration", label, display))
 				}
 				if names := agentsReferencingTracker(presetCfg); len(names) > 0 {
-					report("preset-overlay\x00"+source, trackerReferenceBlocker("config_base "+source, names))
+					report("preset-overlay\x00"+source, trackerReferenceBlocker("config_base "+strconv.Quote(display), names))
 				}
 			}
 			for _, l := range layers {
@@ -414,7 +430,44 @@ func checkAffectedRepos(ctx context.Context, before, after *Manifest, candidates
 			}
 		}
 	}
+	// Forgejo repositories render only defaults.config, so a migrated
+	// defaults.config is checked here even when no GitHub or GitLab
+	// repository inherits it.
+	if before.Forgejo != nil && candidates["defaults.config"] && before.Defaults.Config.IsSet() {
+		if names := agentsReferencingTracker(before.Defaults.Config.Writer()); len(names) > 0 {
+			report("overlay\x00defaults.config", trackerReferenceBlocker("defaults.config", names))
+		}
+	}
 	return blockers
+}
+
+// displayPresetSource returns source in a form safe to print: a URL source
+// loses its userinfo password, query, and fragment.
+func displayPresetSource(source string) string {
+	u, err := url.Parse(source)
+	if err != nil || u.Scheme == "" {
+		return source
+	}
+	u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
+	return u.Redacted()
+}
+
+// sanitizeSourceError returns err's text with the credential-bearing parts
+// of source (the raw source, userinfo password, and query) replaced.
+func sanitizeSourceError(err error, source string) string {
+	msg := err.Error()
+	u, perr := url.Parse(source)
+	if perr != nil || u.Scheme == "" {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, source, displayPresetSource(source))
+	if pw, ok := u.User.Password(); ok && pw != "" {
+		msg = strings.ReplaceAll(msg, pw, "xxxxx")
+	}
+	if u.RawQuery != "" {
+		msg = strings.ReplaceAll(msg, u.RawQuery, "xxxxx")
+	}
+	return msg
 }
 
 // trackerReferenceBlocker reports agents of layer whose harness block
@@ -425,7 +478,7 @@ func trackerReferenceBlocker(layer string, agents []string) string {
 }
 
 // agentsReferencingTracker returns the agents entries of r whose harness
-// block mentions config.tracker. (Agent entry triggers cannot reference the
+// block can depend on config.tracker. (Agent entry triggers cannot reference the
 // config variable.)
 func agentsReferencingTracker(r config.PerRepoConfigReader) []string {
 	var names []string
@@ -434,7 +487,7 @@ func agentsReferencingTracker(r config.PerRepoConfigReader) []string {
 		if a.Harness != nil {
 			if v, err := a.Harness.MarshalYAML(); err == nil {
 				if n, ok := v.(*yaml.Node); ok {
-					found = yamlMentions(n, trackerConfigReference, map[*yaml.Node]bool{})
+					found = yamlReferencesTracker(n, map[*yaml.Node]bool{})
 				}
 			}
 		}
@@ -445,20 +498,21 @@ func agentsReferencingTracker(r config.PerRepoConfigReader) []string {
 	return names
 }
 
-// yamlMentions reports whether any key or scalar under n contains s.
-func yamlMentions(n *yaml.Node, s string, seen map[*yaml.Node]bool) bool {
+// yamlReferencesTracker reports whether any scalar under n can depend on the
+// legacy config.tracker variable: it names both config and tracker.
+func yamlReferencesTracker(n *yaml.Node, seen map[*yaml.Node]bool) bool {
 	if n == nil || seen[n] {
 		return false
 	}
 	seen[n] = true
-	if strings.Contains(n.Value, s) {
+	if configWordRE.MatchString(n.Value) && trackerWordRE.MatchString(n.Value) {
 		return true
 	}
-	if n.Alias != nil && yamlMentions(n.Alias, s, seen) {
+	if n.Alias != nil && yamlReferencesTracker(n.Alias, seen) {
 		return true
 	}
 	for _, c := range n.Content {
-		if yamlMentions(c, s, seen) {
+		if yamlReferencesTracker(c, seen) {
 			return true
 		}
 	}

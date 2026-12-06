@@ -67,8 +67,8 @@ func TrackerLayerReplacementFor(t *TrackingConfig) (*TrackerLayerReplacement, er
 		// Only the reserved provider-default names imply their kind.
 		out.Connection.Kind = conn.Kind
 	}
-	if t := conn.AllowedTargets; len(t.Orgs)+len(t.Groups)+len(t.Repos)+len(t.Projects) > 0 {
-		out.Connection.AllowedTargets = t.clone()
+	if targets := conn.AllowedTargets; len(targets.Orgs)+len(targets.Groups)+len(targets.Repos)+len(targets.Projects) > 0 {
+		out.Connection.AllowedTargets = targets.clone()
 	}
 	if src, ok := ec.Sources[provider]; ok {
 		query, discovery := src.Query, src.Discovery
