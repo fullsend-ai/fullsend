@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -411,6 +412,38 @@ func (c *LiveClient) CloseChangeProposal(ctx context.Context, owner, repo string
 		return fmt.Errorf("close merge request !%d: %w", number, err)
 	}
 	resp.Body.Close()
+	return nil
+}
+
+// AddMergeRequestLabels atomically appends labels to an existing merge
+// request using GitLab's add_labels parameter, avoiding the
+// read-modify-write race of replacing the full label set. Adding a label
+// the MR already carries is a no-op. A label that does not already exist
+// is created automatically when the caller may create labels; when the
+// caller cannot create labels GitLab drops it and still answers 200, so
+// the response is decoded and a missing label is an error rather than a
+// success.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
+	if len(newLabels) == 0 {
+		return nil
+	}
+	object := fmt.Sprintf("merge request !%d", number)
+	path := fmt.Sprintf("/projects/%s/merge_requests/%d", projectPath(owner, repo), number)
+
+	applied, err := c.addLabels(ctx, path, object, newLabels, true)
+	if err != nil {
+		return err
+	}
+	if applied == nil {
+		// Treat an unverifiable response as a failure: reporting success
+		// without seeing the label is how a kill switch silently no-ops.
+		return fmt.Errorf("cannot verify label application on %s: response carried no labels", object)
+	}
+	for _, want := range newLabels {
+		if !slices.Contains(applied, want) {
+			return fmt.Errorf("label %q was not applied to %s: GitLab drops labels the credential cannot create", want, object)
+		}
+	}
 	return nil
 }
 
