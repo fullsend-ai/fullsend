@@ -253,6 +253,20 @@ HTML comment in the body. For Jira, the marker is stored as a comment
 entity property (Jira has no HTML comments, so a body-embedded marker
 would be visible to users).
 
+On GitHub, when you post with one of these agent result markers, your
+identity's earlier comments with the same marker are minimized as
+outdated. They collapse, and a reader can still expand them.
+
+- `<!-- fullsend:review-agent -->`
+- `<!-- fullsend:review-skip -->`
+- `<!-- fullsend:triage-agent -->`
+- `<!-- fullsend:prioritize-agent -->`
+- `<!-- fullsend:risk-assessment -->`
+
+Minimizing is best effort: if it fails, the earlier comments stay
+expanded. GitLab and Jira cannot minimize comments, and other markers
+never minimize anything.
+
 ```bash
 echo "Triage complete. See PR #99." | fullsend issues post-comment \
   --fullsend-dir .fullsend \
@@ -272,7 +286,6 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
 | `--result` | No | Path to comment body file, or `-` for stdin (default: `-`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--dry-run` | No | Print what would be posted without posting anything |
-| `--keep-history` | No | Deprecated: no effect. Every result is posted as a new comment; the flag stays accepted so existing callers keep working |
 | `--only-if-exists` | No | Post only when an earlier comment with this marker exists, so a run with no earlier comment posts nothing. Use it for an all-clear result, so it follows earlier findings at the end of the thread while a clean first run posts nothing. Only a comment whose author is exactly the identity posting matches; if that identity cannot be resolved, the command fails without posting. |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies defaults from its `config.yaml` when flags are omitted, including the [Jira connection settings](#jira-connection-settings) |
 

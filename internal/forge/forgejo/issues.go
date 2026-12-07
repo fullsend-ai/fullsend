@@ -417,3 +417,10 @@ func (c *LiveClient) DeleteIssueComment(ctx context.Context, owner, repo string,
 func (c *LiveClient) MinimizeComment(_ context.Context, nodeID, _ string) error {
 	return fmt.Errorf("minimizing comment %q: %w", nodeID, forge.ErrNotSupported)
 }
+
+// ListCommentMinimizedStates is not supported: Forgejo cannot minimize
+// comments (see MinimizeComment). It returns an error wrapping
+// forge.ErrNotSupported.
+func (c *LiveClient) ListCommentMinimizedStates(_ context.Context, _, _ string, number int) (map[string]bool, error) {
+	return nil, fmt.Errorf("reading minimized comment states on #%d: %w", number, forge.ErrNotSupported)
+}

@@ -162,6 +162,11 @@ repo baseline and overrides)
 
 **Decided:**
 
+- Static peer context: harnesses may declare concise guidance about their
+  capabilities and limits for recipients whose effective entity slots match.
+  Fullsend selects notes after harness composition and repository bindings are
+  resolved. These notes do not affect authorization or dispatch
+  ([ADR 0178](ADRs/0178-give-agents-context-about-enabled-peers.md)).
 - Output schema enforcement: a harness post-script validates every agent's
   output against a declared JSON schema on the host. Non-compliant output
   triggers a retry (capped); exhaustion is a hard failure — no unvalidated
@@ -353,7 +358,11 @@ repo baseline and overrides)
 **Open questions:**
 
 - Does the harness live inside the sandbox (configuring the agent from within its isolation boundary) or outside it (preparing the environment before the agent starts)? (Security hooks are injected as a runner-owned `hooks.json` loaded via `--settings`; see [ADR 0027](ADRs/0027-allowed-and-disallowed-tools-for-agents.md). General harness placement remains open.)
-- How is codebase context assembled? (See [codebase-context.md](problems/codebase-context.md).)
+- How is codebase context assembled? (Static peer context is selected by
+  effective entity slots in
+  [ADR 0178](ADRs/0178-give-agents-context-about-enabled-peers.md); broader
+  repository and organization context remains open; see
+  [codebase-context.md](problems/codebase-context.md).)
 - How do we version and test harness configurations? (See [testing-agents.md](problems/testing-agents.md).) (Functional tests in fullsend-ai/agents test the full pipeline including harness-assembled configuration — [ADR 0052](ADRs/0052-functional-tests-for-agent-pipelines.md), [ADR 0139](ADRs/0139-agent-functional-test-suite-lives-in-agents-repo.md). Harness versioning is decided in [ADR 0127](ADRs/0127-harness-schema-versioning-and-field-types.md); per-version field-value schemas remain open.)
 
 ## Agent Runtime
@@ -563,8 +572,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   input drivers to discover work from remote systems (Jira first), coordinates
   via source-native write-then-verify locks, and feeds the same dispatch pipeline
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
-  scope is per-repo mode only. In the target state the `jira-poll` driver no
-  longer uses those locks (see the next item).
+  scope is per-repo mode only. The `jira-poll` driver no longer uses those
+  locks (see the next item).
 - Jira poll candidate selection (target state): one poller per repository
   reads every issue that changed within the backfill window
   (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
@@ -699,10 +708,27 @@ The existing design principle is that [the repo is the coordinator](problems/age
   human events; explicit or overlay minima remain target behavior. Non-GitHub
   event paths map source-native roles to normalized roles without cross-system
   identity verification. Bot actors are migrating to provider-backed exact role
-  resolution: adapters classify actors from source-native metadata; recognized bots receive a
-  canonical `actor.bot_role` such as `review`, and bot actors retain
-  `actor.role: none` with `actor.role_verified` reflecting completion of the
-  bot-role lookup; unknown or unresolved bots fail closed on non-label paths.
+  resolution: adapters classify actors from source-native metadata; recognized
+  bots receive a canonical `actor.bot_role` such as `review`, and bot actors
+  retain `actor.role: none` with `actor.role_verified` reflecting completion of
+  the bot-role lookup; unknown or unresolved bots fail closed on non-label
+  paths ([ADR 0107](ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)).
+  Under ADR 0168's target state, Fullsend-authored non-label contributions use
+  repository-scoped Sigstore keyless attestations based on workflow OIDC in
+  preference to provider lookup. Implementations must continue to follow the
+  current Authorization v1 and NormalizedEvent v1 contracts until a versioned
+  contract update defines how verified attestations populate normalized actor
+  fields and how each source transitions to signed identity. During migration,
+  provider lookup remains a fallback for legacy objects and sources without a
+  carrier; a present but invalid attestation fails closed. Under this target
+  behavior, a create event whose stable object identity is not yet attested
+  does not dispatch under ADR 0107; the writer must attach the finalized
+  signature and cause a follow-up dispatch. The target protocol's initial
+  carriers cover comments, reviews, and issue or pull-request content across
+  forges and Jira where the platform OIDC issuer and metadata carrier are
+  supported. Signatures bind role and run context to source content, but do not
+  make that content trustworthy or grant platform permissions.
+  Cross-repo verification remains open ([ADR 0168](ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md)).
   A verified human label addition separately grants `triage`-equivalent
   authority for its exact accepted transition and proven projection without
   synthesizing a verified actor role; a higher harness minimum also requires
@@ -1377,7 +1403,7 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ║ │   SafeDownload repo: sanitized, host settings restored    │ ║
                  ║ │   hooks, symlinks and ancestry overrides removed          │ ║
                  ║ │   downloaded Git config rebuilt from declared format      │ ║
-                 ║ │   shallow state restored from pre-upload snapshot         │ ║
+                 ║ │   shallow state restored, or verified deepen kept         │ ║
                  ║ │ Post-agent secret scan (redact from extracted output).    │ ║
                  ║ │                                                           │ ║
                  ║ │ Post-script (scripts/post-code.sh, with PUSH_TOKEN):      │ ║

@@ -25,7 +25,6 @@ forge: github                        # Hosting platform: github, gitlab, forgejo
 
 # ── Operations ───────────────────────────────────────────────
 kill_switch: false                   # Emergency stop — disables all agent dispatch when true
-keep_history: true                   # Deprecated: no effect (every result is posted as a new comment)
 
 # ── Runtime ──────────────────────────────────────────────────
 runtime: claude                      # Default agent runtime: claude, pi, codex, opencode
@@ -209,13 +208,17 @@ repository. Uses pointer semantics in the layered config system — `nil`
 (omitted) falls through to parent; an explicit `false` is a local decision
 that does not fall through.
 
-### `keep_history`
-
-Deprecated: no effect. Sticky comments were removed, so every result from
-post-review, post-comment, and issues post-comment is posted as a new
-comment at the end of the thread and nothing is folded into "Previous
-run" blocks. The field stays accepted (and `--keep-history` with it) so
-existing configs keep working until a cleanup removes it.
+**Migration from `keep_history`:** the top-level `keep_history` key is
+removed. A repository's own `.fullsend/config.yaml` (and
+`config.base.yaml`) still loads with the key present — the layered loader
+ignores unknown keys — but managed `repos.yaml` `config:` blocks now reject
+it through strict validation with an `unknown field "keep_history"` error:
+delete the key from managed blocks. The key has had no effect since sticky
+comments were removed (#9334); every result is posted as a new comment. The
+`--keep-history` flag on the posting commands (`issues post-comment`,
+`fullsend post-comment`, `fullsend post-review`) stays as a hidden no-op so
+pre-cleanup post-scripts keep working; it is not listed in `--help` and no
+removal release is scheduled yet.
 
 ### `runtime`
 
@@ -265,7 +268,7 @@ Roles do not scope agents registered with a `source`.
 
 Registered agent sources and per-agent tuning. Each entry identifies an agent
 by source URL or local path, with optional overrides for runtime, model,
-effort, sub-agent models, the trigger and harness settings.
+effort, sub-agent models, the trigger, harness settings and entity bindings.
 
 - **`source`** — URL (must include `#sha256=<64-hex-char>` integrity hash) or
   local path. URL sources must be covered by `allowed_remote_resources`.
@@ -1320,6 +1323,11 @@ copies the effective source list. Additional slots need an explicit,
 nonempty list. Every name must support the slot's kind, so a Jira source used
 with a change-proposal target needs an explicit `target: [native]`. Only the
 `source` slot schedules work.
+
+A non-empty `entities` map alone makes a valid override-only entry for a
+built-in agent, as a `runtime`, `model`, `effort`, `subagents`, `trigger` or
+`harness` setting does. An empty (`entities: {}`) or null (`entities: ~`) map
+sets nothing, so an entry with only a name and such a map is rejected.
 
 #### Legacy `tracker` translation
 

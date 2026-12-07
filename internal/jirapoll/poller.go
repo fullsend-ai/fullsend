@@ -1,6 +1,7 @@
 // Package jirapoll implements a polling-based input driver for Jira,
 // converting issue comments, label changes, and status transitions into
-// NormalizedEvents per ADR 0063's write-then-verify coordination protocol.
+// NormalizedEvents per ADR 0063, with one poller per target repository and
+// no per-issue lock (ADR 0085).
 package jirapoll
 
 import (
@@ -19,8 +20,6 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/randutil"
-
-	"github.com/google/uuid"
 )
 
 // EventMatcher evaluates a normalized event against harness CEL triggers
@@ -55,26 +54,14 @@ type Poller struct {
 	matcher             EventMatcher
 	opts                Options
 	dispatches          []DispatchRecord
-	sleepFn             func(context.Context, time.Duration) // overridable for testing
-	rosters             map[string]*projectRoster            // project key → role roster loaded this cycle
-	userGroups          map[string][]jira.UserGroupInfo      // accountID → GetUserGroups result, cached per cycle
-	statusCategoryCache map[string]string                    // status name → statusCategory key, reset each cycle
-	selfAccountID       string                               // authenticated Jira account from GetMyself; used to classify self-authored events as bot
-	eventsSeen          int                                  // events converted this cycle
-	eventsInvalid       int                                  // events skipped this cycle because they failed validation
-	eventsMatchErrors   int                                  // events dropped this cycle because matcher.Match errored
-	unmatched           []unmatchedEvent                     // validated events this cycle that matched no agent
-}
-
-// ctxSleep sleeps for d or until ctx is cancelled, whichever comes first,
-// so a cancelled poll (e.g. a killed CI job) doesn't block on lock jitter.
-func ctxSleep(ctx context.Context, d time.Duration) {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-	case <-ctx.Done():
-	}
+	rosters             map[string]*projectRoster       // project key → role roster loaded this cycle
+	userGroups          map[string][]jira.UserGroupInfo // accountID → GetUserGroups result, cached per cycle
+	statusCategoryCache map[string]string               // status name → statusCategory key, reset each cycle
+	selfAccountID       string                          // authenticated Jira account from GetMyself; used to classify self-authored events as bot
+	eventsSeen          int                             // events converted this cycle
+	eventsInvalid       int                             // events skipped this cycle because they failed validation
+	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
+	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
 }
 
 // New creates a Jira Poller with the given options.
@@ -85,9 +72,6 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.N == 0 {
 		opts.N = 5
 	}
-	if opts.StaleThreshold == 0 {
-		opts.StaleThreshold = 900 * time.Second
-	}
 	if opts.FirstPollBackfillWindow == 0 {
 		opts.FirstPollBackfillWindow = 24 * time.Hour
 	}
@@ -95,13 +79,13 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 		client:  client,
 		matcher: matcher,
 		opts:    opts,
-		sleepFn: ctxSleep,
 	}
 }
 
-// Run executes a single poll cycle per ADR 0063.
+// Run executes a single poll cycle per ADR 0063. The caller must keep two
+// cycles for one target repository from overlapping: with no lock, they
+// would dispatch the same requests twice (ADR 0085, Decision item 1).
 func (p *Poller) Run(ctx context.Context) error {
-	cycleID := uuid.New().String()
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
 	p.unmatched = nil
@@ -117,7 +101,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		return fmt.Errorf("invalid poll scope: %w", err)
 	}
 
-	// Auth preflight: verify credentials before any discovery, lock, or
+	// Auth preflight: verify credentials before any discovery or
 	// checkpoint operations. Without this, bad credentials cause Jira to
 	// treat the request as unauthenticated and return empty results —
 	// indistinguishable from a genuinely quiet project.
@@ -141,13 +125,10 @@ func (p *Poller) Run(ctx context.Context) error {
 		return fmt.Errorf("search candidates: %w", err)
 	}
 
-	// Step 2: Filter locked issues, clean up stale locks, and drop the
-	// issues with nothing new since their lastCheck (ADR 0160), so an
-	// already-handled issue does not take a slot from a fresh request.
-	active, unlocked, err := p.filterLocked(ctx, candidates)
-	if err != nil {
-		return fmt.Errorf("filter locked: %w", err)
-	}
+	// Step 2: Drop the issues with nothing new since their lastCheck
+	// (ADR 0160), so an already-handled issue does not take a slot from a
+	// fresh request.
+	active := p.filterActive(ctx, candidates)
 
 	// Step 3: Randomly select min(N, len(active)) candidates.
 	selected := selectRandom(active, p.opts.N)
@@ -174,7 +155,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	var processErrors int
 	for _, issue := range selected {
 		start := len(p.dispatches)
-		checkpoint, err := p.processIssue(ctx, issue, cycleID)
+		checkpoint, err := p.processIssue(ctx, issue)
 		if err != nil {
 			var rle *roleLoadError
 			if errors.As(err, &rle) {
@@ -295,8 +276,8 @@ func (p *Poller) Run(ctx context.Context) error {
 		}
 	}
 
-	log.Printf("poll complete: %d candidates, %d unlocked, %d active, %d selected, %d dispatches",
-		len(candidates), unlocked, len(active), len(selected), len(p.dispatches))
+	log.Printf("poll complete: %d candidates, %d active, %d selected, %d dispatches",
+		len(candidates), len(active), len(selected), len(p.dispatches))
 	p.warnNoMatch(len(selected))
 	if dispatchErrors > 0 {
 		return fmt.Errorf("failed to dispatch records for %d issue(s); their lastCheck was not advanced, so they are retried next cycle: %w", dispatchErrors, firstDispatchErr)
@@ -467,7 +448,7 @@ func (p *Poller) searchCandidates(ctx context.Context, jql string) ([]jira.Issue
 // ID, which stays the same when an issue moves between projects of the
 // set, or its key when Jira serves no ID. Jira can return the same issue
 // twice when results shift between the pages of one search; processing it
-// once per cycle keeps its lock, checkpoint and dispatches single.
+// once per cycle keeps its checkpoint and dispatches single.
 func uniqueIssues(issues []jira.Issue) []jira.Issue {
 	seen := make(map[string]bool, len(issues))
 	unique := issues[:0:0]
@@ -486,48 +467,20 @@ func uniqueIssues(issues []jira.Issue) []jira.Issue {
 	return unique
 }
 
-// filterLocked removes locked issues, cleans up stale locks, and keeps
-// only the unlocked issues with new activity (see hasNewActivity). It
-// returns those, with the number of unlocked issues. If every candidate is
-// dropped by a failing lock-property read or a failing stale-lock release
-// (e.g. broken auth, or read-only credentials that cannot write entity
-// properties), it returns an error instead of silently reporting zero
-// unlocked issues, which would otherwise be indistinguishable from a
-// genuinely quiet Jira project. Issues with nothing new are not errors.
-func (p *Poller) filterLocked(ctx context.Context, issues []jira.Issue) ([]jira.Issue, int, error) {
+// filterActive keeps the candidates with new activity (see hasNewActivity)
+// and logs the cycle's clamped lastCheck values once. It neither reads nor
+// writes lock properties, including those left by earlier versions
+// (ADR 0085, Decision item 1).
+func (p *Poller) filterActive(ctx context.Context, issues []jira.Issue) []jira.Issue {
 	var active []jira.Issue
-	var unlocked int
 	var clamped clampReport
-	var readErrors, releaseErrors int
 	for _, issue := range issues {
-		lock, err := p.readLock(ctx, issue.Key)
-		if err != nil {
-			log.Printf("WARNING: reading lock for %s: %v (skipping)", issue.Key, err)
-			readErrors++
-			continue
-		}
-		if lock != nil {
-			if isLockStale(*lock, p.opts.StaleThreshold) {
-				log.Printf("cleaning stale lock on %s (age > %s)", issue.Key, p.opts.StaleThreshold)
-				if err := p.releaseLock(ctx, issue.Key, lock.ID); err != nil {
-					log.Printf("WARNING: cleaning stale lock for %s: %v", issue.Key, err)
-					releaseErrors++
-					continue
-				}
-			} else {
-				continue
-			}
-		}
-		unlocked++
 		if p.hasNewActivity(ctx, issue, &clamped) {
 			active = append(active, issue)
 		}
 	}
-	if len(issues) > 0 && readErrors+releaseErrors == len(issues) {
-		return nil, 0, fmt.Errorf("all %d candidates dropped by lock errors (%d reads, %d stale-lock releases failed)", len(issues), readErrors, releaseErrors)
-	}
 	clamped.log()
-	return active, unlocked, nil
+	return active
 }
 
 // hasNewActivity reports whether issue has activity after its lastCheck:
@@ -553,6 +506,8 @@ func (p *Poller) hasNewActivity(ctx context.Context, issue jira.Issue, clamped *
 	switch lc.clamp {
 	case clampFuture:
 		clamped.future = append(clamped.future, issue.Key)
+	case clampInvalid:
+		clamped.invalid = append(clamped.invalid, issue.Key)
 	case clampFloor:
 		// Idle with activity after the stored value: that activity is
 		// itself older than the backfill window, so it is not replayed.
@@ -577,9 +532,10 @@ const gapTolerance = time.Second
 // clampReport collects the candidates whose lastCheck the activity filter
 // clamped in one cycle.
 type clampReport struct {
-	gap    []string // stored before the window, activity after it (beyond gapTolerance) but also before the window
-	old    []string // stored before the window, nothing lost
-	future []string // stored more than two minutes ahead of now, treated as unset
+	gap     []string // stored before the window, activity after it (beyond gapTolerance) but also before the window
+	old     []string // stored before the window, nothing lost
+	future  []string // stored more than two minutes ahead of now, treated as unset
+	invalid []string // stored value not a timestamp, treated as unset
 }
 
 // log writes one line for the cycle when any lastCheck was clamped. The
@@ -598,6 +554,9 @@ func (r clampReport) log() {
 	}
 	if len(r.future) > 0 {
 		parts = append(parts, "lastCheck in the future, treated as unset: "+strings.Join(r.future, ", "))
+	}
+	if len(r.invalid) > 0 {
+		parts = append(parts, "lastCheck not a timestamp, treated as unset: "+strings.Join(r.invalid, ", "))
 	}
 	if len(parts) == 0 {
 		return
@@ -620,34 +579,17 @@ func selectRandom(items []jira.Issue, n int) []jira.Issue {
 	return items[:n]
 }
 
-// processIssue acquires the lock, detects changes, converts, routes, and
-// dispatches. It returns the checkpoint value the caller should advance
+// processIssue confirms write access, detects changes, converts, routes,
+// and dispatches. It returns the checkpoint value the caller should advance
 // lastCheck to once the dispatch file has been durably written (zero if
 // there is nothing to advance) — it does not commit the checkpoint itself.
-func (p *Poller) processIssue(ctx context.Context, issue jira.Issue, cycleID string) (time.Time, error) {
-	// Attempt lock.
-	acquired, err := p.attemptLock(ctx, issue.Key, cycleID)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("lock %s: %w", issue.Key, err)
+func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (time.Time, error) {
+	// Confirm write access before reading the issue's comments and history
+	// (ADR 0085, Decision item 1). A failure yields no records: Run warns
+	// and goes on, and a cycle in which every issue fails ends in an error.
+	if err := p.checkWriteAccess(ctx, issue.Key); err != nil {
+		return time.Time{}, fmt.Errorf("check write access to %s: %w", issue.Key, err)
 	}
-	if !acquired {
-		log.Printf("lock contention on %s, skipping", issue.Key)
-		return time.Time{}, nil
-	}
-	// KNOWN LIMITATION: the lock covers the change-detection window only.
-	// It is released here at the end of processIssue — before writeDispatches
-	// runs and before the downstream dispatch step consumes the records — so
-	// it does not provide the through-dispatch-scheduling ownership ADR 0063
-	// describes; that handoff is part of the same tracked follow-up as the
-	// lastCheck dispatch-confirmation note below. The lock is also never
-	// renewed while an issue is processed: a cycle stalled longer than
-	// StaleThreshold can have its lock reclaimed as stale by a concurrent
-	// poller, which may duplicate dispatches for the same activity.
-	defer func() {
-		if err := p.releaseLock(ctx, issue.Key, cycleID); err != nil {
-			log.Printf("WARNING: releasing lock for %s: %v", issue.Key, err)
-		}
-	}()
 
 	// Read lastCheck.
 	lastCheck, err := p.readLastCheck(ctx, issue.Key)

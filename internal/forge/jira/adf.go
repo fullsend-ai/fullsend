@@ -117,8 +117,10 @@ func adfBlockContent(parent ast.Node, source []byte, depth int, restricted bool)
 		// handles both single-block (no blank lines inside the
 		// markup) and multi-block (blank lines split the <details>
 		// opening, body, and closing across several AST siblings)
-		// forms, since sticky.BuildUpdatedBody produces the latter
-		// while hand-written Markdown typically produces the former.
+		// forms, since comments posted by pre-#9334 CLIs — which
+		// folded prior results into <details> blocks — produce the
+		// latter while hand-written Markdown typically produces the
+		// former.
 		if !restricted {
 			if expand, next := tryDetailsExpand(c, source, depth); expand != nil {
 				content = append(content, expand)
@@ -144,9 +146,12 @@ var summaryInnerTagPattern = regexp.MustCompile(`<[^>]*>`)
 
 // stickyHistorySentinelPattern matches sticky history sentinel comments
 // on their own line, for stripping from <details> body content before
-// re-parsing as Markdown. These sentinels are metadata used by
-// sticky.BuildUpdatedBody for history reconstruction and must not
-// become visible text inside the rendered ADF expansion.
+// re-parsing as Markdown. Pre-#9334 CLIs wrapped the history they folded
+// into <details> blocks with these sentinels; comments those CLIs posted
+// still sit unedited on old pull requests, and the sentinels must not
+// become visible text inside the rendered ADF expansion. Kept as a
+// read-side shim until such comments have aged out of the threads Jira
+// quotes (#9517 removed the machinery that wrote them).
 var stickyHistorySentinelPattern = regexp.MustCompile(`(?m)^\s*<!--\s*sticky:history-(?:start|end)\s*-->\s*$`)
 
 // tryDetailsExpand checks whether c is an HTML block opening a
@@ -159,10 +164,11 @@ var stickyHistorySentinelPattern = regexp.MustCompile(`(?m)^\s*<!--\s*sticky:his
 //   - Single-block: the entire <details>…</details> is one goldmark
 //     HTMLBlock (no blank lines inside), common in hand-written Markdown.
 //
-//   - Multi-block: blank lines inside the markup (as produced by
-//     sticky.BuildUpdatedBody) cause goldmark to split the opening tag,
-//     body, and closing tag across separate AST siblings. The function
-//     collects siblings until it finds the </details> closing block.
+//   - Multi-block: blank lines inside the markup (as produced by the
+//     pre-#9334 CLIs that folded prior results into <details> blocks)
+//     cause goldmark to split the opening tag, body, and closing tag
+//     across separate AST siblings. The function collects siblings
+//     until it finds the </details> closing block.
 //
 // Returns (expand, nextSibling) on success, or (nil, nil) if c is
 // not a <details> opener — in which case adfBlockContent processes c
@@ -277,7 +283,10 @@ func isDetailsClose(raw string) bool {
 
 // isStickyHistorySentinel reports whether raw is a sticky history
 // sentinel HTML comment (<!-- sticky:history-start --> or
-// <!-- sticky:history-end -->).
+// <!-- sticky:history-end -->). Read-side shim: the machinery that wrote
+// these sentinels is gone (#9517), but comments posted by pre-#9334 CLIs
+// still carry them, so they are recognized and skipped here until those
+// comments have aged out of the threads Jira quotes.
 func isStickyHistorySentinel(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	return trimmed == "<!-- sticky:history-start -->" ||

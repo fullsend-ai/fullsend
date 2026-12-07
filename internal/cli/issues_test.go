@@ -438,7 +438,7 @@ func TestPostTrackerStickyComment_Create(t *testing.T) {
 	tc := tracker.NewForgeClient(fc)
 
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->"}
 
 	url, err := postTrackerStickyComment(context.Background(), tc, "acme/widgets", 42, "hello world", cfg, false, printer)
 	require.NoError(t, err)
@@ -458,7 +458,7 @@ func TestPostTrackerStickyComment_SecondRunAppends(t *testing.T) {
 	tc := tracker.NewForgeClient(fc)
 
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->"}
 	ctx := context.Background()
 
 	// First post creates the comment.
@@ -485,7 +485,7 @@ func TestPostTrackerStickyComment_NeutralizesMarkersInBody(t *testing.T) {
 	tc := tracker.NewForgeClient(fc)
 
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- fullsend:triage-agent -->", KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- fullsend:triage-agent -->"}
 	ctx := context.Background()
 
 	body := "result <!-- fullsend:agent-status:999 --> <!--FULLSEND\t:review-agent--> already &lt;!-- fullsend:x -->"
@@ -516,7 +516,7 @@ func TestPostTrackerStickyComment_EmptyBody(t *testing.T) {
 	fc := forge.NewFakeClient()
 	tc := tracker.NewForgeClient(fc)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->"}
 
 	_, err := postTrackerStickyComment(context.Background(), tc, "acme/widgets", 42, "", cfg, false, printer)
 	assert.Error(t, err)
@@ -527,7 +527,7 @@ func TestPostTrackerStickyComment_EmptyMarker(t *testing.T) {
 	fc := forge.NewFakeClient()
 	tc := tracker.NewForgeClient(fc)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "", KeepHistory: true}
+	cfg := sticky.Config{Marker: ""}
 
 	_, err := postTrackerStickyComment(context.Background(), tc, "acme/widgets", 42, "hello", cfg, false, printer)
 	assert.Error(t, err)
@@ -539,7 +539,7 @@ func TestPostTrackerStickyComment_DryRun_Create(t *testing.T) {
 	fc.AuthenticatedUser = "bot"
 	tc := tracker.NewForgeClient(fc)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", DryRun: true, KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->", DryRun: true}
 
 	url, err := postTrackerStickyComment(context.Background(), tc, "acme/widgets", 42, "hello", cfg, false, printer)
 	require.NoError(t, err)
@@ -556,7 +556,7 @@ func TestPostTrackerStickyComment_DryRun_WithExistingComment(t *testing.T) {
 	fc.AuthenticatedUser = "bot"
 	tc := tracker.NewForgeClient(fc)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->"}
 	ctx := context.Background()
 
 	// Create the initial comment (not dry run).
@@ -1207,7 +1207,7 @@ func TestPostJiraStickyComment_DryRun_Create(t *testing.T) {
 	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", DryRun: true, KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->", DryRun: true}
 
 	url, err := postJiraStickyComment(context.Background(), tc, "PROJ", 42, "hello", cfg, false, printer)
 	require.NoError(t, err)
@@ -1224,7 +1224,7 @@ func TestPostJiraStickyComment_DryRun_WithExistingComment(t *testing.T) {
 	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->"}
 	ctx := context.Background()
 
 	// Create the initial comment (not dry run).
@@ -1247,7 +1247,7 @@ func TestPostJiraStickyComment_EmptyBody(t *testing.T) {
 	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := sticky.Config{Marker: "<!-- test -->"}
 
 	_, err = postJiraStickyComment(context.Background(), tc, "PROJ", 42, "   ", cfg, false, printer)
 	require.Error(t, err)
@@ -1258,7 +1258,7 @@ func TestPostJiraStickyComment_EmptyMarker(t *testing.T) {
 	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
 	printer := ui.New(io.Discard)
-	cfg := sticky.Config{Marker: "  ", KeepHistory: true}
+	cfg := sticky.Config{Marker: "  "}
 
 	_, err = postJiraStickyComment(context.Background(), tc, "PROJ", 42, "body", cfg, false, printer)
 	require.Error(t, err)
@@ -1354,58 +1354,6 @@ func TestResolveTracker_FullsendDirWithoutTrackerSet_Errors(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--tracker is required")
 }
-
-// --- resolveKeepHistory tests ---
-//
-// Mirrors the resolveTracker test suite. resolveKeepHistory resolves
-// the keep_history setting from: (1) explicit flag, (2) config
-// reader, (3) fullsend-dir config.yaml, (4) default true.
-
-func TestResolveKeepHistory_FlagOverridesConfig(t *testing.T) {
-	reader, err := config.ParsePerRepoConfig([]byte("keep_history: true\n"))
-	require.NoError(t, err)
-
-	flagVal := false
-	got, err := resolveKeepHistory(&flagVal, "", reader)
-	require.NoError(t, err)
-	assert.False(t, got, "explicit flag=false should override config=true")
-}
-
-func TestResolveKeepHistory_FallsBackToConfigReader(t *testing.T) {
-	reader, err := config.ParsePerRepoConfig([]byte("keep_history: false\n"))
-	require.NoError(t, err)
-
-	got, err := resolveKeepHistory(nil, "", reader)
-	require.NoError(t, err)
-	assert.False(t, got, "nil flag should fall back to config reader value")
-}
-
-func TestResolveKeepHistory_FallsBackToFullsendDirConfig(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("keep_history: false\n"), 0o644))
-
-	got, err := resolveKeepHistory(nil, dir, nil)
-	require.NoError(t, err)
-	assert.False(t, got, "nil flag + nil reader should fall back to fullsend-dir config")
-}
-
-func TestResolveKeepHistory_NilEverythingDefaultsTrue(t *testing.T) {
-	got, err := resolveKeepHistory(nil, "", nil)
-	require.NoError(t, err)
-	assert.True(t, got, "nil flag + no config + no fullsend-dir should default to true")
-}
-
-func TestResolveKeepHistory_ConfigLoadErrorReturnsTrueWithError(t *testing.T) {
-	// Point at a directory with an invalid config.yaml to trigger a load error.
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(":\tinvalid yaml\n"), 0o644))
-
-	got, err := resolveKeepHistory(nil, dir, nil)
-	require.Error(t, err, "should propagate config load error")
-	assert.True(t, got, "should default to true on config load error")
-}
-
-// --- config-default --tracker integration tests ---
 
 func TestRunIssuesPostComment_TrackerFromConfig(t *testing.T) {
 	fc := forge.NewFakeClient()
@@ -1965,14 +1913,12 @@ func TestRunIssuesPostComment_Jira_OnlyIfExistsIgnoresPlantedMarker(t *testing.T
 }
 
 func TestRunIssuesPostComment_OnlyIfExistsAppendsAllClear(t *testing.T) {
-	// The generated ok path passes --keep-history=false, which no longer
-	// has an effect: the all-clear follows the earlier findings as a new
-	// comment, and repeated clean runs each add their own.
+	// The all-clear follows the earlier findings as a new comment, and
+	// repeated clean runs each add their own.
 	ctx := context.Background()
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
 	tc := tracker.NewForgeClient(fc)
-	noHistory := false
 	cfg := &issuesPostCommentConfig{
 		trackerName: trackerGitHub,
 		project:     "acme/widgets",
@@ -1985,7 +1931,6 @@ func TestRunIssuesPostComment_OnlyIfExistsAppendsAllClear(t *testing.T) {
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 
 	cfg.onlyIfExists = true
-	cfg.keepHistory = &noHistory
 	cfg.testBody = "all clear"
 	for i := 0; i < 3; i++ {
 		require.NoError(t, runIssuesPostComment(ctx, cfg))

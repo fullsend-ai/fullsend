@@ -135,7 +135,6 @@ the overlay → base → code defaults chain.
 | `version` | `string` | Scalar override | `"1"` |
 | `runtime` | `string` | Scalar override | `"claude"` |
 | `kill_switch` | `*bool` | Scalar override | `false` (inactive) |
-| `keep_history` | `*bool` | Scalar override | `true` (deprecated: no effect) |
 | `roles` | `[]string` | Replace if set | `PerRepoDefaultRoles()` |
 | `agents` | `[]AgentEntry` | Keyed merge by `DerivedName()` | `nil` (none) |
 | `allowed_remote_resources` | `[]string` | Union with deny-all | `DefaultAllowedRemoteResources()` |
@@ -176,18 +175,18 @@ repository's concrete `repos.yaml` entry is the only managed layer that may
 declare it, and install renders the whole block into the managed overlay. See
 [Config Reference — `trace_context`](../../reference/config-reference.md#trace_context).
 
-### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `harness` on `agents:` entries
+### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `harness`, `entities` on `agents:` entries
 
 An `agents:` entry may set `runtime`, `model`, `effort`, `subagents`,
-`trigger` and a `harness:` block for that agent. The `ref` field records the
+`trigger`, a `harness:` block and `entities:` bindings for that agent. The `ref` field records the
 branch or tag that was resolved when the agent was adopted via `agent add`;
 `agent update` re-resolves against this ref instead of the default branch
 when it is present (empty for SHA-pinned or legacy entries).
 
 An enabled entry without `source:` is an *override-only* entry that tunes a
 built-in agent by name (or, in an overlay, a custom agent registered in the
-base layer). The keyed merge by `DerivedName()` carries the five settings
-field by field: for `runtime`, `model`, `effort` and `trigger` (a string)
+base layer). The keyed merge by `DerivedName()` combines the per-agent
+settings across layers. For `runtime`, `model`, `effort` and `trigger` (a string)
 the overlay's non-empty value wins and an empty or omitted value inherits the
 parent's. `subagents` uses
 per-key merge: overlay entries override or tombstone (`~`) individual
@@ -246,14 +245,6 @@ unset, the accessor falls through to the base layer, then to code defaults.
   - `*false` (explicit `kill_switch: false`) — locally set to inactive.
     Does **not** fall through.
   - `*true` (explicit `kill_switch: true`) — locally set to active.
-- **`keep_history`**: Pointer to bool (`*bool`). Deprecated: no effect.
-  Sticky comments were removed, so every result from `post-review`,
-  `post-comment`, and `issues post-comment` is posted as a new comment
-  and nothing is folded into "Previous run" blocks. The field keeps the
-  same three-state pointer semantics as `kill_switch` (`nil` falls
-  through to parent, an explicit value is a local decision) and stays
-  accepted so existing layered configs keep resolving until a cleanup
-  removes it.
 
 ### `mint_url` and `inference` — scalar override
 
@@ -597,7 +588,6 @@ compiled-in defaults apply:
 | `version` | `"1"` |
 | `runtime` | `"claude"` |
 | `kill_switch` | `false` (inactive) |
-| `keep_history` | `true` (deprecated: no effect) |
 | `roles` | `["triage", "coder", "review", "fix", "retro", "prioritize"]` |
 | `agents` | `nil` (none configured) |
 | `allowed_remote_resources` | `["https://raw.githubusercontent.com/fullsend-ai/fullsend/", "https://raw.githubusercontent.com/fullsend-ai/agents/"]`, plus `https://<host>/fullsend-ai/fullsend/raw/` and `https://<host>/fullsend-ai/agents/raw/` when `GITHUB_SERVER_URL` names a host other than `github.com`. A Forgejo agent source (`FULLSEND_FORGEJO_URL`) is never added; list `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/` explicitly |
