@@ -503,6 +503,13 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		{"push by a triage author", forkRouteEnv("open", "synchronize", "triager", "", ""), "review", "synchronize", "triager"},
 		{"opened by a write author", forkRouteEnv("open", "opened", "writer", "", ""), "review", "opened", "writer"},
 		{"push by a read-only author", forkRouteEnv("open", "synchronize", "outsider", "", ""), "", "synchronize", "outsider"},
+		// Unset FORK_PR_NO_REVIEW must not abort under set -u (scaffold
+		// fixtures omit the fork-pr output); true pauses review.
+		{"push paused by no-review", func() map[string]string {
+			env := forkRouteEnv("open", "synchronize", "triager", "", "")
+			env["FORK_PR_NO_REVIEW"] = "true"
+			return env
+		}(), "", "synchronize", "triager"},
 		// Any registered GitHub App can open a fork PR: a bot author is
 		// checked like anyone else (the stub answers read for it).
 		{"push by a bot author", forkRouteEnv("open", "synchronize", "helper[bot]", "", ""), "", "synchronize", "helper[bot]"},

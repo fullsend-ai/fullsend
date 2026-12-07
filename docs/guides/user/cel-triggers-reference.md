@@ -261,8 +261,9 @@ trigger: >
 > past the bound is invisible to the trigger, so a negative-label guard such
 > as `!("hold" in event.state.labels)` is unsafe on these transports: any
 > label the forge returns before the guarded one can push it past the bound
-> and make the guard match. The control labels `fullsend-fix` and
-> `fullsend-no-fix` are never dropped, so guards keyed on them stay safe. See the
+> and make the guard match. The control labels `fullsend-fix`,
+> `fullsend-no-fix`, and `fullsend-no-review` are never dropped, so guards
+> keyed on them stay safe. See the
 > [GitLab dispatch payload](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)
 > section of the normalized-event spec for the bounds and their rationale.
 

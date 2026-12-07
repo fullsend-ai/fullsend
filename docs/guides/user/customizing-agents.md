@@ -575,7 +575,9 @@ pull request is opened, pushed to or marked ready (on GitHub a fork pull
 request through [`fullsend-fork-pr.yaml`](../getting-started/repo-management.md#fork-pull-requests); Dependabot pull
 requests need a `/fs-review` comment), when the
 `ready-for-review` label is added, and on a `/fs-review` comment. Apply
-`fullsend-no-review` to pause those automatic runs on one PR;
+`fullsend-no-review` to pause automatic runs from `opened`,
+`synchronize`, and `ready_for_review` (draft marked ready) on one PR;
+applying the `ready-for-review` label still starts a review, and
 `/fs-review` still works. A custom CEL `trigger` on review is not gated
 by that label unless the expression checks it. To decide routing
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
