@@ -161,6 +161,17 @@ repository to other repositories.
   apply opens a pull request with that change. It does not push the change.
   Thus apply cannot start itself again, and a person reviews each manifest
   change.
+- **The write-back pull request is necessary.** On a first install, install
+  writes `fullsend_ref`, `config.trace_context` and generated defaults into
+  `repos.yaml`. `trace_context` records the trace signing key that install
+  put in the repository secrets. `repos install` changes only the local file.
+  It does not open a pull request. Thus the workflow must commit the changed
+  `repos.yaml` to a branch and open the pull request. Until a person merges
+  that pull request, each apply of the repository fails before it writes:
+  `repos.yaml` then has no `trace_context` for the key that the repository
+  holds. The workflow must not discard the changed file when the pull request
+  fails. It keeps the file as a run artifact, so that a person can open the
+  pull request by hand.
 - **Secrets are not in git.** The workflow writes only secret values that it
   can calculate or that it already has. It does not make credentials. The dry
   run and `repos status` show missing secrets. An admin supplies each missing
@@ -210,3 +221,9 @@ then shows each difference from `repos.yaml`.
 - Each `installer`/`write` request costs four more GitHub API calls: an
   installation lookup, a `metadata: read` token, a repository read and the
   `installer` token. Apply runs only after a merge, so the cost is small.
+- A first install takes two merges: the change that adds `repos.yaml`, and
+  then the write-back pull request from apply. Between the two merges, an
+  apply of the repository fails. Experiment 0033 found this: the second apply
+  refused the repository until a person restored `trace_context` in
+  `repos.yaml`. A person can restore it from the `.fullsend/config.yaml` of
+  the scaffold pull request.
