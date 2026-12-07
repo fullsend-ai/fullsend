@@ -162,8 +162,14 @@ type contentItem struct {
 	Input    json.RawMessage `json:"input"`
 }
 
-// resultEvent represents the final NDJSON event from Claude Code's stream-json
-// output, containing execution metrics.
+// resultEvent represents a result NDJSON event from Claude Code's stream-json
+// output, containing execution metrics. A session writes one per segment: one
+// for the prompt, and one more each time a background task's completion
+// resumes it after its final answer. NumTurns covers that segment only;
+// TotalCostUSD and ModelUsage are running totals for the session. Usage is per
+// segment, and for the top-level loop only, in Claude Code 2.1.306, the image
+// pin (seen in the agents nightly streams); 2.1.334 derives it from
+// modelUsage, a running total. Either way it is kept last-wins, never summed.
 type resultEvent struct {
 	Type         string  `json:"type"`
 	Subtype      string  `json:"subtype"`
@@ -177,9 +183,10 @@ type resultEvent struct {
 		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	} `json:"usage"`
-	// ModelUsage is keyed by model id and, unlike Usage (top-level loop
-	// only), includes sub-agent activity. Like TotalCostUSD it is a running
-	// total for the session, not a per-result delta.
+	// ModelUsage is keyed by model id and, unlike Usage on 2.1.306
+	// (top-level loop only), includes sub-agent activity. Like
+	// TotalCostUSD it is a running total for the session, not a
+	// per-result delta.
 	ModelUsage map[string]claudeModelUsage `json:"modelUsage"`
 }
 
@@ -276,6 +283,7 @@ func parseClaudeStreamLines(r io.Reader, onEvent func(AgentEvent), onLine func()
 		cumulativeCacheWrite int
 		seenResult           bool
 		totalReasoning       int // accumulated thinking tokens across all messages (for ResultEvent)
+		totalTurns           int // num_turns summed across result events (for ResultEvent)
 	)
 
 	// Emit a final cumulative TokensEvent when the stream ends without
@@ -524,6 +532,11 @@ func parseClaudeStreamLines(r io.Reader, onEvent func(AgentEvent), onLine func()
 				continue
 			}
 			seenResult = true
+			// num_turns counts one segment's turns (see resultEvent), so
+			// each ResultEvent carries the stream's turns so far, like the
+			// running totals beside it.
+			totalTurns += re.NumTurns
+			re.NumTurns = totalTurns
 			onEvent(newClaudeResultEvent(re, totalReasoning))
 
 		case "assistant":
@@ -672,7 +685,9 @@ func toolResultText(raw json.RawMessage) (text string, partial bool) {
 
 // progressParser reads NDJSON from Claude Code's stream-json output and emits
 // progress updates via the printer. It is a thin wrapper around parseClaudeStream
-// that creates an EventRenderer and populates RunMetrics.
+// that creates an EventRenderer and populates RunMetrics. Only tests call it,
+// and it renders at the full progress level; ClaudeRuntime.Run builds its own
+// renderer at RunParams.ProgressVerbosity (ADR 0163).
 func progressParser(r io.Reader, printer *ui.Printer, metrics *RunMetrics) error {
 	renderer := NewEventRenderer(printer)
 	return parseClaudeStream(r, func(evt AgentEvent) {
@@ -704,10 +719,13 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 		metrics.CacheCreationInputTokens = e.CacheWrite
 	case ResultEvent:
 		// Authoritative totals from the result event overwrite the
-		// incremental snapshot. They are session running totals, so a
-		// later result (steered or retried run) replaces an earlier one —
-		// PerModelUsage included, which is assigned rather than merged so
-		// nothing is counted twice.
+		// incremental snapshot. They are session running totals (NumTurns
+		// is made one by parseClaudeStream; the token counts are when the
+		// result carries modelUsage, and the last segment's without it on
+		// Claude Code 2.1.306; see resultEvent), so a later result (a session
+		// resumed by a background task, or a steered or retried run)
+		// replaces an earlier one — PerModelUsage included, which is
+		// assigned rather than merged so nothing is counted twice.
 		metrics.NumTurns = e.NumTurns
 		metrics.TotalCostUSD = e.TotalCostUSD
 		metrics.InputTokens = e.InputTokens

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -431,7 +432,9 @@ func runAgentAdd(ctx context.Context, source, name, fullsendDir string, forgeCli
 		return fmt.Errorf("agent %q already exists in config", derivedName)
 	}
 
-	cfg.SetAgents(append(agents, entry))
+	// Write only this layer's own entries, as runAgentSet does: the merged
+	// list would copy the parent layer's entries into config.yaml.
+	cfg.SetAgents(append(append([]config.AgentEntry(nil), localAgentEntries(cfg)...), entry))
 
 	if err := validateAgentConfig(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
@@ -501,6 +504,9 @@ func runAgentList(fullsendDir string, printer *ui.Printer) error {
 			}
 			if strings.TrimSpace(a.Trigger) != "" {
 				settings = append(settings, "trigger")
+			}
+			if len(a.HarnessBlocks()) > 0 {
+				settings = append(settings, "harness")
 			}
 			displaySource += "  [" + strings.Join(settings, " ") + "]"
 		}
@@ -600,7 +606,7 @@ func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir str
 // repinSourceURL re-pins source to explicitSHA (or a resolved branch HEAD)
 // and returns the new URL with a recomputed integrity hash plus the SHA.
 func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, forgeClient forge.Client, printer *ui.Printer) (string, string, error) {
-	info, err := parseAgentSourceURL(source)
+	info, err := parseAgentSourceURL(source, forge.ConfiguredGitHubURL())
 	if err != nil {
 		return "", "", fmt.Errorf("parsing agent URL: %w", err)
 	}
@@ -737,8 +743,21 @@ func runAgentRemove(fullsendDir, agentName string, printer *ui.Printer) error {
 	}
 
 	removedEntry := agents[idx]
-	agents = append(agents[:idx], agents[idx+1:]...)
-	cfg.SetAgents(agents)
+	// Write only this layer's own entries, as runAgentSet does: the merged
+	// list would copy the parent layer's entries into config.yaml.
+	local := slices.Clone(localAgentEntries(cfg))
+	if i, ok := findAgentByName(local, agentName); ok {
+		local = slices.Delete(local, i, i+1)
+	}
+	cfg.SetAgents(local)
+	// An agent that config.base.yaml registers is still there, and this
+	// command edits config.yaml only.
+	agents = cfg.AgentEntries()
+	if _, inLocal := findAgentByName(local, agentName); !inLocal {
+		if _, inBase := findAgentByName(agents, agentName); inBase {
+			return fmt.Errorf("agent %q is registered in config.base.yaml, which this command does not edit; to turn it off, add an entry with `name: %s` and `enabled: false` to config.yaml", agentName, agentName)
+		}
+	}
 
 	if urlutil.IsURL(removedEntry.Source) {
 		prefix := allowlistPrefixForURL(removedEntry.Source)
@@ -817,7 +836,7 @@ func isGitHubURL(rawURL string) bool {
 func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, printer *ui.Printer) (pinnedSource string, originalRef string, err error) {
 	cleanURL, existingHash, hasExistingHash := urlutil.ParseIntegrityHash(source)
 
-	info, err := parseAgentSourceURL(cleanURL)
+	info, err := parseAgentSourceURL(cleanURL, forge.ConfiguredGitHubURL())
 	if err != nil {
 		return "", "", fmt.Errorf("cannot parse URL %q: %w", source, err)
 	}
@@ -922,9 +941,12 @@ func resolveBranchAndPath(ctx context.Context, forgeClient forge.Client, owner, 
 	}
 }
 
-func parseAgentSourceURL(source string) (*forge.ForgeURLInfo, error) {
+// parseAgentSourceURL parses an agent source URL. githubURL is the configured
+// GitHub instance (forge.ConfiguredGitHubURL()); raw-content URLs served by
+// that host are accepted in addition to raw.githubusercontent.com.
+func parseAgentSourceURL(source, githubURL string) (*forge.ForgeURLInfo, error) {
 	cleanSource, _, _ := urlutil.ParseIntegrityHash(source)
-	info, err := forge.ParseRawContentURL(cleanSource)
+	info, err := forge.ParseRawContentURLOnHost(cleanSource, githubURL)
 	if err == nil {
 		return info, nil
 	}
@@ -990,15 +1012,29 @@ func agentAddWritesPrefix(cfg config.ConfigReader, prefix string) bool {
 
 func allowlistPrefixForURL(rawURL string) string {
 	cleanURL, _, _ := urlutil.ParseIntegrityHash(rawURL)
-	info, err := parseAgentSourceURL(cleanURL)
+	info, err := parseAgentSourceURL(cleanURL, forge.ConfiguredGitHubURL())
 	if err != nil {
 		return ""
+	}
+	if isConfiguredHostForge(info.Forge) {
+		// A raw URL on the configured GitHub host is scoped to the repo's
+		// raw/ path, the same shape as the default prefixes
+		// (config.DefaultAllowedRemoteResources), so a default-repo source
+		// matches its default prefix and nothing broader is written.
+		return "https://" + info.Forge + "/" + info.Owner + "/" + info.Repo + "/raw/"
 	}
 	idx := strings.Index(cleanURL, "/"+info.Owner+"/"+info.Repo+"/")
 	if idx < 0 {
 		return ""
 	}
 	return cleanURL[:idx] + "/" + info.Owner + "/" + info.Repo + "/"
+}
+
+// isConfiguredHostForge reports whether a parsed source's Forge names the
+// configured GitHub host (forge.ParseRawContentURLOnHost stores that host as
+// Forge) rather than a well-known forge or a generic URL.
+func isConfiguredHostForge(forgeName string) bool {
+	return forgeName != "" && forgeName != "github" && forgeName != "gitlab"
 }
 
 func hasAllowlistPrefix(resources []string, prefix string) bool {

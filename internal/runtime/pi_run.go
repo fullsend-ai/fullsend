@@ -481,7 +481,7 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	// PATH and run agent code after the guards, and the .env read drops an
 	// assignment to the pinned name (envDataLoad's extra drop names).
 	// The launch below uses the path, which no function or alias can shadow.
-	parts = append(parts, "&& "+piBinaryPin())
+	parts = append(parts, "&& "+piBinaryPin(hooksEnabled))
 	if hooksEnabled {
 		// Before .env: that file is agent-writable and could otherwise
 		// shadow the guard's tools with functions or a PATH entry.
@@ -833,7 +833,7 @@ func piChildLaunchExport() string {
 // different file while the extension source, its tree hash
 // (piExtensionsGuard) and the hook adapter's SHA-256 (piHooksGuard) all
 // stay clean, because none of them can see the substitution. Verified on
-// pi 0.84.4, re-checked on 0.85.0 and 1.5.0 (jiti 2.7.0 throughout); the
+// pi 0.84.4, re-checked on 0.85.0, 1.5.0 and 1.6.0 (jiti 2.7.0 throughout); the
 // shell half is
 // internal/runtime/testdata/pi/jiti-cache-check.sh.
 //
@@ -860,8 +860,8 @@ func piLoaderEnvUnset() string {
 
 // piBinaryPin is the POSIX sh fragment that records where pi is; see
 // binaryPin for why it holds.
-func piBinaryPin() string {
-	return binaryPin(piBinaryVar, piNodeVar, "pi")
+func piBinaryPin(hooksEnabled bool) string {
+	return binaryPin(piBinaryVar, piNodeVar, "pi", hooksEnabled)
 }
 
 // piPlaceholderPrefix is the namespace of OpenShell gateway placeholders,
@@ -1054,7 +1054,7 @@ type piRunResult struct {
 // selects the successful attempt. timeout is what is left of the run's
 // budget, and mayFallBack holds the attempt's events back (attemptGate)
 // when a later model could still replace it.
-func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManifest, exts []piManifestExtension, manifestSum, modelSpec string, timeout time.Duration, mayFallBack bool, handler func(AgentEvent), printer *ui.Printer) (res piRunResult) {
+func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManifest, exts []piManifestExtension, manifestSum, modelSpec string, timeout time.Duration, mayFallBack bool, agentStderr io.Writer, handler func(AgentEvent), printer *ui.Printer) (res piRunResult) {
 	gate := &attemptGate{next: handler, hold: mayFallBack}
 	defer func() { res.held, res.answered = gate.held, gate.answered }()
 
@@ -1065,7 +1065,7 @@ func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManif
 	attemptParams.Model = modelSpec
 	cmd := buildPiRunCommand(attemptParams, m, exts, manifestSum)
 
-	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, timeout, os.Stderr)
+	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, timeout, agentStderr)
 	if err != nil {
 		return piRunResult{exitCode: -1, execErr: err, modelSpec: modelSpec}
 	}
@@ -1260,7 +1260,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 
 	handler := params.OnEvent
 	if handler == nil {
-		renderer := NewEventRenderer(printer)
+		renderer := newEventRendererAt(printer, params.ProgressVerbosity)
 		handler = renderer.Handle
 	}
 
@@ -1301,8 +1301,12 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 	// otherwise be extracted with the transcripts and reported as an error
 	// on a run that went on to succeed, so it is removed before the next;
 	// when that fails, the abandoned attempt's error is the run's result.
+	// Every model attempt writes to the same stderr sink, so at quiet a
+	// fallback run keeps one file and prints one count line.
+	agentStderr, endAgentStderr := openAgentStderr(params, printer)
+	defer endAgentStderr()
 	attempt := func(modelSpec string, timeout time.Duration, mayFallBack bool) piRunResult {
-		return r.piExecModel(ctx, params, m, exts, manifestSum, modelSpec, timeout, mayFallBack, metricsHandler, printer)
+		return r.piExecModel(ctx, params, m, exts, manifestSum, modelSpec, timeout, mayFallBack, agentStderr, metricsHandler, printer)
 	}
 	onFallback := func(prev, next string, budget time.Duration) bool {
 		// sandbox.Exec reports a command that ran and failed through its
@@ -1313,7 +1317,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 			cerr = fmt.Errorf("exit %d: %s", code, strings.TrimSpace(stderr))
 		}
 		if cerr != nil {
-			printer.StepWarn(fmt.Sprintf("model %s is not available (%s); not falling back to %s because the abandoned attempt's session files could not be cleared: %s", sanitizeOutput(piBareModelID(prev)), fallbackReasonText(fallbackReasonNotServed), sanitizeOutput(piBareModelID(next)), sanitizeOutput(cerr.Error())))
+			printer.StepWarn(detailWarning(fmt.Sprintf("model %s is not available (%s); not falling back to %s because the abandoned attempt's session files could not be cleared", sanitizeOutput(piBareModelID(prev)), fallbackReasonText(fallbackReasonNotServed), sanitizeOutput(piBareModelID(next))), sanitizeOutput(cerr.Error()), params.ProgressVerbosity))
 			return false
 		}
 		printer.StepWarn(modelFallbackWarning(piBareModelID(prev), piBareModelID(next), fallbackReasonNotServed))
@@ -1351,7 +1355,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 			return
 		}
 		if usage, _, _, uerr := sandbox.Exec(params.SandboxName, piSubagentUsageReadCommand(m.Agent.UsageFile), 10*time.Second); uerr != nil {
-			printer.StepWarn("Could not read the sub-agent usage file: " + sanitizeOutput(uerr.Error()))
+			printer.StepWarn(detailWarning("Could not read the sub-agent usage file", sanitizeOutput(uerr.Error()), params.ProgressVerbosity))
 		} else {
 			// Unconditional: the parent's own entry belongs in the
 			// breakdown even when this iteration dispatched nothing, or
@@ -1393,7 +1397,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		if msg == "" {
 			msg = "stopReason " + result.lastResult.Subtype
 		}
-		printer.StepWarn("pi exited 0 but the stream reports an error: " + sanitizeOutput(msg))
+		printer.StepWarn(exitedZeroStreamError("pi", msg, result.lastResult.Subtype, params.ProgressVerbosity))
 		return 1, nil
 	}
 	return result.exitCode, nil

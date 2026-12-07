@@ -13,6 +13,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/fetch"
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
@@ -247,6 +248,7 @@ func runLint(cmd *cobra.Command, fullsendDir, forgeFlag, only string, strict, of
 		OrgAllowlist:  cfg.AllowedResources(),
 		Config:        harness.BuildConfigMap(cfg),
 		GitToken:      composeGitToken,
+		GitHubURL:     forge.ConfiguredGitHubURL(),
 	}
 
 	// Always create a GitHub client for the agents-repo fallback —
@@ -337,7 +339,19 @@ func runLint(cmd *cobra.Command, fullsendDir, forgeFlag, only string, strict, of
 		agentOpts := composeOpts
 		if len(fetchDeps) > 0 && fetchDeps[0].URL != "" {
 			agentOpts.SourceURL = fetchDeps[0].URL
+			// A harness from the configured Forgejo source reads its
+			// companion files through that source, as in fullsend run.
+			// lint has no forge client and never had the GHES host fetch
+			// hooks, so it applies the Forgejo helper directly instead of
+			// useAgentsRepoHostFetch.
+			useConfiguredForgejoAgentsRepoFetch(&agentOpts)
 		}
+		agentOpts.Blocks = config.HarnessBlocksFor(entries, agentName)
+		agentOpts.Agent = agentName
+		// Offline-miss errors advise the named command, same as run,
+		// including --forge for a forge-less child composed under a forge
+		// platform (#8988).
+		agentOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, harnessPath, forgePlatform, true)
 		h, _, err := harness.LoadWithBase(cmd.Context(), harnessPath, agentOpts)
 		if err != nil {
 			wrapped := fmt.Errorf("loading harness for agent %q: %w", agentName, err)
@@ -454,21 +468,25 @@ func (c lintScopedConfig) AgentEntries() []config.AgentEntry { return c.entries 
 // check, including duplicate detection, on the entry's name: validating
 // each name's entries on their own reports exactly the errors validating
 // the whole list would, without one agent's error masking the others.
+// Each entry's position in the full list is kept so errors name the same
+// agents[N] a full lint does.
 func selectLintAgent(entries []config.AgentEntry, name string, allowlist []string) ([]config.AgentEntry, int, error) {
 	groups := make(map[string][]config.AgentEntry)
+	positions := make(map[string][]int)
 	var order []string
-	for _, e := range entries {
+	for i, e := range entries {
 		key := strings.ToLower(e.DerivedName())
 		if _, ok := groups[key]; !ok {
 			order = append(order, key)
 		}
 		groups[key] = append(groups[key], e)
+		positions[key] = append(positions[key], i)
 	}
 
 	selectedKey := strings.ToLower(name)
 	siblingErrs := 0
 	for _, key := range order {
-		if key != selectedKey && config.ValidateAgentEntries(groups[key], allowlist) != nil {
+		if key != selectedKey && config.ValidateAgentEntriesAt(groups[key], positions[key], allowlist) != nil {
 			siblingErrs++
 		}
 	}
@@ -488,7 +506,7 @@ func selectLintAgent(entries []config.AgentEntry, name string, allowlist []strin
 		sort.Strings(enabled)
 		return nil, siblingErrs, fmt.Errorf("agent %q is not registered in config.yaml; registered agents that can be linted: %s", name, strings.Join(enabled, ", "))
 	}
-	if err := config.ValidateAgentEntries(selected, allowlist); err != nil {
+	if err := config.ValidateAgentEntriesAt(selected, positions[selectedKey], allowlist); err != nil {
 		return nil, siblingErrs, fmt.Errorf("invalid agent config: %w", err)
 	}
 	if config.IsAgentExplicitlyDisabled(selected, name) {
