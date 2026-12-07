@@ -89,7 +89,10 @@ shared `fs:` root prefix.
 We adopt the lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
 parameter) naming convention for all default-agent-owned labels to establish
 explicit semantic ownership, separate agent state from repository taxonomy,
-and enforce a consistent cross-component contract.
+and enforce a consistent cross-component contract. This ADR records the
+grammar and ownership rules; the adopting PR holds the initial inventory, and
+later default-agent labels follow the same grammar rather than amending this
+ADR.
 
 - **Canonical grammar and length cap.** Canonical default-agent labels use
   lowercase ASCII letters, digits, hyphens within segments, single colons
@@ -115,12 +118,13 @@ and enforce a consistent cross-component contract.
   `fs:triage:question` (leaving the issue open) and `fs:triage:duplicate`
   (closing the issue), preserving their distinct existing behaviors. Triage's
   deterministic category outputs move to `fs:triage:category/bug`,
-  `fs:triage:category/documentation`, and `fs:triage:category/feature`,
-  preserving mutual-exclusion cleanup and host-side protection from
-  discretionary LLM label edits while leaving repository taxonomy labels
-  distinct. Structured category fields continue to drive automatic Code
-  promotion unchanged, and no new category labels are added for `performance`,
-  `security`, or `other`.
+  `fs:triage:category/documentation`, and `fs:triage:category/feature`.
+  Namespacing those three is intentional, not a migration exception: they are
+  agent-owned outputs, not repository taxonomy. Mutual-exclusion cleanup and
+  host-side protection from discretionary LLM label edits stay in place, and
+  remaining repository taxonomy labels stay distinct. Structured category
+  fields continue to drive automatic Code promotion unchanged, and no new
+  category labels are added for `performance`, `security`, or `other`.
 - **Preserved control semantics and conflict precedence.** Existing control
   labels are namespaced without changing their behavior or authorization
   rules: `fs:triage:skip` (`skip-triage`), `fs:fix:no-fix`
@@ -205,7 +209,15 @@ and enforce a consistent cross-component contract.
   ambiguous bare names.
 - Dual-read compatibility and finite control-set transport preservation add
   bounded temporary complexity across routers, workflows, CEL triggers, and
-  scripts until a future breaking release retires legacy aliases.
+  scripts until a future breaking release retires legacy aliases. Dual-read
+  must treat both spellings as the same control, and the transport bound that
+  keeps stop and opt-in labels must keep the canonical names too; otherwise a
+  padded label list can drop a stop and fail open.
+- Config allowlists that today only accept letters, digits, `.`, `_`, and `-`
+  must allow `:` and `/` before writers emit canonical names. Otherwise a
+  namespaced queue label never lands on Jira-backed installs.
+- Extra operator skip labels remain outside `fs:` unless the operator
+  namespaces them. `fs:triage:skip` replaces `skip-triage` only.
 - Cross-forge differences remain visible: GitLab poller checkpoints key on
   label names (so in-place label renames require checkpoint care), Jira JQL
   requires quoting `:` and `/`, and Jira's label-only invocation model
