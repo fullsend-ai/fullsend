@@ -23,7 +23,7 @@ type labelOp struct {
 	verb   string // "add" or "remove", used in messages
 	header string // printer header
 	done   string // printer step text; %q is the label, %s the issue
-	apply  func(l tracker.Labeler, ctx context.Context, project string, number int, label string) error
+	apply  func(ctx context.Context, l tracker.Labeler, project string, number int, label string) error
 }
 
 var (
@@ -32,7 +32,7 @@ var (
 		verb:   "add",
 		header: "Add Label",
 		done:   "Label %q is on %s",
-		apply: func(l tracker.Labeler, ctx context.Context, project string, number int, label string) error {
+		apply: func(ctx context.Context, l tracker.Labeler, project string, number int, label string) error {
 			return l.AddIssueLabel(ctx, project, number, label)
 		},
 	}
@@ -41,7 +41,7 @@ var (
 		verb:   "remove",
 		header: "Remove Label",
 		done:   "Label %q is not on %s",
-		apply: func(l tracker.Labeler, ctx context.Context, project string, number int, label string) error {
+		apply: func(ctx context.Context, l tracker.Labeler, project string, number int, label string) error {
 			return l.RemoveIssueLabel(ctx, project, number, label)
 		},
 	}
@@ -209,7 +209,7 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 	if trackerName == trackerJira {
 		if err := checkJiraIssueCurrentProject(ctx, tc, ref, project, cfg); err != nil {
 			if forge.IsForbidden(err) {
-				return trackerRefusedError(trackerName, op, label, ref, err)
+				return issueLabelRefused(trackerName, op, label, ref, err)
 			}
 			return err
 		}
@@ -217,7 +217,7 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 		resolvedProject, resolvedNumber, err := resolveForgeIssueProject(ctx, tc, trackerName, conn, ref, project, number)
 		if err != nil {
 			if forge.IsForbidden(err) {
-				return trackerRefusedError(trackerName, op, label, ref, err)
+				return issueLabelRefused(trackerName, op, label, ref, err)
 			}
 			return err
 		}
@@ -231,9 +231,9 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 			ref = issueRef(trackerName, project, number)
 		}
 	}
-	if err := op.apply(labeler, ctx, project, number, label); err != nil {
+	if err := op.apply(ctx, labeler, project, number, label); err != nil {
 		if forge.IsForbidden(err) {
-			return trackerRefusedError(trackerName, op, label, ref, err)
+			return issueLabelRefused(trackerName, op, label, ref, err)
 		}
 		return fmt.Errorf("%s label %q on %s: %w", op.verb, label, ref, err)
 	}
@@ -241,9 +241,9 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 	return nil
 }
 
-// trackerRefusedError reports a tracker HTTP 403 as an authorization denial
+// issueLabelRefused reports a tracker HTTP 403 as an authorization denial
 // (exit code 12), keeping the tracker's error in the chain.
-func trackerRefusedError(trackerName string, op labelOp, label, ref string, err error) error {
+func issueLabelRefused(trackerName string, op labelOp, label, ref string, err error) error {
 	return &issueTargetDeniedError{
 		msg: fmt.Sprintf("%s refused to %s label %q on %s: %v", trackerDisplayName(trackerName), op.verb, label, ref, err),
 		err: err,

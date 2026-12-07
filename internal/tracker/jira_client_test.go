@@ -744,6 +744,7 @@ var _ Client = (*JiraClient)(nil)
 var _ StatusCommentClient = (*JiraClient)(nil)
 var _ Linker = (*JiraClient)(nil)
 var _ Mover = (*JiraClient)(nil)
+var _ Labeler = (*JiraClient)(nil)
 
 func TestJiraClient_AuthenticatedUser(t *testing.T) {
 	jc, fj, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
@@ -936,7 +937,6 @@ func TestJiraClient_AddIssueLabel(t *testing.T) {
 func TestJiraClient_RemoveIssueLabel(t *testing.T) {
 	fake := &FakeJiraClient{Issues: map[string]*jira.Issue{"PROJ-7": {Fields: jira.IssueFields{Labels: []string{"existing", "ai-coding-agent"}}}}}
 	client := newTestJiraClient(t, fake, "https://example.atlassian.net")
-	var _ Labeler = client
 	for range 2 {
 		if err := client.RemoveIssueLabel(context.Background(), "PROJ", 7, "ai-coding-agent"); err != nil {
 			t.Fatal(err)
