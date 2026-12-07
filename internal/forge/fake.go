@@ -24,7 +24,7 @@ var _ ProjectLeaser = (*FakeClient)(nil)
 // config.ManagedConfigSchemaVersion by a test in internal/repos.
 func fakeUpstreamAnyRefFiles() map[string][]byte {
 	return map[string][]byte{
-		"fullsend-ai/fullsend/internal/config/managed-config-schema": []byte("3\n"),
+		"fullsend-ai/fullsend/internal/config/managed-config-schema": []byte("4\n"),
 	}
 }
 
@@ -255,6 +255,12 @@ type FakeClient struct {
 
 	// App client IDs for GetAppClientID
 	AppClientIDs map[string]string // key: app slug → client ID
+
+	// IssueOrPullRequestNodeIDs maps "owner/repo/number" → node for
+	// GetIssueOrPullRequestNodeID.
+	IssueOrPullRequestNodeIDs map[string]IssueOrPullRequestNode
+	// CommentActors maps a comment node ID → its actor for GetCommentActor.
+	CommentActors map[string]CommentActor
 
 	// CollaboratorPermissions maps "owner/repo/username" → role_name for GetCollaboratorPermission.
 	CollaboratorPermissions map[string]string
@@ -1809,14 +1815,22 @@ func (f *FakeClient) CreateIssueComment(_ context.Context, owner, repo string, n
 	if e := f.err("CreateIssueComment"); e != nil {
 		return nil, e
 	}
+	// New comment IDs exceed every existing one, as on GitHub, so code
+	// that orders comments by ID sees the new comment as the newest.
+	for _, comments := range f.IssueComments {
+		for _, c := range comments {
+			f.commentCounter = max(f.commentCounter, c.ID)
+		}
+	}
 	f.commentCounter++
 	comment := IssueComment{
-		ID:        f.commentCounter,
-		NodeID:    fmt.Sprintf("IC_fake_%d", f.commentCounter),
-		HTMLURL:   fmt.Sprintf("https://github.com/%s/%s/issues/%d#issuecomment-%d", owner, repo, number, f.commentCounter),
-		Body:      body,
-		Author:    f.AuthenticatedUser,
-		CreatedAt: "2026-01-01T00:00:00Z",
+		ID:          f.commentCounter,
+		NodeID:      fmt.Sprintf("IC_fake_%d", f.commentCounter),
+		HTMLURL:     fmt.Sprintf("https://github.com/%s/%s/issues/%d#issuecomment-%d", owner, repo, number, f.commentCounter),
+		Body:        body,
+		Author:      f.AuthenticatedUser,
+		CreatedAt:   "2026-01-01T00:00:00Z",
+		IssueNumber: number,
 	}
 	key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
 	if f.IssueComments == nil {
@@ -1941,6 +1955,25 @@ func (f *FakeClient) MinimizeComment(_ context.Context, nodeID, reason string) e
 		Reason: reason,
 	})
 	return nil
+}
+
+// ListCommentMinimizedStates maps the node ID of every comment in
+// IssueComments for the thread to whether MinimizeComment has recorded it.
+func (f *FakeClient) ListCommentMinimizedStates(_ context.Context, owner, repo string, number int) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("ListCommentMinimizedStates"); e != nil {
+		return nil, e
+	}
+	minimized := map[string]bool{}
+	for _, m := range f.MinimizedComments {
+		minimized[m.NodeID] = true
+	}
+	states := map[string]bool{}
+	for _, c := range f.IssueComments[fmt.Sprintf("%s/%s/%d", owner, repo, number)] {
+		states[c.NodeID] = minimized[c.NodeID]
+	}
+	return states, nil
 }
 
 func (f *FakeClient) AddIssueReaction(_ context.Context, owner, repo string, number int, content string) (int64, error) {
@@ -2430,6 +2463,39 @@ func (f *FakeClient) GetAppClientID(_ context.Context, slug string) (string, err
 		}
 	}
 	return "", fmt.Errorf("%w: app %s", ErrNotFound, slug)
+}
+
+func (f *FakeClient) GetIssueOrPullRequestNodeID(_ context.Context, owner, repo string, number int) (string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("GetIssueOrPullRequestNodeID"); e != nil {
+		return "", "", e
+	}
+
+	key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
+	if f.IssueOrPullRequestNodeIDs != nil {
+		if n, ok := f.IssueOrPullRequestNodeIDs[key]; ok {
+			return n.Typename, n.NodeID, nil
+		}
+	}
+	return "", "", fmt.Errorf("%w: %s", ErrNotFound, key)
+}
+
+func (f *FakeClient) GetCommentActor(_ context.Context, commentID string) (CommentActor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("GetCommentActor"); e != nil {
+		return CommentActor{}, e
+	}
+
+	// CommentActor holds no slices, maps or pointers, so the value is a
+	// copy of the stored entry.
+	if a, ok := f.CommentActors[commentID]; ok {
+		return a, nil
+	}
+	return CommentActor{}, fmt.Errorf("%w: comment %s", ErrNotFound, commentID)
 }
 
 func (f *FakeClient) GetCollaboratorPermission(_ context.Context, owner, repo, username string) (string, error) {

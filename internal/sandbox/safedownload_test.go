@@ -4082,11 +4082,12 @@ func TestSafeDownload_PreservesTrustedShallowBoundary(t *testing.T) {
 		downloaded      string // "", "head", or "middle"
 		wantCount       string // published count when the change is allowed
 		downloadedCount string // baseline count with the untrusted marker
+		wantShallow     string // published marker when it differs from the trusted one
 	}{
-		{"deeper sandbox boundary is rejected", "head", "middle", "", "2"},
-		{"sandbox cutoff in a full repository is rejected", "", "middle", "", "2"},
-		{"trusted boundary is recreated when the sandbox removed it", "head", "", "1", ""},
-		{"full history stays full when the sandbox removed the marker", "", "", "3", ""},
+		{"deeper sandbox boundary on an ancestor is accepted", "head", "middle", "2", "2", "middle"},
+		{"sandbox cutoff in a full repository is rejected", "", "middle", "", "2", ""},
+		{"trusted boundary is recreated when the sandbox removed it", "head", "", "1", "", ""},
+		{"full history stays full when the sandbox removed the marker", "", "", "3", "", ""},
 	}
 
 	for _, tc := range cases {
@@ -4114,7 +4115,14 @@ func TestSafeDownload_PreservesTrustedShallowBoundary(t *testing.T) {
 			}
 			trusted := RepositorySnapshot{}
 			if tc.trusted != "" {
-				trusted = RepositorySnapshot{shallow: shallowState{Present: true, Data: []byte(oid(tc.trusted) + "\n")}}
+				trusted = RepositorySnapshot{
+					shallow: shallowState{
+						Present: true,
+						Data:    []byte(oid(tc.trusted) + "\n"),
+						Visible: map[string]struct{}{oid(tc.trusted): {}},
+					},
+					format: gitConfigFormat{version: "0", objectFormat: "sha1", refStorage: "files"},
+				}
 			}
 			serveDownloadFrom(t, r.dir)
 			localDir := filepath.Join(t.TempDir(), "repo")
@@ -4136,15 +4144,19 @@ func TestSafeDownload_PreservesTrustedShallowBoundary(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			if tc.wantShallow != "" {
+				assert.Equal(t, oid(tc.wantShallow)+"\n", string(got), "a verified deepen publishes the canonical boundary")
+				return
+			}
 			assert.Equal(t, trusted.shallow.Data, got)
 		})
 	}
 }
 
 // TestSafeDownload_RejectsShallowCloneAddedCutoff uses a real local file
-// transport clone at depth 1, whose boundary commit is missing its parent, to
-// show that a valid Git shallow fetch can add a cutoff absent from the trusted
-// snapshot and is rejected before publication.
+// transport shallow clone and subsequent depth-1 fetch to show that a valid
+// Git shallow fetch can add a cutoff absent from the trusted snapshot and is
+// rejected for not being an ancestor of a trusted cutoff before publication.
 func TestSafeDownload_RejectsShallowCloneAddedCutoff(t *testing.T) {
 	requireGit(t)
 	env := gitTestEnv(t.TempDir())
@@ -4152,20 +4164,28 @@ func TestSafeDownload_RejectsShallowCloneAddedCutoff(t *testing.T) {
 	src := newGitRepo(t)
 	src.commitFile("one.txt", "one")
 	middle := src.commitFile("two.txt", "two")
-	head := src.commitFile("three.txt", "three")
 
 	downloaded := t.TempDir()
 	out, err := runGit(t, downloaded, env, "clone", "--quiet", "--depth=1", "file://"+src.dir, ".")
 	require.NoError(t, err, out)
 	marker, err := os.ReadFile(filepath.Join(downloaded, ".git", "shallow"))
 	require.NoError(t, err, "the depth-1 clone must carry a shallow marker")
-	require.Equal(t, head+"\n", string(marker), "the clone boundary must be the new tip")
-	require.NotEqual(t, middle, strings.TrimSpace(string(marker)), "the trusted boundary must differ")
-	r := &gitRepo{t: t, dir: downloaded, env: env}
-	assert.Equal(t, "1", r.git("rev-list", "--count", "HEAD"),
-		"Git must read the downloaded repository with its own marker")
+	require.Equal(t, middle+"\n", string(marker), "the trusted clone boundary must be middle")
+	trusted, err := CaptureRepositorySnapshot(downloaded)
+	require.NoError(t, err)
+	require.NotNil(t, trusted.shallow.Visible)
 
-	trusted := RepositorySnapshot{shallow: shallowState{Present: true, Data: []byte(middle + "\n")}}
+	// Upstream advances and the sandbox runs a depth-1 fetch, adding the newer
+	// tip as a new shallow cutoff that is not an ancestor of middle.
+	head := src.commitFile("three.txt", "three")
+	r := &gitRepo{t: t, dir: downloaded, env: env}
+	r.git("fetch", "--quiet", "--depth=1", "origin", "main")
+	marker, err = os.ReadFile(filepath.Join(downloaded, ".git", "shallow"))
+	require.NoError(t, err)
+	require.Contains(t, string(marker), head+"\n", "the depth-1 fetch must add head as a cutoff")
+	assert.Equal(t, "1", r.git("rev-list", "--count", "FETCH_HEAD"),
+		"Git must read the fetched tip with its new shallow marker")
+
 	serveDownloadFrom(t, downloaded)
 	localDir := filepath.Join(t.TempDir(), "repo")
 	require.NoError(t, os.MkdirAll(localDir, 0o755))
@@ -4177,6 +4197,8 @@ func TestSafeDownload_RejectsShallowCloneAddedCutoff(t *testing.T) {
 	assert.True(t, errors.Is(err, ErrRepositoryValidation), "want ErrRepositoryValidation, got %v", err)
 	assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
 	assert.Contains(t, err.Error(), "unsupported sandbox shallow boundary change")
+	assert.Contains(t, err.Error(), "not ancestors of a trusted cutoff")
+	assert.Contains(t, err.Error(), "git fetch --deepen=<n> origin <branch>")
 	assert.Contains(t, err.Error(), "fetch --depth")
 	got, err := os.ReadFile(prior)
 	require.NoError(t, err)

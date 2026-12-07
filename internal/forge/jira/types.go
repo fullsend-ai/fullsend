@@ -85,6 +85,10 @@ type IssueType struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Subtask bool   `json:"subtask"`
+	// HierarchyLevel is the type's level in the issue hierarchy: -1 for a
+	// sub-task, 0 for standard work, 1 for an epic, and higher for levels
+	// above epics. Nil when Jira did not report it.
+	HierarchyLevel *int `json:"hierarchyLevel,omitempty"`
 }
 
 // Status represents the status of a Jira issue.

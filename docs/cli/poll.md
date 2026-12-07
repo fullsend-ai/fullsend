@@ -26,18 +26,41 @@ missed.
 `--input-driver jira-poll` polls Jira (see
 [Jira integration](../guides/user/jira-integration.md)).
 
+### Which agents handle Jira events
+
+It matches each Jira event against the harness triggers of the agents that
+config makes effective. These are the built-in triage and code agents (review,
+fix, retro and prioritize are never dispatched from Jira) selected by the
+effective `roles:` setting and not disabled by `agents:`: omitting `roles`,
+setting it to null, or leaving a bare `roles:` key all inherit the
+parent/default selection, while an explicit `roles: []` selects none.
+Built-ins are resolved from the `fullsend-ai/agents` release that matches the
+CLI version as `fullsend run` resolves them, with the GitHub token
+`fullsend run` uses when one is available; agents registered with a `source:`
+are also included
+([Check which agents handle Jira events](../guides/user/jira-integration.md#setup-overview)).
+
 ### Configuration
 
-It reads the Jira site, API gateway, project, and query only from the
-effective `tracker.jira` config (`base_url` and `project` required; the removed
-`--jira-url`, `--jira-project`, and `--jql` flags are rejected). It skips the
-cycle unless `tracker.jira.poll.enabled` is `true`.
+It reads the Jira site, API gateway, projects, and query only from the
+effective entity-source configuration: the source translated from
+`tracker.jira` (`base_url` and `project` required), which becomes
+`connections.jira` and the `jira` source; or Jira `entity_sources` entries
+with discovery that enabled agents bind (the removed `--jira-url`,
+`--jira-project`, and `--jql` flags are rejected). It skips the cycle unless a
+selected source permits discovery (`tracker.jira.poll.enabled` is `true` for
+the translated source).
 
 ### Authentication
 
 It authenticates with `FULLSEND_JIRA_TOKEN` (plus `FULLSEND_JIRA_EMAIL` for a
 bot user) or with OAuth 2.0 client credentials via `FULLSEND_JIRA_CLIENT_ID`
-and `FULLSEND_JIRA_CLIENT_SECRET`.
+and `FULLSEND_JIRA_CLIENT_SECRET`. Those credentials are used only for the
+default connection, `connections.jira`, declared explicitly or translated from
+`tracker.jira`, after its `base_url` and `api_url` are verified as https URLs
+and its site's cloud ID is looked up without credentials. A source on a Jira
+connection with any other name is refused, and explicit sources are refused
+when enabled agents bind different `entities.source` lists.
 
 ### Dispatch target
 
