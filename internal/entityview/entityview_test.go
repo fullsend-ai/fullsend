@@ -667,31 +667,40 @@ func TestChangeProposalCollections(t *testing.T) {
 	assert.Len(t, cp.Commits.Known, 1)
 	assert.Equal(t, Counts{}, v.Evidence.Collections["checks"].Counts)
 
-	// A shared "satisfied" gate cannot be a positive signal for this harness.
-	_, unknown := cp.Approval.Ptr().Gate.UnknownReason()
-	assert.True(t, unknown)
-	assert.Equal(t, ReasonApprovalNotRecomputed, v.Evidence.Fields["change_proposal.approval.gate"].Reason)
+	// The provider-native gate is kept as reported.
+	assert.Equal(t, normentity.Known(normentity.GateSatisfied), cp.Approval.Ptr().Gate)
+	_, recorded := v.Evidence.Fields["change_proposal.approval.gate"]
+	assert.False(t, recorded, "the gate is raw source state, not an actor-gated field")
 }
 
-func TestApprovalGateActorDependentResultsAreUnknown(t *testing.T) {
-	// An excluded changes-requested review can leave a concrete "unsatisfied"
-	// gate in the shared document; CEL testing for it must not see it.
-	doc := changeProposal(t)
-	doc.Entity.ChangeProposal.Ptr().Approval = normentity.Known(normentity.Approval{Gate: normentity.Known(normentity.GateUnsatisfied)})
-	in := input(t, doc, normentity.RoleTriage)
-	in.Document.Entity.Reviews.Known[1].Actor = human(reader)
-	v := build(t, in)
-	assert.Len(t, v.Document.Entity.Reviews.Known, 1, "the below-minimum review is excluded")
-	_, ok := v.Document.Entity.ChangeProposal.Ptr().Approval.Ptr().Gate.Value()
-	assert.False(t, ok)
-	assert.Equal(t, ReasonApprovalNotRecomputed, v.Evidence.Fields["change_proposal.approval.gate"].Reason)
+func TestApprovalGateIsProviderNative(t *testing.T) {
+	// The forge's approval-policy result passes through for every result,
+	// whatever this harness's minimum admits among the current approvals and
+	// reviews behind it.
+	for _, gate := range []normentity.ApprovalGate{normentity.GateNotRequired, normentity.GateSatisfied, normentity.GateUnsatisfied} {
+		t.Run(string(gate), func(t *testing.T) {
+			doc := changeProposal(t)
+			doc.Entity.ChangeProposal.Ptr().Approval = normentity.Known(normentity.Approval{Gate: normentity.Known(gate)})
+			in := input(t, doc, normentity.RoleMaintain)
+			in.Document.Entity.Reviews.Known[1].Actor = human(reader)
+			v := build(t, in)
+			assert.Equal(t, normentity.Known(gate), v.Document.Entity.ChangeProposal.Ptr().Approval.Ptr().Gate)
 
-	doc = changeProposal(t)
-	doc.Entity.ChangeProposal.Ptr().Approval = normentity.Known(normentity.Approval{Gate: normentity.Known(normentity.GateNotRequired)})
-	v = build(t, input(t, doc, normentity.RoleTriage))
-	g, ok := v.Document.Entity.ChangeProposal.Ptr().Approval.Ptr().Gate.Value()
-	assert.True(t, ok, "a gate that requires no approval does not depend on actors")
-	assert.Equal(t, normentity.GateNotRequired, g)
+			// Current approvals keep their actor admission: the triager's
+			// approval is below the maintain minimum.
+			ca := v.Document.Entity.CurrentApprovals
+			require.Len(t, ca.Known, 1)
+			assert.Equal(t, normentity.Known(maintainer), ca.Known[0].Actor.ID)
+			assert.Equal(t, 1, v.Evidence.Collections["current_approvals"].Excluded)
+		})
+	}
+
+	doc := changeProposal(t)
+	doc.Entity.ChangeProposal.Ptr().Approval = normentity.Known(normentity.Approval{Gate: normentity.Unknown[normentity.ApprovalGate](normentity.ReasonFailed)})
+	v := build(t, input(t, doc, normentity.RoleTriage))
+	r, unknown := v.Document.Entity.ChangeProposal.Ptr().Approval.Ptr().Gate.UnknownReason()
+	assert.True(t, unknown, "an unknown gate stays unknown")
+	assert.Equal(t, normentity.ReasonFailed, r)
 }
 
 func TestUpdatedAtIsUnknown(t *testing.T) {

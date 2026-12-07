@@ -146,7 +146,7 @@ func TestPollCmd_JiraPollGitLabPreflight(t *testing.T) {
 
 // TestPollCmd_JiraPollGitLabAuthFailure drives the GitLab target through
 // client construction to the GitLab identity preflight, which runs before
-// any Jira lock or checkpoint is touched.
+// any Jira issue property is touched.
 func TestPollCmd_JiraPollGitLabAuthFailure(t *testing.T) {
 	var gitlabCalls int
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -158,6 +158,7 @@ func TestPollCmd_JiraPollGitLabAuthFailure(t *testing.T) {
 	require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
 
 	clearPollEnv(t)
+	stubJiraBuiltins(t, nil)
 	t.Setenv("CI_SERVER_TLS_CA_FILE", caFile)
 	t.Setenv(forge.SecretGitLabPollerToken, "bad-tok")
 	t.Setenv("CI_COMMIT_REF_NAME", "main")

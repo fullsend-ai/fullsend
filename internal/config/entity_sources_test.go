@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,6 +39,7 @@ entity_sources:
     connection: jira1
     projects: [PROJ1, PROJ2]
     query: ''
+    discovery: false
 agents:
   - name: code
     entities:
@@ -75,13 +77,27 @@ func TestResolveEntityConfig_ContractExample(t *testing.T) {
 	assert.Equal(t, "github", triage["target"].Sources[0].Name)
 	assert.Equal(t, "jira_work", triage["target"].Sources[1].Name)
 
-	// Only jira_work is bound to a primary source slot.
+	// The jira-poll event driver selects every Jira source with discovery
+	// enabled, bound or not. The lookup-only jira_related source sets
+	// discovery: false, so only jira_work is polled.
 	scope, err := ec.JiraDiscoveryScope()
 	require.NoError(t, err)
 	assert.True(t, scope.Enabled)
 	assert.Equal(t, []string{"jira_work"}, scope.Sources)
 	assert.Equal(t, []string{"PROJ1"}, scope.Projects)
+	assert.Equal(t, "statusCategory != Done", scope.Query)
 	assert.Equal(t, "https://example.atlassian.net", scope.Connection.BaseURL)
+
+	// Omitting discovery on the lookup-only source defaults it to true. Its
+	// empty query differs from jira_work's, so the one-query driver refuses
+	// the scope until discovery: false is set (the upgrade step).
+	omitted := strings.Replace(contractExample, "    discovery: false\n", "", 1)
+	require.NotEqual(t, contractExample, omitted)
+	ec, err = ResolveEntityConfig(parseEntityConfig(t, omitted), githubOrigin)
+	require.NoError(t, err)
+	_, err = ec.JiraDiscoveryScope()
+	require.ErrorIs(t, err, ErrEntityUnsupported)
+	assert.Contains(t, err.Error(), "set discovery: false on the sources it must not poll")
 }
 
 func TestAgentBindings_Defaults(t *testing.T) {
@@ -327,6 +343,10 @@ func TestValidateSecretConnection_EntityKinds(t *testing.T) {
 		"gitlab targets":          {conn: SecretConnection{Kind: "gitlab", AllowedTargets: &ConnectionAllowedTargets{Groups: []string{"g/s"}, Repos: []string{"g/s/p"}}}, connKey: "g"},
 		"gitlab targets orgs":     {conn: SecretConnection{Kind: "gitlab", AllowedTargets: &ConnectionAllowedTargets{Orgs: []string{"o"}}}, connKey: "g", wantErr: "accepts only groups and repos"},
 		"unknown kind":            {conn: SecretConnection{Kind: "bitbucket"}, connKey: "b", wantErr: "unknown kind"},
+		"jira start label":        {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", JiraAgentStartLabel: "fullsend-run"}, connKey: "jira"},
+		"start label with space":  {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", JiraAgentStartLabel: "my label"}, connKey: "jira", wantErr: "jira_agent_start_label must not contain whitespace"},
+		"start label only jira":   {conn: SecretConnection{Kind: "github", JiraAgentStartLabel: "x"}, connKey: "github", wantErr: "jira_agent_start_label is valid only with kind: jira"},
+		"start label on vault":    {conn: SecretConnection{Kind: "vault", VaultAddress: "https://vault.example.com", JiraAgentStartLabel: "x"}, connKey: "v", wantErr: "valid only with an entity connection kind"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := validateSecretConnection(tc.connKey, tc.conn)
@@ -359,12 +379,20 @@ func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
 `)
 		ec, err := ResolveEntityConfig(r, nil)
 		require.NoError(t, err)
-		conn := ec.Connections[LegacyTrackerName]
+		require.Len(t, ec.Connections, 1)
+		conn := ec.Connections[ConnectionKindJira]
 		assert.Equal(t, EntryTranslated, conn.Origin)
 		assert.Equal(t, ConnectionKindJira, conn.Kind)
+		assert.Equal(t, "https://example.atlassian.net", conn.BaseURL)
+		assert.Equal(t, "https://gateway.example.com", conn.APIURL)
 		assert.Equal(t, []string{"OTHER", "PROJ"}, conn.AllowedTargets.Projects, "the primary project keeps its implicit grant")
-		src := ec.Sources[LegacyTrackerName]
+		require.Len(t, ec.Sources, 1)
+		src := ec.Sources[ConnectionKindJira]
+		assert.Equal(t, EntryTranslated, src.Origin)
+		assert.Equal(t, ConnectionKindJira, src.Connection.Name)
 		assert.Equal(t, []string{"PROJ"}, src.Projects)
+		assert.Equal(t, &LegacyCommandDefault{Connection: ConnectionKindJira, Project: "PROJ"}, ec.LegacyCommandDefault)
+		assert.Equal(t, 0, ec.LegacyTrackerLayer)
 		assert.True(t, src.Discovery)
 		assert.Equal(t, "labels = x ORDER BY created ASC", src.Query)
 
@@ -389,19 +417,46 @@ func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
 		assert.Equal(t, []string{"PROJ"}, scope.Projects)
 		assert.Equal(t, DefaultJiraPollQuery, scope.Query)
 	})
-	t.Run("provider-only blocks attach allowed_targets to legacy_tracker", func(t *testing.T) {
-		for body, want := range map[string]ConnectionAllowedTargets{
-			"tracker:\n  github:\n    allowed_targets:\n      orgs: [o]\n      repos: [a/b]\n": {Orgs: []string{"o"}, Repos: []string{"a/b"}},
-			"tracker:\n  gitlab:\n    allowed_targets:\n      groups: [g]\n":                   {Groups: []string{"g"}},
-			"tracker:\n  jira:\n    allowed_targets:\n      projects: [P]\n":                   {Projects: []string{"P"}},
+	t.Run("run_label becomes jira_agent_start_label", func(t *testing.T) {
+		r := parseEntityConfig(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    run_label: fullsend-run\n")
+		ec, err := ResolveEntityConfig(r, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "fullsend-run", ec.Connections[ConnectionKindJira].JiraAgentStartLabel)
+	})
+	t.Run("provider-only blocks attach allowed_targets to the provider connection", func(t *testing.T) {
+		for _, tc := range []struct {
+			body, provider string
+			want           ConnectionAllowedTargets
+		}{
+			{"tracker:\n  github:\n    allowed_targets:\n      orgs: [o]\n      repos: [a/b]\n", "github", ConnectionAllowedTargets{Orgs: []string{"o"}, Repos: []string{"a/b"}}},
+			{"tracker:\n  gitlab:\n    allowed_targets:\n      groups: [g]\n", "gitlab", ConnectionAllowedTargets{Groups: []string{"g"}}},
+			{"tracker:\n  jira:\n    allowed_targets:\n      projects: [P]\n", "jira", ConnectionAllowedTargets{Projects: []string{"P"}}},
 		} {
-			ec, err := ResolveEntityConfig(parseEntityConfig(t, body), githubOrigin)
+			ec, err := ResolveEntityConfig(parseEntityConfig(t, tc.body), nil)
 			require.NoError(t, err)
-			assert.Equal(t, want, ec.Connections[LegacyTrackerName].AllowedTargets)
-			_, hasSource := ec.Sources[LegacyTrackerName]
-			assert.False(t, hasSource, "a provider-only block creates no discovery scope")
-			assert.Empty(t, ec.Connections["github"].AllowedTargets, "grants are not copied to a provider-default connection")
+			require.Len(t, ec.Connections, 1, tc.provider)
+			conn := ec.Connections[tc.provider]
+			assert.Equal(t, tc.want, conn.AllowedTargets)
+			assert.Equal(t, tc.provider, conn.Kind)
+			assert.Equal(t, EntryTranslated, conn.Origin)
+			assert.Empty(t, ec.Sources, "a provider-only block creates no discovery scope")
+			assert.Equal(t, &LegacyCommandDefault{Connection: tc.provider}, ec.LegacyCommandDefault)
 		}
+	})
+	t.Run("origin fills the host of the translated provider connection", func(t *testing.T) {
+		ec, err := ResolveEntityConfig(parseEntityConfig(t, "tracker:\n  github:\n    allowed_targets:\n      repos: [a/b]\n"), githubOrigin)
+		require.NoError(t, err)
+		conn := ec.Connections[ConnectionKindGitHub]
+		assert.Equal(t, EntryTranslated, conn.Origin)
+		assert.Equal(t, "https://github.com", conn.BaseURL)
+		assert.Equal(t, []string{"a/b"}, conn.AllowedTargets.Repos)
+		assert.Equal(t, EntrySynthesized, ec.Sources[ConnectionKindGitHub].Origin, "the native source is the origin default, not a translated scope")
+	})
+	t.Run("tracker on another provider leaves the origin connection without grants", func(t *testing.T) {
+		ec, err := ResolveEntityConfig(parseEntityConfig(t, "tracker:\n  gitlab:\n    allowed_targets:\n      groups: [g]\n"), githubOrigin)
+		require.NoError(t, err)
+		assert.Empty(t, ec.Connections[ConnectionKindGitHub].AllowedTargets, "grants are not copied to another provider-default connection")
+		assert.Equal(t, []string{"g"}, ec.Connections[ConnectionKindGitLab].AllowedTargets.Groups)
 	})
 	t.Run("incomplete jira keeps its use-time failure", func(t *testing.T) {
 		ec, err := ResolveEntityConfig(parseEntityConfig(t, "tracker:\n  jira:\n    project: PROJ\n"), nil)
@@ -410,72 +465,221 @@ func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "base_url is required")
 	})
-	t.Run("explicit entries shadow translated ones", func(t *testing.T) {
-		r := parseEntityConfig(t, `tracker:
+	t.Run("an endpoint that cannot be preserved fails translation", func(t *testing.T) {
+		for _, jira := range []string{
+			"base_url: http://127.0.0.1:8080\n    project: PROJ",
+			"base_url: https://example.atlassian.net\n    api_url: http://localhost:8080\n    project: PROJ",
+			"allowed_targets:\n      projects: [P]\n    base_url: http://example.atlassian.net",
+		} {
+			_, err := ResolveEntityConfig(parseEntityConfig(t, "tracker:\n  jira:\n    "+jira+"\n"), nil)
+			require.Error(t, err, jira)
+			assert.Contains(t, err.Error(), "cannot translate tracker.jira to connections.jira")
+			assert.Contains(t, err.Error(), "must be an https URL")
+		}
+	})
+	t.Run("translated entries are bindable by provider name", func(t *testing.T) {
+		r := parseEntityConfig(t, enabledLegacyJira+"agents:\n  - name: triage\n    entities:\n      source: [jira]\n")
+		ec, err := ResolveEntityConfig(r, nil)
+		require.NoError(t, err)
+		slots, err := ec.AgentBindings("triage", map[string]string{EntitySlotSource: EntityKindWorkItem, EntitySlotTarget: EntityKindWorkItem})
+		require.NoError(t, err)
+		require.Len(t, slots[EntitySlotSource].Sources, 1)
+		assert.Equal(t, ConnectionKindJira, slots[EntitySlotSource].Sources[0].Name)
+	})
+}
+
+// enabledLegacyJira is a complete tracker.jira block with polling enabled.
+const enabledLegacyJira = `tracker:
   jira:
     base_url: https://example.atlassian.net
     project: PROJ
     poll:
       enabled: true
-connections:
-  legacy_tracker:
-    kind: jira
-    base_url: https://other.atlassian.net
-entity_sources:
-  legacy_tracker:
-    projects: [A, B]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-`)
+`
+
+// layeredEntityConfig parses overlay over base over code defaults.
+func layeredEntityConfig(t *testing.T, overlay, base string) PerRepoConfigReader {
+	t.Helper()
+	r, err := ParsePerRepoConfigWriterLayered([]byte(overlay), []byte(base))
+	require.NoError(t, err)
+	return r.(PerRepoConfigReader)
+}
+
+func TestResolveEntityConfig_LegacyTrackerLayers(t *testing.T) {
+	t.Run("a provider switch replaces the whole block", func(t *testing.T) {
+		base := enabledLegacyJira + "    allowed_targets:\n      projects: [OTHER]\n"
+		r := layeredEntityConfig(t, "tracker:\n  github:\n    allowed_targets:\n      repos: [a/b]\n", base)
 		ec, err := ResolveEntityConfig(r, nil)
 		require.NoError(t, err)
-		assert.Len(t, ec.Diagnostics, 2)
-		assert.Contains(t, ec.Diagnostics[0], "connections.legacy_tracker replaces")
-		assert.Contains(t, ec.Diagnostics[1], "entity_sources.legacy_tracker replaces")
-		scope, err := ec.JiraDiscoveryScope()
+		_, hasJira := ec.Connections[ConnectionKindJira]
+		assert.False(t, hasJira, "no grants from the replaced provider remain")
+		assert.Empty(t, ec.Sources)
+		require.Len(t, ec.Connections, 1)
+		assert.Equal(t, []string{"a/b"}, ec.Connections[ConnectionKindGitHub].AllowedTargets.Repos)
+		assert.Equal(t, 0, ec.LegacyTrackerLayer)
+		_, err = ec.JiraDiscoveryScope()
+		require.Error(t, err, "the replaced Jira block leaves no Jira scope")
+	})
+	t.Run("an inherited block reports its layer", func(t *testing.T) {
+		ec, err := ResolveEntityConfig(layeredEntityConfig(t, "kill_switch: false\n", enabledLegacyJira), nil)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"A", "B"}, scope.Projects)
-		assert.Equal(t, "https://other.atlassian.net", scope.Connection.BaseURL)
+		assert.Equal(t, 1, ec.LegacyTrackerLayer)
+		assert.Equal(t, EntryTranslated, ec.Sources[ConnectionKindJira].Origin)
 	})
-	t.Run("explicit source keeps translated connection URL validation", func(t *testing.T) {
-		for _, jira := range []string{
-			"base_url: http://127.0.0.1:8080\n    project: PROJ",
-			"base_url: https://example.atlassian.net\n    api_url: http://localhost:8080\n    project: PROJ",
-		} {
-			r := parseEntityConfig(t, `tracker:
-  jira:
-    `+jira+`
-    poll:
-      enabled: true
-entity_sources:
-  legacy_tracker:
-    projects: [A]
-    query: ''
-agents:
-  - name: triage
-    entities:
-      source: [legacy_tracker]
-`)
-			ec, err := ResolveEntityConfig(r, nil)
-			require.NoError(t, err)
-			_, err = ec.JiraDiscoveryScope()
-			require.Error(t, err, jira)
-			assert.Contains(t, err.Error(), "must be an https URL")
-		}
-	})
-	t.Run("replacement connection must stay jira", func(t *testing.T) {
-		r := parseEntityConfig(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\nconnections:\n  legacy_tracker:\n    kind: github\n")
-		_, err := ResolveEntityConfig(r, nil)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "must have kind: jira")
+	t.Run("a more-specific block replaces jira settings without merging", func(t *testing.T) {
+		base := enabledLegacyJira + "    run_label: base-label\n"
+		overlay := "tracker:\n  jira:\n    base_url: https://overlay.atlassian.net\n    project: OVR\n"
+		ec, err := ResolveEntityConfig(layeredEntityConfig(t, overlay, base), nil)
+		require.NoError(t, err)
+		conn := ec.Connections[ConnectionKindJira]
+		assert.Equal(t, "https://overlay.atlassian.net", conn.BaseURL)
+		assert.Empty(t, conn.JiraAgentStartLabel, "the overlay block does not inherit run_label")
+		assert.False(t, ec.Sources[ConnectionKindJira].Discovery, "the overlay block does not inherit poll.enabled")
+		assert.Equal(t, []string{"OVR"}, ec.Sources[ConnectionKindJira].Projects)
 	})
 }
 
-func TestJiraDiscoveryScope_Selection(t *testing.T) {
+func TestResolveEntityConfig_LegacyTrackerMix(t *testing.T) {
+	jiraConn := "connections:\n  jira1:\n    kind: jira\n    base_url: https://example.atlassian.net\n"
+	source := "entity_sources:\n  work:\n    connection: jira1\n    projects: [A]\n    query: ''\n"
+	vault := "connections:\n  vault:\n    kind: vault\n    vault_address: https://vault.example.com\n"
+	for name, tc := range map[string]struct {
+		overlay, base, want string
+	}{
+		"entity connection":          {enabledLegacyJira + jiraConn, "", "(connections.jira1)"},
+		"reserved provider name":     {"tracker:\n  github: {}\nconnections:\n  github:\n    base_url: https://github.example.com\n", "", "tracker.github cannot be combined with entity-source configuration (connections.github)"},
+		"entity source":              {enabledLegacyJira + jiraConn + source, "", "(connections.jira1, entity_sources.work)"},
+		"tracker in the base layer":  {jiraConn + source, enabledLegacyJira, "even when they are set in different layers"},
+		"entities in the base layer": {enabledLegacyJira, jiraConn + source, "tracker.jira cannot be combined"},
+		"vault named like the translated connection": {
+			enabledLegacyJira + "connections:\n  jira:\n    kind: vault\n    vault_address: https://vault.example.com\n", "",
+			"connections.jira is not an entity connection but uses the name of the connection translated from tracker.jira",
+		},
+		"vault only": {enabledLegacyJira + vault, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := layeredEntityConfig(t, tc.overlay, tc.base)
+			ec, err := ResolveEntityConfig(r, nil)
+			if tc.want == "" {
+				require.NoError(t, err)
+				assert.Equal(t, EntryTranslated, ec.Connections[ConnectionKindJira].Origin)
+				assert.Equal(t, SecretConnectionKindVault, r.ConfigConnections()["vault"].Kind)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			if strings.Contains(err.Error(), "cannot be combined") {
+				assert.Contains(t, err.Error(), "connections of kind vault may stay alongside tracker", "the diagnostic names the remediation")
+			}
+		})
+	}
+}
+
+func TestEffectiveYAML_NormalizedTracker(t *testing.T) {
+	r := layeredEntityConfig(t, "kill_switch: false\n", enabledLegacyJira+"    api_url: https://gateway.example.com\n    run_label: fullsend-run\n")
+	out, err := EffectiveYAML(r)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `normalized_tracker:
+    from: tracker.jira
+    layer: 1
+    connections:
+        jira:
+            kind: jira
+            base_url: https://example.atlassian.net
+            api_url: https://gateway.example.com
+            allowed_targets:
+                projects:
+                    - PROJ
+            jira_agent_start_label: fullsend-run
+            origin: translated
+    entity_sources:
+        jira:
+            connection: jira
+            projects:
+                - PROJ
+            query: statusCategory != Done ORDER BY updated DESC
+            discovery: true
+            origin: translated
+    command_default:
+        connection: jira
+        project: PROJ
+`)
+
+	t.Run("policy-only github", func(t *testing.T) {
+		out, err := EffectiveYAML(parseEntityConfig(t, "tracker:\n  github:\n    allowed_targets:\n      repos: [a/b]\n"))
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "normalized_tracker:")
+		assert.Contains(t, string(out), "from: tracker.github")
+		assert.NotContains(t, string(out), "entity_sources:", "a policy-only block creates no source")
+	})
+	t.Run("mixed configuration shows only raw settings", func(t *testing.T) {
+		out, err := EffectiveYAML(parseEntityConfig(t, enabledLegacyJira+"connections:\n  jira1:\n    kind: jira\n    base_url: https://example.atlassian.net\n"))
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "tracker:")
+		assert.NotContains(t, string(out), "normalized_tracker:")
+	})
+}
+
+func TestEffectiveYAML_ExplicitEntryProvenance(t *testing.T) {
 	base := `connections:
+  jira:
+    kind: jira
+    base_url: https://base.atlassian.net
+    api_url: https://gateway.example.com
+  vault:
+    kind: vault
+    vault_address: https://vault.example.com
+entity_sources:
+  inherited:
+    connection: jira
+    projects: [BASE]
+    query: ''
+  replaced:
+    connection: jira
+    projects: [OLD]
+    query: ''
+`
+	overlay := `entity_sources:
+  replaced:
+    connection: jira
+    projects: [NEW]
+    query: ''
+    discovery: false
+  local:
+    connection: jira
+    projects: [LOCAL]
+    query: ''
+    discovery: false
+`
+	out, err := EffectiveYAML(layeredEntityConfig(t, overlay, base))
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `provenance:
+    connections:
+        jira: 1
+        vault: 1
+    entity_sources:
+        inherited: 1
+        local: 0
+        replaced: 0
+`)
+	assert.Contains(t, string(out), "- NEW", "the more-specific entry replaces the inherited one")
+	assert.NotContains(t, string(out), "normalized_tracker:")
+
+	t.Run("legacy tracker reports its layer under normalized_tracker only", func(t *testing.T) {
+		out, err := EffectiveYAML(layeredEntityConfig(t, "kill_switch: false\n", enabledLegacyJira))
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), "provenance:")
+		assert.Contains(t, string(out), "layer: 1")
+	})
+	t.Run("no explicit entries", func(t *testing.T) {
+		assert.Nil(t, explicitEntryLayers(parseEntityConfig(t, "kill_switch: false\n")))
+		assert.Nil(t, explicitEntryLayers(&perRepoDefaults{}), "code defaults are not a layered configuration")
+	})
+}
+
+// jiraScopeTestConnections declares two Jira connections for the
+// JiraDiscoveryScope selection tests.
+const jiraScopeTestConnections = `connections:
   jira1:
     kind: jira
     base_url: https://example.atlassian.net
@@ -483,67 +687,88 @@ func TestJiraDiscoveryScope_Selection(t *testing.T) {
     kind: jira
     base_url: https://other.atlassian.net
 entity_sources:
-  a:
-    connection: jira1
-    projects: [A, B]
-    query: 'statusCategory != Done'
-  b:
-    connection: jira1
-    projects: [B, C]
-    query: 'statusCategory != Done'
-  c:
-    connection: jira2
-    projects: [D]
-    query: 'statusCategory != Done'
-  d:
-    connection: jira1
-    projects: [E]
-    query: 'labels = x'
-  quiet:
-    connection: jira1
-    projects: [F]
-    query: 'statusCategory != Done'
-    discovery: false
 `
-	scopeFor := func(t *testing.T, agents string) (*JiraDiscoveryScope, error) {
-		ec, err := ResolveEntityConfig(parseEntityConfig(t, base+agents), nil)
+
+// jiraScopeTestSource returns one entity_sources entry on conn. discovery
+// is "true", "false", or "" to omit it.
+func jiraScopeTestSource(name, conn, projects, query, discovery string) string {
+	s := "  " + name + ":\n    connection: " + conn + "\n    projects: [" + projects + "]\n    query: '" + query + "'\n"
+	if discovery != "" {
+		s += "    discovery: " + discovery + "\n"
+	}
+	return s
+}
+
+func TestJiraDiscoveryScope_Selection(t *testing.T) {
+	const q = "statusCategory != Done"
+	scopeFor := func(t *testing.T, body string) (*JiraDiscoveryScope, error) {
+		t.Helper()
+		ec, err := ResolveEntityConfig(parseEntityConfig(t, jiraScopeTestConnections+body), nil)
 		require.NoError(t, err)
 		return ec.JiraDiscoveryScope()
 	}
-	t.Run("projects union across sources", func(t *testing.T) {
-		scope, err := scopeFor(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [b]\n")
+	a := jiraScopeTestSource("a", "jira1", "A, B", q, "")
+	b := jiraScopeTestSource("b", "jira1", "B, C", q, "true")
+	quiet := jiraScopeTestSource("quiet", "jira1", "F", q, "false")
+
+	// The jira-poll driver is an event poller: agent entity bindings never
+	// select or exclude a source, whatever the agents bind.
+	for name, agents := range map[string]string{
+		"no agents":                      "",
+		"agents without bindings":        "agents:\n  - name: triage\n  - name: code\n",
+		"mixed bound and unbound":        "agents:\n  - name: triage\n    entities:\n      source: [a]\n",
+		"bindings on another source":     "agents:\n  - name: triage\n    entities:\n      source: [native]\n",
+		"differing agent bindings":       "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [b]\n  - name: review\n    entities:\n      source: []\n",
+		"binding only in another slot":   "agents:\n  - name: code\n    entities:\n      related: [a]\n",
+		"bound only by a disabled agent": "agents:\n  - name: code\n    enabled: false\n    entities:\n      source: [a]\n",
+		"discovery-false source bound":   "agents:\n  - name: triage\n    entities:\n      source: [quiet]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			scope, err := scopeFor(t, a+b+quiet+agents)
+			require.NoError(t, err)
+			assert.True(t, scope.Enabled)
+			assert.Equal(t, []string{"a", "b"}, scope.Sources, "discovery omitted (default true) and true are selected; false is not")
+			assert.Equal(t, []string{"A", "B", "C"}, scope.Projects, "projects union across sources")
+			assert.Equal(t, q, scope.Query)
+			assert.Equal(t, "https://example.atlassian.net", scope.Connection.BaseURL)
+		})
+	}
+	t.Run("one unbound source with one project", func(t *testing.T) {
+		scope, err := scopeFor(t, jiraScopeTestSource("only", "jira1", "PROJ", q, ""))
 		require.NoError(t, err)
-		assert.Equal(t, []string{"a", "b"}, scope.Sources)
-		assert.Equal(t, []string{"A", "B", "C"}, scope.Projects)
+		assert.True(t, scope.Enabled)
+		assert.Equal(t, []string{"only"}, scope.Sources)
+		assert.Equal(t, []string{"PROJ"}, scope.Projects)
 	})
-	t.Run("other slots add no scheduled work", func(t *testing.T) {
-		_, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      related: [a]\n")
+	t.Run("one unbound source with several projects", func(t *testing.T) {
+		scope, err := scopeFor(t, jiraScopeTestSource("only", "jira1", "P1, P2, P3", q, "true"))
 		require.NoError(t, err)
-		scope, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      related: [a]\n")
+		assert.True(t, scope.Enabled)
+		assert.Equal(t, []string{"P1", "P2", "P3"}, scope.Projects)
+	})
+	t.Run("every source discovery false", func(t *testing.T) {
+		scope, err := scopeFor(t, quiet+"agents:\n  - name: triage\n    entities:\n      source: [quiet]\n")
 		require.NoError(t, err)
 		assert.False(t, scope.Enabled)
-	})
-	t.Run("disabled agent", func(t *testing.T) {
-		scope, err := scopeFor(t, "agents:\n  - name: code\n    enabled: false\n    entities:\n      source: [a]\n")
-		require.NoError(t, err)
-		assert.False(t, scope.Enabled)
-	})
-	t.Run("discovery false", func(t *testing.T) {
-		scope, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      source: [quiet]\n")
-		require.NoError(t, err)
-		assert.False(t, scope.Enabled)
+		assert.Empty(t, scope.Sources)
 	})
 	t.Run("different connections are unsupported", func(t *testing.T) {
-		_, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      source: [a, c]\n")
+		_, err := scopeFor(t, a+jiraScopeTestSource("c", "jira2", "D", q, ""))
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrEntityUnsupported)
 		assert.Contains(t, err.Error(), "one Jira connection")
+		assert.Contains(t, err.Error(), "set discovery: false")
 	})
 	t.Run("different queries are unsupported", func(t *testing.T) {
-		_, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      source: [a, d]\n")
+		_, err := scopeFor(t, a+jiraScopeTestSource("d", "jira1", "E", "labels = x", ""))
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrEntityUnsupported)
 		assert.Contains(t, err.Error(), "one query")
+	})
+	t.Run("a discovery-false source with another query or connection is ignored", func(t *testing.T) {
+		scope, err := scopeFor(t, a+jiraScopeTestSource("d", "jira1", "E", "labels = x", "false")+jiraScopeTestSource("c", "jira2", "D", q, "false"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a"}, scope.Sources)
 	})
 	t.Run("no jira scope", func(t *testing.T) {
 		ec, err := ResolveEntityConfig(parseEntityConfig(t, ""), nil)
@@ -615,42 +840,59 @@ func TestResolveEntityConfig_ForgeConnectionWithoutBaseURL(t *testing.T) {
 	assert.Equal(t, "https://github.com", ec.Sources["s"].Connection.BaseURL)
 }
 
-func TestCheckUniformSourceBindings(t *testing.T) {
-	base := `connections:
-  jira1:
-    kind: jira
-    base_url: https://example.atlassian.net
-entity_sources:
-  a:
-    connection: jira1
-    projects: [A]
-    query: ''
-`
-	check := func(t *testing.T, agents string) error {
-		ec, err := ResolveEntityConfig(parseEntityConfig(t, base+agents), nil)
-		require.NoError(t, err)
-		scope, err := ec.JiraDiscoveryScope()
-		require.NoError(t, err)
-		return ec.CheckUniformSourceBindings(scope.Sources)
+// TestJiraDiscoveryScope_LegacyExplicitParity checks that a legacy
+// tracker.jira block (normalized in memory) and its explicit canonical
+// equivalent, connections.jira plus entity_sources.jira without any agent
+// binding, give the same poll scope for each poll setting.
+func TestJiraDiscoveryScope_LegacyExplicitParity(t *testing.T) {
+	const query = "labels = fullsend ORDER BY updated DESC"
+	legacy := func(poll string) string {
+		return "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    api_url: https://gateway.example.com\n    project: PROJ\n" +
+			"    poll:\n      query: '" + query + "'\n" + poll
 	}
-	t.Run("same binding", func(t *testing.T) {
-		require.NoError(t, check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [a]\n"))
-	})
-	t.Run("disabled agent is ignored", func(t *testing.T) {
-		require.NoError(t, check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    enabled: false\n"))
-	})
-	t.Run("agent bound to another source set", func(t *testing.T) {
-		err := check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [native, a]\n")
-		require.ErrorIs(t, err, ErrEntityUnsupported)
-	})
-	t.Run("agent without binding defaults to native", func(t *testing.T) {
-		err := check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n")
-		require.ErrorIs(t, err, ErrEntityUnsupported)
-	})
-	t.Run("explicitly empty binding", func(t *testing.T) {
-		err := check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: []\n")
-		require.ErrorIs(t, err, ErrEntityUnsupported)
-	})
+	explicit := func(discovery string) string {
+		return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    api_url: https://gateway.example.com\n" +
+			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: '" + query + "'\n" + discovery
+	}
+	agents := "agents:\n  - name: triage\n    runtime: claude\n  - name: code\n    runtime: claude\n"
+	for _, tc := range []struct {
+		name, legacy, explicit string
+		enabled                bool
+	}{
+		{name: "enabled", legacy: legacy("      enabled: true\n"), explicit: explicit("    discovery: true\n"), enabled: true},
+		{name: "disabled", legacy: legacy("      enabled: false\n"), explicit: explicit("    discovery: false\n")},
+		// Legacy poll.enabled defaults to false; discovery defaults to true.
+		{name: "legacy omitted is explicit false", legacy: legacy(""), explicit: explicit("    discovery: false\n")},
+		{name: "explicit omitted is legacy true", legacy: legacy("      enabled: true\n"), explicit: explicit(""), enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scopes := map[string]*JiraDiscoveryScope{}
+			for form, body := range map[string]string{"legacy": tc.legacy + agents, "explicit": tc.explicit + agents} {
+				r := parseEntityConfig(t, body)
+				require.NoError(t, r.(interface{ Validate() error }).Validate(), form)
+				ec, err := ResolveEntityConfig(r, nil)
+				require.NoError(t, err, form)
+				scope, err := ec.JiraDiscoveryScope()
+				require.NoError(t, err, form)
+				scopes[form] = scope
+				for _, a := range r.AgentEntries() {
+					assert.Empty(t, a.Entities, "%s: no agent bindings", form)
+				}
+			}
+			l, e := scopes["legacy"], scopes["explicit"]
+			assert.Equal(t, tc.enabled, l.Enabled)
+			assert.Equal(t, tc.enabled, e.Enabled)
+			if tc.enabled {
+				assert.Equal(t, []string{"jira"}, e.Sources)
+				assert.Equal(t, l.Sources, e.Sources)
+				assert.Equal(t, l.Projects, e.Projects)
+				assert.Equal(t, l.Query, e.Query)
+				assert.Equal(t, l.Connection.Name, e.Connection.Name)
+				assert.Equal(t, l.Connection.BaseURL, e.Connection.BaseURL)
+				assert.Equal(t, l.Connection.EffectiveAPIURL(), e.Connection.EffectiveAPIURL())
+			}
+		})
+	}
 }
 
 func TestEntitySources_LayerPrecedence(t *testing.T) {
@@ -849,4 +1091,22 @@ func TestEffectiveYAML_EntitySources(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "entity_sources:")
 	assert.Contains(t, string(out), "jira_related:")
+}
+
+func TestDeclaresEntityConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{name: "empty", body: "version: \"1\"\n"},
+		{name: "legacy tracker", body: "tracker:\n  github: {}\n"},
+		{name: "vault connection", body: "connections:\n  vault1:\n    kind: vault\n    vault_address: https://vault.example.com\n"},
+		{name: "reserved provider name without kind", body: "connections:\n  github: {}\n", want: true},
+		{name: "jira connection", body: "connections:\n  j:\n    kind: jira\n    base_url: https://example.atlassian.net\n", want: true},
+		{name: "entity source", body: "entity_sources:\n  github:\n    query: ''\n", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, DeclaresEntityConfig(parseEntityConfig(t, tc.body)))
+		})
+	}
 }

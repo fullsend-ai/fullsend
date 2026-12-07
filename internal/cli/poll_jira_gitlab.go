@@ -93,7 +93,7 @@ func normalizeJiraGitLabURL(raw string) (string, error) {
 // authenticated with the Poller role credential, and an issue's Jira
 // checkpoint advances only when all of its pipelines were created.
 func runJiraPollGitLab(cmd *cobra.Command, f jiraPollGitLabFlags) error {
-	settings, err := loadJiraPollSettings(f.fullsendDir, f.jiraURL, f.jiraProject, f.jqlOverride, stderrDiag(cmd))
+	settings, err := loadJiraPollSettings(f.fullsendDir, f.jiraURL, f.jiraProject, f.jqlOverride)
 	if err != nil {
 		return err
 	}
@@ -142,7 +142,7 @@ func runJiraPollGitLab(cmd *cobra.Command, f jiraPollGitLabFlags) error {
 		return fmt.Errorf("create GitLab client: %w", err)
 	}
 	pollClient := gitlab.NewPollClient(glClient)
-	// Authenticate to GitLab before any Jira lock or checkpoint is touched,
+	// Authenticate to GitLab before any Jira issue property is touched,
 	// so a bad Poller credential fails the cycle up front.
 	if _, err := pollClient.GetAuthenticatedUserID(cmd.Context()); err != nil {
 		return wrapGitLabAuthFailure(sel, fmt.Errorf("resolve GitLab poller identity: %w", err))

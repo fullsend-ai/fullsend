@@ -1038,8 +1038,13 @@ the "How to check" links in [LADDER.md](../../../LADDER.md).
    `behaviour-live` and `playback-live` check runs on the head sha, passes
    `live` to the suite, and the report job completes both checks from the
    `behaviour` and `playback` results.
-4. **Gate** — base checkout only; never checks out PR head
-   ([`scripts/check-e2e-authorization.sh`](../../../scripts/check-e2e-authorization.sh)).
+4. **Gate** — base checkout only; never checks out PR head. The hidden command
+   `fullsend ci check-e2e-authorization` runs the policy in
+   [`internal/e2eauth`](../../../internal/e2eauth/check.go). Fullsend CI still invokes
+   [`scripts/check-e2e-authorization.sh`](../../../scripts/check-e2e-authorization.sh)
+   until the gate action switches to the CLI
+   ([#8371](https://github.com/fullsend-ai/fullsend/issues/8371) part 3). See
+   [Gate job mitigation](../../contributing/ci-workflows.md#gate-job-mitigation).
 5. **Behaviour / playback** — on a pull request only after
    `/ok-to-test <sha> live`; `contents: read` and `id-token: write` only;
    checkout the commit under test, authenticate to GCP via WIF, mint
@@ -1122,7 +1127,7 @@ registration setting.
 | triage | `contents:read`, `issues:write` |
 | coder | `checks:read`, `contents:write`, `issues:write`, `packages:read`, `pull_requests:write` |
 | fix | Reuses the coder app and PEM; the fix stage mints the `coder` role and therefore uses the coder permission set. |
-| review | `checks:read`, `contents:read`, `issues:write`, `pull_requests:write` |
+| review | `checks:read`, `contents:write`, `issues:write`, `pull_requests:write` |
 | retro | `actions:read`, `contents:read`, `issues:write`, `pull_requests:write` |
 | prioritize | `contents:read`, `issues:write`, `organization_projects:write` |
 
@@ -1139,6 +1144,13 @@ have the installation owner for each existing pool org (`halfsend-01` through
 `halfsend-22`) Accept the pending permission update. New pool-org installs
 receive the permission during installation; existing installs may otherwise
 continue using the mint's rollout warning path.
+
+**Permission rollout for the review App:** The review role needs
+`contents:write` to resolve review threads. Change **Contents** to
+**Read and write** on the `fullsend-test-review` App registration, then have
+each pool org's installation owner Accept the pending update. Until an
+installation accepts, the mint keeps issuing review tokens with
+`contents:read`, and review threads must be resolved by hand.
 
 **PEM rotation:** Generate a new private key on the app's settings page
 (`https://github.com/apps/<slug>/settings`), then update the corresponding

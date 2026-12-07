@@ -71,7 +71,7 @@ func TestAgentAppConfig_Review(t *testing.T) {
 
 	assert.Equal(t, "fullsend-review", cfg.Name)
 	assert.Equal(t, "write", cfg.Permissions.PullRequests)
-	assert.Equal(t, "read", cfg.Permissions.Contents)
+	assert.Equal(t, "write", cfg.Permissions.Contents, "contents:write is needed to resolve review threads")
 	assert.Equal(t, "read", cfg.Permissions.Checks)
 	assert.Equal(t, "write", cfg.Permissions.Issues)
 

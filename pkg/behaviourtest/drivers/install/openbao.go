@@ -89,7 +89,22 @@ const (
 	openBaoStartTimeout  = 10 * time.Minute
 	openBaoStopSeconds   = "10"
 	openBaoStopTimeout   = 3 * time.Minute
+
+	// openBaoTunnelAttempts and openBaoTunnelTimeout bound the quick
+	// tunnel startup: a Cloudflare quick tunnel is a best-effort service
+	// whose registration occasionally stalls, so an attempt that is not
+	// ready in time is replaced by a new tunnel. Together they stay
+	// within openBaoStartTimeout. openBaoTunnelLogLines is how much of a
+	// failed tunnel's output is logged.
+	openBaoTunnelAttempts = 3
+	openBaoTunnelTimeout  = 2 * time.Minute
+	openBaoTunnelLogLines = "50"
+	openBaoTunnelLogWait  = 30 * time.Second
 )
+
+// errOpenBaoPollTimeout marks a poll that ran out of time, as opposed to
+// one whose check failed.
+var errOpenBaoPollTimeout = errors.New("timed out")
 
 // getenvFunc is os.Getenv, replaceable in tests.
 var getenvFunc = os.Getenv
@@ -154,6 +169,11 @@ type openBao struct {
 	now          func() time.Time
 	artifactDir  string
 
+	// tunnelAttempts is how many quick tunnels Start tries, each given
+	// tunnelTimeout to report its hostname and become ready.
+	tunnelAttempts int
+	tunnelTimeout  time.Duration
+
 	// startup and startMemory are the measurements taken when Start
 	// finished; they are saved with the server log at Stop.
 	startup     time.Duration
@@ -181,14 +201,16 @@ type openBao struct {
 // newOpenBao returns a server with production dependencies.
 func newOpenBao(logf func(string, ...any)) *openBao {
 	return &openBao{
-		logf:         logf,
-		artifactDir:  strings.TrimSpace(getenvFunc("BEHAVIOUR_ARTIFACT_DIR")),
-		run:          execCommandRunner,
-		httpClient:   &http.Client{Timeout: 10 * time.Second},
-		freePort:     freeLocalPort,
-		readyTimeout: 3 * time.Minute,
-		pollInterval: time.Second,
-		now:          time.Now,
+		logf:           logf,
+		artifactDir:    strings.TrimSpace(getenvFunc("BEHAVIOUR_ARTIFACT_DIR")),
+		run:            execCommandRunner,
+		httpClient:     &http.Client{Timeout: 10 * time.Second},
+		freePort:       freeLocalPort,
+		readyTimeout:   3 * time.Minute,
+		pollInterval:   time.Second,
+		now:            time.Now,
+		tunnelAttempts: openBaoTunnelAttempts,
+		tunnelTimeout:  openBaoTunnelTimeout,
 	}
 }
 
@@ -305,7 +327,7 @@ func (b *openBao) Start(ctx context.Context) (err error) {
 	}
 	b.localURL = fmt.Sprintf("http://127.0.0.1:%d", apiPort)
 
-	if err := b.poll(ctx, "OpenBao API", func() (bool, error) {
+	if err := b.poll(ctx, "OpenBao API", b.readyTimeout, func() (bool, error) {
 		_, status, err := b.request(ctx, http.MethodGet, "/v1/sys/health", "", nil)
 		return err == nil && status == http.StatusOK, nil
 	}); err != nil {
@@ -315,18 +337,7 @@ func (b *openBao) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	b.tunnelUp = true
-	if out, err := b.run(ctx, nil, "podman", "run", "-d",
-		"--name", b.tunnelName,
-		"--network", "host",
-		cloudflaredImage,
-		"tunnel",
-		"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
-		"--url", b.localURL,
-	); err != nil {
-		return fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	host, err := b.awaitTunnel(ctx, fmt.Sprintf("http://127.0.0.1:%d", metricsPort))
+	host, err := b.startTunnel(ctx, metricsPort)
 	if err != nil {
 		return err
 	}
@@ -552,11 +563,67 @@ func (b *openBao) request(ctx context.Context, method, path, token string, body 
 	return out, resp.StatusCode, err
 }
 
+// startTunnel starts the cloudflared quick-tunnel container and returns
+// its hostname once it is ready. Quick-tunnel registration is
+// best-effort and occasionally stalls, so an attempt that times out is
+// logged with the container's output, removed, and replaced by a new
+// tunnel, up to tunnelAttempts times. Any other failure, such as an
+// unexpected hostname, is returned at once.
+func (b *openBao) startTunnel(ctx context.Context, metricsPort int) (string, error) {
+	metricsURL := fmt.Sprintf("http://127.0.0.1:%d", metricsPort)
+	attempts := max(b.tunnelAttempts, 1)
+	for attempt := 1; ; attempt++ {
+		b.tunnelUp = true
+		if out, err := b.run(ctx, nil, "podman", "run", "-d",
+			"--name", b.tunnelName,
+			"--network", "host",
+			cloudflaredImage,
+			"tunnel",
+			"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
+			"--url", b.localURL,
+		); err != nil {
+			return "", fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		host, err := b.awaitTunnel(ctx, metricsURL)
+		if err == nil {
+			return host, nil
+		}
+		b.logTunnelOutput(attempt, attempts)
+		if !errors.Is(err, errOpenBaoPollTimeout) {
+			return "", err
+		}
+		if attempt >= attempts {
+			return "", fmt.Errorf("%w (%d attempts)", err, attempts)
+		}
+		b.logf("[openbao] cloudflared quick tunnel attempt %d of %d failed: %v; retrying with a new tunnel", attempt, attempts, err)
+		if out, err := b.run(ctx, nil, "podman", "rm", "-f", b.tunnelName); err != nil &&
+			!strings.Contains(strings.ToLower(string(out)), "no such container") {
+			return "", fmt.Errorf("removing stalled tunnel container %s: %w: %s", b.tunnelName, err, strings.TrimSpace(string(out)))
+		}
+		b.tunnelUp = false
+	}
+}
+
+// logTunnelOutput logs the tail of the tunnel container's output after a
+// failed attempt, so a stalled registration can be diagnosed. The tunnel
+// never sees the root token. It runs under its own short context, since
+// the start context may already be done.
+func (b *openBao) logTunnelOutput(attempt, attempts int) {
+	ctx, cancel := context.WithTimeout(context.Background(), openBaoTunnelLogWait)
+	defer cancel()
+	out, err := b.run(ctx, nil, "podman", "logs", "--tail", openBaoTunnelLogLines, b.tunnelName)
+	if err != nil {
+		b.logf("[openbao] reading %s output after attempt %d of %d: %v", b.tunnelName, attempt, attempts, err)
+		return
+	}
+	b.logf("[openbao] %s output after attempt %d of %d:\n%s", b.tunnelName, attempt, attempts, strings.TrimSpace(string(out)))
+}
+
 // awaitTunnel waits until cloudflared has registered a connection and
 // reports its quick-tunnel hostname.
 func (b *openBao) awaitTunnel(ctx context.Context, metricsURL string) (string, error) {
 	var host string
-	err := b.poll(ctx, "cloudflared quick tunnel", func() (bool, error) {
+	err := b.poll(ctx, "cloudflared quick tunnel", b.tunnelTimeout, func() (bool, error) {
 		if host == "" {
 			body, status, err := b.get(ctx, metricsURL+"/quicktunnel")
 			if err != nil || status != http.StatusOK {
@@ -604,9 +671,10 @@ func (b *openBao) memoryUsage(ctx context.Context) string {
 }
 
 // poll calls check every pollInterval until it reports done, returns an
-// error, or readyTimeout elapses.
-func (b *openBao) poll(ctx context.Context, what string, check func() (bool, error)) error {
-	deadline := time.Now().Add(b.readyTimeout)
+// error, or timeout elapses. A timeout error wraps
+// errOpenBaoPollTimeout.
+func (b *openBao) poll(ctx context.Context, what string, timeout time.Duration, check func() (bool, error)) error {
+	deadline := time.Now().Add(timeout)
 	for {
 		done, err := check()
 		if err != nil {
@@ -616,7 +684,7 @@ func (b *openBao) poll(ctx context.Context, what string, check func() (bool, err
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %s waiting for %s", b.readyTimeout, what)
+			return fmt.Errorf("%w after %s waiting for %s", errOpenBaoPollTimeout, timeout, what)
 		}
 		select {
 		case <-ctx.Done():

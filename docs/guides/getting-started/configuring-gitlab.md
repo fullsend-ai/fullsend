@@ -377,7 +377,8 @@ Install then converges the project:
   rollout — that requires manual cleanup.
 * Creates two pipeline schedules: `fullsend slash poll` (every 5 minutes)
   and `fullsend event poll` (at minutes 2, 17, 32, 47). When
-  `tracker.jira.poll.enabled` is true it also manages a third schedule,
+  Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a
+  Jira entity source has `discovery` enabled) it also manages a third schedule,
   `fullsend jira poll` (cron `1-59/5 * * * *`), created only when Jira polling
   is enabled. Re-running install
   reports either schedule as drift if it exists but has been disabled,

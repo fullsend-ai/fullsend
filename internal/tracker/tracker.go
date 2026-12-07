@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 // ErrNotFound indicates a requested issue or comment was not found.
@@ -155,6 +157,17 @@ type StatusCommentClient interface {
 	UpdateStatusComment(ctx context.Context, project string, number int, commentID string, body Body, marker string, terminal bool) error
 	FindStatusComment(ctx context.Context, project string, number int, marker string) (comment *Comment, terminal bool, err error)
 	IsStatusComment(ctx context.Context, project string, number int, commentID string) (bool, error)
+}
+
+// SupersededMinimizer is an optional capability for trackers that can fold
+// a poster's earlier result comments once a newer one is posted (#9957).
+// ForgeClient implements it; Jira does not, so earlier Jira comments stay
+// visible. Callers type-assert their Client and skip it when absent.
+type SupersededMinimizer interface {
+	// MinimizeSuperseded folds the comments on the issue that newest, just
+	// created by this client, supersedes: same author, body starting with
+	// marker, posted before newest. It is best effort and logs failures.
+	MinimizeSuperseded(ctx context.Context, project string, number int, marker string, newest *Comment, printer *ui.Printer)
 }
 
 // StatusMarkerPrefix is the marker name shared by every run-status comment

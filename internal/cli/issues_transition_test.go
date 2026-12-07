@@ -93,6 +93,7 @@ type failingTransitionWriter struct{}
 func (failingTransitionWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
 
 func TestRunIssuesTransitionJSONContract(t *testing.T) {
+	zeroLevel, epicLevel := 0, 1
 	for _, tt := range []struct {
 		name   string
 		result tracker.TransitionResult
@@ -100,6 +101,8 @@ func TestRunIssuesTransitionJSONContract(t *testing.T) {
 	}{
 		{"changed", tracker.TransitionResult{Changed: true, Transition: "Review", Status: "In Review"}, `{"changed":true,"transition":"Review","status":"In Review"}`},
 		{"already closed", tracker.TransitionResult{Status: "Closed"}, `{"changed":false,"status":"Closed"}`},
+		{"skipped", tracker.TransitionResult{Skipped: true, Reason: "ambiguous", Candidates: []tracker.TransitionCandidate{{Transition: "Review", Status: "Review"}, {Transition: "Code", Status: "Coding"}}, IssueType: "Bug", HierarchyLevel: &zeroLevel}, `{"changed":false,"skipped":true,"reason":"ambiguous","candidates":[{"transition":"Review","status":"Review"},{"transition":"Code","status":"Coding"}],"issue_type":"Bug","hierarchy_level":0}`},
+		{"started", tracker.TransitionResult{Changed: true, Transition: "Start", Status: "In Progress", IssueType: "Epic", HierarchyLevel: &epicLevel}, `{"changed":true,"transition":"Start","status":"In Progress","issue_type":"Epic","hierarchy_level":1}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
@@ -108,6 +111,68 @@ func TestRunIssuesTransitionJSONContract(t *testing.T) {
 			assert.JSONEq(t, tt.want, out.String())
 		})
 	}
+}
+
+// An ambiguous --state skip prints its JSON, then fails with its own exit code.
+// Zero matches stays an ordinary error and a non-ambiguous skip stays a success.
+func TestRunIssuesTransitionAmbiguousExitCode(t *testing.T) {
+	zeroLevel := 0
+	ambiguous := tracker.TransitionResult{
+		Skipped:        true,
+		Ambiguous:      true,
+		Reason:         "2 Jira transitions fit",
+		Candidates:     []tracker.TransitionCandidate{{Transition: "Review", Status: "Review"}, {Transition: "Code", Status: "Coding"}},
+		IssueType:      "Bug",
+		HierarchyLevel: &zeroLevel,
+	}
+	want := `{"changed":false,"skipped":true,"reason":"2 Jira transitions fit","candidates":[{"transition":"Review","status":"Review"},{"transition":"Code","status":"Coding"}],"issue_type":"Bug","hierarchy_level":0}`
+	for _, state := range []string{"started", "closed"} {
+		t.Run(state, func(t *testing.T) {
+			var out bytes.Buffer
+			cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: state}, testClient: &transitionTracker{result: &ambiguous}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+			err := runIssuesTransition(context.Background(), cfg)
+			require.ErrorContains(t, err, "2 Jira transitions fit")
+			var ec interface{ ExitCode() int }
+			require.True(t, errors.As(err, &ec))
+			assert.Equal(t, TransitionAmbiguousExitCode, ec.ExitCode())
+			assert.NotEqual(t, StaleHeadExitCode, ec.ExitCode())
+			assert.JSONEq(t, want, out.String(), "the skip JSON is printed before the failure")
+		})
+	}
+
+	t.Run("output write error takes precedence", func(t *testing.T) {
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "closed"}, testClient: &transitionTracker{result: &ambiguous}, testWriter: failingTransitionWriter{}, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		err := runIssuesTransition(context.Background(), cfg)
+		require.ErrorContains(t, err, "write failed")
+		var ec interface{ ExitCode() int }
+		assert.False(t, errors.As(err, &ec), "a write error must not carry the ambiguity exit code")
+	})
+
+	t.Run("zero matching transitions is an ordinary error", func(t *testing.T) {
+		var out bytes.Buffer
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "started"}, testClient: &transitionTracker{err: errors.New("no matching Jira transition")}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		err := runIssuesTransition(context.Background(), cfg)
+		require.ErrorContains(t, err, "no matching Jira transition")
+		var ec interface{ ExitCode() int }
+		assert.False(t, errors.As(err, &ec))
+		assert.Empty(t, out.String())
+	})
+
+	t.Run("a skip that is not ambiguous exits 0", func(t *testing.T) {
+		var out bytes.Buffer
+		res := tracker.TransitionResult{Skipped: true, Reason: "filtered by issue type"}
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "closed"}, testClient: &transitionTracker{result: &res}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		require.NoError(t, runIssuesTransition(context.Background(), cfg))
+		assert.JSONEq(t, `{"changed":false,"skipped":true,"reason":"filtered by issue type"}`, out.String())
+	})
+
+	t.Run("already satisfied exits 0", func(t *testing.T) {
+		var out bytes.Buffer
+		res := tracker.TransitionResult{Status: "In Progress"}
+		cfg := &issuesTransitionConfig{trackerName: "jira", project: "PROJ", number: 1, opts: tracker.TransitionOptions{State: "started"}, testClient: &transitionTracker{result: &res}, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ")}
+		require.NoError(t, runIssuesTransition(context.Background(), cfg))
+		assert.JSONEq(t, `{"changed":false,"status":"In Progress"}`, out.String())
+	})
 }
 
 func TestRunIssuesTransitionJiraProjectAuthorization(t *testing.T) {

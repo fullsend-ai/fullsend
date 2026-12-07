@@ -73,7 +73,7 @@ fullsend
 │   │   ├── --vertex-wif-provider <path>     #   Full WIF provider resource name (else declared inference.wif_provider; skips per-repo derivation)
 │   │   ├── --openai-api-key <key>           #   FULLSEND_OPENAI_API_KEY for openai-api-key repos (CLI-only; never in repos.yaml)
 │   │   ├── --jira-token <token>             #   FULLSEND_JIRA_TOKEN when no OAuth client credentials are configured (CLI-only; never in repos.yaml)
-│   │   ├── --jira-email <email>             #   FULLSEND_JIRA_EMAIL for repos whose tracker.jira.poll.enabled is true (optional; CLI-only)
+│   │   ├── --jira-email <email>             #   FULLSEND_JIRA_EMAIL for repos whose Jira discovery is enabled (optional; CLI-only)
 │   │   ├── --jira-client-id <id>            #   FULLSEND_JIRA_CLIENT_ID instead of --jira-token (CLI-only)
 │   │   ├── --jira-client-secret <secret>    #   FULLSEND_JIRA_CLIENT_SECRET instead of --jira-token (CLI-only; never logged)
 │   │   ├── --rotate-trace-signing-key       #   New trace signing key pair for GitHub repos; the first rotation gives an existing install its keys
@@ -123,7 +123,7 @@ fullsend
 │   └── remove       <name>                   # Unregister agent from config
 ├── lint             [agent-name]              # Lint config.yaml and harness definitions
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --strict                             #   Exit non-zero on warning-level diagnostics
 │   ├── --offline                            #   Reject network fetches
 │   └── --format <text|json>                 #   Output format (default: text)
@@ -138,7 +138,7 @@ fullsend
 ├── prepare          <agent-name>              # Pre-pull a private image and run a sandbox preflight
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
 │   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --event-file <path>                  #   Normalized event JSON for overlay resolution
 │   ├── --json                               #   Print the result as JSON on stdout
 │   └── --offline                            #   Reject network fetches
@@ -147,7 +147,7 @@ fullsend
 │   ├── --target-repo <path>                 #   Path to the target repository
 │   ├── --output-dir <path>                  #   Base directory for run output
 │   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
-│   ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+│   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --no-post-script                     #   Skip post-script execution
 │   ├── --debug [filter]                     #   Enable agent runtime debug logging
 │   ├── --offline                            #   Reject network fetches
@@ -158,6 +158,9 @@ fullsend
 │   ├── --status-number <int>                #   Issue/PR number for status comments
 │   └── --mint-url <url>                     #   Mint service URL for agent and status tokens (default: layered mint_url, then $FULLSEND_MINT_URL)
 ├── fetch-skill      <url>                    # Fetch a skill at runtime (in-sandbox)
+├── bot-role                                 # Resolve the bot role of a comment's actor (pre-/post-script helper)
+│   ├── --entity <entity.id>                 #   Canonical entity ID of the entity the run handles (FULLSEND_ENTITY_ID)
+│   └── --comment <action id>                #   The comment's action ID (its GraphQL node ID on GitHub)
 ├── scan                                     # Run security scanner on input/output
 │   ├── input                                # Scan event payload for prompt injection
 │   ├── output                               # Scan agent output for leaked secrets
@@ -179,15 +182,15 @@ fullsend
 │   │   ├── --body <string>                  #     Issue description (Markdown), or '-' for stdin
 │   │   ├── --type <id-or-name>              #     Jira issue type ID or name (required for Jira; Jira only)
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml)
-│   ├── post-comment                         #   Post or update a sticky comment on an issue
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
+│   ├── post-comment                         #   Post a marked comment on an issue
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
 │   │   ├── --number <int>                   #     Issue number
-│   │   ├── --marker <string>                #     Sticky marker for idempotent updates (HTML comment or Jira property)
-│   │   ├── --keep-history                   #     Append previous content as collapsed history (default true)
-│   │   ├── --only-if-exists                 #     Update an existing marked comment, never create one
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory (resolves keep_history default)
+│   │   ├── --marker <string>                #     Marker identifying this agent's comments (HTML comment or Jira property)
+│   │   ├── --only-if-exists                 #     Post only when an earlier marked comment exists
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory
 │   ├── link                                 #   Create a typed link between two issues (Jira only)
 │   │   ├── --tracker <tracker>              #     Tracker backend; github/gitlab return "not supported"
 │   │   ├── --from <key>                     #     Source issue key (e.g. PROJ-123)
@@ -198,14 +201,15 @@ fullsend
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
 │       ├── --number <int>                   #     Issue number
-│       ├── --state closed                   #     Portable closure; one selector required
+│       ├── --state started                  #     Jira only: move to an in-progress status; one selector required
+│       ├── --state closed                   #     Portable closure on all trackers; one selector required
 │       ├── --transition <name>              #     Exact Jira transition name
 │       ├── --status <name>                  #     Exact Jira destination status
 │       ├── --resolution <id-or-name>        #     Jira resolution allowed by the transition
 │       ├── --comment <text>                 #     Optional Markdown explanation
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
-├── post-review                              # Post sticky PR/MR review comments (formal review is best-effort)
+├── post-review                              # Post PR/MR review comments (formal review is best-effort)
 │   ├── --forge <forge>                      #   Forge backend: github (default) or gitlab
 │   ├── --base-url <url>                     #   Forge instance URL (e.g. https://gitlab.example.com)
 │   ├── --repo <owner/repo>                  #   Repository in owner/repo format
@@ -213,9 +217,7 @@ fullsend
 │   ├── --result <path>                      #   Path to review result file, or '-' for stdin
 │   ├── --token <string>                     #   Forge token (default: $GH_TOKEN / $GITHUB_TOKEN / gh auth token, or $GITLAB_TOKEN)
 │   ├── --head-sha <sha>                     #   Expected PR HEAD SHA (skips review if HEAD moved)
-│   ├── --dry-run                            #   Print what would be posted without API calls
-│   ├── --keep-history                       #   Append previous content as collapsed history (default true)
-│   └── --fullsend-dir <path>                #   .fullsend config directory (default: $FULLSEND_DIR; resolves keep_history default)
+│   └── --dry-run                            #   Print what would be posted without API calls
 ├── review-dedup                             # Skip unchanged synchronize reviews or supersede prior skip notes
 │   ├── --repo <owner/repo>                  #   Repository in owner/repo format (required)
 │   ├── --pr <int>                           #   Pull request number (required)
@@ -224,7 +226,7 @@ fullsend
 │   ├── --base-url <url>                     #   Forge instance URL
 │   ├── --app-set <name>                     #   Review bot app-set name
 │   ├── --app-client-id <id>                 #   Verified review GitHub App client ID
-│   ├── --publish                            #   Publish or update the skip note after a skip decision
+│   ├── --publish                            #   Publish a new skip note after a skip decision
 │   ├── --supersede                          #   Mark existing app-verified skip notes as superseded
 │   └── --head-sha <sha>                     #   Head commit included in a superseded skip note
 ├── fetch-review-threads                      # Fetch PR/MR review threads as JSON
@@ -253,6 +255,17 @@ fullsend
 │   ├── --mr-iid <int>                       #   Merge request IID (required)
 │   ├── --gitlab-url <url>                   #   GitLab instance URL (default: https://gitlab.com)
 │   └── --token <string>                     #   GitLab token (default: $GITLAB_TOKEN)
+├── ci                                       # Hidden workflow helpers
+│   └── check-e2e-authorization [PR] [OWNER/REPO]
+│       ├── --pr <int>                       #   Pull request number (default: positional or PR_NUMBER)
+│       ├── --repo <owner/repo>              #   Repository (default: positional or GITHUB_REPOSITORY)
+│       ├── --event-action <action>          #   GitHub event action (default: EVENT_ACTION)
+│       ├── --pr-updated-at <time>           #   Frozen pull_request.updated_at (default: PR_UPDATED_AT)
+│       ├── --pr-author-login <login>        #   PR author login (default: PR_AUTHOR_LOGIN)
+│       ├── --label-actor-login <login>      #   Who applied the label (default: LABEL_ACTOR_LOGIN)
+│       ├── --event-label <name>             #   github.event.label.name (default: EVENT_LABEL)
+│       ├── --dry-run                        #   Report label removal without calling the API
+│       └── --forge-token <token>            #   GitHub token (default: GH_TOKEN / GITHUB_TOKEN / gh auth token)
 ├── check-protected-branch                   # Fail closed unless a GitLab branch is confirmed not protected
 │   ├── --project <path>                     #   GitLab project path to check (required)
 │   ├── --branch <string>                    #   Branch name to check (required)
@@ -267,7 +280,7 @@ fullsend
     ├── --reason <string>                    #   Termination reason: terminated or cancelled (default: terminated)
     ├── --mint-url <url>                     #   Mint service URL for on-demand token (default: layered mint_url from --fullsend-dir, then $FULLSEND_MINT_URL)
     ├── --role <string>                      #   Agent role for minting (required to mint a token)
-    ├── --forge <platform>                   #   Forge platform (github, gitlab); auto-detected from CI env
+    ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
     ├── --fullsend-dir <path>                #   Path to fullsend config directory (completion mode detection, layered mint_url resolution, and tracker routing)
     ├── --job-status <string>                #   Job outcome from CI runner (e.g. success, failure, cancelled)
     ├── --was-skipped                        #   Pre-script decided to skip the run; forces synthesis under on_failure
@@ -871,18 +884,49 @@ operations use a temporary Git directory with host-created configuration, so
 downloaded configuration cannot run hooks during sanitization.
 
 Shallow state is handled separately from sanitization. Fullsend snapshots the
-root repository's and every module store's trusted `.git/shallow` state
-immediately before upload, then restores its exact bytes (or absence) before
-publication, host validation, and the post-script. Returned markers containing
-boundary commits absent from that snapshot are rejected before publication:
-agent-chosen cutoffs cannot be trusted. This includes sandbox `git fetch
---depth` or `--deepen` operations that introduce a new boundary. Removing
-entries or unshallowing is allowed, but the original trusted marker is
-restored; fetching objects without changing the boundary is also allowed.
-Restoration does not undo history rewrites or recover missing objects. A store
-the snapshot does not name fails the download when it returns a non-empty
-shallow boundary — a submodule cannot be shallow-initialized inside the
-sandbox — and an empty marker is removed; a plain target contributes no
+root repository's and every module store's trusted `.git/shallow` state — and,
+when cutoffs are present, the set of commits already visible to the host —
+immediately before upload. Before publication, host validation, and the
+post-script, Fullsend restores the trusted `.git/shallow` bytes (or absence)
+unless a verified deepen moved the boundary, in which case the host writes the
+verified cutoffs. Removing entries or unshallowing is allowed, and restores the
+original trusted marker; fetching objects without changing the boundary is also
+allowed.
+
+A sandbox `git fetch --deepen` that only moves the boundary to older commits
+the host could not already see is accepted. Fullsend rejects any new cutoff
+that was already visible before upload, so a deepen cannot narrow history on a
+branch or merge the host already had. If capturing the pre-upload visible
+commit set fails (for example on a dangling ref or timeout) or exceeds its cap,
+the run itself does not fail when the boundary stays unchanged, but any new
+cutoff returned by the sandbox is rejected. Fullsend walks parents
+breadth-first from every trusted cutoff the sandbox removed until the queue is
+empty, treating returned cutoffs as leaves without expanding their parents. It
+reads commits with `git cat-file --batch` and re-hashes every exposed commit
+in Go against the trusted object format (SHA-1 or SHA-256), because Git's
+ancestry commands do not re-hash objects and a planted loose object could
+forge a parent. Every exposed commit must be present and hash to its object
+ID, and every new cutoff must be reached by that walk. Verification is bounded
+to 65,536 entries in a returned shallow file, 200,000 commits walked, 200,000
+visible commits captured, 1 MiB per commit object, and 60 s per git dir. On
+success the host writes the sorted, de-duplicated cutoffs so host post-steps
+see the deepened boundary.
+
+Any other new boundary is rejected as a content failure before publication,
+because agent-chosen cutoffs cannot be trusted. This includes a shallow fetch
+of an unrelated branch, a new cutoff that was already visible before upload, a
+cutoff added when the trusted snapshot has no shallow marker or its visible
+commit set failed capture or exceeded the cap, a missing, truncated, or forged
+commit, a malformed entry, and a walk that exceeds its entry-count,
+commit-count, or commit-size cap. A walk timeout is not a content rejection;
+it fails the download as a retryable error. The simple alternative is to
+prepare history before upload, for example by setting `GIT_DEPTH: "0"` on a
+GitLab job or `fetch-depth: 0` on `actions/checkout` in GitHub Actions.
+Restoration does not undo history rewrites or recover missing objects.
+
+A store the snapshot does not name fails the download when it returns a
+non-empty shallow boundary — a submodule cannot be shallow-initialized inside
+the sandbox — and an empty marker is removed; a plain target contributes no
 trusted marker, so a checkout created in the sandbox must not introduce a
 shallow boundary.
 
@@ -1020,6 +1064,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |

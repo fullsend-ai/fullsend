@@ -16,6 +16,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -183,7 +184,7 @@ func newPollCmd() *cobra.Command {
 }
 
 func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir string) error {
-	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride, stderrDiag(cmd))
+	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride)
 	if err != nil {
 		return err
 	}
@@ -339,15 +340,15 @@ func gitlabChildDispatchJobToken(getenv func(string) string) (string, error) {
 
 // jiraPollSettings are the Jira connection and poll settings the jira-poll
 // driver reads from the canonical entity-source configuration
-// (config.ResolveEntityConfig): either the lookup scope translated from
-// tracker.jira, or explicit Jira entity sources bound to an agent's primary
-// source slot (#9884).
+// (config.ResolveEntityConfig): the Jira sources with discovery enabled,
+// whether translated from tracker.jira or declared under entity_sources.
+// Agent entity bindings do not select them (#9903).
 type jiraPollSettings struct {
 	baseURL  string   // the Jira connection's base_url: the Jira site URL
 	apiURL   string   // the Jira connection's api_url, or its default
 	projects []string // the selected sources' projects; the poller scopes the query to exactly this set
 	query    string   // the selected sources' query; for tracker.jira, poll.query or the default
-	enabled  bool     // a selected source permits discovery (tracker.jira.poll.enabled is true)
+	enabled  bool     // a selected source permits discovery (discovery: true, or tracker.jira.poll.enabled: true)
 	sources  []string // the selected entity source names, for diagnostics
 }
 
@@ -360,9 +361,7 @@ type jiraPollSettings struct {
 // to the project set, with any ORDER BY last. The removed --jira-url,
 // --jira-project, and --jql flags are rejected with a pointer to the config
 // fields, and environment variables such as JIRA_BASE_URL are not read.
-// Diagnostics (such as explicit entries shadowing translated tracker
-// settings) go to diag, never to machine-readable output.
-func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ...func(string)) (jiraPollSettings, error) {
+func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPollSettings, error) {
 	var removed []string
 	for _, f := range []struct{ flag, value string }{
 		{"--jira-url", jiraURL}, {"--jira-project", jiraProject}, {"--jql", jql},
@@ -389,27 +388,13 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ..
 	if err != nil {
 		return jiraPollSettings{}, fmt.Errorf("invalid entity-source configuration: %w", err)
 	}
-	for _, d := range ec.Diagnostics {
-		for _, f := range diag {
-			f(d)
-		}
-	}
 	scope, err := ec.JiraDiscoveryScope()
 	if err != nil {
 		return jiraPollSettings{}, err
 	}
 	if scope.Enabled {
-		// buildJiraClient reuses the job's existing Jira credentials for any
-		// endpoint, which the entity-source contract allows only for the
-		// connection translated from tracker.jira. An explicit connection
-		// needs its own provisioned host binding, which does not exist yet.
-		if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
+		if err := checkJiraPollScope(ec, scope); err != nil {
 			return jiraPollSettings{}, err
-		}
-		for _, name := range scope.Sources {
-			if c := ec.Sources[name].Connection; c.Origin != config.EntryTranslated {
-				return jiraPollSettings{}, fmt.Errorf("entity source %q uses explicit connection %q: the jira-poll driver has no separately provisioned credential binding for explicit Jira connections, so it supports only the connection translated from tracker.jira", name, c.Name)
-			}
 		}
 	}
 	return jiraPollSettings{
@@ -422,18 +407,38 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string, diag ..
 	}, nil
 }
 
-// stderrDiag returns a diagnostics sink that writes warnings to the
-// command's stderr.
-func stderrDiag(cmd *cobra.Command) func(string) {
-	return func(msg string) { fmt.Fprintln(cmd.ErrOrStderr(), "WARNING: "+msg) }
+// checkJiraPollScope refuses an enabled discovery scope that the poller
+// cannot authenticate. buildJiraClient reads the default Jira credentials
+// (the unsuffixed FULLSEND_JIRA_* set), which belong to the default
+// connection named jira, declared explicitly as connections.jira or
+// translated from tracker.jira (config.JiraCredentialSecretNamesFor). Any
+// other Jira connection needs its own credential binding, which the poller
+// does not select yet (#9904).
+func checkJiraPollScope(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
+	for _, name := range scope.Sources {
+		if c := ec.Sources[name].Connection; c.Name != config.ConnectionKindJira {
+			return fmt.Errorf("entity source %q uses Jira connection %q: the jira-poll driver uses the default Jira credentials (%s) only for the default connection named %s, and does not yet select credentials for other Jira connections; use connections.%s or tracker.jira",
+				name, c.Name, jira.TokenEnvVar, config.ConnectionKindJira, config.ConnectionKindJira)
+		}
+	}
+	// Verify the connection's endpoints before any credential is read: the
+	// default credentials are sent only to an https site and API gateway
+	// without embedded credentials. The scoped client then resolves the
+	// site's tenant (cloud ID) from base_url through the public tenant_info
+	// endpoint, without credentials, and sends the credentials only to
+	// {api_url}/ex/jira/{cloudId}; a failed lookup fails closed before any
+	// credentialed request. Config loading already rejects unsafe URLs, so
+	// this is a second check at the point of use.
+	return scope.Connection.ValidateJiraEndpoints()
 }
 
-// skipDisabledJiraPoll ends a jira-poll run without contacting Jira when
-// tracker.jira.poll.enabled is not true. When an output path is set it
-// writes an empty dispatch list, as a cycle with no dispatches does, so a
-// downstream dispatch step sees no work rather than a missing file.
+// skipDisabledJiraPoll ends a jira-poll run without contacting Jira when no
+// Jira source permits discovery (tracker.jira.poll.enabled is not true, or
+// every Jira entity source sets discovery: false). When an output path is
+// set it writes an empty dispatch list, as a cycle with no dispatches does,
+// so a downstream dispatch step sees no work rather than a missing file.
 func skipDisabledJiraPoll(cmd *cobra.Command, outputPath string) error {
-	fmt.Fprintln(cmd.ErrOrStderr(), "Jira polling is disabled (tracker.jira.poll.enabled is not true in config.yaml, and no Jira entity source with discovery is bound to an agent's source slot); skipping the poll cycle")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Jira polling is disabled (tracker.jira.poll.enabled is not true in config.yaml, and every Jira entity source sets discovery: false); skipping the poll cycle")
 	if outputPath == "" {
 		return nil
 	}
@@ -453,7 +458,7 @@ type jiraPollArgs struct {
 
 // validTargetRepo matches "owner/repo" slugs (subgroup segments allowed,
 // matching splitOwnerRepo). Validated up front because a slash-less value
-// would otherwise flow into a silently malformed Jira entity-property lock
+// would otherwise flow into a silently malformed Jira entity-property
 // namespace and into NormalizedEvent.Repo.
 var validTargetRepo = regexp.MustCompile(`^[^/\s]+(/[^/\s]+)+$`)
 
@@ -550,6 +555,9 @@ type celMatcher struct {
 	// nil when none is listed. It configures the poller's actor role
 	// resolution and the gate's Jira label rule.
 	jiraAuth *config.AuthorizationProvider
+	// killSwitch records that the matcher has no candidates because the
+	// kill switch is active, rather than because no agent is dispatchable.
+	killSwitch bool
 }
 
 // Match applies the dispatch gate policy the configured jira
@@ -579,13 +587,92 @@ func newCELMatcher(ctx context.Context, fullsendDir string) (*celMatcher, error)
 	if cfg.IsKillSwitchActive() {
 		// Kill switch active: return a matcher with no candidates so all
 		// events are silently dropped (no dispatches).
-		return &celMatcher{Matcher: &jiradispatch.Matcher{Auth: jiraAuthOptions(jiraAuth)}, jiraAuth: jiraAuth}, nil
+		return &celMatcher{Matcher: &jiradispatch.Matcher{Auth: jiraAuthOptions(jiraAuth)}, jiraAuth: jiraAuth, killSwitch: true}, nil
 	}
-	candidates, err := harnessdispatch.ListTriggeredHarnesses(ctx, fullsendDir, cfg, nil)
+	// The effective agents: those registered with a source, plus the
+	// built-in agents the config does not disable or replace, resolved
+	// from the agents repository as fullsend run resolves them (#9503).
+	candidates, err := harnessdispatch.ListEffectiveTriggeredHarnesses(ctx, fullsendDir, cfg, nil, newJiraBuiltinResolverFn())
 	if err != nil {
 		return nil, fmt.Errorf("list triggered harnesses: %w", err)
 	}
 	return &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates, Auth: jiraAuthOptions(jiraAuth)}, jiraAuth: jiraAuth}, nil
+}
+
+// DispatchCandidates names the agents the matcher evaluates events
+// against, for the poller's no-match warning (jirapoll.CandidateReporter).
+// An active kill switch drops every event on purpose, so it suppresses the
+// warning.
+func (m *celMatcher) DispatchCandidates() ([]string, bool) {
+	if m.killSwitch {
+		return nil, true
+	}
+	var names []string
+	if m.Matcher != nil {
+		for _, c := range m.Candidates {
+			names = append(names, c.Name)
+		}
+	}
+	return names, false
+}
+
+// newJiraBuiltinResolverFn returns the resolver the Jira matcher loads
+// built-in agents with. Override in tests to resolve built-in harnesses
+// from local files without the network.
+var newJiraBuiltinResolverFn = func() harnessdispatch.BuiltinResolver {
+	// Authenticated with the token fullsend run composes with
+	// (GH_TOKEN, GITHUB_TOKEN or gh auth), so the ref lookup does not
+	// depend on the anonymous API rate limit. Without a token it falls back
+	// to anonymous access, as the agents repository is public. The client
+	// is on the configured host when GITHUB_SERVER_URL and GITHUB_API_URL
+	// agree, as for fullsend run, so the token never follows GITHUB_API_URL
+	// alone.
+	printer := ui.New(os.Stderr)
+	token, err := resolveToken()
+	if err != nil {
+		printer.StepWarn("Git token not available; resolving built-in agents anonymously, which the API rate limit may refuse")
+	}
+	return agentsRepoBuiltinResolver(newConfiguredHostGitHubClient(token), printer)
+}
+
+// agentsRepoBuiltinResolver resolves built-in agents from the agents
+// repository with the version-aware fallback fullsend run uses
+// (tryAgentsRepoFallback): a release build reads its own release tag and
+// other builds main, pinned to the commit the ref resolves to. The ref is
+// resolved once, on first use, and every built-in is read from that commit,
+// so a poll cycle makes one ref lookup however many built-ins it loads.
+// The resolver is not safe for concurrent use.
+func agentsRepoBuiltinResolver(forgeClient forge.Client, printer *ui.Printer) harnessdispatch.BuiltinResolver {
+	var (
+		pin      agentsRepoPin
+		pinned   bool
+		resolved bool
+	)
+	return func(ctx context.Context, name string, opts harness.ComposeOpts) (string, harness.ComposeOpts, bool) {
+		normalized := strings.ToLower(name)
+		if !defaultAgentsRepoKnownAgents[normalized] || forgeClient == nil {
+			return "", opts, false
+		}
+		if !resolved {
+			resolved = true
+			pin, pinned = resolveAgentsRepoPin(ctx, forgeClient, printer)
+		}
+		if !pinned {
+			return "", opts, false
+		}
+		// The configured host serves raw content from itself, so allow it
+		// in the fetch policy, as fullsend run does.
+		opts.FetchPolicy = withAgentsRepoHostAllowed(opts.FetchPolicy, forgeClient)
+		path, dep, ok := fetchAgentsRepoFileAtPin(ctx, "harness/"+normalized+".yaml", pin, forgeClient, opts, printer, "agent "+name)
+		if !ok {
+			return "", opts, false
+		}
+		// Relative resources resolve against the harness URL, through the
+		// configured host's API when the harness came from there.
+		opts.SourceURL = dep.URL
+		useAgentsRepoHostFetch(&opts, forgeClient)
+		return path, opts, true
+	}
 }
 
 // jiraAuthOptions returns the dispatch gate policy for the configured

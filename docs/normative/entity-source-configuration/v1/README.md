@@ -47,6 +47,7 @@ entity_sources:
     connection: jira1
     projects: [PROJ1, PROJ2]
     query: ''  # No additional filter within these projects.
+    discovery: false  # Lookup-only: no event polling or broad enumeration.
 
 agents:
   - name: code
@@ -215,12 +216,27 @@ predicate cannot bypass membership. A prior discovery result does not prove
 membership at a later sandbox cycle.
 
 `discovery` is a boolean, defaulting to `true`, that permits broad enumeration
-and eventless rechecks when this scope is bound to the primary `source` slot.
-Binding it only to another slot adds no scheduled work. It does not authorize execution or
+and eventless rechecks for entity-driven discovery when this scope is bound to
+the primary `source` slot. For entity-driven discovery, binding it only to
+another slot adds no scheduled work. It does not authorize execution or
 set the clock frequency. `false` permits event-backed candidates subject to
 current membership and admission, but excludes this source from broad polling
 and eventless execution. Effective platform eligibility and operational polling
 coverage remain required even when it is `true`.
+
+The current Jira event poller (`fullsend jira-poll` and its managed poll
+resources) is not entity-driven discovery. It selects every supported Jira
+source whose `discovery` is enabled, whether translated from `tracker.jira` or
+declared under `entity_sources`, independently of `agents[].entities`
+bindings, and forwards each Jira event to the agents whose triggers accept it.
+Binding a source only to an auxiliary slot, or to no slot, therefore does not
+exclude it from event polling. A lookup-only source that must not take part in
+event polling MUST set `discovery: false`. The selected sources MUST share one
+connection endpoint and one query, with their projects unioned; a
+discovery-enabled source with a different endpoint or query, or a scope the
+poller or installer cannot support, is refused with a diagnostic rather than
+ignored. The binding rules for
+entity-driven discovery and execution are unchanged.
 
 ### Native sources and reserved names
 
@@ -429,8 +445,9 @@ for a work-item slot and a change-proposal slot. Missing native origin or
 provider/kind support MUST be diagnosed, not replaced by an external connection
 or treated as empty. External sources always require explicit bindings.
 
-Only the `source` slot drives automatic candidate discovery, event routing,
-and scheduling. Its list is a union of alternatives; one run binds one
+Only the `source` slot drives automatic entity-driven candidate discovery,
+event routing, and scheduling. (The current Jira event poller is selected by
+`discovery`, not by bindings; see `discovery` above.) Its list is a union of alternatives; one run binds one
 canonical source entity, exposed as `entity` to the existing CEL contract.
 `target` and additional slots provide typed scopes available to the run. They
 MUST NOT create automatic joins, Cartesian products, eager acquisition, or
@@ -656,31 +673,51 @@ replaces the inherited list for that slot. Creation allowlists MUST NOT be
 unioned across layers.
 
 Resolve legacy `tracker` using its existing whole-block replacement semantics
-across layers, then translate the effective result into a canonical fallback.
-Explicit new entries override their translated equivalents, even if legacy
-syntax occurs in a later layer; diagnostics MUST identify shadowed settings.
-A new explicit slot binding replaces that translated slot's entire list. This
-allows mixed-layer migration without changing legacy-only behavior or retaining
-write grants from a replaced tracker provider.
+across layers, then translate the effective result in memory into
+provider-named canonical entries. Changing the effective provider in a more
+specific layer replaces the whole block, so no grant, endpoint, or scope from
+the replaced provider remains active.
 
-For every present provider block, the translator creates the compatibility
-connection `legacy_tracker` using the legacy endpoint and credential-resolution
-rules. It attaches that block's `allowed_targets` to this connection, including
-for GitHub and GitLab blocks that contain only creation policy; they MUST NOT be
-copied to another provider-default connection. A provider-only block still does
-not create a discovery scope. Explicit entries with the name `legacy_tracker`
-replace the corresponding generated entries and undergo ordinary validation;
-independent new names coexist. Effective-config inspection MUST distinguish translated entries, explicit
-replacements, and compatibility-only command defaults.
+An effective configuration MUST NOT combine legacy `tracker` with entity
+configuration: a `connections` entry of an entity kind (including the reserved
+provider-default names) or any `entity_sources` entry. Validation fails even
+when the conflicting values come from different layers, and the diagnostic
+MUST name the conflicting settings and the remediation: move the tracker
+settings into provider-named connections and sources in every layer, or remove
+the entity configuration. A `connections` map that contains only non-entity
+services, such as Vault, MAY coexist with `tracker`, but no such connection may
+take the name of the translated provider connection. Explicit migration of
+configuration files is a separate operation; reads never rewrite them.
+
+For the present provider block, the translator creates the connection named
+after its provider (`github`, `gitlab`, or `jira`) using the legacy endpoint
+and credential-resolution rules. It attaches that block's `allowed_targets` to
+this connection, including for GitHub and GitLab blocks that contain only
+creation policy; they MUST NOT be copied to another provider-default
+connection. GitHub and GitLab blocks create no entity source. A complete Jira
+block also creates the `jira` entity source on `connections.jira`, and its
+`run_label` becomes `connections.jira.jira_agent_start_label`. A provider-only
+block does not create a discovery scope. Effective-config inspection MUST
+distinguish translated entries from explicit ones, report the layer that set
+the effective `tracker` block, show compatibility-only command defaults, and
+never show secret values.
 
 Translate existing tracker configuration without guessing missing values:
 
 - Preserve provider, endpoint, host credential binding, and effective command
   default connection/project. Jira's primary project becomes the lookup
   scope's `projects` element; native JQL and its legacy default are retained.
+  A Jira endpoint that cannot be preserved, such as one that is not an https
+  URL or that embeds credentials, fails translation with an actionable error
+  rather than producing a connection with a different host or credential
+  scope.
 - Preserve `poll.enabled`: true permits discovery, while false or omission
   does not. A provider-only declaration creates no usable discovery scope;
   incomplete Jira declarations retain their existing use-time failure.
+  The defaults differ: an omitted legacy `tracker.jira.poll.enabled` means
+  polling is disabled, but an omitted canonical `discovery` defaults to
+  `true`. A migrated source that must keep legacy polling disabled MUST
+  therefore set `discovery: false`.
 - Copy `allowed_targets` to the connection policy, including Jira's implicit
   primary-project grant and the existing native-repository grant. Do not add
   fresh-install defaults to an existing installation's permissions.
@@ -693,6 +730,16 @@ Translate existing tracker configuration without guessing missing values:
   become typed slot bindings. Native defaults MUST NOT silently replace them.
   An unmappable route or destination prevents that binding's cutover and keeps
   its legacy path with a diagnostic.
+
+**Upgrade guidance for Jira event polling.** The Jira event poller selects
+sources by `discovery`, not by bindings. An existing lookup-only Jira source,
+such as one bound only to `related_work`, MUST set `discovery: false` if it
+should not participate in event polling; otherwise it is polled when its query
+and endpoint match the other selected sources, and the poller or installer
+refuses the configuration when they do not. When rewriting
+`tracker.jira.poll.enabled: false` (or an omitted `poll`) as
+`connections.jira` plus `entity_sources.jira`, set `discovery: false` on the
+migrated source, because omitting it enables polling.
 
 Runtime loading and managed installation MUST share normalization and
 validation. Warn once per loaded legacy definition per process, with its
@@ -721,8 +768,12 @@ trusted plan; event payloads MUST NOT supply connection endpoints, credentials,
 or self-asserted eligibility. The receiving run revalidates the plan and current
 admission before creating a sandbox. A discovery alias is not an execution lock.
 
-Installers reconcile recurring discovery only for enabled effective `source`
-bindings; target and auxiliary lists do not add scheduled work. For GitHub Actions
+Installers reconcile recurring entity-driven discovery only for enabled
+effective `source` bindings; target and auxiliary lists do not add scheduled
+work. The Jira event poller is the exception described under `discovery`:
+installers reconcile its managed poll resources from the Jira sources that have
+`discovery` enabled, independently of `agents[].entities` bindings, and remove
+them when no such source exists. For GitHub Actions
 execution this is a managed workflow; for GitLab CI execution it is a managed
 pipeline schedule/job. These are execution adapters, not native-provider
 selection rules. A standalone scheduler uses the same readiness and coverage
@@ -826,12 +877,16 @@ Implementations MUST cover at least these observable cases:
 - A source match alone cannot authorize a sandbox or admit content; uncertain
   membership, actor authority, or coverage cannot masquerade as a non-match.
 - Legacy translation preserves command defaults, polling enablement, credential
-  resolution, and creation permissions, including whole-block tracker replacement
-  and shadowing. For provider-only GitHub and GitLab blocks, `allowed_targets`
-  attaches to the generated `legacy_tracker` connection; it is not lost or
-  copied to a provider-default connection. Provider-only Jira entries follow the
-  same rule. Standalone invocations without legacy defaults or agent/entity
-  context require explicit scope selection.
+  resolution, and creation permissions, including whole-block tracker
+  replacement across layers. For provider-only GitHub and GitLab blocks,
+  `allowed_targets` attaches to the translated `github` or `gitlab`
+  connection; it is not lost, copied to another provider-default connection,
+  or turned into an entity source. Provider-only Jira entries follow the same
+  rule, and `tracker.jira.run_label` becomes
+  `connections.jira.jira_agent_start_label`. Legacy `tracker` combined with
+  entity connections or `entity_sources` fails validation, including across
+  layers; Vault-only connections may coexist. Standalone invocations without
+  legacy defaults or agent/entity context require explicit scope selection.
 - Standalone `--entity-source` selects one work-item scope independently of
   agent bindings. Unique projects are inferred; ambiguous projects require
   selection. Explicit identity operations can access entities outside a source's

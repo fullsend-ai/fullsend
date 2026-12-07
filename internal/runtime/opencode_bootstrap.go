@@ -109,7 +109,10 @@ func (r OpenCodeRuntime) Bootstrap(input BootstrapInput) error {
 	if err := openCodePreflightVersion(sandboxName); err != nil {
 		return err
 	}
-	trustedEnv, err := openCodeReadTrustedEnv(sandboxName)
+	// With sandbox hooks on, a launch user that owns / stops the read, as it
+	// stops the launch (envDataTrustedPath).
+	_, hooksEnabled := input.(SandboxHooksBootstrap)
+	trustedEnv, err := openCodeReadTrustedEnv(sandboxName, hooksEnabled)
 	if err != nil {
 		return err
 	}

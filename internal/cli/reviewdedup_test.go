@@ -3,12 +3,14 @@ package cli
 import (
 	"bytes"
 	"context"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 func TestReviewDedupHelpers(t *testing.T) {
@@ -51,22 +53,26 @@ func TestReviewDedupCommandValidation(t *testing.T) {
 	}
 }
 
-func TestPublishReviewSkip_CreatesAndUpdatesVerifiedNote(t *testing.T) {
+func TestPublishReviewSkip_EverySkipAppendsNewComment(t *testing.T) {
 	ctx := context.Background()
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
-	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, "https://example.test/review", "client"))
+	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, "https://example.test/review", ui.New(io.Discard)))
 	require.Len(t, fc.IssueComments["o/r/1"], 1)
 	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "unchanged")
+	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "https://example.test/review")
 
 	fc.IssueComments["o/r/1"][0].AppClientID = "client"
-	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, "", "client"))
-	require.Len(t, fc.IssueComments["o/r/1"], 1)
-	assert.NotContains(t, fc.IssueComments["o/r/1"][0].Body, "https://example.test/review")
+	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, "", ui.New(io.Discard)))
+	require.Len(t, fc.IssueComments["o/r/1"], 2)
+	assert.Contains(t, fc.IssueComments["o/r/1"][1].Body, "unchanged")
+	assert.NotContains(t, fc.IssueComments["o/r/1"][1].Body, "https://example.test/review")
+	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "https://example.test/review")
+	assert.Empty(t, fc.UpdatedComments)
 }
 
-func TestPublishReviewSkip_UpdatesNewestVerifiedNote(t *testing.T) {
+func TestPublishReviewSkip_LeavesEarlierNotesUnedited(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{
@@ -76,11 +82,43 @@ func TestPublishReviewSkip_UpdatesNewestVerifiedNote(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", "client"))
-	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 11, fc.UpdatedComments[0].CommentID)
-	assert.Contains(t, fc.IssueComments["o/r/1"][1].Body, "unchanged")
-	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "old")
+	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(io.Discard)))
+	require.Empty(t, fc.UpdatedComments)
+	require.Len(t, fc.IssueComments["o/r/1"], 3)
+	assert.Contains(t, fc.IssueComments["o/r/1"][2].Body, "unchanged")
+	assert.Equal(t, reviewSkipMarker+"\nold", fc.IssueComments["o/r/1"][0].Body)
+	assert.Equal(t, reviewSkipMarker+"\nnewest", fc.IssueComments["o/r/1"][1].Body)
+}
+
+// Issue #9957: a new skip note folds the poster's earlier skip notes as
+// outdated and leaves other authors' notes and the review it links to
+// visible.
+func TestPublishReviewSkip_MinimizesOwnEarlierSkipNotes(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {
+			{ID: 10, NodeID: "IC_10", Author: "fullsend-ai-review[bot]", Body: reviewMarker + "\napproved review"},
+			{ID: 11, NodeID: "IC_11", Author: "fullsend-ai-review[bot]", Body: reviewSkipMarker + "\nold skip"},
+			{ID: 12, NodeID: "IC_12", Author: "someone-else", Body: reviewSkipMarker + "\nplanted"},
+		},
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(&out)))
+	require.Len(t, fc.MinimizedComments, 1)
+	assert.Equal(t, "IC_11", fc.MinimizedComments[0].NodeID)
+	assert.Equal(t, "OUTDATED", fc.MinimizedComments[0].Reason)
+	assert.Contains(t, out.String(), "Minimizing 1 superseded comment(s)")
+}
+
+func TestPublishReviewSkip_MinimizeFailureStillPublishes(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
+	fc.Errors = map[string]error{"ListIssueComments": assert.AnError}
+
+	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(io.Discard)))
+	assert.Len(t, fc.IssueComments["o/r/1"], 1)
 }
 
 type reviewDedupInfoSequenceClient struct {
@@ -157,9 +195,116 @@ func TestHasApprovedReview_UsesLatestBotReviewWithoutAppMetadata(t *testing.T) {
 		{User: "fullsend-ai-review[bot]", State: "APPROVED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
 		{User: "fullsend-ai-review[bot]", State: "CHANGES_REQUESTED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
 	}
-	assert.False(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head))
+	assert.False(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
 	reviews[1].State = "APPROVED"
-	assert.True(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head))
+	assert.True(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
+}
+
+func TestHasApprovedReview_DismissedReview(t *testing.T) {
+	const head = "0123456789012345678901234567890123456789"
+	const newHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	dismissed := []forge.PullRequestReview{
+		{User: "fullsend-ai-review[bot]", State: "DISMISSED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
+	}
+	assert.True(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, newHead),
+		"a review dismissed after the head moved counts as the approval of the reviewed head")
+	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, head),
+		"a dismissal while the reviewed head is current cannot come from a push")
+	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, ""),
+		"an unknown current head fails open")
+	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", newHead, newHead),
+		"a dismissed review for another commit does not count")
+}
+
+func TestDecideReviewDedup_DismissedApproval(t *testing.T) {
+	const newHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	tests := []struct {
+		name     string
+		setup    func(fc *forge.FakeClient, base, head string)
+		wantSkip bool
+		reason   string
+	}{
+		{
+			name: "approval dismissed on push with identical diff skips",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			wantSkip: true,
+		},
+		{
+			name: "live approval on the reviewed head still skips",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+			},
+			wantSkip: true,
+		},
+		{
+			name: "approval dismissed without a head change runs",
+			setup: func(fc *forge.FakeClient, _, _ string) {
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			reason: "no approved bot review for the reviewed head",
+		},
+		{
+			name: "dismissed approval with a changed diff runs",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.PRFileDiffs["o/r/1"][0].Patch = "@@ -1 +1 @@\n-old\n+newer"
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			reason: "effective diff changed since the previous review",
+		},
+		{
+			name: "dismissed request-changes after the approval runs",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				// A request-changes run posts its own review comment, which
+				// carries no diff-hash marker, before its formal review.
+				fc.IssueComments["o/r/1"] = append(fc.IssueComments["o/r/1"], forge.IssueComment{
+					HTMLURL: "https://example.test/review-2", Author: "fullsend-ai-review[bot]", AppClientID: "client",
+					CreatedAt: "2026-01-02T00:00:00Z", Body: "<!-- fullsend:review-agent -->\nchanges requested",
+				})
+				fc.PRReviews["o/r/1"] = append(fc.PRReviews["o/r/1"], forge.PullRequestReview{
+					User: "fullsend-ai-review[bot]", State: "DISMISSED", CommitID: newHead, SubmittedAt: "2026-01-02T00:00:01Z",
+				})
+			},
+			reason: "previous review has no complete diff hash",
+		},
+		{
+			name: "dismissed review with unknown original verdict runs",
+			setup: func(fc *forge.FakeClient, base, head string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.IssueComments["o/r/1"][0].Body = "<!-- fullsend:review-agent -->\n<!-- fullsend:review-head:" + head + " -->"
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+			},
+			reason: "previous review has no complete diff hash",
+		},
+		{
+			name: "newer bot review after the dismissed approval runs",
+			setup: func(fc *forge.FakeClient, base, _ string) {
+				fc.PullRequestInfos["o/r/1"] = forge.PullRequestInfo{Number: 1, BaseSHA: base, HeadSHA: newHead, ChangedFiles: 1}
+				fc.PRReviews["o/r/1"][0].State = "DISMISSED"
+				fc.PRReviews["o/r/1"] = append(fc.PRReviews["o/r/1"], forge.PullRequestReview{
+					User: "fullsend-ai-review[bot]", State: "COMMENTED", CommitID: newHead, SubmittedAt: "2026-01-02T00:00:01Z",
+				})
+			},
+			reason: "no approved bot review for the reviewed head",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fc, base, head := newValidReviewDedupFixture(t)
+			tc.setup(fc, base, head)
+			result := decideReviewDedup(context.Background(), fc, "o", "r", 1, "fullsend-ai", "client")
+			assert.Equal(t, tc.wantSkip, result.Skip)
+			if tc.wantSkip {
+				assert.Equal(t, "https://example.test/review", result.PriorURL)
+			} else {
+				assert.Equal(t, tc.reason, result.Reason)
+			}
+		})
+	}
 }
 
 func TestDecideReviewDedup_FailsOpenWhenModesAreUnverified(t *testing.T) {
@@ -225,12 +370,8 @@ func TestDecideReviewDedup_FailsOpenForIncompleteInputs(t *testing.T) {
 func TestPublishReviewSkip_FailsOpenOnPublicationErrors(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
-	fc.Errors = map[string]error{"ListIssueComments": assert.AnError}
-	assert.Error(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", "client"))
-
-	fc.Errors = nil
-	fc.AuthenticatedUser = ""
-	assert.Error(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", "client"))
+	fc.Errors = map[string]error{"CreateIssueComment": assert.AnError}
+	assert.Error(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(io.Discard)))
 }
 
 func TestSupersedeReviewSkip_UpdatesOnlyVerifiedBotNotes(t *testing.T) {
@@ -250,6 +391,27 @@ func TestSupersedeReviewSkip_UpdatesOnlyVerifiedBotNotes(t *testing.T) {
 	assert.Contains(t, comments[0].Body, "superseded by a full review")
 	assert.Equal(t, reviewSkipMarker+"\nleave me alone", comments[1].Body)
 	assert.Equal(t, reviewSkipMarker+"\nleave me alone", comments[2].Body)
+}
+
+func TestSupersedeReviewSkip_SkipsAlreadySupersededNotes(t *testing.T) {
+	fc := forge.NewFakeClient()
+	alreadySuperseded := reviewSkipMarker + "\nFullsend's earlier unchanged-diff skip note " + supersededSkipPhrase +
+		" a full review for commit 0000000000000000000000000000000000000000."
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {
+			{ID: 1, Author: "o-review[bot]", AppClientID: "client", Body: reviewSkipMarker + "\nold"},
+			{ID: 2, Author: "o-review[bot]", AppClientID: "client", Body: alreadySuperseded},
+		},
+	}
+
+	require.NoError(t, supersedeReviewSkip(context.Background(), fc, "o", "r", 1,
+		"0123456789012345678901234567890123456789", "fullsend-ai", "client"))
+
+	comments := fc.IssueComments["o/r/1"]
+	assert.Contains(t, comments[0].Body, "superseded by a full review for commit 012345678901")
+	assert.Equal(t, alreadySuperseded, comments[1].Body)
+	require.Len(t, fc.UpdatedComments, 1)
+	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
 }
 
 func TestSupersedeReviewSkip_WithoutClientIDIsNoop(t *testing.T) {

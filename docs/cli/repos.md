@@ -189,10 +189,15 @@ Before any write of a managed file, install and converge also compare the
 candidate and current effective configurations through the full runtime accessor
 chain (`kill_switch`, `roles`, `allowed_remote_resources`, agent `enabled:
 false` suppressions, the selected provider's
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`,
+`connections.<name>.allowed_targets` for an explicit connection, `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, and
-`progress.by_source.<source>`). A less-restrictive candidate is rejected unless
+`progress.by_source.<source>`; a candidate whose connections and entity sources
+do not resolve is reported under the key `connections`; a current configuration
+that does not resolve is treated as granting nothing, so every
+`allowed_targets` grant in the candidate must then be declared in `repos.yaml`).
+A less-restrictive candidate is rejected unless
 the manifest explicitly declares that relaxation; a change to either
 `inference.gateway` field, including a preset introducing a gateway where an
 established installation has none configured, must be declared in the manifest;
@@ -262,7 +267,8 @@ repository's effective `fullsend_ref`, which can be older than the CLI that
 renders it. For an explicitly pinned `fullsend_ref` (one that differs from the
 running release), install, converge and `repos status` use the configuration
 schema that ref declares in `internal/config/managed-config-schema` in
-fullsend-ai/fullsend. A ref without that file uses the legacy schema unless it
+fullsend-ai/fullsend (or the repository's
+[`github.fullsend_repo`](#reusable-workflow-source)). A ref without that file uses the legacy schema unless it
 contains the commit that introduced the `tracker` mapping. In the legacy schema
 the managed `tracker` mapping is rendered as the scalar `tracker: <provider>`
 key plus `create_issues.allow_targets`. A setting that schema cannot express
@@ -666,14 +672,29 @@ The validation, WIF provider derivation, and the `FULLSEND_GCP_*` secret and var
 
 ### Jira polling
 
-`repos install` converges Jira polling from each repo's effective
-`tracker.jira.poll.enabled`: the managed config from `repos.yaml` layered over
-its `config_base` preset (see
+`repos install` converges Jira polling from each repo's effective Jira
+discovery setting: the managed config from `repos.yaml` layered over its
+`config_base` preset, resolved the same way the `jira-poll` driver resolves it
+(see
 [Config Reference](../reference/config-reference.md#trackerjira-connection-and-polling-settings)).
-The Jira site, project, and query are read only from that configuration. No
-flag or environment variable supplies them.
+Discovery is enabled by `tracker.jira.poll.enabled: true`, which is
+normalized in memory to the `jira` entity source, or by a Jira entity source
+with `discovery` enabled (the default). Agent `entities` bindings do not
+affect it: the `jira-poll` driver is an event poller that forwards each event
+to the agents whose triggers accept it. The Jira site, project, and query are
+read only from that configuration. No flag or environment variable supplies
+them. Install does not rewrite the configuration: migrating `tracker` is a
+separate, explicit step.
 
-- **Enabled (`poll.enabled: true`).** Install writes `--jira-token` as
+The default Jira credential flags and secret names below belong to the
+default Jira connection, named `jira`. That is either an explicit
+`connections.jira` or the connection translated from `tracker.jira`. A repo
+whose enabled discovery uses any other Jira connection fails before any write.
+Install does not provision credentials for that connection, and the
+`jira-poll` driver does not yet select credentials for it.
+
+- **Enabled (`poll.enabled: true`, or a Jira entity source with
+  discovery enabled).** Install writes `--jira-token` as
   `FULLSEND_JIRA_TOKEN` and, when supplied, `--jira-email` as
   `FULLSEND_JIRA_EMAIL` (GitHub secrets or GitLab CI/CD variables). After that
   it ensures the Fullsend-owned Jira poll resources for the repo's forge.
@@ -706,8 +727,8 @@ flag or environment variable supplies them.
   need the flag added, for example
   `fullsend repos install --jira-token "$FULLSEND_JIRA_TOKEN"`. Setting
   `poll.enabled: false` also avoids the requirement.
-- **Disabled (`poll.enabled: false`, or `poll`/`poll.enabled` omitted).**
-  Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
+- **Disabled (`poll.enabled: false`, or `poll`/`poll.enabled` omitted; or
+  every Jira entity source sets `discovery: false`).** Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
   and `FULLSEND_JIRA_EMAIL` (or the client credentials) are left in place
   because other Jira consumers may still need them. `repos uninstall` deletes
   all four.
@@ -762,7 +783,8 @@ flag or environment variable supplies them.
   the managed caller. See
   [Scheduled workflow](../guides/user/jira-integration.md#scheduled-workflow).
 - **Validation.** When polling is enabled, `tracker.jira.base_url` and
-  `tracker.jira.project` must be set, or the repo fails before any write.
+  `tracker.jira.project` (or the Jira connection's `base_url` and the
+  source's `projects`) must be set, or the repo fails before any write.
   Surrounding whitespace is trimmed from both flags. On GitLab the token must
   be storable as a masked CI/CD variable (at least 8 characters from
   `A-Z a-z 0-9 _ + = / @ : . ~ -`, no whitespace). An existing GitLab
@@ -918,9 +940,9 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | `--vertex-project` | | GCP project ID for Vertex inference, written as the `FULLSEND_GCP_PROJECT_ID` secret. Optional when the effective configuration declares `inference.project`; a different value from the declared one fails that repo. See [Effective infrastructure values](#effective-infrastructure-values) |
 | `--vertex-wif-provider` | | Full WIF provider resource name (`projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}`), written as the `FULLSEND_GCP_WIF_PROVIDER` secret instead of deriving per-repo providers. The project number is embedded in the path, so no lookup is needed. Optional when the effective configuration declares `inference.wif_provider`; a different value from the declared one fails that repo. Requires a project |
 | `--openai-api-key` | | OpenAI API key written as `FULLSEND_OPENAI_API_KEY` to selected repos whose `inference.auth` is or includes `openai-api-key` (GitHub and GitLab). Command-line only: never written to `repos.yaml` and never logged. See [Inference credentials](#inference-credentials). |
-| `--jira-token` | | Jira API token written as `FULLSEND_JIRA_TOKEN` to selected repos whose effective `tracker.jira.poll.enabled` is `true`. Required when such a repo has neither token nor client credentials; if omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
-| `--jira-email` | | Optional Jira account email written as `FULLSEND_JIRA_EMAIL` to selected repos whose effective `tracker.jira.poll.enabled` is `true`. If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
-| `--jira-client-id` | | Atlassian service account OAuth 2.0 client ID written as `FULLSEND_JIRA_CLIENT_ID`, instead of `--jira-token`, to selected repos whose effective `tracker.jira.poll.enabled` is `true`. If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
+| `--jira-token` | | Jira API token written as `FULLSEND_JIRA_TOKEN` to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a Jira entity source with discovery enabled). Required when such a repo has neither token nor client credentials; if omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
+| `--jira-email` | | Optional Jira account email written as `FULLSEND_JIRA_EMAIL` to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a Jira entity source with discovery enabled). If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
+| `--jira-client-id` | | Atlassian service account OAuth 2.0 client ID written as `FULLSEND_JIRA_CLIENT_ID`, instead of `--jira-token`, to selected repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled: true`, or a Jira entity source with discovery enabled). If omitted, the existing secret is kept. Command-line only. See [Jira polling](#jira-polling). |
 | `--jira-client-secret` | | Atlassian service account OAuth 2.0 client secret written as `FULLSEND_JIRA_CLIENT_SECRET`, instead of `--jira-token`. If omitted, the existing secret is kept. Command-line only: never written to `repos.yaml` and never logged. See [Jira polling](#jira-polling). |
 | `--rotate-trace-signing-key` | `false` | Generate a new trace signing key pair for each selected GitHub repo: write the private key as `FULLSEND_TRACE_SIGNING_KEY`, record the public key as active in `repos.yaml`, and keep the previous key as retained unless the secret cannot hold it. On an existing install without `trace_context`, the first rotation provisions the keys. Needs a writable `repos.yaml`. GitLab repos get no key. See [Trace signing keys](#trace-signing-keys). |
 | `--fullsend-binary` | | Path to a pre-built Linux fullsend binary to upload when vendoring instead of auto-resolving it from the resolved `fullsend_ref`. Valid only when at least one selected repo resolves `vendor: true`; otherwise install fails and points at `fullsend repos set defaults.vendor true` |
@@ -949,11 +971,22 @@ When a GitHub repository resolves `vendor: false`, install removes the assets an
 - **Neither present.** If there is no manifest and no binary, install removes nothing.
 - **Errors.** A malformed or untrusted vendor manifest, a failed read, or a repository tree too large to list fails the repository before anything is written.
 
-Vendored callers run fullsend's reusable workflows from local `./.github/workflows/reusable-*.yml` targets. Before deleting those files, install rewrites fullsend's own callers (the shim and the thin callers) in the same commit so they reference `fullsend-ai/fullsend/.github/workflows/<name>@<ref>`. Install then checks every resulting workflow in `.github/workflows/`, including workflows you wrote. If any of them still calls a local reusable workflow that would be removed, install keeps all the stale assets and reports a `pending` action that names the workflow. This happens with a custom caller. It also happens when neither the manifest's `fullsend_ref` nor a release build supplies a ref to render fullsend's callers. To clear it, set `fullsend_ref`, use a release build, or point the custom caller at the upstream reusable workflow, then re-run install.
+Vendored callers run fullsend's reusable workflows from local `./.github/workflows/reusable-*.yml` targets. Before deleting those files, install rewrites fullsend's own callers (the shim and the thin callers) in the same commit so they reference `<fullsend_repo>/.github/workflows/<name>@<ref>` (`fullsend-ai/fullsend` unless [`github.fullsend_repo`](#reusable-workflow-source) is set). Install then checks every resulting workflow in `.github/workflows/`, including workflows you wrote. If any of them still calls a local reusable workflow that would be removed, install keeps all the stale assets and reports a `pending` action that names the workflow. This happens with a custom caller. It also happens when neither the manifest's `fullsend_ref` nor a release build supplies a ref to render fullsend's callers. To clear it, set `fullsend_ref`, use a release build, or point the custom caller at the upstream reusable workflow, then re-run install.
 
 On an established installation, install reads the stale assets, reads the workflows that might call the local targets, renders fullsend's callers and plans the cleanup before it writes any variable or secret. If any of those steps fails, the repository fails with no variable, secret, or scaffold writes. The same plan is then used for the scaffold commit, so a live install, `--dry-run` and `repos status` reach the same decision. This ordering applies to repositories with stale vendored assets. Install still stops a repository before any write to it when it needs adoption of a managed configuration or rejects a configuration for safety.
 
 `--dry-run` previews the exact files to remove and rewrite without writing anything. [`repos status`](#repos-status) reports the same pending cleanup as drift on `vendored-assets`, including for partial installations. After the cleanup lands, a repeat install and `repos status` report nothing for vendored assets. GitLab repositories are not affected.
+
+### Reusable workflow source
+
+`github.fullsend_repo` (in the `github` section, or on a GitHub entry, where `none` resets it) names the `owner/repo` that hosts the reusable workflows non-vendored GitHub callers reference. It defaults to `fullsend-ai/fullsend`. Set it with, for example, `fullsend repos set github.fullsend_repo myorg/fullsend-fork`. It is GitHub-only and must be a GitHub `owner/repo`.
+
+- Install writes the shim, the thin callers and the Jira poll caller as `<fullsend_repo>/.github/workflows/<name>@<ref>`. Vendored callers keep their local targets.
+- `fullsend_ref` is resolved against `fullsend_repo`, and a pinned ref's scaffold templates (and the [configuration schema](#configuration-schema-of-a-pinned-ref) it declares) are read from it. The ref must exist there.
+- Install, `--dry-run` and `repos status` read the installed callers' ref whether they name `fullsend-ai/fullsend` or `fullsend_repo`. A caller that names a different repository is content drift, and install rewrites it to `fullsend_repo`.
+- The mint accepts token requests from workflows outside `fullsend-ai/fullsend` only when their repository is in its workflow-host allow-list, which `repos.yaml` does not manage. Add a custom source with [`fullsend mint workflow-host add`](mint.md#mint-workflow-host) when its workflows request mint-issued credentials.
+
+See [Reusable workflow source](../guides/getting-started/repo-management.md#reusable-workflow-source) in the repository management guide.
 
 ### GitLab role credentials
 
@@ -2013,7 +2046,7 @@ A manifest loaded from an HTTPS URL, read from a pipe or FIFO (as `-f <(cmd)` gi
 
 The selector is a double-quoted string with Go/JSON escapes, so entry names may contain dots, `*`, `?`, brackets, and other path characters without ambiguity. Selectors match entry names exactly, including case; a case-only mismatch is reported with the existing spelling. Quote the whole path in your shell, for example `'github.repos["acme/api"].config.runtime'`.
 
-The path identifies the forge, so there is no `--forge` flag. Platform-specific fields are checked against the forge: `gitlab.mint_url`, `gitlab.app_set`, and `github.agent_runner_tags` are rejected with an error that names the field.
+The path identifies the forge, so there is no `--forge` flag. Platform-specific fields are checked against the forge: `gitlab.mint_url`, `gitlab.app_set`, `gitlab.fullsend_repo`, and `github.agent_runner_tags` are rejected with an error that names the field.
 
 ### Repository entries
 
