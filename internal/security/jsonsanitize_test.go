@@ -619,6 +619,22 @@ func TestOutputRemoval(t *testing.T) {
 	}
 }
 
+// TestOutputRemovalDocument pins that the writer and recognizer agree: every
+// reason a caller can write round-trips through OutputRemoval, including the
+// unwritable marker no sanitizer produces itself, and an unknown reason writes
+// nothing (#10082).
+func TestOutputRemovalDocument(t *testing.T) {
+	for _, reason := range []string{RemovalReasonInvalidJSON, RemovalReasonCrossRecord, RemovalReasonUnwritable} {
+		doc, ok := OutputRemovalDocument(reason)
+		require.True(t, ok, "reason %q must write a marker", reason)
+		got, removed := OutputRemoval(doc)
+		require.True(t, removed, "the written marker must be recognized: %s", doc)
+		assert.Equal(t, reason, got, "the recognized reason must match the written one")
+	}
+	_, ok := OutputRemovalDocument("not a removal reason")
+	assert.False(t, ok, "an unknown reason must not write a marker")
+}
+
 // TestOutputRecordRemovals pins that a JSONL stream whose records were replaced
 // reports each distinct reason once. A replaced record keeps the file's framing,
 // so the file never equals a whole-file marker, and this is how its loss reaches
@@ -1237,16 +1253,20 @@ func TestSanitizeJSONDocument_CleanDuplicateKeyDocumentUnchanged(t *testing.T) {
 	assert.Equal(t, string(doc), string(out), "a clean duplicate-key document must not be reformatted")
 }
 
-// TestSanitizeJSONDocument_DuplicateKeyRawTextFinding covers a document whose
-// match exists in the serialized form: the leaves are individually clean, so
-// the raw-text scan finds and redacts it.
-func TestSanitizeJSONDocument_DuplicateKeyRawTextFinding(t *testing.T) {
+// TestSanitizeJSONDocument_DuplicateKeySensitiveLeafMasked pins that a value
+// under a sensitive key is masked by the leaf walk even when the document also
+// carries duplicate keys, and that the rewritten document stays valid. The value
+// does not match a secret pattern, so the mask comes from the key, not from the
+// rebuilt-document scan (which only runs whole-value patterns): this is the
+// key-based leaf path, not the serialized-form raw-text path.
+func TestSanitizeJSONDocument_DuplicateKeySensitiveLeafMasked(t *testing.T) {
 	p := OutputPipeline()
 	doc := []byte(`{"password": "secretvalue123", "dup": 1, "dup": 2}`)
 
 	out, findings, err := SanitizeJSONDocument(doc, p)
 	require.NoError(t, err)
 	require.NotEmpty(t, findings)
+	assert.Equal(t, "json_field", findings[0].Name, "the mask must come from the sensitive key, not a value pattern")
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
 	assert.NotContains(t, string(out), "secretvalue123")
 }

@@ -24,6 +24,16 @@ const (
 	failClosedUnwritableJSON  = `{"error":"output removed because it could not be redacted"}`
 )
 
+// The reasons OutputRemoval reports. A caller that has no sanitized bytes to
+// write writes a marker through OutputRemovalDocument, so the reason it states
+// and the reason OutputRemoval reads back share these spellings rather than
+// repeating the prose in two places.
+const (
+	RemovalReasonInvalidJSON = "redaction would invalidate JSON"
+	RemovalReasonCrossRecord = "a secret spanned multiple records"
+	RemovalReasonUnwritable  = "it could not be redacted"
+)
+
 // utf8BOM is the encoding mark some tooling writes at the start of a UTF-8
 // file. encoding/json does not accept it as leading content, so a document that
 // carries one has to lose the prefix before it can be parsed and get it back on
@@ -73,9 +83,28 @@ func restoreBOM(original, sanitized []byte) []byte {
 var outputRemovalMarkers = []struct {
 	document, reason string
 }{
-	{failClosedInvalidJSON, "redaction would invalidate JSON"},
-	{failClosedCrossRecordJSON, "a secret spanned multiple records"},
-	{failClosedUnwritableJSON, "it could not be redacted"},
+	{failClosedInvalidJSON, RemovalReasonInvalidJSON},
+	{failClosedCrossRecordJSON, RemovalReasonCrossRecord},
+	{failClosedUnwritableJSON, RemovalReasonUnwritable},
+}
+
+// OutputRemovalDocument returns the whole-file removal marker that states
+// reason. It is the writing half of OutputRemoval: both sanitizers return nil
+// bytes with their error, so a caller that must still write a valid fail-closed
+// document (rather than leave the file empty or unscanned) writes what this
+// returns and OutputRemoval will report the same reason without hardcoding the
+// JSON literal. Sharing the RemovalReason* constants keeps the bytes a caller
+// emits inside the set the recognizer knows, so the operator alert cannot
+// silently stop firing on a one-byte drift (#10082).
+//
+// ok is false when reason names no marker.
+func OutputRemovalDocument(reason string) ([]byte, bool) {
+	for _, marker := range outputRemovalMarkers {
+		if marker.reason == reason {
+			return []byte(marker.document), true
+		}
+	}
+	return nil, false
 }
 
 // OutputRemoval reports whether sanitized is a whole-file removal marker and
