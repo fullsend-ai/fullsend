@@ -203,16 +203,23 @@ digests. The final tag waits until this repin PR is merged.
    `Signed-off-by` trailer.
 
    ```
-   /fs-code
-   no `git commit -s`
+   printf '%s\n' '/fs-code' 'no `git commit -s`' \
+     | gh issue comment <issue> --repo fullsend-ai/agents --body-file -
    ```
 
    If you cannot write to agents, use `AskUserQuestion` to hand the
    issue text to the user instead.
 
-4. **Review, approve and enqueue the repin PR.** The code agent's PR
-   comes from a branch named `agent/<issue>-...`, usually within 15
-   minutes. Before approving, check that `gh pr diff <n> --repo
+4. **Review, approve and enqueue the repin PR.** The code agent opens
+   its PR from a branch named `agent/<issue>-...`, usually within 15
+   minutes. Find its number `<n>`:
+
+   ```
+   gh pr list --repo fullsend-ai/agents --state open --json number,headRefName \
+     --jq '.[] | select(.headRefName | startswith("agent/<issue>-")) | .number'
+   ```
+
+   Before approving, check that `gh pr diff <n> --repo
    fullsend-ai/agents` changes only the `image:` lines, each to the
    new digest. Once the checks pass, approve the PR and add it to the
    merge queue:
@@ -345,12 +352,15 @@ the other changes as short bullets. Link to the release and to the
 versioned docs (`https://fullsend.sh/docs/v/vX.Y.Z/...`), which exist
 only after post-flight step D2.
 
-Check every link before handing the draft over. Each must return 200,
-and each `#anchor` must exist as an `id` on its page:
+Check every link before handing the draft over. Each must return 200.
+For a link with a `#<anchor>`, fetch the page without the anchor and
+check that the `id` exists (a count of 1 or more):
 
 ```
-curl -s -L -o page.html -w '%{http_code}\n' <url-without-anchor>
-grep -c 'id="<anchor>"' page.html
+page=$(mktemp)
+curl -s -L -o "$page" -w '%{http_code}\n' <url-without-anchor>
+grep -c 'id="<anchor>"' "$page"
+rm -f "$page"
 ```
 
 Show the draft with `AskUserQuestion`; the user posts it.

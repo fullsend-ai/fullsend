@@ -105,7 +105,7 @@ shown to be a flake. List the image changes since the last final; the
 repin issue (SKILL.md step 8) quotes them:
 
 ```
-git log --oneline --no-merges <previous-final>..origin/main -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml
+git log --oneline --no-merges v0..origin/main -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml
 ```
 
 ## A5. List PRs the hold window will block

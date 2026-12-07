@@ -78,7 +78,7 @@ the repin merge:
 gh api repos/fullsend-ai/agents/compare/<repin-merge-sha>...<tag> --jq .status
 ```
 
-`<repin-merge-sha>` was recorded in SKILL.md step 8.4.
+`<repin-merge-sha>` was recorded in SKILL.md step 8.5.
 
 `identical` or `ahead` passes; anything else means the release shipped
 without the repinned images.
@@ -115,11 +115,13 @@ failure, not a pass.
 
 GitLab installs render `ghcr.io/fullsend-ai/fullsend-runner:<version>`
 into their dispatcher, poll and agent jobs, so a release without it
-breaks every GitLab job. For a final, check both `X.Y.Z` and `latest`
-on both architectures (an RC tag gets `X.Y.Z-rc.N` only):
+breaks every GitLab job. Check the final's version tag and `latest`
+on both architectures. Set `V` to the version without the `v` (for
+`v0.58.0`, `V=0.58.0`):
 
 ```
-for tag in X.Y.Z latest; do for arch in amd64 arm64; do
+V=X.Y.Z
+for tag in "$V" latest; do for arch in amd64 arm64; do
   skopeo inspect --override-os linux --override-arch $arch --no-tags docker://ghcr.io/fullsend-ai/fullsend-runner:$tag \
     | jq -r --arg t "$tag" '"\($t) \(.Architecture) \(.Labels["org.opencontainers.image.revision"]) \(.Labels["org.opencontainers.image.version"])"'
 done; done
@@ -189,8 +191,17 @@ the tags again. Its success triggers Deploy Site.
 
 ```
 gh run list --workflow=site-build.yml --branch main --status success --limit=1
-gh run rerun <run-id>
-gh run list --workflow=site-deploy.yml --limit=1
+gh run rerun <build-run-id>
+gh run watch <build-run-id>
+```
+
+Deploy Site starts only after the build finishes, so look for it after
+the watch returns. Take the newest run created after the re-run, and
+watch it too:
+
+```
+gh run list --workflow=site-deploy.yml --branch main --limit=3
+gh run watch <deploy-run-id>
 ```
 
 When Deploy Site succeeds, check the new version's docs:
