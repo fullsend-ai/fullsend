@@ -24,11 +24,19 @@ const ForgejoSelectorPrefix = ForgeForgejo + ":"
 //	  instances:
 //	    - alias: codeberg
 //	      url: https://codeberg.org
+//	      oauth:
+//	        client_id: 7d2b0c1e-...   # optional, enables browser login
 //	      repos:
 //	        - name: acme/app
 //
 // API credentials are never stored here: each alias reads its token from
-// the environment variable ForgejoTokenEnvVar returns.
+// the environment variable ForgejoTokenEnvVar returns, or from an OAuth
+// token cached in the operating-system keyring.
+//
+// A repository entry with workflow_host: true is the instance's
+// Fullsend-managed workflow host (see ForgejoRepoEntry). Non-vendored
+// repositories on that instance call the reusable workflows published
+// there; a repository that resolves vendor: true carries its own copy.
 type ForgejoConfig struct {
 	Instances []ForgejoInstance `yaml:"instances"`
 }
@@ -41,22 +49,46 @@ type ForgejoInstance struct {
 	// URL is the canonical base URL of the instance. It may include a path
 	// prefix (https://example.com/forgejo), which every API request keeps.
 	URL string `yaml:"url"`
+	// OAuth enables interactive browser login for the instance when no
+	// token is set in the environment.
+	OAuth *ForgejoOAuthConfig `yaml:"oauth,omitempty"`
 	// Repos lists the managed repositories as owner/repo paths relative
 	// to URL.
 	Repos []ForgejoRepoEntry `yaml:"repos"`
 }
 
+// ForgejoOAuthConfig is the non-secret OAuth configuration of an instance.
+type ForgejoOAuthConfig struct {
+	// ClientID is the client ID of a public OAuth application registered
+	// on the instance. Login uses Authorization Code with PKCE, so no
+	// client secret is needed or accepted.
+	ClientID string `yaml:"client_id"`
+}
+
 // ForgejoRepoEntry is one repository declared on a Forgejo instance.
 type ForgejoRepoEntry struct {
 	Name string `yaml:"name"`
+	// WorkflowHost marks the instance's Fullsend-managed workflow-host
+	// repository. repos install publishes the versioned Fullsend workflow
+	// bundle to it, and every non-vendored repository on the same
+	// instance pins its shim to the published bundle. An instance has at
+	// most one workflow host.
+	WorkflowHost bool `yaml:"workflow_host,omitempty"`
+	// Vendor overrides defaults.vendor for this repository. A vendored
+	// repository receives its own copy of the workflow bundle and needs
+	// no workflow host.
+	Vendor *bool `yaml:"vendor,omitempty"`
 }
 
 // ForgejoTarget is a declared Forgejo repository selected for an operation.
 type ForgejoTarget struct {
 	Alias   string
 	BaseURL string
-	Owner   string
-	Repo    string
+	// ClientID is the instance's public OAuth client ID, or "" when
+	// browser login is not configured.
+	ClientID string
+	Owner    string
+	Repo     string
 }
 
 // Path returns owner/repo.
@@ -69,7 +101,10 @@ var (
 	forgejoAliasPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$`)
 	// forgejoNamePattern matches a Forgejo owner or repository name.
 	forgejoNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
-	nonAlnumRun        = regexp.MustCompile(`[^A-Z0-9]+`)
+	// forgejoClientIDPattern matches an OAuth client ID (Forgejo issues
+	// UUIDs) using only URL-safe characters.
+	forgejoClientIDPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,256}$`)
+	nonAlnumRun            = regexp.MustCompile(`[^A-Z0-9]+`)
 )
 
 // ForgejoTokenEnvVar returns the environment variable that supplies the
@@ -106,7 +141,11 @@ func (c *ForgejoConfig) validate() error {
 		if err := validateForgejoURL(field+".url", inst.URL); err != nil {
 			return err
 		}
+		if inst.OAuth != nil && !forgejoClientIDPattern.MatchString(inst.OAuth.ClientID) {
+			return fmt.Errorf("%s.oauth.client_id %q must be the client ID of a public OAuth application registered on the instance (letters, digits, '.', '_', '~' or '-')", field, inst.OAuth.ClientID)
+		}
 		seen := make(map[string]bool)
+		host := ""
 		for j, r := range inst.Repos {
 			rfield := fmt.Sprintf("%s.repos[%d].name", field, j)
 			owner, repo, ok := splitForgejoPath(r.Name)
@@ -118,6 +157,16 @@ func (c *ForgejoConfig) validate() error {
 				return fmt.Errorf("%s %q is declared more than once on instance %q", rfield, r.Name, inst.Alias)
 			}
 			seen[k] = true
+			if !r.WorkflowHost {
+				continue
+			}
+			if host != "" {
+				return fmt.Errorf("%s.repos[%d].workflow_host: instance %q declares more than one workflow host (%q and %q)", field, j, inst.Alias, host, r.Name)
+			}
+			host = r.Name
+			if r.Vendor != nil && *r.Vendor {
+				return fmt.Errorf("%s.repos[%d]: workflow host %q cannot set vendor: true", field, j, r.Name)
+			}
 		}
 	}
 	return nil
@@ -145,6 +194,16 @@ func validateForgejoURL(field, raw string) error {
 	}
 	return nil
 }
+
+// ValidateForgejoURL applies the forgejo.instances[].url rules to raw,
+// naming field in the error: an absolute https URL with an optional path
+// prefix and no credentials, query, or fragment, or plain http for a
+// loopback host.
+func ValidateForgejoURL(field, raw string) error { return validateForgejoURL(field, raw) }
+
+// SplitForgejoPath splits an owner/repo path relative to a Forgejo
+// instance, reporting false when either part is not a valid Forgejo name.
+func SplitForgejoPath(p string) (owner, repo string, ok bool) { return splitForgejoPath(p) }
 
 func isLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
@@ -198,7 +257,11 @@ func (m *Manifest) forgejoTargets() []ForgejoTarget {
 			if !ok {
 				continue
 			}
-			out = append(out, ForgejoTarget{Alias: inst.Alias, BaseURL: inst.URL, Owner: owner, Repo: repo})
+			t := ForgejoTarget{Alias: inst.Alias, BaseURL: inst.URL, Owner: owner, Repo: repo}
+			if inst.OAuth != nil {
+				t.ClientID = inst.OAuth.ClientID
+			}
+			out = append(out, t)
 		}
 	}
 	return out

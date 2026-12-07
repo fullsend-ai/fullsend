@@ -33,25 +33,68 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--model` | Override the harness/agent model for this run (alias, model id, or `provider/id` on pi, codex, and opencode — codex takes OpenAI ids and `gateway/<model>` only); also `FULLSEND_MODEL` |
 | `--effort` | Override the harness effort level for this run (`low`…`max`); also `FULLSEND_EFFORT` |
 | `--output-dir` | Base directory for run output (default: `/tmp/fullsend`) |
-| `--target-repo` | Path to the target repository |
+| `--target-repo` | Path to the target repository; see the layout and setting restrictions below |
 | `--fullsend-binary` | Path to a Linux fullsend binary to copy into the sandbox |
 | `--env-file` | Load environment variables from a dotenv file (repeatable) |
 | `--no-post-script` | Skip post-script execution |
 | `--keep-sandbox` | Skip sandbox deletion after the run |
 | `--debug [filter]` | Enable agent runtime debug logging with optional category filter (e.g. `"api,hooks"`) |
-| `--forge` | Forge platform to use (`github`, `gitlab`). When omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `GITHUB_ACTIONS`/`GITLAB_CI` |
+| `--forge` | Forge platform to use (`github`, `gitlab`, `forgejo`). When omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `FORGEJO_ACTIONS`/`GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`. Forgejo runners also set `GITHUB_ACTIONS`, so they are detected first. See [Forgejo runs](#forgejo-runs) |
 | `--offline` | Reject network fetches; only use cached remote resources. A Jira-sourced run, or a run that mints a Jira token, stops, because resolving the Jira API gateway address needs a network lookup |
 | `--max-depth` | Maximum dependency depth for transitive resolution (0 disables) |
 
 `--target-repo` accepts a plain directory or a valid checkout with a real root
-`.git` directory. `.git` files (linked worktrees and submodules), symlinked
-`.git` entries, and bare repositories are unsupported. Fullsend validates the
-target after the pre-script and before upload, and sanitizes and validates the
-returned tree before publication; a plain directory may come back as a plain
-directory or a valid checkout, while a checkout must come back as a checkout.
+`.git` directory. A root `.git` file (for example a linked worktree), a
+symlinked `.git` entry, a bare repository, and a checkout with registered
+worktrees are unsupported; normal submodules inside the checkout are supported
+through their in-tree gitfiles. A plain directory that already contains a
+nested Git checkout is rejected. So is a checkout containing a nested `.git`
+directory of its own (a vendored clone or an unabsorbed embedded repository),
+and any Git-shaped subdirectory — one holding `HEAD` plus `objects` and
+`refs`, such as a committed `testdata/x.git` fixture: absorb the clone as a
+registered submodule, or keep the fixture outside the downloaded target
+tree — a Git-shaped directory the target carries at upload is rejected
+before the run, and a bare-shaped directory the sandbox creates is rejected
+at download; a fixture extracted in the sandbox must be removed before the
+repository is returned. Destinations naming the `ext` transport helper are
+rejected, and so is a shallow submodule initialization inside the sandbox: a
+module store that returns a shallow boundary the host never captured fails
+the download. Fullsend validates the target after the
+pre-script and before upload, and sanitizes and validates the returned tree
+before publication; a plain directory may come back as a plain directory or a
+valid checkout, while a checkout must come back as a checkout. Fullsend
+discards downloaded Git configuration and restores selected settings from the
+host checkout, including identity, remote destinations, submodule activation,
+sparse-checkout settings, and the `http.<url>.sslCAInfo` and `.sslCAPath`
+certificate authority paths CI runners write for private-CA instances.
+Settings outside the restored list, including `filter.lfs.*` and
+`core.sshCommand`, are discarded; an LFS checkout therefore comes back with
+its filters unset. Partial clones are rejected in both their forms, as is a
+relative local submodule destination in the target checkout that does not
+resolve on the host (a relative destination in a module store's own config
+is rejected regardless); re-apply dropped settings such as LFS filters in a
+post-script if a workflow needs them. To migrate a rejected layout, replace a
+linked-worktree
+target with a fresh normal checkout of the same commit — commit or stash its
+local changes first, since `git worktree remove` deletes a worktree rather
+than converting it — use absolute submodule URLs, and replace a bare or
+nested-checkout target with a normal `.git` checkout or a plain directory.
 Reftable ref storage requires Git 2.53 or newer on the host running Fullsend.
 Fullsend rejects a downloaded `.git/packed-refs` larger than 32 MiB and a
 downloaded `.git/shallow` larger than 4 MiB.
+
+A shallow clone records its shallow boundary — the oldest commits kept in the
+clone, called cutoffs — in `.git/shallow`. You can deepen the checked-out
+history inside the sandbox (in the root repo or a submodule) by running
+`git fetch --deepen=<n> origin <branch>`. Name the branch rather than running a
+bare `git fetch --deepen`: a bare fetch can pull other branches shallowly and
+make the run fail. Fullsend accepts the change when it only moves cutoffs to
+older commits the host could not already see and every exposed commit passes
+hash verification. A shallow fetch of another branch or tag (such as
+`git fetch origin <other> --depth=1`), or any other new cutoff that fails
+these checks, makes the run fail. To avoid the shallow boundary check
+altogether, fetch full history before upload: set `GIT_DEPTH: "0"` on your
+GitLab job, or set `fetch-depth: 0` on `actions/checkout` in GitHub Actions.
 See [SafeDownload](../guides/dev/cli-internals.md#security-sanitizedownload).
 
 ## Plan block
@@ -228,7 +271,9 @@ depend on the process cwd.
 #### Per-model usage
 
 A map from model spec to
-`{requests, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, cost_usd}`.
+`{requests, input_tokens, output_tokens, reasoning_tokens, cache_creation_input_tokens, cache_read_input_tokens, cost_usd}`.
+`reasoning_tokens` is that model's reasoning share, kept out of `output_tokens` as in `token_usage`;
+only `codex` fills it, and it is omitted when zero.
 On `pi` the key is the pi model spec (`anthropic-vertex/claude-opus-4-6`); on `codex` it is the
 model id codex ran (`gpt-5.6-luna`, or the id after `gateway/`). It exists because a sub-agent's tokens never appear in the parent's
 stream: a pi sub-agent is a separate `pi` process, and a codex sub-agent is a separate thread whose
@@ -271,6 +316,13 @@ differences in the last bullet.
   failed or interrupted turn, a cancel or a timeout, still counts what its children had recorded
   when the runner read them: codex writes a child's usage as each response completes. After a
   cancel or a timeout the run warns that usage recorded after the read is not counted.
+- **Traces.** When an iteration has more than one spec, the same breakdown is exported as
+  `usage <model>` children of that iteration's `agent` span, one per entry, so mixed-vendor
+  spend is not attributed to the parent in OTLP backends. Filter `fullsend.usage.component`
+  to sum billable tokens and cost; the parent `agent` span is the rollup
+  (`fullsend.usage.rollup`) and must not be added to the children. Single-model iterations and
+  runtimes without `per_model_usage` keep the previous `agent` span. See
+  [Per-model usage components](../guides/infrastructure/distributed-tracing.md#per-model-usage-components).
 
 ## Budget and deadline
 
@@ -511,7 +563,7 @@ read-only Jira access as `JIRA_TOKEN`. The runner environment picks the mode:
 | Runner environment | What `fullsend run` does |
 |---|---|
 | `FULLSEND_JIRA_TOKEN` set | Creates the provider from that static token, like any provider. No minting or refresh. |
-| `FULLSEND_JIRA_TOKEN` unset or empty, `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` both set | Mints a service account's OAuth 2.0 access token, gives it to a provider named after the run, refreshes it before it expires, keeps the current placeholder in `/sandbox/fullsend-jira/token`, and deletes the provider when the run ends. Through the API gateway (`api.atlassian.com`), the provider reaches only the site in `tracker.jira.base_url`. The run fails before minting when it cannot resolve that site's cloud ID: no `tracker.jira.base_url` or `project`, `--offline`, a failed lookup, or a custom `tracker.jira.api_url`. The client secret never reaches a provider value or the sandbox. |
+| `FULLSEND_JIRA_TOKEN` unset or empty, `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` both set | Mints a service account's OAuth 2.0 access token, gives it to a provider named after the run, refreshes it before it expires, keeps the current placeholder in `/sandbox/fullsend-jira/token`, and deletes the provider when the run ends. Through the API gateway (`api.atlassian.com`), the provider reaches only the site in `connections.jira.base_url` (or legacy `tracker.jira.base_url`). The run fails before minting when it cannot resolve that site's cloud ID: no `connections.jira.base_url` (or `tracker.jira.base_url`), `--offline`, a failed lookup, or a custom `connections.jira.api_url` (or `tracker.jira.api_url`). The client secret never reaches a provider value or the sandbox. |
 | Only one of the two client variables set | Fails the run. |
 
 See
@@ -604,6 +656,74 @@ When `GITHUB_SERVER_URL` names a GitHub server other than github.com, such as Gi
 
 The server URL follows the rule the GitHub API client uses: `https`, no userinfo, path, query or fragment. A URL that breaks this rule leaves the run on github.com. GHE.com (`*.ghe.com`) is not bound: `gh` calls `api.<host>` there and reads `GH_TOKEN`.
 
+## Agent definitions from a Forgejo instance
+
+By default a built-in agent that `config.yaml` does not register with a `source:` (triage, code, review, …) is fetched from `fullsend-ai/agents` on GitHub. A Forgejo installation can instead host these agent definitions in a repository on its own Forgejo instance. Set these environment variables:
+
+| Variable | Meaning |
+|----------|---------|
+| `FULLSEND_FORGEJO_URL` | Base URL of the Forgejo instance. It may include a path prefix. Must use `https`; plain `http` is accepted only for a loopback host such as the local development stack. |
+| `FULLSEND_FORGEJO_AGENTS_REPO` | `owner/repo` of the agent-definition repository on that instance. Default: `fullsend-ai/agents`. |
+| `FULLSEND_FORGEJO_AGENTS_REF` | Full commit SHA (40 or 64 lowercase hex characters) the definitions are pinned to. Branches, tags and abbreviated SHAs are rejected. |
+| `FORGEJO_TOKEN` | Optional API token for the instance. Without it, the repository is read anonymously, which is enough for a public repository. |
+
+Once any of the first three variables is set, built-in agents resolve only from this source. If the configuration is incomplete or invalid, or the file cannot be read, the run fails with an error. It never falls back to GitHub. The harness, its relative companion files (agent prompt, policy, scripts) and its skill and plugin directories are all read at the pinned commit. Forgejo's git data API addresses them by object ID, so a branch named like the commit cannot stand in for it, and every file is checked against its git object ID. Symlinks and submodules are refused, and directories are bounded like git sparse checkout. The token is sent only to the configured instance, and the client does not follow redirects.
+
+Source checks still apply. Files are recorded under Forgejo raw URLs: `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/commit/<sha>/<path>`. These URLs must be admitted by `allowed_remote_resources`. The Forgejo host is not one of the default prefixes, so add `<FULLSEND_FORGEJO_URL>/<owner>/<repo>/raw/` to `config.yaml`. Content is cached by SHA-256 and recorded in the fetch audit log. In offline mode, the pinned URLs resolve from the cache. `fullsend lint`, `fullsend dispatch --route` and the eval measurement manifest lookup use the same source.
+
+## Forgejo runs
+
+On `--forge forgejo` (or in a Forgejo Actions job, where the runner sets
+`FORGEJO_ACTIONS` or `GITEA_ACTIONS`), `fullsend run` uses the job's own
+Forgejo token and the configured Forgejo instance. It does not mint a token or
+read a GitHub token:
+
+| Variable | Meaning |
+|----------|---------|
+| `FORGEJO_TOKEN` | Required. The job's automatic run token. Pass it to `fullsend run` as `FORGEJO_TOKEN`. A provider whose credential references `${FORGEJO_TOKEN}` hands it to the sandbox as an OpenShell placeholder, like `GITLAB_TOKEN` on GitLab. |
+| `FULLSEND_FORGEJO_URL` | Required. Base URL of the Forgejo instance, the same variable that [agent definitions from a Forgejo instance](#agent-definitions-from-a-forgejo-instance) read. Must use `https`; plain `http` is accepted only for a loopback host. |
+
+Before `forgejo` existed, a Forgejo runner was detected as `github` because it
+sets `GITHUB_ACTIONS`. To keep that behavior, pin it with `--forge github` or
+`forge: github` in `config.yaml`.
+
+On a Forgejo run:
+
+- **No mint and no GitHub token.** `mint_url`, `--mint-url` and
+  `FULLSEND_MINT_URL` are ignored, and the pre-script and post-script are not
+  reminted. Remote resource fetches use no GitHub token unless `--git-token`
+  is given. In a Forgejo job, `GITHUB_TOKEN` holds the Forgejo token, so it is
+  not sent to GitHub.
+- **Sandbox access.** The instance's host and port are added to the sandbox
+  egress allowlist. A provider profile, `fullsend-forgejo-forge`, is generated
+  for that host and port. It carries no credential.
+- **Token binding.** Every imported provider profile that issues
+  `FORGEJO_TOKEN` must name only the instance's host and port, as one
+  endpoint. Unlike GitLab profiles, these profiles are not narrowed: a profile
+  that names another host stops the run.
+- **Operations Forgejo does not support yet.** Status comments are turned off
+  with the warning `Status notifications disabled: status comments are not
+  supported on the forgejo forge yet`. `fullsend reconcile-status --forge
+  forgejo` exits with the same error. `reconcile-status` resolves its forge
+  like `fullsend run`: `--forge`, then `forge:` in the `config.yaml` under
+  `--fullsend-dir`, then the CI environment variables, so a `forge: forgejo`
+  setting in `config.yaml` also makes it exit with that error. The
+  `dummy-playback` runtime keeps its place in the playlist locally instead of
+  in a tracking comment.
+
+The run stops before any sandbox is created when:
+
+- `FORGEJO_TOKEN` is unset or blank: `FORGEJO_TOKEN is not set: ...`;
+- `FULLSEND_FORGEJO_URL` is unset: `FULLSEND_FORGEJO_URL is not set: ...`;
+- the URL is not https (except for a loopback host), includes credentials, a
+  query or a fragment, or its host is not a concrete hostname or IP address;
+- an imported provider profile issues `FORGEJO_TOKEN` on another host or port:
+  `binding FORGEJO_TOKEN to the Forgejo instance: ...`.
+
+A harness with a `forge:` block must declare a `forgejo:` entry to run on
+Forgejo. Otherwise the run stops with `forge platform "forgejo" not
+configured`.
+
 ## GitHub Packages credentials
 
 On GitHub Actions, `fullsend run` copies the pre-mint `GH_TOKEN` (the job's workflow token) to
@@ -622,8 +742,10 @@ temporary directory, removed after the pull), so the image can be a private pack
 shipped code and fix workflows grant `packages: read`, so a private image works on code and fix
 harnesses; on other agents a private image is denied and sandbox creation fails. The package must also
 allow Actions access from the repository. If the pull fails, the runner logs a warning and the
-OpenShell gateway attempts its own unauthenticated pull, so public images keep working. For images
-on other registries the runner adds no credentials. See
+OpenShell gateway attempts its own unauthenticated pull, so public images keep working. On GitLab CI
+the runner pulls an image on the instance's container registry (`CI_REGISTRY`) the same way, with the
+job's `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`. For images on other registries the runner adds
+no credentials. See
 [Extending the sandbox image](../guides/user/customizing-agents.md#extending-the-sandbox-image).
 
 Every mint sets `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
@@ -644,6 +766,17 @@ collector headers (`OTEL_EXPORTER_OTLP_HEADERS` and
 `OTEL_EXPORTER_OTLP_*_HEADERS`) from the `fullsend run` process environment. A script
 receives one only when the harness declares it under `env.runner`; see
 [`env.runner`](../reference/harness-reference.md#field-details) in the harness reference.
+The bot-role helper settings `FULLSEND_BOT_ROLE_URL`,
+`FULLSEND_BOT_ROLE_TOKEN` and `FULLSEND_ENTITY_ID` are denied the same way,
+with one difference: `fullsend run` exports them directly to pre- and
+post-scripts when the bot-role helper runs — a run with no mint URL or no
+Actions OIDC environment exports none of the three, and a run with both but
+no resolvable GitHub entity exports the URL and token without
+`FULLSEND_ENTITY_ID` — and harness-supplied `env.runner` values for them
+are dropped, so a script never receives a caller-chosen helper endpoint,
+token or entity
+(see [Resolving a comment's bot role](../guides/user/bring-your-own-agent.md#resolving-a-comments-bot-role)
+and the delivery rules in the [harness field reference](../reference/harness-reference.md#field-details)).
 `FULLSEND_JIRA_EMAIL` is optional: an `env.runner` reference to it does not fail when it is
 unset, and the entry is omitted rather than passed empty. The OAuth client credentials
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are optional the same way, and
@@ -669,7 +802,7 @@ instead, in `env.runner` as well as in `env.sandbox`.
 `fullsend lint` also reports the load-time warning, and
 `fullsend lint --strict` exits non-zero on it. `fullsend lock` prints the
 load-time warning when it composes a harness. A current lock entry is not
-composed; run `fullsend lock --update` to check its keys. `lock` composes
+composed; run `fullsend lock <agent> --update` to check its keys. `lock` composes
 without event context, so a key added by an overlay
 guarded on `event` is reported only by `fullsend run`. The reserved names are
 listed in [Harness Field Reference § Reserved `env.sandbox`

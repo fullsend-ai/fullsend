@@ -424,6 +424,13 @@ once `the pull request head branch matches` has found it.
 | `the pull request has been closed` | The pull request is closed, merged or not |
 | `a comment on the issue contains "<text>"` | Some issue comment contains the text, such as a sticky marker like `<!-- fullsend:agent-status:` |
 | `a comment on the pull request contains "<text>"` | Some pull request comment contains the text |
+| `no comment on the issue contains "<text>"` | No comment on the issue contains the text — the inverse of `a comment on the issue contains`, pinning that a re-run appended its result without folding anything into the earlier comments (`no comment on the pull request contains "<text>"` is the pull-request form) |
+| `the issue has <n> comments containing "<text>"` | Exactly <n> comments on the issue contain the text |
+| `the last comment on the issue contains "<text>"` | The last (newest) comment on the issue contains the text |
+| `the last comment on the issue containing "<marker>" contains "<text>"` | The newest comment on the issue carrying the marker (an agent's result marker) contains the text |
+| `a comment on the issue other than the last contains "<text>"` | Some comment before the last on the issue contains the text |
+| `the pull request has <n> visible comments containing "<text>"` | Exactly <n> comments on the pull request contain the text and are not minimized (issue form: `the issue has <n> visible comments containing "<text>"`). Requires an SCM driver that implements the optional `scm.CommentMinimizedReader`. The GitHub driver does. |
+| `every comment on the pull request containing "<text>" other than the last is minimized` | At least two comments on the pull request contain the text, all of them except the newest are minimized, and the newest is not. This is what an agent re-run leaves behind (issue form: `every comment on the issue containing ...`). Requires `scm.CommentMinimizedReader`. |
 | `the pull request body contains "<text>"` | The PR body contains the text. `<issue>` expands, so `"Closes #<issue>"` checks the closing reference |
 | `an issue with label "<label>" and title containing "<text>" exists` | An open issue other than the scenario's own carries the label and has a matching title, such as an issue an agent filed. `<issue>` expands; use it in the title so a leftover from an earlier run cannot match. The matched issue is closed at cleanup |
 
@@ -809,6 +816,7 @@ everything else stays `scenario` — never retried, never masked.
 | Pool capacity exhausted — every org rate-limited, denied or failed | `install.CapacityError` (all causes), when it reaches the classifier on its own |
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
 | Terminal setup-poll exhaustion — repo never visible after creation, or dispatch workflow never settles | `behaviourfail.Mark` in the install ensure path |
+| A not-dispatched timeout on a repo installed fresh for the scenario, where the [dispatch diagnostics](#dispatch-diagnostics) find, after the full grace wait and an untruncated listing, that the waited-for workflow has no run at all, for any event. GitHub can report the workflow `active` before Actions reacts to events, and the first event is then dropped ([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). A timeout joined with another error stays `scenario` | `behaviourfail.Mark` in `CollectFailureLogs` (`markFreshRepoNoRun` in `steps/debuglogs.go`), recorded by the After hook |
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
 | `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 4xx or validation error for example, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
@@ -847,9 +855,10 @@ was not dispatched` on GitHub Actions, `pipeline (<event>) was not
 dispatched` on GitLab CI. A wait for any event drops the ` (<event>)` part,
 for example `pipeline was not dispatched`. The issue-open and dispatch-run
 waits retry it once, allowing 30 s of clock skew. If the retry also times
-out, the failure stays `scenario` and gets no infrastructure retry. Whether
-the run arrives late or never is not yet established. To see what happened
-in a failing GitHub Actions job:
+out, the failure stays `scenario` and gets no infrastructure retry. The one
+exception is a workflow that never ran at all in a repo installed fresh for
+the scenario (see the table above). To see what happened in a failing
+GitHub Actions job:
 
 1. Download the `behaviour-artifacts-*` artifact of the failing job.
 2. Open `debug-scenario-<name>-<suffix>/failure-summary.txt`.
@@ -1038,9 +1047,15 @@ deletes the repository. The section shows, in this order:
   matching run also reads `no (inconclusive: the listing was truncated;
   ...)` when the run listing hit its limit.
 
-Whatever the verdict, the timeout stays a `scenario` failure; re-run the job
-as usual, and add the summary's verdict line to #9469 so the cause can be
-settled from data.
+The timeout stays a `scenario` failure, with one exception. If the verdict is
+`no` with no matching run, the waited-for workflow has no run for any event,
+and the leased repository was installed fresh for the scenario, then the
+failure is `infrastructure`. The section then ends with a
+`classification: infrastructure` line, and the suite's single retry reruns
+the scenario on another repo
+([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). Otherwise
+re-run the job as usual, and add the summary's verdict line to #9469 so the
+cause can be settled from data.
 
 Total grace wait time is bounded at about 6 minutes of wall-clock time per
 test process. Time already covered by another running wait is free, so a
@@ -1148,7 +1163,7 @@ TEST_ACTOR_TRIAGE_PAT=...     # triage-level human-like actor PAT
 TEST_ACTOR_OUTSIDER_PAT=...   # outsider human-like actor PAT (no org write on base)
 ```
 
-`ENVIRONMENT` is `dev`, `stage`, `github-emulator`, or `forgejo-dev`. Local runs default to `dev` when unset. `github-emulator` runs the suite against a GitHub emulator instead of github.com (see [Running against a GitHub emulator](#running-against-a-github-emulator)). `forgejo-dev` selects the Forgejo SCM, CI, and install drivers. The install driver starts an isolated Forgejo 17.0.1 and Forgejo Runner 13.2.1 stack on the host's Docker or Podman engine for the run, waits until it is ready, and tears it down when the run ends (see [Managed forgejo-dev stack](behaviour-drivers.md#managed-forgejo-dev-stack)). Repository allocation and the SCM and CI drivers are still not-implemented stubs (see [Forgejo drivers](behaviour-drivers.md#forgejo-drivers)). The standard `behaviour` job sets it to match its GitHub Environment (`dev` in the merge queue and on an authorized `/ok-to-test <sha> live`, `stage` on push to `main`). The separate, non-required `forgejo-behaviour` job selects only `@forgejo` scenarios and always sets `ENVIRONMENT=forgejo-dev`; its GitHub Environment is `forgejo-stage` on push to `main` and `forgejo-dev` otherwise. Promotion to a required check is tracked in [#9656](https://github.com/fullsend-ai/fullsend/issues/9656).
+`ENVIRONMENT` is `dev`, `stage`, `github-emulator`, or `forgejo-dev`. Local runs default to `dev` when unset. `github-emulator` runs the suite against a GitHub emulator instead of github.com (see [Running against a GitHub emulator](#running-against-a-github-emulator)). `forgejo-dev` selects the Forgejo SCM, CI, and install drivers. The install driver starts an isolated Forgejo 17.0.1 and Forgejo Runner 13.2.1 stack on the host's Docker or Podman engine for the run, waits until it is ready, and tears it down when the run ends (see [Managed forgejo-dev stack](behaviour-drivers.md#managed-forgejo-dev-stack)). The CI driver observes Forgejo Actions runs, but repository allocation and the SCM driver are still not-implemented stubs (see [Forgejo drivers](behaviour-drivers.md#forgejo-drivers)). The standard `behaviour` job sets it to match its GitHub Environment (`dev` in the merge queue and on an authorized `/ok-to-test <sha> live`, `stage` on push to `main`). The separate, non-required `forgejo-behaviour` job selects only `@forgejo` scenarios and always sets `ENVIRONMENT=forgejo-dev`; its GitHub Environment is `forgejo-stage` on push to `main` and `forgejo-dev` otherwise. Promotion to a required check is tracked in [#9656](https://github.com/fullsend-ai/fullsend/issues/9656).
 
 When `BEHAVIOUR_CONFIG_PRESET` is set to a local path or HTTPS URL, install drivers forward it as `fullsend github setup --config <value>` and omit `--runtime dummy` so the preset's `runtime: dummy` is inherited rather than pinned in the overlay. Unset (the default) leaves install behaviour unchanged.
 
@@ -1615,7 +1630,9 @@ See [behaviour-drivers.md](behaviour-drivers.md) for driver configuration and [A
 
 ## Fork PR scenarios
 
-Fork dispatch scenarios test harness dispatch on cross-fork pull requests. The shim runs on `pull_request` and skips fork pull requests ([ADR 0164](../../ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md)), so fork pull request events (open, label, push) never dispatch; each scenario dispatches through a maintainer's slash command on the fork pull request (`the <actor> posts "..." on the fork pull request`).
+Fork dispatch scenarios test harness dispatch on cross-fork pull requests. The shim runs on `pull_request` and skips fork pull requests ([ADR 0164](../../ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md)), so fork pull request events (open, label, push) never dispatch a harness; each scenario dispatches through a maintainer's slash command on the fork pull request (`the <actor> posts "..." on the fork pull request`).
+
+The built-in review and retro reach fork pull requests through the `fullsend-fork-pr.yaml` stub and the shim's `workflow_run` trigger. The GitHub emulator sends no `workflow_run` event, so `fork-bash-routing.feature` keeps one emulator scenario (an outsider's fork PR, reviewed only after the write actor's `/fs-review`, which no automatic review can race) and one live-only scenario tagged `@requires:capability:fork-pr-workflow-run` (an org fork PR opened by the e2e identity, reviewed with no comment). The route job's unit tests (`internal/scaffold/fork_pr_workflow_run_test.go`) cover the guards: stale head SHA, unauthorized author, close window, closer permission.
 
 ### Logical fork name → leased base
 
@@ -1755,8 +1772,18 @@ After creating a repo and committing workflow files via `fullsend github setup`,
 
 The install driver's internal ensurer handles this by polling `GetWorkflow`
 until the workflow is visible and its state is `active`. Polls back off
-exponentially from 5 seconds to a 30-second cap, for up to 5 minutes. Indexing
-on a freshly created repo sometimes never finishes in that window, so a timeout
+exponentially from 5 seconds to a 30-second cap, for up to 5 minutes.
+`active` can come before Actions reacts to events
+([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). So the first
+`active` poll must be confirmed by a second poll 5 seconds later, and the
+ensurer then waits 15 seconds more before handing the repo to the scenario.
+A confirming poll that does not see `active` resumes normal polling. This
+gate is a heuristic. When the first event still starts no run, the failure
+is classified `infrastructure` (see
+[Failure classification](#failure-classification-and-infrastructure-retry)).
+
+Indexing on a freshly created repo sometimes never finishes within the 5
+minutes, so a timeout
 does not fail the allocation straight away: the driver releases the slot
 (deleting its repo), claims a fresh repo, installs, and waits again, up to 2
 claimed repos in total
@@ -1766,13 +1793,14 @@ than "not found" do not claim a fresh repo. When writing new provisioning code
 or modifying the install flow, always poll for workflow readiness before
 dispatching events that depend on the workflow.
 
-Reference: [`awaitWorkflowReady`](../../../pkg/behaviourtest/drivers/install/ensure.go) — polls `GetWorkflow` until the workflow is active; [`AllocateLease`](../../../pkg/behaviourtest/drivers/install/composed.go) claims a fresh repo when it times out.
+Reference: [`awaitWorkflowReady`](../../../pkg/behaviourtest/drivers/install/ensure.go) — polls `GetWorkflow` until two polls in a row see the workflow active, then waits a short settle time; [`AllocateLease`](../../../pkg/behaviourtest/drivers/install/composed.go) claims a fresh repo when it times out.
 
 ### CI timeout budgeting for lazy provisioning
 
 Each lease of a pool repo adds approximately 3–5 minutes of overhead (delete
-leftover state + create + `github setup` + Actions settle; the first lease of
-each name also resolves inference WIF), including when a later scenario reuses
+leftover state + create + `github setup` + Actions settle, which includes
+about 20 seconds to confirm the workflow is active and let it settle; the
+first lease of each name also resolves inference WIF), including when a later scenario reuses
 the same `test-repo-NN` name. A lease whose workflow Actions does not index in
 time can take about 10 minutes longer: up to two 5-minute settle waits plus one
 more claim and `github setup`
@@ -1889,7 +1917,7 @@ A scope denial must be a 403 with one of the mint's repos-scope messages (`valid
 
 The control rules out an OIDC failure common to both requests, but not one specific to the subject's token. So each probe job also verifies its own OIDC token before it calls the mint: the RS256 signature against GitHub's published signing keys, the issuer, the `fullsend-mint` audience, and `exp`/`nbf`. A token that fails is reported as an OIDC failure and the mint is not called. The result carries `oidc_verified`, and a 401 `authentication failed` counts as a host denial only when it is `true`. The mint's 401 stays generic on purpose, so no mint-side denial reason is needed. The step log prints only the outcome, error class, HTTP status and `oidc_verified`; the mint's message is kept in the artifact alone.
 
-A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read`) may be absent. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at both levels.
+A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read`) may be absent, and ones it may downgrade (`review`'s `contents:write`) may be granted at a lower level. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at both levels.
 
 ### Budget
 
@@ -2116,6 +2144,8 @@ suiteRunner := godog.TestSuite{
 
 **`install.MintURLReporter` optional interface and `install.MintStatusTeamSlug`:** `MintURL() string` reports the suite's mint URL. The [CLI mint status scenarios](#cli-mint-status-scenarios) use it to get the mint address. It is a separate interface, not an `install.Driver` method, so external `install.Driver` implementations keep compiling. The mint status steps fail with a `deployment` error on a driver without it. `MintStatusTeamSlug` (`mint-status`) names the team the CF mint drivers pass as `--status-github-group <org>/mint-status`.
 
+**`install.AgentSourceEnvReporter` optional interface and `forgejostack` agent-source exports:** `AgentSourceEnv() map[string]string` returns the environment variables that point `fullsend` at the agent definitions the driver's environment hosts, so built-in agents resolve there instead of from `fullsend-ai/agents` on GitHub. `RunSuite` sets the reported variables in the runner process, so the CLI processes it starts inherit them. It is a separate interface, not an `install.Driver` method, so external `install.Driver` implementations keep compiling. The `forgejo-dev` driver implements it. New `forgejostack` exports: `AgentsOwner` and `AgentsRepo` (the seeded repository), `AgentFixtureFiles()`, `(*Stack).AgentsRef()`, `(*Stack).AgentSourceEnv()` and `AgentSourceEnvFor(baseURL, ref)`. They are non-breaking additions. A repository config that uses the source must also list the `<canonical URL>fullsend-ai/agents/raw/` prefix in `allowed_remote_resources`.
+
 **`world.World.CLIBinary`, `world.World.WriteToken` and `world.World.MintStatus` additions:** `RunSuite` sets `CLIBinary` to the CLI it builds and `WriteToken` to `TEST_ACTOR_WRITE_PAT`. `MintStatus` (type `world.MintStatus`) holds the CLI mint status scenario state. All three are non-breaking additions. A custom bootstrap must set `CLIBinary` and `WriteToken` to run the mint status scenarios.
 
 **`world.World.BotRoleProbe` addition:** The new `BotRoleProbe *world.BotRoleProbe` field (with the `world.BotRoleProbe`, `world.BotRoleProbeResult` and `world.BotRoleProbeResponse` types) holds the state of the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios). It is a non-breaking addition. Like the mint probe steps, the bot-role probe steps need a CI driver that implements `ci.RunLister`.
@@ -2161,5 +2191,18 @@ as a breaking change: no external suite is known to rely on a null labels
 field. The poller itself treats an issue served without a labels array as
 unlabeled — `state.labels` becomes an empty list — so neither shape an issue
 arrives in loses events; the unit tests serve each shape directly.
+
+**`jiramock` updated change:** an issue added with `AddIssue` now starts
+with `updated` equal to `created`, instead of the time of the call.
+`AddCommentFromActorAt` and `AddLabelChangeAt` (and so `AddComment`,
+`AddCommentFromActor` and `AddLabelChange`) move it forward to the activity
+time, never back; entity property calls leave it alone, as Jira does.
+`SetIssueLabels` leaves it alone too and adds no changelog entry, unlike a
+label edit in Jira, so use `AddLabelChange` when a label change should count
+as activity. The Jira poller skips an issue whose `updated` is not after its
+`lastCheck`, so the mock must serve it the way Jira does. This is
+deliberately not treated as a breaking change: no function or signature
+changed, and a scenario that adds activity after creating the issue sees
+`updated` move with it.
 
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.

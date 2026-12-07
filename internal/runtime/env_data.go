@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
@@ -66,7 +67,27 @@ const (
 	// envDataRunnerPathVar is the read-only variable the runner's PATH capture
 	// line sets. envDataLoaderScript takes the name from this constant.
 	envDataRunnerPathVar = "FULLSEND_RUNNER_PATH"
+	// envDataUnprotectedVar is the read-only marker envDataTrustedPath
+	// records: "1" when the launch user owns / and sandbox hooks are off, so
+	// no directory can be kept from the agent and the launch said so on
+	// stderr; empty otherwise. The readlink and binary lookups take their
+	// first match only when it is set.
+	envDataUnprotectedVar = "FULLSEND_PATH_UNPROTECTED"
 )
+
+// envDataAgentOwnsRootExit is the exit status of a launch or probe that
+// stops because sandbox hooks are on and the launch user owns / (root): no
+// PATH directory can be kept out of the agent's reach, so there is nothing
+// the hooks could be pinned to (ADR 0152 rule 8).
+const envDataAgentOwnsRootExit = 90
+
+// envDataAgentOwnsRootMessage is what that stop prints on stderr.
+const envDataAgentOwnsRootMessage = "fullsend: sandbox hooks need a non-root agent user; no PATH directory can be protected from the agent"
+
+// envDataUnprotectedMessage is what a launch with sandbox hooks off prints
+// on stderr when the launch user owns /: it goes on, with every absolute
+// PATH directory taken as is.
+const envDataUnprotectedMessage = "fullsend: the agent user owns /, so no PATH directory can be protected from the agent; sandbox hooks are off, so the launch uses its PATH as is"
 
 // envDataDropNames are never taken from .env, for any runtime: the dynamic
 // loader variables (#7580), every PYTHON* variable (a PYTHONPATH with a
@@ -81,7 +102,7 @@ var envDataDropNames = []string{
 	"PYTHON*",
 	"BASH_ENV", "ENV",
 	"IFS",
-	envDataPythonVar, envDataExportsVar, envDataTrustedPathVar, envDataReadlinkVar,
+	envDataPythonVar, envDataExportsVar, envDataTrustedPathVar, envDataReadlinkVar, envDataUnprotectedVar,
 }
 
 // EnvDataControlLines are the runner-written .env lines the launch-time
@@ -123,13 +144,23 @@ const envDataWritableAncestor = `while :; do if test -w "$p" || test -O "$p"; th
 // physical path (`cd -P`, a builtin), so a symlinked entry is judged by the
 // directories it really lives in, and one whose physical path holds a `:`
 // is left out, as it would split. A directory is left out when the agent
-// user owns it or can write it, or any directory above it. When
-// the launch runs as the owner of / (root), nothing could be protected, so
-// only relative and empty entries and missing directories are left out.
-func envDataTrustedPath() string {
-	return `{ readonly ` + envDataTrustedPathVar + `="$(IFS=:; set -f; s=; ` +
-		`for d in $PATH; do case $d in (/*) ;; (*) continue ;; esac; if ! test -O /; then ` +
-		`d="$(cd -P "$d" 2>/dev/null && pwd -P)" || continue; case $d in (*:*) continue ;; esac; p=$d; ` + envDataWritableAncestor + `; fi; ` +
+// user owns it or can write it, or any directory above it.
+//
+// When the launch user owns / (root), no directory can be protected. With
+// sandbox hooks on, the launch stops (envDataAgentOwnsRootExit): the hooks
+// would otherwise run with no trust boundary. With hooks off, it says so on
+// stderr, records envDataUnprotectedVar, and keeps every absolute PATH
+// entry that is a directory. hooksEnabled is decided by the runner, never by
+// anything in the sandbox.
+func envDataTrustedPath(hooksEnabled bool) string {
+	filter := `d="$(cd -P "$d" 2>/dev/null && pwd -P)" || continue; case $d in (*:*) continue ;; esac; p=$d; ` + envDataWritableAncestor + `; `
+	owner := `{ if test -O /; then echo '` + envDataAgentOwnsRootMessage + `' >&2; exit ` + strconv.Itoa(envDataAgentOwnsRootExit) + `; fi; readonly ` + envDataUnprotectedVar + `=; }`
+	if !hooksEnabled {
+		owner = `{ if test -O /; then echo '` + envDataUnprotectedMessage + `' >&2; readonly ` + envDataUnprotectedVar + `=1; else readonly ` + envDataUnprotectedVar + `=; fi; }`
+		filter = `if test -z "$` + envDataUnprotectedVar + `"; then ` + filter + `fi; `
+	}
+	return owner + ` && { readonly ` + envDataTrustedPathVar + `="$(IFS=:; set -f; s=; ` +
+		`for d in $PATH; do case $d in (/*) ;; (*) continue ;; esac; ` + filter +
 		`if test -d "$d"; then printf '%s%s' "$s" "$d"; s=:; fi; done)"; }`
 }
 
@@ -138,25 +169,28 @@ func envDataTrustedPath() string {
 // a regular file the agent user neither owns nor can write. A symlink is
 // refused: its target's directories cannot be checked without running
 // something first, and a root-owned bin directory can still link into a
-// directory the agent writes. As root it takes the first one on the
-// trusted PATH. With none, it prints why and leaves $rl empty.
+// directory the agent writes. Only when envDataTrustedPath recorded
+// envDataUnprotectedVar (hooks off, launch user owns /) does it take the
+// first one on the trusted PATH. With none, it prints why and leaves $rl
+// empty.
 func envDataReadlink() string {
 	return `rl=; for d in $` + envDataTrustedPathVar + `; do test -f "$d/readlink" && test -x "$d/readlink" || continue; ` +
-		`if test -O /; then rl=$d/readlink; break; fi; ` +
+		`if test -n "$` + envDataUnprotectedVar + `"; then rl=$d/readlink; break; fi; ` +
 		`if test -h "$d/readlink" || test -w "$d/readlink" || test -O "$d/readlink"; then continue; fi; ` +
 		`rl=$d/readlink; break; done; ` +
 		`test -n "$rl" || echo 'fullsend: no readlink that is a regular file in a PATH directory the agent cannot write' >&2`
 }
 
-// envDataTrustedPin records, read-only, the trusted PATH (envDataTrustedPath)
-// and the readlink the trusted lookups run (envDataReadlink). Both are taken
+// envDataTrustedPin records, read-only, the trusted PATH (envDataTrustedPath,
+// which stops the shell when hooksEnabled and the launch user owns /) and
+// the readlink the trusted lookups run (envDataReadlink). Both are taken
 // once per launch shell, before anything the agent wrote is read: a launch
 // runs it ahead of its CLI pin (binaryPin), a probe ahead of its .env read
 // (EnvDataLoad). A second `readonly` of either name aborts dash, so nothing
 // may run it twice. With no qualifying readlink it prints why and records an
 // empty value; each lookup then fails on its own (envDataBinaryPin).
-func envDataTrustedPin() string {
-	return envDataTrustedPath() + ` && { readonly ` + envDataReadlinkVar + `="$(IFS=:; set -f; ` + envDataReadlink() +
+func envDataTrustedPin(hooksEnabled bool) string {
+	return envDataTrustedPath(hooksEnabled) + ` && { readonly ` + envDataReadlinkVar + `="$(IFS=:; set -f; ` + envDataReadlink() +
 		`; printf '%s' "$rl")"; }`
 }
 
@@ -167,8 +201,9 @@ func envDataTrustedPin() string {
 // still hold a symlink to a file the agent owns. The symlinks are resolved
 // with the readlink envDataTrustedPin pinned, run with only the trusted PATH.
 // The resolved path is what gets pinned, and with none the launch stops
-// (exit 127). As root nothing is protected, so it takes the first match. It
-// needs envDataTrustedPin earlier in the same shell.
+// (exit 127). Only when envDataTrustedPath recorded envDataUnprotectedVar
+// (hooks off, launch user owns /) does it take the first match. It needs
+// envDataTrustedPin earlier in the same shell.
 //
 // `readonly` is a special builtin, so a later assignment is an error: under
 // a POSIX sh such as dash (what `sh -c` is in the sandbox image) it aborts
@@ -180,17 +215,19 @@ func envDataTrustedPin() string {
 func envDataBinaryPin(varName, name string) string {
 	return `{ readonly ` + varName + `="$(IFS=:; set -f; test -n "$` + envDataReadlinkVar + `" || exit 1; for d in $` + envDataTrustedPathVar +
 		`; do test -x "$d/` + name + `" || continue; r="$(PATH="$` + envDataTrustedPathVar + `" "$` + envDataReadlinkVar + `" -f "$d/` + name + `" 2>/dev/null)" || continue; ` +
-		`if ! test -O /; then p=$r; ` + envDataWritableAncestor + `; fi; printf '%s' "$r"; break; done)" && ` +
+		`if test -z "$` + envDataUnprotectedVar + `"; then p=$r; ` + envDataWritableAncestor + `; fi; printf '%s' "$r"; break; done)" && ` +
 		`case "$` + varName + `" in /*) ;; *) false ;; esac || ` +
 		`{ echo 'fullsend: ` + name + ` not found in a PATH directory the agent cannot write' >&2; exit 127; }; }`
 }
 
 // envDataPin records the trusted PATH and readlink (envDataTrustedPin) and
 // then python3 (envDataBinaryPin), for a shell that pins nothing else: the
-// probes. A launch has already run envDataTrustedPin for its CLI pin, so
-// its .env read (envDataLoad) pins only python3.
+// hook interpreter probe (hookInterpreterProbe). Its only caller resolves
+// values for the hooks, so it runs with hooks on and stops when the launch
+// user owns /. A launch has already run envDataTrustedPin for its CLI pin,
+// so its .env read (envDataLoad) pins only python3.
 func envDataPin() string {
-	return envDataTrustedPin() + " && " + envDataBinaryPin(envDataPythonVar, "python3")
+	return envDataTrustedPin(true) + " && " + envDataBinaryPin(envDataPythonVar, "python3")
 }
 
 // envDataLoad is the POSIX sh fragment that replaces `. envFile`. The
@@ -211,9 +248,11 @@ func envDataLoad(envFile string, extraDrop ...string) string {
 // internal/cli (the pre-agent context scan and the GitHub preflight), which
 // read the run's environment from .env before they run a command (#8574).
 // The probe shell pins no CLI, so it records the trusted PATH itself
-// (envDataTrustedPin), and no extra names are dropped.
-func EnvDataLoad(envFile string) string {
-	return envDataTrustedPin() + " && " + envDataLoad(envFile)
+// (envDataTrustedPin), and no extra names are dropped. hooksEnabled is
+// whether the run has sandbox hooks on: with it, a probe whose user owns /
+// stops as the launch would (envDataTrustedPath).
+func EnvDataLoad(envFile string, hooksEnabled bool) string {
+	return envDataTrustedPin(hooksEnabled) + " && " + envDataLoad(envFile)
 }
 
 // EnvDataTrustedPathVar names the read-only trusted PATH EnvDataLoad records

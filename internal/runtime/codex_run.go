@@ -217,8 +217,8 @@ func translateCodexModel(model string, gateway bool) (codexModel, error) {
 // `codex` on PATH is npm's node launcher, so a planted shim would run before
 // the native binary ever starts, and the node that runs the launcher is
 // pinned with it.
-func codexBinaryPin() string {
-	return binaryPin(codexBinaryVar, codexNodeVar, "codex")
+func codexBinaryPin(hooksEnabled bool) string {
+	return binaryPin(codexBinaryVar, codexNodeVar, "codex", hooksEnabled)
 }
 
 // codexAssetGuard is the POSIX sh fragment run before codex: the runner-owned
@@ -390,7 +390,7 @@ func buildCodexRunCommand(params RunParams, model codexModel, effort string, hoo
 
 	parts := []string{"cd " + shellQuote(params.RepoDir)}
 	parts = append(parts,
-		"&& "+codexBinaryPin(),
+		"&& "+codexBinaryPin(hooksEnabled),
 		// PATH is captured before .env and restored after it for codex
 		// itself, so a .env cannot change the PATH codex runs with; the hook
 		// children take envDataTrustedPathVar instead. `readonly` means a
@@ -503,10 +503,7 @@ func buildCodexRunCommand(params RunParams, model codexModel, effort string, hoo
 	if effort != "" {
 		parts = append(parts, "-c "+shellQuote("model_reasoning_effort="+effort))
 	}
-	parts = append(parts,
-		"-o "+shellQuote(r.ConfigDir()+"/"+codexLastMessageFile),
-		"-",
-	)
+	parts = append(parts, "-")
 	if params.Debug != "" {
 		parts = append(parts, "2>>"+shellQuote(sandbox.SandboxWorkspace+"/"+codexDebugLogFile))
 	}
@@ -728,6 +725,12 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 		}
 		printer.StepWarn(msg + "; the progress log is incomplete")
 	}
+	// A denied spawn emits no stream item; print the guard's denials so a
+	// selected sub-agent that never ran shows in the run's own output.
+	if checkSpawns {
+		digests.ReportedDenials = reportCodexSpawnDenials(params.SandboxName, printer, digests.ReportedDenials, params.ProgressVerbosity)
+		recordRunnerHeldDigests(params.SandboxName, digests)
+	}
 	if childIDs.UnreadSpawn {
 		return exitCode, fmt.Errorf("%s: a spawn_agent item longer than %d bytes could not be read", codexSpawnWithoutAdmission, streamBufSize)
 	}
@@ -761,11 +764,10 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 // per-iteration.
 func (r CodexRuntime) ClearIterationArtifacts(sandboxName string) error {
 	clearStrayProcesses(sandbox.Exec, sandboxName, os.Stderr, "the previous iteration")
-	clearCmd := fmt.Sprintf("rm -rf %s/output/* %s/* %s %s",
+	clearCmd := fmt.Sprintf("rm -rf %s/output/* %s/* %s",
 		shellQuote(r.WorkspaceDir()),
 		shellQuote(r.codexSessionsDir()),
-		shellQuote(r.WorkspaceDir()+"/"+codexDebugLogFile),
-		shellQuote(r.ConfigDir()+"/"+codexLastMessageFile))
+		shellQuote(r.WorkspaceDir()+"/"+codexDebugLogFile))
 	_, _, _, err := sandbox.Exec(sandboxName, clearCmd, 10*time.Second)
 	return err
 }

@@ -2044,8 +2044,9 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	}
 
 	// 9. Update branch ref to point to new commit.
-	// A 422 may indicate branch protection or a non-fast-forward
-	// (concurrent modification race).
+	// A 422 may indicate branch protection, a non-fast-forward
+	// (concurrent modification race), or a just-created commit not yet
+	// visible to the refs endpoint (replication lag).
 	refPayload := map[string]string{
 		"sha": newCommit.SHA,
 	}
@@ -2060,7 +2061,10 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 				}
 				return false, fmt.Errorf("update ref: %w: %w", forge.ErrBranchProtected, err)
 			}
-			if isNonFastForwardError(apiErr) {
+			// A commit not yet visible is the same class of race as the
+			// transient create-tree/create-commit 422s above: wrap it so
+			// commitFilesWithRetry retries the entire operation from scratch.
+			if isNonFastForwardError(apiErr) || isObjectNotYetVisibleError(apiErr) {
 				return false, fmt.Errorf("update ref: %w: %w", forge.ErrNonFastForward, err)
 			}
 		}
@@ -2202,6 +2206,14 @@ func isSignedCommitsRequiredMessage(message string) bool {
 func isNonFastForwardError(apiErr *APIError) bool {
 	msg := lowerAPIErrorText(apiErr)
 	return strings.Contains(msg, "not a fast forward") || strings.Contains(msg, "not a fast-forward")
+}
+
+// isObjectNotYetVisibleError checks whether a 422 APIError from the
+// update-ref step says "Object does not exist": the commit created moments
+// earlier is not yet visible to the refs endpoint (replication lag), as
+// seen during fresh behaviour-test repository setup.
+func isObjectNotYetVisibleError(apiErr *APIError) bool {
+	return strings.Contains(lowerAPIErrorText(apiErr), "object does not exist")
 }
 
 // isStaleTreeSHAError checks whether a 422 APIError indicates a stale
@@ -3988,6 +4000,9 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 			User    struct {
 				Login string `json:"login"`
 			} `json:"user"`
+			PerformedViaGitHubApp *struct {
+				ClientID string `json:"client_id"`
+			} `json:"performed_via_github_app"`
 			CreatedAt string `json:"created_at"`
 		}
 		if err := decodeJSON(resp, &raw); err != nil {
@@ -3995,21 +4010,26 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 		}
 
 		for _, r := range raw {
+			appClientID := ""
+			if r.PerformedViaGitHubApp != nil {
+				appClientID = r.PerformedViaGitHubApp.ClientID
+			}
 			result = append(result, forge.IssueComment{
-				ID:        r.ID,
-				NodeID:    r.NodeID,
-				HTMLURL:   r.HTMLURL,
-				Body:      r.Body,
-				Author:    r.User.Login,
-				CreatedAt: r.CreatedAt,
+				ID:          r.ID,
+				NodeID:      r.NodeID,
+				HTMLURL:     r.HTMLURL,
+				Body:        r.Body,
+				Author:      r.User.Login,
+				AppClientID: appClientID,
+				CreatedAt:   r.CreatedAt,
 			})
 		}
 
 		if len(raw) < 100 {
-			break
+			return result, nil
 		}
 	}
-	return result, nil
+	return nil, fmt.Errorf("list issue comments: %w", forge.ErrPaginationLimit)
 }
 
 // GetIssueComment fetches a single comment by its numeric ID. GitHub
@@ -4025,11 +4045,12 @@ func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, co
 		return nil, fmt.Errorf("get issue comment %d: %w", commentID, err)
 	}
 	var result struct {
-		ID      int    `json:"id"`
-		NodeID  string `json:"node_id"`
-		HTMLURL string `json:"html_url"`
-		Body    string `json:"body"`
-		User    struct {
+		ID       int    `json:"id"`
+		NodeID   string `json:"node_id"`
+		HTMLURL  string `json:"html_url"`
+		IssueURL string `json:"issue_url"`
+		Body     string `json:"body"`
+		User     struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		CreatedAt string `json:"created_at"`
@@ -4038,13 +4059,28 @@ func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, co
 		return nil, fmt.Errorf("decode issue comment %d: %w", commentID, err)
 	}
 	return &forge.IssueComment{
-		ID:        result.ID,
-		NodeID:    result.NodeID,
-		HTMLURL:   result.HTMLURL,
-		Body:      result.Body,
-		Author:    result.User.Login,
-		CreatedAt: result.CreatedAt,
+		ID:          result.ID,
+		NodeID:      result.NodeID,
+		HTMLURL:     result.HTMLURL,
+		Body:        result.Body,
+		Author:      result.User.Login,
+		CreatedAt:   result.CreatedAt,
+		IssueNumber: parseGitHubIssueNumberFromURL(result.IssueURL),
 	}, nil
+}
+
+func parseGitHubIssueNumberFromURL(issueURL string) int {
+	const marker = "/issues/"
+	idx := strings.LastIndex(issueURL, marker)
+	if idx < 0 {
+		return 0
+	}
+	rest := strings.TrimSuffix(issueURL[idx+len(marker):], "/")
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // CreateIssueComment creates a new comment on an issue or pull request.
@@ -4137,6 +4173,101 @@ func (c *LiveClient) MinimizeComment(ctx context.Context, nodeID, reason string)
 		return fmt.Errorf("minimize comment %s: %s", nodeID, gqlResult.Errors[0].Message)
 	}
 	return nil
+}
+
+// commentMinimizedStatesQuery pages through the conversation comments of
+// an issue or pull request with their minimized state. It reads the
+// comments from the thread rather than node(id:) so it also works on
+// servers whose node lookup does not cover comments.
+const commentMinimizedStatesQuery = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+	repository(owner: $owner, name: $name) {
+		issueOrPullRequest(number: $number) {
+			... on Issue {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+			... on PullRequest {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+		}
+	}
+}`
+
+// ListCommentMinimizedStates reads the minimized state of every
+// conversation comment on an issue or pull request through the GitHub
+// GraphQL API (the REST comment payload does not carry it), keyed by
+// comment node ID. A null issueOrPullRequest returns an error wrapping
+// forge.ErrNotFound; github.com reports a missing number as a GraphQL
+// error instead, returned as a plain error.
+func (c *LiveClient) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	type commentPage struct {
+		Nodes []struct {
+			ID          string `json:"id"`
+			IsMinimized bool   `json:"isMinimized"`
+		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool   `json:"hasNextPage"`
+			EndCursor   string `json:"endCursor"`
+		} `json:"pageInfo"`
+	}
+	type gqlResponse struct {
+		Data struct {
+			Repository *struct {
+				IssueOrPullRequest *struct {
+					Comments commentPage `json:"comments"`
+				} `json:"issueOrPullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+
+	states := map[string]bool{}
+	var cursor *string
+	for page := 1; page <= 100; page++ {
+		gqlPayload := map[string]any{
+			"query": commentMinimizedStatesQuery,
+			"variables": map[string]any{
+				"owner":  owner,
+				"name":   repo,
+				"number": number,
+				"cursor": cursor,
+			},
+		}
+		gqlResp, err := c.post(ctx, c.graphqlEndpoint(), gqlPayload)
+		if err != nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		var gqlResult gqlResponse
+		if err := decodeJSON(gqlResp, &gqlResult); err != nil {
+			return nil, fmt.Errorf("decode minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		if len(gqlResult.Errors) > 0 {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %s", number, gqlResult.Errors[0].Message)
+		}
+		if gqlResult.Data.Repository == nil || gqlResult.Data.Repository.IssueOrPullRequest == nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrNotFound)
+		}
+		comments := gqlResult.Data.Repository.IssueOrPullRequest.Comments
+		for _, n := range comments.Nodes {
+			states[n.ID] = n.IsMinimized
+		}
+		if !comments.PageInfo.HasNextPage {
+			return states, nil
+		}
+		if comments.PageInfo.EndCursor == "" {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: missing pagination cursor", number, page)
+		}
+		next := comments.PageInfo.EndCursor
+		cursor = &next
+	}
+	return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrPaginationLimit)
 }
 
 // validReactionContent lists the emoji reaction values accepted by the
@@ -4244,10 +4375,12 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 		} `json:"head"`
 		Base struct {
 			Ref  string `json:"ref"`
+			SHA  string `json:"sha"`
 			Repo struct {
 				FullName string `json:"full_name"`
 			} `json:"repo"`
 		} `json:"base"`
+		ChangedFiles int `json:"changed_files"`
 	}
 	if err := decodeJSON(resp, &pr); err != nil {
 		return nil, fmt.Errorf("decode pull request #%d: %w", number, err)
@@ -4256,15 +4389,17 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	baseRepo := pr.Base.Repo.FullName
 	isFork := headRepo == "" || baseRepo == "" || !strings.EqualFold(headRepo, baseRepo)
 	return &forge.PullRequestInfo{
-		Number:   pr.Number,
-		HTMLURL:  pr.HTMLURL,
-		HeadRepo: headRepo,
-		BaseRepo: baseRepo,
-		HeadRef:  pr.Head.Ref,
-		BaseRef:  pr.Base.Ref,
-		HeadSHA:  pr.Head.SHA,
-		AuthorID: pr.User.Login,
-		IsFork:   isFork,
+		Number:       pr.Number,
+		HTMLURL:      pr.HTMLURL,
+		HeadRepo:     headRepo,
+		BaseRepo:     baseRepo,
+		HeadRef:      pr.Head.Ref,
+		BaseRef:      pr.Base.Ref,
+		HeadSHA:      pr.Head.SHA,
+		BaseSHA:      pr.Base.SHA,
+		ChangedFiles: pr.ChangedFiles,
+		AuthorID:     pr.User.Login,
+		IsFork:       isFork,
 	}, nil
 }
 
@@ -4581,6 +4716,7 @@ func (c *LiveClient) ListPullRequestReviews(ctx context.Context, owner, repo str
 			State       string `json:"state"`
 			Body        string `json:"body"`
 			SubmittedAt string `json:"submitted_at"`
+			CommitID    string `json:"commit_id"`
 		}
 		if err := decodeJSON(resp, &raw); err != nil {
 			return nil, fmt.Errorf("decoding pull request reviews page %d: %w", page, err)
@@ -4594,14 +4730,15 @@ func (c *LiveClient) ListPullRequestReviews(ctx context.Context, owner, repo str
 				State:       r.State,
 				Body:        r.Body,
 				SubmittedAt: r.SubmittedAt,
+				CommitID:    r.CommitID,
 			})
 		}
 
 		if len(raw) < 100 {
-			break
+			return result, nil
 		}
 	}
-	return result, nil
+	return nil, fmt.Errorf("list pull request reviews: %w", forge.ErrPaginationLimit)
 }
 
 // ListPullRequestReviewThreads returns the pull request's review threads and
@@ -5676,6 +5813,27 @@ func (c *LiveClient) ListInheritedRepoVariables(ctx context.Context, owner, repo
 		resp, err := c.get(ctx, path)
 		if err != nil {
 			var apiErr *APIError
+			if page == 1 && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
+				// GitHub returns 422 for personal repositories, which cannot
+				// inherit organization variables. Verify ownership before
+				// treating this as empty: an organization error must not hide
+				// inherited credentials from the caller's safety checks.
+				var metadata struct {
+					Owner struct {
+						Login string `json:"login"`
+						Type  string `json:"type"`
+					} `json:"owner"`
+				}
+				ownerResp, ownerErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s", owner, repo))
+				if ownerErr == nil {
+					ownerErr = decodeJSON(ownerResp, &metadata)
+				}
+				if ownerErr != nil {
+					err = errors.Join(err, fmt.Errorf("verify repository owner: %w", ownerErr))
+				} else if metadata.Owner.Type == "User" && strings.EqualFold(metadata.Owner.Login, owner) {
+					return nil, nil
+				}
+			}
 			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && !IsRateLimitError(err) {
 				return nil, fmt.Errorf("list inherited repo variables page %d: %w: %w", page, forge.ErrForbidden, err)
 			}

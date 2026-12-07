@@ -111,18 +111,6 @@ func (r CodexRuntime) codexModelsCachePath() string {
 	return r.ConfigDir() + "/" + codexModelsCacheFile
 }
 
-// codexLastMessageFile is where --output-last-message writes the agent's final
-// message, under the runner-owned config dir.
-//
-// Deliberately not the workspace output directory: that is the agent's own
-// result location (FULLSEND_OUTPUT_DIR), the runner extracts everything there
-// as the run's output files, and nothing creates it up front — codex reported
-// `Failed to write last message file ... No such file or directory` in the
-// first end-to-end smoke. The final message is in the stream as an
-// agent_message either way; this file is a convenience for an operator
-// inspecting a kept sandbox, and ClearIterationArtifacts removes it.
-const codexLastMessageFile = "last-message.txt"
-
 // Bootstrap prepares the runner-owned codex config directory for one agent
 // run: the agent body as developer_instructions in config.toml, the auth
 // script for the run-scoped OpenAI provider, skills, the hook scripts plus the
@@ -425,7 +413,9 @@ const codexNoSubagentNote = "\n## Runtime note\n\n" +
 // codexChunkedReadNote is the chunked-read rule for Codex's exec truncation
 // (10,000 tokens, head and tail; verified at 0.157.0 and 0.166.0, the latter
 // live: a 200-line dense file rides whole, a larger one is cut in the middle
-// behind an "N tokens truncated" marker). A single cat of a long SKILL.md
+// behind an "N tokens truncated" marker; at 0.170.0 the code-mode host cuts a
+// code_mode_only model such as gpt-5.6-luna at the same cap, with the same
+// marker). A single cat of a long SKILL.md
 // drops the middle with no retry (#7831). Reading in ranges is not enough on
 // its own: a parent that stopped after four ranges of a 1,457-line SKILL.md
 // missed the dispatch rules past line 800 (#9657), so the note also says to
@@ -532,7 +522,10 @@ func codexSubagentNote(roles []codexRole, version string) string {
 			"sub-agents the skill selected; a role being registered is not a reason to spawn it.\n\n" +
 			"`wait_agent` takes only `timeout_ms` and never a target. A child's result arrives as a " +
 			"message in your conversation, one per finished child, through the runner's checked delivery " +
-			"path, not in the wait's result. At most four children can run at once: a fifth spawn is " +
+			"path, not in the wait's result. A `wait_agent` that returns `timed_out: true` means no " +
+			"child has finished yet, not that one failed: call it again. Keep calling it until every " +
+			"child you spawned has sent its result or been interrupted. At most four children can run " +
+			"at once: a fifth spawn is " +
 			"refused while four are running, and Codex evicts an idle finished child when a new spawn " +
 			"needs its slot. There is no close or follow-up call: never resume, message or follow up a " +
 			"child. Interrupt a child that is over its budget with `interrupt_agent`. An interrupted " +
@@ -684,11 +677,15 @@ func hookInterpreterProbe() string {
 // before it reads .env (envDataPin) on a shell the agent has not touched,
 // rather than leaving a bare `python3` in hooks.json or taking the sandbox
 // PATH as is: an image can put a directory the agent owns (a virtualenv's
-// bin) first on PATH.
+// bin) first on PATH. When the sandbox user owns /, the probe stops
+// (envDataTrustedPath) and Bootstrap fails with that reason.
 func hookPreflightInterpreter(sandboxName string) (python, path string, err error) {
 	stdout, stderr, exitCode, err := sandbox.Exec(sandboxName, hookInterpreterProbe(), 10*time.Second)
 	if err != nil {
 		return "", "", fmt.Errorf("resolving python3 for the hooks: %w", err)
+	}
+	if exitCode == envDataAgentOwnsRootExit {
+		return "", "", fmt.Errorf("resolving python3 for the hooks: %s", strings.TrimPrefix(envDataAgentOwnsRootMessage, "fullsend: "))
 	}
 	line := strings.TrimSpace(stdout)
 	if i := strings.LastIndexByte(line, '\n'); i >= 0 {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
@@ -28,6 +29,11 @@ forgejo:
         - name: org/app
         - name: team/tool
 `
+
+// vendoredTwoInstanceManifest vendors the workflow bundle into every
+// repository, so lifecycle tests focused on the managed config need no
+// workflow host.
+var vendoredTwoInstanceManifest = strings.Replace(twoInstanceManifest, "version: 1\n", "version: 1\ndefaults:\n  vendor: true\n", 1)
 
 func parseTestManifest(t *testing.T, data string) *Manifest {
 	t.Helper()
@@ -90,6 +96,21 @@ func TestForgejoManifest_RejectsTokenField(t *testing.T) {
 	var m Manifest
 	err := parseManifestBytes([]byte("version: 1\nforgejo:\n  instances:\n    - alias: a\n      url: https://a.example\n      token: x\n      repos: []\n"), &m)
 	assert.ErrorContains(t, err, "token")
+}
+
+func TestValidateForgejoURLAndSplitForgejoPath(t *testing.T) {
+	assert.NoError(t, ValidateForgejoURL("f", "https://git.example.com/forgejo"))
+	assert.NoError(t, ValidateForgejoURL("f", "http://127.0.0.1:3000/"))
+	assert.ErrorContains(t, ValidateForgejoURL("f", "http://git.example.com"), "f \"http://git.example.com\" must use https")
+
+	owner, repo, ok := SplitForgejoPath("fullsend-ai/agents")
+	assert.True(t, ok)
+	assert.Equal(t, "fullsend-ai", owner)
+	assert.Equal(t, "agents", repo)
+	for _, bad := range []string{"agents", "a/b/c", "../agents", "a/.."} {
+		_, _, ok := SplitForgejoPath(bad)
+		assert.False(t, ok, bad)
+	}
 }
 
 func TestForgejoTokenEnvVar(t *testing.T) {
@@ -336,17 +357,144 @@ func TestResolveForgejoCredentials(t *testing.T) {
 		v, ok := env[k]
 		return v, ok
 	}
-	tokens, err := ResolveForgejoCredentials(targets, lookup)
+	ctx := context.Background()
+	tokens, err := ForgejoCredentials{Lookup: lookup}.Resolve(ctx, targets)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"home": "h", "code-berg": "c"}, tokens)
 	assert.Equal(t, []string{"FULLSEND_FORGEJO_HOME_TOKEN", "FULLSEND_FORGEJO_CODE_BERG_TOKEN"}, looked, "each selected alias is looked up once")
 
 	delete(env, "FULLSEND_FORGEJO_CODE_BERG_TOKEN")
 	env["FULLSEND_FORGEJO_HOME_TOKEN"] = "h"
-	_, err = ResolveForgejoCredentials(targets, lookup)
+	_, err = ForgejoCredentials{Lookup: lookup}.Resolve(ctx, targets)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "code-berg (set FULLSEND_FORGEJO_CODE_BERG_TOKEN)")
 	assert.NotContains(t, err.Error(), "home (")
+	assert.Contains(t, err.Error(), "oauth.client_id", "an instance without a client ID is told how to enable browser login")
+	assert.Contains(t, err.Error(), "full Forgejo user permissions")
+}
+
+// fakeForgejoOAuth records which instances the OAuth fallback was asked
+// about.
+type fakeForgejoOAuth struct {
+	cached   map[string]string
+	cacheErr error
+	loginTok map[string]string
+	loginErr error
+	checked  []string
+	logins   []ForgejoOAuthRequest
+}
+
+func (f *fakeForgejoOAuth) CachedToken(_ context.Context, req ForgejoOAuthRequest) (string, string, error) {
+	f.checked = append(f.checked, req.Alias)
+	if f.cacheErr != nil {
+		return "", "", f.cacheErr
+	}
+	if tok := f.cached[req.Alias]; tok != "" {
+		return tok, "", nil
+	}
+	return "", "no cached OAuth token", nil
+}
+
+func (f *fakeForgejoOAuth) Login(_ context.Context, req ForgejoOAuthRequest) (string, error) {
+	f.logins = append(f.logins, req)
+	if f.loginErr != nil {
+		return "", f.loginErr
+	}
+	return f.loginTok[req.Alias], nil
+}
+
+func TestForgejoCredentials_OAuthFallback(t *testing.T) {
+	ctx := context.Background()
+	home := ForgejoTarget{Alias: "home", BaseURL: "https://git.example.com/forgejo", ClientID: "home-client", Owner: "org", Repo: "app"}
+	cb := ForgejoTarget{Alias: "code-berg", BaseURL: "https://codeberg.org", ClientID: "cb-client", Owner: "org", Repo: "app"}
+	noOAuth := ForgejoTarget{Alias: "plain", BaseURL: "https://plain.example", Owner: "org", Repo: "app"}
+	envOf := func(env map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+	}
+
+	t.Run("environment token wins over cache and login", func(t *testing.T) {
+		oauth := &fakeForgejoOAuth{cached: map[string]string{"home": "cached"}}
+		tokens, err := ForgejoCredentials{Lookup: envOf(map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "env"}), OAuth: oauth, Interactive: true}.Resolve(ctx, []ForgejoTarget{home})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"home": "env"}, tokens)
+		assert.Empty(t, oauth.checked, "the keyring is not consulted")
+		assert.Empty(t, oauth.logins)
+	})
+	t.Run("cached token is used without a prompt, even non-interactively", func(t *testing.T) {
+		oauth := &fakeForgejoOAuth{cached: map[string]string{"home": "cached"}}
+		tokens, err := ForgejoCredentials{Lookup: envOf(nil), OAuth: oauth}.Resolve(ctx, []ForgejoTarget{home, home})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"home": "cached"}, tokens)
+		assert.Equal(t, []string{"home"}, oauth.checked)
+		assert.Empty(t, oauth.logins)
+	})
+	t.Run("only the selected instance lacking a token logs in", func(t *testing.T) {
+		oauth := &fakeForgejoOAuth{loginTok: map[string]string{"code-berg": "fresh"}}
+		tokens, err := ForgejoCredentials{Lookup: envOf(map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "env"}), OAuth: oauth, Interactive: true}.Resolve(ctx, []ForgejoTarget{home, cb})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"home": "env", "code-berg": "fresh"}, tokens)
+		require.Len(t, oauth.logins, 1)
+		assert.Equal(t, ForgejoOAuthRequest{Alias: "code-berg", BaseURL: "https://codeberg.org", ClientID: "cb-client", TokenEnvVar: "FULLSEND_FORGEJO_CODE_BERG_TOKEN"}, oauth.logins[0])
+	})
+	t.Run("non-interactive without a token fails naming the variable", func(t *testing.T) {
+		oauth := &fakeForgejoOAuth{}
+		_, err := ForgejoCredentials{Lookup: envOf(nil), OAuth: oauth}.Resolve(ctx, []ForgejoTarget{home})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "home (no cached OAuth token; set FULLSEND_FORGEJO_HOME_TOKEN, or rerun in a terminal to log in with OAuth)")
+		assert.Contains(t, err.Error(), "nothing was changed")
+		assert.Empty(t, oauth.logins, "no browser login without a terminal")
+	})
+	t.Run("an instance that cannot log in fails the selection before any login", func(t *testing.T) {
+		oauth := &fakeForgejoOAuth{loginTok: map[string]string{"home": "fresh"}}
+		_, err := ForgejoCredentials{Lookup: envOf(nil), OAuth: oauth, Interactive: true}.Resolve(ctx, []ForgejoTarget{home, noOAuth})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "plain (set FULLSEND_FORGEJO_PLAIN_TOKEN)")
+		assert.Empty(t, oauth.logins, "no prompt when the command fails anyway")
+		assert.NotContains(t, oauth.checked, "plain")
+	})
+	t.Run("cache check failure stops resolution", func(t *testing.T) {
+		oauth := &fakeForgejoOAuth{cacheErr: errors.New("connection refused")}
+		_, err := ForgejoCredentials{Lookup: envOf(nil), OAuth: oauth, Interactive: true}.Resolve(ctx, []ForgejoTarget{home})
+		require.ErrorContains(t, err, `forgejo instance "home": checking the cached OAuth token: connection refused`)
+		assert.Empty(t, oauth.logins)
+	})
+	t.Run("login failure names the token alternative", func(t *testing.T) {
+		oauth := &fakeForgejoOAuth{loginErr: errors.New("authorization was not granted (access_denied)")}
+		_, err := ForgejoCredentials{Lookup: envOf(nil), OAuth: oauth, Interactive: true}.Resolve(ctx, []ForgejoTarget{home})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "OAuth login failed: authorization was not granted (access_denied)")
+		assert.Contains(t, err.Error(), "Set FULLSEND_FORGEJO_HOME_TOKEN")
+	})
+	t.Run("without an OAuth fallback a client ID is not enough", func(t *testing.T) {
+		_, err := ForgejoCredentials{Lookup: envOf(nil), Interactive: true}.Resolve(ctx, []ForgejoTarget{home})
+		require.ErrorContains(t, err, "home (set FULLSEND_FORGEJO_HOME_TOKEN)")
+		assert.NotContains(t, err.Error(), "oauth.client_id", "the instance already configures a client ID")
+	})
+}
+
+func TestForgejoManifest_OAuthClientID(t *testing.T) {
+	m := parseTestManifest(t, "version: 1\nforgejo:\n  instances:\n    - alias: home\n      url: https://git.example.com\n      oauth:\n        client_id: 7d2b0c1e-0000-4000-8000-000000000001\n      repos:\n        - name: org/app\n    - alias: plain\n      url: https://plain.example\n      repos:\n        - name: org/app\n")
+	sel, err := m.SplitForgejoSelectors(nil)
+	require.NoError(t, err)
+	require.Len(t, sel.Targets, 2)
+	assert.Equal(t, "7d2b0c1e-0000-4000-8000-000000000001", sel.Targets[0].ClientID)
+	assert.Empty(t, sel.Targets[1].ClientID)
+
+	data, err := yaml.Marshal(m)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "client_id: 7d2b0c1e-0000-4000-8000-000000000001")
+	assert.NotContains(t, string(data), "token", "no credential field is written to the manifest")
+
+	for name, client := range map[string]string{"empty": `""`, "spaces": `"a b"`, "slash": "a/b"} {
+		t.Run(name, func(t *testing.T) {
+			var bad Manifest
+			require.NoError(t, parseManifestBytes([]byte("version: 1\nforgejo:\n  instances:\n    - alias: a\n      url: https://a.example\n      oauth:\n        client_id: "+client+"\n      repos: []\n"), &bad))
+			assert.ErrorContains(t, bad.Validate(), "forgejo.instances[0].oauth.client_id")
+		})
+	}
+	var secret Manifest
+	err = parseManifestBytes([]byte("version: 1\nforgejo:\n  instances:\n    - alias: a\n      url: https://a.example\n      oauth:\n        client_id: x\n        client_secret: s\n      repos: []\n"), &secret)
+	assert.ErrorContains(t, err, "client_secret", "a client secret is never accepted in the manifest")
 }
 
 // memForgejo is an in-memory ForgejoFileClient.
@@ -354,6 +502,10 @@ type memForgejo struct {
 	files  map[string]string
 	writes int
 	failOn string
+	// commits holds the files at each commit ChangeFiles or CreateTag
+	// recorded; tags maps owner/repo@tag to a commit.
+	commits map[string]map[string]string
+	tags    map[string]string
 	// afterGet runs after a successful GetFile, to simulate a concurrent
 	// change between the ownership-checked read and the write.
 	afterGet func(files map[string]string, key string)
@@ -415,6 +567,94 @@ func (c *memForgejo) DeleteFile(_ context.Context, owner, repo, path, _, sha str
 	return nil
 }
 
+// snapshot records the current files as a commit and returns its SHA.
+func (c *memForgejo) snapshot() string {
+	if c.commits == nil {
+		c.commits = map[string]map[string]string{}
+	}
+	sha := fmt.Sprintf("%040x", len(c.commits)+1)
+	snap := make(map[string]string, len(c.files))
+	for k, v := range c.files {
+		snap[k] = v
+	}
+	c.commits[sha] = snap
+	return sha
+}
+
+func (c *memForgejo) GetFileAt(_ context.Context, owner, repo, path, ref string) (*ForgejoFile, error) {
+	if c.failOn == "getat" {
+		return nil, errors.New("boom")
+	}
+	snap, ok := c.commits[ref]
+	if !ok {
+		return nil, fmt.Errorf("ref: %w", forge.ErrNotFound)
+	}
+	v, ok := snap[owner+"/"+repo+"/"+path]
+	if !ok {
+		return nil, fmt.Errorf("get at: %w", forge.ErrNotFound)
+	}
+	return &ForgejoFile{Content: []byte(v), SHA: memSHA(v)}, nil
+}
+
+func (c *memForgejo) ChangeFiles(_ context.Context, owner, repo, _ string, changes []ForgejoFileChange) (string, error) {
+	if c.failOn == "write" || c.failOn == "change" {
+		return "", errors.New("boom")
+	}
+	for _, ch := range changes {
+		cur, exists := c.files[owner+"/"+repo+"/"+ch.Path]
+		switch ch.Operation {
+		case ForgejoFileCreate:
+			if exists {
+				return "", errors.New("change: file already exists")
+			}
+		default:
+			if !exists || memSHA(cur) != ch.SHA {
+				return "", errors.New("change: sha conflict")
+			}
+		}
+	}
+	for _, ch := range changes {
+		key := owner + "/" + repo + "/" + ch.Path
+		if ch.Operation == ForgejoFileDelete {
+			delete(c.files, key)
+		} else {
+			c.files[key] = string(ch.Content)
+		}
+	}
+	c.writes++
+	return c.snapshot(), nil
+}
+
+func (c *memForgejo) GetTag(_ context.Context, owner, repo, tag string) (string, error) {
+	if c.failOn == "tag" {
+		return "", errors.New("boom")
+	}
+	sha, ok := c.tags[owner+"/"+repo+"@"+tag]
+	if !ok {
+		return "", fmt.Errorf("tag: %w", forge.ErrNotFound)
+	}
+	return sha, nil
+}
+
+func (c *memForgejo) CreateTag(_ context.Context, owner, repo, tag, target, _ string) (string, error) {
+	if c.failOn == "createtag" {
+		return "", errors.New("boom")
+	}
+	if c.tags == nil {
+		c.tags = map[string]string{}
+	}
+	key := owner + "/" + repo + "@" + tag
+	if _, exists := c.tags[key]; exists {
+		return "", errors.New("tag exists")
+	}
+	if target == "" {
+		target = c.snapshot()
+	}
+	c.tags[key] = target
+	c.writes++
+	return target, nil
+}
+
 func newTestLifecycle(t *testing.T, manifest string, clients map[string]*memForgejo, env map[string]string) (*ForgejoLifecycle, *[]string) {
 	t.Helper()
 	var contacted []string
@@ -438,7 +678,7 @@ func TestForgejoLifecycle_InstallStatusUninstall(t *testing.T) {
 	cb := &memForgejo{files: map[string]string{}}
 	clients := map[string]*memForgejo{"https://git.example.com/forgejo": home, "https://codeberg.org": cb}
 	env := map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "home-tok", "FULLSEND_FORGEJO_CODE_BERG_TOKEN": "cb-tok"}
-	lc, contacted := newTestLifecycle(t, twoInstanceManifest, clients, env)
+	lc, contacted := newTestLifecycle(t, vendoredTwoInstanceManifest, clients, env)
 
 	sel, err := lc.Manifest.SplitForgejoSelectors([]string{"forgejo:home/org/app"})
 	require.NoError(t, err)
@@ -459,7 +699,9 @@ func TestForgejoLifecycle_InstallStatusUninstall(t *testing.T) {
 	res, err = lc.Install(ctx, sel.Targets)
 	require.NoError(t, err)
 	assert.Equal(t, ForgejoStateUpToDate, res[0].State)
-	assert.Equal(t, 1, home.writes, "second install makes no change")
+	assert.Equal(t, 2, home.writes, "second install makes no change")
+	assert.Contains(t, home.files, "org/app/"+forgejoDispatchPath, "the vendored repository carries the bundle")
+	assert.Contains(t, home.files["org/app/"+forgejoShimPath], "uses: ./"+forgejoDispatchPath)
 
 	home.files["org/app/.fullsend/config.yaml"] = installed + "extra: true\n"
 	st, err = lc.Status(ctx, sel.Targets)
@@ -485,7 +727,7 @@ func TestForgejoLifecycle_InstallStatusUninstall(t *testing.T) {
 func TestForgejoLifecycle_UnmanagedFileIsNeverOverwrittenOrDeleted(t *testing.T) {
 	ctx := context.Background()
 	home := &memForgejo{files: map[string]string{"org/lib/.fullsend/config.yaml": "hand: written\n"}}
-	lc, _ := newTestLifecycle(t, twoInstanceManifest, map[string]*memForgejo{"https://git.example.com/forgejo": home},
+	lc, _ := newTestLifecycle(t, vendoredTwoInstanceManifest, map[string]*memForgejo{"https://git.example.com/forgejo": home},
 		map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "t"})
 	targets := []ForgejoTarget{{Alias: "home", BaseURL: "https://git.example.com/forgejo", Owner: "org", Repo: "lib"}}
 
@@ -508,7 +750,7 @@ func TestForgejoLifecycle_UnmanagedFileIsNeverOverwrittenOrDeleted(t *testing.T)
 
 func TestForgejoLifecycle_MissingTokenFailsBeforeAnyForgeCall(t *testing.T) {
 	ctx := context.Background()
-	lc, contacted := newTestLifecycle(t, twoInstanceManifest, nil, map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "t"})
+	lc, contacted := newTestLifecycle(t, vendoredTwoInstanceManifest, nil, map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "t"})
 	sel, err := lc.Manifest.SplitForgejoSelectors(nil)
 	require.NoError(t, err)
 	for name, run := range map[string]func(context.Context, []ForgejoTarget) ([]ForgejoRepoResult, error){
@@ -524,7 +766,7 @@ func TestForgejoLifecycle_MissingTokenFailsBeforeAnyForgeCall(t *testing.T) {
 func TestForgejoLifecycle_DryRunAndErrors(t *testing.T) {
 	ctx := context.Background()
 	home := &memForgejo{files: map[string]string{}}
-	lc, _ := newTestLifecycle(t, twoInstanceManifest, map[string]*memForgejo{"https://git.example.com/forgejo": home},
+	lc, _ := newTestLifecycle(t, vendoredTwoInstanceManifest, map[string]*memForgejo{"https://git.example.com/forgejo": home},
 		map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "t"})
 	targets := []ForgejoTarget{{Alias: "home", BaseURL: "https://git.example.com/forgejo", Owner: "org", Repo: "app"}}
 

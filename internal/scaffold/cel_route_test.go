@@ -1,9 +1,13 @@
 package scaffold
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -602,8 +606,8 @@ func TestCELRouteStepsGatedAndIsolated(t *testing.T) {
 		assert.True(t, step.ContinueOnError, "step %q must continue on error", step.Name)
 		switch step.ID {
 		case "cel-opt-in":
-			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'issue_comment' || github.event_name == 'issues' }}", step.If,
-				"CEL routing covers same-repo pull_request events and never a fork or Dependabot PR on pull_request (#9221)")
+			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}", step.If,
+				"CEL routing covers same-repo pull_request events and never a fork or Dependabot PR on pull_request (#9221); a fork PR comes in as the shim's workflow_run once Determine stage rebuilt its event")
 		case "cel-config":
 			assert.Equal(t, "steps.cel-opt-in.outputs.opt_in == 'true'", step.If)
 		default:
@@ -651,7 +655,8 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			bin := filepath.Join(dir, "bin")
+			runnerTemp := filepath.Join(dir, "runner-temp")
+			bin := filepath.Join(runnerTemp, "fullsend")
 			require.NoError(t, os.MkdirAll(bin, 0o755))
 			stub := "#!/bin/sh\nprintf '%s\\n' '" + tc.cliOutput + "'\nexit " + map[bool]string{true: "1", false: "0"}[tc.cliExit != 0] + "\n"
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(stub), 0o755))
@@ -661,7 +666,8 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = []string{
-				"PATH=" + bin + ":" + os.Getenv("PATH"),
+				"PATH=" + os.Getenv("PATH"),
+				"RUNNER_TEMP=" + runnerTemp,
 				"GITHUB_OUTPUT=" + outPath,
 				"EVENT_ACTION=opened",
 				"ROUTE_AGENT=review",
@@ -681,10 +687,102 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 	}
 }
 
+func runReviewDedupWorkflowStep(t *testing.T, stepName, decision string, exitCode int, withBinary bool) routeStepRun {
+	t.Helper()
+	script := extractReusableDispatchStepScript(t, "route", stepName)
+	dir := t.TempDir()
+	runnerTemp := filepath.Join(dir, "runner-temp")
+	outputPath := filepath.Join(dir, "output")
+	summaryPath := filepath.Join(dir, "summary")
+	require.NoError(t, os.WriteFile(outputPath, nil, 0o644))
+	require.NoError(t, os.WriteFile(summaryPath, nil, 0o644))
+	if withBinary {
+		bin := filepath.Join(runnerTemp, "fullsend-review-dedup", "fullsend")
+		require.NoError(t, os.MkdirAll(filepath.Dir(bin), 0o755))
+		stub := "#!/bin/sh\nprintf '%s\\n' \"$DEDUP_DECISION\"\nexit \"${DEDUP_EXIT:-0}\"\n"
+		require.NoError(t, os.WriteFile(bin, []byte(stub), 0o755))
+	}
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"RUNNER_TEMP=" + runnerTemp,
+		"GITHUB_OUTPUT=" + outputPath,
+		"GITHUB_STEP_SUMMARY=" + summaryPath,
+		"DEDUP_DECISION=" + decision,
+		"DEDUP_EXIT=" + strconv.Itoa(exitCode),
+		"GH_TOKEN=test-token",
+		"REVIEW_TOKEN=test-token",
+		"SOURCE_REPO=owner/repo",
+		"PR_NUMBER=1",
+		"FULLSEND_APP_SET=fullsend-ai",
+		"REVIEW_APP_CLIENT_ID=client",
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s failed:\n%s", stepName, out)
+	contents, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	outputs := map[string]string{}
+	for _, line := range strings.Split(strings.TrimRight(string(contents), "\n"), "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			outputs[key] = value
+		}
+	}
+	return routeStepRun{outputs: outputs, stdout: string(out)}
+}
+
+func TestReviewDedupWorkflowGlue(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "defaults_root: .fullsend/.defaults")
+	assert.Contains(t, string(content), "run: ln -s .fullsend/.defaults .defaults")
+
+	t.Run("check unchanged review diff", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			decision   string
+			exitCode   int
+			withBinary bool
+			want       map[string]string
+			wantLog    string
+		}{
+			{name: "skip", decision: "skip=true\nprior_url=https://example.test/review", withBinary: true, want: map[string]string{"skip": "true", "prior_url": "https://example.test/review"}},
+			{name: "full review", decision: "skip=false", withBinary: true, want: map[string]string{"skip": "false"}},
+			{name: "cli failure", decision: "skip=false", exitCode: 1, withBinary: true, want: map[string]string{"skip": "false"}, wantLog: "Review deduplication CLI failed"},
+			{name: "missing binary", want: map[string]string{"skip": "false"}, wantLog: "Review deduplication CLI unavailable"},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got := runReviewDedupWorkflowStep(t, "Check unchanged review diff", tc.decision, tc.exitCode, tc.withBinary)
+				assert.Equal(t, tc.want, got.outputs)
+				if tc.wantLog != "" {
+					assert.Contains(t, got.stdout, tc.wantLog)
+				}
+			})
+		}
+	})
+
+	t.Run("publish gate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			decision string
+			want     string
+		}{
+			{name: "published", decision: "skipped=true", want: "true"},
+			{name: "not published", decision: "skipped=false", want: "false"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := runReviewDedupWorkflowStep(t, "Publish review skip note", tc.decision, 0, true)
+				assert.Equal(t, tc.want, got.outputs["skipped"])
+			})
+		}
+	})
+}
+
 // TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings runs the route
 // job's yq "Validate agents config" step: an entry without a source is valid
 // when it sets any setting config.AgentEntry.HasSettings counts, including
-// trigger (the review routing opt-in) and subagents.
+// trigger (the review routing opt-in), subagents, and entities bindings.
 func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	requireYQ(t)
 	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
@@ -695,6 +793,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	}{
 		{"trigger only", "agents:\n  - name: review\n    trigger: >-\n      event.transition.kind == \"comment_added\"\n", false},
 		{"subagents only", "agents:\n  - name: review\n    subagents:\n      default: sonnet\n", false},
+		{"entities only", "agents:\n  - name: code\n    entities:\n      source: [jira]\n      target: [native]\n", false},
 		{"model only", "agents:\n  - name: triage\n    model: opus\n", false},
 		{"name only", "agents:\n  - name: review\n", true},
 		{"unquoted boolean trigger", "agents:\n  - name: review\n    trigger: false\n", false},
@@ -704,6 +803,8 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		{"harness block as an alias", "agents:\n  - name: code\n    harness: &blk\n      timeout_minutes: 90\n  - name: fix\n    harness: *blk\n", false},
 		{"empty harness block", "agents:\n  - name: review\n    harness: {}\n", true},
 		{"null harness block", "agents:\n  - name: review\n    harness: ~\n", true},
+		{"empty entities block", "agents:\n  - name: code\n    entities: {}\n", true},
+		{"null entities block", "agents:\n  - name: code\n    entities: ~\n", true},
 		{"name only beside a bad merge key", "x: &s hello\nother:\n  <<: *s\nagents:\n  - name: review\n", true},
 	}
 	run := func(t *testing.T, base, config string) (string, error) {
@@ -726,6 +827,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -741,6 +843,9 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
+		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
+		{"base empty entities block", "agents:\n  - name: lint\n    entities: {}\n", nameOnly, true},
+		{"base null entities block", "agents:\n  - name: lint\n    entities: ~\n", nameOnly, true},
 		{"base source as a string", "agents:\n  - harness/lint.yaml\n", nameOnly, false},
 		{"base source in a map", "agents:\n  - source: https://example.com/harness/Lint.yaml#sha256=abc\n", nameOnly, false},
 		{"base turns the agent off", "agents:\n  - name: lint\n    enabled: false\n", nameOnly, false},
@@ -753,6 +858,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -770,6 +876,92 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		require.NoError(t, err, "%s", out)
 		assert.Contains(t, out, "::warning::yq failed reading agent entries from config.base.yaml")
 	})
+}
+
+// TestValidateAgentsConfigStepTracksHasSettingsFields prevents the Route
+// workflow's yq precheck from drifting when AgentEntry.HasSettings gains a
+// new setting. The workflow must stay lightweight because it runs before the
+// dispatch CLI is installed, so parity is enforced by this repository test.
+func TestValidateAgentsConfigStepTracksHasSettingsFields(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", "internal", "config", "config.go"))
+	require.NoError(t, err)
+	file, err := parser.ParseFile(token.NewFileSet(), "config.go", content, 0)
+	require.NoError(t, err)
+
+	structFields := map[string]string{}
+	var hasSettings *ast.FuncDecl
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.TypeSpec:
+			if n.Name.Name != "AgentEntry" {
+				return true
+			}
+			st, ok := n.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, field := range st.Fields.List {
+				if len(field.Names) == 0 || field.Tag == nil {
+					continue
+				}
+				tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
+				yamlName := strings.Split(tag.Get("yaml"), ",")[0]
+				if yamlName != "" && yamlName != "-" {
+					structFields[field.Names[0].Name] = yamlName
+				}
+			}
+		case *ast.FuncDecl:
+			if n.Name.Name == "HasSettings" {
+				hasSettings = n
+			}
+		}
+		return true
+	})
+	require.NotNil(t, hasSettings)
+	require.Len(t, hasSettings.Recv.List, 1)
+	require.Len(t, hasSettings.Recv.List[0].Names, 1)
+	receiver := hasSettings.Recv.List[0].Names[0].Name
+
+	settings := map[string]bool{}
+	hasHarnessBlocks := false
+	ast.Inspect(hasSettings.Body, func(node ast.Node) bool {
+		selector, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if selector.Sel.Name == "HarnessBlocks" {
+			hasHarnessBlocks = true
+		}
+		base, ok := selector.X.(*ast.Ident)
+		if !ok || base.Name != receiver {
+			return true
+		}
+		if yamlName, ok := structFields[selector.Sel.Name]; ok {
+			settings[yamlName] = true
+		}
+		return true
+	})
+	if hasHarnessBlocks {
+		settings["harness"] = true
+	}
+	require.NotEmpty(t, settings)
+
+	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
+	checks := make(map[string]string, 2)
+	for _, marker := range []string{"BAD_SOURCE=$(yq", "BASE_ENTRIES=$(yq"} {
+		start := strings.Index(script, marker)
+		require.GreaterOrEqual(t, start, 0, "Route precheck must define %s", marker)
+		end := strings.IndexByte(script[start:], '\n')
+		if end < 0 {
+			end = len(script) - start
+		}
+		checks[marker] = script[start : start+end]
+	}
+	for yamlName := range settings {
+		for marker, expression := range checks {
+			assert.Contains(t, expression, "."+yamlName, "%s must account for AgentEntry.HasSettings field %q", marker, yamlName)
+		}
+	}
 }
 
 // TestCELRouteSanitizerCopiesMatch keeps the gha_text copies in the CEL

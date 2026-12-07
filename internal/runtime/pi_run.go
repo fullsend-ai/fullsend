@@ -481,7 +481,7 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	// PATH and run agent code after the guards, and the .env read drops an
 	// assignment to the pinned name (envDataLoad's extra drop names).
 	// The launch below uses the path, which no function or alias can shadow.
-	parts = append(parts, "&& "+piBinaryPin())
+	parts = append(parts, "&& "+piBinaryPin(hooksEnabled))
 	if m.Tools != nil {
 		parts = append(parts, "&& "+piToolSelectionGuard(r.ConfigDir()+"/"+piToolSelectionExtensionFile))
 	}
@@ -867,8 +867,8 @@ func piLoaderEnvUnset() string {
 
 // piBinaryPin is the POSIX sh fragment that records where pi is; see
 // binaryPin for why it holds.
-func piBinaryPin() string {
-	return binaryPin(piBinaryVar, piNodeVar, "pi")
+func piBinaryPin(hooksEnabled bool) string {
+	return binaryPin(piBinaryVar, piNodeVar, "pi", hooksEnabled)
 }
 
 // piPlaceholderPrefix is the namespace of OpenShell gateway placeholders,
