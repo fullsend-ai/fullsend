@@ -1600,6 +1600,49 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed(t *test
 	assert.NotContains(t, string(out), "END RSA")
 }
 
+// TestSanitizeJSONDocument_SplitPEMUnderSensitiveKeyFailsClosed pins that a
+// split private-key block is caught even when one of its markers sits under a
+// sensitive-named key. The leaf walk masks that marker, so the rebuilt-document
+// backstop that runs after the walk saw only the body and the surviving marker
+// and returned the recoverable key material in clear text (review finding on
+// #10082). The pre-walk check on the raw bytes fails the document closed.
+func TestSanitizeJSONDocument_SplitPEMUnderSensitiveKeyFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const body = "MIIEowIBAAKCAQEA"
+	for name, doc := range map[string]string{
+		"begin under sensitive key": `{"password":"` + pemBegin + `","b":"` + body + `","c":"` + pemEnd + `"}`,
+		"end under sensitive key":   `{"a":"` + pemBegin + `","b":"` + body + `","password":"` + pemEnd + `"}`,
+		"both under sensitive keys": `{"password":"` + pemBegin + `","body":"` + body + `","token":"` + pemEnd + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			_, removed := OutputRemoval(out)
+			require.True(t, removed, "the document must fail closed: %s", out)
+			assert.NotContains(t, string(out), body, "key material must not survive")
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_CompletePEMInOneLeafStaysLeafMasked pins that the
+// pre-walk split check does not fire for a block that lives inside a single
+// string: that document is rewritten leaf by leaf instead of failing closed.
+func TestSanitizeJSONDocument_CompletePEMInOneLeafStaysLeafMasked(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"private_key":"` + pemBegin + `\nMIIEowIBAAKCAQEA\n` + pemEnd + `","clean":"keep"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	_, removed := OutputRemoval(out)
+	assert.False(t, removed, "a block inside one leaf must be masked in place: %s", out)
+	assert.NotContains(t, string(out), "MIIEowIBAAKCAQEA")
+	assert.Contains(t, string(out), "keep")
+}
+
 // TestSanitizeJSONDocument_ShortFragmentAfterBodyLineFailsClosed pins that a
 // short final fragment beside a recognized body line does not survive, whether it
 // is masked with the run or the document fails closed. At this commit the join

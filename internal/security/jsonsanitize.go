@@ -177,6 +177,21 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// A BOM is framing rather than content: the token walk cannot parse it, and
 	// every return below puts it back, so it is stripped once here.
 	body := bytes.TrimPrefix(doc, utf8BOM)
+	// A private-key block whose markers sit in different leaves must be caught
+	// before the walk rewrites any of them: a marker stored under a
+	// sensitive-named key is masked by the leaf walk, and the rebuilt-document
+	// backstop that runs after the walk then sees only the body and the other
+	// marker, so the key material would be returned in clear text (review
+	// finding on #10082). The raw bytes are the only form that still carries
+	// both markers, so the check runs on them and fails the document closed.
+	if hasSplitPEMBlock(body) {
+		return restoreBOM(doc, []byte(failClosedInvalidJSON)), []Finding{{
+			Scanner:  "secret_redactor",
+			Name:     "private_key",
+			Severity: "critical",
+			Detail:   "Private key block spans JSON leaves; output removed",
+		}}, nil
+	}
 	trimmed := bytes.TrimSpace(body)
 	rebuilt, findings, err := rewriteJSONTokens(trimmed, p)
 	if err != nil {
@@ -221,6 +236,31 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 // scan does, so a key or value is matched and written back in one spelling:
 // invisible characters stripped and compatibility forms folded.
 var decodedViewNormalizer = NewUnicodeNormalizer()
+
+// splitPEMBlockRe finds a private-key block in raw JSON bytes. It is the same
+// pattern the value scan uses, compiled once here so the pre-walk check and the
+// rebuilder cannot drift.
+var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
+
+// hasSplitPEMBlock reports whether the raw document carries a private-key block
+// that crosses a leaf boundary. A JSON string literal cannot contain a raw quote,
+// so a match that spans one necessarily runs from a marker in one leaf to a
+// marker in another, and the walk cannot mask it leaf by leaf.
+func hasSplitPEMBlock(doc []byte) bool {
+	for _, match := range splitPEMBlockRe.FindAll(doc, -1) {
+		for i := 0; i < len(match); i++ {
+			if match[i] != '"' {
+				continue
+			}
+			// An escaped quote inside a JSON string is always preceded by a
+			// backslash; only an unescaped one is framing.
+			if i == 0 || match[i-1] != '\\' {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // preserveTrailingNewline drops the newline json.Encoder always appends and
 // restores the document's own trailing newlines, so a rewrite never changes the

@@ -64,6 +64,11 @@ func runtimeSecretSnapshot() []string {
 func RuntimeSecrets() []string { return runtimeSecretSnapshot() }
 
 // resetRuntimeSecrets clears the registry; tests only.
+//
+// The registry is process-wide, so a test that registers a value must restore
+// it with t.Cleanup(resetRuntimeSecrets) and must not run in parallel: the
+// package has no t.Parallel today, and the mutations would leak across tests
+// once it does.
 func resetRuntimeSecrets() {
 	runtimeSecretsMu.Lock()
 	defer runtimeSecretsMu.Unlock()
@@ -305,13 +310,15 @@ const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
 // bounded branches come first.
 var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
 	`"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|` +
-	jsonFieldEscapeReadingValue + `|` +
+	jsonFieldEscapeReadingValue + `[ \t]*(?:,|\}|\]|\r?$)|` +
 	`'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|` +
-	`'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|` +
+	`'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'[ \t]*(?:,|\}|\]|\r?$)|` +
 	`'([^']*)'|` +
 	`"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|` +
 	`"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|` +
-	`"([^"\r\n]*\\)"` +
+	`"([^"\r\n]*\\)"|` +
+	`"((?:\\[\s\S]|[^"\\\r\n])*[\r\n](?:\\[\s\S]|[^\\\r\n])*)"[^\r\n]*$|` +
+	`"((?:\\[\s\S]|[^"\\\r\n])*)"[^\r\n]*$` +
 	`)`
 
 // jsonFieldEscapeReadingRe is the json_field pattern restricted to the
@@ -482,6 +489,11 @@ func defaultPrefixPatterns() []secretPattern {
 	return result
 }
 
+// privateKeyPattern matches a complete PEM private-key block, header through
+// footer. It is shared with the raw-JSON split check in jsonsanitize.go so the
+// two cannot drift.
+const privateKeyPattern = `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`
+
 func defaultStructuralPatterns() []secretPattern {
 	patterns := []struct {
 		name    string
@@ -506,8 +518,12 @@ func defaultStructuralPatterns() []secretPattern {
 		// the escape-reading ones because Go's regexp alternation is leftmost-first:
 		// for 'api_key': 'secret\', 'password': '...' and
 		// "api_key": "secret\", "password": "..." the escape-reading branch would
-		// otherwise match first and eat the comma. scan corrects that order for a
-		// double-quoted value whose closing \" continues a valid JSON string rather
+		// otherwise match first and eat the comma. The escape-reading branches
+		// require the same boundary for the same reason: without it, a value whose
+		// closing quote was followed by prose ran on to the next field's opening
+		// quote, and since FindAll does not overlap, that field could never match
+		// again and its value went out in clear text (review finding on #10082).
+		// scan corrects that order for a double-quoted value whose closing \" continues a valid JSON string rather
 		// than ending the field (resolveJSONFieldDoubleQuote). The strict
 		// double-quoted branch stops at a raw newline, so a JSON value ending in \"
 		// cannot run on to the next line's quote and swallow the field there
@@ -522,9 +538,15 @@ func defaultStructuralPatterns() []secretPattern {
 		// the separator between two fields. A value that ends in a literal
 		// backslash and is followed by neither a field nor a line end — a log line
 		// such as "password": "Abc123xyzQ\" (rotated) — is matched by the
-		// last-resort branch, which takes any trailing-backslash value so it can
-		// never fall through unmasked. That branch is last so it can only win when
-		// no bounded or escape-reading branch matches. The single-quoted branch
+		// trailing-backslash branch, which takes any such value so it can never
+		// fall through unmasked. A folded value whose closing quote is followed by
+		// prose that carries a quote of its own matched no branch above; the ninth
+		// branch masks the rest of that physical line, which can hide trailing
+		// prose but is the fail-closed direction. The tenth branch is the
+		// single-line equivalent, and because its capture excludes quotes it stops
+		// at the value's own closing quote and keeps the trailing prose. Both come
+		// after every bounded and escape-reading branch, so they only win when
+		// nothing else matches. The single-quoted branch
 		// keeps a raw newline inside the value matchable, as it was before the
 		// escape handling was added. The minimum length is enforced in scan, not
 		// here. The pattern itself lives in jsonFieldPattern so the key prefix and
@@ -532,7 +554,7 @@ func defaultStructuralPatterns() []secretPattern {
 		{"json_field", jsonFieldPattern},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
-		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},
+		{"private_key", privateKeyPattern},
 		{"db_connection_password", `(?:postgres(?:ql)?|mysql|mongodb|redis)://[^:]+:([^\s"'}\]),;]{4,})@[^@\s/]+`},
 	}
 

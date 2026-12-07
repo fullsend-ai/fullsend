@@ -652,6 +652,75 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
+	t.Run("json_field keeps a later field after a trailing-backslash value and prose", func(t *testing.T) {
+		// With no boundary after the value there is no bounded reading, so the
+		// escape reading used to take the closing \" as an escaped quote and end
+		// on the next key's opening quote. FindAll does not overlap, so that key
+		// could never match again and its value went out in clear text — a
+		// regression against main (review finding on #10082). The escape reading
+		// now needs a value boundary, so these shapes fall through to the
+		// last-resort branch and both fields are masked.
+		const value = "pw12345678zz"
+		for _, input := range []string{
+			`log: "api_key": "abcdefghij\" and "password": "` + value + `"`,
+			`"api_key": "abcdefghij\" (rotated) see "password": "` + value + `"`,
+			`"api_key": "abcdefghij\" "password": "` + value + `"`,
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %s", input)
+			assert.NotContains(t, result.Sanitized, "abcdefghij", "input: %s", input)
+			assert.NotContains(t, result.Sanitized, value,
+				"the later field's secret must be masked: %s", result.Sanitized)
+		}
+	})
+
+	t.Run("json_field keeps a later field after a YAML single-quoted trailing backslash and prose", func(t *testing.T) {
+		// In YAML single-quoted scalars the only escape is a doubled quote, so a
+		// backslash is a literal character. Reading \' as an escaped delimiter
+		// ran the value on to the next field's opening quote and left that
+		// field's value in clear text (review finding on #10082). The
+		// escape-reading single-quoted branch now needs a value boundary.
+		const value = "pw12345678zz"
+		input := `'api_key': 'abcdefghij\' and 'password': '` + value + `'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "abcdefghij")
+		assert.NotContains(t, result.Sanitized, value,
+			"the later field's secret must be masked: %s", result.Sanitized)
+	})
+
+	t.Run("json_field masks a multiline value followed by quoted prose", func(t *testing.T) {
+		// A multiline value whose closing quote is followed by prose that has a
+		// quote of its own matched no branch: the line-end branch needs a
+		// quote-free tail, the boundary branch needs a separator and the
+		// last-resort branch needs a trailing backslash. The value went out in
+		// clear text (review finding on #10082). The multiline last-resort
+		// branch masks the rest of that line, which is the fail-closed direction.
+		for _, input := range []string{
+			"\"password\": \"abcdefghijklm\nmore\" said \"x\"",
+			"\"password\": \"abcdefghij\n\"other\": \"value\"",
+			"\"password\": \"abcdefghij\n\"password2\": \"secondsecret99\"",
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %q", input)
+			assert.NotContains(t, result.Sanitized, "abcdefghij", "input: %q", input)
+			for _, leaked := range []string{"more\"", "value", "secondsecret99"} {
+				assert.NotContains(t, result.Sanitized, leaked, "input: %q", input)
+			}
+		}
+	})
+
+	t.Run("json_field masks a single-line value followed by quoted prose", func(t *testing.T) {
+		// Same gap as the multiline case on one line: no branch accepted a value
+		// whose closing quote is followed by prose carrying a quote. The
+		// single-line last-resort branch masks the value and keeps the prose.
+		result := r.Scan(`"password": "abcdefghij" said "x"`)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "json_field"))
+		assert.NotContains(t, result.Sanitized, "abcdefghij")
+		assert.Contains(t, result.Sanitized, ` said "x"`, "the prose must survive: %s", result.Sanitized)
+	})
+
 	t.Run("json_field redacts a double-quoted value ending in a literal backslash on a CRLF line", func(t *testing.T) {
 		// A CRLF line ends with \r\n, and (?m)$ only matches before \n, so the
 		// bounded branch used to reject the CRLF field and the escape-reading
