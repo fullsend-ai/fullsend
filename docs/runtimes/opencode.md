@@ -219,8 +219,10 @@ At launch, the runner drops every `OPENCODE_*` assignment from agent-writable
 environment files and clears inherited variables with that prefix. It then
 restores its own config directory, isolation settings, and the trusted policy
 captured at bootstrap. There are no exceptions for agent-supplied names.
-The runner sets these controls directly at launch rather than writing them to
-the workspace `.env`, so ordinary launches produce no override warnings.
+The runner sets its isolation controls directly at launch. The harness
+`env.sandbox` entry for `OPENCODE_CONFIG_CONTENT` is also written to the workspace
+`.env`; the launch loader warns that this copy is not taken from `.env` and uses
+the trusted value captured at bootstrap instead.
 Initial trusted `OPENCODE_CONFIG_CONTENT` configuration still follows steps 1
 and 2 above. Experimental modes, including background subagents, are disabled;
 ordinary foreground Tasks still follow the configured permissions.
