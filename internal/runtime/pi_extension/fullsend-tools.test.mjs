@@ -52,7 +52,7 @@ test("a runtime ignoring exact activation fails", () => {
 // on session_start, before any inference request or credential use.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -190,4 +190,12 @@ test("native child selections intersect parent and persona before launch", () =>
  assert.deepEqual(childTools(agent,"allowed",["inspect_record","read"]),["inspect_record"]);
  assert.deepEqual(childTools(agent,"forbidden",["inspect_record","read"]),[]);
  assert.deepEqual(childTools(agent,"Explore",["inspect_record","read"]),["read"]);
+});
+
+// Exercise selection itself: only MCP selectors may bypass exact registry lookup.
+test("MCP classification agrees with the shared Go selector cases", () => {
+  const cases = JSON.parse(readFileSync(new URL("./tool-selector-cases.json", import.meta.url), "utf8"));
+  for (const { name, mcp } of cases) {
+    assert.deepEqual(selectTools(manifest([name]), [native(name)]), mcp ? [] : [name], name);
+  }
 });

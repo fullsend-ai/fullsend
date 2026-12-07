@@ -15,7 +15,11 @@ function within(file, directory) {
 
 // MCP selectors retain their existing asynchronous registration and exposure
 // semantics. Exact native selections must already exist before inference.
-const mcpSelector = (name) => name.startsWith("mcp__") || /^(list|read)_mcp_/.test(name);
+// Keep this boundary aligned with piMCPSelectorPattern/piMCPResourcePattern.
+// Shared fixture cases exercise both implementations.
+const mcpSelector = (name) => /^mcp__[A-Za-z0-9_*-]+$/.test(name) ||
+  (/^(list|read)_mcp_/.test(name) &&
+    ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"].some((tool) => matches(name, tool)));
 const matches = (pattern, name) => {
   const escaped = pattern.split("*").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   return new RegExp(`^${escaped.join(".*")}$`).test(name);

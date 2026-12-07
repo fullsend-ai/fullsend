@@ -182,3 +182,20 @@ func TestPiRuntimeRun_DefaultAgentRequiresManifestDigest(t *testing.T) {
 	assert.Equal(t, -1, exit)
 	require.ErrorContains(t, err, "run Bootstrap in the same process")
 }
+
+// Both consumers use the same cases so widening either MCP boundary is visible.
+func TestPiMCPSelectorClassification(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("pi_extension/tool-selector-cases.json")
+	require.NoError(t, err)
+	var cases []struct {
+		Name string `json:"name"`
+		MCP  bool   `json:"mcp"`
+	}
+	require.NoError(t, json.Unmarshal(data, &cases))
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			assert.Equal(t, tc.MCP, piMCPSelectorPattern.MatchString(tc.Name) || piMCPResourcePattern(tc.Name))
+		})
+	}
+}
