@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
 
@@ -34,7 +36,7 @@ var jiraScopedTestOptions []jira.Option
 func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, error) {
 	switch trackerName {
 	case trackerGitHub:
-		fc, err := newAuthenticatedGitHubClient(token, baseURL)
+		fc, err := newGitHubTrackerForgeClient(token, baseURL)
 		if err != nil {
 			return nil, err
 		}
@@ -54,6 +56,25 @@ func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, 
 	default:
 		return nil, fmt.Errorf("unsupported tracker %q: use %q, %q, or %q", trackerName, trackerGitHub, trackerGitLab, trackerJira)
 	}
+}
+
+// newGitHubTrackerForgeClient builds the GitHub API client for a connection
+// whose instance URL is baseURL. An explicit URL is normalized the way the
+// allowed_targets check does, so both name the same instance. An explicit
+// public-GitHub URL selects https://api.github.com without consulting
+// GITHUB_API_URL, because newGitHubLiveClient maps github.com to "no URL"
+// and would otherwise fall back to that variable. An empty baseURL keeps the
+// GITHUB_API_URL fallback.
+func newGitHubTrackerForgeClient(token, baseURL string) (*gh.LiveClient, error) {
+	baseURL = normalizeInstanceURL(baseURL)
+	fc, err := newAuthenticatedGitHubClient(token, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if baseURL == repos.DefaultGitHubURL {
+		fc = fc.WithBaseURL("https://api.github.com")
+	}
+	return fc, nil
 }
 
 // newConfiguredTrackerClient creates the tracker.Client for the fullsend
@@ -250,7 +271,7 @@ func checkJiraIssueTarget(project, fullsendDir string, testConfigReader config.P
 }
 
 // checkJiraTargetProject refuses a Jira project that is not listed in conn's
-// allowed_targets.projects with an *IssueTargetDeniedError. Jira project keys
+// allowed_targets.projects with an *issueTargetDeniedError. Jira project keys
 // are case-insensitive, so the comparison is too.
 func checkJiraTargetProject(conn config.ResolvedConnection, project string) error {
 	for _, allowed := range conn.AllowedTargets.Projects {
@@ -258,11 +279,8 @@ func checkJiraTargetProject(conn config.ResolvedConnection, project string) erro
 			return nil
 		}
 	}
-	setting := "connections." + conn.Name + ".allowed_targets.projects"
-	if conn.Origin == config.EntryTranslated {
-		setting = "tracker.jira.allowed_targets.projects"
-	}
-	return issueTargetDenied("Jira project %q is not allowed: add the project to %s", project, setting)
+	return issueTargetDenied("Jira project %q is not allowed: add the project to %s",
+		project, allowedTargetsSetting(trackerJira, conn)+".projects")
 }
 
 // resolveGitLabTrackerToken returns a GitLab token from the explicit

@@ -25,15 +25,18 @@ func setIssueSourceEnv(t *testing.T, githubRepo, gitlabProject string) {
 	t.Setenv("GITHUB_REPOSITORY", githubRepo)
 	t.Setenv("GITHUB_SERVER_URL", "")
 	t.Setenv("CI_PROJECT_PATH", gitlabProject)
-	t.Setenv("CI_SERVER_URL", "")
+	t.Setenv("CI_SERVER_URL", "https://gitlab.example.com")
+	t.Setenv("GITHUB_API_URL", "")
+	t.Setenv("FULLSEND_GITLAB_URL", "")
+	t.Setenv("GITLAB_API_URL", "")
 }
 
 // assertIssueTargetDenied checks that err is the stable denial error.
 func assertIssueTargetDenied(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrIssueTargetDenied)
-	var denied *IssueTargetDeniedError
+	assert.ErrorIs(t, err, errIssueTargetDenied)
+	var denied *issueTargetDeniedError
 	require.ErrorAs(t, err, &denied)
 	var ec interface{ ExitCode() int }
 	require.ErrorAs(t, err, &ec)
@@ -44,8 +47,8 @@ func assertIssueTargetDenied(t *testing.T, err error) {
 func assertNotIssueTargetDenied(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
-	assert.NotErrorIs(t, err, ErrIssueTargetDenied)
-	var denied *IssueTargetDeniedError
+	assert.NotErrorIs(t, err, errIssueTargetDenied)
+	var denied *issueTargetDeniedError
 	assert.False(t, errors.As(err, &denied))
 }
 
@@ -438,10 +441,10 @@ func TestRunIssuesCreate_ConnectionSelection(t *testing.T) {
 func TestIssueTargetDeniedError_Unwrap(t *testing.T) {
 	local := issueTargetDenied("denied %s", "x")
 	assert.Equal(t, "denied x", local.Error())
-	assert.ErrorIs(t, local, ErrIssueTargetDenied)
+	assert.ErrorIs(t, local, errIssueTargetDenied)
 
 	refusal := issueCreateRefused(trackerGitLab, "grp/proj", forge.ErrForbidden)
-	assert.ErrorIs(t, refusal, ErrIssueTargetDenied)
+	assert.ErrorIs(t, refusal, errIssueTargetDenied)
 	assert.ErrorIs(t, refusal, forge.ErrForbidden)
 	assert.Contains(t, refusal.Error(), `GitLab refused to create an issue in "grp/proj"`)
 }
@@ -460,6 +463,49 @@ func TestIssueSourceRepository_GitLabInstance(t *testing.T) {
 	assert.Equal(t, "grp/proj", issueSourceRepository(trackerGitLab, config.ResolvedConnection{BaseURL: "https://gitlab.example.com/"}))
 	assert.Empty(t, issueSourceRepository(trackerGitLab, config.ResolvedConnection{BaseURL: "https://gitlab.com"}))
 	assert.Empty(t, issueSourceRepository(trackerJira, config.ResolvedConnection{}))
+}
+
+func TestIssueSourceRepository_EmptyBaseURLEnvFallbacks(t *testing.T) {
+	setIssueSourceEnv(t, "src/repo", "grp/proj")
+	empty := config.ResolvedConnection{}
+
+	t.Run("github", func(t *testing.T) {
+		assert.Equal(t, "src/repo", issueSourceRepository(trackerGitHub, empty), "default instance")
+
+		t.Setenv("GITHUB_API_URL", "https://api.github.com")
+		assert.Equal(t, "src/repo", issueSourceRepository(trackerGitHub, empty))
+
+		t.Setenv("GITHUB_API_URL", "https://ghes.example.com/api/v3")
+		assert.Empty(t, issueSourceRepository(trackerGitHub, empty), "API of another instance than the runner")
+
+		t.Setenv("GITHUB_SERVER_URL", "https://ghes.example.com")
+		assert.Equal(t, "src/repo", issueSourceRepository(trackerGitHub, empty), "API of the runner's instance")
+
+		t.Setenv("GITHUB_API_URL", "")
+		assert.Empty(t, issueSourceRepository(trackerGitHub, empty), "default API is public GitHub, not the runner's instance")
+	})
+
+	t.Run("gitlab", func(t *testing.T) {
+		assert.Equal(t, "grp/proj", issueSourceRepository(trackerGitLab, empty))
+
+		t.Setenv("GITLAB_API_URL", "https://gitlab.example.com/")
+		assert.Equal(t, "grp/proj", issueSourceRepository(trackerGitLab, empty))
+
+		t.Setenv("GITLAB_API_URL", "https://other.example.com")
+		assert.Empty(t, issueSourceRepository(trackerGitLab, empty))
+
+		t.Setenv("GITLAB_API_URL", "")
+		t.Setenv("FULLSEND_GITLAB_URL", "https://other.example.com")
+		assert.Empty(t, issueSourceRepository(trackerGitLab, empty))
+
+		// FULLSEND_GITLAB_URL wins over GITLAB_API_URL, as in newForgeClient.
+		t.Setenv("GITLAB_API_URL", "https://gitlab.example.com")
+		assert.Empty(t, issueSourceRepository(trackerGitLab, empty))
+
+		t.Setenv("FULLSEND_GITLAB_URL", "")
+		t.Setenv("CI_SERVER_URL", "")
+		assert.Empty(t, issueSourceRepository(trackerGitLab, empty), "runner instance unknown")
+	})
 }
 
 func TestCheckForgeIssueTarget_UnsupportedTracker(t *testing.T) {

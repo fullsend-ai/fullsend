@@ -260,9 +260,12 @@ and a value inherited from the base layer all behave the same.
 - **Source repository.** For GitHub and GitLab, the repository the command
   runs for is always allowed without an entry. It is read from
   `GITHUB_REPOSITORY` (GitHub) or `CI_PROJECT_PATH` (GitLab). When the
-  selected connection's `base_url` names a different instance from the
-  runner's (`GITHUB_SERVER_URL`, or `CI_SERVER_URL`), no source repository
-  applies.
+  instance the client talks to is not the runner's (`GITHUB_SERVER_URL`,
+  or `CI_SERVER_URL`), no source repository applies. That instance is the
+  connection's `base_url`, or, when it is omitted, the one named by the
+  `GITHUB_API_URL` or GitLab URL environment fallbacks. An unset
+  `CI_SERVER_URL` on GitLab leaves the runner's instance unknown, so no
+  source repository applies.
 - **No connection.** Without `--fullsend-dir` or a connection for the
   tracker, GitHub and GitLab allow only the source repository.
 

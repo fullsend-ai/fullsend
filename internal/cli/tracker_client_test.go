@@ -44,6 +44,26 @@ func TestNewForgeTrackerClient_GitHub_ExplicitToken(t *testing.T) {
 	assert.NotNil(t, tc)
 }
 
+func TestNewGitHubTrackerForgeClient_BaseURL(t *testing.T) {
+	t.Setenv("GITHUB_API_URL", "https://ghes.example.com/api/v3")
+
+	fc, err := newGitHubTrackerForgeClient("tok", "https://github.com")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.github.com", fc.BaseURL(), "explicit github.com must not follow GITHUB_API_URL")
+
+	fc, err = newGitHubTrackerForgeClient("tok", "https://GitHub.com/")
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.github.com", fc.BaseURL())
+
+	fc, err = newGitHubTrackerForgeClient("tok", "https://other.example.com")
+	require.NoError(t, err)
+	assert.Equal(t, "https://other.example.com/api/v3", fc.BaseURL())
+
+	fc, err = newGitHubTrackerForgeClient("tok", "")
+	require.NoError(t, err)
+	assert.Equal(t, "https://ghes.example.com/api/v3", fc.BaseURL(), "omitted base_url keeps the GITHUB_API_URL fallback")
+}
+
 func TestNewForgeTrackerClient_GitLab_NoToken(t *testing.T) {
 	t.Setenv("GITLAB_TOKEN", "")
 	_, err := newForgeTrackerClient(trackerGitLab, "", "")
