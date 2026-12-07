@@ -964,7 +964,11 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	assert.Equal(t, map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id"}, env,
 		"the complete pair makes the token optional")
 
-	// The script-facing token alias is dropped with its source variable.
+	// The script-facing token alias is dropped with its source variable. Reset
+	// the OAuth client pair so this stomps the source/opt-in rules rather than
+	// the OAuth alternative.
+	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "")
+	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "")
 	env = map[string]string{"JIRA_TOKEN": ""}
 	dropEmptyOptionalRunnerEnv(env, "github", false)
 	assert.NotContains(t, env, "JIRA_TOKEN", "an empty alias mapping is dropped on a non-filing forge run")
@@ -972,6 +976,32 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	env = map[string]string{"JIRA_TOKEN": ""}
 	dropEmptyOptionalRunnerEnv(env, "github", true)
 	assert.Equal(t, map[string]string{"JIRA_TOKEN": ""}, env, "a Jira-filing opt-in keeps the alias entry")
+
+	// The token alias follows the OAuth alternative too: a complete
+	// client-credential pair makes it optional on every run, so an empty
+	// mapping is dropped even under a Jira-filing opt-in.
+	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "client-id")
+	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "client-secret")
+	env = map[string]string{"JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "jira", true)
+	assert.NotContains(t, env, "JIRA_TOKEN", "the complete OAuth pair makes the token alias optional on every run")
+	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "")
+	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "")
+
+	// The script-facing email alias is dropped with its source variable on
+	// every run: FULLSEND_JIRA_EMAIL is optional unconditionally, so
+	// JIRA_USER_EMAIL inherits that and never gates on source or opt-in.
+	env = map[string]string{"JIRA_USER_EMAIL": ""}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.NotContains(t, env, "JIRA_USER_EMAIL", "an empty email alias mapping is dropped on a non-Jira run")
+
+	env = map[string]string{"JIRA_USER_EMAIL": "  "}
+	dropEmptyOptionalRunnerEnv(env, "jira", true)
+	assert.NotContains(t, env, "JIRA_USER_EMAIL", "the email alias stays optional even on a Jira-originated filing run")
+
+	env = map[string]string{"JIRA_USER_EMAIL": "bot@example.com"}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.Equal(t, map[string]string{"JIRA_USER_EMAIL": "bot@example.com"}, env, "a present email alias is kept")
 }
 
 // TestRunAgent_ForgeJiraTokenOptionality drives the runAgent wiring, not

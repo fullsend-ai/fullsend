@@ -3916,11 +3916,16 @@ func isOptionalHarnessEnvKey(key string) bool {
 // before it can post anything, so validation refuses the run instead of
 // letting the pre-script exit with no forge summary (#9860 review).
 func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool {
-	if isOptionalHarnessEnvKey(key) {
-		return true
-	}
+	// Resolve a script-facing alias before the optionality test so both the
+	// token and the email alias inherit the optionality of the host variable
+	// they expand from (JIRA_USER_EMAIL -> FULLSEND_JIRA_EMAIL, which is always
+	// optional, and JIRA_TOKEN -> FULLSEND_JIRA_TOKEN, whose optionality the
+	// source/opt-in rules below refine).
 	if alias, ok := optionalHarnessEnvScriptAliases[key]; ok {
 		key = alias
+	}
+	if isOptionalHarnessEnvKey(key) {
+		return true
 	}
 	if key != jira.TokenEnvVar {
 		return false

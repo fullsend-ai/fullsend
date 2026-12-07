@@ -748,7 +748,8 @@ Host-side scripts receive them only when the harness declares them in
   The email reference does not fail validation when the secret is absent.
   The entry is dropped instead, so the script sees no `FULLSEND_JIRA_EMAIL`.
   `FULLSEND_JIRA_TOKEN` is required on a Jira-originated run. It is optional
-  on a GitHub- or GitLab-originated run whose harness does not opt in to Jira
+  on a run that did not originate from Jira (GitHub, GitLab, Forgejo, or an
+  unknown source) whose harness does not opt in to Jira
   filing, so a repository without the credential still runs the agent instead
   of aborting validation (#9860); the reference resolves empty. A harness
   that sets `FULLSEND_TRACKER: jira` asks to file results in Jira and makes

@@ -244,7 +244,8 @@ the script sees no variable rather than an empty one. `FULLSEND_JIRA_CLIENT_ID` 
 `FULLSEND_JIRA_CLIENT_SECRET` (a service account's OAuth 2.0 credential) are optional the same
 way, and `FULLSEND_JIRA_TOKEN` is optional too while the complete client-credential pair is set.
 A harness can
-therefore declare both credential types. On a GitHub- or GitLab-originated run, `FULLSEND_JIRA_TOKEN`
+therefore declare both credential types. On a run that did not originate from
+Jira (GitHub, GitLab, Forgejo, or an unknown source), `FULLSEND_JIRA_TOKEN`
 is optional even without client credentials unless the harness sets `FULLSEND_TRACKER: jira` under
 `env.runner`, which opts in to filing results in Jira and makes the token required. Without that
 opt-in an absent reference resolves empty and the entry is dropped instead of aborting the run; a
