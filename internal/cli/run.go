@@ -1428,6 +1428,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// forge-originated run that does not opt in to Jira filing,
 	// FULLSEND_JIRA_TOKEN is optional too (#9860).
 	dropEmptyOptionalRunnerEnv(effectiveRunnerEnv, sOpts.trackerSource, jiraFilingRequested)
+	// A harness that opts in to Jira filing must actually carry a credential.
+	// Validation requires the token only when the overlay references it, so an
+	// OAuth-only overlay with FULLSEND_TRACKER=jira and no configured
+	// credential would otherwise start and then exit in the pre-script, losing
+	// the forge summary too. Require one complete credential here, before the
+	// pre-script (#9860 review).
+	if jiraFilingRequested && !jiraCredentialConfigured(effectiveRunnerEnv) {
+		printer.StepFail("Jira filing requested but no Jira credential is configured")
+		return fmt.Errorf("harness sets FULLSEND_TRACKER=jira but provides no Jira credential: set %s, or both %s and %s",
+			jira.TokenEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar)
+	}
 	// NOTE: after this point h.RunnerEnv contains the merged effective set
 	// (runner_env + env.runner), not just the declared runner_env entries.
 	h.RunnerEnv = effectiveRunnerEnv
@@ -3961,6 +3972,28 @@ func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jira
 			delete(runnerEnv, k)
 		}
 	}
+}
+
+// jiraCredentialConfigured reports whether the effective script environment
+// carries a complete Jira credential set: a non-empty FULLSEND_JIRA_TOKEN, or
+// both OAuth 2.0 client-credential keys. runnerEnv is the effective runner env
+// after expansion and dropEmptyOptionalRunnerEnv; the host process environment
+// is the fallback a host-side script inherits, so a credential exported there
+// counts too. It backs the Jira-filing opt-in check: validation only requires
+// the token when the overlay references it, so an OAuth-only overlay with
+// FULLSEND_TRACKER=jira and no configured credential would otherwise pass
+// validation and then exit in the pre-script (#9860 review).
+func jiraCredentialConfigured(runnerEnv map[string]string) bool {
+	value := func(key string) string {
+		if v, ok := runnerEnv[key]; ok {
+			return strings.TrimSpace(v)
+		}
+		return strings.TrimSpace(os.Getenv(key))
+	}
+	if value(jira.TokenEnvVar) != "" {
+		return true
+	}
+	return value(jira.ClientIDEnvVar) != "" && value(jira.ClientSecretEnvVar) != ""
 }
 
 // isInheritedScriptDenyKey reports whether key must be dropped from the

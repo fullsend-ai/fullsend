@@ -758,7 +758,10 @@ Host-side scripts receive them only when the harness declares them in
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. These are
   optional in the same way, and with client credentials set,
   `FULLSEND_JIRA_TOKEN` is optional on every run. One harness can therefore
-  declare both credential types.
+  declare both credential types. A `FULLSEND_TRACKER: jira` opt-in must carry
+  a complete credential set — a non-empty token, or both client-credential
+  keys — so an OAuth-only overlay with neither configured fails before the
+  pre-script instead of starting and then exiting.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,
@@ -806,10 +809,10 @@ file its validated proposals in Jira instead of the forge. The destination is
 a harness configuration, not a dispatch trigger: add a `base:` overlay to the
 retro harness with `FULLSEND_TRACKER: jira`, `RETRO_JIRA_PROJECT`, and the
 Jira credential mapping. Set `FULLSEND_TRACKER: jira` only when the
-repository has the Jira credential: that opt-in makes
-`FULLSEND_JIRA_TOKEN` required, so `fullsend run` refuses a run without it
-before the pre-script starts. A repository without the overlay runs retro
-exactly as before.
+repository has a complete Jira credential: that opt-in makes `fullsend run`
+require a token, or both OAuth client-credential keys, and refuse a run
+without them before the pre-script starts. A repository without the overlay
+runs retro exactly as before.
 
 Dispatch forwards the Jira credential set to the retro role on
 GitHub-originated events, so the overlay's `env.runner` mapping resolves:

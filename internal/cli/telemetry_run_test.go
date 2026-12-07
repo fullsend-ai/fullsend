@@ -990,6 +990,35 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
 		assert.NoFileExists(t, marker, "validation must refuse before the pre-script runs")
 	})
+
+	// An OAuth-only overlay opts in to Jira filing but maps only the client
+	// credentials. With neither the token nor the client credentials set, the
+	// client keys stay optional, so validation alone lets the run through and
+	// the pre-script would exit after start. The opt-in check must refuse the
+	// run before the pre-script instead (#9860 review).
+	oauthOverlay := "env:\n  runner:\n" +
+		"    FULLSEND_TRACKER: jira\n" +
+		"    JIRA_CLIENT_ID: \"${FULLSEND_JIRA_CLIENT_ID}\"\n" +
+		"    JIRA_CLIENT_SECRET: \"${FULLSEND_JIRA_CLIENT_SECRET}\"\n"
+
+	t.Run("OAuth-only opt-in without credentials fails before the pre-script", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, oauthOverlay, "touch "+marker+"\n")
+		err := run(t, dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FULLSEND_TRACKER=jira")
+		assert.Contains(t, err.Error(), "no Jira credential")
+		assert.NoFileExists(t, marker, "the opt-in check must refuse before the pre-script runs")
+	})
+
+	t.Run("OAuth-only opt-in with client credentials reaches the pre-script", func(t *testing.T) {
+		t.Setenv("FULLSEND_JIRA_CLIENT_ID", "client-id")
+		t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "client-secret")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, oauthOverlay, "touch "+marker+"\n")
+		require.NoError(t, run(t, dir, "github"))
+		assert.FileExists(t, marker, "a complete OAuth client-credential set must satisfy the opt-in")
+	})
 }
 
 // TestJiraFilingHelpers pins the helper branches the runAgent wiring relies
@@ -1005,6 +1034,36 @@ func TestJiraFilingHelpers(t *testing.T) {
 	assert.True(t, isJiraRunSource("\tJira\n"))
 	assert.False(t, isJiraRunSource("github"))
 	assert.False(t, isJiraRunSource(""))
+}
+
+// TestJiraCredentialConfigured pins the opt-in credential check: a token or a
+// complete OAuth client-credential pair satisfies it, and a bare client id,
+// bare secret, or nothing does not (#9860 review).
+func TestJiraCredentialConfigured(t *testing.T) {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+
+	assert.False(t, jiraCredentialConfigured(nil), "no credential configured")
+	assert.True(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "token"}))
+	assert.True(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "  token  "}))
+	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "  \n"}),
+		"a whitespace-only token is not a credential")
+	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_CLIENT_ID": "id"}),
+		"a bare client id is not a complete OAuth credential")
+	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_CLIENT_SECRET": "secret"}),
+		"a bare client secret is not a complete OAuth credential")
+	assert.True(t, jiraCredentialConfigured(map[string]string{
+		"FULLSEND_JIRA_CLIENT_ID":     "id",
+		"FULLSEND_JIRA_CLIENT_SECRET": "secret",
+	}))
+
+	// A credential exported in the host process environment also counts, since
+	// the pre-script inherits it.
+	t.Setenv("FULLSEND_JIRA_TOKEN", "process-token")
+	assert.True(t, jiraCredentialConfigured(nil),
+		"a process-environment token is inherited by the pre-script")
 }
 
 func TestAgentSpanStartAttrs(t *testing.T) {
