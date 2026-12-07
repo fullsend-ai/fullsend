@@ -462,14 +462,11 @@ func TestTryLoadFullsendConfig_MissingFile(t *testing.T) {
 }
 
 func TestTryLoadFullsendConfig_UnreadableFile(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("running as root bypasses file permission checks")
-	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("version: 1"), 0o644))
-	require.NoError(t, os.Chmod(path, 0o000))
-	t.Cleanup(func() { os.Chmod(path, 0o644) })
+	// A directory at the config path stats fine but fails to read with
+	// EISDIR for any user, root included, so this needs no chmod and no
+	// root skip.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.Mkdir(path, 0o755))
 
 	printer := ui.New(io.Discard)
 	cfg := tryLoadFullsendConfig(path, printer)
