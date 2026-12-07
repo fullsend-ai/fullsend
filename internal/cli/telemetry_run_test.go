@@ -1002,6 +1002,24 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	env = map[string]string{"JIRA_USER_EMAIL": "bot@example.com"}
 	dropEmptyOptionalRunnerEnv(env, "github", false)
 	assert.Equal(t, map[string]string{"JIRA_USER_EMAIL": "bot@example.com"}, env, "a present email alias is kept")
+
+	// The script-facing OAuth client-credential aliases are dropped with their
+	// source variables on every run: both host variables are unconditionally
+	// optional, so an empty JIRA_CLIENT_ID or JIRA_CLIENT_SECRET mapping is
+	// removed rather than exported empty. This keeps a script's presence guard
+	// from choosing OAuth on a token-only or non-Jira run (#9860 review).
+	env = map[string]string{"JIRA_CLIENT_ID": "", "JIRA_CLIENT_SECRET": "  "}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.Empty(t, env, "empty client-credential aliases are dropped on a non-Jira run")
+
+	env = map[string]string{"JIRA_CLIENT_ID": ""}
+	dropEmptyOptionalRunnerEnv(env, "jira", true)
+	assert.Empty(t, env, "empty client-credential aliases are dropped even on a Jira-filing run")
+
+	env = map[string]string{"JIRA_CLIENT_ID": "client-id", "JIRA_CLIENT_SECRET": "client-secret"}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.Equal(t, map[string]string{"JIRA_CLIENT_ID": "client-id", "JIRA_CLIENT_SECRET": "client-secret"}, env,
+		"a present client-credential pair is kept")
 }
 
 // TestRunAgent_ForgeJiraTokenOptionality drives the runAgent wiring, not

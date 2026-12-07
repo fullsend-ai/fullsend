@@ -3916,11 +3916,13 @@ func isOptionalHarnessEnvKey(key string) bool {
 // before it can post anything, so validation refuses the run instead of
 // letting the pre-script exit with no forge summary (#9860 review).
 func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool {
-	// Resolve a script-facing alias before the optionality test so both the
-	// token and the email alias inherit the optionality of the host variable
-	// they expand from (JIRA_USER_EMAIL -> FULLSEND_JIRA_EMAIL, which is always
-	// optional, and JIRA_TOKEN -> FULLSEND_JIRA_TOKEN, whose optionality the
-	// source/opt-in rules below refine).
+	// Resolve a script-facing alias before the optionality test so every
+	// script name inherits the optionality of the host variable it expands
+	// from (JIRA_USER_EMAIL -> FULLSEND_JIRA_EMAIL and the OAuth pair
+	// JIRA_CLIENT_ID / JIRA_CLIENT_SECRET -> FULLSEND_JIRA_CLIENT_ID /
+	// FULLSEND_JIRA_CLIENT_SECRET, all of which are always optional, and
+	// JIRA_TOKEN -> FULLSEND_JIRA_TOKEN, whose optionality the source/opt-in
+	// rules below refine).
 	if alias, ok := optionalHarnessEnvScriptAliases[key]; ok {
 		key = alias
 	}
@@ -3935,15 +3937,22 @@ func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool 
 
 // optionalHarnessEnvScriptAliases maps the script-facing runner-env keys a
 // harness conventionally maps a Jira credential to onto the host variable
-// they expand from. A script reads JIRA_TOKEN and JIRA_USER_EMAIL (the
+// they expand from. A script reads JIRA_TOKEN, JIRA_USER_EMAIL, and the OAuth
+// 2.0 client-credential pair JIRA_CLIENT_ID / JIRA_CLIENT_SECRET (the
 // jira-ro provider's names and the names the built-in post-scripts use),
-// while the repository secrets arrive as FULLSEND_JIRA_TOKEN and
-// FULLSEND_JIRA_EMAIL, so an alias entry is exactly as optional as its
-// source variable: an empty mapping is dropped for the script rather than
-// passed on as an empty variable (#9860 review).
+// while the repository secrets arrive as FULLSEND_JIRA_TOKEN,
+// FULLSEND_JIRA_EMAIL, FULLSEND_JIRA_CLIENT_ID, and FULLSEND_JIRA_CLIENT_SECRET,
+// so an alias entry is exactly as optional as its source variable: an empty
+// mapping is dropped for the script rather than passed on as an empty
+// variable. Honoring the client aliases here keeps the drop in step with
+// jiraCredentialConfigured, which treats the same two names as a complete
+// credential, so an empty client mapping never reaches a script and trips its
+// presence guard into choosing OAuth (#9860 review).
 var optionalHarnessEnvScriptAliases = map[string]string{
-	"JIRA_TOKEN":      jira.TokenEnvVar,
-	"JIRA_USER_EMAIL": jira.EmailEnvVar,
+	"JIRA_TOKEN":         jira.TokenEnvVar,
+	"JIRA_USER_EMAIL":    jira.EmailEnvVar,
+	"JIRA_CLIENT_ID":     jira.ClientIDEnvVar,
+	"JIRA_CLIENT_SECRET": jira.ClientSecretEnvVar,
 }
 
 // isJiraRunSource reports whether source names the Jira tracker. An unknown
@@ -3990,9 +3999,10 @@ func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) b
 // dropEmptyOptionalRunnerEnv removes isOptionalHarnessEnvKeyForSource entries
 // whose value is empty or whitespace from runnerEnv, so a host-side script
 // gets no variable rather than an empty one. It covers the script-facing
-// aliases too: an empty JIRA_TOKEN or JIRA_USER_EMAIL mapping of an optional
-// host variable is dropped the same way. The shared Jira client trims the
-// credentials the same way before choosing the auth mode.
+// aliases too: an empty JIRA_TOKEN, JIRA_USER_EMAIL, JIRA_CLIENT_ID, or
+// JIRA_CLIENT_SECRET mapping of an optional host variable is dropped the same
+// way. The shared Jira client trims the credentials the same way before
+// choosing the auth mode.
 func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jiraFiling bool) {
 	for k, v := range runnerEnv {
 		if isOptionalHarnessEnvKeyForSource(k, source, jiraFiling) && strings.TrimSpace(v) == "" {
