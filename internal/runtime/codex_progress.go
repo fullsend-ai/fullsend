@@ -659,8 +659,9 @@ func parseCodexStream(r io.Reader, onEvent func(AgentEvent)) (threadID string, e
 // so the runtime adapter (PR D) does not restate the field mapping.
 //
 // Two fields are deliberately not set here because the stream does not carry
-// them: TotalCostUSD (codex reports no cost; it stays 0) and Model (the runner
-// knows the resolved model from the run parameters).
+// them: TotalCostUSD (codex reports no cost; it stays 0, and CostReported
+// false) and Model (the runner knows the resolved model from the run
+// parameters).
 //
 // ToolCalls counts one per ToolUseEvent, and parseCodexStream emits one per
 // *changed path* in a file_change item. That is intended: a single apply_patch

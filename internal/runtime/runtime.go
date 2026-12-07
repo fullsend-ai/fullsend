@@ -43,6 +43,10 @@ type RunMetrics struct {
 	// example "claude_code:last_resort"). Add entries with recordFallback
 	// so the two stay aligned.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
+	// CostReported is true when the runtime reported TotalCostUSD (see
+	// ResultEvent.CostReported). It stays false for an iteration that ended
+	// before its runtime reported a cost, and on codex.
+	CostReported bool `json:"cost_reported"`
 }
 
 // ModelUsage is one model's token and cost contribution to a run. Requests

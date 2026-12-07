@@ -38,14 +38,16 @@ type piCost struct {
 	Total float64 `json:"total"`
 }
 
-// piUsage matches packages/ai/src/types.ts Usage (camelCase).
+// piUsage matches packages/ai/src/types.ts Usage (camelCase). Cost is nil
+// when the message's usage has no cost object, so a missing cost is not read
+// as $0.
 type piUsage struct {
-	Input      int    `json:"input"`
-	Output     int    `json:"output"`
-	CacheRead  int    `json:"cacheRead"`
-	CacheWrite int    `json:"cacheWrite"`
-	Reasoning  *int   `json:"reasoning"`
-	Cost       piCost `json:"cost"`
+	Input      int     `json:"input"`
+	Output     int     `json:"output"`
+	CacheRead  int     `json:"cacheRead"`
+	CacheWrite int     `json:"cacheWrite"`
+	Reasoning  *int    `json:"reasoning"`
+	Cost       *piCost `json:"cost"`
 }
 
 func (u piUsage) reasoningTokens() int {
@@ -359,6 +361,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	var (
 		numTurns        int
 		totalCostUSD    float64
+		costReported    bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -410,7 +413,10 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		}
 		emitInit(msg.Model)
 		numTurns++
-		totalCostUSD += msg.Usage.Cost.Total
+		if msg.Usage.Cost != nil {
+			totalCostUSD += msg.Usage.Cost.Total
+			costReported = true
+		}
 		totalInput += msg.Usage.Input
 		totalOutput += msg.Usage.Output
 		totalReasoning += msg.Usage.reasoningTokens()
@@ -457,6 +463,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		return &ResultEvent{
 			NumTurns:                 numTurns,
 			TotalCostUSD:             totalCostUSD,
+			CostReported:             costReported,
 			IsError:                  isErr,
 			ErrorMessage:             errMsg,
 			Subtype:                  subtype,

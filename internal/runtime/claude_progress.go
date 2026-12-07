@@ -170,13 +170,15 @@ type contentItem struct {
 // segment, and for the top-level loop only, in Claude Code 2.1.306, the image
 // pin (seen in the agents nightly streams); 2.1.334 derives it from
 // modelUsage, a running total. Either way it is kept last-wins, never summed.
+// TotalCostUSD is nil when the result has no total_cost_usd, so a missing
+// cost is not read as $0.
 type resultEvent struct {
-	Type         string  `json:"type"`
-	Subtype      string  `json:"subtype"`
-	IsError      bool    `json:"is_error"`
-	Result       string  `json:"result"`
-	NumTurns     int     `json:"num_turns"`
-	TotalCostUSD float64 `json:"total_cost_usd"`
+	Type         string   `json:"type"`
+	Subtype      string   `json:"subtype"`
+	IsError      bool     `json:"is_error"`
+	Result       string   `json:"result"`
+	NumTurns     int      `json:"num_turns"`
+	TotalCostUSD *float64 `json:"total_cost_usd"`
 	Usage        struct {
 		InputTokens              int `json:"input_tokens"`
 		OutputTokens             int `json:"output_tokens"`
@@ -207,10 +209,10 @@ type claudeModelUsage struct {
 // model; ReasoningTokens is likewise the sum of thinkingTokens across entries.
 // Otherwise the parent-only usage block and the parser's reasoningTokens are
 // used as before. Requests is left zero: the result event has no counterpart for it.
+// The cost counts as reported only when the result carries total_cost_usd.
 func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 	res := ResultEvent{
 		NumTurns:                 re.NumTurns,
-		TotalCostUSD:             re.TotalCostUSD,
 		IsError:                  re.IsError,
 		ErrorMessage:             re.Result,
 		Subtype:                  re.Subtype,
@@ -219,6 +221,9 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 		ReasoningTokens:          reasoningTokens,
 		CacheCreationInputTokens: re.Usage.CacheCreationInputTokens,
 		CacheReadInputTokens:     re.Usage.CacheReadInputTokens,
+	}
+	if re.TotalCostUSD != nil {
+		res.TotalCostUSD, res.CostReported = *re.TotalCostUSD, true
 	}
 	if len(re.ModelUsage) == 0 {
 		return res
@@ -710,6 +715,7 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 		// assigned rather than merged so nothing is counted twice.
 		metrics.NumTurns = e.NumTurns
 		metrics.TotalCostUSD = e.TotalCostUSD
+		metrics.CostReported = e.CostReported
 		metrics.InputTokens = e.InputTokens
 		metrics.OutputTokens = e.OutputTokens
 		metrics.ReasoningTokens = e.ReasoningTokens

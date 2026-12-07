@@ -352,6 +352,38 @@ func TestFinalizeAgentSpan_CancellationKeepsUsageComponents(t *testing.T) {
 	assert.Equal(t, 3, components)
 }
 
+// TestEmitPerModelUsageSpans_CarryCostStatus: each component's cost comes
+// from the same report as the iteration's, so it carries the iteration's
+// fullsend.cost_status (#10006).
+func TestEmitPerModelUsageSpans_CarryCostStatus(t *testing.T) {
+	pinSpanLimitEnv(t)
+	for _, reported := range []bool{true, false} {
+		rec := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+		_, parent := tp.Tracer("test").Start(context.Background(), "agent")
+
+		m := mixedVertexXAIGoogleMetrics()
+		m.CostReported = reported
+		emitPerModelUsageSpans(parent, "anthropic-vertex", "pi", m, nil)
+		parent.End()
+
+		want := costStatusNotReported
+		if reported {
+			want = costStatusReported
+		}
+		var components int
+		for _, sp := range rec.Ended() {
+			if sp.Name() == "agent" {
+				continue
+			}
+			components++
+			assert.Equal(t, want, spanAttrMap(sp)[attrCostStatus].AsString(), sp.Name())
+		}
+		assert.Equal(t, 3, components)
+	}
+}
+
 func TestUsageSpanName_BoundsModel(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "usage claude-sonnet-5", usageSpanName("claude-sonnet-5"))

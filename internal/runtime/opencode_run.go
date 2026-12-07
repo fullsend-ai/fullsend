@@ -488,6 +488,7 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 			lastResult = &e
 			metrics.NumTurns = e.NumTurns
 			metrics.TotalCostUSD = e.TotalCostUSD
+			metrics.CostReported = e.CostReported
 			metrics.InputTokens = e.InputTokens
 			metrics.OutputTokens = e.OutputTokens
 			metrics.ReasoningTokens = e.ReasoningTokens

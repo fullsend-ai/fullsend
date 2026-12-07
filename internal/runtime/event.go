@@ -128,6 +128,10 @@ type ResultEvent struct {
 	// Only the claude parser fills it (from the result's modelUsage); it is
 	// nil otherwise.
 	PerModelUsage map[string]ModelUsage
+	// CostReported is true when the runtime reported TotalCostUSD, so a 0
+	// there is a real cost rather than a missing one (#10006). Codex never
+	// reports a cost.
+	CostReported bool
 }
 
 func (ResultEvent) agentEvent() {}

@@ -63,10 +63,11 @@ type ocReasoningEvent struct {
 	Part ocReasoningPart `json:"part"`
 }
 
-// step_finish event payload.
+// step_finish event payload. Cost is nil when the step has no cost field, so
+// a missing cost is not read as $0.
 type ocStepFinishPart struct {
 	Reason string       `json:"reason"`
-	Cost   float64      `json:"cost"`
+	Cost   *float64     `json:"cost"`
 	Tokens ocStepTokens `json:"tokens"`
 }
 
@@ -115,6 +116,7 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 		// Accumulated state for ResultEvent synthesis.
 		numTurns        int
 		totalCostUSD    float64
+		costReported    bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -195,7 +197,10 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 			}
 			numTurns++
 			lastReason = evt.Part.Reason
-			totalCostUSD += evt.Part.Cost
+			if evt.Part.Cost != nil {
+				totalCostUSD += *evt.Part.Cost
+				costReported = true
+			}
 			totalInput += evt.Part.Tokens.Input
 			totalOutput += evt.Part.Tokens.Output
 			totalReasoning += evt.Part.Tokens.Reasoning
@@ -242,6 +247,7 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 	onEvent(ResultEvent{
 		NumTurns:                 numTurns,
 		TotalCostUSD:             totalCostUSD,
+		CostReported:             costReported,
 		IsError:                  isError,
 		ErrorMessage:             lastErrorMsg,
 		Subtype:                  lastReason,

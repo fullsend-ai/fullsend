@@ -270,6 +270,42 @@ func TestParseOpenCodeStream_SessionID(t *testing.T) {
 	assert.Len(t, events, 3) // TextEvent + TokensEvent + ResultEvent
 }
 
+// TestParseOpenCodeStream_CostReported: OpenCode reports a cost when a
+// step_finish carries one, even 0, and none when no step does (#10006).
+func TestParseOpenCodeStream_CostReported(t *testing.T) {
+	t.Parallel()
+
+	step := func(cost string) string {
+		return `{"type":"step_finish","timestamp":2,"sessionID":"ses_c","part":{"reason":"stop",` + cost +
+			`"tokens":{"input":10,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}` + "\n"
+	}
+	for _, tc := range []struct {
+		name     string
+		input    string
+		cost     float64
+		reported bool
+	}{
+		{"a cost", step(`"cost":0.25,`), 0.25, true},
+		{"a cost of 0", step(`"cost":0,`), 0, true},
+		{"no cost field", step(``), 0, false},
+		{"no step", `{"type":"text","timestamp":1,"sessionID":"ses_c","part":{"text":"hi"}}` + "\n", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var results []ResultEvent
+			_, _, err := parseOpenCodeStream(strings.NewReader(tc.input), func(evt AgentEvent) {
+				if r, ok := evt.(ResultEvent); ok {
+					results = append(results, r)
+				}
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, tc.cost, results[0].TotalCostUSD)
+			assert.Equal(t, tc.reported, results[0].CostReported)
+		})
+	}
+}
+
 func TestParseOpenCodeStream_ReadError(t *testing.T) {
 	t.Parallel()
 

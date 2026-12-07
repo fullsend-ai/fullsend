@@ -2112,6 +2112,37 @@ func TestProgressParserMultiResultSumsTurns(t *testing.T) {
 // segment and 2.1.334 as a running total. Either way the last result's usage
 // is kept and never summed, so neither version is double-counted. The turns
 // and output tokens are those of a live 2.1.306 run with three segments.
+// TestProgressParserCostReported: a result that carries total_cost_usd
+// reports the cost, even a cost of 0. A result without it, and a stream that
+// stops before its result (a cancelled run), report none (#10006).
+func TestProgressParserCostReported(t *testing.T) {
+	const usage = `"usage":{"input_tokens":1,"output_tokens":1}`
+	for _, tc := range []struct {
+		name     string
+		line     string
+		cost     float64
+		reported bool
+	}{
+		{"a cost", `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.42,` + usage + `}`, 0.42, true},
+		{"a cost of 0", `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0,` + usage + `}`, 0, true},
+		{"no cost field", `{"type":"result","subtype":"success","num_turns":1,` + usage + `}`, 0, false},
+		{"a null cost", `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":null,` + usage + `}`, 0, false},
+		{"no result", `{"type":"system","subtype":"init","model":"claude-opus-4-6"}`, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			metrics := &RunMetrics{}
+			if err := progressParser(strings.NewReader(tc.line), ui.New(&buf), metrics); err != nil {
+				t.Fatalf("progressParser returned error: %v", err)
+			}
+			if metrics.TotalCostUSD != tc.cost || metrics.CostReported != tc.reported {
+				t.Errorf("cost = %v, reported = %v; want %v, %v",
+					metrics.TotalCostUSD, metrics.CostReported, tc.cost, tc.reported)
+			}
+		})
+	}
+}
+
 func TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage(t *testing.T) {
 	stream := strings.Join([]string{
 		`{"type":"result","subtype":"success","num_turns":19,"total_cost_usd":0.61,"usage":{"input_tokens":40,"output_tokens":16717}}`,

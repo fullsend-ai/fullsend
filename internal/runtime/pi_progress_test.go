@@ -287,6 +287,43 @@ func TestParsePiStream_SessionID(t *testing.T) {
 	assert.Len(t, events, 4) // InitEvent + TextEvent + TokensEvent + ResultEvent
 }
 
+// TestParsePiStream_CostReported: pi reports a cost when an assistant
+// message's usage carries a cost object, even a total of 0, and none when no
+// message does (#10006).
+func TestParsePiStream_CostReported(t *testing.T) {
+	t.Parallel()
+
+	end := func(usage string) string {
+		return `{"type":"message_end","message":{"role":"assistant","model":"m","usage":` + usage + `,"stopReason":"stop"}}` + "\n" +
+			`{"type":"agent_end","messages":[],"willRetry":false}` + "\n"
+	}
+	for _, tc := range []struct {
+		name     string
+		input    string
+		cost     float64
+		reported bool
+	}{
+		{"a cost", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.25}}`), 0.25, true},
+		{"a cost of 0", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`), 0, true},
+		{"no cost object", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0}`), 0, false},
+		{"no assistant message", `{"type":"agent_end","messages":[],"willRetry":false}` + "\n", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var results []ResultEvent
+			_, err := parsePiStream(strings.NewReader(tc.input), func(evt AgentEvent) {
+				if r, ok := evt.(ResultEvent); ok {
+					results = append(results, r)
+				}
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, tc.cost, results[0].TotalCostUSD)
+			assert.Equal(t, tc.reported, results[0].CostReported)
+		})
+	}
+}
+
 func TestParsePiStream_ReadError(t *testing.T) {
 	t.Parallel()
 

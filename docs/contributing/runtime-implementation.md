@@ -1380,8 +1380,9 @@ flowchart TB
   exit, exactly as for pi. Distinct guard exits: **97** (a runner-owned file is
   missing or no longer matches its embedded copy) and **98** (`config.toml` no longer pins the
   provider endpoint or its auth command, or trusts the project).
-- **Cost is never reported** — the stream carries no cost field, so `total_cost_usd` stays 0. The
-  model id in `metrics.json` comes from the run parameters, not the wire.
+- **Cost is never reported** — the stream carries no cost field, so `total_cost_usd` stays 0 and
+  `cost_status` is `not_reported`. The model id in `metrics.json` comes from the run parameters,
+  not the wire.
 
 ### Credential path
 

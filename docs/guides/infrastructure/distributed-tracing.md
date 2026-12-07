@@ -407,7 +407,8 @@ tokens, request count, and cost. See
 | `fullsend.usage.input_includes_cache` | `agent`, mixed-model `usage <model>` | Emitted with `gen_ai.usage.input_tokens`, always `true`. Marks that count as including the two cache counters. Spans written before that change carry the count without it (see [Persisted token fields](#persisted-token-fields)) |
 | `fullsend.work_item_id` | `run` | Work item identity (e.g. `owner/repo#123`); primary cross-run correlation key |
 | `fullsend.agent` | `run` | Agent name |
-| `fullsend.cost_usd` | `run` (aggregated), `agent`, mixed-model `usage <model>` | Cost in USD, rounded to cents (see [Cost data contract](#cost-data-contract)). On mixed-model iterations the `agent` value is the iteration rollup and each `usage <model>` value is that component's share; do not sum both. Codex reports no cost, so on a Codex run the value is always `0`. Read it as not reported, not as free (see [Per-model usage components](#per-model-usage-components)). |
+| `fullsend.cost_usd` | `run` (aggregated), `agent`, mixed-model `usage <model>` | Cost in USD, rounded to cents (see [Cost data contract](#cost-data-contract)). On mixed-model iterations the `agent` value is the iteration rollup and each `usage <model>` value is that component's share; do not sum both. When `fullsend.cost_status` is `not_reported`, as it always is on Codex, the value is `0` because no cost was reported, not because the run was free (see [Per-model usage components](#per-model-usage-components)). |
+| `fullsend.cost_status` | `run`, `agent`, mixed-model `usage <model>` | Whether the runtime reported the cost in `fullsend.cost_usd`: `reported`, or `not_reported` when it reported none (Codex, or a Claude iteration stopped before its result). On `run`, `partial` means only some iterations reported, and `fullsend.cost_usd` sums those. Absent on a `run` span with no iteration. See [Cost data contract](#cost-data-contract) |
 | `fullsend.usage.rollup` | `agent` | Present (`true`) on mixed-model iterations: this span is the parent/root rollup, not a billable component. Absent on single-model runs. |
 | `fullsend.usage.component` | `usage <model>` | Present (`true`) on each per-model usage child. Query this flag (not span name) to sum billable tokens/cost without the parent rollup. |
 | `fullsend.usage.model_spec` | `usage <model>` | The `per_model_usage` key that produced this child (`anthropic-vertex/claude-sonnet-5`, `xai-vertex/xai/grok-4.6`, `unknown`). |
@@ -539,7 +540,8 @@ keys carry their serving endpoint as a `provider/id` prefix. Claude and Codex
 keys are model ids and inherit the iteration's serving endpoint, including
 `gateway` when that route is selected. Claude reports no per-model request
 count (`fullsend.usage.requests` is `0`). Codex reports no dollar cost, so
-`fullsend.cost_usd` is `0` there, which means not reported (see below).
+`fullsend.cost_usd` is `0` there and `fullsend.cost_status` is `not_reported`
+(see below).
 
 **How to query without double-counting.** The parent `agent` span is a rollup:
 it keeps the parent identity and the iteration's `fullsend.cost_usd`, and is
@@ -564,16 +566,15 @@ that reads single-model `agent` spans and mixed-model components together.
 **Gaps to show as unknown.** A dashboard that reads the components should
 show three cases as unknown, not as zero or as complete.
 
-- **Cost that was not reported.** No attribute marks a cost as unreported.
-  Codex reports no dollar cost, so on a Codex run `fullsend.cost_usd` is `0`
-  on the `run` span, every `agent` span and every component. Show it as not
-  reported rather than as free, and estimate it from the tokens if you need
-  a figure. `agent` spans and components carry `fullsend.runtime`. The root
-  `run` span does not, so take the runtime from its `agent` spans or from
-  `runtime` in `metrics.json`.
+- **Cost that was not reported.** `fullsend.cost_status` is `not_reported`
+  on a span whose runtime reported no cost, and `partial` on a `run` span
+  where only some iterations did. On a Codex run `fullsend.cost_usd` is `0`
+  on the `run` span, every `agent` span and every component, and each is
+  marked `not_reported`; so is a Claude iteration interrupted before its
+  result. Show such a cost as not reported rather than as free, and
+  estimate it from the tokens if you need a figure.
   [Computing dollar cost from token telemetry](#computing-dollar-cost-from-token-telemetry)
-  covers this case and a Claude iteration interrupted before its result,
-  which has no reported cost either.
+  covers both cases.
 - **Components left out by the cap.** When the `agent` span carries
   `fullsend.usage.dropped`, that many specs have no component, so the
   components cover only part of the iteration. `per_model_usage` in
@@ -625,6 +626,15 @@ Each runtime extracts cost differently from its agent process:
 | `codex` | Codex event stream | No cost field; records `0` |
 | `opencode` | OpenCode step stream | Sums `step_finish.part.cost` across all step-finish events in the iteration |
 
+Whether the runtime reported a cost is recorded apart from its value, as
+`fullsend.cost_status` on spans and `cost_status` in `metrics.json`. An
+iteration's cost is `reported` when Claude's result event carries
+`total_cost_usd`, when a pi assistant message's usage carries a `cost`
+object, or when an OpenCode `step_finish` carries `cost`, even if the value
+is `0`. Otherwise it is `not_reported`: always on Codex, and on Claude when
+the iteration stops before its result event. `reported` means the runtime
+sent a cost value; fullsend does not check how the runtime priced it.
+
 The runtime-reported value includes whatever the provider prices — input
 tokens, output tokens, cache-creation tokens, cache-read tokens, and
 reasoning tokens. Fullsend has no visibility into the provider's pricing
@@ -644,7 +654,10 @@ run_total_cost_usd = sum(iteration.total_cost_usd for each completed iteration)
 ```
 
 This sum is the single aggregate cost for the run, used by every
-downstream surface.
+downstream surface. Its status, `cost_status` in `metrics.json` and
+`fullsend.cost_status` on the root `run` span, is `reported` when every
+iteration reported its cost, `not_reported` when none did, and `partial`
+otherwise. A `partial` sum covers only the iterations that reported.
 
 ### Rounding and precision by surface
 
@@ -670,9 +683,11 @@ differently than the sum of parts.
 
 ### No pricing-table fallback
 
-If a runtime does not report cost (returns zero or the field is absent),
-fullsend records zero. There is no fallback cost calculation from token
-counts. A missing runtime cost propagates as `$0.00` on all surfaces. See
+If a runtime does not report cost, fullsend records zero and marks it
+`not_reported` (see [Runtime cost extraction](#runtime-cost-extraction)).
+There is no fallback cost calculation from token counts. A missing runtime
+cost propagates as `$0.00` on all surfaces; the cost status is what tells it
+apart from a real `$0.00`. See
 [Computing dollar cost from token telemetry](#computing-dollar-cost-from-token-telemetry)
 for how to apply list-price rates to the persisted token fields.
 
@@ -703,6 +718,8 @@ cost stays `0`. A Claude iteration interrupted before its terminal result
 has no reported cost; pi and OpenCode can retain cost accumulated before
 interruption. A cancelled run can still have a non-zero aggregate from
 previous iterations. Zero reported cost does not mean zero usage.
+`fullsend.cost_status` on each `agent` span, and `cost_status` in
+`metrics.json`, say which iterations reported a cost.
 
 These are distinct gaps: Codex has no reported dollar cost even after a
 successful run; Claude can lose the cost of an interrupted iteration. The
