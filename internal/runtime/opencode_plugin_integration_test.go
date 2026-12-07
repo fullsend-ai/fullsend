@@ -53,7 +53,7 @@ func TestOpenCodeNativeHooks(t *testing.T) {
 	for _, scenario := range []string{"pre-block", "rewrite", "post-block", "nested", "ls-only",
 		"bash-patterns", "native-bash-patterns", "trusted-bash-patterns", "native-trusted-bash-patterns",
 		"error-rewrite", "error-canary", "error-scanner-failure", "nested-error", "repo-config-isolation",
-		"bash-failed-verification", "trusted-file-patterns", "nested-trusted-bash", "relative-paths", "stdin-prompt", "shell-env"} {
+		"bash-failed-verification", "trusted-file-patterns", "nested-trusted-bash", "relative-paths", "stdin-prompt", "shell-env", "apply-patch"} {
 		t.Run(scenario, func(t *testing.T) {
 			runOpenCodeHookProbe(t, binary, gotVersion, scenario, openCodeHookProbeDeadline(scenario))
 		})
@@ -93,6 +93,13 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	configIsolation := scenario == "repo-config-isolation"
 	shellEnv := scenario == "shell-env"
 	stdinPrompt := scenario == "stdin-prompt"
+	patchProbe := scenario == "apply-patch"
+	modelID := "model"
+	if patchProbe {
+		// The pinned runtime replaces Write/Edit with apply_patch for GPT models.
+		modelID = "gpt-5-probe"
+	}
+	model := "probe/" + modelID
 	failedVerification := scenario == "bash-failed-verification"
 	filePatterns := scenario == "trusted-file-patterns"
 	nestedPolicy := scenario == "nested-trusted-bash"
@@ -131,7 +138,13 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	hooks := security.SandboxHookConfigFromHarness(&harness.Harness{Security: &harness.SecurityConfig{
 		SandboxHooks: &harness.SandboxHooks{Tirith: &harness.TirithConfig{Enabled: &disabled}},
 	}})
-	def := &piAgentDef{Model: "probe/model", BashAllowlist: []string{"printf", "cat", "curl", "touch"}}
+	def := &piAgentDef{Model: model, BashAllowlist: []string{"printf", "cat", "curl", "touch"}}
+	outsidePatchPath := filepath.Join(dir, "outside.txt")
+	if patchProbe {
+		def.Tools = []string{"Bash", "Write", "Edit"}
+		require.NoError(t, os.WriteFile(filepath.Join(work, ".env"), []byte("FULLSEND_PROBE=original\n"), 0o600))
+		require.NoError(t, os.WriteFile(outsidePatchPath, []byte("original\n"), 0o600))
+	}
 	if shellEnv {
 		def.BashAllowlist = append(def.BashAllowlist, "fullsend_probe_function")
 	}
@@ -272,6 +285,18 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 			{name: "read", args: map[string]any{"filePath": "link/../../private.txt", "description": "relative-read"}},
 		}
 	}
+	if patchProbe {
+		patch := func(text string) openCodeProbeCall {
+			return openCodeProbeCall{name: "apply_patch", args: map[string]any{"patchText": text}}
+		}
+		steps["root"] = []openCodeProbeCall{
+			stepsForAllowedProbe(),
+			patch("*** Begin Patch\n*** Add File: allowed.txt\n+created\n*** End Patch"),
+			patch("*** Begin Patch\n*** Update File: allowed.txt\n@@\n-created\n+updated\n*** End Patch"),
+			patch("*** Begin Patch\n*** Update File: .env\n@@\n-FULLSEND_PROBE=original\n+FULLSEND_PROBE=overwritten\n*** End Patch"),
+			patch("*** Begin Patch\n*** Update File: " + outsidePatchPath + "\n@@\n-original\n+overwritten\n*** End Patch"),
+		}
+	}
 	if errorProbe {
 		call := openCodeProbeCall{name: "probe_error", args: map[string]any{}}
 		steps["root"] = []openCodeProbeCall{call}
@@ -362,6 +387,20 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
+		if patchProbe && len(request.Tools) > 0 {
+			var names []string
+			for _, raw := range request.Tools {
+				var tool struct {
+					Name string `json:"name"`
+				}
+				if assert.NoError(t, json.Unmarshal(raw, &tool)) {
+					names = append(names, tool.Name)
+				}
+			}
+			assert.Contains(t, names, "apply_patch", "the real runtime must offer its native patch tool")
+			assert.NotContains(t, names, "write")
+			assert.NotContains(t, names, "edit")
+		}
 		kind := "root"
 		for _, message := range request.Messages {
 			if message.Role != "user" {
@@ -390,19 +429,19 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	}))
 	defer server.Close()
 
-	child := map[string]any{"mode": "subagent", "model": "probe/model", "description": "Native hook probe child"}
+	child := map[string]any{"mode": "subagent", "model": model, "description": "Native hook probe child"}
 	if nestedPolicy {
 		// A native agent-level allow can override the global trusted policy.
 		// The adapter must still preserve the parent's ceiling in this child.
 		child["permission"] = map[string]string{"bash": "allow"}
 	}
 	config := map[string]any{
-		"autoupdate": false, "share": "disabled", "small_model": "probe/model",
+		"autoupdate": false, "share": "disabled", "small_model": model,
 		"enabled_providers": []string{"probe"},
 		"provider": map[string]any{"probe": map[string]any{
 			"npm":     "@ai-sdk/anthropic",
 			"options": map[string]any{"baseURL": server.URL + "/v1", "apiKey": "probe-only-not-a-credential"},
-			"models": map[string]any{"model": map[string]any{
+			"models": map[string]any{modelID: map[string]any{
 				"name": "Native hook probe", "limit": map[string]int{"context": 32000, "output": 4096},
 			}},
 		}},
@@ -416,7 +455,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	eventsPath := filepath.Join(dir, "events.jsonl")
 	ctx, cancel := context.WithTimeout(t.Context(), deadline)
 	defer cancel()
-	args := []string{"--print-logs", "--log-level", "DEBUG", "run", "--format", "json", "--model", "probe/model", "--agent", "probe-parent"}
+	args := []string{"--print-logs", "--log-level", "DEBUG", "run", "--format", "json", "--model", model, "--agent", "probe-parent"}
 	if strings.HasPrefix(version, "2.") {
 		// V2 otherwise starts a persistent background service.
 		args = append(args, "--standalone")
@@ -535,6 +574,35 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		activation, err := os.ReadFile(policy.Activation.Path)
 		require.NoError(t, err, "production hook plugin was not activated; output: %s", output)
 		assert.Equal(t, policy.Activation.Token, string(activation))
+	}
+	if patchProbe {
+		for _, call := range steps["root"][1:3] {
+			result := openCodeProbeResultFor(t, captured, call.args["patchText"].(string))
+			assert.False(t, result.IsError, "native Add/Update must survive the adapter's result-shape check: %s", result.Content)
+			assert.Contains(t, string(result.Content), "allowed.txt")
+		}
+		for _, call := range steps["root"][3:] {
+			result := openCodeProbeResultFor(t, captured, call.args["patchText"].(string))
+			assert.True(t, result.IsError)
+			assert.Contains(t, string(result.Content), "[fullsend-hooks]", "the adapter must reject the patch before native permissions")
+		}
+		for path, want := range map[string]string{
+			filepath.Join(work, "allowed.txt"): "updated\n",
+			filepath.Join(work, ".env"):        "FULLSEND_PROBE=original\n",
+			outsidePatchPath:                   "original\n",
+		} {
+			contents, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, want, string(contents), path)
+		}
+		afterCount := 0
+		for _, event := range events {
+			if event.Tool == "apply_patch" && event.Phase == "after" {
+				afterCount++
+			}
+		}
+		assert.Equal(t, 2, afterCount, "only allowed Add/Update patches may reach the native after hook")
+		return
 	}
 	if errorProbe {
 		var phases []string
@@ -735,7 +803,7 @@ type openCodeProbeResult struct {
 }
 
 // Inspect actual tool results, not matching text in the model's tool inputs.
-// Bash calls are selected by description; native reads by their exact file path.
+// Select Bash calls by description, reads by file path, and patches by patchText.
 func openCodeProbeResultFor(t *testing.T, captured []byte, description string) openCodeProbeResult {
 	t.Helper()
 	var callID string
@@ -751,6 +819,7 @@ func openCodeProbeResultFor(t *testing.T, captured []byte, description string) o
 					Input     struct {
 						Description string `json:"description"`
 						FilePath    string `json:"filePath"`
+						PatchText   string `json:"patchText"`
 					} `json:"input"`
 					openCodeProbeResult
 				} `json:"content"`
@@ -759,7 +828,9 @@ func openCodeProbeResultFor(t *testing.T, captured []byte, description string) o
 		require.NoError(t, json.Unmarshal(body, &request))
 		for _, message := range request.Messages {
 			for _, part := range message.Content {
-				if part.Type == "tool_use" && (part.Input.Description == description || (part.Name == "read" && part.Input.FilePath == description)) {
+				if part.Type == "tool_use" && (part.Input.Description == description ||
+					(part.Name == "read" && part.Input.FilePath == description) ||
+					(part.Name == "apply_patch" && part.Input.PatchText == description)) {
 					callID = part.ID
 				}
 				if part.Type == "tool_result" {
