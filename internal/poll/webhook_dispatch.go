@@ -189,6 +189,7 @@ func (p *Poller) dispatchWebhookEvents(ctx context.Context, slash bool, events [
 	pendingAdd := make(map[string]PendingLabel)
 	pendingClear := make(map[string]bool)
 	var errs []error
+	refused := 0
 
 	for _, we := range events {
 		event := we.Event
@@ -201,6 +202,20 @@ func (p *Poller) dispatchWebhookEvents(ctx context.Context, slash bool, events [
 			// dispatch keys and clears the occurrence.
 			errs = append(errs, we.Deferred)
 			pendingAdd[eventKey] = pendingLabelFor(event)
+			continue
+		}
+
+		// A slash command is decided once, as in Run: a command already
+		// refused is not dispatched even if it would route now, and a
+		// permanent refusal is recorded so the slash poll does not route
+		// it again later.
+		if slashRefused(previouslyDispatched, event) {
+			log.Printf("  skipping %s (slash command already refused per %s)", eventKey, branch)
+			continue
+		}
+		if len(we.Stages) == 0 && p.router != nil && isPermanentSlashRefusal(event, &we.Normalized) {
+			newDispatchedKeys[refusedKey(event)] = event.UpdatedAt.Unix()
+			refused++
 			continue
 		}
 
@@ -303,7 +318,7 @@ func (p *Poller) dispatchWebhookEvents(ctx context.Context, slash bool, events [
 		}
 	}
 
-	log.Printf("webhook dispatch on %s: %d events, %d dispatched", branch, len(events), len(newDispatchedKeys))
+	log.Printf("webhook dispatch on %s: %d events, %d dispatched", branch, len(events), len(newDispatchedKeys)-refused)
 	return errors.Join(errs...)
 }
 
