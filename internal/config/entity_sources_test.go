@@ -39,6 +39,7 @@ entity_sources:
     connection: jira1
     projects: [PROJ1, PROJ2]
     query: ''
+    discovery: false
 agents:
   - name: code
     entities:
@@ -77,24 +78,26 @@ func TestResolveEntityConfig_ContractExample(t *testing.T) {
 	assert.Equal(t, "jira_work", triage["target"].Sources[1].Name)
 
 	// The jira-poll event driver selects every Jira source with discovery
-	// enabled, bound or not. jira_related omits discovery (default true)
-	// and has another query, so the one-query driver refuses the scope.
-	_, err = ec.JiraDiscoveryScope()
-	require.ErrorIs(t, err, ErrEntityUnsupported)
-	assert.Contains(t, err.Error(), "set discovery: false on the sources it must not poll")
-
-	// With discovery: false on the lookup-only source, only jira_work is
-	// polled.
-	lookupOnly := strings.Replace(contractExample, "    projects: [PROJ1, PROJ2]\n    query: ''", "    projects: [PROJ1, PROJ2]\n    query: ''\n    discovery: false", 1)
-	require.NotEqual(t, contractExample, lookupOnly)
-	ec, err = ResolveEntityConfig(parseEntityConfig(t, lookupOnly), githubOrigin)
-	require.NoError(t, err)
+	// enabled, bound or not. The lookup-only jira_related source sets
+	// discovery: false, so only jira_work is polled.
 	scope, err := ec.JiraDiscoveryScope()
 	require.NoError(t, err)
 	assert.True(t, scope.Enabled)
 	assert.Equal(t, []string{"jira_work"}, scope.Sources)
 	assert.Equal(t, []string{"PROJ1"}, scope.Projects)
+	assert.Equal(t, "statusCategory != Done", scope.Query)
 	assert.Equal(t, "https://example.atlassian.net", scope.Connection.BaseURL)
+
+	// Omitting discovery on the lookup-only source defaults it to true. Its
+	// empty query differs from jira_work's, so the one-query driver refuses
+	// the scope until discovery: false is set (the upgrade step).
+	omitted := strings.Replace(contractExample, "    discovery: false\n", "", 1)
+	require.NotEqual(t, contractExample, omitted)
+	ec, err = ResolveEntityConfig(parseEntityConfig(t, omitted), githubOrigin)
+	require.NoError(t, err)
+	_, err = ec.JiraDiscoveryScope()
+	require.ErrorIs(t, err, ErrEntityUnsupported)
+	assert.Contains(t, err.Error(), "set discovery: false on the sources it must not poll")
 }
 
 func TestAgentBindings_Defaults(t *testing.T) {

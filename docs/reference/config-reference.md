@@ -1305,7 +1305,10 @@ rejected.
   `fullsend repos install` provisions the Jira poll resources and
   credentials, as `tracker.jira.poll.enabled` does for the legacy block. Set
   `discovery: false` on a Jira source that only provides a lookup scope.
-  Install rejects an enabled Jira source on any connection other than
+  The defaults differ: an omitted `tracker.jira.poll.enabled` means polling
+  is disabled, but an omitted `discovery` means `true`. When migrating a
+  `tracker.jira` block with polling disabled, set `discovery: false` on the
+  migrated source. Install rejects an enabled Jira source on any connection other than
   `connections.jira`, because install provisions, and the `jira-poll` driver
   uses, only the default Jira credentials.
 
