@@ -453,19 +453,27 @@ func displayPresetSource(source string) string {
 }
 
 // sanitizeSourceError returns err's text with the credential-bearing parts
-// of source (the raw source, userinfo password, and query) replaced.
+// of source (the raw source, its u.Redacted() form, userinfo password, query,
+// and fragment) replaced. Loaders echo the source in several shapes, for
+// example the preset loader's userinfo rejection prints u.Redacted(), which
+// still carries the query and fragment, so each part is removed on its own.
 func sanitizeSourceError(err error, source string) string {
 	msg := err.Error()
 	u, perr := url.Parse(source)
 	if perr != nil || u.Scheme == "" {
 		return msg
 	}
-	msg = strings.ReplaceAll(msg, source, displayPresetSource(source))
-	if pw, ok := u.User.Password(); ok && pw != "" {
-		msg = strings.ReplaceAll(msg, pw, "xxxxx")
+	display := displayPresetSource(source)
+	msg = strings.ReplaceAll(msg, source, display)
+	msg = strings.ReplaceAll(msg, u.Redacted(), display)
+	secrets := []string{u.RawQuery, u.Fragment, u.RawFragment, u.EscapedFragment()}
+	if pw, ok := u.User.Password(); ok {
+		secrets = append(secrets, pw)
 	}
-	if u.RawQuery != "" {
-		msg = strings.ReplaceAll(msg, u.RawQuery, "xxxxx")
+	for _, s := range secrets {
+		if s != "" {
+			msg = strings.ReplaceAll(msg, s, "xxxxx")
+		}
 	}
 	return msg
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/preset"
 )
 
 const trackerMigrationSafeManifest = `# Fleet manifest — keep this header.
@@ -337,6 +338,30 @@ github:
 	}}, `config_base "https://user:xxxxx@presets.example.com/base.yaml" cannot be read`)
 	assert.NotContains(t, blockersText(res), "s3cret")
 	assert.NotContains(t, blockersText(res), "q7secret")
+}
+
+// The real preset loader rejects userinfo with an error built from
+// u.Redacted(), which keeps the query and fragment; none of those secrets may
+// reach the blockers.
+func TestMigrateManifestTracker_RealLoaderUserinfoErrorHidesFragment(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: https://user:s3cret@presets.example.com/base.yaml?token=q7secret#token=fragment-secret
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+`
+	res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: preset.Load}, `config_base "https://user:xxxxx@presets.example.com/base.yaml" cannot be read`)
+	assert.Contains(t, blockersText(res), "must not contain userinfo")
+	for _, secret := range []string{"s3cret", "q7secret", "fragment-secret"} {
+		assert.NotContains(t, blockersText(res), secret)
+	}
 }
 
 func TestMigrateManifestTracker_RefusesPresetTracker(t *testing.T) {
