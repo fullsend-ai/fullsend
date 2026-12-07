@@ -228,13 +228,8 @@ func hasJiraSource(ec *config.EntityConfig) bool {
 // connections.jira or translated from tracker.jira. The jira-poll driver
 // uses those credentials only for that connection (loadJiraPollSettings in
 // internal/cli/poll.go), so discovery through any other Jira connection
-// would fail every scheduled poll before contacting Jira. Selected explicit
-// sources must also be bound uniformly by the enabled agents
-// (config.EntityConfig.CheckUniformSourceBindings).
+// would fail every scheduled poll before contacting Jira.
 func checkJiraPollScopeSupported(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
-	if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
-		return err
-	}
 	for _, name := range scope.Sources {
 		c := ec.Sources[name].Connection
 		if c.Name != config.ConnectionKindJira {
@@ -457,7 +452,9 @@ func jiraSecretValues(cfg ConvergeConfig) map[string]string {
 }
 
 // convergeJiraPoll converges the repository's Jira polling to its effective
-// tracker.jira.poll.enabled. Enabled: the supplied credential secrets are
+// Jira discovery setting (see effectiveJiraPollState): a Jira entity source
+// with discovery enabled, including the source normalized in memory from
+// tracker.jira with poll.enabled: true. Enabled: the supplied credential secrets are
 // written (an omitted flag keeps the existing secret), existing secrets of
 // the other credential set are removed (see jiraUsesOAuth), then the
 // forge's poll resources are ensured. Disabled or omitted: the forge's poll

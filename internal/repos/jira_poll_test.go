@@ -253,6 +253,73 @@ func TestConverge_JiraPoll_DisabledOrOmittedRemovesResourcesKeepsSecrets(t *test
 	}
 }
 
+// explicitJiraConfig is the canonical equivalent of jiraPollEnabledConfig:
+// connections.jira and entity_sources.jira, with discovery set by
+// discovery ("" omits it, which defaults to true) and agent bindings by
+// agents (none when empty).
+func explicitJiraConfig(discovery, agents string) string {
+	return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
+		"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: 'statusCategory != Done ORDER BY updated DESC'\n" + discovery + agents
+}
+
+// TestConverge_JiraPoll_ExplicitConfigWithoutBindings checks installer
+// convergence for the canonical form of a Jira poll configuration that no
+// agent binds: discovery enabled (or omitted) provisions the credentials
+// and ensures the poll resources exactly as the legacy tracker.jira block
+// does, and discovery false removes them while keeping the credentials.
+func TestConverge_JiraPoll_ExplicitConfigWithoutBindings(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		enabled   bool
+	}{
+		{name: "legacy enabled", raw: jiraPollEnabledConfig, enabled: true},
+		{name: "explicit discovery true", raw: explicitJiraConfig("    discovery: true\n", ""), enabled: true},
+		{name: "explicit discovery omitted", raw: explicitJiraConfig("", ""), enabled: true},
+		{name: "explicit with unrelated agent", raw: explicitJiraConfig("", "agents:\n  - name: triage\n    runtime: claude\n"), enabled: true},
+		{name: "explicit bound in another slot", raw: explicitJiraConfig("", "agents:\n  - name: code\n    entities:\n      related: [jira]\n"), enabled: true},
+		{name: "legacy disabled", raw: jiraPollDisabledConfig},
+		{name: "explicit discovery false", raw: explicitJiraConfig("    discovery: false\n", "")},
+		{name: "explicit discovery false but bound", raw: explicitJiraConfig("    discovery: false\n", "agents:\n  - name: triage\n    entities:\n      source: [jira]\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &fakeJiraPollReconciler{}
+			withJiraPollReconciler(t, ForgeGitHub, rec)
+			var fc *forge.FakeClient
+			cfg := convergeCfgWithDefaults(jiraManifest(t, tc.raw))
+			if tc.enabled {
+				fc = newFakeClientForBatch("acme/api")
+				cfg.JiraToken = testJiraToken
+			} else {
+				fc = installedJiraRepo(forge.SecretJiraToken, forge.SecretJiraEmail)
+				cfg = withoutInferenceInputs(cfg)
+			}
+
+			result, err := Converge(context.Background(), cfg, newTestClientFactory(fc), (&fakeScaffoldCommit{}).fn(), noopProgress)
+			require.NoError(t, err)
+			require.Empty(t, result.Failed(), "results: %+v", result.Results)
+			if !tc.enabled {
+				assert.Empty(t, rec.ensures)
+				require.Len(t, rec.removes, 1)
+				assert.Empty(t, fc.DeletedSecrets, "disabling polling never deletes the credentials")
+				assert.Empty(t, jiraSecretWrites(fc))
+				assert.True(t, fc.Secrets["acme/api/"+forge.SecretJiraToken])
+				return
+			}
+			assert.Equal(t, map[string]string{forge.SecretJiraToken: testJiraToken}, jiraSecretWrites(fc),
+				"the default Jira credential secret names are unchanged")
+			require.Len(t, rec.ensures, 1)
+			assert.Empty(t, rec.removes)
+			req := rec.ensures[0]
+			require.NotNil(t, req.Jira)
+			assert.True(t, req.Jira.Enabled)
+			assert.Equal(t, []string{"jira"}, req.Jira.Sources)
+			assert.Equal(t, []string{"PROJ"}, req.Jira.Projects)
+			assert.Equal(t, "statusCategory != Done ORDER BY updated DESC", req.Jira.Query)
+			assert.Equal(t, "https://example.atlassian.net", req.Jira.Connection.BaseURL)
+		})
+	}
+}
+
 func TestConverge_JiraPoll_DryRunWritesNothing(t *testing.T) {
 	rec := &fakeJiraPollReconciler{}
 	withJiraPollReconciler(t, ForgeGitHub, rec)
@@ -540,11 +607,11 @@ func TestEffectiveJiraPollState(t *testing.T) {
 
 	// An explicit connections.jira is the default Jira connection, which
 	// uses the default Jira credentials install provisions, so its entity
-	// source enables discovery from the source's discovery setting.
+	// source enables discovery from the source's discovery setting. No
+	// agent binding is needed: the jira-poll driver is an event poller.
 	canonical := func(discovery string) string {
 		return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
-			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n" + discovery +
-			"agents:\n  - name: triage\n    entities:\n      source: [jira]\n"
+			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n" + discovery
 	}
 	for _, tc := range []struct {
 		name, discovery string
@@ -566,6 +633,17 @@ func TestEffectiveJiraPollState(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("mixed bound and unbound sources are both polled", func(t *testing.T) {
+		cfg := canonical("") + "  extra:\n    connection: jira\n    projects: [EXTRA, MORE]\n    query: ''\n" +
+			"agents:\n  - name: triage\n    entities:\n      source: [jira]\n  - name: code\n    entities:\n      source: []\n"
+		st, err := effectiveJiraPollState(resolve(t, cfg), nil)
+		require.NoError(t, err)
+		assert.True(t, st.enabled)
+		require.NotNil(t, st.scope)
+		assert.Equal(t, []string{"extra", "jira"}, st.scope.Sources)
+		assert.Equal(t, []string{"EXTRA", "MORE", "PROJ"}, st.scope.Projects)
+	})
 
 	t.Run("translated connection enables polling", func(t *testing.T) {
 		cfg := "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      enabled: true\n"
