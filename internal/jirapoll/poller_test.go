@@ -736,7 +736,7 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 // processIssue hands back an issue's records together with its checkpoint
 // and adds nothing to the cycle itself, so Run takes or leaves an issue's
 // records as one unit. The records are the issue's own events, in the order
-// of its comments.
+// of its comments, and the checkpoint is the newest comment's time.
 func TestProcessIssue_ReturnsRecordsAsOneUnit(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -756,6 +756,9 @@ func TestProcessIssue_ReturnsRecordsAsOneUnit(t *testing.T) {
 	}
 	if pc.issueKey != "PROJ-1" || pc.t.IsZero() || len(pc.records) != 2 {
 		t.Fatalf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both comments' records", pc.issueKey, pc.t, len(pc.records))
+	}
+	if want := now.Add(-time.Minute); !pc.t.Equal(want) {
+		t.Errorf("checkpoint = %v, want the newest comment's time %v", pc.t, want)
 	}
 	for i, want := range []string{"/fs-triage first", "/fs-triage second"} {
 		if rec := pc.records[i]; rec.StatusNumber != "PROJ-1" || !strings.Contains(string(rec.EventPayload), want) {

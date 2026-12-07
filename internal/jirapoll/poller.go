@@ -293,7 +293,7 @@ func (p *Poller) Run(ctx context.Context) error {
 // pendingCheckpoint is what one look at an issue produced: its dispatch
 // records and the lastCheck value to commit once the dispatch file write
 // succeeds (see Run). Run takes or leaves it whole, so an issue's records
-// never go out without its checkpoint or in part. A zero t means there is
+// never enter the cycle without its checkpoint or in part. A zero t means there is
 // no checkpoint to advance.
 type pendingCheckpoint struct {
 	issueKey       string
@@ -588,6 +588,10 @@ func selectRandom(items []jira.Issue, n int) []jira.Issue {
 // durably written (zero if there is nothing to advance). It neither adds the
 // records to the cycle nor commits the checkpoint: the caller takes the
 // result whole or not at all.
+//
+// The cycle's event counters and its unmatched list are the exception: they
+// are updated here, before the caller decides. That is right only while Run
+// keeps every result.
 func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingCheckpoint, error) {
 	pc := pendingCheckpoint{issueKey: issue.Key}
 	// Confirm write access before reading the issue's comments and history
