@@ -75,7 +75,9 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    translated, and refuses sources on Jira connections with any other name.
    `fullsend repos install` manages the scheduled workflow from effective Jira
    discovery: `tracker.jira.poll.enabled`, or a Jira entity source with
-   `discovery` enabled that an agent binds. Install rejects discovery through
+   `discovery` enabled (the default). The poller is an event poller, so a
+   Jira source does not need an `agents[].entities` binding; set
+   `discovery: false` on a source it must not poll. Install rejects discovery through
    a Jira connection other than `connections.jira` before any write.
 5. **Run `fullsend repos install`** with either `--jira-token` (and optional
    `--jira-email`) or `--jira-client-id` and `--jira-client-secret`. On GitHub,
@@ -695,7 +697,7 @@ optional email or the OAuth client ID and secret. They take the Jira site and
 API gateway from `tracker.jira` in `.fullsend/config.yaml`. `fullsend repos
 install --jira-token --jira-email` or `--jira-client-id --jira-client-secret`
 writes the selected credentials for repositories whose effective Jira
-discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a bound Jira
+discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a Jira
 entity source has `discovery` enabled).
 
 `fullsend run` uses the `FULLSEND_JIRA_*` credentials for Jira status updates.
@@ -1105,7 +1107,7 @@ slash commands and label events.
 ## GitLab runtime
 
 Jira work items can also dispatch agents in a GitLab project. When
-Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a bound Jira
+Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a Jira
 entity source has `discovery` enabled), `repos install` provisions the
 `fullsend jira poll` schedule, and the managed poll job runs the poller with
 `--target-forge gitlab`. The poller does
@@ -1157,7 +1159,7 @@ for issues and merge requests.
   code result-write scripts.
 
 For projects whose effective Jira discovery is enabled
-(`tracker.jira.poll.enabled` is `true`, or a bound Jira entity source has
+(`tracker.jira.poll.enabled` is `true`, or a Jira entity source has
 `discovery` enabled), `repos install` writes the `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`
 variables from `--jira-token` and `--jira-email`, or
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` from
@@ -1833,7 +1835,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | Label added but nothing dispatched | There is no `jira` entry, or it sets `labels: allowlist` or `labels: project_roles`, and the label author is not authorized by it | Add the author to the lists, or add a `jira` entry with the default `labels: jira_editors` |
 | `--jira-url, --jira-project no longer supported` | The workflow still passes the removed poller flags | Remove them and set `tracker.jira.base_url`, `tracker.jira.project`, and `tracker.jira.poll.query` in `.fullsend/config.yaml` — see [Custom JQL](#custom-jql) |
 | `the jira-poll driver requires tracker.jira in config.yaml` | The effective config has no `tracker.jira` site and project | Set `tracker.jira.base_url` and `tracker.jira.project` — see [Custom JQL](#custom-jql) |
-| `Jira polling is disabled` and no dispatches | `tracker.jira.poll.enabled` is not `true` | Set `tracker.jira.poll.enabled: true` |
+| `Jira polling is disabled` and no dispatches | `tracker.jira.poll.enabled` is not `true`, or every Jira entity source sets `discovery: false` | Set `tracker.jira.poll.enabled: true`, or remove `discovery: false` from the Jira entity source to poll |
 | Duplicate dispatches | `lastCheck` was cleared or missing | The poller treats a missing `lastCheck` as "never polled" and processes all recent changes. This is self-correcting — the next cycle advances `lastCheck` past the duplicates |
 | Duplicate dispatches that keep happening | Two poll cycles for the same repository ran at the same time: a second workflow or job polls the repository, or a scheduler other than the managed one lets cycles overlap | The poller keeps no per-issue lock, so overlapping cycles dispatch the same requests twice. Run one poller per repository and keep its cycles from overlapping; on GitHub Actions the poll job needs a concurrency group with `cancel-in-progress: false`. See [Scheduled workflow](#scheduled-workflow) |
 | `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, or the poll fails with `all N selected issues failed to process` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed; the `WARNING: processing <KEY>: ...` lines above the error give each issue's cause, which can be other than write access |
@@ -1854,5 +1856,5 @@ However, more pollers against the same Jira project means more API calls per cyc
 - [CEL Triggers Reference](cel-triggers-reference.md) — NormalizedEvent fields and routing rules
 - [Bring Your Own Agent](bring-your-own-agent.md) — adding custom agents
 - [Configuring agent behavior](customizing-agents.md) — harness configuration
-- [Issue commands](issues-commands.md) — `fullsend issues get`, `create`, `post-comment`, and `transition`, including Jira
+- [Issue commands](issues-commands.md) — `fullsend issues get`, `create`, `post-comment`, `transition`, `add-label`, and `remove-label`, including Jira
 - [Enabling fullsend on private repositories](../infrastructure/private-repositories.md#private-jira-projects-need-a-private-repository) — why a private Jira project needs a private repository
