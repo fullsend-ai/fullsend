@@ -64,6 +64,9 @@ func (p Profile) Location() journal.Location {
 
 // Credential refuses built-in roles: journal writes do not widen Analyst or Poller.
 func (p Profile) Credential(getenv func(string) string) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	sel, err := gitlabroles.SelectAgent(p.Role, p.Role, getenv)
 	if err != nil {
 		return "", errWriterRole
@@ -75,9 +78,33 @@ func (p Profile) Credential(getenv func(string) string) (string, error) {
 	if err != nil {
 		return "", errWriterCredential
 	}
+	for _, role := range sel.Registry.Registrations() {
+		if string(role.Name) == p.Role {
+			continue
+		}
+		other := strings.TrimSpace(getenv(role.Credential.SecretName))
+		if other != "" && subtle.ConstantTimeCompare([]byte(token), []byte(other)) == 1 {
+			return "", errWriterIdentity
+		}
+	}
 	return token, nil
 }
 func (p Profile) Authorizer(client forge.Client, getenv func(string) string, authenticatingToken string) journal.AuthorizeFunc {
+	return p.authorizer(client, getenv, authenticatingToken, p.roleUserID)
+}
+
+func (p Profile) roleUserID(ctx context.Context, token string) (int, error) {
+	other, err := gl.New(token, gl.WithBaseURL(p.BaseURL))
+	if err != nil {
+		return 0, err
+	}
+	return other.GetAuthenticatedUserID(ctx)
+}
+
+func (p Profile) authorizer(client forge.Client, getenv func(string) string, authenticatingToken string, lookup func(context.Context, string) (int, error)) journal.AuthorizeFunc {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	return func(ctx context.Context, loc journal.Location, action string) error {
 		if loc != p.Location() || (action != "read" && action != "write" && action != "initialize") {
 			return errors.New("journal scope denied")
@@ -99,6 +126,9 @@ func (p Profile) Authorizer(client forge.Client, getenv func(string) string, aut
 		}
 		if !protected {
 			return errProtectedBranch
+		}
+		if err := p.verifyOtherRoleIdentities(ctx, client, getenv, lookup); err != nil {
+			return err
 		}
 		return p.verifyWriterIsolation(ctx, client)
 	}
@@ -147,9 +177,6 @@ func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client)
 	}
 	matched, canPush := false, false
 	for _, rule := range rules {
-		if rule.Name == "" || strings.ContainsAny(rule.Name, "\\?[] \t\r\n") {
-			return errWriterGrants
-		}
 		// GitLab protected-branch patterns support '*' across path separators.
 		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(rule.Name), `\*`, ".*") + "$"
 		if !regexp.MustCompile(pattern).MatchString(p.Branch) {
@@ -186,6 +213,39 @@ func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client)
 	}
 	if !matched || !canPush {
 		return errWriterGrants
+	}
+	return nil
+}
+
+// Available role tokens must identify different GitLab users, even after rotation.
+// Missing role secrets are expected on a writer-only protected host.
+func (p Profile) verifyOtherRoleIdentities(ctx context.Context, client forge.Client, getenv func(string) string, lookup func(context.Context, string) (int, error)) error {
+	reg, err := gitlabroles.LoadRegistry(getenv)
+	if err != nil {
+		return errWriterIdentity
+	}
+	identity, ok := client.(interface {
+		GetAuthenticatedUserID(context.Context) (int, error)
+	})
+	if !ok {
+		return errWriterIdentity
+	}
+	writer, err := identity.GetAuthenticatedUserID(ctx)
+	if err != nil || writer <= 0 {
+		return errWriterIdentity
+	}
+	for _, role := range reg.Registrations() {
+		if string(role.Name) == p.Role {
+			continue
+		}
+		token := strings.TrimSpace(getenv(role.Credential.SecretName))
+		if token == "" {
+			continue
+		}
+		user, err := lookup(ctx, token)
+		if err != nil || user <= 0 || user == writer {
+			return errWriterIdentity
+		}
 	}
 	return nil
 }

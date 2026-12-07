@@ -243,7 +243,10 @@ that lets a workflow resume after interruption.
 Provision a protected journal branch, a trusted `FULLSEND_JOURNAL_PROFILE` with
 `experimental_gitlab` set to `true`,
 and a separately registered GitLab role with its own `write_repository`
-credential. Restrict every matching branch rule's push and merge grants to the
+credential and a GitLab user distinct from the other registered roles. The
+journal rejects matching token values or user identities for other role
+credentials present on the host, and stops if their users cannot be verified.
+Restrict every matching branch rule's push and merge grants to the
 journal writer's user ID (or no access), and grant unprotect permission only
 to that user. Role-level, group and deploy-key grants are refused. Limit use to
 a controlled trial and serialize all mutations with a shared lock per journal. Follow the

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -182,7 +184,9 @@ func TestAuthorizerRequiresWriterOnlyEffectiveGrants(t *testing.T) {
 		{"key", []forge.ProtectedBranchAccess{{DeployKeyID: 3, AccessLevel: 40}}, []forge.ProtectedBranchAccess{{}}, "*", true},
 		{"missing push", nil, []forge.ProtectedBranchAccess{{}}, "*", true},
 		{"missing merge", []forge.ProtectedBranchAccess{{UserID: 42}}, nil, "*", true},
-		{"unknown pattern", []forge.ProtectedBranchAccess{{UserID: 42}}, []forge.ProtectedBranchAccess{{}}, "fullsend-?", true},
+		{"literal question mark", []forge.ProtectedBranchAccess{{UserID: 42}}, []forge.ProtectedBranchAccess{{}}, "fullsend-?", false},
+		{"unrelated brackets", nil, nil, "release/[1.0]", false},
+		{"unrelated space", nil, nil, "release candidate", false},
 		{"unrelated broad rule", []forge.ProtectedBranchAccess{{AccessLevel: 30}}, []forge.ProtectedBranchAccess{{AccessLevel: 30}}, "other*", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,4 +269,87 @@ func TestWriterIsolationRequiresExplicitUnprotectGrants(t *testing.T) {
 			require.Error(t, p.verifyWriterIsolation(context.Background(), writerClient{FakeClient: fc, id: 42}))
 		})
 	}
+}
+
+func TestCredentialRejectsOtherRoleTokenValues(t *testing.T) {
+	for _, key := range []string{forge.SecretGitLabAnalystToken, forge.SecretGitLabCoderToken, forge.SecretGitLabPollerToken, gitlabroles.CustomSecretName("scanner")} {
+		t.Run(key, func(t *testing.T) {
+			env := trustedEnv(t)
+			env[forge.VarGitLabRoleRegistry] = `{"roles":[{"name":"journal","credential":"own","capabilities":["write_repository"],"agents":["journal"]},{"name":"scanner","credential":"own","capabilities":["read_issues"]}]}`
+			env[key] = " journal-private-token "
+			p, err := Load(getenv(env))
+			require.NoError(t, err)
+			token, err := p.Credential(getenv(env))
+			require.Error(t, err)
+			require.Empty(t, token)
+			require.NotContains(t, err.Error(), "journal-private-token")
+		})
+	}
+}
+
+func TestAuthorizerRejectsOtherRoleUserIdentities(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		user      int
+		lookupErr error
+		denied    bool
+	}{
+		{"different user", 43, nil, false},
+		{"same user different PAT", 42, nil, true},
+		{"unverifiable user", 0, errors.New("other-token-secret"), true},
+		{"invalid user", 0, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := trustedEnv(t)
+			env[forge.SecretGitLabAnalystToken] = "other-token-secret"
+			p, err := Load(getenv(env))
+			require.NoError(t, err)
+			fc := forge.NewFakeClient()
+			key := p.Owner + "/" + p.Repo + "/" + p.Branch
+			fc.ProtectedBranches[key] = true
+			fc.ProtectedBranchRules[key] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{}}, UnprotectAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}}
+			calls := 0
+			authorize := p.authorizer(writerClient{FakeClient: fc, id: 42}, getenv(env), "journal-private-token", func(_ context.Context, token string) (int, error) {
+				calls++
+				require.Equal(t, "other-token-secret", token)
+				return tc.user, tc.lookupErr
+			})
+			err = authorize(context.Background(), p.Location(), "write")
+			require.Equal(t, 1, calls)
+			if tc.denied {
+				require.ErrorIs(t, err, errWriterIdentity)
+				require.NotContains(t, OperatorError(err).Error(), "other-token-secret")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRoleUserIDUsesRoleCredentialAndHost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/api/v4/user", r.URL.Path)
+		require.Equal(t, "other-role-token", r.Header.Get("PRIVATE-TOKEN"))
+		_, err := w.Write([]byte(`{"id":43}`))
+		require.NoError(t, err)
+	}))
+	defer server.Close()
+	p := Profile{BaseURL: server.URL}
+	user, err := p.roleUserID(context.Background(), "other-role-token")
+	require.NoError(t, err)
+	require.Equal(t, 43, user)
+	_, err = p.roleUserID(context.Background(), "")
+	require.Error(t, err)
+}
+
+func TestOtherRoleIdentityVerificationFailsClosed(t *testing.T) {
+	p, err := Load(getenv(trustedEnv(t)))
+	require.NoError(t, err)
+	fc := forge.NewFakeClient()
+	for _, client := range []forge.Client{fc, writerClient{FakeClient: fc, id: 0}, writerClient{FakeClient: fc, id: 42, identityErr: errors.New("identity unavailable")}} {
+		require.ErrorIs(t, p.verifyOtherRoleIdentities(context.Background(), client, getenv(trustedEnv(t)), nil), errWriterIdentity)
+	}
+	env := trustedEnv(t)
+	env[forge.VarGitLabRoleRegistry] = "invalid"
+	require.ErrorIs(t, p.verifyOtherRoleIdentities(context.Background(), writerClient{FakeClient: fc, id: 42}, getenv(env), nil), errWriterIdentity)
 }

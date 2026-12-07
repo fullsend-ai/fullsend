@@ -31,7 +31,7 @@ func TestForgeBackendAuthorityAndInitialization(t *testing.T) {
 	_, err = b.CompareAndSwap(ctx, "rev", Empty())
 	require.ErrorIs(t, err, denied)
 	b.authorize = func(context.Context, Location, string) error { return nil }
-	require.ErrorIs(t, b.Initialize(ctx), forge.ErrNotFound)
+	require.ErrorIs(t, b.Initialize(ctx), ErrControlBranchMissing)
 	fc.BranchRefs["o/r/state"] = "tip"
 	require.NoError(t, b.Initialize(ctx))
 	require.ErrorIs(t, b.Initialize(ctx), ErrConflict)
@@ -76,4 +76,13 @@ func TestLostCheckpointAcknowledgementRetainsIntent(t *testing.T) {
 	r, err := New(b, nil).Read(ctx, "case-1")
 	require.NoError(t, err)
 	require.Equal(t, EffectInFlight, r.Effects["create"].Status)
+}
+
+func TestForgeBackendMissingJournalIsNotRetryable(t *testing.T) {
+	fc := forge.NewFakeClient()
+	backend, err := NewForgeBackend(fc, Location{"o", "r", "state", "journal.json"}, func(context.Context, Location, string) error { return nil })
+	require.NoError(t, err)
+	_, _, err = backend.Load(context.Background())
+	require.ErrorIs(t, err, ErrNotInitialized)
+	require.False(t, IsDefiniteConflict(err))
 }

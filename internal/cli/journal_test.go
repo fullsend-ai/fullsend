@@ -177,3 +177,17 @@ func TestJournalCLISafeOperatorGuidance(t *testing.T) {
 	_, err = runJournal(t, opener, "", "initialize")
 	require.EqualError(t, err, "journal operation failed; inspect control repository and connection permissions")
 }
+
+func TestJournalCLIMissingStorageGuidance(t *testing.T) {
+	_, _, opener := journalCommandFixture(t)
+	_, err := runJournal(t, opener, "", "read", "--id", "case")
+	require.EqualError(t, err, "journal not initialized; inspect control storage before initializing or recovering missing state")
+	fc := forge.NewFakeClient()
+	backend, err := journal.NewForgeBackend(fc, journal.Location{Owner: "o", Repo: "r", Branch: "journal", Path: "state.json"}, func(context.Context, journal.Location, string) error { return nil })
+	require.NoError(t, err)
+	opener = func(func(string) string) (*journal.Engine, *journal.ForgeBackend, error) {
+		return journal.New(backend, nil), backend, nil
+	}
+	_, err = runJournal(t, opener, "", "initialize")
+	require.EqualError(t, err, "journal control branch missing; provision the protected branch before initialization")
+}

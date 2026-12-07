@@ -126,7 +126,7 @@ func readJournalJSON(r io.Reader) (json.RawMessage, error) {
 	return json.RawMessage(data), nil
 }
 func sanitizeJournalError(err error) error {
-	for _, known := range []error{journal.ErrUncertain, journal.ErrIntegrity, journal.ErrOwnership, journal.ErrBinding, journal.ErrNotFound, journal.ErrTransition, journal.ErrBudget, errJournalJSONInput, context.Canceled, context.DeadlineExceeded} {
+	for _, known := range []error{journal.ErrUncertain, journal.ErrIntegrity, journal.ErrOwnership, journal.ErrBinding, journal.ErrNotFound, journal.ErrNotInitialized, journal.ErrControlBranchMissing, journal.ErrTransition, journal.ErrBudget, errJournalJSONInput, context.Canceled, context.DeadlineExceeded} {
 		if errors.Is(err, known) {
 			return known
 		}

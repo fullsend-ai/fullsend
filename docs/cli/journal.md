@@ -42,9 +42,18 @@ writes elsewhere.
 Register `role` as a custom identity through the existing protected
 `FULLSEND_GITLAB_ROLE_REGISTRY`, with `write_repository` capability and its own
 secret reference. The built-in Analyst, Poller and Coder roles are refused for
-this journal command. Journal credentials stay on trusted hosts. The client
+this journal command. The writer token and GitLab user must differ from every
+other registered role whose credential is available on the host. The client
+compares token values and verifies those users through GitLab before access;
+unverifiable identities stop the operation. Keep the independent writer's
+credentials outside assessment sandboxes. Journal credentials stay on trusted hosts. The client
 rechecks scope, current profile, authenticating credential and branch protection
 on access. Neither ambient `GITLAB_TOKEN` nor a local database is a fallback.
+
+Missing storage reports `journal not initialized`. Inspect the control branch
+and its history before initializing or recovering missing state; never recreate
+a previously used journal to bypass recovery. Initialization reports
+`journal control branch missing` when the branch has not been provisioned.
 
 ## Operations
 

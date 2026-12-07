@@ -12,6 +12,7 @@ var (
 	errProtectionUnverified = errors.New("journal branch protection could not be verified")
 	errProtectedBranch      = errors.New("journal requires protected control branch")
 	errExperimentalOptIn    = errors.New("journal requires experimental_gitlab opt-in")
+	errWriterIdentity       = errors.New("journal writer must use an independent credential and GitLab user; verify other available role credentials")
 	errWriterGrants         = errors.New("journal requires writer-only branch push, merge and unprotect grants")
 )
 
@@ -20,7 +21,7 @@ func OperatorError(err error) error {
 	for _, known := range []error{
 		errProfileRequired, errInvalidProfile, errInvalidScope, errWriterRole,
 		errWriterCredential, errProfileChanged, errProtectionUnverified,
-		errProtectedBranch, errExperimentalOptIn, errWriterGrants,
+		errProtectedBranch, errExperimentalOptIn, errWriterGrants, errWriterIdentity,
 	} {
 		if errors.Is(err, known) {
 			return known

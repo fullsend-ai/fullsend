@@ -11,6 +11,11 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
+var (
+	ErrNotInitialized       = errors.New("journal not initialized; inspect control storage before initializing or recovering missing state")
+	ErrControlBranchMissing = errors.New("journal control branch missing; provision the protected branch before initialization")
+)
+
 type Location struct{ Owner, Repo, Branch, Path string }
 
 // AuthorizeFunc checks independently configured trusted host identity and scope.
@@ -35,6 +40,9 @@ func (b *ForgeBackend) Initialize(ctx context.Context) error {
 	}
 	// Requiring an existing branch avoids silently constructing a control boundary.
 	if _, err := b.client.GetBranchRef(ctx, b.location.Owner, b.location.Repo, b.location.Branch); err != nil {
+		if errors.Is(err, forge.ErrNotFound) {
+			return ErrControlBranchMissing
+		}
 		return err
 	}
 	content, err := Encode(Empty())
@@ -56,6 +64,9 @@ func (b *ForgeBackend) Load(ctx context.Context) (Document, string, error) {
 	}
 	data, rev, err := b.client.ReadVersionedFile(ctx, b.location.Owner, b.location.Repo, b.location.Branch, b.location.Path)
 	if err != nil {
+		if errors.Is(err, forge.ErrNotFound) {
+			return Document{}, "", ErrNotInitialized
+		}
 		return Document{}, "", conflict(nonretryableReadError(err))
 	}
 	if rev == "" {
