@@ -1,0 +1,437 @@
+package tracker
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+)
+
+func newMoveFake(srcPrivate, dstPrivate bool) *forge.FakeClient {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend[bot]"
+	fc.Repos = []forge.Repository{
+		{FullName: "acme/widgets", Private: srcPrivate},
+		{FullName: "acme/gadgets", Private: dstPrivate},
+		{FullName: "group/subgroup/project", Private: dstPrivate},
+	}
+	fc.OpenIssues = map[string][]forge.Issue{
+		"acme/widgets": {{
+			Number: 42,
+			Title:  "Widget is broken",
+			Body:   "steps to reproduce",
+			URL:    "https://github.com/acme/widgets/issues/42",
+			Labels: []string{"bug", "needs-triage"},
+		}},
+		"group/subgroup/src": {{
+			Number: 7,
+			Title:  "Nested",
+			Body:   "from nested",
+			URL:    "https://gitlab.example.com/group/subgroup/src/-/issues/7",
+		}},
+	}
+	fc.Repos = append(fc.Repos, forge.Repository{FullName: "group/subgroup/src", Private: srcPrivate})
+	return fc
+}
+
+func TestForgeClient_MoveIssue(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(fc)
+
+	got, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.Method != MoveMethodCloseAndRecreate {
+		t.Fatalf("Method = %q, want %q", got.Method, MoveMethodCloseAndRecreate)
+	}
+	if got.SourceProject != "acme/widgets" || got.SourceNumber != 42 {
+		t.Fatalf("source = %s#%d", got.SourceProject, got.SourceNumber)
+	}
+	if got.DestProject != "acme/gadgets" || got.DestNumber != 1 {
+		t.Fatalf("dest = %s#%d", got.DestProject, got.DestNumber)
+	}
+	if got.DestURL != "https://github.com/acme/gadgets/issues/1" {
+		t.Fatalf("DestURL = %q", got.DestURL)
+	}
+
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(fc.CreatedIssues))
+	}
+	created := fc.CreatedIssues[0]
+	if created.Owner != "acme" || created.Repo != "gadgets" {
+		t.Fatalf("created in %s/%s", created.Owner, created.Repo)
+	}
+	if created.Title != "Widget is broken" {
+		t.Fatalf("title = %q", created.Title)
+	}
+	if len(created.Labels) != 0 {
+		t.Fatalf("labels copied: %v", created.Labels)
+	}
+	if !strings.Contains(created.Body, "steps to reproduce") {
+		t.Fatalf("body missing original text: %q", created.Body)
+	}
+	if !strings.Contains(created.Body, "Moved from acme/widgets#42") {
+		t.Fatalf("body missing provenance: %q", created.Body)
+	}
+	if !strings.Contains(created.Body, `<!-- fullsend-move:{"source":"acme/widgets#42"} -->`) {
+		t.Fatalf("body missing marker: %q", created.Body)
+	}
+
+	if len(fc.ClosedIssues) != 1 || fc.ClosedIssues[0] != (forge.ClosedIssueRecord{Owner: "acme", Repo: "widgets", Number: 42}) {
+		t.Fatalf("ClosedIssues = %+v", fc.ClosedIssues)
+	}
+
+	srcComments := fc.IssueComments["acme/widgets/42"]
+	if len(srcComments) != 1 || srcComments[0].Author != "fullsend[bot]" {
+		t.Fatalf("source comments = %+v", srcComments)
+	}
+	if !strings.Contains(srcComments[0].Body, "Moved to acme/gadgets#1") {
+		t.Fatalf("source comment = %q", srcComments[0].Body)
+	}
+	dstComments := fc.IssueComments["acme/gadgets/1"]
+	if len(dstComments) != 1 || !strings.Contains(dstComments[0].Body, "moved from acme/widgets#42") {
+		t.Fatalf("dest comments = %+v", dstComments)
+	}
+}
+
+func TestForgeClient_MoveIssue_NestedGitLabProject(t *testing.T) {
+	fc := newMoveFake(false, false)
+	c := NewForgeClient(fc)
+
+	got, err := c.MoveIssue(context.Background(), "group/subgroup/src", 7, "group/subgroup/project")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestProject != "group/subgroup/project" {
+		t.Fatalf("DestProject = %q", got.DestProject)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(fc.CreatedIssues))
+	}
+	if fc.CreatedIssues[0].Owner != "group/subgroup" || fc.CreatedIssues[0].Repo != "project" {
+		t.Fatalf("created in %s/%s", fc.CreatedIssues[0].Owner, fc.CreatedIssues[0].Repo)
+	}
+	if len(fc.ClosedIssues) != 1 || fc.ClosedIssues[0].Owner != "group/subgroup" || fc.ClosedIssues[0].Repo != "src" {
+		t.Fatalf("ClosedIssues = %+v", fc.ClosedIssues)
+	}
+}
+
+func TestForgeClient_MoveIssue_PrivateToPublicRejected(t *testing.T) {
+	fc := newMoveFake(true, false)
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "private") {
+		t.Fatalf("error = %v, want private→public refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 {
+		t.Fatalf("mutations on refusal: created=%d closed=%d", len(fc.CreatedIssues), len(fc.ClosedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_PublicToPrivateAllowed(t *testing.T) {
+	fc := newMoveFake(false, true)
+	c := NewForgeClient(fc)
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(fc.CreatedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_DestNotFound(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/missing")
+	if !IsNotFound(err) {
+		t.Fatalf("error = %v, want IsNotFound", err)
+	}
+	if len(fc.CreatedIssues) != 0 {
+		t.Fatalf("created dest for missing repo")
+	}
+}
+
+func TestForgeClient_MoveIssue_SourceNotFound(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 99, "acme/gadgets")
+	if !IsNotFound(err) {
+		t.Fatalf("error = %v, want IsNotFound", err)
+	}
+}
+
+func TestForgeClient_MoveIssue_SameProject(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/widgets")
+	if err == nil || !strings.Contains(err.Error(), "same project") {
+		t.Fatalf("error = %v, want same project", err)
+	}
+	if len(fc.CreatedIssues) != 0 {
+		t.Fatalf("created issue in same project")
+	}
+}
+
+func TestForgeClient_MoveIssue_EmptyAuthenticatedUser(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.AuthenticatedUser = ""
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "authenticated user is empty") {
+		t.Fatalf("error = %v", err)
+	}
+	if len(fc.CreatedIssues) != 0 {
+		t.Fatalf("created without provenance identity")
+	}
+}
+
+func TestForgeClient_MoveIssue_AuthenticatedUserError(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.Errors = map[string]error{"GetAuthenticatedUser": errors.New("401")}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestForgeClient_MoveIssue_CreateError(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.Errors = map[string]error{"CreateIssue": errors.New("boom")}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error = %v", err)
+	}
+	if len(fc.ClosedIssues) != 0 {
+		t.Fatalf("closed source after create failure")
+	}
+}
+
+func TestForgeClient_MoveIssue_CloseErrorNamesDest(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.Errors = map[string]error{"CloseIssue": errors.New("locked")}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "acme/gadgets#1") || !strings.Contains(err.Error(), "locked") {
+		t.Fatalf("error = %v, want dest identity and close failure", err)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("destination should still have been created")
+	}
+}
+
+func TestForgeClient_MoveIssue_RetryAfterSourceRecord(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(fc)
+
+	first, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("first MoveIssue: %v", err)
+	}
+	fc.Errors = map[string]error{"CreateIssue": errors.New("must not create again")}
+	fc.ClosedIssues = nil
+
+	second, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("retry MoveIssue: %v", err)
+	}
+	if second.DestNumber != first.DestNumber || second.DestURL != first.DestURL {
+		t.Fatalf("retry dest = %+v, first = %+v", second, first)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(fc.CreatedIssues))
+	}
+	if len(fc.ClosedIssues) != 1 {
+		t.Fatalf("ClosedIssues = %d, want 1 on retry", len(fc.ClosedIssues))
+	}
+	srcComments := fc.IssueComments["acme/widgets/42"]
+	if len(srcComments) != 1 {
+		t.Fatalf("duplicated source comments: %d", len(srcComments))
+	}
+	dstComments := fc.IssueComments["acme/gadgets/1"]
+	if len(dstComments) != 1 {
+		t.Fatalf("duplicated dest comments: %d", len(dstComments))
+	}
+}
+
+func TestForgeClient_MoveIssue_IgnoresPlantedMarker(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"acme/widgets/42": {{
+			ID:     9,
+			Author: "mallory",
+			Body:   "Moved to acme/gadgets#99.\n\n<!-- fullsend-move:{\"dest\":\"acme/gadgets#99\"} -->",
+		}},
+	}
+	c := NewForgeClient(fc)
+
+	got, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestNumber != 1 {
+		t.Fatalf("used planted dest #%d", got.DestNumber)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(fc.CreatedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_EmptyBody(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.OpenIssues["acme/widgets"][0].Body = "  \n"
+	c := NewForgeClient(fc)
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	body := fc.CreatedIssues[0].Body
+	if strings.Contains(body, "---") {
+		t.Fatalf("empty source body should not add a --- separator: %q", body)
+	}
+	if !strings.HasPrefix(body, "Moved from acme/widgets#42") {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestForgeClient_MoveIssue_InvalidProjects(t *testing.T) {
+	c := NewForgeClient(newMoveFake(true, true))
+	if _, err := c.MoveIssue(context.Background(), "widgets", 42, "acme/gadgets"); err == nil {
+		t.Fatal("want error for source without owner")
+	}
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "gadgets"); err == nil {
+		t.Fatal("want error for dest without owner")
+	}
+}
+
+func TestForgeClient_MoveIssue_ListCommentsError(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.Errors = map[string]error{"ListIssueComments": errors.New("list failed")}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "list failed") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestForgeClient_MoveIssue_RecordedDestMissing(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"acme/widgets/42": {{
+			Author: "fullsend[bot]",
+			Body:   "Moved to acme/gadgets#99.\n\n<!-- fullsend-move:{\"dest\":\"acme/gadgets#99\"} -->",
+		}},
+	}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if !IsNotFound(err) {
+		t.Fatalf("error = %v, want IsNotFound for recorded dest", err)
+	}
+	if len(fc.CreatedIssues) != 0 {
+		t.Fatalf("recreated dest after a recorded destination went missing")
+	}
+}
+
+func TestForgeClient_MoveIssue_IgnoresDestForOtherProject(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"acme/widgets/42": {{
+			Author: "fullsend[bot]",
+			Body:   "Moved to other/tools#1.\n\n<!-- fullsend-move:{\"dest\":\"other/tools#1\"} -->",
+		}},
+	}
+	c := NewForgeClient(fc)
+
+	got, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestProject != "acme/gadgets" {
+		t.Fatalf("DestProject = %q", got.DestProject)
+	}
+}
+
+func TestForgeClient_MoveIssue_DestCommentErrorOnRetry(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.OpenIssues["acme/gadgets"] = []forge.Issue{{
+		Number: 5,
+		Title:  "Widget is broken",
+		URL:    "https://github.com/acme/gadgets/issues/5",
+	}}
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"acme/widgets/42": {{
+			Author: "fullsend[bot]",
+			Body:   "Moved to acme/gadgets#5.\n\n<!-- fullsend-move:{\"dest\":\"acme/gadgets#5\"} -->",
+		}},
+	}
+	fc.Errors = map[string]error{"CreateIssueComment": errors.New("dest comment failed")}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "recording source") || !strings.Contains(err.Error(), "dest comment failed") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestForgeClient_MoveIssue_CreateCommentErrorAfterCreate(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.Errors = map[string]error{"CreateIssueComment": errors.New("comment failed")}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "acme/gadgets#1") || !strings.Contains(err.Error(), "comment failed") {
+		t.Fatalf("error = %v, want dest identity and comment failure", err)
+	}
+}
+
+func TestForgeClient_Helpers(t *testing.T) {
+	if _, err := NewForgeClient(newMoveFake(true, true)).repo(context.Background(), "nowner"); err == nil {
+		t.Fatal("repo(invalid) want error")
+	}
+	if err := NewForgeClient(newMoveFake(true, true)).closeIssue(context.Background(), "nowner", 1); err == nil {
+		t.Fatal("closeIssue(invalid) want error")
+	}
+
+	if _, n, ok := parseMoveIssueRef(""); ok || n != 0 {
+		t.Fatal("parseMoveIssueRef empty")
+	}
+	if _, _, ok := parseMoveIssueRef("acme/widgets#"); ok {
+		t.Fatal("parseMoveIssueRef missing number")
+	}
+	if _, _, ok := parseMoveIssueRef("acme/widgets#0"); ok {
+		t.Fatal("parseMoveIssueRef zero")
+	}
+	if _, _, ok := parseMoveIssueRef("acme/widgets#-1"); ok {
+		t.Fatal("parseMoveIssueRef negative")
+	}
+
+	if _, ok := parseMoveMarker("<!-- fullsend-move:{\"source\":\"x\"}"); ok {
+		t.Fatal("parseMoveMarker missing close")
+	}
+	if _, ok := parseMoveMarker("<!-- fullsend-move:not-json -->"); ok {
+		t.Fatal("parseMoveMarker bad json")
+	}
+
+	m, ok := parseMoveMarker(`hello <!-- fullsend-move:{"source":"acme/widgets#42"} --> tail`)
+	if !ok || m.Source != "acme/widgets#42" || m.Dest != "" {
+		t.Fatalf("parseMoveMarker = %+v, ok=%v", m, ok)
+	}
+	if _, ok := parseMoveMarker("no marker"); ok {
+		t.Fatal("parsed a body with no marker")
+	}
+}

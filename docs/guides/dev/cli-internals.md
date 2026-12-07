@@ -179,6 +179,14 @@ fullsend
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
+│   ├── move                                 #   Move an issue to another GitHub or GitLab repository (close-and-recreate)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github or gitlab
+│   │   ├── --source <owner/repo#n>          #     Source issue
+│   │   ├── --target <owner/repo>            #     Destination repository (must be an allowed destination)
+│   │   ├── --method <method>                #     close-and-recreate (default); native is not implemented
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply
+│   │   ├── --dry-run                        #     Print the plan as JSON without moving
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker and allowed_targets)
 │   ├── post-comment                         #   Post a marked comment on an issue
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
@@ -1058,8 +1066,9 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/inference_openai.go` | ~900 | OpenAI WIF enrolment: request document, reply import, status/exchange |
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
-| `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
-| `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
+| `internal/cli/issues.go` | ~1040 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`; move is in `issues_move.go`) |
+| `internal/cli/issues_move.go` | ~220 | `fullsend issues move` close-and-recreate CLI (GitHub/GitLab) |
+| `internal/cli/issues_target.go` | ~250 | `issues create` and `issues move` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
 | `internal/mint/main.go` | ~95 | GCF token mint entry point (wiring only) |

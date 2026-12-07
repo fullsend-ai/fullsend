@@ -284,8 +284,10 @@ type MoveResult struct {
 // location pointing at the new one, by redirect or by cross-link, so
 // callers generally need not care which ran.
 //
-// Implementations are currently stubs that return ErrNotSupported; the
-// per-tracker move operations land separately.
+// ForgeClient implements close-and-recreate through forge.Client (create
+// in the destination, provenance comments, close the source). Native
+// transfer is not wired yet. Other tracker clients may still return
+// ErrNotSupported.
 type Mover interface {
 	// MoveIssue relocates the issue (sourceProject, number) into
 	// targetProject and reports where it landed.

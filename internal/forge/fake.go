@@ -140,6 +140,12 @@ type CreatedIssueRecord struct {
 	Number      int
 }
 
+// ClosedIssueRecord records a CloseIssue call.
+type ClosedIssueRecord struct {
+	Owner, Repo string
+	Number      int
+}
+
 // MinimizedCommentRecord records a comment minimize call.
 type MinimizedCommentRecord struct {
 	NodeID string
@@ -464,6 +470,7 @@ type FakeClient struct {
 	CreatedOrgVariables     []OrgVariableRecord
 	DeletedOrgVariables     []string // "org/name"
 	CreatedIssues           []CreatedIssueRecord
+	ClosedIssues            []ClosedIssueRecord
 	UpdatedComments         []UpdatedCommentRecord
 	GetNoteOnParentCalls    []NoteOnParentRecord
 	UpdateNoteOnParentCalls []NoteOnParentRecord
@@ -1748,10 +1755,18 @@ func (f *FakeClient) GetIssue(_ context.Context, owner, repo string, number int)
 	return nil, ErrNotFound
 }
 
-func (f *FakeClient) CloseIssue(_ context.Context, _, _ string, _ int) error {
+func (f *FakeClient) CloseIssue(_ context.Context, owner, repo string, number int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.err("CloseIssue")
+	if e := f.err("CloseIssue"); e != nil {
+		return e
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+	})
+	return nil
 }
 
 func (f *FakeClient) ListOpenIssues(_ context.Context, owner, repo string, labels ...string) ([]Issue, error) {

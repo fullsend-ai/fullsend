@@ -414,7 +414,6 @@ func TestMoveIssue_NotSupported(t *testing.T) {
 		mover          Mover
 		source, target string
 	}{
-		{"ForgeClient", NewForgeClient(forge.NewFakeClient()), "acme/widgets", "acme/gadgets"},
 		{"JiraClient", jc, "PROJ", "OTHER"},
 	}
 	for _, tt := range tests {

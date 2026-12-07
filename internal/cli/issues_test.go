@@ -35,6 +35,7 @@ func TestNewIssuesCmd_SubcommandRegistration(t *testing.T) {
 	}
 	assert.Contains(t, names, "get")
 	assert.Contains(t, names, "create")
+	assert.Contains(t, names, "move")
 	assert.Contains(t, names, "post-comment")
 	assert.Contains(t, names, "link")
 }
