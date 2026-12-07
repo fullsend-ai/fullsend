@@ -857,7 +857,7 @@ func TestRootSpanEndAttrs_CostStatus(t *testing.T) {
 	aggregateRunMetrics(&agg, &reported, 1)
 	aggregateRunMetrics(&agg, &agentruntime.RunMetrics{}, 2)
 	a := rootSpanEndAttrs(agg, 2)
-	assert.Contains(t, a, attribute.String(attrCostStatus, costStatusPartial))
+	assert.Contains(t, a, costStatusPartial.attr())
 	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0.3), "the total covers the iteration that reported")
 }
 
@@ -867,12 +867,12 @@ func TestRootSpanEndAttrs_CostStatus(t *testing.T) {
 func TestAgentSpanEndAttrs_CostStatus(t *testing.T) {
 	var m agentruntime.RunMetrics
 	a := agentSpanEndAttrs(1, 0, "openai", "codex", &m)
-	assert.Contains(t, a, attribute.String(attrCostStatus, costStatusNotReported))
+	assert.Contains(t, a, costStatusNotReported.attr())
 	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0))
 
 	m.CostReported = true
 	a = agentSpanEndAttrs(1, 0, "anthropic", "claude", &m)
-	assert.Contains(t, a, attribute.String(attrCostStatus, costStatusReported))
+	assert.Contains(t, a, costStatusReported.attr())
 	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0))
 }
 
@@ -887,7 +887,7 @@ func TestAggregateRunMetrics_CostStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		iterations []iteration
-		status     string
+		status     CostStatus
 		cost       float64
 	}{
 		{"codex reports no cost", []iteration{{0, false}}, costStatusNotReported, 0},
@@ -1823,12 +1823,12 @@ func TestHandleRunCancellation(t *testing.T) {
 		require.NoError(t, err)
 		var written map[string]any
 		require.NoError(t, json.Unmarshal(raw, &written))
-		assert.Equal(t, costStatusPartial, written["cost_status"])
+		assert.Equal(t, string(costStatusPartial), written["cost_status"])
 		assert.InDelta(t, 0.42, written["total_cost_usd"], 1e-9)
 
 		agent := agent0(rec.Ended())
 		require.NotNil(t, agent)
-		assert.Equal(t, costStatusNotReported, spanAttrMap(agent)[attrCostStatus].AsString())
+		assert.Equal(t, string(costStatusNotReported), spanAttrMap(agent)[attrCostStatus].AsString())
 	})
 	t.Run("cancellation ends open tool spans as unanswered in the file sink", func(t *testing.T) {
 		// The stop path is the one where a call has no result by design;

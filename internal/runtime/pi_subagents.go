@@ -32,8 +32,9 @@ const piSubagentUnknownModel = "unknown"
 // piSubagentUsageRecord is the line shape fullsend-agent.js writes. Fields
 // the runner does not aggregate (description, stopReason, durationMs) are
 // left out: the child session transcript carries them. CostReported is true
-// when one of the child's assistant messages carried a cost, so a Cost of 0
-// without it is a missing cost, not a real one (#10006).
+// when one of the child's assistant messages carried a cost object; the
+// runner decides with priceListCostReported whether its Cost was reported
+// (#10006).
 type piSubagentUsageRecord struct {
 	Model string `json:"model"`
 	Usage struct {
@@ -109,6 +110,11 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		CostUSD:                  m.TotalCostUSD,
 		CostReported:             m.CostReported,
 	})
+	// The iteration's cost is reported when the parent's or any child's was.
+	// One that was not reported has a cost of 0, so an iteration that is not
+	// reported still has a total of 0, and each usage <model> span shows
+	// which model's cost is missing.
+	reported := m.CostReported
 	for _, rec := range records {
 		key := strings.TrimSpace(rec.Model)
 		if key == "" {
@@ -126,8 +132,10 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 			CacheCreationInputTokens: nonNegative(rec.Usage.CacheWrite),
 			CacheReadInputTokens:     nonNegative(rec.Usage.CacheRead),
 			CostUSD:                  nonNegativeCost(rec.Usage.Cost),
-			CostReported:             rec.Usage.CostReported,
 		}
+		u.CostReported = priceListCostReported(rec.Usage.CostReported, u.CostUSD,
+			u.InputTokens+u.OutputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens)
+		reported = reported || u.CostReported
 		addUsage(key, u)
 		m.InputTokens += u.InputTokens
 		m.OutputTokens += u.OutputTokens
@@ -136,6 +144,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		m.TotalCostUSD += u.CostUSD
 	}
 	m.PerModelUsage = per
+	m.CostReported = reported
 	return len(records), skipped
 }
 

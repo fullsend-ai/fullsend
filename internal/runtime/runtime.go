@@ -45,9 +45,10 @@ type RunMetrics struct {
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
 	// CostReported is true when the runtime reported TotalCostUSD (see
 	// ResultEvent.CostReported). It stays false for an iteration that ended
-	// before its runtime reported a cost, and on codex. On pi it is the
-	// parent's; each PerModelUsage entry carries its own. metrics.json
-	// states it once, as the run's cost_status.
+	// before its runtime reported a cost, and on codex. On pi it is true
+	// when the parent's or any sub-agent's cost was reported; each
+	// PerModelUsage entry carries its own. metrics.json states it once, as
+	// the run's cost_status.
 	CostReported bool `json:"-"`
 }
 
@@ -68,19 +69,19 @@ type ModelUsage struct {
 	// leave it zero.
 	ReasoningTokens int     `json:"reasoning_tokens,omitempty"`
 	CostUSD         float64 `json:"cost_usd"`
-	// CostReported is true when every record added to this entry carried a
-	// cost from its runtime, so CostUSD is a real cost rather than a missing
-	// one (#10006). A pi sub-agent's record says so for its own process, so
-	// it can differ from the parent's. Like RunMetrics.CostReported, it is
-	// not written to metrics.json.
+	// CostReported is true when a record added to this entry carried a cost
+	// from its runtime (#10006). A record that carried none has a cost of 0,
+	// so an entry that is not reported always has a CostUSD of 0. A pi
+	// sub-agent's record says so for its own process, so it can differ from
+	// the parent's. Like RunMetrics.CostReported, it is not written to
+	// metrics.json.
 	CostReported bool `json:"-"`
 }
 
-// Add accumulates other into u. The sum's cost is reported only when every
-// record added to it was; a zero u has had none added yet.
+// Add accumulates other into u. The sum's cost is reported when any record
+// added to it was: one that was not adds a cost of 0.
 func (u *ModelUsage) Add(other ModelUsage) {
-	reported := other.CostReported && (u.CostReported || *u == (ModelUsage{}))
-	u.CostReported = reported
+	u.CostReported = u.CostReported || other.CostReported
 	u.Requests += other.Requests
 	u.InputTokens += other.InputTokens
 	u.OutputTokens += other.OutputTokens
@@ -88,6 +89,17 @@ func (u *ModelUsage) Add(other ModelUsage) {
 	u.CacheReadInputTokens += other.CacheReadInputTokens
 	u.ReasoningTokens += other.ReasoningTokens
 	u.CostUSD += other.CostUSD
+}
+
+// priceListCostReported says whether a cost from pi or OpenCode was
+// reported. Both price usage from their own model price list and always send
+// a cost: pi 1.7.0's Usage.cost and OpenCode 1.19.1's StepFinishPart.cost
+// are required fields (pinned in images/sandbox/Containerfile). A model with
+// no price-list entry, such as a custom or inference-gateway model, gets 0.
+// So a cost of 0 for non-zero tokens is a missing price, not a real $0
+// (#10006). sawCost is whether any message or step carried a cost at all.
+func priceListCostReported(sawCost bool, cost float64, tokens int) bool {
+	return sawCost && (cost > 0 || tokens == 0)
 }
 
 // DefaultAgentPrompt is the prompt handed to the agent CLI when RunParams

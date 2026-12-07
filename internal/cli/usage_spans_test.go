@@ -365,7 +365,7 @@ func TestEmitPerModelUsageSpans_CarryCostStatus(t *testing.T) {
 
 	m := mixedVertexXAIGoogleMetrics()
 	m.CostReported = true
-	want := map[string]string{
+	want := map[string]CostStatus{
 		"anthropic-vertex/claude-sonnet-5": costStatusReported,
 		"xai-vertex/xai/grok-4.6":          costStatusReported,
 		"google-vertex/gemini-3.8-flash":   costStatusNotReported,
@@ -378,13 +378,13 @@ func TestEmitPerModelUsageSpans_CarryCostStatus(t *testing.T) {
 	emitPerModelUsageSpans(parent, "anthropic-vertex", "pi", m, nil)
 	parent.End()
 
-	got := map[string]string{}
+	got := map[string]CostStatus{}
 	for _, sp := range rec.Ended() {
 		if sp.Name() == "agent" {
 			continue
 		}
 		attrs := spanAttrMap(sp)
-		got[attrs[attrUsageModelSpec].AsString()] = attrs[attrCostStatus].AsString()
+		got[attrs[attrUsageModelSpec].AsString()] = CostStatus(attrs[attrCostStatus].AsString())
 	}
 	assert.Equal(t, want, got)
 }

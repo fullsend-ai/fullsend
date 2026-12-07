@@ -236,7 +236,7 @@ type aggregateMetrics struct {
 	// (TotalCostUSD covers those), "not_reported" for none, when
 	// TotalCostUSD is 0 because no cost was reported, not because the run
 	// was free (#10006). Empty until an iteration is aggregated.
-	CostStatus string `json:"cost_status,omitempty"`
+	CostStatus CostStatus `json:"cost_status,omitempty"`
 	TokenUsage struct {
 		Input         int `json:"input"`
 		Output        int `json:"output"`
@@ -5401,25 +5401,34 @@ func rootSpanEndAttrs(agg aggregateMetrics, runCount int) []attribute.KeyValue {
 		attribute.Int("fullsend.iterations", runCount),
 	}
 	if agg.CostStatus != "" {
-		attrs = append(attrs, attribute.String(attrCostStatus, agg.CostStatus))
+		attrs = append(attrs, agg.CostStatus.attr())
 	}
 	return attrs
 }
 
-// Values of fullsend.cost_status and of cost_status in metrics.json
-// (#10006). A runtime that reports no cost leaves fullsend.cost_usd at 0, so
-// this is how a reader tells a missing cost from a real $0.
+// CostStatus is the value of fullsend.cost_status and of cost_status in
+// metrics.json (#10006). A runtime that reports no cost leaves
+// fullsend.cost_usd at 0, so this is how a reader tells a missing cost from a
+// real $0.
+type CostStatus string
+
 const (
-	attrCostStatus        = "fullsend.cost_status"
-	costStatusReported    = "reported"
-	costStatusNotReported = "not_reported"
-	costStatusPartial     = "partial"
+	costStatusReported    CostStatus = "reported"
+	costStatusNotReported CostStatus = "not_reported"
+	costStatusPartial     CostStatus = "partial"
 )
+
+const attrCostStatus = "fullsend.cost_status"
+
+// attr is s as the fullsend.cost_status span attribute.
+func (s CostStatus) attr() attribute.KeyValue {
+	return attribute.String(attrCostStatus, string(s))
+}
 
 // costStatus is the fullsend.cost_status of one iteration or one per-model
 // usage entry: reported or not_reported. Only the run's aggregate can be
 // partial.
-func costStatus(reported bool) string {
+func costStatus(reported bool) CostStatus {
 	if reported {
 		return costStatusReported
 	}
@@ -5446,7 +5455,7 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 		boundedStringAttr("gen_ai.request.model", m.Model),
 		stringAttr("fullsend.runtime", runtimeName),
 		attribute.Float64("fullsend.cost_usd", roundUSD(m.TotalCostUSD)),
-		attribute.String(attrCostStatus, costStatus(m.CostReported)),
+		costStatus(m.CostReported).attr(),
 		attribute.Int("fullsend.tool_calls", int(m.ToolCalls.Load())),
 	}
 	// Mixed-model iterations emit gen_ai.usage.* on per-model usage

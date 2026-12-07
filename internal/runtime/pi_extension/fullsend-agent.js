@@ -666,8 +666,9 @@ function newStreamState() {
     // call or result, or an assistant message carrying a tool call or
     // thinking. A child with activity is never retried on another model.
     activity: false,
-    // costReported is set once an assistant message carries a cost, so the
-    // runner can tell a cost of 0 from a missing one.
+    // costReported is set once an assistant message carries a cost object.
+    // The runner decides from it, the cost and the tokens whether a cost of
+    // 0 is real or a model with no price.
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, costReported: false },
   };
 }

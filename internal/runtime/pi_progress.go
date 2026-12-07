@@ -361,7 +361,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	var (
 		numTurns        int
 		totalCostUSD    float64
-		costReported    bool
+		sawCost         bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -415,7 +415,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		numTurns++
 		if msg.Usage.Cost != nil {
 			totalCostUSD += msg.Usage.Cost.Total
-			costReported = true
+			sawCost = true
 		}
 		totalInput += msg.Usage.Input
 		totalOutput += msg.Usage.Output
@@ -460,10 +460,11 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	}
 
 	buildResult := func(isErr bool, errMsg, subtype string) *ResultEvent {
+		allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite
 		return &ResultEvent{
 			NumTurns:                 numTurns,
 			TotalCostUSD:             totalCostUSD,
-			CostReported:             costReported,
+			CostReported:             priceListCostReported(sawCost, totalCostUSD, allTokens),
 			IsError:                  isErr,
 			ErrorMessage:             errMsg,
 			Subtype:                  subtype,

@@ -116,7 +116,7 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 		// Accumulated state for ResultEvent synthesis.
 		numTurns        int
 		totalCostUSD    float64
-		costReported    bool
+		sawCost         bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -199,7 +199,7 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 			lastReason = evt.Part.Reason
 			if evt.Part.Cost != nil {
 				totalCostUSD += *evt.Part.Cost
-				costReported = true
+				sawCost = true
 			}
 			totalInput += evt.Part.Tokens.Input
 			totalOutput += evt.Part.Tokens.Output
@@ -244,10 +244,11 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 	// cleanly truncated stream can look successful; callers also check the
 	// exit code.
 	isError := sawError || numTurns == 0
+	allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite
 	onEvent(ResultEvent{
 		NumTurns:                 numTurns,
 		TotalCostUSD:             totalCostUSD,
-		CostReported:             costReported,
+		CostReported:             priceListCostReported(sawCost, totalCostUSD, allTokens),
 		IsError:                  isError,
 		ErrorMessage:             lastErrorMsg,
 		Subtype:                  lastReason,

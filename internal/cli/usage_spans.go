@@ -163,7 +163,7 @@ func emitPerModelUsageSpans(parent trace.Span, system, runtimeName string, m *ag
 		// Each component carries its own entry's status: a pi sub-agent's
 		// cost comes from its own process, not the parent's report.
 		attrs := append(usageComponentSpanAttrs(safeSpec, provider, model, runtimeName, u),
-			attribute.String(attrCostStatus, costStatus(u.CostReported)))
+			costStatus(u.CostReported).attr())
 		_, span := tracer.Start(ctx, usageSpanName(model),
 			trace.WithSpanKind(trace.SpanKindInternal),
 			trace.WithAttributes(attrs...),

@@ -41,35 +41,71 @@ not json
 }
 
 // TestFoldPiSubagentUsage_CostReportedPerRecord: each per-model entry says
-// whether its own records carried a cost, since a sub-agent's cost comes from
-// its own process, not the parent's (#10006). A child whose messages carried
-// none is not reported even though the parent's were, and the parent's entry
-// is not reported once it folds in a same-model child that reported none.
+// whether its own records reported a cost, since a sub-agent's cost comes
+// from its own process, not the parent's (#10006). A child whose messages
+// carried no cost, or a cost of 0 for tokens it used (a model with no price),
+// is not reported even though the parent's was. A child that started no
+// request reported a real $0, so it leaves the parent's entry reported.
 func TestFoldPiSubagentUsage_CostReportedPerRecord(t *testing.T) {
 	t.Parallel()
 	const parent = "anthropic-vertex/claude-opus-4-6"
-	const reported, silent = "xai-vertex/xai/grok-4.6", "google-vertex/gemini-3.8-flash"
-	lines := `{"seq":1,"model":"` + reported + `","usage":{"input":10,"output":2,"cost":0,"costReported":true}}
-{"seq":2,"model":"` + silent + `","usage":{"input":10,"output":2,"cost":0}}
-{"seq":3,"model":"` + parent + `","usage":{"input":10,"output":2,"cost":0,"costReported":false}}
+	const priced, unpriced, silent = "xai-vertex/xai/grok-4.6", "gateway/custom-model", "google-vertex/gemini-3.8-flash"
+	lines := `{"seq":1,"model":"` + priced + `","usage":{"input":10,"output":2,"cost":0.02,"costReported":true}}
+{"seq":2,"model":"` + unpriced + `","usage":{"input":10,"output":2,"cost":0,"costReported":true}}
+{"seq":3,"model":"` + silent + `","usage":{"input":10,"output":2,"cost":0}}
+{"seq":4,"model":"` + parent + `","usage":{"input":0,"output":0,"cost":0,"costReported":true}}
 `
-	m := &RunMetrics{TotalCostUSD: 1.5, CostReported: true}
+	m := &RunMetrics{InputTokens: 100, TotalCostUSD: 1.5, CostReported: true}
 	n, skipped := foldPiSubagentUsage([]byte(lines), parent, m)
-	assert.Equal(t, 3, n)
+	assert.Equal(t, 4, n)
 	assert.Zero(t, skipped)
 
-	assert.True(t, m.PerModelUsage[reported].CostReported, "a child that reported a cost of 0")
+	assert.True(t, m.PerModelUsage[priced].CostReported, "a child that reported a cost")
+	assert.False(t, m.PerModelUsage[unpriced].CostReported, "a child whose model has no price: 0 for tokens it used")
 	assert.False(t, m.PerModelUsage[silent].CostReported, "a child whose messages carried no cost")
-	assert.False(t, m.PerModelUsage[parent].CostReported, "the parent's entry folds in a same-model child that reported none")
-	assert.True(t, m.CostReported, "the iteration's own status stays the parent's")
-
-	alone := &RunMetrics{TotalCostUSD: 1.5, CostReported: true}
-	foldPiSubagentUsage(nil, parent, alone)
-	assert.True(t, alone.PerModelUsage[parent].CostReported, "with no child, the parent's entry is the parent's report")
+	assert.True(t, m.PerModelUsage[parent].CostReported, "a same-model child that used nothing leaves the parent's entry reported")
+	assert.True(t, m.CostReported)
+	assert.InDelta(t, 1.52, m.TotalCostUSD, 1e-9)
 }
 
-// TestModelUsageAdd_CostReported: an entry's cost is reported only when every
-// record added to it was.
+// TestFoldPiSubagentUsage_IterationCostReported: the iteration's cost is
+// reported when the parent's or any child's was, so an iteration that is not
+// reported always has a total of 0 (#10006).
+func TestFoldPiSubagentUsage_IterationCostReported(t *testing.T) {
+	t.Parallel()
+	const parent = "anthropic-vertex/claude-opus-4-6"
+	const child = "xai-vertex/xai/grok-4.6"
+	priced := `{"seq":1,"model":"` + child + `","usage":{"input":10,"output":2,"cost":0.02,"costReported":true}}` + "\n"
+	unpriced := `{"seq":1,"model":"` + child + `","usage":{"input":10,"output":2,"cost":0,"costReported":true}}` + "\n"
+	for _, tc := range []struct {
+		name           string
+		parentReported bool
+		lines          string
+		want           bool
+	}{
+		{"the parent alone, reported", true, "", true},
+		{"the parent alone, not reported", false, "", false},
+		{"a parent that reported none, with a child that did", false, priced, true},
+		{"a reported parent, with a child that reported none", true, unpriced, true},
+		{"neither reported", false, unpriced, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := &RunMetrics{InputTokens: 100, CostReported: tc.parentReported}
+			if tc.parentReported {
+				m.TotalCostUSD = 1.5
+			}
+			foldPiSubagentUsage([]byte(tc.lines), parent, m)
+			assert.Equal(t, tc.want, m.CostReported)
+			if !m.CostReported {
+				assert.Zero(t, m.TotalCostUSD, "an iteration that is not reported has a total of 0")
+			}
+		})
+	}
+}
+
+// TestModelUsageAdd_CostReported: an entry's cost is reported when any record
+// added to it was; one that was not adds a cost of 0.
 func TestModelUsageAdd_CostReported(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -80,8 +116,9 @@ func TestModelUsageAdd_CostReported(t *testing.T) {
 		{"one reported record", []bool{true}, true},
 		{"one unreported record", []bool{false}, false},
 		{"all reported", []bool{true, true}, true},
-		{"an unreported record first", []bool{false, true}, false},
-		{"an unreported record last", []bool{true, false}, false},
+		{"an unreported record first", []bool{false, true}, true},
+		{"an unreported record last", []bool{true, false}, true},
+		{"none reported", []bool{false, false}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
