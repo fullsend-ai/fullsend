@@ -96,6 +96,9 @@ fullsend
 │   ├── set          <path> <value>          # Set any writable repos.yaml field, validated against the manifest schema (comments and ordering preserved)
 │   │   ├── -f, --manifest <path>            #   Path to repos.yaml (default: repos.yaml; created if missing)
 │   │   └── --unset                          #   Remove the key at <path> instead of setting it (omit <value>)
+│   ├── migrate-tracker                      # Move legacy tracker settings in repos.yaml to connections and entity_sources (previews by default)
+│   │   ├── -f, --manifest <path>            #   Path to repos.yaml (default: repos.yaml)
+│   │   └── --write                          #   Apply the migration instead of only previewing it
 ├── agent                                    # Generate and manage agents in config (--fullsend-dir default: .fullsend)
 │   ├── new          <name>                   # Generate a complete custom agent and register it
 │   │   ├── --role <name>                    #   Mint role: triage|review|coder|retro|prioritize

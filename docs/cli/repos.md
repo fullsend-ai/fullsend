@@ -2209,7 +2209,9 @@ write the manifest:
 - **`config_base` presets.** An affected repository's `config_base` preset
   declares `tracker`, or cannot be read. The repository would inherit the
   preset's `tracker` next to the migrated connections. Migrate the preset at
-  its source first.
+  its source first. The blocker prints the source without its credentials
+  and only a fixed reason (for example the HTTP status or a line number),
+  never the loader's or parser's error text, which can echo secrets.
 - **Changed effective configuration.** A repository's effective connections,
   entity sources, `fullsend issues` default tracker or Jira project, or Jira
   polling would differ after the migration. For example, `tracker` blocks

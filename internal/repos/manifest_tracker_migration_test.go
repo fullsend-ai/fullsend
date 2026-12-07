@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -364,6 +365,39 @@ github:
 	}
 }
 
+// %q escapes quotes, backslashes, and control bytes, so a query containing
+// them defeats substring filtering of loader errors; the blockers must not
+// print loader error text at all.
+func TestMigrateManifestTracker_LoaderErrorWithEscapedQueryHidesSecret(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: 'https://user:pw9@presets.example.com/base.yaml?token=q7"secret\\x'
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+`
+	for name, load := range map[string]func(context.Context, string, string) ([]byte, error){
+		// Rejects userinfo before any network access.
+		"real loader": preset.Load,
+		"quoting loader": func(_ context.Context, source, _ string) ([]byte, error) {
+			return nil, fmt.Errorf("fetching preset from %q: connection refused", source)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: load}, "cannot be read")
+			assert.NotContains(t, blockersText(res), "q7")
+			assert.NotContains(t, blockersText(res), "pw9")
+			assert.NotContains(t, blockersText(res), "secret")
+		})
+	}
+}
+
 func TestMigrateManifestTracker_RefusesPresetTracker(t *testing.T) {
 	const manifest = `version: 1
 defaults:
@@ -390,6 +424,12 @@ github:
 	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
 		return []byte("tracker: [unterminated\n"), nil
 	}}, `config_base "https://presets.example.com/base.yaml" cannot be parsed`)
+
+	// A malformed scalar must not be echoed from the preset document.
+	res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
+		return []byte("kill_switch: s3cr3t-value-xyz\n"), nil
+	}}, `config_base "https://presets.example.com/base.yaml" cannot be parsed`)
+	assert.NotContains(t, blockersText(res), "s3cr3t-value-xyz")
 }
 
 func TestMigrateManifestTracker_MigratesMixedConfiguration(t *testing.T) {
@@ -475,7 +515,23 @@ github:
 `
 	assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
 		return nil, errors.New("connection refused")
-	}}, `config_base "https://presets.example.com/base.yaml" cannot be read (connection refused)`)
+	}}, `config_base "https://presets.example.com/base.yaml" cannot be read (the loader's error text is withheld because it can echo credentials)`)
+}
+
+func TestPresetLoadDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "canceled or timed out"},
+		{fmt.Errorf("fetching: %w", context.Canceled), "canceled or timed out"},
+		{errors.New(`preset URL must not contain userinfo, got "x"`), "must not contain userinfo"},
+		{errors.New(`fetching preset from "https://h/p": HTTP 404`), "HTTP status 404"},
+		{errors.New("preset hash mismatch: expected a, got b"), "does not match config_base.hash"},
+		{errors.New("connection refused"), "withheld"},
+	} {
+		assert.Contains(t, presetLoadDiagnostic(tc.err), tc.want)
+	}
 }
 
 func TestMigrateManifestTracker_RefusesProviderChangeAcrossLayers(t *testing.T) {

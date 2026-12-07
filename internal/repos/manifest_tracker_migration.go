@@ -3,6 +3,7 @@ package repos
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -374,13 +375,13 @@ func checkAffectedRepos(ctx context.Context, before, after *Manifest, candidates
 				display := displayPresetSource(source)
 				data, err := loadPreset(ctx, resolved.Config, resolved.ConfigHash)
 				if err != nil {
-					report("preset-load\x00"+source, fmt.Sprintf("%s: config_base %q cannot be read (%s), so it cannot be checked for inherited tracker settings; make it readable, then re-run the migration", label, display, sanitizeSourceError(err, source)))
+					report("preset-load\x00"+source, fmt.Sprintf("%s: config_base %q cannot be read (%s), so it cannot be checked for inherited tracker settings; make it readable, then re-run the migration", label, display, presetLoadDiagnostic(err)))
 					continue
 				}
 				preset = data
 				presetCfg, err := config.ParsePerRepoConfigWriter(preset)
 				if err != nil {
-					report("preset-parse\x00"+source, fmt.Sprintf("%s: config_base %q cannot be parsed (%s); fix it, then re-run the migration", label, display, sanitizeSourceError(err, source)))
+					report("preset-parse\x00"+source, fmt.Sprintf("%s: config_base %q cannot be parsed (%s); fix it, then re-run the migration", label, display, presetParseDiagnostic(err)))
 					continue
 				}
 				if presetCfg.IssueTracking() != nil {
@@ -452,30 +453,46 @@ func displayPresetSource(source string) string {
 	return u.Redacted()
 }
 
-// sanitizeSourceError returns err's text with the credential-bearing parts
-// of source (the raw source, its u.Redacted() form, userinfo password, query,
-// and fragment) replaced. Loaders echo the source in several shapes, for
-// example the preset loader's userinfo rejection prints u.Redacted(), which
-// still carries the query and fragment, so each part is removed on its own.
-func sanitizeSourceError(err error, source string) string {
+var (
+	presetHTTPStatusRE = regexp.MustCompile(`HTTP ([1-5][0-9]{2})\b`)
+	yamlLineRE         = regexp.MustCompile(`\bline ([0-9]+):`)
+)
+
+// presetLoadDiagnostic classifies a preset loader error into a fixed,
+// credential-free phrase. Loader errors echo the source URL (quoted with %q,
+// so escapes defeat any substring filtering) and preset content, so the error
+// text itself is never printed; only fixed phrases and digits extracted from
+// the text are.
+func presetLoadDiagnostic(err error) string {
 	msg := err.Error()
-	u, perr := url.Parse(source)
-	if perr != nil || u.Scheme == "" {
-		return msg
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "the request was canceled or timed out"
+	case strings.Contains(msg, "must not contain userinfo"):
+		return "the source URL must not contain userinfo"
+	case strings.Contains(msg, "unsupported URL scheme"):
+		return "unsupported source scheme: only local paths and https:// URLs are supported"
+	case strings.Contains(msg, "hash mismatch"):
+		return "the preset content does not match config_base.hash"
+	case strings.Contains(msg, "exceeds maximum size"):
+		return "the preset exceeds the maximum size"
+	case strings.Contains(msg, "is empty"):
+		return "the preset is empty"
 	}
-	display := displayPresetSource(source)
-	msg = strings.ReplaceAll(msg, source, display)
-	msg = strings.ReplaceAll(msg, u.Redacted(), display)
-	secrets := []string{u.RawQuery, u.Fragment, u.RawFragment, u.EscapedFragment()}
-	if pw, ok := u.User.Password(); ok {
-		secrets = append(secrets, pw)
+	if m := presetHTTPStatusRE.FindStringSubmatch(msg); m != nil {
+		return "HTTP status " + m[1]
 	}
-	for _, s := range secrets {
-		if s != "" {
-			msg = strings.ReplaceAll(msg, s, "xxxxx")
-		}
+	return "the loader's error text is withheld because it can echo credentials"
+}
+
+// presetParseDiagnostic reports a preset parse failure by line number only.
+// Parser errors can echo scalar values from the preset document, which may
+// contain secrets, so the error text is never printed.
+func presetParseDiagnostic(err error) string {
+	if m := yamlLineRE.FindStringSubmatch(err.Error()); m != nil {
+		return "invalid preset content near line " + m[1]
 	}
-	return msg
+	return "invalid preset content"
 }
 
 // trackerReferenceBlocker reports agents of layer whose harness block
