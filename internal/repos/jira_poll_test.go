@@ -918,7 +918,8 @@ func TestCheckJiraProjectMembersSupport(t *testing.T) {
 	}{
 		{name: "absent", ref: "old"},
 		{name: "current", key: true},
-		{name: "supported", key: true, ref: "new", content: "CheckProjectMembers *bool `yaml:\"check_project_members,omitempty\"`"},
+		{name: "supported", key: true, ref: "new", content: "# capability: jira-check-project-members\n3\n"},
+		{name: "tag alone is not support", key: true, ref: "tag", content: `// yaml:"check_project_members,omitempty"`, want: "does not support"},
 		{name: "old", key: true, ref: "old", content: "old config", want: "does not support"},
 		{name: "missing", key: true, ref: "old", want: "does not support"},
 		{name: "installed old", key: true, installed: "old", want: "does not support"},
@@ -932,7 +933,7 @@ func TestCheckJiraProjectMembersSupport(t *testing.T) {
 			if ref == "" {
 				ref = tc.installed
 			}
-			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/internal/config/config.go@"+ref] = []byte(tc.content)
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/internal/config/managed-config-schema@"+ref] = []byte(tc.content)
 			if tc.fetchError {
 				fc.Errors["GetFileContentAtRef"] = errors.New("upstream unavailable")
 			}
@@ -970,7 +971,7 @@ func TestCheckJiraProjectMembersSupport_UserCaller(t *testing.T) {
 		name, uses, content, want string
 		callerError, sourceError  bool
 	}{
-		{name: "supported", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@new", content: `yaml:"check_project_members,omitempty"`},
+		{name: "supported", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@new", content: "# capability: jira-check-project-members\n3\n"},
 		{name: "old", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@old", want: "does not support"},
 		{name: "unlocated", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml"},
 		{name: "local", uses: "./.github/workflows/reusable-poll-jira.yml"},
@@ -985,7 +986,7 @@ func TestCheckJiraProjectMembersSupport_UserCaller(t *testing.T) {
 			if tc.callerError {
 				fc.GetFileContentErrors = map[string]error{"group/project/" + scaffold.JiraPollCallerPath: errors.New("caller unavailable")}
 			}
-			fc.FileContentsRef["upstream/project/internal/config/config.go@new"] = []byte(tc.content)
+			fc.FileContentsRef["upstream/project/internal/config/managed-config-schema@new"] = []byte(tc.content)
 			if tc.sourceError {
 				fc.Errors["GetFileContentAtRef"] = errors.New("source unavailable")
 			}
@@ -997,4 +998,10 @@ func TestCheckJiraProjectMembersSupport_UserCaller(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJiraProjectMembersCapabilityDeclaration(t *testing.T) {
+	content, err := os.ReadFile("../config/managed-config-schema")
+	require.NoError(t, err)
+	assert.Contains(t, strings.Split(string(content), "\n"), jiraProjectMembersCapabilityMarker)
 }

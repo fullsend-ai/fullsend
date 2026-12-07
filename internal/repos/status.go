@@ -402,7 +402,7 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 	}
 	// jiraAuthorizationEnvError is the configuration error install would fail
 	// on: the release the repository's jobs run cannot load a config that uses
-	// groups_from or accounts_from.
+	// groups_from, accounts_from or check_project_members.
 	jiraAuthorizationEnvError := func() error {
 		if !presetLoaded {
 			return nil
@@ -412,7 +412,11 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 			return nil
 		}
 		d := convergeDiscovery{resolved: cfg, components: components, jira: jira}
-		return checkJiraAuthorizationEnvSupport(ctx, d, ConvergeConfig{UpstreamRef: dcfg.UpstreamRef, UpstreamTag: dcfg.UpstreamTag}, resolver)
+		convergeCfg := ConvergeConfig{UpstreamRef: dcfg.UpstreamRef, UpstreamTag: dcfg.UpstreamTag}
+		if err := checkJiraProjectMembersSupport(ctx, d, convergeCfg, resolver); err != nil {
+			return err
+		}
+		return checkJiraAuthorizationEnvSupport(ctx, d, convergeCfg, resolver)
 	}
 	if !anyComponentPresent(components) {
 		// Leftover credentials of an unselected method are drift even

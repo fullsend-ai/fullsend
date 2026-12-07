@@ -7,4 +7,7 @@
 # groups_from and accounts_from (#9132) did not increment it, although older
 # releases reject them: install and status refuse them for an older ref with
 # checkJiraAuthorizationEnvSupport (internal/repos/jira_poll.go).
+# check_project_members is likewise gated by checkJiraProjectMembersSupport;
+# preserve its capability line below across parser refactors.
+# capability: jira-check-project-members
 3

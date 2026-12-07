@@ -2103,3 +2103,21 @@ func TestReadWorkflowRef_NonNotFoundError(t *testing.T) {
 	assert.Contains(t, err.Error(), "network timeout")
 	assert.Empty(t, ref)
 }
+
+func TestStatus_JiraProjectMembersRejectsOldPin(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("installed=%t", installed), func(t *testing.T) {
+			fc := newFakeClientForBatch("acme/api")
+			m := jiraManifest(t, jiraPollEnabledConfig+"authorization:\n  - provider: jira\n    check_project_members: false\n")
+			m.GitHub.Repos[0].FullsendRef = "v0.54.0"
+			if installed {
+				populateInstalledRepo(t, fc, "acme", "api", "v0.54.0", "https://mint.example.com", "us-east1")
+			}
+			result, err := Status(t.Context(), m, newTestClientFactory(fc), 1, nil)
+			require.NoError(t, err)
+			require.Len(t, result.Repos, 1)
+			assert.Contains(t, result.Repos[0].Error, "does not support check_project_members")
+			assert.Empty(t, jiraSecretWrites(fc))
+		})
+	}
+}

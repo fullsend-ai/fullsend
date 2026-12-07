@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -549,9 +550,13 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 	return actions
 }
 
+// jiraProjectMembersCapabilityMarker is a stable line in the managed schema
+// declaration, independent of the parser struct layout and YAML tag formatting.
+const jiraProjectMembersCapabilityMarker = "# capability: jira-check-project-members"
+
 // checkJiraProjectMembersSupport rejects pinned CLIs that cannot parse the new
-// key, before install writes config. Inspect the parser at the execution ref;
-// workflow secret markers do not establish CLI configuration support.
+// key, before install writes config. Read its stable capability declaration at
+// the execution ref; workflow secret markers do not establish CLI support.
 func checkJiraProjectMembersSupport(ctx context.Context, d convergeDiscovery, cfg ConvergeConfig, resolver *RefResolver) error {
 	if !d.jira.checkProjectMembersSet || d.resolved.Vendor {
 		return nil
@@ -561,11 +566,11 @@ func checkJiraProjectMembersSupport(ctx context.Context, d convergeDiscovery, cf
 		if resolver == nil {
 			return fmt.Errorf("%s/%s: %s %q cannot be checked for check_project_members support without an upstream GitHub client", resolved.Owner, resolved.Repo, source, ref)
 		}
-		content, err := resolver.client.GetFileContentAtRef(ctx, owner, repo, "internal/config/config.go", ref)
+		content, err := resolver.client.GetFileContentAtRef(ctx, owner, repo, config.ManagedConfigSchemaDeclarationPath, ref)
 		if err != nil && !forge.IsNotFound(err) {
 			return fmt.Errorf("%s/%s: checking %s %q for check_project_members support: %w", resolved.Owner, resolved.Repo, source, ref, err)
 		}
-		if err != nil || !bytes.Contains(content, []byte(`yaml:"check_project_members,omitempty"`)) {
+		if err != nil || !slices.Contains(strings.Split(string(content), "\n"), jiraProjectMembersCapabilityMarker) {
 			return fmt.Errorf("%s/%s: %s %q does not support check_project_members; update the reference to a release that includes it before adding the key", resolved.Owner, resolved.Repo, source, ref)
 		}
 		return nil
