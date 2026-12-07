@@ -88,6 +88,51 @@ gate needs: tool versions, schema, secrets or permissions. Additive
 changes, such as a new optional input or a longer timeout, do not need a
 bump.
 
+## A4. Check the image builds
+
+Sandbox Images and Runner Image run on `main` pushes as well as tags,
+and neither is part of the release gate. A broken build on `main` is
+usually broken on the tag too: v0.57.0 shipped with no runner image,
+and every GitLab job failed to pull it. Check the latest runs:
+
+```
+gh run list --workflow=sandbox-images.yml --branch main --limit=3
+gh run list --workflow=runner-image.yml --branch main --limit=3
+```
+
+A failure on the latest `main` run is a NO-GO until it is fixed or
+shown to be a flake. List the image changes since the last final; the
+repin issue (SKILL.md step 8) quotes them:
+
+```
+git log --oneline --no-merges <previous-final>..origin/main -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml
+```
+
+## A5. List PRs the hold window will block
+
+From the RC push until the final tag, PRs touching the images must not
+merge (SKILL.md step 7). List the open ones so their owners can be told:
+
+```
+gh pr list --state open --limit 100 --json number,title,files \
+  --jq '.[] | select([.files[].path] | any(startswith("images/sandbox") or startswith("images/code") or . == ".github/workflows/sandbox-images.yml")) | "#\(.number) \(.title)"'
+```
+
+## A6. Confirm carry-in items
+
+Ask the user whether anyone asked for specific changes to ship in this
+release, for example a fix for a security advisory that is still a
+draft, or a sandbox tool bump with a note for the release text. For
+each one, confirm its merge commit is on `main`:
+
+```
+git merge-base --is-ancestor <merge-sha> origin/main && echo included
+```
+
+Record how each item must be described. A fix for a draft advisory gets
+neutral wording (SKILL.md step 11) and its owner is told the version at
+step 14.
+
 ## B. Audit scaffold and template changes
 
 ```
@@ -180,6 +225,9 @@ Summarize findings to the user in a table:
 |------|---------|-----------|
 | Reusable workflows | ... | No/Yes |
 | Functional-tests gate pin | current / needs bump | — |
+| Image builds on `main` (sandbox, runner) | ... | — |
+| PRs held during the release | ... | — |
+| Carry-in items | ... | No/Yes |
 | Scaffold templates | ... | No/Yes |
 | CLI / internal | ... | No/Yes |
 

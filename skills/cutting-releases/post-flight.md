@@ -9,18 +9,21 @@ step F.
 
 ## A. Wait for CI workflows
 
-Wait for the Release workflow and the Sandbox Images workflow, both
-triggered by the `v*` tag push, to complete. Sandbox Images also runs
-on `main` pushes, so scope both lists to the tag:
+Wait for the Release, Sandbox Images and Runner Image workflows, all
+triggered by the `v*` tag push, to complete. The image workflows also
+run on `main` pushes, so scope each list to the tag:
 
 ```
 gh run list --workflow=release.yml --branch <tag> --limit=1
 gh run list --workflow=sandbox-images.yml --branch <tag> --limit=1
+gh run list --workflow=runner-image.yml --branch <tag> --limit=1
 ```
 
-Both must pass before proceeding. If either fails, investigate and
-resolve before continuing — a broken release or sandbox image affects
-all downstream consumers.
+All three must pass before proceeding. If one fails, investigate and
+resolve before continuing — a broken release or image affects all
+downstream consumers. Re-run a flake with `gh run rerun <run-id>
+--failed`. If a re-run cannot fix it, cut a new patch release; never
+push a locally built image to the registry by hand.
 
 ## B. Verify the release artifacts
 
@@ -108,6 +111,25 @@ Expect one line per harness that pins an image, each with an RC digest.
 Empty output or an error means the check did not run — treat it as a
 failure, not a pass.
 
+## B4. Verify the runner image
+
+GitLab installs render `ghcr.io/fullsend-ai/fullsend-runner:<version>`
+into their dispatcher, poll and agent jobs, so a release without it
+breaks every GitLab job. For a final, check both `X.Y.Z` and `latest`
+on both architectures (an RC tag gets `X.Y.Z-rc.N` only):
+
+```
+for tag in X.Y.Z latest; do for arch in amd64 arm64; do
+  skopeo inspect --override-os linux --override-arch $arch --no-tags docker://ghcr.io/fullsend-ai/fullsend-runner:$tag \
+    | jq -r --arg t "$tag" '"\($t) \(.Architecture) \(.Labels["org.opencontainers.image.revision"]) \(.Labels["org.opencontainers.image.version"])"'
+done; done
+```
+
+Expect four lines. Each must show the requested architecture and a
+`revision` equal to the tag's commit (`git rev-parse <tag>^{commit}`).
+A missing tag, a missing architecture or another revision is a
+blocker: fix it with a new patch release, not a hand-pushed image.
+
 ## C. Skip fullsend-ai repos
 
 The `fullsend-ai/.fullsend` repo references reusable workflows via
@@ -156,6 +178,31 @@ gh run rerun <run-id> --failed --repo <org/repo>
 If blank, skip this step — not all admins have access to every
 enrolled org.
 
+## D2. Rebuild the versioned docs
+
+The docs site builds a copy for the latest patch of each of the newest
+`MVB_MAX_MINORS` minors (`docs/.vitepress/config.ts`). It lists the git
+tags at build time, but a tag push does not trigger Build Site, so a
+final's docs appear only after the next site build. Build Site has no
+manual trigger: re-run its latest successful `main` run, which fetches
+the tags again. Its success triggers Deploy Site.
+
+```
+gh run list --workflow=site-build.yml --branch main --status success --limit=1
+gh run rerun <run-id>
+gh run list --workflow=site-deploy.yml --limit=1
+```
+
+When Deploy Site succeeds, check the new version's docs:
+
+```
+curl -s -o /dev/null -w '%{http_code}\n' https://fullsend.sh/docs/v/vX.Y.Z/
+```
+
+Expect `200`. A new minor pushes the oldest minor out, so its
+`/docs/v/` URL starts returning `404`. That is expected, and it keeps
+the site under Cloudflare's per-deploy file limit.
+
 ## E. Present post-flight summary
 
 Summarize results to the user:
@@ -167,8 +214,10 @@ Summarize results to the user:
 Note: `fullsend-ai` repos are excluded from this table — they use
 `@main` and were checked during pre-flight.
 
-Also report B2 (repin included, `v0` moved on both repos) and B3
-(harness pins match the RC digests). A failure in either is a blocker.
+Also report B2 (repin included, `v0` moved on both repos), B3
+(harness pins match the RC digests) and B4 (runner image tags, both
+architectures, revision). A failure in any of them is a blocker. Report
+D2 (versioned docs return 200).
 
 Distinguish between:
 - **Release-related failures** — workflow resolution errors, missing

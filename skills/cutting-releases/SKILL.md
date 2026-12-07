@@ -4,7 +4,7 @@ description: >
   Use when the user wants to tag a release, cut a release candidate, or ship a
   new version. Also use when asking about release process, versioning, or how
   GoReleaser is configured.
-allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(git checkout:*), Bash(git fetch:*), Bash(skopeo inspect:*), Bash(grep:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*)
+allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(gh issue:*), Bash(git checkout:*), Bash(git fetch:*), Bash(git merge-base:*), Bash(skopeo inspect:*), Bash(grep:*), Bash(curl:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*), Bash(bash skills/merge-queue/scripts/enqueue-pr.sh:*)
 ---
 
 # Cutting Releases
@@ -113,6 +113,8 @@ GoReleaser's `name_template` (see `.goreleaser.yml`).
 ```
 git push origin vX.Y.Z-rc.N
 gh run list --workflow=release.yml --branch vX.Y.Z-rc.N --limit=1
+gh run list --workflow=sandbox-images.yml --branch vX.Y.Z-rc.N --limit=1
+gh run list --workflow=runner-image.yml --branch vX.Y.Z-rc.N --limit=1
 ```
 
 Expect about 15 minutes before anything is published: the gate runs
@@ -121,12 +123,16 @@ suite takes about 45; see Notes).
 When it passes, GoReleaser publishes the `vX.Y.Z-rc.N` binaries as a
 prerelease. `v0` does not move, but `tag-agents` tags
 `fullsend-ai/agents` at `vX.Y.Z-rc.N`. The images come from the
-separate Sandbox Images run for the same tag push.
+separate Sandbox Images and Runner Image runs for the same tag push.
+Neither is part of the release gate, so watch all three runs. A failed
+Runner Image run on the RC is a blocker: fix it on `main` and cut
+`rc.N+1`.
 
 **Hold window:** from this push until the final tag is pushed, do not
 merge PRs touching `images/sandbox`, `images/code` or
 `.github/workflows/sandbox-images.yml` — any such merge forces
-`rc.N+1` at step 9.
+`rc.N+1` at step 9. Tell the owners of the open PRs that pre-flight
+step A5 listed, and tell them again when step 14 lifts the hold.
 
 If the run fails, see "When a release run fails" in Notes.
 
@@ -165,15 +171,63 @@ digests. The final tag waits until this repin PR is merged.
    ```
 
    Expect one line per harness that pins an image; empty output or an
-   error means discovery failed — stop. This skill can't clone or open
-   PRs in agents, so use `AskUserQuestion` to give the user the
-   discovered lines and both RC digests, and ask them to open the repin
-   PR with
-   [fullsend-ai/agents#1570](https://github.com/fullsend-ai/agents/pull/1570)
-   as the template: each `image:` gets the matching index digest
-   (`@sha256:...`), never a tag or a per-platform digest.
+   error means discovery failed — stop. Each `image:` gets the matching
+   index digest (`@sha256:...`), never a tag or a per-platform digest.
 
-4. **Wait for the repin PR to merge,** and record its merge commit as
+   File the repin as an issue on `fullsend-ai/agents` and let the code
+   agent open the PR. The issue body needs:
+
+   - **What:** repin the fleet harness images to the `vX.Y.Z-rc.N`
+     builds; the final tag waits on it. List the image source changes
+     since the last final (pre-flight step A4).
+   - **Exact change:** a table with one row per image: the harness
+     files, the old digest and the new digest. Say "change the digest
+     only; change no other files".
+   - **How to check:** the two `skopeo inspect` commands above and the
+     `<rc-sha>` the `org.opencontainers.image.revision` label must
+     show.
+   - **Done when:** `grep -rn 'image:.*fullsend-\(sandbox\|code\)'
+     harness/` prints exactly the discovered lines with the new
+     digests, and the PR title is `chore(harness): pin fleet images to
+     the vX.Y.Z-rc.N release builds`.
+   - Links to the previous repin PRs, for example
+     [fullsend-ai/agents#2222](https://github.com/fullsend-ai/agents/pull/2222).
+
+   ```
+   gh issue create --repo fullsend-ai/agents --title "Repin fleet harness images to the vX.Y.Z-rc.N release builds" --body-file <issue.md>
+   ```
+
+   Then start the code agent with a comment of exactly two lines. Keep
+   the scope in the issue body, not in the comment. The second line
+   matters: agents' `post-code.sh` discards a run whose commits carry a
+   `Signed-off-by` trailer.
+
+   ```
+   /fs-code
+   no `git commit -s`
+   ```
+
+   If you cannot write to agents, use `AskUserQuestion` to hand the
+   issue text to the user instead.
+
+4. **Review, approve and enqueue the repin PR.** The code agent's PR
+   comes from a branch named `agent/<issue>-...`, usually within 15
+   minutes. Before approving, check that `gh pr diff <n> --repo
+   fullsend-ai/agents` changes only the `image:` lines, each to the
+   new digest. Once the checks pass, approve the PR and add it to the
+   merge queue:
+
+   ```
+   gh pr review <n> --repo fullsend-ai/agents --approve
+   bash skills/merge-queue/scripts/enqueue-pr.sh https://github.com/fullsend-ai/agents/pull/<n>
+   ```
+
+   The queue refuses a PR whose required checks failed. For a flake
+   (for example a tool download that returns an HTTP error), re-run the
+   failed jobs with `gh run rerun <run-id> --failed --repo
+   fullsend-ai/agents`, then enqueue again.
+
+5. **Wait for the repin PR to merge,** and record its merge commit as
    `<repin-merge-sha>` (`gh pr view <n> --repo fullsend-ai/agents
    --json mergeCommit --jq .mergeCommit.oid`); post-flight B2 needs it.
 
@@ -233,7 +287,10 @@ summary highlighting the changes that matter most to end users.
    **`fullsend init`**). Use code fences where showing a command or config
    snippet helps illustrate a change. Skip items that have no user-visible
    effect. Full coverage of every change is a non-goal — clarity and impact
-   are the goals.
+   are the goals. A fix for a security advisory that is still a draft
+   (pre-flight step A6) is described by its user-visible effect only:
+   no advisory id and no security or vulnerability wording until the
+   advisory is published. If it is breaking, still list it as breaking.
 4. **Present the draft to the user.** Use `AskUserQuestion` to show the
    proposed highlights text and ask:
 
@@ -278,6 +335,33 @@ bash skills/cutting-releases/scripts/install-binary.sh <tag> [install-dir]
 
 The script downloads the archive, verifies its SHA-256 checksum, and
 installs the binary as `fullsend-<tag>` so multiple versions can coexist.
+
+### 13. Draft the announcement
+
+If the user posts releases to a chat channel, draft the post from the
+confirmed highlights. Lead with what users must do: upgrade steps,
+then breaking changes under a "Check before upgrading" heading, then
+the other changes as short bullets. Link to the release and to the
+versioned docs (`https://fullsend.sh/docs/v/vX.Y.Z/...`), which exist
+only after post-flight step D2.
+
+Check every link before handing the draft over. Each must return 200,
+and each `#anchor` must exist as an `id` on its page:
+
+```
+curl -s -L -o page.html -w '%{http_code}\n' <url-without-anchor>
+grep -c 'id="<anchor>"' page.html
+```
+
+Show the draft with `AskUserQuestion`; the user posts it.
+
+### 14. Close out
+
+- **Lift the hold window.** Tell the owners of the held image PRs
+  (step 7) that they can merge.
+- **Report shipped security fixes.** For each draft advisory fix from
+  pre-flight step A6, tell the advisory owner the first version that
+  contains it, so they can set the patched version and publish.
 
 ## Notes
 
