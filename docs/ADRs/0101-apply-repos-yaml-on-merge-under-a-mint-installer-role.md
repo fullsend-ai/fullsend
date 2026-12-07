@@ -64,16 +64,34 @@ key in the repository.
 - **Keep the admin-run install.** This option adds no new privileged
   automation. But upgrades continue to wait for admins, and repositories
   continue to drift.
+- **A dedicated install App with its private key in a deployment
+  environment.** The org makes an App for install only. Its private key is an
+  environment secret. The environment lets only the default branch deploy, so
+  a workflow on another branch cannot read the key.
+  `actions/create-github-app-token` then gives each repository a token for
+  that repository only. One central manifest repository can apply its
+  manifests to all the repositories that they list. A team uses this design
+  today
+  ([fullsend#10013](https://github.com/fullsend-ai/fullsend/issues/10013#issuecomment-7490990348)).
+  It needs no change to the mint. But each org that adopts it must make and
+  operate an App. A long-lived key that can write secrets and workflows is
+  then in a repository, not only in the mint. A repository admin can change
+  the branch policy of the environment, and the key then becomes available to
+  other branches. This does not agree with ADR 0029.
 - **A per-repository or per-org App with its private key in a repository
-  secret.** `actions/create-github-app-token` can use this key. But each
-  adopting repository then holds a long-lived key that can write secrets and
-  workflows. This does not agree with ADR 0029.
+  secret.** This is the same as the option above, but without the
+  environment. Any workflow on any branch can read a repository secret. Thus
+  this option is weaker than the option above.
 - **A hosted service that receives webhooks and applies changes.** The
   repository holds no key. But fullsend must operate and secure one more
   service. Actions already runs all other fullsend jobs.
 - **A managed workflow that receives an `installer` token from the mint.** The
   keys stay in the mint. The workflow uses the provenance checks and privilege
-  levels that the mint has now. It runs where fullsend runs now.
+  levels of the mint. Adopting repositories make no App and hold no key. It
+  runs where fullsend runs now. But the mint must change first: today it
+  cannot limit a level to one workflow, event and branch. A repository can
+  apply only its own `repos.yaml`. A central manifest repository cannot apply
+  to other repositories.
 
 ## Decision
 
@@ -81,6 +99,11 @@ We use a managed `repos.yaml` workflow. This workflow applies the manifest
 after a merge, with a token from a new mint `installer` role. Thus a reviewed
 merge changes the installation of a repository, not an admin on a local
 computer.
+
+We use the mint and not an install App with its key in an environment,
+because then adopting repositories make no App and hold no key (ADR 0029).
+The cost is a change to the mint, and no apply from a central manifest
+repository to other repositories.
 
 - **Managed workflow.** `repos install` adds a thin caller workflow next to the
   shim. The caller calls a reusable workflow in `fullsend-ai/fullsend` at the
