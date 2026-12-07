@@ -114,6 +114,11 @@ dispatch. On a GitHub fork PR, labels never start dispatch (the
 `workflow_run` path), so the label is read from the API on each of
 those events.
 
+This label is a manual pause. Automatic cost controls that skip review
+without a human label (for example draft synchronize, unchanged effective
+diff after a dismissed approval, or `ready-for-merge` synchronize) stay
+out of scope here; see #1014, #1356, #6950, and #9985.
+
 These outcome labels are applied by the review post-script based on the
 review outcome.
 
