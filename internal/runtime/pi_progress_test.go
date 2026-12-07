@@ -484,6 +484,18 @@ func TestParsePiStream_OversizedAgentEnd(t *testing.T) {
 		assert.True(t, got.IsError)
 		assert.Equal(t, "aborted", got.Subtype)
 	})
+	t.Run("aborted settlement keeps a more specific error", func(t *testing.T) {
+		got := parse(t, messageEnd, end(history, "error", false), `{"type":"agent_settled","aborted":true}`)
+		assert.True(t, got.IsError)
+		assert.Equal(t, "error", got.Subtype)
+	})
+	t.Run("earlier oversized assistant still recovers the final outcome", func(t *testing.T) {
+		want := parse(t, messageEnd, `{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop"}],"willRetry":false}`, settled)
+		earlier := `{"role":"assistant","content":"` + history + `","stopReason":"length"}`
+		terminal := `{"type":"agent_end","messages":[` + earlier + `,{"role":"assistant","stopReason":"stop"}],"willRetry":false}`
+		require.Greater(t, len(terminal), streamBufSize)
+		assert.Equal(t, want, parse(t, messageEnd, terminal, settled))
+	})
 	t.Run("successful retry clears the failed attempt", func(t *testing.T) {
 		got := parse(t, messageEnd, end(history, "error", true), `{"type":"agent_start"}`, messageEnd, end(history, "stop", false), settled)
 		assert.False(t, got.IsError)

@@ -114,9 +114,12 @@ func readPiAgentEnd(br *bufio.Reader, fragment []byte) ([]byte, error) {
 	}
 	finishMessage := func() {
 		if oversized {
-			// A single oversized assistant may have lost its message_end
-			// as well. Its stop reason cannot be recovered safely.
-			valid = piNonAssistantMessage.Match(message)
+			// An oversized non-assistant entry is skipped. An oversized
+			// assistant is the latest outcome we cannot read, so drop any
+			// earlier assistant and keep scanning for a later readable one.
+			if !piNonAssistantMessage.Match(message) {
+				lastAssistant = lastAssistant[:0]
+			}
 		} else {
 			var msg piWireMessage
 			if err := json.Unmarshal(message, &msg); err != nil {
@@ -175,7 +178,7 @@ func readPiAgentEnd(br *bufio.Reader, fragment []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if !valid || tail == nil {
+	if !valid || tail == nil || len(lastAssistant) == 0 {
 		return nil, nil
 	}
 	line := append([]byte(header), lastAssistant...)
@@ -860,7 +863,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 				if json.Unmarshal(line, &settled) != nil {
 					continue
 				}
-				if settled.Aborted && !pendingResult.IsError {
+				if pendingResult != nil && settled.Aborted && !pendingResult.IsError {
 					pendingResult.IsError = true
 					pendingResult.Subtype = "aborted"
 				}
