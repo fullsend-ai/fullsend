@@ -38,6 +38,7 @@ func maybeConvergeGitLabTriggerAccount(ctx context.Context, opts *reposInstallCo
 	repoFullName := owner + "/" + repo
 	if opts.dryRun {
 		printer.StepInfo(fmt.Sprintf("[%s] Would converge the GitLab trigger account", repoFullName))
+		reportGitLabDryRunDispatchExtraWork(ctx, client, printer, owner, repo)
 		return nil
 	}
 	info, err := client.GetRepo(ctx, owner, repo)
@@ -410,6 +411,30 @@ func reportGitLabTriggerDispatchGate(ctx context.Context, client forge.Client, a
 // that cannot complete is reported the same way and does not fail the install.
 // Findings embed repository text, so each one is sanitized for display.
 func reportGitLabDeferredDispatchExtraWork(ctx context.Context, client forge.Client, printer *ui.Printer, owner, repo, branch string) {
+	reportGitLabDispatchExtraWork(ctx, client, printer, owner, repo, branch,
+		"including the managed polling schedules that run on the current dispatch path. Polling stays the dispatch path; these findings also defer trigger dispatch activation")
+}
+
+// reportGitLabDryRunDispatchExtraWork previews the same unrelated-work scan in
+// a dry run, which returns before the trigger account and the dispatch gate
+// are reached (#10113). The scan only reads the committed CI files on the
+// default branch, so the preview reports what the real install would. On a
+// project that has no installation yet, only the committed root .gitlab-ci.yml
+// exists, and that is where user jobs live. A default branch or scan that
+// cannot be read is reported as a warning and does not fail the dry run.
+func reportGitLabDryRunDispatchExtraWork(ctx context.Context, client forge.Client, printer *ui.Printer, owner, repo string) {
+	info, err := client.GetRepo(ctx, owner, repo)
+	if err != nil {
+		printer.StepWarn(fmt.Sprintf("[%s] Could not verify that unrelated CI jobs are excluded from Fullsend's scheduled, trigger and agent child pipelines: %s", scaffold.SanitizeDisplayText(owner+"/"+repo), scaffold.SanitizeDisplayText(repos.SafeAPIError("reading the repository", err).Error())))
+		return
+	}
+	reportGitLabDispatchExtraWork(ctx, client, printer, owner, repo, info.DefaultBranch,
+		"including the managed polling schedules this install would run there. These findings would also defer trigger dispatch activation")
+}
+
+// reportGitLabDispatchExtraWork runs repos.GitLabDispatchExtraWorkProblems and
+// prints each finding as a warning after a heading that ends with detail.
+func reportGitLabDispatchExtraWork(ctx context.Context, client forge.Client, printer *ui.Printer, owner, repo, branch, detail string) {
 	repoFullName := scaffold.SanitizeDisplayText(owner + "/" + repo)
 	problems, err := repos.GitLabDispatchExtraWorkProblems(ctx, client, owner, repo, branch)
 	if err != nil {
@@ -419,7 +444,7 @@ func reportGitLabDeferredDispatchExtraWork(ctx context.Context, client forge.Cli
 	if len(problems) == 0 {
 		return
 	}
-	printer.StepWarn(fmt.Sprintf("[%s] Unrelated CI work would run in Fullsend pipelines on the protected default branch, including the managed polling schedules that run on the current dispatch path. Polling stays the dispatch path; these findings also defer trigger dispatch activation. Findings:", repoFullName))
+	printer.StepWarn(fmt.Sprintf("[%s] Unrelated CI work would run in Fullsend pipelines on the protected default branch, %s. Findings:", repoFullName, detail))
 	for _, problem := range problems {
 		printer.StepWarn(fmt.Sprintf("[%s]   - %s", repoFullName, scaffold.SanitizeDisplayText(problem)))
 	}
