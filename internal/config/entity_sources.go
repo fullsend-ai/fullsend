@@ -128,7 +128,9 @@ type EntitySource struct {
 	// string adds no filter beyond the scope guard (GitHub and Jira).
 	Query *string `yaml:"query,omitempty"`
 	// Discovery permits broad enumeration when the source is bound to a
-	// primary source slot. Nil means true.
+	// primary source slot. For a Jira source it also decides whether the
+	// jira-poll event driver polls it, independently of bindings (see
+	// EntityConfig.JiraDiscoveryScope). Nil means true.
 	Discovery *bool `yaml:"discovery,omitempty"`
 }
 
@@ -1022,6 +1024,37 @@ func configLayer(r PerRepoConfigReader, has func(*perRepoConfig) bool) int {
 	}
 }
 
+// explicitEntryLayers returns, for each explicit connections and
+// entity_sources entry of r's effective configuration, the index of the
+// layer that sets it, counted from the most specific layer (0). Entries
+// merge by name and a more-specific layer replaces the whole entry, so that
+// layer alone supplies the effective value. Entries translated from tracker
+// are reported by normalizedTracker instead. It returns nil when r declares
+// no such entry or is not a layered per-repo configuration.
+func explicitEntryLayers(r PerRepoConfigReader) map[string]map[string]int {
+	out := map[string]map[string]int{}
+	add := func(section, name string, has func(*perRepoConfig) bool) {
+		layer := configLayer(r, has)
+		if layer < 0 {
+			return
+		}
+		if out[section] == nil {
+			out[section] = map[string]int{}
+		}
+		out[section][name] = layer
+	}
+	for name := range r.ConfigConnections() {
+		add("connections", name, func(c *perRepoConfig) bool { _, ok := c.Connections[name]; return ok })
+	}
+	for name := range r.ConfigEntitySources() {
+		add("entity_sources", name, func(c *perRepoConfig) bool { _, ok := c.EntitySources[name]; return ok })
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // normalizedTrackerView is the read-only effective view of the legacy
 // tracker translation: the provider-named entries, the layer that set the
 // effective tracker block, and the compatibility-only command default. It
@@ -1358,74 +1391,25 @@ type JiraDiscoveryScope struct {
 	Projects   []string
 	Query      string
 	// Enabled is false when Jira lookup scopes exist but none permits
-	// discovery (for example tracker.jira.poll.enabled is not true); the
-	// driver then skips the cycle without contacting Jira.
+	// discovery (for example tracker.jira.poll.enabled is not true, or
+	// every Jira entity source sets discovery: false); the driver then
+	// skips the cycle without contacting Jira.
 	Enabled bool
 }
 
-// CheckUniformSourceBindings rejects selected explicit Jira sources (the
-// JiraDiscoveryScope sources) when the enabled agents do not all bind the
-// same primary source set. The poller polls one merged scope and the
-// dispatch matcher does not yet apply each agent's own entities.source
-// binding, so differing bindings (including an agent with no binding, which
-// defaults to native) would let agents receive events from sources they are
-// not bound to. The source translated from tracker.jira keeps its existing
-// behavior.
-func (ec *EntityConfig) CheckUniformSourceBindings(selected []string) error {
-	explicit := false
-	for _, name := range selected {
-		if ec.Sources[name].Origin != EntryTranslated {
-			explicit = true
-			break
-		}
-	}
-	if !explicit {
-		return nil
-	}
-	var firstAgent, firstSet string
-	for _, a := range ec.agents {
-		if !a.IsEnabled() {
-			continue
-		}
-		bound, present := a.Entities[EntitySlotSource]
-		bound = slices.Clone(bound)
-		if !present {
-			bound = []string{EntityNativeSelector}
-		}
-		slices.Sort(bound)
-		set := strings.Join(slices.Compact(bound), ",")
-		if firstAgent == "" {
-			firstAgent, firstSet = a.DerivedName(), set
-			continue
-		}
-		if set != firstSet {
-			return unsupportedf("the jira-poll driver does not yet apply per-agent source bindings, but agents %q and %q bind different entities.source lists (%s and %s); bind the same sources in every enabled agent",
-				firstAgent, a.DerivedName(), firstSet, set)
-		}
-	}
-	return nil
-}
-
-// JiraDiscoveryScope selects the Jira sources the jira-poll driver polls: the
-// source translated from tracker.jira when its poll is enabled, and every
-// explicit Jira source with discovery enabled that an enabled agent binds in
-// its primary source slot (binding a source only to other slots adds no
-// scheduled work). The selected sources must share one connection and
-// query; their projects are unioned. Different connections or queries are
-// reported as unsupported. With no Jira lookup scope at all it returns an
-// error naming the configuration to add.
+// JiraDiscoveryScope selects the Jira sources the jira-poll driver polls:
+// every supported Jira source whose discovery is enabled, whether it is
+// translated from tracker.jira (poll.enabled: true) or declared under
+// entity_sources (discovery defaults to true). The jira-poll driver is an
+// event poller: it forwards each Jira event to the agents whose triggers
+// accept it, so its scope does not depend on agents[].entities bindings,
+// which select work for entity dispatch. The selected sources must share
+// one connection and query; their projects are unioned. Different
+// connections or queries are reported as unsupported. With no Jira lookup
+// scope at all it returns an error naming the configuration to add.
 func (ec *EntityConfig) JiraDiscoveryScope() (*JiraDiscoveryScope, error) {
 	if ec.legacySourceErr != nil {
 		return nil, ec.legacySourceErr
-	}
-	bound := map[string]bool{}
-	for _, a := range ec.agents {
-		if !a.IsEnabled() {
-			continue
-		}
-		for _, name := range a.Entities[EntitySlotSource] {
-			bound[name] = true
-		}
 	}
 	var names []string
 	anyJira := false
@@ -1435,10 +1419,7 @@ func (ec *EntityConfig) JiraDiscoveryScope() (*JiraDiscoveryScope, error) {
 			continue
 		}
 		anyJira = true
-		if !src.Discovery {
-			continue
-		}
-		if src.Origin == EntryTranslated || bound[name] {
+		if src.Discovery {
 			names = append(names, name)
 		}
 	}
@@ -1453,18 +1434,18 @@ func (ec *EntityConfig) JiraDiscoveryScope() (*JiraDiscoveryScope, error) {
 		}
 		return nil, errors.New("the jira-poll driver requires tracker.jira in config.yaml or a Jira entity source: " +
 			"set tracker.jira.base_url (the Jira site URL) and tracker.jira.project (the Jira project key), " +
-			"or declare a jira connection and an entity_sources entry with projects bound in an enabled agent's entities.source list")
+			"or declare a jira connection and an entity_sources entry with projects on it")
 	}
 	first := ec.Sources[names[0]]
 	scope := &JiraDiscoveryScope{Sources: names, Connection: first.Connection, Query: first.Query, Enabled: true}
 	for _, name := range names {
 		src := ec.Sources[name]
 		if src.Connection.BaseURL != first.Connection.BaseURL || src.Connection.EffectiveAPIURL() != first.Connection.EffectiveAPIURL() {
-			return nil, unsupportedf("the jira-poll driver polls one Jira connection per cycle, but entity sources %s (%s) and %s (%s) use different endpoints",
+			return nil, unsupportedf("the jira-poll driver polls one Jira connection per cycle, but entity sources %s (%s) and %s (%s) use different endpoints; set discovery: false on the sources it must not poll",
 				first.Name, first.Connection.Name, name, src.Connection.Name)
 		}
 		if strings.TrimSpace(src.Query) != strings.TrimSpace(first.Query) {
-			return nil, unsupportedf("the jira-poll driver runs one query per cycle, but entity sources %s and %s have different queries", first.Name, name)
+			return nil, unsupportedf("the jira-poll driver runs one query per cycle, but entity sources %s and %s have different queries; set discovery: false on the sources it must not poll", first.Name, name)
 		}
 		for _, p := range src.Projects {
 			if !slices.Contains(scope.Projects, p) {
