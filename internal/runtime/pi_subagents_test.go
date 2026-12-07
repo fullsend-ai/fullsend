@@ -40,6 +40,61 @@ not json
 		m.PerModelUsage[piSubagentUnknownModel], "a record without a model spec is still accounted for")
 }
 
+// TestFoldPiSubagentUsage_CostReportedPerRecord: each per-model entry says
+// whether its own records carried a cost, since a sub-agent's cost comes from
+// its own process, not the parent's (#10006). A child whose messages carried
+// none is not reported even though the parent's were, and the parent's entry
+// is not reported once it folds in a same-model child that reported none.
+func TestFoldPiSubagentUsage_CostReportedPerRecord(t *testing.T) {
+	t.Parallel()
+	const parent = "anthropic-vertex/claude-opus-4-6"
+	const reported, silent = "xai-vertex/xai/grok-4.6", "google-vertex/gemini-3.8-flash"
+	lines := `{"seq":1,"model":"` + reported + `","usage":{"input":10,"output":2,"cost":0,"costReported":true}}
+{"seq":2,"model":"` + silent + `","usage":{"input":10,"output":2,"cost":0}}
+{"seq":3,"model":"` + parent + `","usage":{"input":10,"output":2,"cost":0,"costReported":false}}
+`
+	m := &RunMetrics{TotalCostUSD: 1.5, CostReported: true}
+	n, skipped := foldPiSubagentUsage([]byte(lines), parent, m)
+	assert.Equal(t, 3, n)
+	assert.Zero(t, skipped)
+
+	assert.True(t, m.PerModelUsage[reported].CostReported, "a child that reported a cost of 0")
+	assert.False(t, m.PerModelUsage[silent].CostReported, "a child whose messages carried no cost")
+	assert.False(t, m.PerModelUsage[parent].CostReported, "the parent's entry folds in a same-model child that reported none")
+	assert.True(t, m.CostReported, "the iteration's own status stays the parent's")
+
+	alone := &RunMetrics{TotalCostUSD: 1.5, CostReported: true}
+	foldPiSubagentUsage(nil, parent, alone)
+	assert.True(t, alone.PerModelUsage[parent].CostReported, "with no child, the parent's entry is the parent's report")
+}
+
+// TestModelUsageAdd_CostReported: an entry's cost is reported only when every
+// record added to it was.
+func TestModelUsageAdd_CostReported(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		records []bool
+		want    bool
+	}{
+		{"one reported record", []bool{true}, true},
+		{"one unreported record", []bool{false}, false},
+		{"all reported", []bool{true, true}, true},
+		{"an unreported record first", []bool{false, true}, false},
+		{"an unreported record last", []bool{true, false}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var u ModelUsage
+			for _, reported := range tc.records {
+				u.Add(ModelUsage{Requests: 1, InputTokens: 10, CostReported: reported})
+			}
+			assert.Equal(t, tc.want, u.CostReported)
+			assert.Equal(t, len(tc.records), u.Requests)
+		})
+	}
+}
+
 // An empty or absent usage file is the common case (no sub-agent was
 // dispatched). The totals must be untouched, but the parent's own entry
 // still has to appear: iterations are summed, so an iteration missing from

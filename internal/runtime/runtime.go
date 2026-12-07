@@ -45,8 +45,10 @@ type RunMetrics struct {
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
 	// CostReported is true when the runtime reported TotalCostUSD (see
 	// ResultEvent.CostReported). It stays false for an iteration that ended
-	// before its runtime reported a cost, and on codex.
-	CostReported bool `json:"cost_reported"`
+	// before its runtime reported a cost, and on codex. On pi it is the
+	// parent's; each PerModelUsage entry carries its own. metrics.json
+	// states it once, as the run's cost_status.
+	CostReported bool `json:"-"`
 }
 
 // ModelUsage is one model's token and cost contribution to a run. Requests
@@ -66,10 +68,19 @@ type ModelUsage struct {
 	// leave it zero.
 	ReasoningTokens int     `json:"reasoning_tokens,omitempty"`
 	CostUSD         float64 `json:"cost_usd"`
+	// CostReported is true when every record added to this entry carried a
+	// cost from its runtime, so CostUSD is a real cost rather than a missing
+	// one (#10006). A pi sub-agent's record says so for its own process, so
+	// it can differ from the parent's. Like RunMetrics.CostReported, it is
+	// not written to metrics.json.
+	CostReported bool `json:"-"`
 }
 
-// Add accumulates other into u.
+// Add accumulates other into u. The sum's cost is reported only when every
+// record added to it was; a zero u has had none added yet.
 func (u *ModelUsage) Add(other ModelUsage) {
+	reported := other.CostReported && (u.CostReported || *u == (ModelUsage{}))
+	u.CostReported = reported
 	u.Requests += other.Requests
 	u.InputTokens += other.InputTokens
 	u.OutputTokens += other.OutputTokens

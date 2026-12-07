@@ -1963,10 +1963,12 @@ func TestParseClaudeStreamResultModelUsageSumsTotals(t *testing.T) {
 		"claude-opus-4-6": {
 			InputTokens: 1000, OutputTokens: 2000,
 			CacheReadInputTokens: 3000, CacheCreationInputTokens: 4000, CostUSD: 0.5,
+			CostReported: true,
 		},
 		"claude-haiku-4-5@20251001": {
 			InputTokens: 15, OutputTokens: 182,
 			CacheReadInputTokens: 43982, CacheCreationInputTokens: 9023, CostUSD: 0.0166,
+			CostReported: true,
 		},
 	}
 	if len(res.PerModelUsage) != len(want) {
@@ -2107,11 +2109,6 @@ func TestProgressParserMultiResultSumsTurns(t *testing.T) {
 	}
 }
 
-// TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage: a result with
-// no modelUsage falls back to usage, which Claude Code 2.1.306 reports per
-// segment and 2.1.334 as a running total. Either way the last result's usage
-// is kept and never summed, so neither version is double-counted. The turns
-// and output tokens are those of a live 2.1.306 run with three segments.
 // TestProgressParserCostReported: a result that carries total_cost_usd
 // reports the cost, even a cost of 0. A result without it, and a stream that
 // stops before its result (a cancelled run), report none (#10006).
@@ -2143,6 +2140,11 @@ func TestProgressParserCostReported(t *testing.T) {
 	}
 }
 
+// TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage: a result with
+// no modelUsage falls back to usage, which Claude Code 2.1.306 reports per
+// segment and 2.1.334 as a running total. Either way the last result's usage
+// is kept and never summed, so neither version is double-counted. The turns
+// and output tokens are those of a live 2.1.306 run with three segments.
 func TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage(t *testing.T) {
 	stream := strings.Join([]string{
 		`{"type":"result","subtype":"success","num_turns":19,"total_cost_usd":0.61,"usage":{"input_tokens":40,"output_tokens":16717}}`,
@@ -2195,7 +2197,7 @@ func TestProgressParserMultiResultModelUsageNotDoubleCounted(t *testing.T) {
 		t.Errorf("expected num_turns 6 (2+4, per segment), got %d", metrics.NumTurns)
 	}
 	want := map[string]ModelUsage{
-		"claude-opus-4-6": {InputTokens: 150, OutputTokens: 250, CacheReadInputTokens: 350, CacheCreationInputTokens: 450, CostUSD: 0.3},
+		"claude-opus-4-6": {InputTokens: 150, OutputTokens: 250, CacheReadInputTokens: 350, CacheCreationInputTokens: 450, CostUSD: 0.3, CostReported: true},
 	}
 	if len(metrics.PerModelUsage) != len(want) || metrics.PerModelUsage["claude-opus-4-6"] != want["claude-opus-4-6"] {
 		t.Errorf("PerModelUsage = %+v, want %+v (replaced, not merged)", metrics.PerModelUsage, want)

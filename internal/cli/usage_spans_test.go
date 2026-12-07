@@ -352,36 +352,41 @@ func TestFinalizeAgentSpan_CancellationKeepsUsageComponents(t *testing.T) {
 	assert.Equal(t, 3, components)
 }
 
-// TestEmitPerModelUsageSpans_CarryCostStatus: each component's cost comes
-// from the same report as the iteration's, so it carries the iteration's
-// fullsend.cost_status (#10006).
+// TestEmitPerModelUsageSpans_CarryCostStatus: each component carries its own
+// entry's fullsend.cost_status, not the iteration's: a pi sub-agent's cost
+// comes from its own process (#10006). Here the parent reported and one
+// child did not.
 func TestEmitPerModelUsageSpans_CarryCostStatus(t *testing.T) {
 	pinSpanLimitEnv(t)
-	for _, reported := range []bool{true, false} {
-		rec := tracetest.NewSpanRecorder()
-		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
-		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
-		_, parent := tp.Tracer("test").Start(context.Background(), "agent")
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	_, parent := tp.Tracer("test").Start(context.Background(), "agent")
 
-		m := mixedVertexXAIGoogleMetrics()
-		m.CostReported = reported
-		emitPerModelUsageSpans(parent, "anthropic-vertex", "pi", m, nil)
-		parent.End()
-
-		want := costStatusNotReported
-		if reported {
-			want = costStatusReported
-		}
-		var components int
-		for _, sp := range rec.Ended() {
-			if sp.Name() == "agent" {
-				continue
-			}
-			components++
-			assert.Equal(t, want, spanAttrMap(sp)[attrCostStatus].AsString(), sp.Name())
-		}
-		assert.Equal(t, 3, components)
+	m := mixedVertexXAIGoogleMetrics()
+	m.CostReported = true
+	want := map[string]string{
+		"anthropic-vertex/claude-sonnet-5": costStatusReported,
+		"xai-vertex/xai/grok-4.6":          costStatusReported,
+		"google-vertex/gemini-3.8-flash":   costStatusNotReported,
 	}
+	for spec, status := range want {
+		u := m.PerModelUsage[spec]
+		u.CostReported = status == costStatusReported
+		m.PerModelUsage[spec] = u
+	}
+	emitPerModelUsageSpans(parent, "anthropic-vertex", "pi", m, nil)
+	parent.End()
+
+	got := map[string]string{}
+	for _, sp := range rec.Ended() {
+		if sp.Name() == "agent" {
+			continue
+		}
+		attrs := spanAttrMap(sp)
+		got[attrs[attrUsageModelSpec].AsString()] = attrs[attrCostStatus].AsString()
+	}
+	assert.Equal(t, want, got)
 }
 
 func TestUsageSpanName_BoundsModel(t *testing.T) {

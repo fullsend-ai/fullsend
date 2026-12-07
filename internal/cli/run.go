@@ -5416,10 +5416,11 @@ const (
 	costStatusPartial     = "partial"
 )
 
-// iterationCostStatus is one iteration's fullsend.cost_status: reported or
-// not_reported. Only the run's aggregate can be partial.
-func iterationCostStatus(m *agentruntime.RunMetrics) string {
-	if m.CostReported {
+// costStatus is the fullsend.cost_status of one iteration or one per-model
+// usage entry: reported or not_reported. Only the run's aggregate can be
+// partial.
+func costStatus(reported bool) string {
+	if reported {
 		return costStatusReported
 	}
 	return costStatusNotReported
@@ -5445,7 +5446,7 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 		boundedStringAttr("gen_ai.request.model", m.Model),
 		stringAttr("fullsend.runtime", runtimeName),
 		attribute.Float64("fullsend.cost_usd", roundUSD(m.TotalCostUSD)),
-		attribute.String(attrCostStatus, iterationCostStatus(m)),
+		attribute.String(attrCostStatus, costStatus(m.CostReported)),
 		attribute.Int("fullsend.tool_calls", int(m.ToolCalls.Load())),
 	}
 	// Mixed-model iterations emit gen_ai.usage.* on per-model usage

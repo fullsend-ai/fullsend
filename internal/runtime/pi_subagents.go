@@ -31,15 +31,18 @@ const piSubagentUnknownModel = "unknown"
 
 // piSubagentUsageRecord is the line shape fullsend-agent.js writes. Fields
 // the runner does not aggregate (description, stopReason, durationMs) are
-// left out: the child session transcript carries them.
+// left out: the child session transcript carries them. CostReported is true
+// when one of the child's assistant messages carried a cost, so a Cost of 0
+// without it is a missing cost, not a real one (#10006).
 type piSubagentUsageRecord struct {
 	Model string `json:"model"`
 	Usage struct {
-		Input      int     `json:"input"`
-		Output     int     `json:"output"`
-		CacheRead  int     `json:"cacheRead"`
-		CacheWrite int     `json:"cacheWrite"`
-		Cost       float64 `json:"cost"`
+		Input        int     `json:"input"`
+		Output       int     `json:"output"`
+		CacheRead    int     `json:"cacheRead"`
+		CacheWrite   int     `json:"cacheWrite"`
+		Cost         float64 `json:"cost"`
+		CostReported bool    `json:"costReported"`
 	} `json:"usage"`
 }
 
@@ -104,6 +107,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		CacheCreationInputTokens: m.CacheCreationInputTokens,
 		CacheReadInputTokens:     m.CacheReadInputTokens,
 		CostUSD:                  m.TotalCostUSD,
+		CostReported:             m.CostReported,
 	})
 	for _, rec := range records {
 		key := strings.TrimSpace(rec.Model)
@@ -122,6 +126,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 			CacheCreationInputTokens: nonNegative(rec.Usage.CacheWrite),
 			CacheReadInputTokens:     nonNegative(rec.Usage.CacheRead),
 			CostUSD:                  nonNegativeCost(rec.Usage.Cost),
+			CostReported:             rec.Usage.CostReported,
 		}
 		addUsage(key, u)
 		m.InputTokens += u.InputTokens

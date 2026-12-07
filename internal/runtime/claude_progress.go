@@ -244,6 +244,9 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 			CacheCreationInputTokens: u.CacheCreationInputTokens,
 			CacheReadInputTokens:     u.CacheReadInputTokens,
 			CostUSD:                  u.CostUSD,
+			// Each model's costUSD comes in the same result as
+			// total_cost_usd, so it is reported when that is.
+			CostReported: res.CostReported,
 		}
 	}
 	return res

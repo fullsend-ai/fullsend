@@ -160,10 +160,10 @@ func emitPerModelUsageSpans(parent trace.Span, system, runtimeName string, m *ag
 			// gateway routes whose prefix was removed by the runtime.
 			provider, model = system, strings.TrimSpace(safeSpec)
 		}
-		// A component's cost comes from the same report as the iteration's,
-		// so it carries the iteration's fullsend.cost_status.
+		// Each component carries its own entry's status: a pi sub-agent's
+		// cost comes from its own process, not the parent's report.
 		attrs := append(usageComponentSpanAttrs(safeSpec, provider, model, runtimeName, u),
-			attribute.String(attrCostStatus, iterationCostStatus(m)))
+			attribute.String(attrCostStatus, costStatus(u.CostReported)))
 		_, span := tracer.Start(ctx, usageSpanName(model),
 			trace.WithSpanKind(trace.SpanKindInternal),
 			trace.WithAttributes(attrs...),
