@@ -443,14 +443,15 @@ func checkAffectedRepos(ctx context.Context, before, after *Manifest, candidates
 }
 
 // displayPresetSource returns source in a form safe to print: a URL source
-// loses its userinfo password, query, and fragment.
+// loses its userinfo (a token may be the username), query, and fragment.
 func displayPresetSource(source string) string {
 	u, err := url.Parse(source)
 	if err != nil || u.Scheme == "" {
 		return source
 	}
+	u.User = nil
 	u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
-	return u.Redacted()
+	return u.String()
 }
 
 var (

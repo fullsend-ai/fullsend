@@ -336,7 +336,7 @@ github:
 `
 	res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(_ context.Context, source, _ string) ([]byte, error) {
 		return nil, errors.New("fetching " + source + ": connection refused")
-	}}, `config_base "https://user:xxxxx@presets.example.com/base.yaml" cannot be read`)
+	}}, `config_base "https://presets.example.com/base.yaml" cannot be read`)
 	assert.NotContains(t, blockersText(res), "s3cret")
 	assert.NotContains(t, blockersText(res), "q7secret")
 }
@@ -358,10 +358,73 @@ github:
   repos:
     - name: acme/api
 `
-	res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: preset.Load}, `config_base "https://user:xxxxx@presets.example.com/base.yaml" cannot be read`)
+	res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: preset.Load}, `config_base "https://presets.example.com/base.yaml" cannot be read`)
 	assert.Contains(t, blockersText(res), "must not contain userinfo")
 	for _, secret := range []string{"s3cret", "q7secret", "fragment-secret"} {
 		assert.NotContains(t, blockersText(res), secret)
+	}
+}
+
+// A token supplied as the userinfo username (with or without a password) must
+// not reach the blockers either.
+func TestMigrateManifestTracker_PresetErrorsHideUserinfoUsername(t *testing.T) {
+	for name, source := range map[string]string{
+		"token only":             "https://tok3nvalue@presets.example.com/base.yaml",
+		"token with password":    "https://tok3nvalue:pw9value@presets.example.com/base.yaml",
+		"token with query token": "https://tok3nvalue@presets.example.com/base.yaml?token=q7secret",
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: ` + source + `
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+`
+			for loaderName, load := range map[string]func(context.Context, string, string) ([]byte, error){
+				"real loader": preset.Load,
+				"echoing loader": func(_ context.Context, source, _ string) ([]byte, error) {
+					return nil, errors.New("fetching " + source + ": connection refused")
+				},
+			} {
+				t.Run(loaderName, func(t *testing.T) {
+					res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: load}, `config_base "https://presets.example.com/base.yaml" cannot be read`)
+					for _, secret := range []string{"tok3nvalue", "pw9value", "q7secret"} {
+						assert.NotContains(t, blockersText(res), secret)
+					}
+				})
+			}
+		})
+	}
+}
+
+// A malformed credential-bearing config_base URL fails manifest validation
+// before any preset is read; the validation error must not echo the source.
+func TestMigrateManifestTracker_MalformedConfigBaseURLHidesCredentials(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: https://user:s3cretpw@presets.example.com/%zz?token=private
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+`
+	_, _, err := migrateTracker(t, manifest, TrackerMigrationOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be a valid HTTPS URL or local file path")
+	for _, secret := range []string{"s3cretpw", "private", "user:"} {
+		assert.NotContains(t, err.Error(), secret)
 	}
 }
 
