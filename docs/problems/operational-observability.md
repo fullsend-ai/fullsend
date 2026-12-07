@@ -47,6 +47,11 @@ When something goes wrong — a bad merge, a missed vulnerability, an unexpected
 
 This is the debugging use case. It requires structured traces of individual agent runs that can be correlated into end-to-end workflows. The trace is the unit of debugging — when something goes wrong, you pull the trace and read it.
 
+A trace alone cannot establish whether an external write succeeded after its
+acknowledgement was lost. [Durable work recovery](durable-work-recovery.md)
+separates scheduling, execution and publication receipts so an operator can
+identify which effect still needs reconciliation.
+
 ### Is the system getting better or worse?
 
 Beyond individual incidents, operators need trend-level visibility:
@@ -215,7 +220,9 @@ This works for early experimentation when the volume is low and the operators ar
   0021](../ADRs/0021-jsonl-reasoning-trace-exposure.md): owner-scoped storage
   with credential scanning as defense-in-depth. Repo-level limits on what a run
   artifact publishes, per run source, decided in [ADR
-  0161](../ADRs/0161-repo-config-limits-run-artifact-content.md). Broader
+  0161](../ADRs/0161-repo-config-limits-run-artifact-content.md), and limits on
+  what the live job log shows decided in [ADR
+  0163](../ADRs/0163-repo-config-limits-live-progress-log.md). Broader
   question of balancing security and transparency for non-JSONL observability
   data remains open.) See [Private Context in Public Agent
   Workflows](private-context-public-workflows.md) for runs whose input audience

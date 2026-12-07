@@ -22,8 +22,21 @@ const (
 	testJiraSite    = "https://example.atlassian.net"
 )
 
-func jiraTracking(baseURL, apiURL string) *config.TrackingConfig {
-	return &config.TrackingConfig{Jira: &config.JiraTrackingConfig{BaseURL: baseURL, APIURL: apiURL, Project: "PROJ"}}
+// jiraTracking returns a resolved connections.jira translated from a
+// tracker.jira block with the given endpoints.
+func jiraTracking(baseURL, apiURL string) jiraConn {
+	return jiraConn{conn: config.ResolvedConnection{
+		Name: config.ConnectionKindJira, Kind: config.ConnectionKindJira,
+		BaseURL: baseURL, APIURL: apiURL, Origin: config.EntryTranslated,
+	}}
+}
+
+// explicitJiraConn returns an explicitly declared connections.jira with the
+// given endpoints.
+func explicitJiraConn(baseURL, apiURL string) jiraConn {
+	jc := jiraTracking(baseURL, apiURL)
+	jc.conn.Origin = config.EntryExplicit
+	return jc
 }
 
 // stubJiraGateway returns a discoverer that builds the gateway base from
@@ -105,7 +118,7 @@ func TestResolveJiraRunEnv_NonJiraSource(t *testing.T) {
 			}
 			// Even with no usable Jira config, non-Jira runs never fail here.
 			t.Setenv(jira.EmailEnvVar, "bot@example.com")
-			env, err := resolveJiraRunEnv(context.Background(), source, nil, true, discover)
+			env, err := resolveJiraRunEnv(context.Background(), source, jiraConn{}, true, discover)
 			require.NoError(t, err)
 			assert.Nil(t, env, "no JIRA_USER_EMAIL or other Jira variables for non-Jira runs")
 			assert.False(t, called, "no discovery for non-Jira runs")
@@ -137,9 +150,10 @@ func TestResolveJiraRunEnv_DiscoveryFailsClosed(t *testing.T) {
 // without usable tracker.jira connection settings stops, and that the error
 // never echoes embedded credentials.
 func TestResolveJiraRunEnv_InvalidConfigFailsClosed(t *testing.T) {
-	for name, tracking := range map[string]*config.TrackingConfig{
-		"nil tracking":                 nil,
-		"no jira block":                {},
+	for name, tracking := range map[string]jiraConn{
+		"no jira connection":           {},
+		"lookup error":                 lookupJiraConn(nil),
+		"incomplete tracker.jira":      lookupJiraConn(parseTestConfig(t, "tracker:\n  jira:\n    base_url: "+testJiraSite+"\n")),
 		"empty base_url":               jiraTracking("", ""),
 		"http base_url":                jiraTracking("http://example.atlassian.net", ""),
 		"credentials in base":          jiraTracking("https://user:s3cret@example.atlassian.net", ""),

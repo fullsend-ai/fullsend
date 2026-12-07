@@ -60,13 +60,18 @@ Next:
    ```
 
    This runs the real sandbox and prints the comment instead of posting it.
+   The generated post-script also treats `FULLSEND_DRY_RUN=1` as a dry run
+   when `POST_LINT_DOCS_DRY_RUN` is unset or empty. `fullsend run` sets
+   `FULLSEND_DRY_RUN=1` when the input source is `external`, from `input_source: external` in the
+   harness or `FULLSEND_INPUT_SOURCE=external` in the environment (see
+   [Harness Field Reference § `input_source`](../../reference/harness-reference.md#field-details)).
    A run that finds nothing to report ends like this:
 
    ```text
      ✓ Agent exited with code 0 (39.2s)
      ...
      • Running post-script: .fullsend/scripts/post-lint-docs.sh
-   post-lint-docs: status=ok, nothing to post (dry run: did not check for an earlier findings comment to replace)
+   post-lint-docs: status=ok, nothing to post (dry run: did not check for an earlier findings comment)
      ✓ Post-script completed (0.3s)
    ```
 
@@ -233,6 +238,7 @@ you would add or change it by hand.
 | `config.yaml` `agents:` entry | `name:`, `source:` | always, unless `--no-register` | `<name>` / `harness/<name>.yaml` | — |
 | `config.yaml` `agents:` entry | `runtime:` | only when a runtime is given | `--runtime` / spec `runtime` | — |
 | `config.yaml` `agents:` entry | `model:`, `effort:`, `subagents:` | never — `agent set` writes these, not `agent new` | `fullsend agent set` | per-agent tuning after generation |
+| `config.yaml` `agents:` entry | `harness:` | never | edit `config.yaml` | changes harness fields without a `base:` harness ([ADR 0162](../../ADRs/0162-agent-entries-may-carry-harness-overrides.md)) |
 
 ## Troubleshooting
 
@@ -257,6 +263,7 @@ in the code block below the table, not in a cell.
 | The same error on your machine, with bare names and no `fullsend-github*` profile left | The OpenShell gateway still holds an older profile with that id; `fullsend run` cannot replace a profile while a provider uses it | Delete and re-create the providers — see the command below |
 | `provider profile 'fullsend-github-ro' requires static credentials: GH_TOKEN` at `fullsend run` | `GH_TOKEN` is unset or empty on the machine running `fullsend run` | Put a real token in your env file, e.g. `echo "GH_TOKEN=$(gh auth token)" >> .env.local` |
 | `Vertex inference requires GOOGLE_APPLICATION_CREDENTIALS to point to an existing file` (or `a regular/non-empty file`) | The variable is unset or points at a missing path, directory, or empty file | Point it at a real file — [Get GCP credentials](running-agents-locally.md#get-google-cloud-platform-credentials) |
+| `Host file credential validation failed`, then `<N> durable credential host file(s) without allow_durable` | A `host_files` source is a long-lived credential, such as a service account key | Prefer short-lived Workload Identity Federation credentials — see [How Fullsend Authenticates](how-fullsend-authenticates.md). To keep the key, add `allow_durable: true` to that entry; see [`host_files[].allow_durable`](../../reference/harness-reference.md) |
 | `reading behaviour script .../behaviour/current-scenario.yaml: ... no such file or directory` | `--runtime dummy` with no scripted result | Write `.fullsend/behaviour/current-scenario.yaml` — see [Testing locally](#testing-locally) |
 | `sub-agent model resolves to Vertex, but GOOGLE_APPLICATION_CREDENTIALS is not set` at `fullsend run`, or `provider "anthropic-vertex" is not available in this run (Vertex sub-agents need GOOGLE_APPLICATION_CREDENTIALS ...` in a sub-agent's result | pi on `openai/` dispatched a Vertex sub-agent with no credentials file in the sandbox: the variable is unset, or the harness has no `host_files` mount for it | Set `GOOGLE_APPLICATION_CREDENTIALS` and use the overlay from [Pick a route](#pick-a-route), or keep sub-agents on `openai/` models; see [pi › Vertex sub-agents under an OpenAI parent](../../runtimes/pi.md#vertex-sub-agents-under-an-openai-parent) |
 | Agent can't find input files | Pre-script output paths don't match `host_files` entries | Align the two |
@@ -509,6 +516,11 @@ overlays:
 
 New agents should map `ISSUE_URL` from `FULLSEND_WORK_ITEM_URL`; the example
 above shows the current built-in GitHub overlay before that migration.
+
+The `${GOOGLE_APPLICATION_CREDENTIALS}` mount expects a short-lived
+`external_account` file, as CI provides. With a service account key, add
+`allow_durable: true` to that entry; see
+[`host_files[].allow_durable`](../../reference/harness-reference.md).
 
 Key patterns to note:
 
@@ -922,6 +934,99 @@ untrusted input:
 - **Limit string lengths** in the JSON schema (`maxLength`) to prevent
   resource exhaustion when posting to external APIs.
 
+#### Resolving a comment's bot role
+
+Pre- and post-scripts often need to know whether a comment was written by a
+registered Fullsend bot — for example, to trust an earlier triage or review
+analysis only when a registered triage or review bot wrote it. Do not
+recognise bots by their GitHub App name or login spelling: anyone who can
+register an App with a matching slug passes that check, and on GitLab and
+Jira one account can post for several roles. Ask for the
+[ADR 0107](../../ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)
+bot role of the comment instead:
+
+```bash
+# $comment_id is the comment's GraphQL node ID, e.g. "IC_kwDO…"
+if ! ROLE=$(fullsend bot-role --entity "$FULLSEND_ENTITY_ID" --comment "$comment_id"); then
+  # The lookup could not be completed (forge or mint unreachable, the
+  # comment is not on this run's entity, no trusted lookup on this forge,
+  # or the command ran outside a fullsend run). Fail closed: treat the
+  # comment's author as unknown.
+  echo "::error::Bot-role lookup failed; failing closed."
+  exit 1
+fi
+
+case "$ROLE" in
+  triage)  # written by a registered bot with the triage role — trust it
+    ;;
+  review)  # written by a registered bot with the review role
+    ;;
+  no_match)
+    # The lookup completed: the comment's actor is not a registered bot.
+    ;;
+  *)
+    # A registered bot with another role.
+    ;;
+esac
+```
+
+`fullsend run` exports `FULLSEND_BOT_ROLE_URL` and `FULLSEND_BOT_ROLE_TOKEN`
+to the pre- and post-scripts of a run that can answer a lookup (one with a
+mint URL and the Actions OIDC environment), and `FULLSEND_ENTITY_ID` on
+GitHub runs whose issue or pull request it resolved; `fullsend bot-role`
+reads the first two and needs nothing else, so scripts never handle a
+credential themselves. A run with no mint URL or no Actions OIDC
+environment exports none of the three. A run that has both but no
+resolvable GitHub entity — a Jira-tracked GitHub run, or a GitHub run
+whose issue or pull request did not resolve — exports the URL and token
+without `FULLSEND_ENTITY_ID`, and every lookup fails, so its scripts
+still fail closed at the first ask. The semantics:
+
+- `--entity` is the canonical ID of the entity the run handles, as the
+  [normalized entity spec](../../normative/normalized-entity/v1/README.md#scope-and-identity)
+  defines it (`fullsend:entity:v1:<system>:<host>:<kind>:<source_id>`);
+  pass `$FULLSEND_ENTITY_ID`. `--comment` is the comment's action ID: on
+  GitHub, the GraphQL node ID (the `node_id` field of a REST comment, or
+  `id` in GraphQL) of an issue or pull-request conversation comment or a
+  pull-request review-thread comment. Review bodies are not comments and
+  are refused.
+- The answer is for the comment's current-revision actor: its last editor
+  when it was edited, its author otherwise. A bot's comment that a person
+  edited answers `no_match`, so an edit cannot borrow a bot's trust.
+- On success the command prints the registered canonical role (`triage`,
+  `review`, …) or `no_match` to stdout and exits 0.
+- A lookup that cannot be completed fails with a non-zero exit and empty
+  stdout — never `no_match` — so a failed lookup stays distinguishable from
+  a no-match and the caller can fail closed, as above. A comment on another
+  entity, or an `--entity` other than the run's, is refused the same way.
+- The lookup is bound to the run's target repository (`$REPO_FULL_NAME`)
+  and the entity it handles; the command accepts no repository flag. The
+  mint also checks that target against the job's OIDC repository claim, so
+  the lookup only completes when `REPO_FULL_NAME` is the repository the
+  workflow itself runs in.
+- The Actions OIDC credentials the lookup authenticates with stay
+  runner-side (`fullsend run` withholds `ACTIONS_ID_TOKEN_*` from child
+  scripts) and the mint's answer carries role names only.
+- The lookup is GitHub-only today: it reads the comment through GitHub
+  GraphQL and resolves a bot actor through the mint with the job's Actions
+  OIDC token. On GitLab, on Jira-tracked runs, on a run with no mint URL or
+  no Actions OIDC environment, and on a run whose issue or pull request
+  could not be resolved, `FULLSEND_ENTITY_ID` is not exported and every
+  lookup fails, until signature verification or an equivalent trusted
+  lookup exists there.
+
+Host-side pre- and post-scripts can use this to replace their App-name
+lists — the trusted-bot checks in a triage or review pre-script and in
+`scripts/lib/review-ops.lib.sh` — with `bot_role == "triage"` /
+`bot_role == "review"` comparisons on the output of `fullsend bot-role`.
+The command is not available inside the agent sandbox (the helper listens
+on the runner's loopback): an agent-side step, such as a triage step or a
+prior-risk lookup, gets the answer from the pre-script, which can resolve
+each comment's role and stage it for the sandbox. The helper's loopback
+listener also serves an unauthenticated `/healthz` liveness probe — the
+only endpoint the bearer token does not guard, so an operator can check
+that a run's helper is up; every other path requires the token.
+
 ### Dispatch inputs
 
 When an event triggers an agent, the dispatch workflow exports these
@@ -960,10 +1065,12 @@ section).
 ### Pass secrets to host-side scripts (GitHub)
 
 A pre-script that calls Jira, CodeRabbit or another service needs a token. This
-channel is an interim one for your own tools on GitHub: external secret manager
-support, read with the job's OIDC token, is the expected successor (long-term
-design in [#6359](https://github.com/fullsend-ai/fullsend/issues/6359)), and
-this secret stays as the fallback when your workflow cannot use GitHub OIDC or a
+channel is the native source for your own tools on GitHub. To keep the bundle in
+Vault instead, select a Vault connection for `FULLSEND_GITHUB_RUNNER_SECRETS`
+through `connections` and `secrets`; Fullsend reads it with the job's OIDC token
+([config reference](../../reference/config-reference.md#connections); broader
+design in [#6359](https://github.com/fullsend-ai/fullsend/issues/6359)). This
+secret stays as the native source when your workflow cannot use GitHub OIDC or a
 WIF provider with your secret manager. Integrations fullsend owns, such as the
 inference gateway, keep their own named secrets. If your repository has the
 Jira secrets `FULLSEND_JIRA_TOKEN` and optional `FULLSEND_JIRA_EMAIL`
@@ -1119,7 +1226,7 @@ Base chains support up to 5 levels (`MaxBaseDepth` in `internal/harness/compose.
 
 > **Overlay precedence with `base:`:** Overlays are concatenated base-first, child-appended — the same ordering as `plugins`, `providers`, and `api_servers`. Because `ResolveOverlays` merges all matching entries in order (later matches take precedence), child overlay entries override base overlay entries with the same condition. This follows the child-overrides-base convention used by scalar and map merges.
 
-> **Note:** `allowed_remote_resources`, `allow_runtime_fetch`, and `max_runtime_fetches` are NOT inherited from base harnesses — the child must declare its own. This prevents a base harness from injecting arbitrary URL prefixes or enabling runtime fetching in the child.
+> **Note:** `allowed_remote_resources`, `allow_runtime_fetch`, `max_runtime_fetches`, and `allow_ci_variable_credential` are NOT inherited from base harnesses — the child must declare its own. This prevents a base harness from injecting arbitrary URL prefixes, enabling runtime fetching, or silencing the GitLab CI/CD-variable credential warning in the child.
 
 > **Config-level fallback:** Separately from base-harness inheritance, the `allowed_remote_resources` from the repository-local configuration acts as a fallback for all URL resolution. URLs trusted at the config level are accepted even when the child harness omits the field. It is also the ceiling for the harness-level list: whenever the harness's runtime fetch service can start (`allow_runtime_fetch: true`, URL-sourced skill or plugin directories, or a bare, deprecated `allowed_remote_resources` declaration), every harness-level prefix must be covered by the config-level allowlist (the config-level list plus the built-in default prefixes; an explicit `allowed_remote_resources: []` in the config stays deny-all and excludes the defaults), and `fullsend run`, `fullsend lint` and `fullsend lock` fail naming an uncovered prefix and fail closed without a repository config (`config.yaml` or `config.base.yaml`). This is a distinct trust layer from base composition — the config-level list is set by repository administrators, not by base harness authors.
 
@@ -1136,6 +1243,8 @@ fullsend run my-agent \
 ```
 
 The `--env-file` supplies variables your harness references: `GH_TOKEN` and the GitHub variables on every route, plus `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION` and `GOOGLE_APPLICATION_CREDENTIALS` on the Vertex route or `OPENAI_API_KEY` on the OpenAI route (see [Pick a route](#pick-a-route)). See [Running agents locally](running-agents-locally.md) for prerequisites and troubleshooting.
+
+If `GOOGLE_APPLICATION_CREDENTIALS` points at a service account key, add `allow_durable: true` to the generated `${GOOGLE_APPLICATION_CREDENTIALS}` entry under `host_files:`; otherwise the run stops with `Host file credential validation failed`. See [`host_files[].allow_durable`](../../reference/harness-reference.md).
 
 Most agents need additional flags for credentials and target repo — see [Running agents locally](running-agents-locally.md) for the full list.
 

@@ -152,6 +152,10 @@ if [ "${FULLSEND_POLL_MODE:-events}" = "jira" ]; then
   # tracker.jira in .fullsend/config.yaml; the credentials from
   # FULLSEND_JIRA_TOKEN and the optional FULLSEND_JIRA_EMAIL, or from a
   # service account's FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET.
+  # Built-in agent lookup also inherits the operator's GITHUB_TOKEN CI/CD
+  # variable, as install-fullsend-cli.sh does. The CLI prefers GH_TOKEN when
+  # both are set; without either or gh auth, it uses anonymous GitHub access.
+  # GitLab job/role tokens are separate and cannot authenticate this lookup.
   fullsend poll \
     --input-driver jira-poll \
     --target-forge gitlab \

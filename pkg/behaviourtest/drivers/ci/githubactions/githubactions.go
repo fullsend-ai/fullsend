@@ -15,10 +15,15 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/ci"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/env"
 )
 
+// pollInterval is how often a harness-run wait polls the run once it has
+// been detected. BEHAVIOUR_RUN_POLL_INTERVAL overrides it (a Go duration),
+// for a local forge where runs finish in seconds.
+var pollInterval = env.MustDuration("BEHAVIOUR_RUN_POLL_INTERVAL", 15*time.Second)
+
 const (
-	pollInterval = 15 * time.Second
 	// dispatchWait bounds how long WaitForHarnessAgent and friends wait
 	// for a harness run to settle. Raised from 12 to 20 minutes to give
 	// longer-running playback scenarios (which replay a full dummy-agent
@@ -216,9 +221,27 @@ func selectSuccessfulWorkflowRun(runs []forge.WorkflowRun, triggerTime time.Time
 	return best
 }
 
+// createdBefore reports whether a run or artifact created at created is
+// earlier than the trigger. created_at has second precision, so the
+// trigger is truncated to whole seconds first: otherwise a run created in
+// the trigger's own second (trigger 21:56:29.4, created_at 21:56:29)
+// reads as created before it and is never matched (#9495).
+//
+// Every positive wait uses this. The truncation also lets a wait match a
+// run or artifact created up to one second before the trigger, the same
+// window steps that truncate ScenarioStart already accept (#7957); each
+// selector additionally filters on event, workflow, run name, artifact
+// name or agent job, and prefers the newest match. The harness run
+// listings also serve AssertNoHarnessAgentArtifact, which fails only on a
+// non-skipped job for the named agent. AssertNoWorkflow, whose only
+// filter is the workflow file, keeps the exact trigger time.
+func createdBefore(created, trigger time.Time) bool {
+	return created.Before(trigger.Truncate(time.Second))
+}
+
 func workflowRunMatches(run forge.WorkflowRun, triggerTime time.Time, event string) bool {
 	runTime, parseErr := time.Parse(time.RFC3339, run.CreatedAt)
-	if parseErr != nil || runTime.Before(triggerTime) {
+	if parseErr != nil || createdBefore(runTime, triggerTime) {
 		return false
 	}
 	if event != "" && run.Event != event {
@@ -272,7 +295,7 @@ func selectCompletedSuccessRunByName(runs []forge.WorkflowRun, after time.Time, 
 			continue
 		}
 		runTime, parseErr := time.Parse(time.RFC3339, run.CreatedAt)
-		if parseErr != nil || runTime.Before(after) {
+		if parseErr != nil || createdBefore(runTime, after) {
 			continue
 		}
 		if run.Status != "completed" || run.Conclusion != "success" {
@@ -290,7 +313,7 @@ func selectCompletedSuccessRun(runs []forge.WorkflowRun, after time.Time) *forge
 	var best *forge.WorkflowRun
 	for _, run := range runs {
 		runTime, parseErr := time.Parse(time.RFC3339, run.CreatedAt)
-		if parseErr != nil || runTime.Before(after) {
+		if parseErr != nil || createdBefore(runTime, after) {
 			continue
 		}
 		if run.Status != "completed" || run.Conclusion != "success" {
@@ -322,6 +345,11 @@ func (d *Driver) AssertNoWorkflow(ctx context.Context, owner, repo, workflowFile
 			if parseErr != nil {
 				continue
 			}
+			// A negative check with no filter beyond the workflow file,
+			// so the exact trigger time is kept rather than createdBefore:
+			// truncating would fail on an unrelated run created earlier in
+			// the trigger's own second. The cost is that a run created in
+			// that same second after the trigger is not flagged either.
 			if !runTime.Before(after) {
 				return fmt.Errorf("unexpected workflow run %d for %s", run.ID, workflowFile)
 			}
@@ -506,7 +534,7 @@ func selectRepositoryArtifactAfter(arts []forge.RepositoryArtifact, name string,
 			continue
 		}
 		artTime, parseErr := time.Parse(time.RFC3339, art.CreatedAt)
-		if parseErr != nil || artTime.Before(after) {
+		if parseErr != nil || createdBefore(artTime, after) {
 			continue
 		}
 		if best == nil || art.ID > best.ID {
@@ -524,7 +552,7 @@ func repositoryArtifactsAfter(arts []forge.RepositoryArtifact, after time.Time, 
 			continue
 		}
 		artTime, parseErr := time.Parse(time.RFC3339, art.CreatedAt)
-		if parseErr != nil || artTime.Before(after) {
+		if parseErr != nil || createdBefore(artTime, after) {
 			continue
 		}
 		matching = append(matching, art)
@@ -676,7 +704,7 @@ func (d *Driver) listHarnessRunsAfter(ctx context.Context, owner, repo string, a
 	var matched []forge.WorkflowRun
 	for _, run := range runs {
 		runTime, parseErr := time.Parse(time.RFC3339, run.CreatedAt)
-		if parseErr != nil || runTime.Before(after) {
+		if parseErr != nil || createdBefore(runTime, after) {
 			continue
 		}
 		matched = append(matched, run)
@@ -695,14 +723,17 @@ func (d *Driver) listHarnessRunsAfter(ctx context.Context, owner, repo string, a
 // and a later successful round is returned instead of the correct one
 // (#7996 review).
 func (d *Driver) listHarnessRunsAfterPaginated(ctx context.Context, owner, repo string, after time.Time) ([]forge.WorkflowRun, error) {
-	runs, err := d.Client.ListWorkflowRunsSince(ctx, owner, repo, harnessWorkflowFile, after)
+	// ListWorkflowRunsSince stops paginating at the first run created
+	// before since, so it gets the truncated trigger too, or a run created
+	// in the trigger's own second would end the listing.
+	runs, err := d.Client.ListWorkflowRunsSince(ctx, owner, repo, harnessWorkflowFile, after.Truncate(time.Second))
 	if err != nil {
 		return nil, err
 	}
 	var matched []forge.WorkflowRun
 	for _, run := range runs {
 		runTime, parseErr := time.Parse(time.RFC3339, run.CreatedAt)
-		if parseErr != nil || runTime.Before(after) {
+		if parseErr != nil || createdBefore(runTime, after) {
 			continue
 		}
 		matched = append(matched, run)
@@ -734,7 +765,7 @@ func formatArtifactDiagnostics(arts []forge.RepositoryArtifact, targetName strin
 		switch {
 		case err != nil:
 			b.WriteString("(rejected: unparseable created_at)")
-		case artTime.Before(after):
+		case createdBefore(artTime, after):
 			fmt.Fprintf(&b, "(rejected: created before trigger time %s)", after.UTC().Format(time.RFC3339))
 		default:
 			b.WriteString("(eligible by trigger time; not explained by the listing — run lookup failed, run not completed or cancelled/skipped, or artifact appeared after the last poll; see the run diagnostics)")
@@ -1508,7 +1539,7 @@ func (d *Driver) harnessArtifactRunSuccess(ctx context.Context, owner, repo stri
 			continue
 		}
 		artTime, parseErr := time.Parse(time.RFC3339, art.CreatedAt)
-		if parseErr != nil || artTime.Before(after) {
+		if parseErr != nil || createdBefore(artTime, after) {
 			continue
 		}
 		run, err := d.Client.GetWorkflowRun(ctx, owner, repo, art.WorkflowRunID)
@@ -1759,6 +1790,15 @@ const (
 	jobsFatal
 )
 
+// runRanNoJob reports whether a completed run ran no job: skipped (every
+// job's if: was false, e.g. the shim's run for a fork pull request) or
+// action_required (held for a maintainer's approval, e.g. a first-time
+// contributor's fork pull request on pull_request, #9221). Such a run holds
+// no agent work and no dispatch decision, and its job listing can 404.
+func runRanNoJob(r forge.WorkflowRun) bool {
+	return r.Status == "completed" && (r.Conclusion == "skipped" || r.Conclusion == "action_required")
+}
+
 // classifyJobsError is the only place that maps a run's status and a
 // jobs-listing error to a tolerance rule. The dispatch-count and
 // negative-assertion paths both route their listing errors through it
@@ -1808,7 +1848,7 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 		return 0, 0, err
 	}
 	for _, r := range allRuns {
-		if r.Status == "completed" && r.Conclusion == "skipped" {
+		if runRanNoJob(r) {
 			continue
 		}
 		if runUnstarted(r.Status) {
@@ -1930,9 +1970,9 @@ func (d *Driver) emptyMatrixPollOnce(ctx context.Context, remaining time.Duratio
 	pending := 0
 	for i := range runs {
 		r := runs[i]
-		// A skipped run ran no job, e.g. the shim's run for a bot comment,
-		// so it holds no dispatch decision.
-		if r.Status == "completed" && (r.Conclusion == "cancelled" || r.Conclusion == "skipped") {
+		// A skipped or approval-held run ran no job, e.g. the shim's run
+		// for a bot comment, so it holds no dispatch decision.
+		if (r.Status == "completed" && r.Conclusion == "cancelled") || runRanNoJob(r) {
 			continue
 		}
 		if r.Status != "completed" {
@@ -2013,7 +2053,7 @@ func (d *Driver) AssertNoHarnessAgentArtifact(ctx context.Context, owner, repo, 
 		return err
 	}
 	for _, r := range allRuns {
-		if r.Status == "completed" && r.Conclusion == "skipped" {
+		if runRanNoJob(r) {
 			continue
 		}
 		jobs, err := d.Client.ListWorkflowRunJobs(ctx, owner, repo, r.ID)
