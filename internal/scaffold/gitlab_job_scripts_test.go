@@ -235,8 +235,8 @@ func TestRunPollJobScript_BlanksSiblingSecretsBeforePoll(t *testing.T) {
 // TestRunPollJobScript_JiraModeRunsJiraPoller covers the Jira poll mode the
 // job rules select for the "fullsend jira poll" schedule (#9108): the Jira
 // credentials reach `fullsend poll --input-driver jira-poll` alone, with no
-// Jira site, project or query argument, while every other credential is
-// still blanked.
+// Jira site, project or query argument, while sibling role and webhook
+// credentials are still blanked.
 func TestRunPollJobScript_JiraModeRunsJiraPoller(t *testing.T) {
 	root := t.TempDir()
 	writeGitLabScript(t, root, ".gitlab/ci/scripts/trust-ci-server-ca.sh")
@@ -298,6 +298,110 @@ func TestRunPollJobScript_JiraModeRunsJiraPoller(t *testing.T) {
 	assert.Contains(t, got, "ANALYST=unset")
 	assert.Contains(t, got, "TRIGGER=unset")
 	assert.Contains(t, got, "WEBHOOK_SECRET=unset")
+}
+
+// The jira-poll driver keeps no per-issue lock (ADR 0085), so on GitLab this
+// resource group is what keeps two poll cycles of one mode from overlapping.
+func TestPollJobResourceGroup(t *testing.T) {
+	var jobs map[string]struct {
+		ResourceGroup string `yaml:"resource_group"`
+	}
+	gitlabLastYAMLDocument(t, ".gitlab/ci/fullsend-poll.yml", &jobs)
+	job, ok := jobs["$[[ inputs.schedule_name | expand_vars ]]"]
+	require.True(t, ok, "the scheduled poll job must exist")
+	assert.Equal(t, "fullsend-poll-$FULLSEND_POLL_MODE", job.ResourceGroup)
+}
+
+// The same operator-supplied GitHub token used by the installer must survive
+// both shipped scripts and reach the Jira poll command. No GitLab credential
+// may be substituted when the operator leaves the GitHub token unset.
+func TestRunPollJobScript_JiraBuiltinToken(t *testing.T) {
+	var jobs map[string]struct {
+		BeforeScript []string `yaml:"before_script"`
+		Script       []string `yaml:"script"`
+	}
+	gitlabLastYAMLDocument(t, ".gitlab/ci/fullsend-poll.yml", &jobs)
+	require.Len(t, jobs, 1)
+	job, ok := jobs["$[[ inputs.schedule_name | expand_vars ]]"]
+	require.True(t, ok, "the scheduled poll job must exist")
+	commands := append([]string{"set -euo pipefail"}, job.BeforeScript...)
+	commands = append(commands, job.Script...)
+
+	for _, tt := range []struct {
+		name, ghToken, githubToken string
+	}{
+		{name: "GITHUB_TOKEN", githubToken: "test-operator-token"},
+		{name: "GH_TOKEN", ghToken: "test-gh-token"},
+		{name: "both tokens preserved", ghToken: "test-gh-token", githubToken: "test-operator-token"},
+		{name: "no GitHub token"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeGitLabScript(t, root, ".gitlab/ci/scripts/trust-ci-server-ca.sh")
+			writeGitLabScript(t, root, gitlabPinCIJobIdentityScriptPath)
+			writeGitLabScript(t, root, ".gitlab/ci/scripts/select-gitlab-role-token.sh")
+			writeGitLabScript(t, root, gitlabRunPollJobScriptPath)
+			install := writeGitLabScript(t, root, gitlabInstallCLIScriptPath)
+			content, err := os.ReadFile(install)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(install, []byte(strings.Replace(string(content), "__FULLSEND_VERSION__", "v0.55.0", 1)), 0o644))
+
+			st := &pinAPIState{
+				jobJSON:      pinJobJSON("42", "100", "main"),
+				projectJSON:  `{"id":42,"default_branch":"main","path_with_namespace":"group/project"}`,
+				branchJSON:   `{"name":"main","protected":true}`,
+				pipelineJSON: `{"id":100,"source":"schedule"}`,
+			}
+			srv := startPinAPI(t, st)
+			t.Cleanup(srv.Close)
+
+			bin := t.TempDir()
+			stub := `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then
+  echo 'fullsend version 0.55.0'
+  exit 0
+fi
+test "$1" = poll
+test "$2" = --input-driver
+test "$3" = jira-poll
+test "${GH_TOKEN:-}" = "$EXPECTED_GH_TOKEN"
+test "${GITHUB_TOKEN:-}" = "$EXPECTED_GITHUB_TOKEN"
+printf 'poll received expected tokens\n' > "$POLL_CALLED"
+`
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(stub), 0o755))
+			called := filepath.Join(root, "poll-called")
+			cmd := exec.Command("bash", "-c", strings.Join(commands, "\n"))
+			cmd.Dir = root
+			cmd.Env = append([]string{
+				"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + t.TempDir(),
+				"CI_PROJECT_DIR=" + root,
+				"RUNNER_TEMP=" + t.TempDir(),
+				"CI_JOB_TOKEN=test-gitlab-job-token",
+				"FULLSEND_GITLAB_POLLER_TOKEN=test-poller-pat",
+				"FULLSEND_JIRA_TOKEN=test-jira-token",
+				"FULLSEND_POLL_MODE=jira",
+				"EXPECTED_GH_TOKEN=" + tt.ghToken,
+				"EXPECTED_GITHUB_TOKEN=" + tt.githubToken,
+				"POLL_CALLED=" + called,
+			}, pinTLSEnv(t, srv)...)
+			if tt.ghToken != "" {
+				cmd.Env = append(cmd.Env, "GH_TOKEN="+tt.ghToken)
+			}
+			if tt.githubToken != "" {
+				cmd.Env = append(cmd.Env, "GITHUB_TOKEN="+tt.githubToken)
+			}
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "stdout/stderr: %s", out)
+			assert.Contains(t, string(out), "skipping download", "the real installer ran")
+			assert.NotContains(t, string(out), "test-operator-token")
+			assert.NotContains(t, string(out), "test-gh-token")
+			got, err := os.ReadFile(called)
+			require.NoError(t, err)
+			assert.Equal(t, "poll received expected tokens\n", string(got))
+		})
+	}
 }
 
 // TestRunPollJobScript_AnalystUserIDLookupFailureIsNonFatal covers the
@@ -461,12 +565,14 @@ func TestInstallFullsendCLIScript_DebugTraceAborts(t *testing.T) {
 }
 
 // runInstallFullsendCLIScript renders install-fullsend-cli.sh with version and
-// sources it with stub git, go, curl, and fullsend binaries first on PATH. The
-// go stub records the GOTOOLCHAIN and GOFLAGS it sees and exits goExit. The
-// fullsend stub reports FULLSEND_STUB_VERSION for --version when that is set,
-// and fails when FULLSEND_STUB_FAIL is set. The curl stub answers the latest
-// release lookup with CURL_STUB_LATEST_TAG when that is set; every other
-// request fails as offline.
+// sources it with stub git, go, curl, fullsend, and uname binaries first on
+// PATH. The go stub records the GOTOOLCHAIN and GOFLAGS it sees and exits
+// goExit. The fullsend stub reports FULLSEND_STUB_VERSION for --version when
+// that is set, and fails when FULLSEND_STUB_FAIL is set. The curl stub answers
+// the latest release lookup with CURL_STUB_LATEST_TAG when that is set; every
+// other request fails as offline. The uname stub prints $UNAME_M_STUB (default
+// x86_64) so the release path does not depend on the host architecture (macOS
+// reports arm64, which the Linux-runner script rejects).
 func runInstallFullsendCLIScript(t *testing.T, version string, goExit int, env ...string) (out, goEnv string, err error) {
 	t.Helper()
 	root := t.TempDir()
@@ -486,6 +592,7 @@ func runInstallFullsendCLIScript(t *testing.T, version string, goExit int, env .
 		"fullsend": "#!/bin/sh\nif [ -n \"${FULLSEND_STUB_FAIL:-}\" ]; then exit 127; fi\n" +
 			"if [ \"$1\" = \"--version\" ] && [ -n \"${FULLSEND_STUB_VERSION:-}\" ]; then echo \"fullsend version $FULLSEND_STUB_VERSION\"; exit 0; fi\n" +
 			"echo 'fullsend stub'\n",
+		"uname": "#!/bin/sh\necho \"${UNAME_M_STUB:-x86_64}\"\n",
 		"go": "#!/bin/sh\nprintf 'GOTOOLCHAIN=%s GOFLAGS=%s\\n' \"${GOTOOLCHAIN-unset}\" \"${GOFLAGS-unset}\" > \"$GO_ENV_LOG\"\n" +
 			"exit " + strconv.Itoa(goExit) + "\n",
 	}
@@ -612,6 +719,20 @@ func TestInstallFullsendCLIScript_SourcePinIgnoresImageVersion(t *testing.T) {
 	require.NoError(t, err, "stdout/stderr: %s", out)
 	assert.NotContains(t, out, "skipping download")
 	assert.Equal(t, "GOTOOLCHAIN=unset GOFLAGS=unset\n", goEnv)
+}
+
+func TestInstallFullsendCLIScript_ReleasePinArchitecture(t *testing.T) {
+	// aarch64 maps to a supported arch and proceeds to the (failing) download.
+	out, _, err := runInstallFullsendCLIScript(t, "v0.48.1", 0, "UNAME_M_STUB=aarch64")
+	require.Error(t, err, "stdout/stderr: %s", out)
+	assert.Contains(t, out, "curl stub: offline")
+	assert.NotContains(t, out, "unsupported architecture")
+
+	// Anything else is rejected before any download is attempted.
+	out, _, err = runInstallFullsendCLIScript(t, "v0.48.1", 0, "UNAME_M_STUB=arm64")
+	require.Error(t, err, "stdout/stderr: %s", out)
+	assert.Contains(t, out, "ERROR: unsupported architecture: arm64 (supported: x86_64, aarch64)")
+	assert.NotContains(t, out, "curl stub")
 }
 
 func TestRunPollJobScript_DeniesNonSchedulePinnedSource(t *testing.T) {

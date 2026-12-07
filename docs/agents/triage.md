@@ -12,7 +12,7 @@ Inspects a GitHub issue, assesses information sufficiency, asks clarifying quest
 
 The triage agent is triggered when a new issue is opened or when an existing issue is updated. On GitLab, opening an issue also dispatches triage when the issue author has Developer access or higher (see [Commands](#commands)). The webhook fast path starts this dispatch, and events-mode cron polling backstops it when a webhook delivery is missed. It fetches the issue content — title, body, labels, comments — and reads repository context (architecture docs, existing issues, PRs) to understand the landscape. It then decides whether the issue has enough information to act on, or whether clarification is needed.
 
-The agent runs in a read-only sandbox. It cannot modify issues, push code, or interact with external services. Its only output is a structured JSON triage result consumed by the post-script, which applies labels and posts a summary comment.
+The agent runs in a read-only sandbox. It cannot modify issues, push code, or interact with external services. Its only output is a structured JSON triage result consumed by the post-script, which applies labels and posts a summary comment. Every run posts a new comment at the end of the thread. On GitHub, the bot's own earlier triage results on the issue are then minimized as outdated: they collapse, and a reader can still expand them. Minimizing is best effort; if it fails, the earlier results stay visible. GitLab and Jira cannot minimize comments, so earlier results stay visible there.
 
 ## How it helps
 

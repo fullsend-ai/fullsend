@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -105,8 +106,9 @@ func discoverJiraGatewayURL(ctx context.Context, cfg jira.ScopedConfig) (string,
 // returns nil for runs that are not Jira-sourced, so GitHub and GitLab runs
 // are unchanged.
 //
-// For a Jira-sourced run, JIRA_BASE_URL is tracker.jira.base_url (trailing
-// slashes trimmed) and replaces any inherited value (such as a repository
+// For a Jira-sourced run, JIRA_BASE_URL is the base_url of connections.jira
+// (declared explicitly or translated from tracker.jira; trailing slashes
+// trimmed) and replaces any inherited value (such as a repository
 // variable or dispatch input), so config is the only source. JIRA_API_URL is
 // the gateway base {api_url}/ex/jira/{cloudId} the shared client uses.
 // JIRA_USER_EMAIL is the trimmed FULLSEND_JIRA_EMAIL, or empty when that is
@@ -122,32 +124,31 @@ func discoverJiraGatewayURL(ctx context.Context, cfg jira.ScopedConfig) (string,
 //
 // The URL values are never credentials, and the email is an account
 // identifier; the Jira token is never exported here.
-func resolveJiraRunEnv(ctx context.Context, trackerSource string, tracking *config.TrackingConfig, offline bool, discover jiraGatewayDiscoverer) (map[string]string, error) {
+func resolveJiraRunEnv(ctx context.Context, trackerSource string, jc jiraConn, offline bool, discover jiraGatewayDiscoverer) (map[string]string, error) {
 	if trackerSource != string(normevent.SystemJira) {
 		return nil, nil
 	}
-	if tracking == nil || tracking.Jira == nil || tracking.Jira.BaseURL == "" {
-		return nil, fmt.Errorf("jira-sourced run: tracker.jira.base_url is not configured, so %s and %s cannot be set", envJiraBaseURL, envJiraAPIURL)
-	}
-	baseURL := strings.TrimRight(tracking.Jira.BaseURL, "/")
-	conn := *tracking.Jira
-	conn.BaseURL = baseURL
 	// The config-layer rule (https only, no credentials, query, or
 	// fragment); its errors never include the raw URL. Runtime loading does
 	// not run it, so check here.
-	if err := conn.ValidateConnection(); err != nil {
+	jc.conn.BaseURL = strings.TrimRight(jc.conn.BaseURL, "/")
+	conn, err := jc.get()
+	if errors.Is(err, config.ErrJiraConnectionNotConfigured) {
+		return nil, fmt.Errorf("jira-sourced run: %w, so %s and %s cannot be set", err, envJiraBaseURL, envJiraAPIURL)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("jira-sourced run: invalid Jira connection settings: %w", err)
 	}
 	if offline {
 		return nil, fmt.Errorf("jira-sourced run: %s needs a cloud-ID lookup, which --offline does not allow", envJiraAPIURL)
 	}
-	host := baseURL
-	if u, err := url.Parse(baseURL); err == nil {
+	host := conn.BaseURL
+	if u, err := url.Parse(conn.BaseURL); err == nil {
 		host = u.Host
 	}
 	dctx, cancel := context.WithTimeout(ctx, jiraGatewayDiscoveryTimeout)
 	defer cancel()
-	apiURL, err := discover(dctx, jira.ScopedConfig{BaseURL: baseURL, APIURL: tracking.Jira.EffectiveAPIURL()})
+	apiURL, err := discover(dctx, jira.ScopedConfig{BaseURL: conn.BaseURL, APIURL: conn.EffectiveAPIURL()})
 	if err == nil && apiURL == "" {
 		err = fmt.Errorf("empty gateway URL")
 	}
@@ -155,7 +156,7 @@ func resolveJiraRunEnv(ctx context.Context, trackerSource string, tracking *conf
 		return nil, fmt.Errorf("jira-sourced run: could not resolve the Jira API gateway URL for %s: %w", host, err)
 	}
 	return map[string]string{
-		envJiraBaseURL:   baseURL,
+		envJiraBaseURL:   conn.BaseURL,
 		envJiraAPIURL:    apiURL,
 		envJiraUserEmail: strings.TrimSpace(os.Getenv(jira.EmailEnvVar)),
 	}, nil
