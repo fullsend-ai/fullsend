@@ -29,7 +29,7 @@ Fullsend's default agent suite coordinates handoffs, workflow states,
 outcomes, and per-item controls through forge and tracker labels across
 `fullsend-ai/fullsend` and `fullsend-ai/agents` (see
 [agent-architecture.md](../problems/agent-architecture.md)). Those labels grew
-organically without a single naming contract: queue triggers use
+organically without a single naming convention: queue triggers use
 `ready-for-*` or `ready-to-*`, fix controls use `fullsend-*`, failure labels
 use `*-agent-failed`, risk tiers use `risk/*`, and triage outcomes and
 categories use bare generic words such as `bug`, `documentation`, `feature`,
@@ -47,8 +47,8 @@ slash commands adopted the lowercase `/fs-` prefix in
 [ADR 0042](0042-fs-prefix-for-slash-commands.md).
 
 This ADR aims to give every default-agent-owned label one explicit semantic
-owner and one portable naming contract that all supported fullsend components
-interpret consistently across the transition from legacy names.
+owner and one portable naming convention that default agents follow across
+the transition from legacy names.
 
 ## Options
 
@@ -87,12 +87,12 @@ shared `fs:` root prefix.
 ## Decision
 
 We adopt the lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
-parameter) naming convention for all default-agent-owned labels to establish
-explicit semantic ownership, separate agent state from repository taxonomy,
-and enforce a consistent cross-component contract. This ADR records the
-grammar and ownership rules; the adopting PR holds the initial inventory, and
-later default-agent labels follow the same grammar rather than amending this
-ADR.
+parameter) naming convention for default-agent-owned labels to establish
+explicit semantic ownership and separate agent state from repository taxonomy.
+This is a convention, not a platform contract: nothing in dispatch requires
+third-party agents to use these names. This ADR records the grammar and
+ownership rules; the adopting PR holds the initial inventory, and later
+default-agent labels follow the same grammar rather than amending this ADR.
 
 - **Canonical grammar and length cap.** Canonical default-agent labels use
   lowercase ASCII letters, digits, hyphens within segments, single colons
@@ -137,9 +137,9 @@ ADR.
   budget wins (subject to the configured bot cap; human runs stay unchanged).
   Broader trigger-configuration and per-entity override models remain separate
   decisions that must account for these existing control meanings.
-- **Deterministic enforcement and bounded control transport.** Enforcement
-  belongs to deterministic host code—dispatch workflows, Go routers and
-  pollers, and harness pre/post scripts—never to LLM prompt instructions
+- **Deterministic reserved-label filtering and bounded control transport.**
+  Filtering belongs to deterministic host code—dispatch workflows, Go routers
+  and pollers, and harness pre/post scripts—never to LLM prompt instructions
   alone. Post-scripts that apply LLM-proposed label actions must reject
   leading/trailing whitespace and `::`, and block both additions and removals
   of any `fs:`-prefixed label (case-insensitively) plus enumerated legacy
@@ -153,16 +153,16 @@ ADR.
 - **Scope boundaries for platform and custom labels.** Platform-owned labels
   (such as operator-configured Jira start labels or cross-agent work-item
   metadata) are outside this default-agent convention and do not receive an
-  arbitrary agent owner. Custom agents may adopt `fs:<custom-agent>:<purpose>`
-  using the same grammar only with a non-built-in slug; they must not use
-  built-in agent owners (`triage`, `code`, `review`, `fix`, `prioritize`,
-  `retro`, `scribe`).
+  arbitrary agent owner. Custom and third-party agents are encouraged to adopt
+  `fs:<custom-agent>:<purpose>` using the same grammar with a non-built-in
+  slug; they should not use built-in agent owners (`triage`, `code`, `review`,
+  `fix`, `prioritize`, `retro`, `scribe`).
 - **Consumer-first transition and legacy ownership boundaries.**
   Implementation rolls out in two stages: supported readers accept both legacy
   and canonical names first while writers keep emitting legacy names; once
   readers are compatible, writers switch to canonical names while dual-read
   continues. Automated transition cleanup covers only labels already managed
-  by the existing agent transition contract and does not automatically delete
+  by the existing agent transition rules and does not automatically delete
   high-collision bare taxonomy names (`bug`, `documentation`, `feature`,
   `question`, `duplicate`) on existing items because authorship cannot be
   inferred from the name alone; those names remain protected from
@@ -188,7 +188,7 @@ ADR.
   `:` or `/`. Jira label-only invocation and label removal remain governed by
   [ADR 0096](0096-request-agents-on-jira-by-label-only.md), and label requests
   are discovered from changelog additions rather than static label presence.
-- **Forgejo:** The naming contract applies to Forgejo (event normalization
+- **Forgejo:** The naming convention applies to Forgejo (event normalization
   passes label names verbatim, Forgejo APIs mutate labels by numeric ID, and
   single `:` has no special semantics; `/` is neutral unless `exclusive` is
   enabled). End-to-end Forgejo dispatch and authorization remain unimplemented
@@ -196,6 +196,12 @@ ADR.
 
 ## Consequences
 
+- Default agents published by the fullsend-ai org migrate their control labels
+  to the `fs:<agent>:<purpose>` form over time.
+- Third-party and custom agents are encouraged to use the same convention so
+  users see one label language.
+- The platform does not enforce the convention. Dispatch will not reject an
+  agent that uses other label names.
 - Every default-agent label explicitly identifies fullsend ownership and its
   owning agent, preventing accidental collisions with repository taxonomy and
   making cross-agent handoffs self-documenting.
