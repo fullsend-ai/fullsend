@@ -194,9 +194,13 @@ On codex a delegating agent prints the run-level default and one line per person
 A malformed `subagents` key or model reference is rejected by config validation, before the
 sandbox is created, like the other invalid overrides above. A key that names no discovered
 persona, or a model this run cannot serve, is caught slightly later — at Bootstrap, once the
-harness's skills have been read — so the sandbox exists but the agent has not started. Two
+harness's skills have been read — so the sandbox exists but the agent has not started. Some
 cases fail earlier:
 
+- On Claude Code, a key that names no discovered persona (or a persona that discovery skipped),
+  or a `subagents.default` with no persona to apply to, stops the run before the sandbox is
+  created. Checks on the model route — a model this run cannot serve — still happen at
+  Bootstrap.
 - A `subagents` entry on `openai/` when the harness declares no `openai` provider stops the run
   before the sandbox is created
   ([pi § Route a persona to OpenAI](../runtimes/pi.md#route-a-persona-to-openai)).
