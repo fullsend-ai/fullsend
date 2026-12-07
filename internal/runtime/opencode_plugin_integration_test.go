@@ -82,6 +82,8 @@ type openCodeProbeCall struct {
 
 func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadline time.Duration) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
 	dir := t.TempDir()
 	workspace := filepath.Join(dir, "workspace")
 	work := workspace
@@ -122,7 +124,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(sdkDir, name), data, 0o444))
 	}
-	seed := exec.CommandContext(t.Context(), "/bin/sh", "-c", openCodeSDKCacheRestoreFrom(sdkDir, configDir, filepath.Join(dir, "xdg-config", "opencode")))
+	seed := exec.CommandContext(ctx, "/bin/sh", "-c", openCodeSDKCacheRestoreFrom(sdkDir, configDir, filepath.Join(dir, "xdg-config", "opencode")))
 	seed.Env = append(os.Environ(), "HOME="+dir)
 	seedOutput, err := seed.CombinedOutput()
 	require.NoError(t, err, "seeding image-equivalent SDK bookkeeping: %s", seedOutput)
@@ -180,7 +182,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		require.NoError(t, os.WriteFile(filepath.Join(work, "bin", "scan-secrets"), []byte("#!/bin/sh\nprintf 'No leaks found\\n'\nexit 1\n"), 0o700))
 	}
 	if filePatterns {
-		git := exec.CommandContext(t.Context(), "git", "init", "--quiet", work)
+		git := exec.CommandContext(ctx, "git", "init", "--quiet", work)
 		out, err := git.CombinedOutput()
 		require.NoError(t, err, "%s", out)
 		trustedPolicy = json.RawMessage(`{"*":"deny","bash":"allow","read":{"*":"deny","src/*":"allow"},"edit":{"*":"deny","src/*":"allow","src/private*":"deny"}}`)
@@ -453,8 +455,6 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	configJSON, err := json.Marshal(config)
 	require.NoError(t, err)
 	eventsPath := filepath.Join(dir, "events.jsonl")
-	ctx, cancel := context.WithTimeout(t.Context(), deadline)
-	defer cancel()
 	args := []string{"--print-logs", "--log-level", "DEBUG", "run", "--format", "json", "--model", model, "--agent", "probe-parent"}
 	if strings.HasPrefix(version, "2.") {
 		// V2 otherwise starts a persistent background service.
