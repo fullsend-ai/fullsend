@@ -26,7 +26,6 @@ type JiraClient interface {
 	ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error)
 	GetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) (json.RawMessage, error)
 	SetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string, value any) error
-	DeleteEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) error
 	GetMyself(ctx context.Context) (*jira.User, error)
 	// GetProjectRoleActors returns direct users and group assignments per
 	// role without enumerating group members (no pagination cap).
@@ -60,12 +59,11 @@ type Options struct {
 	GitLabURL               string           // GitLab instance URL when TargetForge is TargetForgeGitLab; part of the coordination namespace
 	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab)
 	JiraBaseURL             string           // Jira instance base URL
-	JiraProject             string           // Jira project key for default JQL
-	JQL                     string           // Custom JQL override
+	JiraProjects            []string         // Jira project keys every search is scoped to; required, non-empty, no duplicates
+	JQL                     string           // JQL predicate (optionally with a trailing ORDER BY) scoped to JiraProjects; empty means config.DefaultJiraPollQuery
 	OutputPath              string           // Path to write dispatch records JSON
 	M                       int              // Max candidate issues per cycle (default: 50)
 	N                       int              // Max issues to process per cycle (default: 5)
-	StaleThreshold          time.Duration    // Lock stale threshold (default: 900s)
 	FirstPollBackfillWindow time.Duration    // How far back to backfill comments/changelog on an issue's first poll (default: 24h)
 
 	// Authorization holds the jira authorization provider from
@@ -128,12 +126,13 @@ func (a Authorization) labelMode() string {
 
 // JiraEvent is the intermediate event representation, analogous to poll.RoutableEvent.
 type JiraEvent struct {
-	Type      string    // "comment_added", "label_changed", "opened", "reopened", "edited", "closed"
-	IssueID   string    // Jira numeric issue ID
-	IssueKey  string    // e.g., "PROJ-123"
-	IssueURL  string    // Browse URL
-	UpdatedAt time.Time // When this event occurred
-	Labels    []string  // Current labels at event time
+	IssueType *jira.IssueType // Current issue type; nil when Jira omits it
+	Type      string          // "comment_added", "label_changed", "opened", "reopened", "edited", "closed"
+	IssueID   string          // Jira numeric issue ID
+	IssueKey  string          // e.g., "PROJ-123"
+	IssueURL  string          // Browse URL
+	UpdatedAt time.Time       // When this event occurred
+	Labels    []string        // Current labels at event time
 
 	// Comment fields (when Type == "comment_added")
 	CommentID     string
@@ -165,15 +164,4 @@ func (e JiraEvent) Key() string {
 		return fmt.Sprintf("label-%s-%s-%s-%d", e.IssueKey, e.ChangedLabel, e.LabelAction, e.UpdatedAt.Unix())
 	}
 	return fmt.Sprintf("%s-%s-%d", e.Type, e.IssueKey, e.UpdatedAt.Unix())
-}
-
-// LockValue is stored in the Jira entity property for coordination.
-type LockValue struct {
-	ID string `json:"id"` // Poll cycle UUID
-	TS string `json:"ts"` // RFC3339 timestamp
-	// Phase is reserved for the two-phase (pending → running) lock handoff
-	// described by ADR 0063. Today it is always written as "pending" and
-	// never read: lock ownership through dispatch scheduling is a tracked
-	// follow-up (see the KNOWN LIMITATION notes in processIssue).
-	Phase string `json:"phase"` // "pending" or "running"
 }

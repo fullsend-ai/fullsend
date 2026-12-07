@@ -51,6 +51,12 @@ type PoolConfig struct {
 	GCPProjectID string
 	// Logf is the suite logger.
 	Logf func(string, ...any)
+	// PrivateOrgs reports that no other suite runner leases the pool's
+	// orgs (a GitHub emulator started for this suite). The shared
+	// e2e-lock bridge to legacy runners (orglock.go) is then left out:
+	// with no legacy runner to keep out, its admission window only drains
+	// every worker once the lock is 15 minutes old.
+	PrivateOrgs bool
 }
 
 func (p PoolConfig) validate() error {
@@ -95,6 +101,12 @@ type RepoLease struct {
 	// workflow host of the mint group serving the lease's org. Nil when
 	// the driver does not configure the mint's workflow hosts.
 	MintWorkflowHostRepos []string
+
+	// FreshInstall is true when the allocation installed fullsend into a
+	// repository it had just created, so no event has reached the
+	// repository's workflows yet. The behaviour suite classifies a first
+	// event that starts no run there as infrastructure (#9779).
+	FreshInstall bool
 }
 
 // LeaseDriver is a Driver that leases slots across pool orgs. Callers
@@ -178,6 +190,18 @@ type MintURLReporter interface {
 	MintURL() string
 }
 
+// AgentSourceEnvReporter is an optional Driver interface reporting the
+// environment that points fullsend at the agent definitions the driver's
+// environment hosts, such as the agent-definition repository the
+// forgejo-dev stack seeds, so built-in agents resolve there instead of
+// from fullsend-ai/agents on GitHub. It is separate from Driver so
+// external Driver implementations keep compiling.
+type AgentSourceEnvReporter interface {
+	// AgentSourceEnv returns the environment variables to set for
+	// fullsend; empty when the driver hosts no agent definitions.
+	AgentSourceEnv() map[string]string
+}
+
 // CLIRunnerFunc is the signature for running a fullsend CLI command.
 // The default implementation is e2etest.TryRunCLI. Inject a custom
 // function in tests to avoid shelling out.
@@ -210,7 +234,7 @@ const (
 	// the STAGE org) whose members may call the mint's /v1/status with
 	// a GitHub user token. The CF mint drivers deploy their mint with
 	// --status-auth=oidc,github --status-github-group=ORG/<slug>; the
-	// team itself is created by hack/setup-new-e2e-org.sh.
+	// team itself is created by e2e/org-pool/setup-org.sh.
 	MintStatusTeamSlug = "mint-status"
 )
 

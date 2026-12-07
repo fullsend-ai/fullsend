@@ -56,6 +56,10 @@ var validConfigAgentName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 // tombstones an inherited entry (per-key layered merge, like
 // ConfigModelAliases). Values are ValidModelRef through the repo alias
 // table. Keys must match ValidSubagentKey.
+//
+// Harness is a partial harness composed on the agent's harness as a child
+// layer (ADR 0162); see AgentHarness. The keyed merge keeps a parent
+// layer's block as a layer of its own beneath the overlay's.
 type AgentEntry struct {
 	Name      string             `yaml:"name,omitempty"`
 	Source    string             `yaml:"source,omitempty"`
@@ -66,12 +70,51 @@ type AgentEntry struct {
 	Effort    string             `yaml:"effort,omitempty"`
 	Subagents map[string]*string `yaml:"subagents,omitempty"`
 	Trigger   string             `yaml:"trigger,omitempty"`
+	Harness   *AgentHarness      `yaml:"harness,omitempty"`
+	// Entities binds the agent's harness entity slots to lists of entity
+	// source names (entity-source configuration v1). It composes by slot
+	// name across layers: an explicit list replaces that slot's list.
+	Entities EntityBindings `yaml:"entities,omitempty"`
+
+	// inheritedHarness holds the harness: blocks of parent config layers,
+	// outermost first, below Harness. Set only by the keyed merge.
+	inheritedHarness []*AgentHarness `yaml:"-"`
 }
 
 // HasSettings reports whether the entry tunes runtime, model, effort,
-// subagents or trigger.
+// subagents, trigger, harness or entities fields.
 func (a AgentEntry) HasSettings() bool {
-	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != ""
+	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != "" || len(a.HarnessBlocks()) > 0 || len(a.Entities) > 0
+}
+
+// HarnessBlocks returns the entry's non-empty harness: blocks in
+// composition order: the blocks of parent config layers (config.base.yaml
+// first), then the entry's own.
+func (a AgentEntry) HarnessBlocks() []*AgentHarness {
+	var blocks []*AgentHarness
+	for _, h := range append(slices.Clone(a.inheritedHarness), a.Harness) {
+		if !h.IsEmpty() {
+			blocks = append(blocks, h)
+		}
+	}
+	return blocks
+}
+
+// HarnessBlocksFor returns the harness: blocks of name's entry in an
+// effective (merged) agent list, the entry AgentSettingsFor reads: nil
+// when there is none or it is disabled, since a disabled agent does not
+// run (ADR 0162).
+func HarnessBlocksFor(agents []AgentEntry, name string) []*AgentHarness {
+	entry, ok := AgentSettingsFor(agents, name)
+	if !ok || !entry.IsEnabled() {
+		return nil
+	}
+	return entry.HarnessBlocks()
+}
+
+// harnessSets reports whether any of the entry's harness: blocks sets key.
+func (a AgentEntry) harnessSets(key string) bool {
+	return slices.ContainsFunc(a.HarnessBlocks(), func(h *AgentHarness) bool { return h.Sets(key) })
 }
 
 // IsOverrideOnly reports whether the entry only tunes an agent defined
@@ -322,15 +365,84 @@ type AuthorizationProvider struct {
 // JiraActorList names the Jira actors granted one Fullsend role by the
 // jira authorization provider. Groups are Jira group names (or group IDs);
 // accounts are Jira account IDs.
+//
+// GroupsFrom and AccountsFrom name an environment variable that holds the
+// list instead, as comma-separated values, so the list stays out of a
+// public repository. The poller reads the variable on every run (see
+// Resolved). A list sets either Groups or GroupsFrom, and either Accounts
+// or AccountsFrom, not both.
 type JiraActorList struct {
-	Groups   []string `yaml:"groups,omitempty"`
-	Accounts []string `yaml:"accounts,omitempty"`
+	Groups       []string `yaml:"groups,omitempty"`
+	GroupsFrom   string   `yaml:"groups_from,omitempty"`
+	Accounts     []string `yaml:"accounts,omitempty"`
+	AccountsFrom string   `yaml:"accounts_from,omitempty"`
 }
 
-// IsEmpty reports whether l lists no group and no account.
+// IsEmpty reports whether l lists no group and no account, and names no
+// environment variable to read them from.
 func (l *JiraActorList) IsEmpty() bool {
-	return l == nil || (len(l.Groups) == 0 && len(l.Accounts) == 0)
+	return l == nil || (len(l.Groups) == 0 && len(l.Accounts) == 0 && l.GroupsFrom == "" && l.AccountsFrom == "")
 }
+
+// Resolved returns the groups and accounts l grants. Inline entries are
+// returned as configured. A GroupsFrom or AccountsFrom variable is read
+// with getenv and split on commas and newlines; blank entries are dropped, so an unset
+// or empty variable grants no one. The values can identify people: callers
+// must never log or print them.
+func (l *JiraActorList) Resolved(getenv func(string) string) (groups, accounts []string) {
+	if l == nil {
+		return nil, nil
+	}
+	groups, accounts = l.Groups, l.Accounts
+	if l.GroupsFrom != "" {
+		groups = splitJiraActorEnv(getenv(l.GroupsFrom))
+	}
+	if l.AccountsFrom != "" {
+		accounts = splitJiraActorEnv(getenv(l.AccountsFrom))
+	}
+	return groups, accounts
+}
+
+// splitJiraActorEnv splits a *_from variable's value on commas and
+// newlines, trimming each entry and dropping blank ones. Newlines separate
+// entries so a secret stored one ID per line still matches. Spaces do not,
+// because a Jira group name can contain them.
+func splitJiraActorEnv(value string) []string {
+	var out []string
+	for _, entry := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == '\n' }) {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// JiraEnvNames returns the sorted, de-duplicated environment variable
+// names that the jira provider's write: and triage: lists read through
+// groups_from and accounts_from. It returns nil when p is nil or names none.
+func (p *AuthorizationProvider) JiraEnvNames() []string {
+	if p == nil {
+		return nil
+	}
+	var names []string
+	for _, l := range []*JiraActorList{p.Write, p.Triage} {
+		if l == nil {
+			continue
+		}
+		for _, name := range []string{l.GroupsFrom, l.AccountsFrom} {
+			if name != "" && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// validJiraEnvName matches a groups_from or accounts_from value: a portable
+// environment variable name, using only the characters that GitHub Actions
+// secret names and GitLab CI/CD variable keys allow.
+var validJiraEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // HasJiraLists reports whether the jira provider sets a write: or triage:
 // list, even an empty one. When it does, the lists are authoritative for
@@ -354,7 +466,7 @@ var jiraProviderKeys = map[string]bool{"provider": true, "write": true, "triage"
 
 // jiraActorListKeys are the keys allowed in a jira provider write:/triage:
 // mapping.
-var jiraActorListKeys = map[string]bool{"groups": true, "accounts": true}
+var jiraActorListKeys = map[string]bool{"groups": true, "groups_from": true, "accounts": true, "accounts_from": true}
 
 // UnmarshalYAML implements yaml.Unmarshaler. Per-repo config is decoded
 // without strict field checking, so a jira provider entry's keys (and its
@@ -389,6 +501,13 @@ func (p *AuthorizationProvider) UnmarshalYAML(value *yaml.Node) error {
 				}
 				if err := checkMappingKeys(v, jiraActorListKeys, "authorization: jira provider "+key); err != nil {
 					return err
+				}
+				// An empty or null *_from decodes to "", which would read
+				// as "not set" and silently drop the key.
+				for _, from := range []string{"groups_from", "accounts_from"} {
+					if f := mappingNode(v, from); f != nil && f.Kind == yaml.ScalarNode && (f.Tag == "!!null" || strings.TrimSpace(f.Value) == "") {
+						return managedFieldError(f, fmt.Sprintf("authorization: jira provider %s.%s: empty environment variable name", key, from))
+					}
 				}
 			}
 		}
@@ -484,6 +603,24 @@ func validateJiraProvider(p AuthorizationProvider) error {
 	}{{"write", p.Write}, {"triage", p.Triage}} {
 		if l.list == nil {
 			continue
+		}
+		for _, f := range []struct {
+			field, from string
+			inline      bool
+		}{
+			// A present inline key conflicts even when its list is empty.
+			{"groups", l.list.GroupsFrom, l.list.Groups != nil},
+			{"accounts", l.list.AccountsFrom, l.list.Accounts != nil},
+		} {
+			if f.from == "" {
+				continue
+			}
+			if f.inline {
+				return fmt.Errorf("jira provider %s: set %s or %s_from, not both", l.name, f.field, f.field)
+			}
+			if !validJiraEnvName.MatchString(f.from) {
+				return fmt.Errorf("jira provider %s.%s_from: invalid environment variable name %q: use letters, digits and underscores, not starting with a digit", l.name, f.field, f.from)
+			}
 		}
 		for _, g := range l.list.Groups {
 			if strings.TrimSpace(g) == "" {
@@ -607,6 +744,38 @@ func ValidAgentNames() []string {
 	return []string{"triage", "code", "review", "fix", "retro", "prioritize"}
 }
 
+// builtinAgentRoles maps each built-in agent (ValidAgentNames) to the roles:
+// values that enable it. Agent names and roles differ for code (role coder),
+// and the fix stage reuses the coder app, so either fix or coder enables it
+// (see DefaultAgentRoles).
+var builtinAgentRoles = map[string][]string{
+	"triage":     {"triage"},
+	"code":       {"coder"},
+	"review":     {"review"},
+	"fix":        {"fix", "coder"},
+	"retro":      {"retro"},
+	"prioritize": {"prioritize"},
+}
+
+// BuiltinAgentSelected reports whether the configured roles (ConfigRoles,
+// the roles: key or `--agents` at setup) select the built-in agent name.
+// Only nil roles (the key omitted) means roles are not configured, and every
+// built-in agent is selected. A non-nil empty list is an explicit
+// `roles: []` and selects no built-in agent. A name that is not a built-in
+// agent is always selected, since roles do not scope custom agents.
+func BuiltinAgentSelected(name string, roles []string) bool {
+	if roles == nil {
+		return true
+	}
+	enabling, ok := builtinAgentRoles[strings.ToLower(name)]
+	if !ok {
+		return true
+	}
+	return slices.ContainsFunc(roles, func(r string) bool {
+		return slices.Contains(enabling, strings.TrimSpace(r))
+	})
+}
+
 // validEffortLevels are the reasoning effort levels accepted by the claude
 // CLI's --effort flag (the version pinned by CLAUDE_CODE_VERSION in
 // images/sandbox/Containerfile). The CLI also documents an "ultracode"
@@ -659,7 +828,7 @@ func DefaultAllowedRemoteResources() []string {
 	for _, repo := range defaultAllowedRepos {
 		prefixes = append(prefixes, "https://raw.githubusercontent.com/"+repo+"/")
 	}
-	if base := githubServerBaseURL(os.Getenv("GITHUB_SERVER_URL")); base != "" {
+	if base := GitHubServerBaseURL(os.Getenv("GITHUB_SERVER_URL")); base != "" {
 		for _, repo := range defaultAllowedRepos {
 			prefixes = append(prefixes, base+"/"+repo+"/raw/")
 		}
@@ -667,12 +836,13 @@ func DefaultAllowedRemoteResources() []string {
 	return prefixes
 }
 
-// githubServerBaseURL returns "https://<host>" for a GitHub server URL
+// GitHubServerBaseURL returns "https://<host>" for a GitHub server URL
 // naming a host other than github.com. It returns "" for empty input,
 // github.com, and any value that is not a bare HTTPS origin (userinfo,
 // a path, a query or a fragment), so a malformed value never widens
-// the default allowlist.
-func githubServerBaseURL(serverURL string) string {
+// the default allowlist. The CLI derives the agents-repo fallback host
+// from it too, so that host and the allowlist entries always agree.
+func GitHubServerBaseURL(serverURL string) string {
 	serverURL = strings.TrimSpace(serverURL)
 	if serverURL == "" {
 		return ""
@@ -688,6 +858,17 @@ func githubServerBaseURL(serverURL string) string {
 		return ""
 	}
 	return "https://" + strings.ToLower(u.Host)
+}
+
+// EffectiveAllowedResources returns the config-level allowlist the command
+// families that run or edit agents resolve — run/lint/lock, harness
+// dispatch, dispatch --route, the Jira poll and the agent-editing commands
+// (agent set/add/update/remove): the layered chain as-is (an omitted key
+// falls through to the parent, an explicit [] denies all remote resources,
+// a non-empty list unions with the parent's), then fullsend's default
+// prefixes ensured on top of a non-empty result.
+func EffectiveAllowedResources(cfg ConfigReader) []string {
+	return EnsureDefaultAllowedRemoteResources(cfg.AllowedResources())
 }
 
 // EnsureDefaultAllowedRemoteResources returns a new slice with default
@@ -718,8 +899,8 @@ func EnsureDefaultAllowedRemoteResources(existing []string) []string {
 	return result
 }
 
-// validateAgentSettings checks an entry's runtime, model, effort and
-// subagents values.
+// validateAgentSettings checks an entry's runtime, model, effort,
+// subagents and trigger values and its harness: blocks.
 func validateAgentSettings(i int, entry AgentEntry) error {
 	label := entry.Name
 	if label == "" {
@@ -736,6 +917,21 @@ func validateAgentSettings(i int, entry AgentEntry) error {
 	}
 	if err := celtrigger.Validate(entry.Trigger); err != nil {
 		return fmt.Errorf("agents[%d] (%s): invalid trigger: %w", i, label, err)
+	}
+	for _, h := range entry.HarnessBlocks() {
+		if err := h.Validate(); err != nil {
+			return fmt.Errorf("agents[%d] (%s): %w", i, label, err)
+		}
+	}
+	// One setting, one control (ADR 0162 Decision 6): setting model, effort
+	// or trigger both on the entry and in a harness: block fails rather
+	// than letting one silently win.
+	for _, field := range []struct{ key, value string }{
+		{"model", entry.Model}, {"effort", entry.Effort}, {"trigger", strings.TrimSpace(entry.Trigger)},
+	} {
+		if field.value != "" && entry.harnessSets(field.key) {
+			return fmt.Errorf("agents[%d] (%s): %s is set both on the entry and in its harness: block; set it in one place", i, label, field.key)
+		}
 	}
 	for key, val := range entry.Subagents {
 		if !ValidSubagentKey(key) {
@@ -757,6 +953,18 @@ func ValidateAgentEntries(agents []AgentEntry, allowlist []string) error {
 	return validateAgentEntries(agents, allowlist, true, true)
 }
 
+// ValidateAgentEntriesAt is ValidateAgentEntries for a subset of a
+// config's agents list: positions[i] is agents[i]'s index in the full
+// list, and errors report it as agents[N] so they point at the entry in
+// config.yaml rather than its index within the subset. positions must
+// have one element per entry.
+func ValidateAgentEntriesAt(agents []AgentEntry, positions []int, allowlist []string) error {
+	if len(positions) != len(agents) {
+		return fmt.Errorf("internal error: %d agent positions for %d agent entries", len(positions), len(agents))
+	}
+	return validateAgentEntriesAt(agents, positions, allowlist, true, true)
+}
+
 // validateAgentEntries is ValidateAgentEntries with two checks made
 // conditional for repos.yaml config overlay validation (ADR 0122), where
 // the resolved allowlist or the parent's registered agents may not be
@@ -775,6 +983,13 @@ func ValidateAgentEntries(agents []AgentEntry, allowlist []string) error {
 // self-contained agent list (a per-repo config with its full parent
 // chain resolved).
 func validateAgentEntries(agents []AgentEntry, allowlist []string, enforceAllowlist, requireBuiltinName bool) error {
+	return validateAgentEntriesAt(agents, nil, allowlist, enforceAllowlist, requireBuiltinName)
+}
+
+// validateAgentEntriesAt is validateAgentEntries reporting agents[k] as
+// agents[positions[k]] when positions is non-nil (see
+// ValidateAgentEntriesAt).
+func validateAgentEntriesAt(agents []AgentEntry, positions []int, allowlist []string, enforceAllowlist, requireBuiltinName bool) error {
 	// seen tracks agent names for duplicate detection. Each state
 	// (enabled/disabled) is tracked independently so that exactly one
 	// disable-then-enable or enable-then-disable pair is accepted while
@@ -784,7 +999,12 @@ func validateAgentEntries(agents []AgentEntry, allowlist []string, enforceAllowl
 		seenDisabled bool
 	}
 	seen := make(map[string]seenState, len(agents))
-	for i, entry := range agents {
+	for k, entry := range agents {
+		// i is the index errors report for the entry.
+		i := k
+		if positions != nil {
+			i = positions[k]
+		}
 		// A suppression-only entry (enabled: false, no source) is valid —
 		// it exists solely to disable a scaffold default by name.
 		if entry.Source == "" && !entry.IsEnabled() {
@@ -819,7 +1039,7 @@ func validateAgentEntries(agents []AgentEntry, allowlist []string, enforceAllowl
 			// merge (the merged entry carries the parent's source), so by the
 			// time an entry reaches validation without one it must be built in.
 			if !entry.HasSettings() {
-				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents or trigger)", i)
+				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger, harness or entities)", i)
 			}
 			if entry.Name == "" {
 				return fmt.Errorf("agents[%d]: agent entry without a source must name the agent it tunes", i)
@@ -954,13 +1174,6 @@ type perRepoConfig struct {
 	KillSwitch *bool           `yaml:"kill_switch,omitempty"`
 	Runtime    string          `yaml:"runtime,omitempty"`
 
-	// KeepHistory controls whether sticky comment updates append the
-	// previous body as a collapsed "Previous run" <details> block. When
-	// nil (omitted), falls through to parent (code default true —
-	// history appended). When explicitly false, updates replace the body
-	// in-place with no history.
-	KeepHistory *bool `yaml:"keep_history,omitempty"`
-
 	Roles  []string     `yaml:"roles,omitempty"`
 	Agents []AgentEntry `yaml:"agents,omitempty"`
 	// AllowedRemoteResources holds the locally-set allowed remote
@@ -988,9 +1201,30 @@ type perRepoConfig struct {
 	// overrides of fullsend's pinned alias table (#6882, #6527 item 2).
 	Models *ModelsConfig `yaml:"models,omitempty"`
 
+	// Connections names reusable connections to secret services, and
+	// Secrets selects the connection each registered runner secret uses
+	// (ADR 0155). Both merge by name through the parent chain; a
+	// more-specific layer replaces a whole entry.
+	Connections map[string]SecretConnection `yaml:"connections,omitempty"`
+	Secrets     map[string]SecretSource     `yaml:"secrets,omitempty"`
+
+	// EntitySources names entity-source scopes on entity connections
+	// (entity-source configuration v1). It merges by name through the
+	// parent chain; a more-specific layer replaces a whole entry.
+	EntitySources map[string]EntitySource `yaml:"entity_sources,omitempty"`
+
 	// Artifacts limits what the run artifact publishes (ADR 0161).
 	// content overrides the parent layer; by_source merges per key.
 	Artifacts *ArtifactsConfig `yaml:"artifacts,omitempty"`
+
+	// Progress limits what the live progress log shows (ADR 0163).
+	// verbosity overrides the parent layer; by_source merges per key.
+	Progress *ProgressConfig `yaml:"progress,omitempty"`
+
+	// TraceContextBlock is the trace_context block (ADR 0154). It backs
+	// the TraceContext() accessor and is named distinctly from it because
+	// Go forbids a field and method sharing a name on the same type.
+	TraceContextBlock *TraceContextConfig `yaml:"trace_context,omitempty"`
 
 	// parent is the next layer in the fallback chain. Getters consult
 	// parent when the local field is unset. Excluded from YAML
@@ -1111,21 +1345,25 @@ func (c *perRepoConfig) Marshal() ([]byte, error) {
 // as an empty YAML sequence (e.g. `roles: []`,
 // `allowed_remote_resources: []`).
 type perRepoConfigMarshal struct {
-	Version                string                    `yaml:"version,omitempty"`
-	Forge                  string                    `yaml:"forge,omitempty"`
-	Tracker                *TrackingConfig           `yaml:"tracker,omitempty"`
-	KillSwitch             *bool                     `yaml:"kill_switch,omitempty"`
-	Runtime                string                    `yaml:"runtime,omitempty"`
-	KeepHistory            *bool                     `yaml:"keep_history,omitempty"`
-	Roles                  *[]string                 `yaml:"roles,omitempty"`
-	Agents                 []AgentEntry              `yaml:"agents,omitempty"`
-	AllowedRemoteResources *[]string                 `yaml:"allowed_remote_resources,omitempty"`
-	Authorization          *[]AuthorizationProvider  `yaml:"authorization,omitempty"`
-	StatusNotifications    *StatusNotificationConfig `yaml:"status_notifications,omitempty"`
-	MintURL                string                    `yaml:"mint_url,omitempty"`
-	Inference              *PerRepoInferenceConfig   `yaml:"inference,omitempty"`
-	Models                 *ModelsConfig             `yaml:"models,omitempty"`
-	Artifacts              *ArtifactsConfig          `yaml:"artifacts,omitempty"`
+	Version                string                      `yaml:"version,omitempty"`
+	Forge                  string                      `yaml:"forge,omitempty"`
+	Tracker                *TrackingConfig             `yaml:"tracker,omitempty"`
+	KillSwitch             *bool                       `yaml:"kill_switch,omitempty"`
+	Runtime                string                      `yaml:"runtime,omitempty"`
+	Roles                  *[]string                   `yaml:"roles,omitempty"`
+	Agents                 []AgentEntry                `yaml:"agents,omitempty"`
+	AllowedRemoteResources *[]string                   `yaml:"allowed_remote_resources,omitempty"`
+	Authorization          *[]AuthorizationProvider    `yaml:"authorization,omitempty"`
+	StatusNotifications    *StatusNotificationConfig   `yaml:"status_notifications,omitempty"`
+	MintURL                string                      `yaml:"mint_url,omitempty"`
+	Inference              *PerRepoInferenceConfig     `yaml:"inference,omitempty"`
+	Models                 *ModelsConfig               `yaml:"models,omitempty"`
+	Connections            map[string]SecretConnection `yaml:"connections,omitempty"`
+	Secrets                map[string]SecretSource     `yaml:"secrets,omitempty"`
+	EntitySources          map[string]EntitySource     `yaml:"entity_sources,omitempty"`
+	Artifacts              *ArtifactsConfig            `yaml:"artifacts,omitempty"`
+	Progress               *ProgressConfig             `yaml:"progress,omitempty"`
+	TraceContext           *TraceContextConfig         `yaml:"trace_context,omitempty"`
 }
 
 // MarshalYAML implements yaml.Marshaler to preserve the nil-vs-empty
@@ -1141,10 +1379,13 @@ func (c *perRepoConfig) MarshalYAML() (interface{}, error) {
 		Tracker:             c.Tracker,
 		KillSwitch:          c.KillSwitch,
 		Runtime:             c.Runtime,
-		KeepHistory:         c.KeepHistory,
 		Agents:              c.Agents,
 		StatusNotifications: c.Notifications,
 		MintURL:             c.MintURL,
+		TraceContext:        c.TraceContextBlock,
+		Connections:         c.Connections,
+		Secrets:             c.Secrets,
+		EntitySources:       c.EntitySources,
 	}
 	// Only emit inference block when at least one field is set locally.
 	if c.Inference != nil && *c.Inference != (PerRepoInferenceConfig{}) {
@@ -1155,6 +1396,9 @@ func (c *perRepoConfig) MarshalYAML() (interface{}, error) {
 	}
 	if !c.Artifacts.IsZero() {
 		h.Artifacts = c.Artifacts
+	}
+	if !c.Progress.IsZero() {
+		h.Progress = c.Progress
 	}
 	if c.Roles != nil {
 		h.Roles = &c.Roles
@@ -1176,12 +1420,25 @@ func (c *perRepoConfig) Validate() error {
 	if err := c.validateLocalFields(); err != nil {
 		return err
 	}
-	// Agents are validated against the resolved allowlist (including
-	// parent resources) so that URL agents covered by a parent or
-	// default prefix pass validation.
+	if err := c.ValidateSecretSources(); err != nil {
+		return err
+	}
+	// Entity-source references (connections, binding names) resolve on the
+	// merged view; without a trusted configuration origin, native defaults
+	// are checked where they are used.
+	if _, err := ResolveEntityConfig(c, nil); err != nil {
+		return err
+	}
+	// Agents are validated against the effective allowlist — the
+	// resolved chain with fullsend's default prefixes ensured on a
+	// non-empty result — the same list every command family that runs
+	// or edits agents resolves through EffectiveAllowedResources, so a
+	// config one of those commands accepts validates here too. An
+	// explicit [] as the resolved value still denies all remote
+	// resources.
 	// The merged set is validated so an overlay entry that only tunes an
 	// agent registered in the base layer sees that agent's source.
-	return validateAgentEntries(c.AgentEntries(), c.AllowedResources(), true, true)
+	return validateAgentEntries(c.AgentEntries(), EffectiveAllowedResources(c), true, true)
 }
 
 // ValidateGlobal runs Validate's checks except the agents[] entry
@@ -1231,7 +1488,7 @@ func ValidateRuntimeAuthorization(r ConfigReader) error {
 }
 
 // validateLocalFields checks the fields that do not need a resolved
-// parent chain: version, roles, tracker, runtime,
+// parent chain: version, roles, tracker, runtime, trace_context,
 // status_notifications, inference provider, authorization providers,
 // and model aliases. It is split out of Validate so a repos.yaml config
 // managed-configuration layer (ADR 0122) can be checked without pulling in
@@ -1288,7 +1545,24 @@ func (c *perRepoConfig) validateLocalFields() error {
 	if err := c.ValidateAuthorization(); err != nil {
 		return err
 	}
+	// Connection references may resolve in another layer, so this checks
+	// only this layer's own entries; Validate checks the merged view.
+	if err := validateSecretSources(c.Connections, c.Secrets, false); err != nil {
+		return err
+	}
+	if err := validateEntitySourceEntries(c.EntitySources); err != nil {
+		return err
+	}
+	if err := validateAgentEntityBindings(c.Agents); err != nil {
+		return err
+	}
 	if err := validateArtifacts(c.Artifacts); err != nil {
+		return err
+	}
+	if err := validateProgress(c.Progress); err != nil {
+		return err
+	}
+	if err := ValidateTraceContext(c.TraceContextBlock); err != nil {
 		return err
 	}
 	// Validate the merged view, as ValidateAgentEntries does above: a bad
@@ -1327,13 +1601,25 @@ func ValidateManagedLayer(w PerRepoConfigWriter) error {
 
 // ValidateMergedManaged validates a repos.yaml managed configuration
 // (ADR 0122) after defaults.config, the platform config, and the
-// repository config have been merged (mergeManagedConfig). The resolved
-// allowlist is now correct, so
-// a URL-sourced agent entry is checked against it; an override-only entry
-// is still not required to name a compiled-in agent, since
-// config.base.yaml — which may register the agent it tunes — is not
-// layered on until the managed file is written and later read through
-// LayeredConfig.
+// repository config have been merged (mergeManagedConfig). A URL-sourced
+// agent entry is checked against the effective allowlist — the resolved
+// list with fullsend's default prefixes ensured on a non-empty result,
+// the same list every command family resolves through
+// EffectiveAllowedResources; an explicit [] as the resolved value still
+// denies all remote resources. Every writer reaching this function
+// carries the perRepoDefaults terminal parent, so the accessor already
+// resolves the defaults and the explicit call records the rule. A
+// managed block that declares its list validates the same for the
+// prefixes the merged managed blocks resolve once it is written and
+// read through LayeredConfig; a prefix declared only in
+// config.base.yaml or a config_base preset is not visible here, so
+// validation is stricter than the read for that shape. A block that
+// omits the key validates against the defaults alone and still
+// inherits a base [] (deny-all) at LayeredConfig read time, which
+// this validation cannot see. An override-only entry is still not required to name a
+// compiled-in agent, since config.base.yaml — which may register the
+// agent it tunes — is not layered on until the managed file is written
+// and later read through LayeredConfig.
 func ValidateMergedManaged(w PerRepoConfigWriter) error {
 	c := asPerRepo(w)
 	if c == nil {
@@ -1342,7 +1628,17 @@ func ValidateMergedManaged(w PerRepoConfigWriter) error {
 	if err := c.validateLocalFields(); err != nil {
 		return err
 	}
-	return validateAgentEntries(c.AgentEntries(), c.AllowedResources(), true, false)
+	// The merged layers are written as one config.yaml, which holds one
+	// harness: block per entry. Two blocks cannot be folded into one
+	// without changing how they compose (a parent block's overlays would
+	// apply above the child's top-level values), so only one managed layer
+	// may set an agent's block.
+	for _, a := range c.Agents {
+		if len(a.inheritedHarness) > 0 {
+			return fmt.Errorf("agents entry %q: harness: is set in more than one repos.yaml config layer (defaults, forge section, repository); set it in one of them", a.DerivedName())
+		}
+	}
+	return validateAgentEntries(c.AgentEntries(), EffectiveAllowedResources(c), true, false)
 }
 
 // ValidateModelAliases checks a models.aliases map: every key is one of

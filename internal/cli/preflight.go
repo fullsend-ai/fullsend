@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -85,6 +86,11 @@ func preflightEnv(runnerEnv map[string]string, fullsendDir string) map[string]st
 		if preflightCredentialRefused(k) {
 			continue
 		}
+		// The bot-role helper vars are runner-owned (#9602): a harness
+		// entry for one of them must not reach a preflight command.
+		if isBotRoleHelperEnvKey(k) {
+			continue
+		}
 		switch k {
 		case "FULLSEND_DIR", "PYTHONDONTWRITEBYTECODE":
 			continue
@@ -136,6 +142,17 @@ func runPreflightCheck(ctx context.Context, printer *ui.Printer, source, rawCmd 
 	if err != nil {
 		printer.StepFail("Preflight dependency check failed")
 		return fmt.Errorf("%s %w", source, err)
+	}
+	// Lint() checks the declared value, where a ${VAR} reference never
+	// matches the path-shape heuristic, so check the expanded command too
+	// (#8747). Only a value containing "${" is expanded, so this cannot
+	// repeat the declared-value diagnostic. Redact before printing: the
+	// expansion splices env.runner values into the message.
+	if strings.Contains(rawCmd, "${") {
+		if d := harness.PreflightCheckDiagnostic(source, expanded); d != nil {
+			d.Message = redactFeedback(d.Message, runnerEnv)
+			emitDiagnostic(printer, *d)
+		}
 	}
 	preflightCtx, preflightCancel := context.WithTimeout(ctx, preflightCheckTimeout)
 	defer preflightCancel()

@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/fetch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch/input"
@@ -48,7 +49,7 @@ func newDispatchCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Input driver: gha-event, json (default: gha-event when GITHUB_EVENT_PATH is set)")
+	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Input driver: gha-event, forgejo-event, json (default: forgejo-event on a Forgejo Actions runner, else gha-event when GITHUB_EVENT_PATH is set)")
 	cmd.Flags().StringVar(&outputDriver, "output-driver", "gha-matrix", "Output driver: gha-matrix, json")
 	cmd.Flags().StringVar(&inputFile, "input-file", "", "JSON input file for json driver (use - for stdin)")
 	cmd.Flags().StringVar(&configDir, "config-dir", ".fullsend", "Fullsend config directory")
@@ -75,6 +76,56 @@ type dispatchOpts struct {
 	route string
 }
 
+// newDispatchFetchPolicy returns the fetch policy `fullsend dispatch`
+// uses when it resolves and loads harnesses, for both the dispatch matrix
+// and --route. It is the default policy extended to admit the configured
+// GitHub host exactly as fullsend run does: the GITHUB_SERVER_URL
+// instance, when the fallback client's API (GITHUB_API_URL) is that
+// instance's API (the token is optional, as fullsend-ai/agents is public
+// and the client here only names the host). On github.com the default
+// policy is returned unchanged.
+func newDispatchFetchPolicy(forgeToken string) fetch.FetchPolicy {
+	token, err := resolveGitHubToken(forgeToken)
+	if err != nil {
+		token = ""
+	}
+	return withAgentsRepoHostAllowed(fetch.DefaultPolicy, newConfiguredHostGitHubClient(token))
+}
+
+// newDispatchRouteOpts returns the options `fullsend dispatch --route`
+// routes with. The route gets its own agents-repo client from
+// newConfiguredHostGitHubClient rather than the authenticated client
+// runDispatch uses for event and bot-role lookups: that one follows
+// GITHUB_API_URL on its own, and the route sends the token in the
+// fallback's ref lookup, so it stays on api.github.com unless
+// GITHUB_SERVER_URL and GITHUB_API_URL name the same instance. The token
+// is optional, as fullsend-ai/agents is public.
+func newDispatchRouteOpts(opts dispatchOpts, route string, event *normevent.Event, fetchPolicy *fetch.FetchPolicy, printer *ui.Printer) routeOpts {
+	token, err := resolveGitHubToken(opts.forgeToken)
+	if err != nil {
+		token = ""
+	}
+	client := newConfiguredHostGitHubClient(token)
+	if testAfterFunc != nil {
+		client = client.WithAfterFunc(testAfterFunc)
+	}
+	return routeOpts{
+		agent:       route,
+		configDir:   opts.configDir,
+		event:       event,
+		forgeClient: client,
+		fetchPolicy: fetchPolicy,
+		printer:     printer,
+	}
+}
+
+// isForgejoActionsRunner reports whether the process runs in a Forgejo
+// Actions job. Forgejo runners set FORGEJO_ACTIONS (and GITEA_ACTIONS on
+// older runners) to "true".
+func isForgejoActionsRunner() bool {
+	return os.Getenv("FORGEJO_ACTIONS") == "true" || os.Getenv("GITEA_ACTIONS") == "true"
+}
+
 func runDispatch(ctx context.Context, opts dispatchOpts) error {
 	route := strings.ToLower(strings.TrimSpace(opts.route))
 	if _, ok := routableAgents[route]; opts.route != "" && !ok {
@@ -83,9 +134,14 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 
 	inDriver := opts.inputDriver
 	if inDriver == "" {
-		if os.Getenv("GITHUB_EVENT_PATH") != "" {
+		switch {
+		case isForgejoActionsRunner():
+			// Forgejo runners also set GITHUB_EVENT_PATH; their payloads
+			// must not be mapped as GitHub events.
+			inDriver = "forgejo-event"
+		case os.Getenv("GITHUB_EVENT_PATH") != "":
 			inDriver = "gha-event"
-		} else {
+		default:
 			return fmt.Errorf("input driver required (set --input-driver or GITHUB_EVENT_PATH)")
 		}
 	}
@@ -97,6 +153,15 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 		client = c
 	}
 
+	// The harnesses dispatch enumerates and routes load can pin base:
+	// chains and companion files to the configured GitHub host — the same
+	// host fullsend run's agents-repo fallback resolves through
+	// newConfiguredHostGitHubClient. The default fetch policy names only github.com
+	// hosts, so it is extended from the fallback client's base URL exactly
+	// as runAgent does; without that, loading such a harness fails with
+	// "domain not in allowlist" before any agent job is reached.
+	dispatchFetchPolicy := newDispatchFetchPolicy(opts.forgeToken)
+
 	var event *normevent.Event
 	var err error
 	switch inDriver {
@@ -106,6 +171,13 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 			EventName:   opts.eventName,
 			EventAction: opts.eventAction,
 			Forge:       client,
+		})
+	case "forgejo-event":
+		// No verified Forgejo permission lookup is wired yet, so the actor
+		// role is none and the authorization gate denies the event.
+		event, err = input.LoadForgejoEvent(ctx, input.ForgejoEventOptions{
+			Repository: opts.repository,
+			EventName:  opts.eventName,
 		})
 	case "json":
 		event, err = input.LoadJSONEvent(opts.inputFile)
@@ -125,13 +197,7 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 	}
 
 	if route != "" {
-		decision, err := routeBuiltinAgent(ctx, routeOpts{
-			agent:       route,
-			configDir:   opts.configDir,
-			event:       event,
-			forgeClient: client,
-			printer:     printer,
-		})
+		decision, err := routeBuiltinAgent(ctx, newDispatchRouteOpts(opts, route, event, &dispatchFetchPolicy, printer))
 		if err != nil {
 			return err
 		}
@@ -144,8 +210,9 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 	}
 
 	refs, err := harnessdispatch.Dispatch(ctx, harnessdispatch.Options{
-		ConfigDir: opts.configDir,
-		Event:     event,
+		ConfigDir:   opts.configDir,
+		Event:       event,
+		FetchPolicy: &dispatchFetchPolicy,
 	})
 	if err != nil {
 		return err

@@ -116,7 +116,7 @@ func TestNewConfiguredTrackerClient_Jira(t *testing.T) {
 	t.Run("malformed config", func(t *testing.T) {
 		_, err := newConfiguredTrackerClient(trackerJira, "", writeJiraPollConfig(t, "tracker:\n  jira:\n    email: a@example.com\n"), nil)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "loading config for tracker.jira")
+		assert.Contains(t, err.Error(), "loading config for tracker settings")
 	})
 }
 
@@ -133,7 +133,20 @@ func TestNewConfiguredTrackerClient_JiraLegacyTokenHint(t *testing.T) {
 	_, err := newConfiguredTrackerClient(trackerJira, "", "", parseTestConfig(t, testJiraConfig))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), jira.TokenEnvVar+" is required")
-	assert.Contains(t, err.Error(), "legacy JIRA_TOKEN is no longer read")
+	assert.Contains(t, err.Error(), "JIRA_TOKEN is no longer read; store the same token as "+
+		jira.TokenEnvVar+" (and the email as "+jira.EmailEnvVar+"), or use "+
+		jira.ClientIDEnvVar+" and "+jira.ClientSecretEnvVar)
+	assert.Contains(t, err.Error(), "tracker.jira.base_url")
+	assert.NotContains(t, err.Error(), "legacy-token")
+}
+
+func TestNewConfiguredTrackerClient_JiraLegacyTokenHintNotShownWithNewToken(t *testing.T) {
+	t.Setenv(jira.TokenEnvVar, "new-token")
+	t.Setenv(jira.ClientIDEnvVar, "client-id")
+	t.Setenv("JIRA_TOKEN", "legacy-token")
+	_, err := newConfiguredTrackerClient(trackerJira, "", "", parseTestConfig(t, testJiraConfig))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "JIRA_TOKEN is no longer read")
 	assert.NotContains(t, err.Error(), "legacy-token")
 }
 
@@ -147,11 +160,11 @@ func TestNewJiraTrackerClientFromConfig(t *testing.T) {
 	t.Setenv(jira.TokenEnvVar, "jira-token")
 	t.Setenv("GITHUB_ACTIONS", "")
 
-	tc, err := newJiraTrackerClientFromConfig(parseTestConfig(t, testJiraConfig).IssueTracking())
+	tc, err := newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
 	require.NoError(t, err)
 	assert.NotNil(t, tc)
 
-	_, err = newJiraTrackerClientFromConfig(nil)
+	_, err = newJiraTrackerClientFromConn(lookupJiraConn(nil))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tracker.jira.base_url")
 }
@@ -166,7 +179,7 @@ func TestNewJiraTrackerClient_MasksTokenInGitHubActions(t *testing.T) {
 	os.Stderr = w
 	t.Cleanup(func() { os.Stderr = origStderr })
 
-	tc, err := newJiraTrackerClientFromConfig(parseTestConfig(t, testJiraConfig).IssueTracking())
+	tc, err := newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
 	os.Stderr = origStderr
 	require.NoError(t, w.Close())
 	require.NoError(t, err)
@@ -190,7 +203,7 @@ func TestNewJiraTrackerClient_MasksOAuthClientCredentials(t *testing.T) {
 	os.Stderr = w
 	t.Cleanup(func() { os.Stderr = origStderr })
 
-	tc, err := newJiraTrackerClientFromConfig(parseTestConfig(t, testJiraConfig).IssueTracking())
+	tc, err := newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
 	os.Stderr = origStderr
 	require.NoError(t, w.Close())
 	require.NoError(t, err)
@@ -212,7 +225,7 @@ func TestNewJiraTrackerClient_EscapesMaskedToken(t *testing.T) {
 	os.Stderr = w
 	t.Cleanup(func() { os.Stderr = origStderr })
 
-	_, err = newJiraTrackerClientFromConfig(parseTestConfig(t, testJiraConfig).IssueTracking())
+	_, err = newJiraTrackerClientFromConn(lookupJiraConn(parseTestConfig(t, testJiraConfig)))
 	os.Stderr = origStderr
 	require.NoError(t, w.Close())
 	require.NoError(t, err)
@@ -307,13 +320,12 @@ func TestResolveIssueProject(t *testing.T) {
 }
 
 func TestCheckJiraTargetProject(t *testing.T) {
-	settings := &config.JiraTrackingConfig{
-		Project:        "PROJ",
-		AllowedTargets: config.JiraAllowedTargets{Projects: []string{"OPS"}},
+	settings := config.ResolvedConnection{
+		Name: "jira", Kind: "jira", Origin: config.EntryTranslated,
+		AllowedTargets: config.ConnectionAllowedTargets{Projects: []string{"OPS"}},
 	}
-	assert.NoError(t, checkJiraTargetProject(settings, "PROJ"))
-	assert.NoError(t, checkJiraTargetProject(settings, "proj"), "project keys are case-insensitive")
 	assert.NoError(t, checkJiraTargetProject(settings, "OPS"))
+	assert.NoError(t, checkJiraTargetProject(settings, "ops"), "project keys are case-insensitive")
 
 	err := checkJiraTargetProject(settings, "SEC")
 	require.Error(t, err)

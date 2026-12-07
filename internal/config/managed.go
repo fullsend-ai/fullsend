@@ -140,6 +140,14 @@ func (o ManagedConfig) WithIssueTracking(t *TrackingConfig) ManagedConfig {
 	return ManagedConfig{cfg: cp}
 }
 
+// WithTraceContext returns a copy of o whose trace_context block is a deep
+// copy of tc; nil removes the block. The receiver is not modified.
+func (o ManagedConfig) WithTraceContext(tc *TraceContextConfig) ManagedConfig {
+	cp := o.clone()
+	cp.TraceContextBlock = cloneTraceContext(tc)
+	return ManagedConfig{cfg: cp}
+}
+
 // ExplicitRoles returns the roles declared by this layer and whether the
 // layer declares roles at all. Unlike the layered ConfigRoles accessor it
 // does not fall back to code defaults, so an explicit value that equals a
@@ -207,11 +215,11 @@ func decodeManagedConfig(n *yaml.Node) (*perRepoConfig, error) {
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode := node.Content[i]
 		key := keyNode.Value
-		if key == "create_issues" {
+		if mig := ManagedRemovedKeyError(key); mig != nil {
 			// The removed key gets an actionable migration message
 			// instead of the generic unknown-field error.
 			fieldErrs = append(fieldErrs, managedFieldError(keyNode,
-				fmt.Sprintf("unknown field %q: %s", key, errLegacyCreateIssues)))
+				fmt.Sprintf("unknown field %q: %s", key, mig)))
 		} else if !known[key] {
 			fieldErrs = append(fieldErrs, managedFieldError(keyNode,
 				fmt.Sprintf("unknown field %q", key)))
@@ -334,12 +342,17 @@ type DeclaredInfrastructure struct {
 	// token audience and the service account it impersonates.
 	InferenceWIFAudience    string
 	InferenceServiceAccount string
+	// InferenceGateway is the layered inference.gateway block (trimmed).
+	// It is zero when no layer declares one; a partial block is returned
+	// as declared so callers can report what is missing.
+	InferenceGateway InferenceGatewayConfig
 }
 
-// DeclaredInfrastructureValues returns the mint URL and Vertex inference
-// values declared by overlay (which wins) or by baseYAML. baseYAML may be
-// empty. Code defaults are deliberately not consulted, so callers can tell
-// a declared value from an inherited default.
+// DeclaredInfrastructureValues returns the mint URL, Vertex inference and
+// inference gateway values declared by overlay (which wins) or by
+// baseYAML. baseYAML may be empty. Code defaults are deliberately not
+// consulted, so callers can tell a declared value from an inherited
+// default.
 func DeclaredInfrastructureValues(overlay PerRepoConfigWriter, baseYAML []byte) (DeclaredInfrastructure, error) {
 	layered := clonePerRepo(asPerRepo(overlay))
 	if layered == nil {
@@ -361,6 +374,7 @@ func DeclaredInfrastructureValues(overlay PerRepoConfigWriter, baseYAML []byte) 
 		InferenceWIFProvider:    layered.ConfigInferenceWIFProvider(),
 		InferenceWIFAudience:    layered.ConfigInferenceWIFAudience(),
 		InferenceServiceAccount: layered.ConfigInferenceServiceAccount(),
+		InferenceGateway:        layered.ConfigInferenceGateway().Trimmed(),
 	}, nil
 }
 
@@ -389,10 +403,6 @@ func clonePerRepo(src *perRepoConfig) *perRepoConfig {
 	if src.KillSwitch != nil {
 		v := *src.KillSwitch
 		out.KillSwitch = &v
-	}
-	if src.KeepHistory != nil {
-		v := *src.KeepHistory
-		out.KeepHistory = &v
 	}
 	if src.Roles != nil {
 		out.Roles = cloneStringSlice(src.Roles)
@@ -432,6 +442,38 @@ func clonePerRepo(src *perRepoConfig) *perRepoConfig {
 		out.Models = m
 	}
 	out.Artifacts = cloneArtifacts(src.Artifacts)
+	out.Progress = cloneProgress(src.Progress)
+	out.TraceContextBlock = cloneTraceContext(src.TraceContextBlock)
+	out.Connections = cloneSecretConnections(src.Connections)
+	out.Secrets = cloneSecretSources(src.Secrets)
+	out.EntitySources = cloneEntitySources(src.EntitySources)
+	return out
+}
+
+// cloneSecretConnections copies a connections mapping, preserving nil.
+func cloneSecretConnections(in map[string]SecretConnection) map[string]SecretConnection {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]SecretConnection, len(in))
+	for k, v := range in {
+		v.AllowedTargets = v.AllowedTargets.clone()
+		out[k] = v
+	}
+	return out
+}
+
+// cloneSecretSources copies a secrets mapping, including each entry's
+// vault_secrets list, preserving nil.
+func cloneSecretSources(in map[string]SecretSource) map[string]SecretSource {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]SecretSource, len(in))
+	for k, v := range in {
+		v.VaultSecrets = cloneStringSlice(v.VaultSecrets)
+		out[k] = v
+	}
 	return out
 }
 
@@ -448,10 +490,6 @@ func applyManagedLayer(out, child *perRepoConfig) {
 	}
 	if child.Runtime != "" {
 		out.Runtime = child.Runtime
-	}
-	if child.KeepHistory != nil {
-		v := *child.KeepHistory
-		out.KeepHistory = &v
 	}
 	if child.Roles != nil {
 		out.Roles = cloneStringSlice(child.Roles)
@@ -542,6 +580,41 @@ func applyManagedLayer(out, child *perRepoConfig) {
 	if !child.Artifacts.IsZero() {
 		out.Artifacts = mergeArtifacts(out.Artifacts, child.Artifacts)
 	}
+	if !child.Progress.IsZero() {
+		out.Progress = mergeProgress(out.Progress, child.Progress)
+	}
+	// A child block replaces the parent's whole block: the keys and the
+	// installation ID belong together.
+	if child.TraceContextBlock != nil {
+		out.TraceContextBlock = cloneTraceContext(child.TraceContextBlock)
+	}
+	// Connections and secrets merge by name; a more-specific layer replaces
+	// a whole entry, matching ConfigConnections and ConfigSecrets.
+	if len(child.Connections) > 0 {
+		if out.Connections == nil {
+			out.Connections = make(map[string]SecretConnection, len(child.Connections))
+		}
+		for k, v := range cloneSecretConnections(child.Connections) {
+			out.Connections[k] = v
+		}
+	}
+	if len(child.Secrets) > 0 {
+		if out.Secrets == nil {
+			out.Secrets = make(map[string]SecretSource, len(child.Secrets))
+		}
+		for k, v := range cloneSecretSources(child.Secrets) {
+			out.Secrets[k] = v
+		}
+	}
+	// Entity sources merge by name like connections.
+	if len(child.EntitySources) > 0 {
+		if out.EntitySources == nil {
+			out.EntitySources = make(map[string]EntitySource, len(child.EntitySources))
+		}
+		for k, v := range cloneEntitySources(child.EntitySources) {
+			out.EntitySources[k] = v
+		}
+	}
 }
 
 func cloneStringSlice(in []string) []string {
@@ -576,10 +649,10 @@ func cloneAuthorizationProvider(p AuthorizationProvider) AuthorizationProvider {
 		if l == nil {
 			return nil
 		}
-		return &JiraActorList{
-			Groups:   slices.Clone(l.Groups),
-			Accounts: slices.Clone(l.Accounts),
-		}
+		out := *l
+		out.Groups = slices.Clone(l.Groups)
+		out.Accounts = slices.Clone(l.Accounts)
+		return &out
 	}
 	p.Write = cloneList(p.Write)
 	p.Triage = cloneList(p.Triage)
@@ -609,6 +682,9 @@ func cloneAgentEntries(in []AgentEntry) []AgentEntry {
 			}
 			out[i].Subagents = m
 		}
+		out[i].Harness = a.Harness.clone()
+		out[i].Entities = a.Entities.clone()
+		out[i].inheritedHarness = cloneAgentHarnesses(a.inheritedHarness)
 	}
 	return out
 }
