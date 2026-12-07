@@ -34,10 +34,11 @@ without making branch discovery an authorization decision.
 ### Tracker-first dispatch
 
 A trusted adapter creates or reuses one investigation ticket per authorized
-source target, then invokes normal single-target triage. Existing workers and
-per-subject concurrency remain reusable. Tickets become visible before an
-applicability verdict, including targets later found not affected. The adapter
-still owns complete discovery, case-wide bounds, recovery and aggregation.
+source target, then invokes a single-target assessment harness using the triage
+role. Existing workers and per-subject concurrency remain reusable. Tickets
+become visible before an applicability verdict, including targets later found
+not affected. The adapter still owns complete discovery, case-wide bounds,
+recovery and aggregation.
 
 ### Adapter-led workers before tracker creation
 
@@ -66,21 +67,23 @@ dispatch for the initial route. Durable recovery is a separate requirement
 tracked in [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
 
 Acceptance must demonstrate create/reuse before assessment, one branch per
-tracker, authorized single-target triage with exact source binding, and
-independent subjects for branches sharing one originating case. Inject lost
+tracker, human-authorized single-target assessment with exact source binding,
+and independent subjects for branches sharing one originating case. Inject lost
 Jira acknowledgements, dispatch failure, uncertain results and worker loss.
 Recovery must reuse the existing ticket and keep applicability unknown until
-triage establishes a supported finding. Add a required branch during an old
+assessment establishes a supported finding. Add a required branch during an old
 attempt and verify accounting reopens without duplicating existing tickets or
-resetting consumed work bounds. A ticket's existence cannot imply triage ran,
-all targets were discovered or remediation completed.
+resetting consumed work bounds. A ticket's existence cannot imply assessment
+ran, all targets were discovered or remediation completed.
 
 ## Open questions
 
-- Which supported dispatch path can authorize adapter-scheduled triage while
-  preserving the configured actor minimum and target permissions?
-- Which existing single-target intake fields and checkout controls need an
-  adapter for each source forge?
+- Which supported dispatch path could later authorize adapter-scheduled
+  assessment while preserving the configured actor minimum and target
+  permissions? The initial route in ADR 0167 requires a person to start each run.
+- Which existing single-target intake fields need an adapter for each source
+  forge? ADR 0167 requires host scripts to prepare and verify a separate source
+  worktree while preserving the trusted control checkout.
 - How should adapters expose incomplete or conflicting discovery coverage?
 - How should target trackers record superseded attempts and operator retries
   without losing earlier evidence or repeating ambiguous publications?
