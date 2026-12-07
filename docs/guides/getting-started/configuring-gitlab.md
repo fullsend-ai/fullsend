@@ -29,8 +29,12 @@ GitHub repositories use a different command (`fullsend github setup`). See
   `projects.get` access on that project.
 * Download the latest [fullsend](https://github.com/fullsend-ai/fullsend/releases) CLI,
   or run [`fullsend self-update`](../../cli/self-update.md) on v0.55.0 or later.
-* A GitLab personal or group access token with `api` scope and
-  Maintainer (or Owner) role on the target project. The CLI does **not**
+* A GitLab token for the installing user, who needs the Maintainer (or
+  Owner) role on the target project. Use a project-scoped fine-grained
+  personal access token with the permissions listed in
+  [Installer token permissions](#installer-token-permissions). Where
+  fine-grained tokens are not available, use a personal or group access
+  token with the legacy `api` scope. The CLI does **not**
   fall back to `glab auth token`. Set `GITLAB_TOKEN` in the environment
   before running setup, or pass `--gitlab-token` on each `fullsend repos`
   command.
@@ -42,6 +46,9 @@ GitHub repositories use a different command (`fullsend github setup`). See
   be `no_one_allowed` before typed pipeline-input dispatch can activate —
   install/converge refuse runnable template delivery on a weaker, unset,
   or unverifiable setting, even with automatic enforcement requested.
+  A project that cannot use `no_one_allowed` can opt in to a weaker
+  setting; see
+  [Opting in to a relaxed setting](#opting-in-to-a-relaxed-setting).
   Legacy variable-based installations are no longer supported; see
   [Typed-input dispatch migration](#typed-input-dispatch-migration). See
   [GitLab Role-Credential
@@ -54,6 +61,71 @@ GitHub repositories use a different command (`fullsend github setup`). See
   the push rule and stops before any write when the regex rejects a branch
   that does not exist yet. The check is skipped when the push rule cannot
   be read, for example on editions without push rules.
+
+### Installer token permissions
+
+`repos install` does more than push code and open a merge request. It also
+creates role service accounts and their tokens, a pipeline trigger token, a
+webhook, a deploy key, pipeline schedules, and CI/CD variables. It updates
+project membership and protected-branch rules too. The legacy `api` scope
+covers all of this, but it also grants much more.
+
+A GitLab
+[fine-grained personal access token](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/)
+lets you grant only the permissions install uses. Scope the token to the
+target project and select these permissions (see GitLab's
+[fine-grained REST API permission catalog](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/)):
+
+| Group | Permission | Actions |
+|---|---|---|
+| Project | Project | Read |
+| Repository | Repository | Read |
+| Repository | Commit | Create, Read |
+| Repository | Branch | Create, Delete, Read |
+| Repository | Merge Request | Create, Read, Update |
+| Repository | Protected Branch | Read, Update |
+| Repository | Protected Tag | Read |
+| CI/CD | Job | Read |
+| CI/CD | Pipeline Schedule | Create, Delete, Read, Update |
+| CI/CD | Trigger | Create, Delete, Read |
+| CI/CD | Variable | Create, Delete, Read, Update |
+| Integrations | Webhook | Create, Delete, Read, Update |
+| System Access | Deploy Key | Create, Delete, Read |
+| System Access | Member | Create, Read, Update |
+| System Access | Service Account | Create, Delete, Read |
+| System Access | Service Account Personal Access Token | Create, Read, Revoke |
+| User | User | Read |
+| User | SSH Key | Read |
+
+This set was validated end to end on GitLab.com with an MR-based
+installation. That test covered `repos install --dry-run`, the real
+install, the post-merge rerun, `repos status` with no drift, and a
+dispatched agent run. Treat it as the minimum validated for that
+installation path, not a guaranteed minimum for every GitLab version, tier,
+or existing project state.
+
+Some optional permissions change what install can do:
+
+* **Resource Group: Read, Update.** Without them, install prints a warning
+  and skips resource-group lock healing. The rest of the install continues.
+* **Push Rule: Read.** Without it, install cannot read the push rule, so it
+  skips the branch-name preflight described in
+  [Prerequisites](#prerequisites).
+* **Project: Update.** The validated project already had
+  `ci_pipeline_variables_minimum_override_role` set to `no_one_allowed`.
+  Add this permission when you ask fullsend to change that setting, for
+  example with `FULLSEND_GITLAB_PIPELINE_VAR_RESTRICTION=enforced`. See
+  [Typed-input dispatch migration](#typed-input-dispatch-migration).
+
+`repos uninstall` needs more permissions than install. It needs at least
+**Resource Access Token: Read** to list and revoke managed and legacy role
+project access tokens. The full uninstall set has not been validated. If a
+fine-grained token fails during uninstall, use a token with the legacy
+`api` scope.
+
+Install uses this token only while it runs. It is not a runtime
+credential: the role credentials that install creates have Developer
+access.
 
 ## Typed-input dispatch migration
 
@@ -172,6 +244,47 @@ and typed pins predating the secured contract are unsupported.
 > creation already failed and a converge re-run to fix something else
 > isn't an option.
 
+### Opting in to a relaxed setting
+
+Some teams start pipelines with pipeline variables every day, so they cannot
+set **No one allowed**. For such a project, set
+`allow_insecure_pipeline_variables` on its manifest entry:
+
+```bash
+fullsend repos set 'gitlab.repos["group/project"].allow_insecure_pipeline_variables' true
+```
+
+Every `fullsend repos install` and `fullsend repos status` then accepts the
+weaker setting. `fullsend repos install` prints a warning for each opted-in
+project on every run.
+
+Understand what the opt-in exposes before you set it. The setting controls the
+minimum member role that can add variables to a pipeline it starts. Members at
+that role or above who can run a pipeline on the default branch can inject
+malicious variable values. Two sensitive ones are `CI_API_V4_URL`, to redirect
+API calls to a server they control, and a file-type `BASH_ENV`, to run their
+own script inside fullsend jobs. With either, they can exfiltrate the job
+token and the fullsend service account tokens (the Poller, trigger, and role
+tokens) and act as the fullsend bots on that project. Have the project's
+security owner accept the risk.
+
+The opt-in:
+
+* applies only to a concrete `owner/repo` entry under `gitlab`. A glob entry or
+  a GitHub entry is rejected.
+* lets install deliver runnable jobs, activate typed dispatch, run the managed
+  poll schedules (including the Jira poll), and provision the
+  [webhook fast path](#webhook-fast-path) and the trigger account.
+* still requires managed schedules to carry no pipeline variables.
+* does not accept an instance that does not report the setting at all.
+
+To remove the opt-in:
+
+1. Set **No one allowed** in the project.
+2. Run
+   `fullsend repos set --unset 'gitlab.repos["group/project"].allow_insecure_pipeline_variables'`.
+3. Run `fullsend repos install`.
+
 ## Installing Fullsend
 
 `repos install` reads every persistent setting, and the list of projects
@@ -214,8 +327,15 @@ if your scripts used them.
 (`vertex-wif` or `openai-api-key`; `openai-wif` is GitHub only and is
 rejected for GitLab projects). It can be set under `defaults`, in the
 `gitlab` section, or on the project's entry. There is no default: when the
-manifest does not provide a selection, `repos install` fails before
-changing the project. See
+manifest does not provide a selection and no complete `inference.gateway`
+block applies, `repos install` fails before changing the project. A
+project that routes inference through a complete `inference.gateway` block
+needs no `inference.auth`. On GitLab the gateway route must use
+`auth: api-key`, because the `oidc` mode is GitHub only and is rejected for a
+gateway-only project. Set `FULLSEND_INFERENCE_GATEWAY_API_KEY` as a masked,
+protected CI/CD variable available to all environments (not a file-type
+variable) before `repos install`; install does not write it. See
+[Inference gateway route](../../cli/repos.md#inference-gateway-route) and
 [Repository management § Inference authentication](repo-management.md#inference-authentication).
 
 For an installation without Vertex credentials, run
@@ -229,6 +349,8 @@ longer used; see the
 Configure each enabled agent's runtime and model for OpenAI before it runs.
 GitLab OpenAI runs use an API key, not GitHub Actions WIF; see
 [OpenAI Workload Identity](../infrastructure/openai-workload-identity.md).
+Each agent job reports that key, and its role token, as
+[CI/CD-variable credentials](../../contributing/gitlab-role-credentials.md#provider-credentials-from-cicd-variables).
 
 `gitlab.url` is required in every case, including gitlab.com: `repos.yaml`
 fails validation (`gitlab.url is required when GitLab repos are present`)
@@ -255,7 +377,8 @@ Install then converges the project:
   rollout — that requires manual cleanup.
 * Creates two pipeline schedules: `fullsend slash poll` (every 5 minutes)
   and `fullsend event poll` (at minutes 2, 17, 32, 47). When
-  `tracker.jira.poll.enabled` is true it also manages a third schedule,
+  Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a bound
+  Jira entity source has `discovery` enabled) it also manages a third schedule,
   `fullsend jira poll` (cron `1-59/5 * * * *`), created only when Jira polling
   is enabled. Re-running install
   reports either schedule as drift if it exists but has been disabled,
@@ -346,7 +469,8 @@ Install defers the fast path, and keeps polling, until all of these hold:
 * The dispatcher and its scripts are on the default branch. On a
   merge-request install, re-run `repos install` after the scaffold merges.
 * The default branch is protected. It must stay protected.
-* `ci_pipeline_variables_minimum_override_role` is `no_one_allowed`.
+* `ci_pipeline_variables_minimum_override_role` is `no_one_allowed`, or the
+  project [opted in to a relaxed setting](#opting-in-to-a-relaxed-setting).
 * The committed wrapper, root, and agent/poll templates carry the typed
   pipeline-input contract.
 * No project, group, or instance-level CI/CD variable redefines a predefined
@@ -983,8 +1107,10 @@ Install defers, creates nothing, and reports the reason (polling stays in
 place) when the default branch is covered only by a wildcard protected-branch
 rule (fullsend does not edit wildcard rules), when project service accounts are
 unavailable, when `ci_pipeline_variables_minimum_override_role` is not
-`no_one_allowed` (no trigger credential is published while pipeline variable
-overrides are allowed, and a rotation defers before it starts), or when the
+`no_one_allowed` and the project has not
+[opted in to a relaxed setting](#opting-in-to-a-relaxed-setting) (no trigger
+credential is published while pipeline variable overrides are allowed, and a
+rotation defers before it starts), or when the
 protected default branch is not the one the ledger recorded. Install fails instead, before the account is raised, when the account
 owns an SSH key, a pipeline schedule, or a trigger token that fullsend did not
 create, or when any pipeline trigger token or schedule has no reported owner
@@ -1047,12 +1173,21 @@ reason and resource IDs.
   prerequisites for the child-pipeline route that uses the account's job token and
   reports either `GitLab trigger dispatch activation deferred`, followed by
   one line per unmet prerequisite, or
-  `GitLab trigger dispatch prerequisites verified`. The check only reads:
+  `GitLab trigger dispatch prerequisites verified`. When the trigger account
+  defers instead, the gate is not reached, but install still warns, one line
+  per finding, about every committed CI job or include that a trigger, agent
+  child (`source=pipeline`) or scheduled (`source=schedule`) pipeline would run
+  besides fullsend's own, because the managed polling schedules run on the
+  protected default branch whichever route dispatches. `repos status` lists
+  the same findings under `gitlab_unrelated_ci_work` whatever the trigger
+  account's state. They are a warning and add no drift. The check only reads:
   every managed polling schedule (`fullsend slash poll`, `fullsend event poll`)
   must carry no pipeline variables (legacy schedules still set
   `FULLSEND_POLL_MODE`), and the live
   `ci_pipeline_variables_minimum_override_role` must be exactly
-  `no_one_allowed`. A weaker, unreadable, or unsupported setting defers, even
+  `no_one_allowed`, unless the project
+  [opted in to a relaxed setting](#opting-in-to-a-relaxed-setting). Otherwise
+  a weaker, unreadable, or unsupported setting defers, even
   when a trigger token is already published. CI job-token repository push
   (**Settings > CI/CD > Job token permissions**, reported as
   `ci_push_repository_for_job_token_allowed`) must be disabled, because the
@@ -2012,6 +2147,15 @@ content drift, and `repos install` repairs it. Templates fetched for a pin
 that predates this rendering hardcode `fullsend-runner:dev`. Install replaces
 that with the pinned release's image too.
 
+For a release pin or an unset pin, the image already contains the CLI the jobs
+need. The jobs' `before_script` (`.gitlab/ci/scripts/install-fullsend-cli.sh`)
+checks `fullsend --version` and skips the download when the CLI in the image
+reports exactly the pinned release. For an unset pin, the script still looks
+up the latest release tag first, so a cached `latest` image that predates the
+newest release still downloads it. A branch or commit SHA pin always builds the
+CLI from source, because the `dev` image is not built from the pinned commit.
+The private-CA trust step runs in every case.
+
 Tracking `main` (the `dev` image) is an opt-in for fullsend maintainers and
 early testers, selected by pinning `gitlab.fullsend_ref` to `main` or a
 commit SHA. It is **not supported for production**: every runner image change
@@ -2099,12 +2243,15 @@ Confirm:
   starting an agent pipeline. An edited comment on an issue or merge
   request is ignored the same way: the job logs
   `webhook: ignoring note edit on ...` and succeeds without dispatching.
-  A failed dispatcher job means the payload
-  was rejected, not ignored. Typical causes are a label change the API
-  re-fetch contradicts or cannot tie to the acting user, a stale or
-  replayed event, or an unsupported action such as a merge request edit
-  or an issue reopen. Nothing is dispatched for a rejected payload, and
-  the job log names the check that failed.
+  A merge request update is ignored too. An edit or push logs
+  `ignoring merge request !N update without changes.labels`, and a label
+  change logs `ignoring merge request !N label change`, because merge
+  request labels do not dispatch agents. A failed dispatcher job means the
+  payload was rejected, not ignored. Typical causes are a label change the
+  API re-fetch contradicts or cannot tie to the acting user, a malformed
+  label change, a stale or replayed event, or an unsupported action such
+  as an issue or merge request reopen. Nothing is dispatched for a
+  rejected payload, and the job log names the check that failed.
 * **Role identities** — On instances with project service accounts, a fresh
   install shows `fullsend-poller`, `fullsend-analyst`, and `fullsend-coder`
   (plus any `fullsend-role-*` accounts) under Project information → Members
@@ -2248,10 +2395,45 @@ fullsend repos set 'gitlab.repos["<group/project>"]' '{}'
 fullsend repos install <group/project> --vertex-project "<gcp-project>"
 ```
 
-That env-var fallback (`FULLSEND_GITLAB_URL` → `GITLAB_API_URL` →
-`CI_SERVER_URL`, then `gitlab.com`) is used by the agent's runtime
-forge-client construction inside CI jobs — it does **not** apply to
-`repos.yaml` manifest validation. `gitlab.url` must be set in the
+`fullsend run` does not read `repos.yaml`. It reads the instance URL
+from the environment. A *provider profile* is an OpenShell file that
+names a credential and the hosts it may be sent to.
+
+- **Reading order:** the first one set of `FULLSEND_GITLAB_URL`,
+  `GITLAB_API_URL` and `CI_SERVER_URL` wins. Later ones are not read.
+- **No gitlab.com default:** the stock GitLab agents import provider
+  profiles that issue `GITLAB_TOKEN` (`fullsend-gitlab-ro`, `-rw` and
+  `-code`). With none of the three variables set, their runs stop
+  before setup. Outside GitLab CI, set the URL yourself, also on
+  gitlab.com (`https://gitlab.com`):
+
+  ```bash
+  export FULLSEND_GITLAB_URL=https://gitlab.example.com
+  ```
+
+- **Scaffolded CI jobs:** the agent job script sets `FULLSEND_GITLAB_URL`
+  to the job's pinned instance URL (from `CI_API_V4_URL`) before
+  `fullsend run`. A `FULLSEND_GITLAB_URL` you set is not used there.
+- **One host per profile:** each provider profile that issues
+  `GITLAB_TOKEN` is limited to your GitLab host and port. One profile
+  can no longer span two GitLab hosts.
+
+If `fullsend run` stops before setup, find the start of the error
+below:
+
+| Error starts with | Cause | Fix |
+|-------------------|-------|-----|
+| `GitLab forge URL from <variable> is not a URL with a host` | The first URL variable set, named in the error, is not a full URL, for example `gitlab.example.com` without `https://`. | `export FULLSEND_GITLAB_URL=https://gitlab.example.com` |
+| `GitLab forge URL from <variable> must use https (http is accepted only for a loopback host)` | The URL is not https, and its host is not `localhost`, `127.0.0.1` or `::1`. | `export FULLSEND_GITLAB_URL=https://gitlab.example.com` |
+| `cannot determine the GitLab forge host: none of FULLSEND_GITLAB_URL, GITLAB_API_URL or CI_SERVER_URL is set` | An imported profile issues `GITLAB_TOKEN`, and no URL is set. The error ends with the profile id. | `export FULLSEND_GITLAB_URL=https://gitlab.example.com` |
+| `binding GitLab forge host to provider profiles: binding GitLab forge host in profile "<id>":` | Profile `<id>` uses a YAML merge key (`<<`), an alias as a key, a duplicate key, or more than one document. This applies to every imported profile, GitLab or not. | Write each key out once, with one document per file. |
+
+The three URL errors do not occur in scaffolded GitLab CI agent jobs,
+because the job script sets a validated https URL.
+
+The environment lookup above does **not** apply to `repos.yaml`
+manifest validation.
+`gitlab.url` must be set in the
 manifest whenever GitLab repos are present; there is no default, and
 `repos install`/`repos status` fail with `gitlab.url is required when
 GitLab repos are present` otherwise. `repos install` has no

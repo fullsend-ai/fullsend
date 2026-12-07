@@ -234,6 +234,7 @@ export default defineConfig({
             { text: "fullsend inference", link: "/cli/inference" },
             { text: "fullsend lint", link: "/cli/lint" },
             { text: "fullsend mint", link: "/cli/mint" },
+            { text: "fullsend prepare", link: "/cli/prepare" },
             { text: "fullsend repos", link: "/cli/repos" },
             { text: "fullsend run", link: "/cli/run" },
             { text: "fullsend self-update", link: "/cli/self-update" },
@@ -331,6 +332,10 @@ export default defineConfig({
               link: "/guides/user/owners-file-authorization",
             },
             { text: "Running Agents Locally", link: "/guides/user/running-agents-locally" },
+            {
+              text: "Tightening Command Scanning",
+              link: "/guides/user/tightening-command-scanning",
+            },
             { text: "Jira Integration", link: "/guides/user/jira-integration" },
             {
               text: "Run Artifacts and Private Data",

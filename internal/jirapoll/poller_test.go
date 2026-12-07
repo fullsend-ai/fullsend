@@ -18,11 +18,9 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
-// newTestPoller creates a Poller with a no-op sleep for fast tests.
+// newTestPoller creates a Poller for tests.
 func newTestPoller(client JiraClient, matcher EventMatcher, opts Options) *Poller {
-	p := New(client, matcher, opts)
-	p.sleepFn = func(_ context.Context, _ time.Duration) {} // skip jitter in tests
-	return p
+	return New(client, matcher, opts)
 }
 
 // mockClient implements JiraClient with configurable return values.
@@ -66,6 +64,12 @@ type mockClient struct {
 	roleActorsCalls int            // GetProjectRoleActors call count
 	userGroupsCalls map[string]int // accountID -> GetUserGroups call count
 
+	// Per-issue call counts, so a test can show an issue cost nothing,
+	// including a write that the end state would not show.
+	listCommentsCalls  map[string]int // issueKey -> ListComments calls
+	listChangelogCalls map[string]int // issueKey -> ListChangelog calls
+	propertySetCalls   map[string]int // issueKey -> SetEntityProperty calls
+
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
 	// to simulate a concurrent writer changing the stored property
@@ -87,6 +91,10 @@ func newMockClient() *mockClient {
 		statuses:       make(map[string]jira.Status),
 		statusErr:      make(map[string]error),
 		myselfUser:     &jira.User{AccountID: "poller-service-account", AccountType: "atlassian", Active: true},
+
+		listCommentsCalls:  make(map[string]int),
+		listChangelogCalls: make(map[string]int),
+		propertySetCalls:   make(map[string]int),
 	}
 }
 
@@ -122,6 +130,9 @@ func (m *mockClient) GetIssue(_ context.Context, key string) (*jira.Issue, error
 }
 
 func (m *mockClient) ListComments(_ context.Context, key string) ([]jira.Comment, error) {
+	m.mu.Lock()
+	m.listCommentsCalls[key]++
+	m.mu.Unlock()
 	if err, ok := m.commentErr[key]; ok && err != nil {
 		return nil, err
 	}
@@ -129,6 +140,9 @@ func (m *mockClient) ListComments(_ context.Context, key string) ([]jira.Comment
 }
 
 func (m *mockClient) ListChangelog(_ context.Context, key string) ([]jira.ChangelogEntry, error) {
+	m.mu.Lock()
+	m.listChangelogCalls[key]++
+	m.mu.Unlock()
 	if err, ok := m.changelogErr[key]; ok && err != nil {
 		return nil, err
 	}
@@ -160,6 +174,7 @@ func (m *mockClient) GetEntityProperty(_ context.Context, issueKey, propKey stri
 func (m *mockClient) SetEntityProperty(_ context.Context, issueKey, propKey string, value any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.propertySetCalls[issueKey]++
 
 	if err, ok := m.propertySetErr[propKey]; ok && err != nil {
 		return err
@@ -172,16 +187,6 @@ func (m *mockClient) SetEntityProperty(_ context.Context, issueKey, propKey stri
 		return err
 	}
 	m.properties[issueKey][propKey] = data
-	return nil
-}
-
-func (m *mockClient) DeleteEntityProperty(_ context.Context, issueKey, propKey string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if props, ok := m.properties[issueKey]; ok {
-		delete(props, propKey)
-	}
 	return nil
 }
 
@@ -274,18 +279,15 @@ func (m *stubMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispat
 func TestNew(t *testing.T) {
 	mc := newMockClient()
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	if p.opts.M != 50 {
 		t.Errorf("M = %d, want default 50", p.opts.M)
 	}
 	if p.opts.N != 5 {
 		t.Errorf("N = %d, want default 5", p.opts.N)
-	}
-	if p.opts.StaleThreshold != 900*time.Second {
-		t.Errorf("StaleThreshold = %v, want default 900s", p.opts.StaleThreshold)
 	}
 }
 
@@ -296,10 +298,10 @@ func TestRunEmptyPoll(t *testing.T) {
 	outputPath := filepath.Join(dir, "dispatches.json")
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	err := p.Run(context.Background())
@@ -328,10 +330,10 @@ func TestRun_AuthPreflightFailure(t *testing.T) {
 	outputPath := filepath.Join(dir, "dispatches.json")
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	err := p.Run(context.Background())
@@ -364,9 +366,9 @@ func TestRun_AuthPreflightInactiveAccount(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	err := p.Run(context.Background())
@@ -391,10 +393,10 @@ func TestRun_AuthPreflightSuccess(t *testing.T) {
 	outputPath := filepath.Join(dir, "dispatches.json")
 
 	p := newTestPoller(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	err := p.Run(context.Background())
@@ -454,10 +456,10 @@ func TestRunHappyPath_CommentWithSlashCommand(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -531,10 +533,10 @@ func TestRun_InvalidEventNotDispatched(t *testing.T) {
 
 			outputPath := filepath.Join(t.TempDir(), "dispatches.json")
 			p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-				TargetRepo:  "acme/platform",
-				JiraBaseURL: "https://acme.atlassian.net",
-				JiraProject: "PROJ",
-				OutputPath:  outputPath,
+				TargetRepo:   "acme/platform",
+				JiraBaseURL:  "https://acme.atlassian.net",
+				JiraProjects: []string{"PROJ"},
+				OutputPath:   outputPath,
 			})
 			logBuf := captureLog(t)
 			err := p.Run(context.Background())
@@ -606,9 +608,9 @@ func TestRunDispatchWriteFailure_NoCheckpointCommitted(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 		// A path under a nonexistent directory: os.WriteFile fails.
 		OutputPath: filepath.Join(t.TempDir(), "no-such-dir", "dispatches.json"),
 	})
@@ -658,10 +660,10 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -699,9 +701,9 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	if err := p.advanceLastCheck(context.Background(), "PROJ-123", storedLastCheck); err != nil {
 		t.Fatalf("seed lastCheck: %v", err)
@@ -716,7 +718,7 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 			Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
 	}
-	checkpoint, err := p.processIssue(context.Background(), issue, "cycle-1")
+	checkpoint, err := p.processIssue(context.Background(), issue)
 	if err != nil {
 		t.Fatalf("processIssue() error: %v", err)
 	}
@@ -760,9 +762,9 @@ func TestRun_NoActorEventSkippedWithoutRoster(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	logBuf := captureLog(t)
 	if err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "failed normalized-event validation") {
@@ -808,9 +810,9 @@ func TestRunRoleLoadFailure_FailsCycle(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	if err := p.Run(context.Background()); err == nil {
@@ -846,7 +848,7 @@ func TestDetectChanges_EditedCommentAttributedToEditor(t *testing.T) {
 		},
 	}
 
-	p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProject: "PROJ"})
+	p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProjects: []string{"PROJ"}})
 	issue := jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
@@ -903,7 +905,7 @@ func TestEditedComment_IsEntityAssigneeFollowsEditor(t *testing.T) {
 				Author:       jira.User{AccountID: tc.author, AccountType: "atlassian"},
 				UpdateAuthor: jira.User{AccountID: tc.editor, AccountType: "atlassian"},
 			}}
-			p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProject: "PROJ"})
+			p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProjects: []string{"PROJ"}})
 			issue := jira.Issue{
 				ID:  "10042",
 				Key: "PROJ-123",
@@ -957,7 +959,7 @@ func TestDetectChanges_CarriesAssignee(t *testing.T) {
 		},
 	}
 
-	p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProject: "PROJ"})
+	p := New(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net", JiraProjects: []string{"PROJ"}})
 	issue := jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
@@ -1019,33 +1021,17 @@ func TestReadLastCheck_ClampsUntrustedValues(t *testing.T) {
 	}
 }
 
-// TestIsLockStale_FutureTimestampIsStale: a future-dated lock (clock skew
-// beyond tolerance or a tampered value) must be reclaimable, not treated
-// as forever-fresh.
-func TestIsLockStale_FutureTimestampIsStale(t *testing.T) {
-	threshold := 900 * time.Second
-	future := LockValue{ID: "x", TS: time.Now().Add(72 * time.Hour).UTC().Format(time.RFC3339)}
-	if !isLockStale(future, threshold) {
-		t.Error("a far-future lock timestamp must be treated as stale/reclaimable")
-	}
-	// A small future skew (within threshold) is not stale.
-	skew := LockValue{ID: "x", TS: time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339)}
-	if isLockStale(skew, threshold) {
-		t.Error("a small clock-skew-sized future offset must not be treated as stale")
-	}
-}
-
 // TestPropertyKey_DottedSlugsDoNotCollide: distinct target repos with dots
-// must not collapse to the same lock/lastCheck property key.
+// must not collapse to the same writeCheck/lastCheck property key.
 func TestPropertyKey_DottedSlugsDoNotCollide(t *testing.T) {
 	o1, r1 := splitOwnerRepo("a.b/c")
 	o2, r2 := splitOwnerRepo("a/b.c")
-	if lockPropertyKey(o1, r1) == lockPropertyKey(o2, r2) {
-		t.Errorf("dotted slugs a.b/c and a/b.c collide on lock key %q", lockPropertyKey(o1, r1))
+	if writeCheckPropertyKey(o1, r1) == writeCheckPropertyKey(o2, r2) {
+		t.Errorf("dotted slugs a.b/c and a/b.c collide on write-check key %q", writeCheckPropertyKey(o1, r1))
 	}
 	// Common dot-free slug keeps the readable, documented format.
-	if got := lockPropertyKey(splitOwnerRepo("acme/platform")); got != "fullsend.poll.acme.platform.lock" {
-		t.Errorf("dot-free key = %q, want the documented fullsend.poll.acme.platform.lock", got)
+	if got := writeCheckPropertyKey(splitOwnerRepo("acme/platform")); got != "fullsend.poll.acme.platform.writeCheck" {
+		t.Errorf("dot-free key = %q, want the documented fullsend.poll.acme.platform.writeCheck", got)
 	}
 }
 
@@ -1068,9 +1054,9 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	if _, err := p.processIssue(context.Background(), jira.Issue{
 		ID:  "10042",
@@ -1080,7 +1066,7 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 			Reporter: jira.User{AccountID: "reporter-id"},
 			Created:  now.Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
-	}, "cycle-1"); err != nil {
+	}); err != nil {
 		// seed a lastCheck so it's not a first poll
 		_ = lastCheck
 		t.Fatalf("processIssue() error: %v", err)
@@ -1135,10 +1121,10 @@ func TestRunLabelChange(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"code"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1203,10 +1189,10 @@ func TestRunBotFiltering(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1286,10 +1272,10 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1398,10 +1384,10 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1440,44 +1426,10 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 	}
 }
 
-// TestAttemptLock_LiveLockRejectedWithoutWriting is a regression test:
-// attemptLock previously wrote its own lock unconditionally before ever
-// checking for an existing one, so a poller reaching attemptLock well after
-// filterLocked's read (e.g. behind other candidates in the same cycle)
-// could overwrite an active holder's lock outright and both would proceed
-// to dispatch. attemptLock must now check for a live lock first and bail
-// out without writing.
-func TestAttemptLock_LiveLockRejectedWithoutWriting(t *testing.T) {
-	mc := newMockClient()
-	holder := LockValue{ID: "holder-cycle", TS: time.Now().UTC().Format(time.RFC3339), Phase: "pending"}
-	holderJSON, _ := json.Marshal(holder)
-	mc.properties["PROJ-123"] = map[string]json.RawMessage{
-		"fullsend.poll.acme.platform.lock": holderJSON,
-	}
-
-	p := newTestPoller(mc, nil, Options{TargetRepo: "acme/platform", JiraBaseURL: "https://acme.atlassian.net"})
-
-	acquired, err := p.attemptLock(context.Background(), "PROJ-123", "late-arriver-cycle")
-	if err != nil {
-		t.Fatalf("attemptLock() error: %v", err)
-	}
-	if acquired {
-		t.Error("expected attemptLock to reject a live lock held by another cycle")
-	}
-
-	// The holder's lock must be untouched — attemptLock must not have
-	// written over it before checking.
-	raw := mc.properties["PROJ-123"]["fullsend.poll.acme.platform.lock"]
-	var current LockValue
-	if err := json.Unmarshal(raw, &current); err != nil {
-		t.Fatalf("unmarshal stored lock: %v", err)
-	}
-	if current.ID != "holder-cycle" {
-		t.Errorf("expected the original holder's lock (ID %q) to remain, got ID %q", "holder-cycle", current.ID)
-	}
-}
-
-func TestRunLockContention(t *testing.T) {
+// A lock property left by an earlier version is neither read, honoured nor
+// removed (ADR 0085, Decision item 1): the issue is processed, and the
+// write-access check writes its own property.
+func TestRunIgnoresLegacyLock(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{
@@ -1493,191 +1445,120 @@ func TestRunLockContention(t *testing.T) {
 		},
 	}
 
-	lockPropKey := lockPropertyKey("acme", "platform")
-	lockVal := LockValue{
-		ID:    "other-poller-uuid",
-		TS:    now.Format(time.RFC3339),
-		Phase: "running",
-	}
-	lockData, _ := json.Marshal(lockVal)
-	mc.properties["PROJ-123"] = map[string]json.RawMessage{
-		lockPropKey: lockData,
-	}
-
-	dir := t.TempDir()
-	outputPath := filepath.Join(dir, "dispatches.json")
-
-	router := &stubMatcher{agents: []string{"triage"}}
-	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
-	})
-
-	if err := p.Run(context.Background()); err != nil {
-		t.Fatalf("Run() error: %v", err)
-	}
-
-	data, err := os.ReadFile(outputPath)
-	if err != nil {
-		t.Fatalf("read output: %v", err)
-	}
-	if string(data) != "[]\n" {
-		t.Errorf("expected empty dispatches (locked), got %q", string(data))
-	}
-}
-
-func TestRunStaleLock(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	mc := newMockClient()
-	mc.roleMembership = map[string]string{
-		"user1": "Developers",
-	}
-	mc.searchResult = []jira.Issue{
-		{
-			ID:  "10042",
-			Key: "PROJ-123",
-			Fields: jira.IssueFields{
-				Labels:   []string{"bug"},
-				Reporter: jira.User{AccountID: "reporter-id", AccountType: "atlassian"},
-				Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
-				Updated:  now.Format("2006-01-02T15:04:05.000-0700"),
-			},
-		},
-	}
-
-	lockPropKey := lockPropertyKey("acme", "platform")
-	lockVal := LockValue{
-		ID:    "old-poller-uuid",
-		TS:    now.Add(-2 * time.Hour).Format(time.RFC3339),
-		Phase: "running",
-	}
-	lockData, _ := json.Marshal(lockVal)
-	mc.properties["PROJ-123"] = map[string]json.RawMessage{
-		lockPropKey: lockData,
-	}
-
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage handle this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "user1",
-				AccountType: "atlassian",
-			},
-		},
-	}
-
-	dir := t.TempDir()
-	outputPath := filepath.Join(dir, "dispatches.json")
-
-	router := &stubMatcher{agents: []string{"triage"}}
-	p := newTestPoller(mc, router, Options{
-		TargetRepo:     "acme/platform",
-		JiraBaseURL:    "https://acme.atlassian.net",
-		JiraProject:    "PROJ",
-		OutputPath:     outputPath,
-		StaleThreshold: 15 * time.Minute,
-	})
-
-	if err := p.Run(context.Background()); err != nil {
-		t.Fatalf("Run() error: %v", err)
-	}
-
-	data, err := os.ReadFile(outputPath)
-	if err != nil {
-		t.Fatalf("read output: %v", err)
-	}
-	var dispatches []DispatchRecord
-	if err := json.Unmarshal(data, &dispatches); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	if len(dispatches) == 0 {
-		t.Error("expected dispatches after stale lock cleanup")
-	}
-}
-
-// TestFilterLockedStaleCleanupPreservesConcurrentFreshLock guards against a
-// regression where stale-lock cleanup released the lock property
-// unconditionally (expectedID == "") instead of using the stale lock's own
-// ID, so a fresh lock written by a different poller in the race window
-// between the read and the release got deleted without any ownership check.
-func TestFilterLockedStaleCleanupPreservesConcurrentFreshLock(t *testing.T) {
-	mc := newMockClient()
-	p := newTestPoller(mc, nil, Options{
-		TargetRepo:     "acme/platform",
-		StaleThreshold: 15 * time.Minute,
-	})
-
-	propKey := lockPropertyKey("acme", "platform")
-	staleLock := LockValue{
-		ID:    "stale-poller-uuid",
-		TS:    time.Now().Add(-1 * time.Hour).Format(time.RFC3339),
-		Phase: "running",
-	}
-	staleData, err := json.Marshal(staleLock)
-	if err != nil {
-		t.Fatalf("marshal stale lock: %v", err)
-	}
-	mc.properties["PROJ-123"] = map[string]json.RawMessage{propKey: staleData}
-
-	// Simulate a different poller acquiring a fresh lock on the same issue
-	// in the window between this poller's stale-lock read and its release.
-	freshLock := LockValue{
-		ID:    "fresh-poller-uuid",
-		TS:    time.Now().UTC().Format(time.RFC3339),
-		Phase: "pending",
-	}
-	freshData, err := json.Marshal(freshLock)
-	if err != nil {
-		t.Fatalf("marshal fresh lock: %v", err)
-	}
-	mc.getPropertyHook = func(issueKey, key string) {
-		if issueKey == "PROJ-123" && key == propKey {
-			mc.properties["PROJ-123"][propKey] = freshData
+	const legacyLockKey = "fullsend.poll.acme.platform.lock"
+	legacyLock := json.RawMessage(`{"id":"other-poller-uuid","ts":"` + now.Format(time.RFC3339) + `","phase":"running"}`)
+	mc.properties["PROJ-123"] = map[string]json.RawMessage{legacyLockKey: legacyLock}
+	mc.getPropertyHook = func(issueKey, propKey string) {
+		if propKey == legacyLockKey {
+			t.Errorf("read the legacy lock of %s", issueKey)
 		}
 	}
 
-	if _, err := p.filterLocked(context.Background(), []jira.Issue{{Key: "PROJ-123"}}); err != nil {
-		t.Fatalf("filterLocked() error: %v", err)
-	}
+	router := &stubMatcher{agents: []string{"triage"}}
+	p := newTestPoller(mc, router, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
+	})
 
-	raw, ok := mc.properties["PROJ-123"][propKey]
-	if !ok {
-		t.Fatal("expected fresh lock to survive stale-lock cleanup, but property was deleted")
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
 	}
-	var current LockValue
-	if err := json.Unmarshal(raw, &current); err != nil {
-		t.Fatalf("unmarshal current lock: %v", err)
+	if len(p.dispatches) != 1 {
+		t.Errorf("dispatched %d, want 1: a legacy lock must not hold the issue back", len(p.dispatches))
 	}
-	if current.ID != freshLock.ID {
-		t.Errorf("expected surviving lock ID %q, got %q", freshLock.ID, current.ID)
+	if got := string(mc.properties["PROJ-123"][legacyLockKey]); got != string(legacyLock) {
+		t.Errorf("legacy lock = %s, want it untouched", got)
+	}
+	var checked string
+	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckPropertyKey("acme", "platform")], &checked); err != nil {
+		t.Fatalf("write-check property: %v", err)
+	}
+	if _, err := time.Parse(time.RFC3339, checked); err != nil {
+		t.Errorf("write-check property = %q, want an RFC 3339 time: %v", checked, err)
+	}
+	if n := mc.propertySetCalls["PROJ-123"]; n != 2 {
+		t.Errorf("wrote %d properties, want 2: one write check and one lastCheck", n)
 	}
 }
 
-// TestFilterLockedErrorsWhenAllLockReadsFail guards against a regression
-// where a lock-property read error was treated the same as "locked" and
-// silently skipped, so a persistent auth/config problem that makes every
-// read fail produced an empty (rather than error) result — indistinguishable
-// from a genuinely quiet Jira project.
-func TestFilterLockedErrorsWhenAllLockReadsFail(t *testing.T) {
-	mc := newMockClient()
-	propKey := lockPropertyKey("acme", "platform")
-	mc.propertyGetErr[propKey] = fmt.Errorf("403 forbidden")
+// writeDeniedClient fails every entity property write on the issues in deny,
+// as Jira does for a credential that can read an issue but not edit it.
+type writeDeniedClient struct {
+	*mockClient
+	deny map[string]bool
+}
 
-	p := newTestPoller(mc, nil, Options{TargetRepo: "acme/platform"})
+func (c writeDeniedClient) SetEntityProperty(ctx context.Context, issueKey, propKey string, value any) error {
+	if c.deny[issueKey] {
+		return fmt.Errorf("403 forbidden")
+	}
+	return c.mockClient.SetEntityProperty(ctx, issueKey, propKey, value)
+}
 
-	issues := []jira.Issue{{Key: "PROJ-1"}, {Key: "PROJ-2"}}
-	unlocked, err := p.filterLocked(context.Background(), issues)
-	if err == nil {
-		t.Fatal("filterLocked() error = nil, want error when every lock read fails")
+// An issue that fails the write-access check yields no records and its
+// comments and history are not read; the other issues are processed. A
+// cycle in which every issue fails ends in an error (ADR 0085, Decision
+// item 1).
+func TestRunWriteAccessCheck(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	newMC := func() *mockClient {
+		mc := newMockClient()
+		for n := 1; n <= 2; n++ {
+			key := fmt.Sprintf("PROJ-%d", n)
+			mc.searchResult = append(mc.searchResult, idleTestIssue(n, now.Add(-48*time.Hour), now.Add(-time.Minute)))
+			addTriageComment(mc, key, fmt.Sprintf("50%d", n), now.Add(-time.Minute))
+		}
+		return mc
 	}
-	if len(unlocked) != 0 {
-		t.Errorf("unlocked = %v, want empty", unlocked)
+	poller := func(c JiraClient) *Poller {
+		return newTestPoller(c, &stubMatcher{agents: []string{"triage"}}, Options{
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ"},
+			OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
+		})
 	}
+
+	t.Run("one issue denied", func(t *testing.T) {
+		logs := captureLog(t)
+		mc := newMC()
+		p := poller(writeDeniedClient{mc, map[string]bool{"PROJ-1": true}})
+		if err := p.Run(context.Background()); err != nil {
+			t.Fatalf("Run() error: %v", err)
+		}
+		if len(p.dispatches) != 1 {
+			t.Errorf("dispatched %d, want 1 (PROJ-2 only)", len(p.dispatches))
+		}
+		if c := mc.listCommentsCalls["PROJ-1"] + mc.listChangelogCalls["PROJ-1"]; c != 0 {
+			t.Errorf("read PROJ-1's comments or history %d times after its write check failed", c)
+		}
+		if mc.listCommentsCalls["PROJ-2"] == 0 {
+			t.Error("PROJ-2 was not read")
+		}
+		if !storedLastCheckAt(t, mc, "PROJ-1").IsZero() {
+			t.Error("the denied issue's lastCheck advanced, so its request would not be retried")
+		}
+		if storedLastCheckAt(t, mc, "PROJ-2").IsZero() {
+			t.Error("the served issue's lastCheck was not committed")
+		}
+		if want := "WARNING: processing PROJ-1: check write access to PROJ-1"; !strings.Contains(logs.String(), want) {
+			t.Errorf("log lacks %q:\n%s", want, logs)
+		}
+	})
+
+	t.Run("every issue denied", func(t *testing.T) {
+		mc := newMC()
+		p := poller(writeDeniedClient{mc, map[string]bool{"PROJ-1": true, "PROJ-2": true}})
+		err := p.Run(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "all 2 selected issues failed to process") {
+			t.Fatalf("Run() error = %v, want the all-failed guard", err)
+		}
+		if len(p.dispatches) != 0 {
+			t.Errorf("dispatched %d, want 0", len(p.dispatches))
+		}
+	})
 }
 
 // TestSearchCandidatesQuotesProjectKey checks that the default JQL quotes
@@ -1685,13 +1566,19 @@ func TestFilterLockedErrorsWhenAllLockReadsFail(t *testing.T) {
 // against JQL injection even though the key is already validated upstream.
 func TestSearchCandidatesQuotesProjectKey(t *testing.T) {
 	mc := newMockClient()
-	p := newTestPoller(mc, nil, Options{JiraProject: "PROJ"})
+	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}})
 
-	if _, err := p.searchCandidates(context.Background()); err != nil {
+	jql, err := p.searchJQL()
+	if err != nil {
+		t.Fatalf("searchJQL() error: %v", err)
+	}
+	if _, err := p.searchCandidates(context.Background(), jql); err != nil {
 		t.Fatalf("searchCandidates() error: %v", err)
 	}
 
-	want := `project = "PROJ" AND statusCategory != Done ORDER BY updated DESC`
+	// The default predicate is config.DefaultJiraPollQuery, scoped exactly
+	// as the CLI's tracker.jira.poll default is.
+	want := `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`
 	if mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
@@ -1706,9 +1593,9 @@ func TestSearchCandidatesBoundsBySettingM(t *testing.T) {
 	for i := range mc.searchResult {
 		mc.searchResult[i] = jira.Issue{ID: fmt.Sprintf("%d", i+1), Key: fmt.Sprintf("PROJ-%d", i+1)}
 	}
-	p := newTestPoller(mc, nil, Options{JiraProject: "PROJ", M: 50})
+	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}, M: 50})
 
-	candidates, err := p.searchCandidates(context.Background())
+	candidates, err := p.searchCandidates(context.Background(), `project = "PROJ"`)
 	if err != nil {
 		t.Fatalf("searchCandidates() error: %v", err)
 	}
@@ -1758,10 +1645,10 @@ func TestRunNoChangesSinceLastCheck(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1830,10 +1717,10 @@ func TestRunMultipleEvents(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -1851,41 +1738,6 @@ func TestRunMultipleEvents(t *testing.T) {
 
 	if len(dispatches) < 2 {
 		t.Errorf("expected at least 2 dispatches (comment + label), got %d: %+v", len(dispatches), dispatches)
-	}
-}
-
-func TestIsLockStale(t *testing.T) {
-	threshold := 15 * time.Minute
-
-	tests := []struct {
-		name string
-		lock LockValue
-		want bool
-	}{
-		{
-			name: "fresh lock",
-			lock: LockValue{ID: "uuid", TS: time.Now().Format(time.RFC3339)},
-			want: false,
-		},
-		{
-			name: "stale lock",
-			lock: LockValue{ID: "uuid", TS: time.Now().Add(-1 * time.Hour).Format(time.RFC3339)},
-			want: true,
-		},
-		{
-			name: "unparseable timestamp",
-			lock: LockValue{ID: "uuid", TS: "garbage"},
-			want: true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := isLockStale(tc.lock, threshold)
-			if got != tc.want {
-				t.Errorf("isLockStale() = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 
@@ -2002,9 +1854,9 @@ func TestDetectChanges_FirstPoll(t *testing.T) {
 	mc := newMockClient()
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2055,9 +1907,9 @@ func TestDetectChanges_FirstPoll_BackfillWindow(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2133,9 +1985,9 @@ func TestDetectChanges_EditedComment(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2182,9 +2034,9 @@ func TestDetectChanges_FirstPoll_UnparseableCreated(t *testing.T) {
 	mc := newMockClient()
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2243,9 +2095,9 @@ func TestDetectChanges_CommentTimestampFallbacks(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2315,9 +2167,9 @@ func TestDetectChanges_StatusChange(t *testing.T) {
 	mc.statuses["Open"] = jira.Status{Name: "Open", StatusCategory: jira.StatusCategory{Key: "new"}}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2515,9 +2367,9 @@ func TestDetectChanges_UnsupportedFieldAdvancesMaxSeen(t *testing.T) {
 	}
 
 	p := New(mc, nil, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 
 	issue := jira.Issue{
@@ -2579,20 +2431,6 @@ func setLastCheck(mc *mockClient, issueKey, owner, repo string, t time.Time) {
 		mc.properties[issueKey] = make(map[string]json.RawMessage)
 	}
 	mc.properties[issueKey][propKey] = ts
-}
-
-func TestReadLock_NotFound(t *testing.T) {
-	mc := newMockClient()
-	p := New(mc, nil, Options{TargetRepo: "acme/platform"})
-
-	// No properties set — mock returns forge.ErrNotFound.
-	lock, err := p.readLock(context.Background(), "PROJ-123")
-	if err != nil {
-		t.Fatalf("readLock() should return nil error for missing property, got: %v", err)
-	}
-	if lock != nil {
-		t.Errorf("readLock() = %+v, want nil (unlocked)", lock)
-	}
 }
 
 func TestReadLastCheck_NotFound(t *testing.T) {
@@ -2669,10 +2507,10 @@ func TestRunFirstPoll_NoLockProperty(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -2737,10 +2575,10 @@ func TestRunUnsupportedChangelogField_AdvancesLastCheck(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -2826,10 +2664,10 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 
 	router := &stubMatcher{agents: []string{"triage"}}
 	p := newTestPoller(mc, router, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  outputPath,
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   outputPath,
 	})
 
 	if err := p.Run(context.Background()); err != nil {
@@ -2837,7 +2675,7 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 	}
 
 	// Verify the actor was resolved to "write" (Developers role) via group.
-	if role, ok := p.roleMembership["group-member-user"]; !ok {
+	if role, ok := membershipOf(p, "PROJ")["group-member-user"]; !ok {
 		t.Error("expected group-member-user to be in roleMembership")
 	} else if role != "Developers" {
 		t.Errorf("roleMembership[group-member-user] = %q, want %q", role, "Developers")
@@ -2917,17 +2755,17 @@ func TestRunPerActorGroupResolution_HighestPriorityWins(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
 
-	if role := p.roleMembership["dual-group-user"]; role != "Administrators" {
+	if role := membershipOf(p, "PROJ")["dual-group-user"]; role != "Administrators" {
 		t.Errorf("roleMembership[dual-group-user] = %q, want %q (highest priority)", role, "Administrators")
 	}
 }
@@ -2978,17 +2816,17 @@ func TestRunPerActorGroupResolution_DirectPlusGroupPriority(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
 
-	if role := p.roleMembership["dev-and-admin-user"]; role != "Administrators" {
+	if role := membershipOf(p, "PROJ")["dev-and-admin-user"]; role != "Administrators" {
 		t.Errorf("roleMembership[dev-and-admin-user] = %q, want %q (direct Developers + group Administrators should upgrade)", role, "Administrators")
 	}
 }
@@ -3033,17 +2871,17 @@ func TestRunPerActorGroupResolution_NoGroupMatch(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
 
-	if _, ok := p.roleMembership["outsider-user"]; ok {
+	if _, ok := membershipOf(p, "PROJ")["outsider-user"]; ok {
 		t.Error("expected outsider-user to NOT be in roleMembership")
 	}
 }
@@ -3115,10 +2953,10 @@ func TestRunPerActorGroupResolution_APIError(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	// Should fail closed: even one actor's lookup failure fails this
@@ -3129,7 +2967,7 @@ func TestRunPerActorGroupResolution_APIError(t *testing.T) {
 	}
 
 	// group-user-fail should NOT be in roleMembership (API failed).
-	if _, ok := p.roleMembership["group-user-fail"]; ok {
+	if _, ok := membershipOf(p, "PROJ")["group-user-fail"]; ok {
 		t.Error("expected group-user-fail to NOT be in roleMembership after API error")
 	}
 }
@@ -3170,10 +3008,10 @@ func TestRunPerActorGroupResolution_AllActorsAPIError(t *testing.T) {
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
-		OutputPath:  filepath.Join(t.TempDir(), "dispatches.json"),
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
 	})
 
 	// Should fail because ALL actors have errors and only 1 issue → all failed.

@@ -3,6 +3,7 @@ package steps
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -181,6 +182,249 @@ func TestThenTargetCommentContains(t *testing.T) {
 
 	f.err = errors.New("HTTP 403")
 	require.ErrorContains(t, thenTargetCommentContains(w, targetIssue, "x"), "listing comments on issue #7")
+}
+
+func TestThenNoTargetCommentContains(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{
+		7: {
+			{Body: "unrelated"},
+			{Body: "<!-- fullsend:agent-status:123 -->\nTriage finished"},
+		},
+		8: {{Body: "<!-- fullsend:review -->\nLooks good"}},
+	}}
+	w := forgeStateWorld(f)
+
+	require.NoError(t, thenNoTargetCommentContains(w, targetIssue, "Looks good"))
+	require.NoError(t, thenNoTargetCommentContains(w, targetPullRequest, "Previous run"))
+	require.ErrorContains(t, thenNoTargetCommentContains(w, targetIssue, "Triage finished"),
+		`a comment on issue #7 contains "Triage finished"`)
+
+	require.ErrorContains(t, thenNoTargetCommentContains(&world.World{}, targetIssue, "x"), "no issue created")
+
+	f.err = errors.New("HTTP 403")
+	require.ErrorContains(t, thenNoTargetCommentContains(w, targetIssue, "x"), "listing comments on issue #7")
+}
+
+func TestThenIssueCommentCountContains(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{
+		7: {
+			{Body: "<!-- fullsend:triage-agent -->\nThis issue is ready for implementation."},
+			{Body: "unrelated"},
+			{Body: "<!-- fullsend:triage-agent -->\nRe-triage on the second run"},
+		},
+	}}
+	w := forgeStateWorld(f)
+
+	require.NoError(t, thenIssueCommentCountContains(w, 2, "<!-- fullsend:triage-agent -->"))
+	require.NoError(t, thenIssueCommentCountContains(w, 1, "Re-triage on the second run"))
+	require.ErrorContains(t, thenIssueCommentCountContains(w, 1, "<!-- fullsend:triage-agent -->"),
+		`issue #7 has 2 comments containing "<!-- fullsend:triage-agent -->", want 1 (3 comments checked)`)
+	require.ErrorContains(t, thenIssueCommentCountContains(w, 2, "Re-triage on the second run"),
+		`issue #7 has 1 comments containing "Re-triage on the second run", want 2 (3 comments checked)`)
+
+	require.ErrorContains(t, thenIssueCommentCountContains(&world.World{}, 1, "x"), "no issue created")
+
+	f.err = errors.New("HTTP 403")
+	require.ErrorContains(t, thenIssueCommentCountContains(w, 1, "x"), "listing comments on issue #7")
+}
+
+func TestThenLastIssueCommentContains(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{
+		7: {
+			{Body: "<!-- fullsend:triage-agent -->\nThis issue is ready for implementation."},
+			{Body: "<!-- fullsend:triage-agent -->\nRe-triage on the second run"},
+		},
+		8: {},
+	}}
+	w := forgeStateWorld(f)
+
+	require.NoError(t, thenLastIssueCommentContains(w, "Re-triage on the second run"))
+	require.ErrorContains(t, thenLastIssueCommentContains(w, "This issue is ready for implementation."),
+		`the last comment on issue #7 does not contain "This issue is ready for implementation."`)
+
+	// An issue with no comments has no last comment to assert on.
+	f2 := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{7: {}}}
+	require.ErrorContains(t, thenLastIssueCommentContains(forgeStateWorld(f2), "x"), "issue #7 has no comments")
+
+	f.err = errors.New("HTTP 403")
+	require.ErrorContains(t, thenLastIssueCommentContains(w, "x"), "listing comments on issue #7")
+}
+
+func TestThenLastIssueCommentContainingContains(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{
+		7: {
+			{Body: "<!-- fullsend:triage-agent -->\nThis issue is ready for implementation."},
+			{Body: "<!-- fullsend:triage-agent -->\nRe-triage on the second run"},
+			// A status completion appended behind the result: the
+			// marker-scoped step must ignore it, where the
+			// any-kind last-comment step would read it instead.
+			{Body: "🤖 Triage · Completed"},
+		},
+	}}
+	w := forgeStateWorld(f)
+
+	require.NoError(t, thenLastIssueCommentContainingContains(w, "<!-- fullsend:triage-agent -->", "Re-triage on the second run"))
+	// Only the last marker comment satisfies the step, not an earlier one.
+	require.ErrorContains(t, thenLastIssueCommentContainingContains(w, "<!-- fullsend:triage-agent -->", "This issue is ready for implementation."),
+		`the last comment on issue #7 containing "<!-- fullsend:triage-agent -->" does not contain "This issue is ready for implementation."`)
+	// The comment behind the last marker comment is not the one asserted on.
+	require.ErrorContains(t, thenLastIssueCommentContainingContains(w, "<!-- fullsend:triage-agent -->", "Completed"),
+		`does not contain "Completed"`)
+
+	// No comment carries the marker.
+	f2 := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{7: {{Body: "unrelated"}}}}
+	require.ErrorContains(t, thenLastIssueCommentContainingContains(forgeStateWorld(f2), "<!-- fullsend:triage-agent -->", "x"),
+		`no comment on issue #7 contains "<!-- fullsend:triage-agent -->" (1 comments checked)`)
+
+	require.ErrorContains(t, thenLastIssueCommentContainingContains(&world.World{}, "m", "x"), "no issue created")
+
+	f.err = errors.New("HTTP 403")
+	require.ErrorContains(t, thenLastIssueCommentContainingContains(w, "m", "x"), "listing comments on issue #7")
+}
+
+func TestThenIssueCommentOtherThanLastContains(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{
+		7: {
+			{Body: "<!-- fullsend:triage-agent -->\nThis issue is ready for implementation."},
+			{Body: "<!-- fullsend:triage-agent -->\nRe-triage on the second run"},
+		},
+	}}
+	w := forgeStateWorld(f)
+
+	require.NoError(t, thenIssueCommentOtherThanLastContains(w, "This issue is ready for implementation."))
+	// The last comment's text must not satisfy the step: it checks the
+	// comments before the last only.
+	require.ErrorContains(t, thenIssueCommentOtherThanLastContains(w, "Re-triage on the second run"),
+		`no comment before the last on issue #7 contains "Re-triage on the second run" (1 comments checked)`)
+	require.ErrorContains(t, thenIssueCommentOtherThanLastContains(w, "missing"), "no comment before the last on issue #7")
+
+	// A single comment leaves nothing before the last to assert on.
+	f2 := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{7: {}}}
+	require.ErrorContains(t, thenIssueCommentOtherThanLastContains(forgeStateWorld(f2), "x"),
+		"issue #7 has 0 comments, need at least 2")
+
+	f.err = errors.New("HTTP 403")
+	require.ErrorContains(t, thenIssueCommentOtherThanLastContains(w, "x"), "listing comments on issue #7")
+}
+
+// minimizedForgeStateSCM adds scm.CommentMinimizedReader to
+// fakeForgeStateSCM: node IDs in minimized read as folded, and node IDs
+// in unread are left out of the listing.
+type minimizedForgeStateSCM struct {
+	*fakeForgeStateSCM
+	minimized map[string]bool
+	unread    map[string]bool
+	readErr   error
+	reads     int
+}
+
+func (f *minimizedForgeStateSCM) ListCommentMinimizedStates(_ context.Context, owner, repo string, number int) (map[string]bool, error) {
+	f.reads++
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	if owner != "org" || repo != "repo" {
+		return nil, fmt.Errorf("unexpected repo %s/%s", owner, repo)
+	}
+	states := map[string]bool{}
+	for _, c := range f.comments[number] {
+		if !f.unread[c.NodeID] {
+			states[c.NodeID] = f.minimized[c.NodeID]
+		}
+	}
+	return states, nil
+}
+
+func minimizedWorld(comments []forge.IssueComment, minimized ...string) (*world.World, *minimizedForgeStateSCM) {
+	f := &minimizedForgeStateSCM{
+		fakeForgeStateSCM: &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{8: comments}},
+		minimized:         map[string]bool{},
+		unread:            map[string]bool{},
+	}
+	for _, id := range minimized {
+		f.minimized[id] = true
+	}
+	w := forgeStateWorld(f.fakeForgeStateSCM)
+	w.SCM = f
+	return w, f
+}
+
+var reviewComments = []forge.IssueComment{
+	{ID: 1, NodeID: "IC_1", Body: "<!-- fullsend:review-agent -->\nFirst review"},
+	{ID: 2, NodeID: "IC_2", Body: "<!-- fullsend:risk-assessment -->\nRisk"},
+	{ID: 3, NodeID: "IC_3", Body: "<!-- fullsend:review-agent -->\nSecond review"},
+	{ID: 4, NodeID: "IC_4", Body: "<!-- fullsend:review-agent -->\nThird review"},
+}
+
+func TestThenTargetVisibleCommentCountContains(t *testing.T) {
+	t.Parallel()
+
+	w, f := minimizedWorld(reviewComments, "IC_1", "IC_3")
+	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"))
+	assert.Equal(t, 1, f.reads, "the thread's minimized states are read once, not once per comment")
+	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:risk-assessment -->"))
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 3, "<!-- fullsend:review-agent -->"),
+		`pull request #8 has 1 visible comments containing "<!-- fullsend:review-agent -->", want 3 (3 matching comments checked)`)
+
+	f.readErr = errors.New("HTTP 403")
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"),
+		"reading minimized comment states on pull request #8")
+
+	// A matching comment the minimized-state listing lacks is an error,
+	// not a visible comment.
+	f.readErr = nil
+	f.unread["IC_3"] = true
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:review-agent -->"),
+		`no minimized state read for comment 3 (node "IC_3") on pull request #8`)
+	// A comment that does not match the text needs no state.
+	require.NoError(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "<!-- fullsend:risk-assessment -->"))
+
+	delete(f.unread, "IC_3")
+	f.err = errors.New("HTTP 500")
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(w, targetPullRequest, 1, "x"), "listing comments on pull request #8")
+
+	plain := forgeStateWorld(&fakeForgeStateSCM{})
+	require.ErrorContains(t, thenTargetVisibleCommentCountContains(plain, targetPullRequest, 1, "x"),
+		"the SCM driver cannot read whether a comment is minimized")
+}
+
+func TestThenTargetEarlierCommentsMinimized(t *testing.T) {
+	t.Parallel()
+
+	marker := "<!-- fullsend:review-agent -->"
+	w, _ := minimizedWorld(reviewComments, "IC_1", "IC_3")
+	require.NoError(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker))
+
+	w, _ = minimizedWorld(reviewComments, "IC_1")
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker),
+		`comment 3 on pull request #8 containing "<!-- fullsend:review-agent -->" is not minimized`)
+
+	w, _ = minimizedWorld(reviewComments, "IC_1", "IC_3", "IC_4")
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker),
+		`the newest comment on pull request #8 containing "<!-- fullsend:review-agent -->" is minimized`)
+
+	w, _ = minimizedWorld(reviewComments)
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, "<!-- fullsend:risk-assessment -->"),
+		`pull request #8 has 1 comments containing "<!-- fullsend:risk-assessment -->", need at least 2`)
+
+	plain := forgeStateWorld(&fakeForgeStateSCM{})
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(plain, targetPullRequest, marker),
+		"the SCM driver cannot read whether a comment is minimized")
+
+	w, f := minimizedWorld(reviewComments)
+	f.readErr = errors.New("HTTP 403")
+	require.ErrorContains(t, thenTargetEarlierCommentsMinimized(w, targetPullRequest, marker),
+		"reading minimized comment states on pull request #8")
 }
 
 func TestThenPullRequestBodyContains(t *testing.T) {

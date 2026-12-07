@@ -32,6 +32,13 @@ permissions:
 jobs:
   poll:
     runs-on: ubuntu-24.04
+    # The jira-poll driver keeps no per-issue lock: two overlapping cycles
+    # for one repository dispatch the same requests twice. This group queues
+    # the runs of this workflow; do not poll the same repository from a
+    # second workflow.
+    concurrency:
+      group: ${{ github.workflow }}-poll
+      cancel-in-progress: false
     outputs:
       matrix: ${{ steps.dispatch.outputs.matrix }}
     steps:
@@ -49,6 +56,7 @@ jobs:
       - name: Poll Jira and build dispatch matrix
         id: dispatch
         env:
+          GH_TOKEN: ${{ github.token }}
           FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}
           FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}
           FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
@@ -112,6 +120,14 @@ tracker:
 
 See [Jira Integration § Custom JQL](jira-integration.md#custom-jql).
 
+> **If the poll job receives a `jira` authorization list secret** (see
+> [Keeping the lists out of the repository](jira-integration.md#keeping-the-lists-out-of-the-repository)),
+> do not set the `matrix` output in that job, as this example does. GitHub
+> drops a job output that contains the value of a secret the job has, and
+> the matrix contains the ID of the account that acted. Set the output from
+> a second job that receives no list secret. See
+> [GitHub: Vault or another secret store](jira-integration.md#github-vault-or-another-secret-store).
+
 ## Matrix Format
 
 The `matrix` input (a GitHub Actions [matrix strategy](https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/running-variations-of-jobs-in-a-workflow#using-a-matrix-strategy) that runs parallel jobs) must follow the format produced by `fullsend dispatch --output-driver gha-matrix`:
@@ -150,9 +166,10 @@ Your external repository needs these variables and secrets configured:
 - `FULLSEND_JIRA_TOKEN` - Scoped Jira API token for the Jira poller, status
   notifications, and Jira agents. For an Atlassian service account OAuth
   credential, set `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`
-  instead; the two cannot be set together, and the built-in triage and code
-  agents need the token until
-  [#9220](https://github.com/fullsend-ai/fullsend/issues/9220).
+  instead; the two cannot be set together. The sandbox `jira` provider can
+  mint tokens from the client credentials now, but the built-in triage and
+  code agents still need the token until
+  [fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926).
 - `FULLSEND_JIRA_EMAIL` - The bot account's email. Set it when the token
   belongs to a bot account (Basic auth); omit it for a service account's token
   (Bearer auth). Without it, a bot account's token fails with 401.

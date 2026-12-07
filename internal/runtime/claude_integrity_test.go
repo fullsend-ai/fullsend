@@ -46,6 +46,25 @@ func TestClaudeHookDigests_RoundTripAndKeyedBySandbox(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestClaudeHookDigestsFor_RecordsTirithRepoPolicy(t *testing.T) {
+	t.Parallel()
+
+	policy := []byte("approval_rules:\n  - rule_ids: [package_lookup_incomplete]\n")
+	hooks := security.SandboxHookConfigFromHarness(&harness.Harness{}).WithTirithRepoPolicy(policy)
+	hooksJSON, err := security.GenerateHooksConfig(hooks)
+	require.NoError(t, err)
+
+	d := claudeHookDigestsFor(hooks, hooksJSON)
+	assert.Equal(t, codexAssetSHA256(policy), d.HookScripts[security.TirithRepoPolicyFile],
+		"the staged policy must be in the runner-held digest set the launch guard checks")
+	guard := claudeHooksGuard(d, true)
+	assert.Contains(t, guard, security.TirithRepoPolicyFile)
+	assert.Contains(t, guard, codexAssetSHA256(policy))
+
+	none := claudeHookDigestsFor(security.SandboxHookConfigFromHarness(&harness.Harness{}), hooksJSON)
+	assert.NotContains(t, none.HookScripts, security.TirithRepoPolicyFile)
+}
+
 func TestClaudeHookDigestsFor(t *testing.T) {
 	t.Parallel()
 
@@ -90,7 +109,7 @@ func TestBuildRunCommand_HooksGuardPlacement(t *testing.T) {
 
 	t.Run("hooks disabled adds no guard", func(t *testing.T) {
 		cmd := buildRunCommand(RunParams{AgentBaseName: "agent", RepoDir: "/repo"})
-		assert.True(t, strings.HasPrefix(cmd, "cd '/repo' && "+claudeBinaryPin()+" && "+envSource+" && unset -f claude && "+claudeLoaderEnvUnset+" && "+claudeSettingsEnvUnset+" && export "+claudeNonessentialTrafficEnv+"=1 && "+launch+" --print"), cmd)
+		assert.True(t, strings.HasPrefix(cmd, "cd '/repo' && "+claudeBinaryPin(false)+" && "+envSource+" && unset -f claude && "+claudeLoaderEnvUnset+" && "+claudeSettingsEnvUnset+" && export "+claudeNonessentialTrafficEnv+"=1 && "+launch+" --print"), cmd)
 		assert.NotContains(t, cmd, "sha256sum")
 	})
 
@@ -102,7 +121,7 @@ func TestBuildRunCommand_HooksGuardPlacement(t *testing.T) {
 			HooksSettingsPath: security.SandboxHooksSettings,
 		}, d)
 		guard := claudeHooksGuard(d, true)
-		want := "cd '/repo' && " + claudeBinaryPin() + " && " + guard + " && " + envSource +
+		want := "cd '/repo' && " + claudeBinaryPin(true) + " && " + guard + " && " + envSource +
 			" && unset -f claude test [ command cut wc sha256sum find echo && " + claudeLoaderEnvUnset +
 			" && " + claudeSettingsEnvUnset + " && " + guard + " && " + hookEnvExports(nil) + " && export " + claudeNonessentialTrafficEnv + "=1 && " + launch + " --print"
 		assert.True(t, strings.HasPrefix(cmd, want), cmd)

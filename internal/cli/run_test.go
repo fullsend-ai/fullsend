@@ -1028,6 +1028,27 @@ func TestRunAgent_CustomNamedProviderOverrideWins(t *testing.T) {
 	assert.Contains(t, log, "provider create --name myorg-github-ro --type myorg-github-ro")
 }
 
+// TestRunAgent_PrintsResolvedProviderProfiles: the run names the profile
+// each provider uses, embedded or listed by the harness, and warns before
+// the sandbox is created when a durable credential host file sits next to a
+// write-capable provider (#9510).
+func TestRunAgent_PrintsResolvedProviderProfiles(t *testing.T) {
+	t.Setenv("GH_TOKEN", "dummy")
+	sa := writeHostFileFixture(t, "service_account")
+	_, _, out := runAgentWithProviderFiles(t,
+		"agent: agents/code.md\nrole: test\nproviders:\n  - github\n  - github-ro\n"+
+			"host_files:\n  - src: "+sa+"\n    dest: /tmp/sa.json\n    allow_durable: true\n"+
+			"openshell:\n  profiles:\n    - profiles/fullsend-github-ro.yaml\n",
+		map[string]string{"profiles/fullsend-github-ro.yaml": "id: fullsend-github-ro\nendpoints:\n  - host: api.github.com\n    protocol: rest\n    access: read-only\nbinaries: [\"**/gh\"]\n"})
+
+	assert.Contains(t, out, "provider github: profile fullsend-github (embedded) -> api.github.com rest read-write, github.com rest read-write; binaries gh, git, node, pre-commit")
+	assert.Contains(t, out, "provider github-ro: profile fullsend-github-ro (harness) -> api.github.com rest read-only; binaries gh")
+	warn := "host file dest /tmp/sa.json is a durable credential, and provider github (profile fullsend-github) permits write methods. Prefer a short-lived credential"
+	assert.Contains(t, out, warn)
+	assert.NotContains(t, out, "provider github-ro (profile", "a read-only provider is not named in the warning")
+	assert.Less(t, strings.Index(out, warn), strings.Index(out, "Creating sandbox"), "the warning comes before the sandbox is created")
+}
+
 // TestRunAgent_UnlistedProfileDirectoryFileIsNotImported guards the #7095
 // fix: an unlisted file under the fullsend dir's profiles/ directory must
 // never be scanned or imported, even when it shares an id with a profile
@@ -1158,7 +1179,7 @@ func TestRunAgent_URLBaseMalformedOrgConfig(t *testing.T) {
 func TestBuildScanContextCommand_ReadsEnvAsData(t *testing.T) {
 	traceID := "aabbccdd-1122-4334-8556-aabbccddeeff"
 	cmd := buildScanContextCommand("/sandbox/workspace/repo", traceID)
-	assert.True(t, strings.HasPrefix(cmd, agentruntime.EnvDataLoad("/sandbox/workspace/.env")+" && "), cmd)
+	assert.True(t, strings.HasPrefix(cmd, agentruntime.EnvDataLoad("/sandbox/workspace/.env", true)+" && "), cmd)
 	assert.NotContains(t, cmd, ". /sandbox/workspace/.env")
 	assert.Contains(t, cmd, "FULLSEND_TRACE_ID='"+traceID+"'")
 	assert.Contains(t, cmd, "-exec /sandbox/workspace/bin/fullsend scan context")
@@ -2538,6 +2559,92 @@ func TestSandboxDeniedKeys_JiraSecrets(t *testing.T) {
 	assert.Equal(t, "kept", expandSandboxEnvValue("${OTHER_VAR}", harnessEnvExpand))
 }
 
+// TestSandboxDeniedKeys_VaultEligibleStandaloneSecrets verifies that the
+// standalone runner secrets a Vault connection can supply (ADR 0155) stay
+// declarable in env.runner but expand empty at every sandbox-bound site
+// (provider definitions are covered by the sandboxDeniedKeys loop in init).
+func TestSandboxDeniedKeys_VaultEligibleStandaloneSecrets(t *testing.T) {
+	for _, key := range []string{"JIRA_TOKEN", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"} {
+		t.Run(key, func(t *testing.T) {
+			const value = "vault-fetched-secret-value"
+			t.Setenv(key, value)
+			assert.True(t, sandboxDeniedKeys[key])
+
+			// env.runner may still declare it.
+			assert.Equal(t, value, harnessEnvExpand(key))
+			got, ok := harnessEnvLookup(key)
+			assert.True(t, ok)
+			assert.Equal(t, value, got)
+			assert.Equal(t, value, expandRunnerEntry("SOME_SCRIPT_VAR", "${"+key+"}", harnessEnvExpand))
+
+			// env.sandbox, sandbox-bound runner_env, expanded host files and
+			// validation fields refuse it.
+			assert.Equal(t, "x--y", expandSandboxEnvValue("x-${"+key+"}-y", harnessEnvExpand))
+			assert.Equal(t, "x--y", expandRunnerEntry("FULLSEND_OUTPUT_FILE", "x-${"+key+"}-y", harnessEnvExpand))
+			assert.NotContains(t, shellSafeExpandEnv("export V=\"${"+key+"}\""), value)
+		})
+	}
+}
+
+// TestSandboxDeniedKeys_BotRoleHelperVars verifies that the bot-role helper's
+// runner-owned address and credential cannot be aliased into sandbox-bound
+// sites by ${VAR} expansion (#9602). The literal env.sandbox names are
+// reserved, so the leak path is a nested fullsend run: a pre- or post-script
+// that starts one inherits the outer run's helper variables in its process
+// environment, and the nested harness could otherwise expand them into a
+// different env.sandbox key or staged host-file content — or copy the outer
+// token into its own env.runner or runner_env entry under a different name.
+func TestSandboxDeniedKeys_BotRoleHelperVars(t *testing.T) {
+	t.Setenv("FULLSEND_BOT_ROLE_URL", "http://127.0.0.1:1/bot-role")
+	t.Setenv("FULLSEND_BOT_ROLE_TOKEN", "outer-run-helper-token")
+
+	for _, key := range []string{"FULLSEND_BOT_ROLE_URL", "FULLSEND_BOT_ROLE_TOKEN"} {
+		value := os.Getenv(key)
+		assert.True(t, sandboxDeniedKeys[key], key)
+		assert.True(t, isBotRoleHelperEnvKey(key), key)
+
+		// A nested run's env.sandbox cannot alias the inherited value
+		// under another key.
+		assert.Equal(t, "x--y", expandSandboxEnvValue("x-${"+key+"}-y", harnessEnvExpand))
+		assert.NotContains(t, expandSandboxEnvValue("${"+key+"}", harnessEnvExpand), value)
+		// Expanded host_files content refuses it too.
+		assert.NotContains(t, shellSafeExpandEnv("export V=\"${"+key+"}\""), value)
+		// FULLSEND_OUTPUT_FILE, the runner entry exported verbatim into
+		// the sandbox, cannot carry it either.
+		got := expandRunnerEntry("FULLSEND_OUTPUT_FILE", "out-${"+key+"}.json", harnessEnvExpand)
+		assert.Equal(t, "out-.json", got)
+		assert.NotContains(t, got, value)
+		// env.runner and runner_env entries cannot copy it under a
+		// different name: the reference expands empty and fails
+		// runner_env validation.
+		assert.True(t, harnessExpansionDenied(key), "env.runner must refuse %s", key)
+		assert.Empty(t, harnessEnvExpand(key), "env.runner must refuse %s", key)
+		_, ok := harnessEnvLookup(key)
+		assert.False(t, ok, "runner_env validation must refuse %s", key)
+		assert.Empty(t, expandRunnerEntry("LEAKED", "${"+key+"}", harnessEnvExpand))
+		// A reference under a different runner_env or env.runner key
+		// fails validation outright (the lookup returns false, so
+		// ValidateRunnerEnvWith reports the name as unset), while a
+		// literal value still validates: the entry is dropped from the
+		// script environment later, not rejected here.
+		refEnv := &harness.Harness{RunnerEnv: map[string]string{"LEAKED": "${" + key + "}"}}
+		err := refEnv.ValidateRunnerEnvWith(harnessEnvLookup)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), key)
+		refRunner := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"LEAKED": "${" + key + "}"}}, RunnerEnv: map[string]string{key: "outer-value"}}
+		err = refRunner.ValidateRunnerEnvWith(harnessEnvLookup)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), key)
+		literal := &harness.Harness{RunnerEnv: map[string]string{key: "outer-value"}}
+		require.NoError(t, literal.ValidateRunnerEnvWith(harnessEnvLookup))
+	}
+
+	// Unrelated variables keep expanding at the same sites.
+	t.Setenv("OTHER_VAR", "kept")
+	assert.Equal(t, "kept", expandSandboxEnvValue("${OTHER_VAR}", harnessEnvExpand))
+	assert.Equal(t, "kept", expandRunnerEntry("LEAKED", "${OTHER_VAR}", harnessEnvExpand))
+}
+
 // TestExpandRunnerEntry_OutputFileRefusesJiraSecrets verifies that
 // FULLSEND_OUTPUT_FILE, the runner entry exported verbatim into the sandbox,
 // cannot carry the Jira repository secrets from runner_env or env.runner,
@@ -2765,6 +2872,8 @@ func TestOIDCDenyKeys_Completeness(t *testing.T) {
 		"FULLSEND_GITHUB_RUNNER_SECRETS",
 		// Nor may a harness or script learn where the bundle file was staged.
 		"FULLSEND_GITHUB_RUNNER_SECRETS_FILE",
+		// The GitLab job ID token for Vault login stays runner-only (ADR 0155).
+		"FULLSEND_VAULT_ID_TOKEN",
 	}
 	for _, key := range expected {
 		assert.True(t, oidcDenyKeys[key], "oidcDenyKeys must include %s", key)
@@ -3233,11 +3342,76 @@ func TestBuildFeedbackPrompt_WithFeedback(t *testing.T) {
 func TestBuildFeedbackPrompt_Truncation(t *testing.T) {
 	long := strings.Repeat("x", maxFeedbackBytes+100)
 	prompt, _ := buildFeedbackPrompt(long)
-	assert.Contains(t, prompt, "[truncated]")
-	// The total prompt should be bounded: the injected feedback should be
-	// truncated to maxFeedbackBytes plus the "[truncated]" suffix.
-	assert.True(t, len(prompt) < maxFeedbackBytes+500,
-		"prompt length %d should be bounded", len(prompt))
+	assert.Contains(t, prompt, "\n[truncated: 100 bytes omitted]\n")
+	// The fenced feedback is exactly maxFeedbackBytes of the input plus the
+	// marker line, which is added on top of the limit.
+	marker := "\n[truncated: 100 bytes omitted]\n"
+	want := strings.Repeat("x", feedbackHeadBytes) + marker + strings.Repeat("x", feedbackTailBytes)
+	assert.Equal(t, maxFeedbackBytes+len(marker), len(want))
+	assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+want+"\n"+feedbackDelimiterClose)
+}
+
+func TestBuildFeedbackPrompt_KeepsTrailingErrors(t *testing.T) {
+	// The shape of #9850: 16,097 bytes of validator output whose failures
+	// come last, the first at byte 12,449. A head-only cut sent none of
+	// them; the retry prompt must carry every one, plus the head.
+	head := "Validating: output/agent-result.json ...\n"
+	var errs strings.Builder
+	errs.WriteString("lint markdown links ........ Failed\n")
+	for i := range 18 {
+		fmt.Fprintf(&errs, "[ERROR] docs/guides/user/page-%02d.md#anchor: link target not found\n", i)
+	}
+	errs.WriteString("check yaml ........ Passed\n")
+	passed := "fix end of files ........ Passed\n"
+	var b strings.Builder
+	b.WriteString(head)
+	for b.Len() < 12449 {
+		b.WriteString(passed)
+	}
+	b.WriteString(errs.String())
+	for b.Len() < 16097 {
+		b.WriteString(passed)
+	}
+	feedback := b.String()
+	require.Greater(t, strings.Index(feedback, "[ERROR]"), maxFeedbackBytes,
+		"fixture must put the errors past a head-only cut")
+
+	prompt, _ := buildFeedbackPrompt(feedback)
+
+	assert.Equal(t, 18, strings.Count(prompt, "[ERROR]"), "every trailing error must reach the agent")
+	assert.Contains(t, prompt, "lint markdown links ........ Failed")
+	assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+feedback[:feedbackHeadBytes]+"\n[truncated: ")
+	dropped := len(feedback) - feedbackHeadBytes - feedbackTailBytes
+	assert.Contains(t, prompt, fmt.Sprintf("\n[truncated: %d bytes omitted]\n", dropped)+feedback[len(feedback)-feedbackTailBytes:])
+}
+
+func TestBuildFeedbackPrompt_AtBudgetUnchanged(t *testing.T) {
+	for _, n := range []int{5 * 1024, maxFeedbackBytes} {
+		feedback := strings.Repeat("y", n)
+		prompt, _ := buildFeedbackPrompt(feedback)
+		assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+feedback+"\n"+feedbackDelimiterClose, "n=%d", n)
+		assert.NotContains(t, prompt, "[truncated", "n=%d", n)
+	}
+}
+
+func TestBuildFeedbackPrompt_EscapesDelimiterAtEitherCut(t *testing.T) {
+	// A closing delimiter beside either cut is still escaped: escaping
+	// runs on what the cuts keep.
+	tailStart := maxFeedbackBytes + 500 - feedbackTailBytes
+	for name, at := range map[string]int{
+		"ending at the head cut":     feedbackHeadBytes - len(feedbackDelimiterClose),
+		"starting at the tail cut":   tailStart,
+		"ending inside the head":     feedbackHeadBytes - len(feedbackDelimiterClose) - 1,
+		"starting just past the cut": tailStart + 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			feedback := strings.Repeat("z", at) + feedbackDelimiterClose
+			feedback += strings.Repeat("z", maxFeedbackBytes+500-len(feedback))
+			prompt, _ := buildFeedbackPrompt(feedback)
+			assert.Equal(t, 1, strings.Count(prompt, feedbackDelimiterClose), "only the real closing delimiter")
+			assert.Contains(t, prompt, "[/validation-output]")
+		})
+	}
 }
 
 func TestBuildFeedbackPrompt_DataFraming(t *testing.T) {
@@ -3407,18 +3581,59 @@ func TestWriteValidationFeedback_FallsBackToError(t *testing.T) {
 	assert.Equal(t, "permission denied", feedback)
 }
 
-func TestTruncateUTF8_KeepsRunesIntact(t *testing.T) {
-	// A byte-slice truncation at this boundary would split the 3-byte rune
-	// and leave invalid UTF-8 in the middle of the agent prompt.
-	s := strings.Repeat("a", maxFeedbackBytes-1) + "\u4e16\u754c"
-	got := truncateUTF8(s, maxFeedbackBytes)
-	assert.True(t, utf8.ValidString(got), "truncated feedback must stay valid UTF-8")
-	assert.Contains(t, got, "[truncated]")
+func TestTruncateMiddleUTF8_KeepsRunesIntact(t *testing.T) {
+	// A byte-slice cut at either boundary would split a 3-byte rune and
+	// leave invalid UTF-8 in the middle of the agent prompt. Each offset
+	// puts a different byte of the rune on the cut.
+	const r = "\u4e16" // 3 bytes
+	for off := range 3 {
+		t.Run(fmt.Sprintf("head cut %d bytes into a rune", off), func(t *testing.T) {
+			s := strings.Repeat("a", feedbackHeadBytes-off) + strings.Repeat(r, 4) + strings.Repeat("b", maxFeedbackBytes)
+			got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+			assert.True(t, utf8.ValidString(got), "cut feedback must stay valid UTF-8")
+			head, _, ok := strings.Cut(got, "\n[truncated: ")
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(head), feedbackHeadBytes, "the head cut moves inward")
+			assert.Greater(t, len(head), feedbackHeadBytes-3)
+		})
+		t.Run(fmt.Sprintf("tail cut %d bytes into a rune", off), func(t *testing.T) {
+			s := strings.Repeat("a", maxFeedbackBytes) + strings.Repeat(r, 4) + strings.Repeat("b", feedbackTailBytes-3*4+off)
+			got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+			assert.True(t, utf8.ValidString(got), "cut feedback must stay valid UTF-8")
+			_, tail, ok := strings.Cut(got, " bytes omitted]\n")
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(tail), feedbackTailBytes, "the tail cut moves inward")
+			assert.Greater(t, len(tail), feedbackTailBytes-3)
+		})
+	}
 }
 
-func TestTruncateUTF8_ShortInputUnchanged(t *testing.T) {
-	assert.Equal(t, "short", truncateUTF8("short", maxFeedbackBytes))
-	assert.NotContains(t, truncateUTF8("short", maxFeedbackBytes), "[truncated]")
+func TestTruncateMiddleUTF8_MarkerCountsDroppedBytes(t *testing.T) {
+	// N is the number of bytes actually dropped, including what the cuts
+	// gave up to stay on rune boundaries.
+	s := strings.Repeat("a", feedbackHeadBytes-1) + "\u00e9" + strings.Repeat("m", 5000) + "\u00e9" + strings.Repeat("z", feedbackTailBytes-1)
+	got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+	want := strings.Repeat("a", feedbackHeadBytes-1) + "\n[truncated: 5004 bytes omitted]\n" + strings.Repeat("z", feedbackTailBytes-1)
+	assert.Equal(t, want, got)
+}
+
+func TestTruncateMiddleUTF8_InvalidInputKeepsHeadAndTail(t *testing.T) {
+	// Continuation bytes are not runes; a cut moves past at most three of
+	// them, so invalid input cannot swallow the head or the tail.
+	s := strings.Repeat("\x80", 3*maxFeedbackBytes)
+	got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+	head, rest, ok := strings.Cut(got, "\n[truncated: ")
+	require.True(t, ok)
+	_, tail, ok := strings.Cut(rest, " bytes omitted]\n")
+	require.True(t, ok)
+	assert.Equal(t, feedbackHeadBytes-3, len(head))
+	assert.Equal(t, feedbackTailBytes-3, len(tail))
+}
+
+func TestTruncateMiddleUTF8_ShortInputUnchanged(t *testing.T) {
+	assert.Equal(t, "short", truncateMiddleUTF8("short", feedbackHeadBytes, feedbackTailBytes))
+	exact := strings.Repeat("e", maxFeedbackBytes)
+	assert.Equal(t, exact, truncateMiddleUTF8(exact, feedbackHeadBytes, feedbackTailBytes))
 }
 
 func TestReplaceEnvSecrets_LongerValuesGoFirst(t *testing.T) {
@@ -3636,6 +3851,9 @@ func TestPostScriptEnv_IncludesOutputSchema(t *testing.T) {
 }
 
 func TestPostScriptEnv_NoSchemaAppendedWhenEmpty(t *testing.T) {
+	// postScriptEnv starts from the process environment, and fullsend run
+	// exports FULLSEND_OUTPUT_SCHEMA into agent sandboxes.
+	unsetEnvForTest(t, "FULLSEND_OUTPUT_SCHEMA")
 	h := &harness.Harness{
 		RunnerEnv: map[string]string{"FOO": "bar"},
 		ValidationLoop: &harness.ValidationLoop{
@@ -3650,6 +3868,8 @@ func TestPostScriptEnv_NoSchemaAppendedWhenEmpty(t *testing.T) {
 }
 
 func TestPostScriptEnv_NoSchemaAppendedWhenNoValidationLoop(t *testing.T) {
+	// See TestPostScriptEnv_NoSchemaAppendedWhenEmpty.
+	unsetEnvForTest(t, "FULLSEND_OUTPUT_SCHEMA")
 	h := &harness.Harness{
 		RunnerEnv: map[string]string{"FOO": "bar"},
 	}
@@ -3820,7 +4040,7 @@ func TestPostLoopValidationSweep_LatestIterPasses(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 3, true, printer)
+	result := postLoopValidationSweep(h, runDir, 3, true, "", printer)
 	assert.True(t, result.passed, "sweep should pass when latest iteration passes")
 	assert.Equal(t, 3, result.validatedIter, "validated iteration should be runCount")
 	assert.True(t, result.repoExtractedOK, "repoExtractedOK should stay true when i == runCount")
@@ -3844,7 +4064,7 @@ func TestPostLoopValidationSweep_EarlierIterPasses(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 3, true, printer)
+	result := postLoopValidationSweep(h, runDir, 3, true, "", printer)
 	assert.True(t, result.passed, "sweep should pass when earlier iteration passes")
 	assert.Equal(t, 1, result.validatedIter, "validated iteration should be 1")
 	assert.False(t, result.repoExtractedOK, "repoExtractedOK must be false when i != runCount")
@@ -3867,7 +4087,7 @@ func TestPostLoopValidationSweep_NonePass(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 2, false, printer)
+	result := postLoopValidationSweep(h, runDir, 2, false, "", printer)
 	assert.False(t, result.passed, "sweep should not pass when no iteration passes")
 	assert.Equal(t, 0, result.validatedIter, "validatedIter should be 0 when none pass")
 	assert.False(t, result.repoExtractedOK, "repoExtractedOK should propagate input value")
@@ -3897,7 +4117,7 @@ func TestPostLoopValidationSweep_EarlierIterClearsRepoOK(t *testing.T) {
 	printer := ui.New(io.Discard)
 
 	// currentRepoExtractedOK=true simulates a successful last SafeDownload.
-	result := postLoopValidationSweep(h, runDir, 2, true, printer)
+	result := postLoopValidationSweep(h, runDir, 2, true, "", printer)
 	assert.True(t, result.passed)
 	assert.Equal(t, 1, result.validatedIter)
 	assert.False(t, result.repoExtractedOK,
@@ -3926,7 +4146,7 @@ func TestPostLoopValidationSweep_PassesEmptyTargetRepoDir(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 1, true, printer)
+	result := postLoopValidationSweep(h, runDir, 1, true, "", printer)
 	require.True(t, result.passed)
 
 	got, err := os.ReadFile(checkFile)
@@ -3952,14 +4172,14 @@ func TestSweepResult_RepoExtractedOK_PreservesWhenRunCount(t *testing.T) {
 	printer := ui.New(io.Discard)
 
 	// With currentRepoExtractedOK=false (last SafeDownload failed).
-	result := postLoopValidationSweep(h, runDir, 1, false, printer)
+	result := postLoopValidationSweep(h, runDir, 1, false, "", printer)
 	assert.True(t, result.passed)
 	assert.Equal(t, 1, result.validatedIter)
 	assert.False(t, result.repoExtractedOK,
 		"repoExtractedOK should remain false when input was false, even when i == runCount")
 
 	// With currentRepoExtractedOK=true (last SafeDownload succeeded).
-	result2 := postLoopValidationSweep(h, runDir, 1, true, printer)
+	result2 := postLoopValidationSweep(h, runDir, 1, true, "", printer)
 	assert.True(t, result2.passed)
 	assert.True(t, result2.repoExtractedOK,
 		"repoExtractedOK should remain true when input was true and i == runCount")
@@ -9432,6 +9652,14 @@ func (w runStatusEventWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// agentStartDeadline bounds how long the cancelled-review tests wait for the
+// dummy agent's first behavior operation. Reaching it includes bootstrapping
+// the sandbox, which cross-compiles fullsend for linux: about 10 s of the ~13 s
+// on an Apple silicon laptop under -race, so 15 s missed it there. The wait
+// polls and returns as soon as the marker appears, so a fast host loses
+// nothing to the wider bound.
+const agentStartDeadline = 60 * time.Second
+
 func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 	useFakeOpenshellProviders(t)
 	dir := t.TempDir()
@@ -9496,7 +9724,7 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 			trackerSource: "github",
 		}, printer, false, runOverrideFlags{})
 	}()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -9569,7 +9797,7 @@ func TestRunAgent_CancelledReviewLeavesCommentPendingWhenHeadLookupFails(t *test
 			trackerSource: "github",
 		}, ui.New(io.Discard), false, runOverrideFlags{})
 	}()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -10815,167 +11043,6 @@ func newShallowTestRepo(t *testing.T) string {
 	return dir
 }
 
-func TestCaptureRepositorySnapshot(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-
-	t.Run("full history has no marker", func(t *testing.T) {
-		snapshot, err := captureRepositorySnapshot(newShallowTestRepo(t))
-		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.Nil(t, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-	})
-
-	t.Run("shallow clone is captured and disappears after unshallow", func(t *testing.T) {
-		src := newShallowTestRepo(t)
-		clone := filepath.Join(t.TempDir(), "clone")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+src, clone)
-
-		want, err := os.ReadFile(filepath.Join(clone, ".git", "shallow"))
-		require.NoError(t, err)
-		snapshot, err := captureRepositorySnapshot(clone)
-		require.NoError(t, err)
-		require.True(t, snapshot.Shallow.Present)
-		assert.Equal(t, want, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-		assert.Equal(t, "1", captureGit(t, clone, "rev-list", "--count", "HEAD"))
-
-		// A pre-script may legitimately unshallow the host checkout before
-		// upload; the captured state must then carry no boundary.
-		captureGit(t, clone, "fetch", "--quiet", "--unshallow")
-		snapshot, err = captureRepositorySnapshot(clone)
-		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.True(t, snapshot.IsCheckout)
-		assert.Equal(t, "3", captureGit(t, clone, "rev-list", "--count", "HEAD"))
-	})
-
-	t.Run("inherited selectors cannot choose the shallow boundary", func(t *testing.T) {
-		decoySrc := newShallowTestRepo(t)
-		require.NoError(t, os.WriteFile(filepath.Join(decoySrc, "decoy.txt"), []byte("decoy\n"), 0o644))
-		captureGit(t, decoySrc, "add", "decoy.txt")
-		captureGit(t, decoySrc, "commit", "--quiet", "-m", "decoy")
-		decoy := filepath.Join(t.TempDir(), "decoy")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+decoySrc, decoy)
-		decoyMarker, err := os.ReadFile(filepath.Join(decoy, ".git", "shallow"))
-		require.NoError(t, err)
-
-		trusted := filepath.Join(t.TempDir(), "trusted")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+newShallowTestRepo(t), trusted)
-		trustedMarker, err := os.ReadFile(filepath.Join(trusted, ".git", "shallow"))
-		require.NoError(t, err)
-		require.NotEqual(t, decoyMarker, trustedMarker,
-			"fixtures must have distinct boundaries for this test to discriminate")
-
-		t.Setenv("GIT_DIR", filepath.Join(decoy, ".git"))
-		t.Setenv("GIT_WORK_TREE", decoy)
-		t.Setenv("GIT_COMMON_DIR", filepath.Join(decoy, ".git"))
-
-		snapshot, err := captureRepositorySnapshot(trusted)
-		require.NoError(t, err)
-		require.True(t, snapshot.Shallow.Present)
-		assert.Equal(t, trustedMarker, snapshot.Shallow.Data,
-			"inherited selectors must not substitute another repository's boundary")
-		assert.True(t, snapshot.IsCheckout)
-
-		// Unshallowing the trusted checkout must clear its boundary even while
-		// the inherited selectors name a shallow repository.
-		captureGit(t, trusted, "fetch", "--quiet", "--unshallow")
-		snapshot, err = captureRepositorySnapshot(trusted)
-		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.Nil(t, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-	})
-
-	t.Run("empty marker is distinct from absence", func(t *testing.T) {
-		repo := newShallowTestRepo(t)
-		require.NoError(t, os.WriteFile(filepath.Join(repo, ".git", "shallow"), nil, 0o644))
-		snapshot, err := captureRepositorySnapshot(repo)
-		require.NoError(t, err)
-		assert.True(t, snapshot.Shallow.Present)
-		assert.Empty(t, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-	})
-
-	t.Run("linked worktree gitfile is unsupported", func(t *testing.T) {
-		repo := newShallowTestRepo(t)
-		wt := filepath.Join(t.TempDir(), "wt")
-		captureGit(t, repo, "worktree", "add", "--quiet", wt, "-b", "wt-branch")
-
-		snapshot, err := captureRepositorySnapshot(wt)
-		require.Error(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
-	})
-
-	t.Run("plain directory without .git is accepted", func(t *testing.T) {
-		snapshot, err := captureRepositorySnapshot(t.TempDir())
-		require.NoError(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
-	})
-
-	t.Run("plain directory does not capture a parent shallow checkout", func(t *testing.T) {
-		src := newShallowTestRepo(t)
-		parent := filepath.Join(t.TempDir(), "parent")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+src, parent)
-		plain := filepath.Join(parent, "plain")
-		require.NoError(t, os.Mkdir(plain, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(plain, "file.txt"), []byte("content\n"), 0o644))
-
-		snapshot, err := captureRepositorySnapshot(plain)
-		require.NoError(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot,
-			"plain input must not inherit the parent checkout's shallow boundary")
-	})
-
-	t.Run("bare repository root is rejected", func(t *testing.T) {
-		bare := filepath.Join(t.TempDir(), "bare.git")
-		captureGit(t, t.TempDir(), "init", "--quiet", "--bare", bare)
-
-		snapshot, err := captureRepositorySnapshot(bare)
-		require.Error(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
-	})
-
-	t.Run("broken git metadata fails closed", func(t *testing.T) {
-		dir := t.TempDir()
-		require.NoError(t, os.Mkdir(filepath.Join(dir, ".git"), 0o755))
-		_, err := captureRepositorySnapshot(dir)
-		require.Error(t, err)
-	})
-
-	t.Run("non-regular marker is rejected", func(t *testing.T) {
-		repo := newShallowTestRepo(t)
-		require.NoError(t, os.Mkdir(filepath.Join(repo, ".git", "shallow"), 0o755))
-		_, err := captureRepositorySnapshot(repo)
-		require.Error(t, err)
-	})
-
-	t.Run("non-directory repo path fails closed", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "repo")
-		require.NoError(t, os.WriteFile(path, []byte("x\n"), 0o644))
-		_, err := captureRepositorySnapshot(path)
-		require.Error(t, err)
-	})
-
-	t.Run("unreadable marker fails closed", func(t *testing.T) {
-		if os.Getuid() == 0 {
-			t.Skip("root bypasses permission checks")
-		}
-		repo := newShallowTestRepo(t)
-		marker := filepath.Join(repo, ".git", "shallow")
-		require.NoError(t, os.WriteFile(marker, []byte("0123456789012345678901234567890123456789\n"), 0o644))
-		require.NoError(t, os.Chmod(marker, 0o000))
-		t.Cleanup(func() { _ = os.Chmod(marker, 0o644) })
-
-		_, err := captureRepositorySnapshot(repo)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "reading git shallow metadata")
-	})
-}
-
 func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
@@ -11015,10 +11082,10 @@ func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 		refsBefore := captureGit(t, repo, "for-each-ref", "refs/replace")
 		require.NotEmpty(t, refsBefore)
 
-		snapshot, err := captureRepositorySnapshot(repo)
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
 		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.True(t, snapshot.IsCheckout)
+		assert.NotEqual(t, sandbox.RepositorySnapshot{}, snapshot,
+			"a real checkout must produce a non-zero snapshot")
 
 		configAfter, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
 		require.NoError(t, err)
@@ -11033,7 +11100,7 @@ func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 		require.NoError(t, err)
 		refsBefore := captureGit(t, repo, "for-each-ref", "refs/replace")
 
-		snapshot, err := captureRepositorySnapshot(repo)
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
 		require.Error(t, err)
 		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
 
@@ -11047,10 +11114,10 @@ func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 		repo := newShallowTestRepo(t)
 		useFakeGitVersion(t, "2.52.0")
 
-		snapshot, err := captureRepositorySnapshot(repo)
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
 		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.True(t, snapshot.IsCheckout)
+		assert.NotEqual(t, sandbox.RepositorySnapshot{}, snapshot,
+			"a real checkout must produce a non-zero snapshot")
 	})
 }
 
