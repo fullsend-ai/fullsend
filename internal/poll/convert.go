@@ -149,7 +149,15 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 
 	// Best-effort: determine if the actor authored, or is assigned to, the
 	// entity.
-	ne.Actor.IsEntityAuthor, ne.Actor.IsEntityAssignee = p.entityRelation(ctx, event, authorID)
+	var relErr error
+	ne.Actor.IsEntityAuthor, ne.Actor.IsEntityAssignee, relErr = p.entityRelationErr(ctx, event, authorID)
+	if relErr != nil && isSlashCommandEvent(event) && !errors.Is(relErr, forge.ErrNotFound) {
+		// A slash command's authorization can depend on the actor being
+		// the issue author. An unresolved relation would read as "not the
+		// author" and route to no stage, and that refusal is recorded as
+		// permanent. Fail the event so it is retried instead.
+		return dispatch.NormalizedEvent{}, 0, fmt.Errorf("resolve entity relation: %w", relErr)
+	}
 
 	// For MR events, populate ChangeProposalState.
 	if event.Type == "mr_note" || event.Type == "mr_event" {
@@ -353,17 +361,25 @@ func entityURL(gitlabURL, projectPath, eventType string, iid int) string {
 // the MR object. It is best-effort: either result is false when it cannot be
 // determined.
 func (p *Poller) entityRelation(ctx context.Context, event RoutableEvent, actorID int) (isAuthor, isAssignee bool) {
+	isAuthor, isAssignee, _ = p.entityRelationErr(ctx, event, actorID)
+	return isAuthor, isAssignee
+}
+
+// entityRelationErr is entityRelation that also returns the issue lookup
+// failure, when there is one, so a caller that cannot tolerate an unresolved
+// relation can fail the event.
+func (p *Poller) entityRelationErr(ctx context.Context, event RoutableEvent, actorID int) (isAuthor, isAssignee bool, err error) {
 	switch event.Type {
 	case "issue_label", "issue_note", "issue_event":
 		issue, err := p.client.GetIssue(ctx, p.owner, p.repo, event.IID)
 		if err != nil {
-			return false, false
+			return false, false, err
 		}
-		return issue.Author.ID == actorID, containsID(userIDs(issue.Assignees), actorID)
+		return issue.Author.ID == actorID, containsID(userIDs(issue.Assignees), actorID), nil
 	case "mr_note", "mr_event":
-		return event.MRAuthorID != 0 && event.MRAuthorID == actorID, containsID(event.MRAssigneeIDs, actorID)
+		return event.MRAuthorID != 0 && event.MRAuthorID == actorID, containsID(event.MRAssigneeIDs, actorID), nil
 	default:
-		return false, false
+		return false, false, nil
 	}
 }
 

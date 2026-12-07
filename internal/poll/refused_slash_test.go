@@ -123,6 +123,32 @@ func TestRun_TransientSlashFailuresNotRecordedAsRefused(t *testing.T) {
 		}
 	})
 
+	t.Run("issue author lookup failure", func(t *testing.T) {
+		mc := newMockClient()
+		webhookSlashNoteFixture(mc)
+		mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+		mc.issueErr[4] = errors.New("gitlab api: 503 unavailable")
+
+		if err := slashPollerWith(mc, "triage").Run(context.Background()); err == nil {
+			t.Fatal("first Run: want the issue lookup failure reported")
+		}
+		state, _ := mc.getSlashState()
+		if _, ok := state.DispatchedKeysFast["#refused:note-12"]; ok {
+			t.Fatalf("DispatchedKeysFast = %v, an unresolved issue author must not be recorded as a refusal", state.DispatchedKeysFast)
+		}
+		if len(mc.pipelineCalls) != 0 {
+			t.Fatalf("pipeline calls = %d, want 0 while the lookup fails", len(mc.pipelineCalls))
+		}
+
+		delete(mc.issueErr, 4)
+		if err := slashPollerWith(mc, "triage").Run(context.Background()); err != nil {
+			t.Fatalf("retry Run: %v", err)
+		}
+		if len(mc.pipelineCalls) != 1 || mc.pipelineCalls[0].Variables["STAGE"] != "triage" {
+			t.Fatalf("pipeline calls = %+v, want the command retried and dispatched", mc.pipelineCalls)
+		}
+	})
+
 	t.Run("unknown MR origin", func(t *testing.T) {
 		mc := newMockClient()
 		mc.memberLevel[alice.ID] = 30
