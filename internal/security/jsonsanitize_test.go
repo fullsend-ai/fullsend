@@ -21,6 +21,12 @@ var (
 	pemEnd   = "-----END RSA" + " PRIVATE KEY-----"
 )
 
+// Tests that call resetRuntimeSecrets and RegisterRuntimeSecret mutate the
+// package-level runtime secret registry and rely on t.Cleanup to restore it.
+// That is safe only because no test in this package calls t.Parallel; adding
+// parallelism later would leak registrations between tests, so any parallel
+// test must not touch this registry without its own seam.
+
 // TestSanitizeJSONDocument_DuplicateKeyEarlierOccurrenceRedacted pins that a
 // secret in an earlier, overwritten duplicate-key occurrence is still found.
 // Map decoding drops that occurrence, so only a token-preserving walk sees it.
@@ -702,6 +708,30 @@ func TestSanitizeJSONDocument_ScalarAndContainerCoverage(t *testing.T) {
 	assert.Contains(t, string(out), `"counter":7`)
 }
 
+// TestSanitizeJSONDocument_RewritePreservesNumberLiteralsAndMarkup pins the three
+// encoding guarantees the token walk relies on, on the rewritten path (not the
+// clean path, which returns the original bytes): exact number literals via
+// dec.UseNumber, float formatting such as 1.0, and unescaped HTML via
+// enc.SetEscapeHTML(false). Each assertion fails on a decoding regression that
+// re-encodes through float64 or re-enables HTML escaping, even though the
+// precision checks in TestSanitizeJSONDocument_ScalarAndContainerCoverage would
+// survive a float64 round trip.
+func TestSanitizeJSONDocument_RewritePreservesNumberLiteralsAndMarkup(t *testing.T) {
+	p := OutputPipeline()
+	const bigInt = "123456789012345678901234567890"
+	doc := []byte(`{"token":"ghp_FAKEtesttoken000000000000000000000000","id":` + bigInt +
+		`,"ratio":1.0,"markup":"<a href=\"x\">&</a>"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "the token must force the rewritten path")
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.Contains(t, string(out), `"id":`+bigInt, "a big integer must not round-trip through float64")
+	assert.Contains(t, string(out), `"ratio":1.0`, "float formatting must be preserved")
+	assert.Contains(t, string(out), `"<a href=\"x\">&</a>"`, "HTML characters must not be escaped")
+	assert.NotContains(t, string(out), `\u003c`, "SetEscapeHTML(false) must stay in effect")
+}
+
 // TestSanitizeJSONDocument_SensitiveKeyMasksArrayElements pins that an array
 // under a sensitive member keeps that member's name for its elements. Passing an
 // empty key to each element meant a value that matched no pattern of its own was
@@ -765,7 +795,24 @@ func TestSanitizeJSONDocument_CleanKeyWinsSanitizedCollision(t *testing.T) {
 	}
 }
 
-// TestSanitizeJSONLines_RepeatedRecordsFailsClosed pins that a cross-record
+// TestAffectedRecords_BudgetExhaustionFailsClosed pins that running out of the
+// anchor comparison budget marks the remaining records affected instead of
+// returning a false negative. A regression flipping the direction, or dropping
+// the budget check, would keep a covered record alive and leak its bytes; the
+// repeated-record fixtures never spend enough comparisons to reach the branch.
+func TestAffectedRecords_BudgetExhaustionFailsClosed(t *testing.T) {
+	original := []string{`{"a":1}`, `{"b":2}`, `{"c":3}`}
+	redacted := []string{`{"a":1}`, `{"b":"rewritten"}`, `{"c":3}`}
+
+	// Plenty of budget: only the rewritten middle record is affected, so the
+	// clean record after the break survives.
+	assert.Equal(t, []bool{false, true, false}, affectedRecords(original, redacted))
+
+	// Zero budget: the leading record still pairs at the front, then the search
+	// gives up and the rest are treated as affected (fail-closed).
+	assert.Equal(t, []bool{false, true, true}, affectedRecordsWithBudget(original, redacted, 0))
+}
+
 // match is not localized by a substring search a repeated record can fool. A
 // later untouched copy must never stand in for a covered record: keeping the
 // original bytes would write the spanning secret back out. Duplicates outside
@@ -1160,9 +1207,10 @@ func TestSanitizeJSONLines_PreservesCRLFFraming(t *testing.T) {
 func TestSanitizeJSONDocument_TrailingNewlinePreserved(t *testing.T) {
 	p := OutputPipeline()
 	for name, doc := range map[string]string{
-		"lf":   "{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}\n",
-		"crlf": "{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}\r\n",
-		"none": "{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}",
+		"lf":    "{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}\n",
+		"lf lf": "{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}\n\n",
+		"crlf":  "{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}\r\n",
+		"none":  "{\"token\":\"ghp_FAKEtesttoken000000000000000000000000\"}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
@@ -1170,7 +1218,7 @@ func TestSanitizeJSONDocument_TrailingNewlinePreserved(t *testing.T) {
 			require.NotEmpty(t, findings)
 			assert.NotContains(t, string(out), "ghp_FAKEtesttoken")
 
-			want := map[string]string{"lf": "\n", "crlf": "\r\n", "none": ""}[name]
+			want := map[string]string{"lf": "\n", "lf lf": "\n\n", "crlf": "\r\n", "none": ""}[name]
 			assert.True(t, strings.HasSuffix(string(out), "}"+want), "trailing framing must be preserved: %q", out)
 			assert.Equal(t, strings.Count(doc, "\n"), strings.Count(string(out), "\n"))
 		})
@@ -1233,6 +1281,8 @@ type reviewResultSchema struct {
 	actions        []string
 	severities     []string
 	categories     []string
+	repoPattern    string
+	headSHAPattern string
 }
 
 // loadReviewResultSchema reads the pinned schema and extracts the constraints
@@ -1269,6 +1319,19 @@ func loadReviewResultSchema(t *testing.T) reviewResultSchema {
 	require.NoError(t, json.Unmarshal(doc.Properties["action"], &action))
 	schema.actions = action.Enum
 
+	// Load the repo and head_sha patterns from the schema rather than restating
+	// them here: a re-vendor that tightens a pattern would otherwise leave these
+	// assertions validating the stale shape the vendoring comment exists to avoid.
+	var repo, headSHA struct {
+		Pattern string `json:"pattern"`
+	}
+	require.NoError(t, json.Unmarshal(doc.Properties["repo"], &repo))
+	require.NoError(t, json.Unmarshal(doc.Properties["head_sha"], &headSHA))
+	require.NotEmpty(t, repo.Pattern, "repo pattern must be present in the schema")
+	require.NotEmpty(t, headSHA.Pattern, "head_sha pattern must be present in the schema")
+	schema.repoPattern = repo.Pattern
+	schema.headSHAPattern = headSHA.Pattern
+
 	findingProps := doc.Defs.Finding.Properties
 	schema.severities = findingProps["severity"].Enum
 	schema.categories = findingProps["category"].Enum
@@ -1299,7 +1362,7 @@ func assertReviewResultSchemaValid(t *testing.T, doc []byte) {
 
 	var repo string
 	require.NoError(t, json.Unmarshal(result["repo"], &repo), "repo is required")
-	assert.Regexp(t, `^[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)+$`, repo, "repo must match the schema pattern")
+	assert.Regexp(t, schema.repoPattern, repo, "repo must match the schema pattern")
 
 	var prNumber int
 	require.NoError(t, json.Unmarshal(result["pr_number"], &prNumber), "pr_number is required")
@@ -1309,7 +1372,7 @@ func assertReviewResultSchemaValid(t *testing.T, doc []byte) {
 		var headSHA, body string
 		require.NoError(t, json.Unmarshal(result["head_sha"], &headSHA), "%s requires head_sha", action)
 		require.NoError(t, json.Unmarshal(result["body"], &body), "%s requires body", action)
-		assert.Regexp(t, `^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$`, headSHA, "head_sha must match the schema pattern")
+		assert.Regexp(t, schema.headSHAPattern, headSHA, "head_sha must match the schema pattern")
 		assert.NotEmpty(t, body, "body must be at least one character")
 	}
 
@@ -1690,6 +1753,6 @@ func TestSanitizeJSONLines_BodyChunksSplitAcrossObjectKeysCovered(t *testing.T) 
 // so a document the decoder rejects is rejected before the structural path and
 // falls back to the text scan. The wrap text ("could not sanitize JSON document"
 // / "could not sanitize JSONL record") is therefore pinned at the CLI layer by
-// TestScanOutputFiles_SanitizerErrorContainsFileAndContinues, which injects the
-// error through the sanitizer parameter rather than depending on a natural
-// trigger.
+// TestScanOutputFiles_SanitizerErrorContainsFileAndContinues; that test ships
+// with #10085 and injects the error through the sanitizer parameter rather than
+// depending on a natural trigger.

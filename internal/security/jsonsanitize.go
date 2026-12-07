@@ -136,6 +136,11 @@ const redactedJSONKey = "redacted"
 // The document is rewritten by a token-preserving walk rather than decoded into
 // a map and re-encoded: that keeps member order and duplicate keys, so a
 // secret that spans JSON framing is still visible in the rewritten bytes.
+//
+// This and SanitizeJSONLines are library primitives: neither is wired into the
+// CLI output scan yet, so landing the changes here does not by itself close the
+// artifact-corruption path. The wiring that routes run output through them ships
+// separately (#10085).
 func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	if !IsJSONDocument(doc) {
 		return doc, nil, nil
@@ -189,18 +194,15 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 var decodedViewNormalizer = NewUnicodeNormalizer()
 
 // preserveTrailingNewline drops the newline json.Encoder always appends and
-// restores the document's own trailing newline, so a rewrite never changes the
-// file's line framing.
+// restores the document's own trailing newlines, so a rewrite never changes the
+// file's line framing. Every trailing CR and LF byte is kept, not just one
+// ending: a rewritten document that ends in several newlines must come back
+// ending in the same number, or a rewrite would silently reformat a file the
+// clean path returns byte-for-byte (#10082).
 func preserveTrailingNewline(encoded, doc []byte) []byte {
 	encoded = bytes.TrimRight(encoded, "\r\n")
-	switch {
-	case bytes.HasSuffix(doc, []byte("\r\n")):
-		return append(encoded, '\r', '\n')
-	case bytes.HasSuffix(doc, []byte("\n")):
-		return append(encoded, '\n')
-	default:
-		return encoded
-	}
+	tail := doc[len(bytes.TrimRight(doc, "\r\n")):]
+	return append(encoded, tail...)
 }
 
 // redactJSONOutput scans the rebuilt form of a document for secrets that only
@@ -387,13 +389,20 @@ func failClosedRecordSpans(stream []byte, spans []recordSpan, scan ScanResult) [
 // so they can be paired with their copy in redacted; the records between two
 // anchors are the ones a replacement rewrote.
 func affectedRecords(original, redacted []string) []bool {
+	return affectedRecordsWithBudget(original, redacted, anchorSearchBudget)
+}
+
+// affectedRecordsWithBudget is affectedRecords with an explicit comparison
+// budget. Production always passes anchorSearchBudget; tests pass a small budget
+// to reach the exhaustion path without building a stream large enough to spend
+// the real one.
+func affectedRecordsWithBudget(original, redacted []string, budget int) []bool {
 	affected := make([]bool, len(original))
 	positions := make(map[string][]int, len(redacted))
 	for i, record := range redacted {
 		positions[record] = append(positions[record], i)
 	}
 
-	budget := anchorSearchBudget
 	alignRecords(original, redacted, positions, 0, len(original), 0, len(redacted), affected, &budget)
 	return affected
 }
