@@ -1549,12 +1549,18 @@ func TestSanitizeJSONDocument_MaskShapedRealSecretStillMasked(t *testing.T) {
 	assert.NotContains(t, string(out), "abcd...", "a real secret shaped like a placeholder must still be masked")
 }
 
-// TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysMasked pins the
+// TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed pins the
 // regression a reviewer found: a PEM body split into short chunks stored in
 // separate object members lost its markers but kept every chunk, because each
 // intervening key flushed the joined-run test. Object keys are structure and never
 // join the run, but they must not break it either (#5705).
-func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysMasked(t *testing.T) {
+//
+// At this commit the document is not joined member by member: the failed join
+// leaves a private-key block the backstop cannot mask in place, so the whole
+// document fails closed and no chunk survives. #10084's decoded-view-before-rewrite
+// walk turns this into per-member masking and replaces this test with the
+// per-member assertions.
+func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	begin := pemBegin
 	end := pemEnd
@@ -1564,6 +1570,9 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysMasked(t *testing.T
 	require.NoError(t, err)
 	require.NotEmpty(t, findings)
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "the document must fail closed at this commit: %s", out)
+	assert.Equal(t, "redaction would invalidate JSON", reason)
 	for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "x9Kq2Lm"} {
 		assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
 	}
@@ -1571,10 +1580,12 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysMasked(t *testing.T
 	assert.NotContains(t, string(out), "END RSA")
 }
 
-// TestSanitizeJSONDocument_ShortFragmentAfterBodyLineMasked pins that a recognized
-// body line does not end the run: a short final fragment beside it must be masked
-// too, or it survives once the markers are gone (#5705).
-func TestSanitizeJSONDocument_ShortFragmentAfterBodyLineMasked(t *testing.T) {
+// TestSanitizeJSONDocument_ShortFragmentAfterBodyLineFailsClosed pins that a
+// short final fragment beside a recognized body line does not survive, whether it
+// is masked with the run or the document fails closed. At this commit the join
+// leaves an unmaskable block and the document fails closed; #10084 restores
+// per-member masking (#5705).
+func TestSanitizeJSONDocument_ShortFragmentAfterBodyLineFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	longLine := "MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez"
 	doc := []byte(`{"a":"` + pemBegin + `","b":"` + longLine + `","c":"AQAB","d":"` + pemEnd + `"}`)
@@ -1583,15 +1594,19 @@ func TestSanitizeJSONDocument_ShortFragmentAfterBodyLineMasked(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, findings)
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "the document must fail closed at this commit: %s", out)
+	assert.Equal(t, "redaction would invalidate JSON", reason)
 	assert.NotContains(t, string(out), longLine)
 	assert.NotContains(t, string(out), "AQAB", "a short fragment beside a body line must not survive")
 }
 
-// TestSanitizeJSONDocument_PrefixedBodyFragmentsMasked pins that body fragments
-// embedded in surrounding text are masked. The "part:" prefix and the whitespace
-// used to break the run, so each 8-character fragment stayed below the material
-// floor and survived after the markers were masked (#5705).
-func TestSanitizeJSONDocument_PrefixedBodyFragmentsMasked(t *testing.T) {
+// TestSanitizeJSONDocument_PrefixedBodyFragmentsFailsClosed pins that body
+// fragments embedded in surrounding text do not survive. The "part:" prefix and
+// the whitespace used to break the run, so each 8-character fragment stayed below
+// the material floor and survived after the markers were masked (#5705). At this
+// commit the document fails closed; #10084 restores per-member masking.
+func TestSanitizeJSONDocument_PrefixedBodyFragmentsFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	doc := []byte(`{"a":"` + pemBegin + `","b":"part: MIIEowIB","c":"part: AAKCAQEA","d":"` + pemEnd + `"}`)
 
@@ -1599,15 +1614,19 @@ func TestSanitizeJSONDocument_PrefixedBodyFragmentsMasked(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, findings)
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "the document must fail closed at this commit: %s", out)
+	assert.Equal(t, "redaction would invalidate JSON", reason)
 	assert.NotContains(t, string(out), "MIIEowIB", "a prefixed body fragment must not survive")
 	assert.NotContains(t, string(out), "AAKCAQEA", "a prefixed body fragment must not survive")
 }
 
-// TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked pins that a body split
-// into short chunks that each carry the newline that ended the line is still
-// masked. The whitespace is line framing, not body: it must not break the joined
-// run, where each chunk on its own is below the material floor (#5705).
-func TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked(t *testing.T) {
+// TestSanitizeJSONDocument_BodyChunksWithLineFramingFailsClosed pins that a body
+// split into short chunks that each carry the newline that ended the line does not
+// survive. The whitespace is line framing, not body: it must not break the joined
+// run, where each chunk on its own is below the material floor (#5705). At this
+// commit the document fails closed; #10084 restores per-member masking.
+func TestSanitizeJSONDocument_BodyChunksWithLineFramingFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	chunks := []string{`MIIEowIB\n`, `AAKCAQEA\n`, `x9Kq2Lm0\n`}
 	quoted := []string{`"` + pemBegin + `"`}
@@ -1621,6 +1640,9 @@ func TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, findings)
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "the document must fail closed at this commit: %s", out)
+	assert.Equal(t, "redaction would invalidate JSON", reason)
 	assert.NotContains(t, string(out), "PRIVATE KEY-----")
 	for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "x9Kq2Lm0"} {
 		assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
@@ -1652,7 +1674,7 @@ func TestSanitizeJSONLines_ShortBodyChunksCovered(t *testing.T) {
 }
 
 // TestSanitizeJSONLines_ShortFragmentAfterBodyLineCovered is the record-level half
-// of TestSanitizeJSONDocument_ShortFragmentAfterBodyLineMasked: a short fragment
+// of TestSanitizeJSONDocument_ShortFragmentAfterBodyLineFailsClosed: a short fragment
 // beside a recognized body line must be covered with it (#5705).
 func TestSanitizeJSONLines_ShortFragmentAfterBodyLineCovered(t *testing.T) {
 	p := OutputPipeline()
@@ -1676,7 +1698,7 @@ func TestSanitizeJSONLines_ShortFragmentAfterBodyLineCovered(t *testing.T) {
 }
 
 // TestSanitizeJSONLines_PrefixedBodyFragmentsCovered is the record-level half of
-// TestSanitizeJSONDocument_PrefixedBodyFragmentsMasked (#5705).
+// TestSanitizeJSONDocument_PrefixedBodyFragmentsFailsClosed (#5705).
 func TestSanitizeJSONLines_PrefixedBodyFragmentsCovered(t *testing.T) {
 	p := OutputPipeline()
 	content := []byte(
@@ -1698,7 +1720,7 @@ func TestSanitizeJSONLines_PrefixedBodyFragmentsCovered(t *testing.T) {
 }
 
 // TestSanitizeJSONLines_BodyChunksWithLineFramingCovered is the record-level half
-// of TestSanitizeJSONDocument_BodyChunksWithLineFramingMasked: each middle record
+// of TestSanitizeJSONDocument_BodyChunksWithLineFramingFailsClosed: each middle record
 // holds a short body chunk together with the newline that ended the line, and the
 // framing must not stop the chunks from being joined and masked (#5705).
 func TestSanitizeJSONLines_BodyChunksWithLineFramingCovered(t *testing.T) {

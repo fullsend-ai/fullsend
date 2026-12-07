@@ -287,11 +287,38 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 // 8- and 9-byte paths such as /root/qa stay masked, as before #9944.
 var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
 
+// jsonFieldKeyPrefix matches the quoted key of a JSON or YAML field whose name
+// marks its value as sensitive, through the separating colon. json_field and
+// jsonFieldEscapeReadingRe share it so they cannot drift: the escape reading can
+// only be compared with the full pattern if both start at the same byte.
+const jsonFieldKeyPrefix = `(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*`
+
+// jsonFieldEscapeReadingValue is the double-quoted value branch that reads
+// backslash escapes, capturing the value between the quotes. The full pattern
+// uses it as its second branch and jsonFieldEscapeReadingRe is built from it, so
+// resolveJSONFieldDoubleQuote compares like with like.
+const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
+
+// jsonFieldPattern is the full json_field pattern: the shared key prefix followed
+// by the value branches in match-priority order. The comment on the json_field
+// entry in defaultStructuralPatterns explains why each branch exists and why the
+// bounded branches come first.
+var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
+	`"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|` +
+	jsonFieldEscapeReadingValue + `|` +
+	`'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|` +
+	`'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|` +
+	`'([^']*)'|` +
+	`"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|` +
+	`"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|` +
+	`"([^"\r\n]*\\)"` +
+	`)`
+
 // jsonFieldEscapeReadingRe is the json_field pattern restricted to the
 // escape-reading double-quoted value branch. scan runs it against the same
 // match start to compare the escape reading with the bounded reading the full
 // pattern returns first; see resolveJSONFieldDoubleQuote.
-var jsonFieldEscapeReadingRe = regexp.MustCompile(`(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*"((?:\\[\s\S]|[^"\\\r\n])*)"`)
+var jsonFieldEscapeReadingRe = regexp.MustCompile(`(?i)` + jsonFieldKeyPrefix + jsonFieldEscapeReadingValue)
 
 // jsonValueBoundaryRe matches the text that may follow a complete JSON string
 // value: a member or element separator, a closing bracket, or the end of the
@@ -500,8 +527,9 @@ func defaultStructuralPatterns() []secretPattern {
 		// no bounded or escape-reading branch matches. The single-quoted branch
 		// keeps a raw newline inside the value matchable, as it was before the
 		// escape handling was added. The minimum length is enforced in scan, not
-		// here.
-		{"json_field", `(?i)(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*(?:"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|"((?:\\[\s\S]|[^"\\\r\n])*)"|'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|"([^"\r\n]*\\)")`},
+		// here. The pattern itself lives in jsonFieldPattern so the key prefix and
+		// the escape-reading branch are shared with jsonFieldEscapeReadingRe.
+		{"json_field", jsonFieldPattern},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`},
