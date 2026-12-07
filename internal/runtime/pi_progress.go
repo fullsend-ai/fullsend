@@ -460,7 +460,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	}
 
 	buildResult := func(isErr bool, errMsg, subtype string) *ResultEvent {
-		allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite
+		allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite + totalReasoning
 		return &ResultEvent{
 			NumTurns:                 numTurns,
 			TotalCostUSD:             totalCostUSD,

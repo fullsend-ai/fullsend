@@ -244,7 +244,7 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 	// cleanly truncated stream can look successful; callers also check the
 	// exit code.
 	isError := sawError || numTurns == 0
-	allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite
+	allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite + totalReasoning
 	onEvent(ResultEvent{
 		NumTurns:                 numTurns,
 		TotalCostUSD:             totalCostUSD,

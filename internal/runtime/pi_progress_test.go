@@ -308,6 +308,7 @@ func TestParsePiStream_CostReported(t *testing.T) {
 		// pi prices from its model list, so a model with no price there
 		// gets 0 for tokens it did use.
 		{"a cost of 0 for tokens: an unpriced model", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`), 0, false},
+		{"a cost of 0 for reasoning tokens only", end(`{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"reasoning":8,"cost":{"total":0}}`), 0, false},
 		// Defensive: the pinned pi always sends a cost object.
 		{"no cost object", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0}`), 0, false},
 		{"no assistant message", `{"type":"agent_end","messages":[],"willRetry":false}` + "\n", 0, false},

@@ -291,6 +291,8 @@ func TestParseOpenCodeStream_CostReported(t *testing.T) {
 		{"a cost of 0 for tokens: an unpriced model", step(`"cost":0,`), 0, false},
 		{"a cost of 0 for no tokens", `{"type":"step_finish","timestamp":2,"sessionID":"ses_c","part":{"reason":"stop","cost":0,` +
 			`"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}}` + "\n", 0, true},
+		{"a cost of 0 for reasoning tokens only", `{"type":"step_finish","timestamp":2,"sessionID":"ses_c","part":{"reason":"stop","cost":0,` +
+			`"tokens":{"input":0,"output":0,"reasoning":8,"cache":{"read":0,"write":0}}}}` + "\n", 0, false},
 		// Defensive: the pinned OpenCode always sends a cost.
 		{"no cost field", step(``), 0, false},
 		{"no step", `{"type":"text","timestamp":1,"sessionID":"ses_c","part":{"text":"hi"}}` + "\n", 0, false},
