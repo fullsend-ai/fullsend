@@ -350,6 +350,9 @@ for the agent again, add the label again.
   same name.
 - A run started by a comment, or by opening or editing an issue, removes no
   label.
+- If a harness trigger matches any added label, or any name that starts with
+  a prefix, each label it matches comes off. Name each label exactly in a
+  trigger, as `event.transition.label.name == "ready-to-code"` does.
 - The label comes off even when the run then stops without changes, for
   example when the code agent [skips the run](#if-the-code-agent-skips-the-run).
   Fix the cause, then add the label again.
