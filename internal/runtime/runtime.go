@@ -78,10 +78,29 @@ type ModelUsage struct {
 	CostReported bool `json:"-"`
 }
 
-// Add accumulates other into u. The sum's cost is reported when any record
-// added to it was: one that was not adds a cost of 0.
+// used is whether u counts any tokens or cost.
+func (u ModelUsage) used() bool {
+	tokens := u.InputTokens + u.OutputTokens + u.CacheCreationInputTokens +
+		u.CacheReadInputTokens + u.ReasoningTokens
+	return tokens > 0 || u.CostUSD > 0
+}
+
+// Add accumulates other into u. The sum's cost is reported when a record
+// added to it that used tokens or cost was: one that was not adds a cost of
+// 0. A record that used nothing, such as a pi sub-agent whose first request
+// failed, reported a real $0 for itself but says nothing about the tokens
+// of the others, so it counts only while no record added has used any.
 func (u *ModelUsage) Add(other ModelUsage) {
-	u.CostReported = u.CostReported || other.CostReported
+	switch {
+	case !other.used():
+		if !u.used() {
+			u.CostReported = u.CostReported || other.CostReported
+		}
+	case !u.used():
+		u.CostReported = other.CostReported
+	default:
+		u.CostReported = u.CostReported || other.CostReported
+	}
 	u.Requests += other.Requests
 	u.InputTokens += other.InputTokens
 	u.OutputTokens += other.OutputTokens
@@ -97,9 +116,11 @@ func (u *ModelUsage) Add(other ModelUsage) {
 // are required fields (pinned in images/sandbox/Containerfile). A model with
 // no price-list entry, such as a custom or inference-gateway model, gets 0.
 // So a cost of 0 for non-zero tokens is a missing price, not a real $0
-// (#10006). sawCost is whether any message or step carried a cost at all.
+// (#10006). sawCost is whether any message or step carried a cost at all. A
+// cost above 0 is reported even without it, so a cost that is not reported
+// is always 0.
 func priceListCostReported(sawCost bool, cost float64, tokens int) bool {
-	return sawCost && (cost > 0 || tokens == 0)
+	return cost > 0 || (sawCost && tokens == 0)
 }
 
 // DefaultAgentPrompt is the prompt handed to the agent CLI when RunParams

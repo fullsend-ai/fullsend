@@ -101,7 +101,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 	if parentSpec == "" {
 		parentSpec = piSubagentUnknownModel
 	}
-	addUsage(parentSpec, ModelUsage{
+	parentUsage := ModelUsage{
 		Requests:                 1,
 		InputTokens:              m.InputTokens,
 		OutputTokens:             m.OutputTokens,
@@ -109,12 +109,14 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		CacheReadInputTokens:     m.CacheReadInputTokens,
 		CostUSD:                  m.TotalCostUSD,
 		CostReported:             m.CostReported,
-	})
-	// The iteration's cost is reported when the parent's or any child's was.
-	// One that was not reported has a cost of 0, so an iteration that is not
-	// reported still has a total of 0, and each usage <model> span shows
-	// which model's cost is missing.
-	reported := m.CostReported
+	}
+	addUsage(parentSpec, parentUsage)
+	// The iteration's status merges the same way as an entry's: reported
+	// when the parent's or any child's cost was, leaving out a record that
+	// used nothing while another used tokens. One that was not reported has
+	// a cost of 0, so an iteration that is not reported still has a total of
+	// 0, and each usage <model> span shows which model's cost is missing.
+	iteration := parentUsage
 	for _, rec := range records {
 		key := strings.TrimSpace(rec.Model)
 		if key == "" {
@@ -135,7 +137,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		}
 		u.CostReported = priceListCostReported(rec.Usage.CostReported, u.CostUSD,
 			u.InputTokens+u.OutputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens)
-		reported = reported || u.CostReported
+		iteration.Add(u)
 		addUsage(key, u)
 		m.InputTokens += u.InputTokens
 		m.OutputTokens += u.OutputTokens
@@ -144,7 +146,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		m.TotalCostUSD += u.CostUSD
 	}
 	m.PerModelUsage = per
-	m.CostReported = reported
+	m.CostReported = iteration.CostReported
 	return len(records), skipped
 }
 

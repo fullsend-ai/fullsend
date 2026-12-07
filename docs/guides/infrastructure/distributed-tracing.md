@@ -642,6 +642,9 @@ Each per-model entry has its own status: a Claude entry's comes from the
 same result event as the iteration's, and a pi sub-agent's from its own
 process, so a `usage <model>` component can differ from its `agent` span.
 A pi iteration is `reported` when the parent's or any sub-agent's cost was.
+A record that used no tokens, such as a sub-agent whose first request
+failed, does not count while another record in the iteration or entry used
+tokens.
 A cost that was not reported is `0`, so a `not_reported` span or entry
 always has a cost of `0`.
 
