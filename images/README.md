@@ -185,16 +185,19 @@ source URL for checksums.  When bumping a version:
 3. The base image digest can be updated by running
    `podman manifest inspect <image>:<tag>` and extracting the index digest.
 
-For OpenCode, update the SDK manifest and lockfile alongside the binary pin.
-From the repository root, replace `<version>` with the new `OPENCODE_VERSION`:
+For OpenCode, change `OPENCODE_VERSION` in `images/sandbox/Containerfile`, then
+run the coupled updater from the repository root:
 
 ```bash
-npm install --prefix images/sandbox/opencode-sdk --package-lock-only \
-  --save-exact --ignore-scripts --no-audit --no-fund "@opencode-ai/plugin@<version>"
+bash scripts/renovate/update-opencode-checksums.sh
 ```
 
-Review the lockfile changes before rebuilding. The image build rejects an SDK
-manifest pin that differs from `OPENCODE_VERSION`.
+The updater refreshes the binary checksums, SDK manifest and lockfile, and
+`openCodeHookRuntimeVersion` together. Review the changes before rebuilding.
+The image build rejects mismatched SDK and binary pins; bootstrap also requires
+the binary version to match the adapter. See the
+[runtime upgrade guidance](../docs/contributing/runtime-implementation.md#pinned-runtime-binaries-in-the-sandbox-image)
+for the checks to run before merging an upgrade.
 
 OpenShell is partially automated: `OPENSHELL_VERSION` is tracked by a
 Renovate customManager, and `OPENSHELL_SHA` (the commit SHA used by
