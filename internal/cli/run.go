@@ -1213,6 +1213,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if entryFound {
 		agentSubagents = entry.Subagents
 	}
+	// Claude Code Bootstrap rejects a subagents block that names no persona,
+	// or a subagents.default with no persona to apply to (#10142). Both
+	// depend only on the agent definition and the staged skills, so check
+	// them here, before any provider or sandbox is created.
+	if runtimeBackend.Runtime.Name() == "claude" {
+		if err := agentruntime.CheckClaudeSubagents(h.Agent, agentSubagents, runSkillDirs, agentName); err != nil {
+			printer.StepFail("Invalid subagents configuration")
+			return err
+		}
+	}
 	agentDefModel := agentruntime.AgentDefinitionModel(h.Agent)
 	// parentNeedsOpenAIProvider decides which inference credential the
 	// *parent's own call* needs (runInferenceProvider, just below) and must
