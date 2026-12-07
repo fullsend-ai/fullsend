@@ -657,13 +657,15 @@ shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
 `FULLSEND_JIRA_CLIENT_SECRET` replace both, as described above. The legacy
 `JIRA_TOKEN` and `JIRA_USER_EMAIL` variables are not used by the poller.
 
-The `fullsend issues` commands (`get`, `create`, `post-comment`, `link`, `transition`),
+The `fullsend issues` commands (`get`, `create`, `post-comment`, `link`, `transition`,
+`add-label`, `remove-label`),
 `fullsend run` Jira status updates, and `fullsend reconcile-status` read the
 Jira connection only from these settings, with no flag or environment
 fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
-`fullsend issues create` and `fullsend issues transition` refuse any other Jira
-project unless it is listed
+`fullsend issues create`, `fullsend issues transition`,
+`fullsend issues add-label`, and `fullsend issues remove-label` refuse any other
+Jira project unless it is listed
 in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
@@ -1247,9 +1249,10 @@ of the `vault_*` fields:
 - **`allowed_targets`** — The connection's work-item creation policy:
   `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
   `projects` for Jira. If you omit it, the connection grants no extra
-  destinations. `fullsend issues create` enforces it for the selected
-  connection (`--connection`, or the connection named after `--tracker`)
-  before any request is sent. See
+  destinations. `fullsend issues create`, `fullsend issues add-label`, and
+  `fullsend issues remove-label` enforce it for the selected connection
+  (`--connection`, or the connection named after `--tracker`) before any
+  request is sent. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
   Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not

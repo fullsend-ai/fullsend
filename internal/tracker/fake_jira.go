@@ -63,6 +63,12 @@ type FakeJiraClient struct {
 	// non-nil, is returned by LinkIssues instead of recording the link.
 	Links     []FakeJiraLink
 	LinkError error
+
+	// LabelWrites counts label adds and removes that changed an issue.
+	// LabelError, when non-nil, is returned instead of making such a
+	// change.
+	LabelWrites int
+	LabelError  error
 }
 
 // FakeJiraLink is an issue link recorded by FakeJiraClient.LinkIssues.
@@ -286,14 +292,36 @@ func NewFakeJiraClientWithFake(baseURL string) (*JiraClient, *FakeJiraClient, er
 	return tc, fc, nil
 }
 
-// AddIssueLabel mirrors Jira's additive label operation.
+// AddIssueLabel mirrors Jira's additive label operation. An already present
+// label is left alone and not counted in LabelWrites.
 func (f *FakeJiraClient) AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
 	issue, err := f.GetIssue(ctx, issueIDOrKey)
 	if err != nil {
 		return err
 	}
 	if !slices.Contains(issue.Fields.Labels, label) {
+		if f.LabelError != nil {
+			return f.LabelError
+		}
+		f.LabelWrites++
 		issue.Fields.Labels = append(issue.Fields.Labels, label)
+	}
+	return nil
+}
+
+// RemoveIssueLabel mirrors Jira's label remove operation. An absent label
+// is left alone and not counted in LabelWrites.
+func (f *FakeJiraClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(issue.Fields.Labels, label) {
+		if f.LabelError != nil {
+			return f.LabelError
+		}
+		f.LabelWrites++
+		issue.Fields.Labels = slices.DeleteFunc(issue.Fields.Labels, func(l string) bool { return l == label })
 	}
 	return nil
 }
