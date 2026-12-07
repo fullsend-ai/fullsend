@@ -362,10 +362,10 @@ for the agent again, add the label again.
 > - **Who is affected:** repositories that start Jira agents by adding a
 >   label.
 > - **Before you upgrade fullsend:** if a harness registered with `source:`
->   or composed with `base:` pins a fullsend-ai/agents commit, re-pin the code
->   agent with `fullsend agent update code` to a version whose code skill
->   accepts a label-started Jira run without the `ready-to-code` label. If you
->   skip this, label-started Jira code runs stop without changes.
+>   or composed with `base:` pins a fullsend-ai/agents commit of the code
+>   agent, re-pin it with `fullsend agent update <name>` to a version whose
+>   code skill accepts a label-started Jira run without the `ready-to-code`
+>   label. If you skip this, label-started Jira code runs stop without changes.
 > - **Queries:** a poll query or JQL filter that selects issues by the label
 >   that starts a run no longer finds an issue once its run starts. To find
 >   issues an agent has worked on, use the
