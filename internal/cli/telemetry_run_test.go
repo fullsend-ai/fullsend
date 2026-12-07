@@ -941,7 +941,8 @@ func TestDropEmptyOptionalRunnerEnvForgeRun(t *testing.T) {
 
 // TestDropEmptyOptionalRunnerEnv_OAuth verifies that empty OAuth client
 // credentials are omitted, and an empty FULLSEND_JIRA_TOKEN is omitted on a
-// deployment that uses the client credentials (#9176).
+// deployment that carries the complete client-credential pair (#9176,
+// #9860 review).
 func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "")
 	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "")
@@ -949,10 +950,28 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	dropEmptyOptionalRunnerEnv(env, "jira", false)
 	assert.Equal(t, map[string]string{"FULLSEND_JIRA_TOKEN": ""}, env, "the token is not optional on a Jira-originated run without client credentials")
 
+	// Half of the pair cannot mint an access token, so it must not make the
+	// token optional.
 	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "client-id")
 	env = map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id", "FULLSEND_JIRA_TOKEN": ""}
 	dropEmptyOptionalRunnerEnv(env, "jira", false)
-	assert.Equal(t, map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id"}, env)
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id", "FULLSEND_JIRA_TOKEN": ""}, env,
+		"a bare client id leaves the token required")
+
+	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "client-secret")
+	env = map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id", "FULLSEND_JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "jira", false)
+	assert.Equal(t, map[string]string{"FULLSEND_JIRA_CLIENT_ID": "client-id"}, env,
+		"the complete pair makes the token optional")
+
+	// The script-facing token alias is dropped with its source variable.
+	env = map[string]string{"JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "github", false)
+	assert.NotContains(t, env, "JIRA_TOKEN", "an empty alias mapping is dropped on a non-filing forge run")
+
+	env = map[string]string{"JIRA_TOKEN": ""}
+	dropEmptyOptionalRunnerEnv(env, "github", true)
+	assert.Equal(t, map[string]string{"JIRA_TOKEN": ""}, env, "a Jira-filing opt-in keeps the alias entry")
 }
 
 // TestRunAgent_ForgeJiraTokenOptionality drives the runAgent wiring, not
@@ -1019,6 +1038,57 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		require.NoError(t, run(t, dir, "github"))
 		assert.FileExists(t, marker, "a complete OAuth client-credential set must satisfy the opt-in")
 	})
+
+	// The guard must judge the pre-script's environment, not the parent
+	// process: inheritedScriptDenyKeys strips the Jira credential names from
+	// the inherited env, so a process-environment token that the overlay never
+	// maps reaches no script and must not satisfy the opt-in (#9860 review).
+	t.Run("process-env token without a mapping fails before the pre-script", func(t *testing.T) {
+		t.Setenv("FULLSEND_JIRA_TOKEN", "process-token")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, "env:\n  runner:\n    FULLSEND_TRACKER: jira\n", "touch "+marker+"\n")
+		err := run(t, dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no Jira credential")
+		assert.NoFileExists(t, marker, "an unmapped process-env token must be refused before the pre-script")
+	})
+
+	// The mapped JIRA_TOKEN route (built-in harnesses and ADR 0155 Vault
+	// connections) is a complete credential even though the host variable is
+	// named differently.
+	t.Run("mapped JIRA_TOKEN reach the pre-script", func(t *testing.T) {
+		t.Setenv("FULLSEND_JIRA_TOKEN", "process-token")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, overlay+"    FULLSEND_TRACKER: jira\n", "touch "+marker+"\n")
+		require.NoError(t, run(t, dir, "github"))
+		assert.FileExists(t, marker, "a mapped JIRA_TOKEN satisfies the filing opt-in")
+	})
+}
+
+// TestRunAgent_PartialOAuthPairRefused pins the alternative-credential rule on
+// a Jira-originated run: half of the OAuth client-credential pair cannot mint
+// an access token, so it must not make the Jira token optional (#9860 review).
+func TestPartialOAuthPairKeepsJiraTokenRequired(t *testing.T) {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+	h := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"JIRA_TOKEN": "${FULLSEND_JIRA_TOKEN}",
+	}}}
+	lookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "jira", false) }
+
+	t.Setenv("FULLSEND_JIRA_CLIENT_ID", "client-id")
+	_, ok := lookup("FULLSEND_JIRA_TOKEN")
+	assert.False(t, ok, "a bare client id must not make the token optional")
+	err := h.ValidateRunnerEnvWith(lookup)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+
+	t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", "client-secret")
+	_, ok = lookup("FULLSEND_JIRA_TOKEN")
+	assert.True(t, ok, "the complete client-credential pair makes the token optional")
+	require.NoError(t, h.ValidateRunnerEnvWith(lookup))
 }
 
 // TestJiraFilingHelpers pins the helper branches the runAgent wiring relies
@@ -1036,9 +1106,12 @@ func TestJiraFilingHelpers(t *testing.T) {
 	assert.False(t, isJiraRunSource(""))
 }
 
-// TestJiraCredentialConfigured pins the opt-in credential check: a token or a
-// complete OAuth client-credential pair satisfies it, and a bare client id,
-// bare secret, or nothing does not (#9860 review).
+// TestJiraCredentialConfigured pins the opt-in credential check: a token under
+// either script name or a complete OAuth client-credential pair satisfies it,
+// and a bare client id, bare secret, or nothing does not. A credential that
+// exists only in the host process environment does not count, because
+// inheritedScriptDenyKeys keeps it out of the pre-script environment (#9860
+// review).
 func TestJiraCredentialConfigured(t *testing.T) {
 	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
 		t.Setenv(key, "")
@@ -1047,23 +1120,32 @@ func TestJiraCredentialConfigured(t *testing.T) {
 
 	assert.False(t, jiraCredentialConfigured(nil), "no credential configured")
 	assert.True(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "token"}))
+	assert.True(t, jiraCredentialConfigured(map[string]string{"JIRA_TOKEN": "token"}),
+		"the mapped jira-ro provider name is a script credential")
 	assert.True(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "  token  "}))
 	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "  \n"}),
 		"a whitespace-only token is not a credential")
 	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_CLIENT_ID": "id"}),
 		"a bare client id is not a complete OAuth credential")
+	assert.False(t, jiraCredentialConfigured(map[string]string{"JIRA_CLIENT_ID": "id"}),
+		"a bare mapped client id is not a complete OAuth credential")
 	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_CLIENT_SECRET": "secret"}),
 		"a bare client secret is not a complete OAuth credential")
 	assert.True(t, jiraCredentialConfigured(map[string]string{
 		"FULLSEND_JIRA_CLIENT_ID":     "id",
 		"FULLSEND_JIRA_CLIENT_SECRET": "secret",
 	}))
+	assert.True(t, jiraCredentialConfigured(map[string]string{
+		"JIRA_CLIENT_ID":     "id",
+		"JIRA_CLIENT_SECRET": "secret",
+	}), "the mapped OAuth pair is a script credential")
 
-	// A credential exported in the host process environment also counts, since
-	// the pre-script inherits it.
+	// A credential exported only in the host process environment does not
+	// count: inheritedScriptDenyKeys strips it from the pre-script, so only an
+	// env.runner mapping delivers it (#9860 review).
 	t.Setenv("FULLSEND_JIRA_TOKEN", "process-token")
-	assert.True(t, jiraCredentialConfigured(nil),
-		"a process-environment token is inherited by the pre-script")
+	assert.False(t, jiraCredentialConfigured(nil),
+		"a process-environment token never reaches the pre-script")
 }
 
 func TestAgentSpanStartAttrs(t *testing.T) {

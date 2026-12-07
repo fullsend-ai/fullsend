@@ -1081,7 +1081,8 @@ an overlay guarded on `event.source.system == "jira"`
 scripts receive them. A Jira-sourced run requires the token. On a GitHub- or
 GitLab-originated run the reference resolves empty and the entry is dropped,
 unless the overlay sets `FULLSEND_TRACKER: jira` to file results in Jira; that
-opt-in makes the token required again. See
+opt-in makes the token required again, and it must be mapped in `env.runner`
+so the scripts can read it. See
 [Retro proposals in Jira](jira-integration.md#retro-proposals-in-jira) for the
 retro case and its required variables.
 

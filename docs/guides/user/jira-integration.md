@@ -756,12 +756,16 @@ Host-side scripts receive them only when the harness declares them in
   the pre-script instead of starting a run that cannot post. A harness may
   also declare
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. These are
-  optional in the same way, and with client credentials set,
-  `FULLSEND_JIRA_TOKEN` is optional on every run. One harness can therefore
-  declare both credential types. A `FULLSEND_TRACKER: jira` opt-in must carry
-  a complete credential set — a non-empty token, or both client-credential
-  keys — so an OAuth-only overlay with neither configured fails before the
-  pre-script instead of starting and then exiting.
+  optional in the same way, and with the complete client-credential pair set,
+  `FULLSEND_JIRA_TOKEN` is optional on every run; one half of the pair cannot
+  mint an access token and does not make the token optional. One harness can
+  therefore declare both credential types. A `FULLSEND_TRACKER: jira` opt-in
+  must carry a complete credential set the scripts can read — a non-empty
+  token mapped as `JIRA_TOKEN` or `FULLSEND_JIRA_TOKEN`, or both
+  client-credential keys — so an OAuth-only overlay with neither configured,
+  or an overlay that relies on a credential present only in the `fullsend
+  run` process environment, fails before the pre-script instead of starting
+  and then exiting.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,
