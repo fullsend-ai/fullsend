@@ -735,13 +735,17 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 
 // processIssue hands back an issue's records together with its checkpoint
 // and adds nothing to the cycle itself, so Run takes or leaves an issue's
-// records as one unit.
-func TestProcessIssueReturnsRecordsAsOneUnit(t *testing.T) {
+// records as one unit. The records are the issue's own events, in the order
+// of its comments.
+func TestProcessIssue_ReturnsRecordsAsOneUnit(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	addTriageComment(mc, "PROJ-1", "501", now.Add(-2*time.Minute))
 	addTriageComment(mc, "PROJ-1", "502", now.Add(-time.Minute))
+	mc.comments["PROJ-1"][0].Body = "/fs-triage first"
+	mc.comments["PROJ-1"][1].Body = "/fs-triage second"
 	p := idleTestPoller(mc, t)
+	p.matcher = embeddingMatcher{} // each record carries its event
 
 	pc, err := p.processIssue(context.Background(), idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute)))
 	if err != nil {
@@ -751,7 +755,12 @@ func TestProcessIssueReturnsRecordsAsOneUnit(t *testing.T) {
 		t.Errorf("processIssue added %d records to the cycle, want 0", len(p.dispatches))
 	}
 	if pc.issueKey != "PROJ-1" || pc.t.IsZero() || len(pc.records) != 2 {
-		t.Errorf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both comments' records", pc.issueKey, pc.t, len(pc.records))
+		t.Fatalf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both comments' records", pc.issueKey, pc.t, len(pc.records))
+	}
+	for i, want := range []string{"/fs-triage first", "/fs-triage second"} {
+		if rec := pc.records[i]; rec.StatusNumber != "PROJ-1" || !strings.Contains(string(rec.EventPayload), want) {
+			t.Errorf("record %d = issue %q, payload %s; want PROJ-1's %q comment", i, rec.StatusNumber, rec.EventPayload, want)
+		}
 	}
 }
 
@@ -1451,7 +1460,7 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 
 // A lock property left by an earlier version is neither read, honoured nor
 // removed (ADR 0085, Decision item 1): the issue is processed, and the
-// write-access check writes its own property.
+// write-access check writes its own property, which is never read either.
 func TestRunIgnoresLegacyLock(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -1469,11 +1478,21 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 	}
 
 	const legacyLockKey = "fullsend.poll.acme.platform.lock"
+	writeCheckKey := writeCheckPropertyKey("acme", "platform")
 	legacyLock := json.RawMessage(`{"id":"other-poller-uuid","ts":"` + now.Format(time.RFC3339) + `","phase":"running"}`)
-	mc.properties["PROJ-123"] = map[string]json.RawMessage{legacyLockKey: legacyLock}
+	// An earlier cycle's write check is stored too: the mock only calls the
+	// hook for a property that exists, so without it a read would go unseen.
+	earlierCheck := now.Add(-time.Hour)
+	mc.properties["PROJ-123"] = map[string]json.RawMessage{
+		legacyLockKey: legacyLock,
+		writeCheckKey: json.RawMessage(`"` + earlierCheck.Format(time.RFC3339) + `"`),
+	}
 	mc.getPropertyHook = func(issueKey, propKey string) {
-		if propKey == legacyLockKey {
+		switch propKey {
+		case legacyLockKey:
 			t.Errorf("read the legacy lock of %s", issueKey)
+		case writeCheckKey:
+			t.Errorf("read the write-check property of %s", issueKey)
 		}
 	}
 
@@ -1495,11 +1514,11 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 		t.Errorf("legacy lock = %s, want it untouched", got)
 	}
 	var checked string
-	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckPropertyKey("acme", "platform")], &checked); err != nil {
+	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckKey], &checked); err != nil {
 		t.Fatalf("write-check property: %v", err)
 	}
-	if _, err := time.Parse(time.RFC3339, checked); err != nil {
-		t.Errorf("write-check property = %q, want an RFC 3339 time: %v", checked, err)
+	if got, err := time.Parse(time.RFC3339, checked); err != nil || !got.After(earlierCheck) {
+		t.Errorf("write-check property = %q (parse error %v), want this cycle's RFC 3339 time", checked, err)
 	}
 	if n := mc.propertySetCalls["PROJ-123"]; n != 2 {
 		t.Errorf("wrote %d properties, want 2: one write check and one lastCheck", n)
@@ -1568,6 +1587,19 @@ func TestRunWriteAccessCheck(t *testing.T) {
 		}
 		if want := "WARNING: processing PROJ-1: check write access to PROJ-1"; !strings.Contains(logs.String(), want) {
 			t.Errorf("log lacks %q:\n%s", want, logs)
+		}
+
+		// Cycle 2, with the denial lifted: the denied issue is picked again
+		// and its request goes out; the served issue has nothing new.
+		p2 := poller(mc)
+		if err := p2.Run(context.Background()); err != nil {
+			t.Fatalf("cycle 2: %v", err)
+		}
+		if len(p2.dispatches) != 1 || p2.dispatches[0].StatusNumber != "10001" {
+			t.Errorf("cycle 2 dispatched %+v, want PROJ-1's request only", p2.dispatches)
+		}
+		if storedLastCheckAt(t, mc, "PROJ-1").IsZero() {
+			t.Error("cycle 2 did not commit the retried issue's lastCheck")
 		}
 	})
 
