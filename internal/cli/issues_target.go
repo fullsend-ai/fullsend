@@ -1,0 +1,225 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
+)
+
+// IssueTargetDeniedExitCode is the process exit code used when an issue
+// destination is not allowed: either the selected connection's
+// allowed_targets does not list it, or the tracker itself refused the
+// create (HTTP 403). It differs from 1 (any other error),
+// StaleHeadExitCode, and TransitionAmbiguousExitCode so a script can tell
+// a denied destination apart from validation, credential, API, and
+// transport failures without parsing the message.
+const IssueTargetDeniedExitCode = 12
+
+// ErrIssueTargetDenied is the stable sentinel for a denied issue
+// destination. Every *IssueTargetDeniedError matches it with errors.Is,
+// whether the denial came from local policy or from the tracker; only the
+// message text differs.
+var ErrIssueTargetDenied = errors.New("issue target denied")
+
+// IssueTargetDeniedError reports a denied issue destination. It matches
+// ErrIssueTargetDenied, carries IssueTargetDeniedExitCode through the
+// ExitCode() hook in main.go, and, for a tracker refusal, keeps the
+// tracker's error in its chain.
+type IssueTargetDeniedError struct {
+	msg string
+	err error
+}
+
+func (e *IssueTargetDeniedError) Error() string { return e.msg }
+
+// Unwrap returns ErrIssueTargetDenied and, for a tracker refusal, the
+// tracker's error.
+func (e *IssueTargetDeniedError) Unwrap() []error {
+	if e.err == nil {
+		return []error{ErrIssueTargetDenied}
+	}
+	return []error{ErrIssueTargetDenied, e.err}
+}
+
+// ExitCode returns IssueTargetDeniedExitCode.
+func (e *IssueTargetDeniedError) ExitCode() int { return IssueTargetDeniedExitCode }
+
+// issueTargetDenied returns a local policy denial with the given message.
+func issueTargetDenied(format string, args ...any) error {
+	return &IssueTargetDeniedError{msg: fmt.Sprintf(format, args...)}
+}
+
+// trackerDisplayName returns the human name of a --tracker value.
+func trackerDisplayName(trackerName string) string {
+	switch trackerName {
+	case trackerGitHub:
+		return "GitHub"
+	case trackerGitLab:
+		return "GitLab"
+	case trackerJira:
+		return "Jira"
+	}
+	return trackerName
+}
+
+// issueCreateRefused wraps a tracker's refusal of a create (forge.ErrForbidden,
+// which the GitHub, GitLab, and Jira clients return for a non-rate-limit
+// HTTP 403) in an *IssueTargetDeniedError that keeps err in its chain.
+// Callers pass only errors satisfying forge.IsForbidden; not found and
+// every other failure stay ordinary errors.
+func issueCreateRefused(trackerName, project string, err error) error {
+	return &IssueTargetDeniedError{
+		msg: fmt.Sprintf("%s refused to create an issue in %q: %v", trackerDisplayName(trackerName), project, err),
+		err: err,
+	}
+}
+
+// selectIssueConnection returns the connection that issues create uses for
+// trackerName from the effective entity-source model ec: the connection
+// named name when set, otherwise the connection named after the tracker
+// (declared explicitly or translated from the legacy tracker.<provider>
+// block). The zero value means no connection is configured, which grants
+// no destination beyond the source repository. An unknown name, or a
+// connection whose kind does not match trackerName, is an ordinary error,
+// never a denial. Only connections.jira carries the FULLSEND_JIRA_*
+// credentials, so a Jira connection under another name is refused.
+func selectIssueConnection(ec *config.EntityConfig, trackerName, name string) (config.ResolvedConnection, error) {
+	if name == "" {
+		if ec != nil {
+			if conn, ok := ec.Connections[trackerName]; ok && conn.Kind == trackerName {
+				return conn, nil
+			}
+		}
+		return config.ResolvedConnection{}, nil
+	}
+	if ec == nil {
+		return config.ResolvedConnection{}, fmt.Errorf("--connection %q requires --fullsend-dir pointing at the directory containing the config.yaml that declares it", name)
+	}
+	conn, ok := ec.Connections[name]
+	if !ok {
+		return config.ResolvedConnection{}, fmt.Errorf("--connection %q: no connection with that name in the effective config", name)
+	}
+	if conn.Kind != trackerName {
+		return config.ResolvedConnection{}, fmt.Errorf("--connection %q has kind %q, which does not match --tracker %s", name, conn.Kind, trackerName)
+	}
+	if trackerName == trackerJira && name != config.ConnectionKindJira {
+		return config.ResolvedConnection{}, fmt.Errorf("--connection %q: only connections.jira uses the FULLSEND_JIRA_* credentials; rename the connection to jira", name)
+	}
+	return conn, nil
+}
+
+// allowedTargetsSetting names the config setting that holds conn's
+// allowed_targets, for error messages: the legacy tracker block for a
+// translated connection, otherwise the connections entry.
+func allowedTargetsSetting(trackerName string, conn config.ResolvedConnection) string {
+	if conn.Origin == config.EntryTranslated {
+		return "tracker." + trackerName + ".allowed_targets"
+	}
+	name := conn.Name
+	if name == "" {
+		name = trackerName
+	}
+	return "connections." + name + ".allowed_targets"
+}
+
+// validForgeProject reports whether project is a GitHub owner/repo or a
+// GitLab full project path (namespace segments then the project), with no
+// empty, "." or ".." segment.
+func validForgeProject(trackerName, project string) bool {
+	segments := strings.Split(project, "/")
+	if len(segments) < 2 || (trackerName == trackerGitHub && len(segments) != 2) {
+		return false
+	}
+	for _, s := range segments {
+		if s == "" || s == "." || s == ".." || strings.TrimSpace(s) != s {
+			return false
+		}
+	}
+	return true
+}
+
+// checkForgeIssueTarget refuses a GitHub or GitLab destination that conn's
+// allowed_targets does not admit. The source repository (see
+// issueSourceRepository) is always allowed. GitHub admits a listed repo or
+// any repo of a listed org; GitLab admits a listed project path or any
+// project in a listed group or its subgroups, matched on path-segment
+// boundaries. GitHub and GitLab paths are case-insensitive, so the
+// comparison is too. A malformed project is an ordinary error, never a
+// denial.
+func checkForgeIssueTarget(trackerName string, conn config.ResolvedConnection, project string) error {
+	if !validForgeProject(trackerName, project) {
+		if trackerName == trackerGitHub {
+			return fmt.Errorf("--project %q must be owner/repo for --tracker github", project)
+		}
+		return fmt.Errorf("--project %q must be a full project path (group/project) for --tracker gitlab", project)
+	}
+	if source := issueSourceRepository(trackerName, conn); source != "" && strings.EqualFold(project, source) {
+		return nil
+	}
+	targets := conn.AllowedTargets
+	for _, repo := range targets.Repos {
+		if strings.EqualFold(project, repo) {
+			return nil
+		}
+	}
+	lower := strings.ToLower(project)
+	switch trackerName {
+	case trackerGitHub:
+		owner := project[:strings.Index(project, "/")]
+		for _, org := range targets.Orgs {
+			if strings.EqualFold(owner, org) {
+				return nil
+			}
+		}
+		return issueTargetDenied("GitHub repository %q is not allowed: add it to %s.repos, or its owner to %s.orgs",
+			project, allowedTargetsSetting(trackerName, conn), allowedTargetsSetting(trackerName, conn))
+	case trackerGitLab:
+		for _, group := range targets.Groups {
+			if strings.HasPrefix(lower, strings.ToLower(group)+"/") {
+				return nil
+			}
+		}
+		return issueTargetDenied("GitLab project %q is not allowed: add it to %s.repos, or a group containing it to %s.groups",
+			project, allowedTargetsSetting(trackerName, conn), allowedTargetsSetting(trackerName, conn))
+	}
+	return fmt.Errorf("unsupported tracker %q", trackerName)
+}
+
+// issueSourceRepository returns the repository the command runs for, which
+// is implicitly allowed as an issue destination: GITHUB_REPOSITORY for
+// GitHub and CI_PROJECT_PATH for GitLab, both set by the CI runner. It
+// returns "" when unset, or when conn points at a different instance than
+// the runner's (GITHUB_SERVER_URL, default https://github.com, or
+// CI_SERVER_URL), because a repository of the same name on another host is
+// not the source repository.
+func issueSourceRepository(trackerName string, conn config.ResolvedConnection) string {
+	var repo, server string
+	switch trackerName {
+	case trackerGitHub:
+		repo, server = os.Getenv("GITHUB_REPOSITORY"), os.Getenv("GITHUB_SERVER_URL")
+		if strings.TrimSpace(server) == "" {
+			server = "https://github.com"
+		}
+	case trackerGitLab:
+		repo, server = os.Getenv("CI_PROJECT_PATH"), os.Getenv("CI_SERVER_URL")
+	default:
+		return ""
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return ""
+	}
+	if conn.BaseURL != "" && normalizeInstanceURL(conn.BaseURL) != normalizeInstanceURL(server) {
+		return ""
+	}
+	return repo
+}
+
+// normalizeInstanceURL lowercases an instance URL and drops trailing
+// slashes, so equivalent spellings compare equal.
+func normalizeInstanceURL(u string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+}

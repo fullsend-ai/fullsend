@@ -2787,9 +2787,9 @@ func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head
 // wrapForbidden marks a 403 APIError that is not a rate-limit response as
 // forge.ErrForbidden while keeping the underlying APIError in the chain. Other
 // errors are returned unchanged. CreateBranch, CreateBranchFromSHA,
-// CreateChangeProposal and the Git Data steps of commitFilesTo (blob, tree,
-// commit and ref update) use it so a throttled 403 is not reported as a
-// missing permission.
+// CreateChangeProposal, CreateIssue and the Git Data steps of commitFilesTo
+// (blob, tree, commit and ref update) use it so a throttled 403 is not
+// reported as a missing permission.
 func wrapForbidden(err error) error {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && !IsRateLimitError(err) {
@@ -3721,14 +3721,14 @@ func (c *LiveClient) CreateIssue(ctx context.Context, owner, repo, title, body s
 	if err != nil {
 		var apiErr *APIError
 		if len(labels) == 0 || !errors.As(err, &apiErr) || !isValidationErrorForField(apiErr, "labels") {
-			return nil, fmt.Errorf("create issue: %w", err)
+			return nil, fmt.Errorf("create issue: %w", wrapForbidden(err))
 		}
 		if err := checkMutationGuard(ctx, fmt.Sprintf("create issue without labels on %s/%s", owner, repo)); err != nil {
 			return nil, err
 		}
 		resp, err = c.post(ctx, path, map[string]any{"title": title, "body": body})
 		if err != nil {
-			return nil, fmt.Errorf("create issue without labels after label rejection: %w", err)
+			return nil, fmt.Errorf("create issue without labels after label rejection: %w", wrapForbidden(err))
 		}
 	}
 	var result struct {

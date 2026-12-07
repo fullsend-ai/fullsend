@@ -176,9 +176,10 @@ the token with `--token` or the relevant
 [Jira connection settings](#jira-connection-settings), set
 `FULLSEND_JIRA_TOKEN` (or the OAuth client credentials), and pass
 `--fullsend-dir`. `--project` defaults to
-`tracker.jira.project`. Another project must be listed in
-`tracker.jira.allowed_targets.projects`. Jira also requires an issue type;
+`tracker.jira.project`. Jira also requires an issue type;
 use the issue type's name or ID with `--type`.
+Every destination must be allowed by the selected connection's
+[`allowed_targets`](#allowed-destinations).
 
 Creates a new issue and prints its number, URL, and (for Jira) key as
 JSON:
@@ -230,18 +231,104 @@ sub-issues, GitLab `issue_type`), but they are not wired up yet.
 Passing either flag with `--tracker github` or `--tracker gitlab` is
 an error rather than being silently ignored.
 
+### Allowed destinations
+
+`issues create` checks the destination against the selected connection's
+`allowed_targets` before it builds a tracker client or sends any request.
+A denied create makes no call to the tracker. The settings are read from
+the `config.yaml` under `--fullsend-dir` and the `config.base.yaml` it
+layers over. A connection declared under
+[`connections`](../../reference/config-reference.md#connections), a legacy
+[`tracker.<provider>`](../../reference/config-reference.md#tracker) block,
+and a value inherited from the base layer all behave the same.
+
+- **Connection selection.** `--connection <name>` selects a named
+  connection. Its kind must match `--tracker`. Without the flag, the
+  connection named after the tracker is used (`connections.github`,
+  `connections.gitlab`, or `connections.jira`, or the matching legacy
+  `tracker` block). An unknown name or a kind mismatch is an ordinary
+  error. Only `connections.jira` carries the Jira credentials, so Jira
+  accepts no other connection name.
+- **GitHub.** A repository listed in `allowed_targets.repos` or owned by
+  an organization in `allowed_targets.orgs` is allowed.
+- **GitLab.** A project listed in `allowed_targets.repos` is allowed, and
+  so is any project in a group in `allowed_targets.groups` or one of its
+  subgroups. Groups match whole path segments, so `grp` admits
+  `grp/sub/project` but not `grp-other/project`.
+- **Jira.** A project key listed in `allowed_targets.projects` is
+  allowed, in any letter case.
+- **Source repository.** For GitHub and GitLab, the repository the command
+  runs for is always allowed without an entry. It is read from
+  `GITHUB_REPOSITORY` (GitHub) or `CI_PROJECT_PATH` (GitLab). When the
+  selected connection's `base_url` names a different instance from the
+  runner's (`GITHUB_SERVER_URL`, or `CI_SERVER_URL`), no source repository
+  applies.
+- **No connection.** Without `--fullsend-dir` or a connection for the
+  tracker, GitHub and GitLab allow only the source repository.
+
+GitHub and GitLab paths are compared without regard to letter case. The
+selected connection's `base_url` also selects the GitHub or GitLab
+instance the client talks to. Without it, the `GITHUB_API_URL` or
+GitLab URL environment fallbacks apply.
+
+```yaml
+connections:
+  github:
+    kind: github
+    allowed_targets:
+      orgs: [acme]
+      repos: [fullsend-ai/fullsend]
+  upstream:
+    kind: github
+    base_url: https://github.example.com
+    allowed_targets:
+      orgs: [corp]
+```
+
+```bash
+fullsend issues create \
+  --fullsend-dir .fullsend \
+  --tracker github \
+  --connection upstream \
+  --project corp/app \
+  --title "Follow-up"
+```
+
+#### Denied destinations
+
+A denied destination fails with exit code `12`, whether `allowed_targets`
+refused it before any request or the tracker refused the create with
+HTTP 403 (for example, because the token has no access). The message
+explains which of the two happened. Every other failure exits with
+code `1`. This includes a malformed `--project`, missing credentials, a
+repository the tracker reports as not found, and API and network errors.
+Scripts can branch on the exit code instead of parsing the message:
+
+```bash
+if fullsend issues create --fullsend-dir .fullsend --tracker github \
+    --project acme/widgets --title "Follow-up" > issue.json; then
+  echo "created"
+elif [ $? -eq 12 ]; then
+  echo "destination not allowed"
+fi
+```
+
+`fullsend issues transition` uses the same Jira project check, so a Jira
+project outside `allowed_targets.projects` also exits with code `12` there.
+
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`; any other key must be in `tracker.jira.allowed_targets.projects`) |
+| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub), the full project path (GitLab), or project key (Jira, default: `tracker.jira.project`). Must be an [allowed destination](#allowed-destinations) |
+| `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
 | `--title` | Yes | Issue title |
 | `--body` | No | Issue description as Markdown, or `-` to read from stdin (default: empty) |
 | `--type` | Jira only (required) | Jira issue type: an all-digit value is an issue type ID (e.g. `10003`), anything else an issue type name (e.g. `Sub-task`) |
 | `--parent` | Jira only | Parent issue key (e.g. `PROJ-42`) for sub-task creation |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
-| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+| `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
 
 ## `fullsend issues post-comment`
 
@@ -489,6 +576,8 @@ is posted. To recover:
 | `FULLSEND_JIRA_TOKEN` | Jira | Scoped Jira API token (required unless the OAuth client credentials are set) |
 | `FULLSEND_JIRA_EMAIL` | Jira | Bot user account email. When it is set, the token is sent with Basic auth. When it is unset, the token is a service-account token sent as a Bearer token |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Jira | A service account's OAuth 2.0 client credentials, used instead of `FULLSEND_JIRA_TOKEN` |
+| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create` always allows, and its instance (default `https://github.com`) |
+| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create` always allows, and its instance |
 
 Jira site and project settings are never read from the environment; see
 [Jira connection settings](#jira-connection-settings).

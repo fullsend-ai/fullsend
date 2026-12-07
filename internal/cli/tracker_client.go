@@ -28,11 +28,13 @@ var jiraScopedTestOptions []jira.Option
 // newForgeTrackerClient creates a tracker.Client for GitHub or GitLab by
 // wrapping the corresponding forge.Client via tracker.NewForgeClient. The
 // token parameter overrides environment-variable resolution when
-// non-empty (for the --token CLI flag).
-func newForgeTrackerClient(trackerName, token string) (tracker.Client, error) {
+// non-empty (for the --token CLI flag). baseURL, when non-empty, is the
+// instance URL of the selected connection (connections.<name>.base_url);
+// empty keeps the GITHUB_API_URL / GitLab URL environment fallbacks.
+func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, error) {
 	switch trackerName {
 	case trackerGitHub:
-		fc, err := newAuthenticatedGitHubClient(token, "")
+		fc, err := newAuthenticatedGitHubClient(token, baseURL)
 		if err != nil {
 			return nil, err
 		}
@@ -43,7 +45,7 @@ func newForgeTrackerClient(trackerName, token string) (tracker.Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		fc, err := newForgeClient("gitlab", glToken, "")
+		fc, err := newForgeClient("gitlab", glToken, baseURL)
 		if err != nil {
 			return nil, err
 		}
@@ -64,7 +66,7 @@ func newForgeTrackerClient(trackerName, token string) (tracker.Client, error) {
 // for Jira so the credential never travels on the command line.
 func newConfiguredTrackerClient(trackerName, token, fullsendDir string, testConfigReader config.PerRepoConfigReader) (tracker.Client, error) {
 	if trackerName != trackerJira {
-		return newForgeTrackerClient(trackerName, token)
+		return newForgeTrackerClient(trackerName, token, "")
 	}
 	if token != "" {
 		return nil, fmt.Errorf("--token is not supported with --tracker jira: set the %s environment variable instead", jira.TokenEnvVar)
@@ -248,8 +250,8 @@ func checkJiraIssueTarget(project, fullsendDir string, testConfigReader config.P
 }
 
 // checkJiraTargetProject refuses a Jira project that is not listed in conn's
-// allowed_targets.projects. Jira project keys are case-insensitive, so the
-// comparison is too.
+// allowed_targets.projects with an *IssueTargetDeniedError. Jira project keys
+// are case-insensitive, so the comparison is too.
 func checkJiraTargetProject(conn config.ResolvedConnection, project string) error {
 	for _, allowed := range conn.AllowedTargets.Projects {
 		if strings.EqualFold(project, allowed) {
@@ -260,7 +262,7 @@ func checkJiraTargetProject(conn config.ResolvedConnection, project string) erro
 	if conn.Origin == config.EntryTranslated {
 		setting = "tracker.jira.allowed_targets.projects"
 	}
-	return fmt.Errorf("Jira project %q is not allowed: add the project to %s", project, setting)
+	return issueTargetDenied("Jira project %q is not allowed: add the project to %s", project, setting)
 }
 
 // resolveGitLabTrackerToken returns a GitLab token from the explicit

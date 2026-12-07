@@ -1248,7 +1248,10 @@ of the `vault_*` fields:
 - **`allowed_targets`** — The connection's work-item creation policy:
   `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
   `projects` for Jira. If you omit it, the connection grants no extra
-  destinations.
+  destinations. `fullsend issues create` enforces it for the selected
+  connection (`--connection`, or the connection named after `--tracker`)
+  before any request is sent. See
+  [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
   Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not
   contain whitespace or control characters. Jira-sourced runs add it to

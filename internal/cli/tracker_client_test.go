@@ -19,7 +19,7 @@ import (
 )
 
 func TestNewForgeTrackerClient_UnsupportedTracker(t *testing.T) {
-	_, err := newForgeTrackerClient("servicenow", "")
+	_, err := newForgeTrackerClient("servicenow", "", "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported tracker")
 	assert.Contains(t, err.Error(), "servicenow")
@@ -30,7 +30,7 @@ func TestNewForgeTrackerClient_GitHub_NoToken(t *testing.T) {
 	// which may or may not be available. We just verify it doesn't panic.
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
-	_, err := newForgeTrackerClient(trackerGitHub, "")
+	_, err := newForgeTrackerClient(trackerGitHub, "", "")
 	// Error is acceptable (no token available in CI) — we're testing
 	// that the code path runs without panicking.
 	if err != nil {
@@ -39,26 +39,26 @@ func TestNewForgeTrackerClient_GitHub_NoToken(t *testing.T) {
 }
 
 func TestNewForgeTrackerClient_GitHub_ExplicitToken(t *testing.T) {
-	tc, err := newForgeTrackerClient(trackerGitHub, "ghp_test123")
+	tc, err := newForgeTrackerClient(trackerGitHub, "ghp_test123", "")
 	assert.NoError(t, err)
 	assert.NotNil(t, tc)
 }
 
 func TestNewForgeTrackerClient_GitLab_NoToken(t *testing.T) {
 	t.Setenv("GITLAB_TOKEN", "")
-	_, err := newForgeTrackerClient(trackerGitLab, "")
+	_, err := newForgeTrackerClient(trackerGitLab, "", "")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "GitLab token")
 }
 
 func TestNewForgeTrackerClient_GitLab_ExplicitToken(t *testing.T) {
-	tc, err := newForgeTrackerClient(trackerGitLab, "glpat-test123")
+	tc, err := newForgeTrackerClient(trackerGitLab, "glpat-test123", "")
 	assert.NoError(t, err)
 	assert.NotNil(t, tc)
 }
 
 func TestNewForgeTrackerClient_JiraNotForge(t *testing.T) {
-	_, err := newForgeTrackerClient(trackerJira, "token")
+	_, err := newForgeTrackerClient(trackerJira, "token", "")
 	assert.Error(t, err)
 }
 
