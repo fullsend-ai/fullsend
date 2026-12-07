@@ -138,11 +138,11 @@ The code agent:
 3. **Tests iteratively.** Runs the test suite, incorporates triage-provided tests if present, writes new tests if needed. Iterates until tests pass.
 4. **Opens a PR.** Links the issue, describes the changes.
 5. **Handles CI failures.** Fetches failing check logs, fixes issues, pushes again. Repeats until all required checks pass (up to a fixed retry cap).
-6. **Hands off to review.** The PR creation or push triggers review dispatch automatically via `pull_request_target`.
+6. **Hands off to review.** The PR creation or push triggers review dispatch automatically via `pull_request`.
 
 ### Stage 3: Review
 
-**Triggered by:** `pull_request_target` events (PR opened, push to PR branch, or marked ready for review), `/fs-review` on a PR comment, or applying `ready-for-review` to a PR (per-repo installs enforce PR context for the latter two).
+**Triggered by:** `pull_request` events on same-repo PRs (PR opened, push to PR branch, marked ready for review, or labeled `ready-for-review`), or `/fs-review` on a PR comment. On GitHub, PRs from forks get the same automatic review through the managed `fullsend-fork-pr.yaml` workflow, which hands the event to the shim from the default branch (see [Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)); the author of an outside contributor's fork PR is not authorized, and the `ready-for-review` label does not start a fork PR review, so someone with triage access or higher comments `/fs-review`.
 
 The review swarm:
 
@@ -191,7 +191,7 @@ actor has Developer access.
 
 ### Stopping automation
 
-- Remove the triggering label (`ready-to-code`) to prevent the next stage from starting. Note: review is triggered automatically by PR events (`pull_request_target`), so closing the PR is the way to stop review dispatch.
+- Remove the triggering label (`ready-to-code`) to prevent the next stage from starting. Note: review is triggered automatically by PR events (`pull_request`), so closing the PR is the way to stop review dispatch.
 - Close the issue. Agents don't act on closed issues (except `/fs-triage` which explicitly reopens).
 
 ### Restarting a stage

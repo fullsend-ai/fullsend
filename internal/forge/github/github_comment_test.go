@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -306,7 +307,7 @@ func TestListIssueComments_SinglePage(t *testing.T) {
 		assert.Equal(t, "1", r.URL.Query().Get("page"))
 
 		json.NewEncoder(w).Encode([]map[string]any{
-			{"id": 1, "body": "first", "user": map[string]any{"login": "alice"}, "created_at": "2026-01-01T00:00:00Z"},
+			{"id": 1, "body": "first", "user": map[string]any{"login": "alice"}, "created_at": "2026-01-01T00:00:00Z", "performed_via_github_app": map[string]any{"client_id": "app-client"}},
 			{"id": 2, "body": "second", "user": map[string]any{"login": "bob"}, "created_at": "2026-01-02T00:00:00Z"},
 		})
 	}))
@@ -319,9 +320,11 @@ func TestListIssueComments_SinglePage(t *testing.T) {
 	assert.Equal(t, 1, comments[0].ID)
 	assert.Equal(t, "first", comments[0].Body)
 	assert.Equal(t, "alice", comments[0].Author)
+	assert.Equal(t, "app-client", comments[0].AppClientID)
 	assert.Equal(t, 2, comments[1].ID)
 	assert.Equal(t, "second", comments[1].Body)
 	assert.Equal(t, "bob", comments[1].Author)
+	assert.Empty(t, comments[1].AppClientID)
 }
 
 func TestListIssueComments_Pagination(t *testing.T) {
@@ -363,6 +366,32 @@ func TestListIssueComments_Pagination(t *testing.T) {
 	assert.Equal(t, 2, page, "should have fetched exactly 2 pages")
 	assert.Equal(t, 101, comments[100].ID)
 	assert.Equal(t, "last", comments[100].Body)
+}
+
+func TestListIssueComments_PaginationLimitFailsOpen(t *testing.T) {
+	page := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page++
+		assert.LessOrEqual(t, page, 100)
+		comments := make([]map[string]any, 100)
+		for i := range comments {
+			comments[i] = map[string]any{
+				"id":         i + 1,
+				"body":       "comment",
+				"user":       map[string]any{"login": "bot"},
+				"created_at": "2026-01-01T00:00:00Z",
+			}
+		}
+		json.NewEncoder(w).Encode(comments)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	comments, err := client.ListIssueComments(context.Background(), "owner", "repo", 5)
+	assert.Error(t, err)
+	assert.Nil(t, comments)
+	assert.ErrorIs(t, err, forge.ErrPaginationLimit)
+	assert.Equal(t, 100, page)
 }
 
 func TestListIssueComments_APIError(t *testing.T) {
@@ -426,6 +455,146 @@ func TestMinimizeComment_GraphQLError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "minimize comment IC_kwDOTest")
 	assert.Contains(t, err.Error(), "Could not resolve to a node")
+}
+
+// minimizedStatesPage builds one GraphQL page of comment minimized states
+// under repository.issueOrPullRequest.comments.
+func minimizedStatesPage(nodes []map[string]any, hasNext bool, endCursor string) map[string]any {
+	return map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"issueOrPullRequest": map[string]any{
+					"comments": map[string]any{
+						"nodes":    nodes,
+						"pageInfo": map[string]any{"hasNextPage": hasNext, "endCursor": endCursor},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestListCommentMinimizedStates_Paginates(t *testing.T) {
+	var cursors []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "POST", r.Method)
+		assert.Equal(t, "/graphql", r.URL.Path)
+
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		query := body["query"].(string)
+		assert.Contains(t, query, "issueOrPullRequest(number: $number)")
+		assert.Contains(t, query, "comments(first: 100, after: $cursor)")
+		assert.NotContains(t, query, "node(id:", "the emulator's node() does not resolve comments")
+		vars := body["variables"].(map[string]any)
+		assert.Equal(t, "o", vars["owner"])
+		assert.Equal(t, "r", vars["name"])
+		assert.EqualValues(t, 7, vars["number"])
+		cursors = append(cursors, vars["cursor"])
+
+		if vars["cursor"] == nil {
+			_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{
+				{"id": "IC_1", "isMinimized": true},
+				{"id": "IC_2", "isMinimized": false},
+			}, true, "c2"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{
+			{"id": "IC_3", "isMinimized": true},
+		}, false, "c3"))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	got, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"IC_1": true, "IC_2": false, "IC_3": true}, got)
+	assert.Equal(t, []any{nil, "c2"}, cursors, "the second page starts after the first page's end cursor")
+}
+
+func TestListCommentMinimizedStates_NoComments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{}, false, ""))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	got, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestListCommentMinimizedStates_MissingCursor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{}, true, ""))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing pagination cursor")
+}
+
+func TestListCommentMinimizedStates_NotFound(t *testing.T) {
+	for name, data := range map[string]map[string]any{
+		"missing issue or pull request": {"repository": map[string]any{"issueOrPullRequest": nil}},
+		"missing repository":            {"repository": nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+			}))
+			defer srv.Close()
+
+			client := newTestClient(t, srv)
+			_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+			assert.ErrorIs(t, err, forge.ErrNotFound)
+		})
+	}
+}
+
+func TestListCommentMinimizedStates_GraphQLError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errors": []map[string]any{{"message": "Something went wrong"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read minimized comment states on #7")
+	assert.Contains(t, err.Error(), "Something went wrong")
+}
+
+func TestListCommentMinimizedStates_HTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read minimized comment states on #7")
+}
+
+func TestListCommentMinimizedStates_PaginationLimit(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		_ = json.NewEncoder(w).Encode(minimizedStatesPage([]map[string]any{
+			{"id": fmt.Sprintf("IC_%d", requests), "isMinimized": false},
+		}, true, fmt.Sprintf("c%d", requests)))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListCommentMinimizedStates(context.Background(), "o", "r", 7)
+	assert.ErrorIs(t, err, forge.ErrPaginationLimit)
+	assert.Equal(t, 100, requests)
 }
 
 func TestMinimizeComment_InvalidReason(t *testing.T) {
@@ -657,6 +826,7 @@ func TestListPullRequestReviews(t *testing.T) {
 				"state":        "APPROVED",
 				"body":         "LGTM",
 				"submitted_at": "2026-01-01T00:00:00Z",
+				"commit_id":    "deadbeef",
 			},
 		})
 	}))
@@ -671,6 +841,34 @@ func TestListPullRequestReviews(t *testing.T) {
 	assert.Equal(t, "reviewer", reviews[0].User)
 	assert.Equal(t, "APPROVED", reviews[0].State)
 	assert.Equal(t, "LGTM", reviews[0].Body)
+	assert.Equal(t, "deadbeef", reviews[0].CommitID)
+}
+
+func TestListPullRequestReviews_PaginationLimitFailsOpen(t *testing.T) {
+	page := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page++
+		assert.LessOrEqual(t, page, 100)
+		reviews := make([]map[string]any, 100)
+		for i := range reviews {
+			reviews[i] = map[string]any{
+				"id":           i + 1,
+				"user":         map[string]any{"login": "bot"},
+				"state":        "APPROVED",
+				"submitted_at": "2026-01-01T00:00:00Z",
+				"commit_id":    "head",
+			}
+		}
+		json.NewEncoder(w).Encode(reviews)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	reviews, err := client.ListPullRequestReviews(context.Background(), "owner", "repo", 3)
+	assert.Error(t, err)
+	assert.Nil(t, reviews)
+	assert.ErrorIs(t, err, forge.ErrPaginationLimit)
+	assert.Equal(t, 100, page)
 }
 
 func TestAddIssueReaction(t *testing.T) {

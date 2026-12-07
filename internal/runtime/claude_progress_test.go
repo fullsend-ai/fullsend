@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2066,6 +2068,77 @@ func TestNewClaudeResultEventReasoningTokens(t *testing.T) {
 	}
 }
 
+// TestProgressParserMultiResultSumsTurns: num_turns covers one segment, so a
+// session that background tasks resumed five times records the sum, while the
+// cost and modelUsage, running totals, keep the last value. The turns, cost
+// and output tokens are those of a live review run (Claude Code 2.1.306).
+func TestProgressParserMultiResultSumsTurns(t *testing.T) {
+	turns := []int{18, 2, 1, 1, 1, 4}
+	var lines []string
+	for _, n := range turns {
+		lines = append(lines, fmt.Sprintf(
+			`{"type":"result","subtype":"success","num_turns":%d,"total_cost_usd":0.9311,"modelUsage":{"claude-sonnet-5-5":{"outputTokens":22504,"costUSD":0.9311}}}`, n))
+	}
+	stream := strings.Join(lines, "\n")
+
+	var soFar []int
+	if err := parseClaudeStream(strings.NewReader(stream), func(evt AgentEvent) {
+		if e, ok := evt.(ResultEvent); ok {
+			soFar = append(soFar, e.NumTurns)
+		}
+	}); err != nil {
+		t.Fatalf("parseClaudeStream returned error: %v", err)
+	}
+	if want := []int{18, 20, 21, 22, 23, 27}; !slices.Equal(soFar, want) {
+		t.Errorf("ResultEvent turns = %v, want %v (turns so far)", soFar, want)
+	}
+
+	var buf bytes.Buffer
+	metrics := &RunMetrics{}
+	if err := progressParser(strings.NewReader(stream), ui.New(&buf), metrics); err != nil {
+		t.Fatalf("progressParser returned error: %v", err)
+	}
+	if metrics.NumTurns != 27 {
+		t.Errorf("num_turns = %d, want 27", metrics.NumTurns)
+	}
+	if metrics.TotalCostUSD != 0.9311 || metrics.OutputTokens != 22504 {
+		t.Errorf("cost=%v out=%d, want 0.9311 and 22504 (running totals, not summed)",
+			metrics.TotalCostUSD, metrics.OutputTokens)
+	}
+}
+
+// TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage: a result with
+// no modelUsage falls back to usage, which Claude Code 2.1.306 reports per
+// segment and 2.1.334 as a running total. Either way the last result's usage
+// is kept and never summed, so neither version is double-counted. The turns
+// and output tokens are those of a live 2.1.306 run with three segments.
+func TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"result","subtype":"success","num_turns":19,"total_cost_usd":0.61,"usage":{"input_tokens":40,"output_tokens":16717}}`,
+		`{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.62,"usage":{"input_tokens":3,"output_tokens":62}}`,
+		`{"type":"result","subtype":"success","num_turns":5,"total_cost_usd":0.70,"usage":{"input_tokens":9,"output_tokens":4661}}`,
+	}, "\n")
+
+	var buf bytes.Buffer
+	metrics := &RunMetrics{}
+	if err := progressParser(strings.NewReader(stream), ui.New(&buf), metrics); err != nil {
+		t.Fatalf("progressParser returned error: %v", err)
+	}
+	if metrics.NumTurns != 25 {
+		t.Errorf("num_turns = %d, want 25 (19+1+5, per segment)", metrics.NumTurns)
+	}
+	if metrics.InputTokens != 9 || metrics.OutputTokens != 4661 {
+		t.Errorf("in=%d out=%d, want 9 and 4661 (the last result's usage, not summed)",
+			metrics.InputTokens, metrics.OutputTokens)
+	}
+	if metrics.TotalCostUSD != 0.70 {
+		t.Errorf("cost = %v, want 0.70 (a running total)", metrics.TotalCostUSD)
+	}
+	if metrics.PerModelUsage != nil {
+		t.Errorf("PerModelUsage = %v, want nil without modelUsage", metrics.PerModelUsage)
+	}
+}
+
 // TestProgressParserMultiResultModelUsageNotDoubleCounted: modelUsage is a
 // session running total, so a steered or retried session with two results
 // records the last one, not their sum.
@@ -2086,6 +2159,9 @@ func TestProgressParserMultiResultModelUsageNotDoubleCounted(t *testing.T) {
 	}
 	if metrics.TotalCostUSD != 0.3 {
 		t.Errorf("expected cost 0.3, got %v", metrics.TotalCostUSD)
+	}
+	if metrics.NumTurns != 6 {
+		t.Errorf("expected num_turns 6 (2+4, per segment), got %d", metrics.NumTurns)
 	}
 	want := map[string]ModelUsage{
 		"claude-opus-4-6": {InputTokens: 150, OutputTokens: 250, CacheReadInputTokens: 350, CacheCreationInputTokens: 450, CostUSD: 0.3},
