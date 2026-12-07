@@ -630,12 +630,9 @@ Net: after #6358 and #6357, both PreToolUse and PostToolUse halves of the contra
 | Codex | `ARG CODEX_VERSION` (npm, Renovate-tracked; `TestSandboxImagePinsAreRenovateTracked`). The OpenShell base image already installs `@openai/codex` under the same npm prefix (`/usr`, binary `/usr/bin/codex`) — 0.117.0 on the base pinned today — so the pinned install replaces it in place. `/usr/local/bin/codex` is then symlinked at the npm install and the build fails unless `codex --version` reports `codex-cli <pin>`: nothing shadows the pin there today, and the symlink plus assertion make sure nothing can start to, the way the base image's Claude Code did in #6612. `TestSandboxImageCodexPinWins` guards the step | the codex stream parser fixtures (#6920); the JSONL event and hook wire shapes the codex runtime depends on |
 | OpenCode | `ARG OPENCODE_VERSION` + per-architecture SHA256 (Renovate-tracked). The checksum updater also updates the exact `@opencode-ai/plugin` package and lockfile pins and `openCodeHookRuntimeVersion`; independent SDK updates are disabled | the native hook probe in both image architectures; stream parser fixtures; tool aliases and plugin hook contracts in the [OpenCode runtime guide](../runtimes/opencode.md) |
 
-OpenCode upgrade PRs created before the coupled updater, including
-[#9557](https://github.com/fullsend-ai/fullsend/pull/9557), must be regenerated
-after the native adapter PR
-[#8852](https://github.com/fullsend-ai/fullsend/pull/8852) lands. Use
-`scripts/renovate/update-opencode-checksums.sh` to update the binary checksums,
-SDK package and lockfile, and adapter version together. A Containerfile-only
+For OpenCode upgrades, use `scripts/renovate/update-opencode-checksums.sh` to
+update the binary checksums, SDK package and lockfile, and adapter version
+together. A Containerfile-only
 bump fails the SDK/binary version check during the image build. Keep the exact
 bootstrap compatibility check, and run the native hook probe on both image
 architectures before merging the upgrade.
