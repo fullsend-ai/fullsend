@@ -287,7 +287,7 @@ maintainers are the stewards of the project as a whole.
 
 ## Approving pull requests
 
-The Write and Maintainer roles both carry approval rights. Two rules
+The Write and Maintainer roles both carry approval rights. Three rules
 apply to them.
 
 ### Changes you drove
@@ -331,6 +331,16 @@ Workflow files under `.github/` and the agent configuration under
 `.fullsend/` are not on the list, so a writer's approval allows a merge
 on them. They change often, and reserving them would make routine work
 wait for a maintainer.
+
+### Dismissing a blocking review
+
+A reviewer blocks a pull request by submitting a "Request changes"
+review, and clears the block by approving. If that reviewer is
+unavailable, only a maintainer dismisses the review, with the reason in
+the dismissal comment. A writer does not dismiss another person's
+blocking review. This is a project norm.
+[Review etiquette](CONTRIBUTING.md#review-etiquette) describes how
+blocking reviews work.
 
 ## Demonstrating readiness
 
