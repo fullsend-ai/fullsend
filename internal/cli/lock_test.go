@@ -1768,7 +1768,7 @@ func TestRunLock_ThinChildLockHintsPinBaseForgeFiles(t *testing.T) {
 		_, err := loadThinChildOffline(dir, harnessPath, srvURL)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "forge.github.policy")
-		assert.Contains(t, err.Error(), "run 'fullsend lock' first")
+		assert.Contains(t, err.Error(), "run fullsend lock --update first")
 
 		require.NoError(t, runLock(context.Background(), "thin", dir, "", true, resolveFlags{}, printer))
 		fields := lockedFields(t, dir, "thin")
