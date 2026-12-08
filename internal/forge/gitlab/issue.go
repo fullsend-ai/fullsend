@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -157,21 +159,51 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 
 // AddIssueLabels atomically appends labels to an existing issue using
 // GitLab's add_labels parameter, avoiding the read-modify-write race of
-// replacing the full label set.
+// replacing the full label set. The response body is not inspected, so an
+// unreadable 2xx body cannot turn an applied label into an error.
 func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	_, err := c.addLabels(ctx, path, fmt.Sprintf("issue #%d", number), newLabels, false)
+	return err
+}
+
+// addLabels sends GitLab's add_labels parameter to path and owns the
+// response body. When verify is false the body is closed unread. When it
+// is true, addLabels returns the object's labels from the response; a nil
+// result means the response carried no labels to verify against (204,
+// empty body, missing or null field). An empty non-nil result means the
+// response reported that no labels are on the object. A label that does
+// not already exist in the project is created automatically when the
+// caller may create labels.
+func (c *LiveClient) addLabels(ctx context.Context, path, object string, newLabels []string, verify bool) ([]string, error) {
 	if len(newLabels) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
 	resp, err := c.put(ctx, path, map[string]string{
 		"add_labels": strings.Join(newLabels, ","),
 	})
 	if err != nil {
-		return fmt.Errorf("add labels to issue #%d: %w", number, err)
+		return nil, fmt.Errorf("add labels to %s: %w", object, err)
 	}
-	resp.Body.Close()
-	return nil
+	if !verify || resp.StatusCode == http.StatusNoContent {
+		resp.Body.Close()
+		return nil, nil
+	}
+
+	var result struct {
+		Labels *gitlabLabels `json:"labels"`
+	}
+	if err := decodeJSON(resp, &result); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("decode labels for %s: %w", object, err)
+	}
+	if result.Labels == nil {
+		return nil, nil
+	}
+	return result.Labels.strings(), nil
 }
 
 // newLabelColor is the color EnsureLabel gives a label it creates. GitLab
@@ -299,11 +331,21 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 
 // CreateIssueComment creates a new note on an issue or merge request.
 func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
-	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), c.noteTarget, number)
+	comment, err := c.createNote(ctx, owner, repo, c.noteTarget, number, body)
+	if err != nil {
+		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+	}
+	return comment, nil
+}
+
+// createNote posts body as a note on the issue or merge request segment
+// ("issues" or "merge_requests") and returns the created note.
+func (c *LiveClient) createNote(ctx context.Context, owner, repo, segment string, number int, body string) (*forge.IssueComment, error) {
+	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), segment, number)
 
 	resp, err := c.post(ctx, path, map[string]string{"body": body})
 	if err != nil {
-		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+		return nil, err
 	}
 
 	var result struct {
@@ -319,7 +361,7 @@ func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string,
 	}
 
 	htmlURL := fmt.Sprintf("%s/-/%s/%d#note_%d",
-		c.projectWebURL(owner, repo), c.noteTarget, number, result.ID)
+		c.projectWebURL(owner, repo), segment, number, result.ID)
 
 	return &forge.IssueComment{
 		ID:        result.ID,

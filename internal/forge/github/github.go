@@ -3767,6 +3767,13 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	return nil
 }
 
+// AddMergeRequestLabels adds labels to a pull request. GitHub addresses
+// pull request labels through the issues endpoint, so this delegates to
+// AddIssueLabels.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	return c.AddIssueLabels(ctx, owner, repo, number, labels...)
+}
+
 // newLabelColor is the color EnsureLabel gives a label it creates, the
 // same default GitHub uses for labels created by applying them to an issue.
 const newLabelColor = "ededed"

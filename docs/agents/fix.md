@@ -137,7 +137,13 @@ The fix agent enforces iteration caps to prevent infinite review-fix loops:
 | `/fs-fix` | PR comment | Triggers the fix agent on the PR |
 | `/fs-fix-stop` | PR comment | Disables the fix agent for this PR |
 
-Requires write-level repository permission (admin, maintain, or write).
+`/fs-fix` requires write-level repository permission (admin, maintain, or
+write). The PR/MR author may always run `/fs-fix-stop` on their own PR/MR;
+anyone else needs write-level permission or higher, and bot-authored
+comments cannot use it.
+
+The `/fs-fix-stop` comment must contain only the command — no other text and
+no trailing punctuation — and it applies to PRs/MRs only.
 
 The `/fs-fix` command accepts optional free-text instructions after the
 command. The text is passed to the agent as a human instruction, giving you
@@ -176,8 +182,9 @@ from pushing commits to your branch without your consent. You can still use
 automatic (bot-triggered) runs.
 
 `/fs-fix-stop` adds the `fullsend-no-fix` label to the PR, preventing any
-further bot-triggered fix runs. Human-triggered `/fs-fix` commands still work.
-Remove the label or use `/fs-fix` to re-engage.
+further bot-triggered fix runs. It does not cancel a fix run that is already
+in flight. Human-triggered `/fs-fix` commands still work. Remove the label or
+use `/fs-fix` to re-engage.
 
 **GitLab scope note:** on GitLab, the dispatch router enforces the
 `fullsend-no-fix` stop valve for the changes-requested MR-note path
