@@ -396,11 +396,15 @@ func pemBodyMaterial(line string) string {
 // identifiers and hex tokens review output carries between findings. It reads
 // the span line by line, the way the span is laid out: a chunk of body split
 // across JSON leaves sits on a line of its own with no interior whitespace,
-// while the sentence a review writes between two marker mentions always carries
-// spaces (review findings on #10082).
+// while the sentence a review writes between two marker mentions carries
+// spaces. Interior whitespace alone does not make a line prose, though: a
+// dicing can lay its groups out space-separated on one line, so such a line is
+// first judged by the material its whitespace hides and only then treated as
+// the prose that ends a run of short chunks (review findings on #10082).
 //
 // A solid line — no interior whitespace — is judged by the base64 material
-// pemBodyMaterial extracts from it:
+// pemBodyMaterial extracts from it, and a whitespace line by the same material
+// with its spaces and tabs removed:
 //
 //   - a line whose material is entirely hexadecimal is a hash, an ID or a
 //     commit SHA, not body material, and is skipped (isHexToken explains why);
@@ -443,6 +447,22 @@ func pemBodyMaterial(line string) string {
 // reaches sixteen characters. #10084 masks a split body member by member from
 // a decoded view instead of trusting this classification to catch every
 // dicing.
+// majorityNonLowercase reports whether more than half of material is not a
+// lowercase letter. Base64 draws 26 of its 64 characters from lowercase, so
+// real body material sits well above half non-lowercase — the "MII…" prefix
+// alone is all capitals — while a path, a camelCase identifier or a lowercase
+// word list sits far below it. Callers pass the material pemBodyMaterial
+// extracted, so separators are already gone.
+func majorityNonLowercase(material string) bool {
+	nonLower := 0
+	for i := 0; i < len(material); i++ {
+		if !('a' <= material[i] && material[i] <= 'z') {
+			nonLower++
+		}
+	}
+	return 2*nonLower > len(material)
+}
+
 func pemBodyHasKeyMaterial(body string) bool {
 	var (
 		joined       strings.Builder
@@ -481,6 +501,21 @@ func pemBodyHasKeyMaterial(body string) bool {
 			continue
 		}
 		if strings.ContainsAny(trimmed, " \t") {
+			// A line with interior whitespace is usually the sentence a review
+			// writes between two marker mentions, but a dicing can also lay
+			// its groups out space-separated on one line: the groups never
+			// form a qualifying run and the line used to be skipped whole, so
+			// a body diced that way read as prose and its recoverable
+			// material came back in clear text (review finding on #10082).
+			// The line is therefore judged by the material its whitespace
+			// hides, with the same majority test a solid line gets. A
+			// sentence stays exempt because its stripped material is majority
+			// lowercase, and a hash quoted inside one stays exempt because
+			// isHexToken still sees the material whole.
+			if material := pemBodyMaterial(trimmed); len(material) >= 8 && !isHexToken(material) &&
+				majorityNonLowercase(material) {
+				return true
+			}
 			// A prose line ends the run of short chunks around it.
 			if shape() {
 				return true
@@ -500,15 +535,7 @@ func pemBodyHasKeyMaterial(body string) bool {
 			// Majority non-lowercase is the shape of base64, not of a path
 			// or an identifier: pemBodyMaterial has already dropped the
 			// separators, so the counts are over the material itself.
-			var lineNonLower int
-			for i := 0; i < len(material); i++ {
-				switch c := material[i]; {
-				case 'a' <= c && c <= 'z':
-				default:
-					lineNonLower++
-				}
-			}
-			if 2*lineNonLower > len(material) {
+			if majorityNonLowercase(material) {
 				return true
 			}
 		default:
@@ -843,10 +870,13 @@ type recordSpan struct {
 // Alignment is anchored on the longest run of records that the redacted stream
 // still carries verbatim, not on the first one: a later untouched copy of a
 // record must not stand in for the copy a match covered, and the run that follows
-// the true break is the longer one. When two runs of the same length compete, the
-// later original record wins, so a covered record is not paired with a clean
-// duplicate further down the stream (see nextAnchor). Records aligned by such a
-// run are proven untouched, because their bytes survive in order in the redacted
+// the true break is the longer one. Among runs of the same length the anchor
+// must explain every redacted record on the side it carves away — a replacement
+// only merges records, so a surplus of redacted records on one side means the
+// pairing stole a copy a clean record needed — and the later original record
+// wins what remains, so a covered record is not paired with a clean duplicate
+// further down the stream (see nextAnchor). Records aligned by such a run are
+// proven untouched, because their bytes survive in order in the redacted
 // stream.
 func failClosedRecordSpans(stream []byte, spans []recordSpan, scan ScanResult) []byte {
 	sanitized := []byte(scan.Sanitized)
@@ -944,12 +974,26 @@ const anchorSearchBudget = 1 << 16
 
 // nextAnchor returns the longest run of consecutive records that survives
 // verbatim in both streams inside the given ranges. On a tie it prefers the
-// later original record: when a cross-record match covers one of several
-// identical records, the copy the redacted stream still carries is the one
-// after the break, so pairing it with an earlier copy would keep the record the
-// match covered and replace the clean later one (#10082).
+// anchor that leaves no redacted record unexplained in the suffix, and only
+// then the later original record.
+//
+// The surplus check comes first because a tied anchor can steal a copy that a
+// clean record between two breaks needs. When two disjoint cross-record
+// matches each collapse a pair of records and the clean record between them
+// has a duplicate after the second break — [a0,a1,A,b0,b1,A] redacted to
+// [X,A,Y,A] — the later duplicate also matches the early copy, and anchoring
+// it there carves a prefix whose redacted window holds only the first marker:
+// the clean record and both records of the second match are written off, and
+// the markers the suffix cannot explain are the tell. Anchoring on the
+// original whose suffix explains every redacted record keeps the clean record
+// and loses only the records the matches cover (review finding on #10082).
+//
+// The later-wins tie-break stays last: when a cross-record match covers one
+// of several identical records, the copy the redacted stream still carries is
+// the one after the break, so pairing it with an earlier copy would keep the
+// record the match covered and replace the clean later one (#10082).
 func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1, j0, j1 int, budget *int) (int, int, int, bool) {
-	bestK, bestL, bestRun := 0, 0, 0
+	bestK, bestL, bestRun, bestSurplus := 0, 0, 0, 0
 	for k := i0; k < i1; k++ {
 		for _, l := range positions[original[k]] {
 			if l < j0 || l >= j1 {
@@ -967,8 +1011,20 @@ func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1,
 				}
 				run++
 			}
-			if run > bestRun || (run == bestRun && run > 0 && k > bestK) {
-				bestK, bestL, bestRun = k, l, run
+			// Redacted records the suffix [l+run, j1) would carry beyond the
+			// originals [k+run, i1) that could consume them. A replacement
+			// only ever merges records, so a correct alignment leaves no
+			// surplus on either side of the anchor; a surplus means the anchor
+			// paired an original with a copy that belongs to a record before
+			// the break, pushing markers it cannot explain into the suffix.
+			surplus := j1 - l - i1 + k
+			if surplus < 0 {
+				surplus = 0
+			}
+			if run > bestRun ||
+				(run == bestRun && run > 0 && (surplus < bestSurplus ||
+					(surplus == bestSurplus && k > bestK))) {
+				bestK, bestL, bestRun, bestSurplus = k, l, run, surplus
 			}
 		}
 	}

@@ -274,6 +274,47 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "MIIEpAIBAAK")
 	})
 
+	t.Run("private key diced into space-separated groups is redacted", func(t *testing.T) {
+		// A dicing can lay its groups out space-separated on one line. The
+		// groups never form an eight-character run, and the line's interior
+		// whitespace used to make the whole span read as prose, so the
+		// recoverable body came back in clear text on the text path (review
+		// finding on #10082). The line is now judged by its
+		// whitespace-stripped material, which a real body keeps majority
+		// non-lowercase however it is grouped, with or without a prose line
+		// beside it. The markers are spelled by concatenation so a secret
+		// scanner does not read the fixture as a real key.
+		const body = "MIIE pAIB AAKC AQEA 0123 4567 89ab cdef ghij klmn"
+		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
+		end := "-----END RSA" + " PRIVATE KEY-----"
+		for _, input := range []string{
+			begin + "\n" + body + "\n" + end,
+			begin + "\nnote this is fine\n" + body + "\n" + end,
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %q", input)
+			assert.True(t, hasFinding(result, "private_key"), "input: %q", input)
+			assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]", "input: %q", input)
+			for _, group := range strings.Fields(body) {
+				assert.NotContains(t, result.Sanitized, group, "a diced group must not survive: %q", input)
+			}
+		}
+	})
+
+	t.Run("prose between the markers keeps interior spaces and stays intact", func(t *testing.T) {
+		// The other face of the space-separated judgment: a sentence whose
+		// whitespace-stripped material is majority lowercase still reads as
+		// prose, so text that merely mentions both markers in sentences is not
+		// masked. This is the declared fail-open residue of the exemption;
+		// #10084 closes it from a decoded view.
+		input := "-----BEGIN RSA" + " PRIVATE KEY-----" +
+			"\nnote this is fine and not a key\n" +
+			"-----END RSA" + " PRIVATE KEY-----"
+		result := r.Scan(input)
+		assert.True(t, result.Safe, "prose that names the markers is not key material: %+v", result.Findings)
+		assert.Empty(t, result.Sanitized)
+	})
+
 	t.Run("db connection password redacted", func(t *testing.T) {
 		result := r.Scan("postgres://admin:hunter2secret@db:5432/app")
 		assert.False(t, result.Safe)

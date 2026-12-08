@@ -806,6 +806,34 @@ func TestAffectedRecords_BudgetExhaustionFailsClosed(t *testing.T) {
 	assert.Equal(t, []bool{false, true, true}, affectedRecordsWithBudget(original, redacted, 0))
 }
 
+// TestAffectedRecords_TiedAnchorKeepsCleanRecordBetweenMatches pins the tie
+// a duplicate after the second break creates. Both disjoint matches collapse
+// a pair of records and the clean record between them has a duplicate later,
+// so the early copy matches two originals with runs of the same length. The
+// later duplicate used to win the tie, and its prefix reached over the second
+// match: the clean record was marked affected and replaced, and the markers
+// its suffix could not explain were the tell. nextAnchor now prefers the
+// anchor whose suffix explains every redacted record, so only the records the
+// matches cover are lost (review finding on #10082).
+func TestAffectedRecords_TiedAnchorKeepsCleanRecordBetweenMatches(t *testing.T) {
+	original := []string{"a0", "a1", "A", "b0", "b1", "A"}
+	redacted := []string{"X", "A", "Y", "A"}
+	assert.Equal(t, []bool{true, true, false, true, true, false}, affectedRecords(original, redacted))
+
+	// The same shape without the trailing duplicate: nothing competes with the
+	// clean record's copy, and it survives as before.
+	original = []string{"a0", "a1", "A", "b0", "b1", "B"}
+	redacted = []string{"X", "A", "Y", "B"}
+	assert.Equal(t, []bool{true, true, false, true, true, false}, affectedRecords(original, redacted))
+
+	// A third match repeats the shape: each clean record keeps its own copy
+	// through the recursive prefix alignment.
+	original = []string{"a0", "a1", "A", "b0", "b1", "A", "c0", "c1", "A"}
+	redacted = []string{"X", "A", "Y", "A", "Z", "A"}
+	assert.Equal(t, []bool{true, true, false, true, true, false, true, true, false},
+		affectedRecords(original, redacted))
+}
+
 // match is not localized by a substring search a repeated record can fool. A
 // later untouched copy must never stand in for a covered record: keeping the
 // original bytes would write the spanning secret back out. Duplicates outside
@@ -1616,6 +1644,33 @@ func TestSanitizeJSONDocument_MaskShapedRealSecretStillMasked(t *testing.T) {
 	require.NotEmpty(t, findings)
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
 	assert.NotContains(t, string(out), "abcd...", "a real secret shaped like a placeholder must still be masked")
+}
+
+// TestSanitizeJSONDocument_SpaceDicedBodyFailsClosed pins that a PEM body diced
+// into space-separated groups does not read as prose. The groups never form an
+// eight-character run and the line carrying them has interior whitespace, so
+// pemBodyHasKeyMaterial used to skip the line whole and the span kept its
+// markers and recoverable material (review finding on #10082). A
+// whitespace-carrying line is now judged by its stripped material first, so the
+// document fails closed with or without a prose member beside the dicing.
+func TestSanitizeJSONDocument_SpaceDicedBodyFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const body = "MIIE pAIB AAKC AQEA 0123 4567 89ab cdef ghij klmn"
+	for name, doc := range map[string][]byte{
+		"diced line":                     []byte(`{"a":"` + pemBegin + `","b":"` + body + `","c":"` + pemEnd + `"}`),
+		"prose member beside the dicing": []byte(`{"a":"` + pemBegin + `","note":"this is fine here","b":"` + body + `","c":"` + pemEnd + `"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument(doc, p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			reason, removed := OutputRemoval(out)
+			require.True(t, removed, "a space-diced body must fail the document closed: %s", out)
+			assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+			assert.NotContains(t, string(out), "pAIB", "a diced group must not survive: %s", out)
+			assert.NotContains(t, string(out), "89ab", "a diced group must not survive: %s", out)
+		})
+	}
 }
 
 // TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed pins the
