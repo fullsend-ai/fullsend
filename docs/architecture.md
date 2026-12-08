@@ -324,10 +324,13 @@ repo baseline and overrides)
   classified by semantic type — inline command (`sh -c`), local file path,
   resource reference, scalar value, or structural container — published in the
   [Harness Field Reference](contributing/harness-fields.md). Type-flagging in
-  `Harness.Lint()` remains planned
-  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)), not yet
-  implemented (Lint diagnostics non-fatal, with fail-fast as a tracked
-  follow-up). Incompatible field-type changes require a version bump;
+  `Harness.Lint()` is implemented for path-typed fields
+  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)): values that
+  are not path-shaped are flagged at error severity, so `fullsend lint` fails
+  on them, while `fullsend lock` and `fullsend run` print the diagnostic and
+  continue (fail-fast remains a tracked follow-up). Findings declared in a
+  URL `base:` harness are warnings, since consumers cannot edit them. Incompatible field-type
+  changes require a version bump;
   compatible additions do not require one. Version-aware loaders reject
   malformed, zero, negative, and unsupported versions at parse time as load
   failures, and mixed-version `base:` layers are rejected before any merge
@@ -335,9 +338,8 @@ repo baseline and overrides)
   harnesses ([ADR 0127](ADRs/0127-harness-schema-versioning-and-field-types.md)).
 - `preflight_check` is a literal host command, not a script resource: it runs
   via `sh -c` without setting a working directory and is not resource-resolved;
-  `Harness.Lint()` flags path-like values at error severity, so `fullsend
-  lint` fails on them; `fullsend lock` and `fullsend run` print the diagnostic
-  and continue
+  `Harness.Lint()` fails on path-like values at error severity, while
+  `fullsend lock` and `run` stay non-fatal (print and continue)
   ([ADR 0128](ADRs/0128-preflight-check-literal-command.md)). The nested
   `validation_loop.preflight_check` runs in a minimal allowlisted environment —
   host `PATH`, `HOME`, and `TMPDIR`, runner-forced `FULLSEND_DIR` and
@@ -348,11 +350,16 @@ repo baseline and overrides)
   diagnostics carry only redacted command text and output.
 - Preflight coverage for all scripts: a top-level `preflight_check` field is a
   single host-dependency gate for `pre_script`, `post_script`, and
-  `validation_loop`, running before `pre_script` and before sandbox creation.
-  The field is planned but not yet implemented. Once it is usable, the nested
-  `validation_loop.preflight_check` is deprecated, but existing nested checks
-  continue running during migration. A separately named resource-delivered
-  preflight script for complex probes remains future work
+  `validation_loop`, running exactly once per run — before `pre_script` and
+  before sandbox creation — with the same literal-command semantics,
+  path-like lint guard, and credential-safe environment as the nested check.
+  In `base:` composition the field merges as a scalar: a child's non-blank
+  value replaces the base's, an absent, empty, or whitespace-only child
+  inherits the base's, and values never append or combine. The nested `validation_loop.preflight_check` is
+  deprecated — `Harness.Lint()` warns and names the top-level replacement, and
+  removal is separately gated — but existing nested checks continue to run
+  after the top-level check during migration. A separately named
+  resource-delivered preflight script for complex probes remains future work
   ([ADR 0129](ADRs/0129-extend-preflight-coverage-to-pre-and-post-scripts.md)).
 
 **Open questions:**
@@ -813,7 +820,7 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [#8418](https://github.com/fullsend-ai/fullsend/issues/8418) and
   [#8421](https://github.com/fullsend-ai/fullsend/issues/8421).
 
-- Decided, not yet implemented: a saga journal stores versioned JSON in the
+- Decided, partly implemented: a saga journal stores versioned JSON in the
   control repository, initially on GitLab, independently of the source forge
   and tracker. Workflow-supplied trusted host adapters claim work and reconcile
   it on subsequent invocations. They retain separate dispatch, execution and
@@ -822,6 +829,11 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+  Implemented so far: the storage and host-operation primitives, as the
+  experimental [`fullsend journal`](cli/journal.md) command. No existing agent
+  run, poller or dispatch uses them yet; workflow integration and hosted
+  conformance are tracked in
+  [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
 - Repository resolution for implementation epics: a two-phase resolution
   skill (optional component-mapping hints, then LLM-verified resolution
   against architecture context with cited evidence) resolves the set of
@@ -831,6 +843,25 @@ The existing design principle is that [the repo is the coordinator](problems/age
   group-configured Jira URL field, which polling agents use as a
   discovery signal
   ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
+- Descriptor-driven planning workloads: a decomposition pipeline's stages
+  (fetch, decompose, review, revise, submit) resolve workload behavior from
+  a validated, versioned descriptor selected once at entry, instead of
+  hard-coding one workload's planning policy in shared code. Adding a
+  workload means adding a descriptor and its policies; the legacy
+  single-workload behavior is preserved as a compatibility path, and
+  each workload is to own its own discovery query (decided; the caller
+  supplies it today)
+  ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- Default-agent label naming convention (target state): default-agent-owned
+  labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
+  parameter, up to 50 characters, no whitespace, commas, or `::`) with one
+  semantic owner per label and consumer-owned queue triggers
+  (`fs:triage:ready`, `fs:code:ready`, `fs:review:ready`). Deterministic host
+  code enforces reserved-label filtering and preserves a finite control set
+  under transport limits without exempting arbitrary `fs:*` labels. Existing
+  control semantics stay unchanged, rollout is consumer-first with dual-read
+  compatibility, and platform-owned labels remain outside this convention
+  ([ADR 0103](ADRs/0103-default-agent-label-naming-convention.md)).
 
 **Open questions:**
 

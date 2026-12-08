@@ -225,6 +225,9 @@ const ForceCommitFixedBaseSHA = "0000000000000000000000000000000000000001"
 // Pre-populate its fields to control return values, and inspect
 // recorder slices after the test to verify which calls were made.
 type FakeClient struct {
+	versionedFileRevisions map[string]string
+	versionedFileSequence  uint64
+
 	mu sync.Mutex
 
 	// Pre-populated data
@@ -288,9 +291,15 @@ type FakeClient struct {
 	IssueLabelEvents map[string][]IssueLabelEvent
 	// RemovedIssueLabels records RemoveIssueLabel calls as "owner/repo/number/label".
 	RemovedIssueLabels []string
+	// AddedMergeRequestLabels records AddMergeRequestLabels calls as
+	// "owner/repo/number/label".
+	AddedMergeRequestLabels []string
 	// RepoLabels maps "owner/repo" → repository label names, in creation
-	// order. EnsureLabel appends to it.
+	// order. EnsureLabel and CreateLabel append to it.
 	RepoLabels map[string][]string
+	// CreatedLabels maps "owner/repo" → the definitions CreateLabel
+	// created, in creation order.
+	CreatedLabels map[string][]LabelDefinition
 	// AddedCollaborators records AddCollaborator calls as "owner/repo/username" → permission.
 	AddedCollaborators map[string]string
 	// OrgMemberships maps "org/username" → membership for GetOrgMembership.
@@ -460,25 +469,27 @@ type FakeClient struct {
 	// Call recorders
 	DeletedProjectServiceAccounts []int
 
-	CreatedRepos            []Repository
-	CreatedFiles            []FileRecord
-	CreatedBranches         []string // "owner/repo/branch"
-	CreatedBranchSHAs       []BranchSHARecord
-	DeletedBranches         []string // "owner/repo/branch"
-	DeletedRefs             []string // "owner/repo/refPath"
-	CreatedProposals        []ChangeProposal
-	DeletedRepos            []string // "owner/repo"
-	DeletedFiles            []FileRecord
-	CreatedSecrets          []SecretRecord
-	DeletedSecrets          []SecretRecord
-	Variables               []VariableRecord
-	DeletedVariables        []VariableRecord
-	DeletedOrgSecrets       []string // "org/name"
-	CreatedOrgVariables     []OrgVariableRecord
-	DeletedOrgVariables     []string // "org/name"
-	CreatedIssues           []CreatedIssueRecord
-	ClosedIssues            []ClosedIssueRecord
-	UpdatedIssueBodies      []UpdatedIssueBodyRecord
+	CreatedRepos        []Repository
+	CreatedFiles        []FileRecord
+	CreatedBranches     []string // "owner/repo/branch"
+	CreatedBranchSHAs   []BranchSHARecord
+	DeletedBranches     []string // "owner/repo/branch"
+	DeletedRefs         []string // "owner/repo/refPath"
+	CreatedProposals    []ChangeProposal
+	DeletedRepos        []string // "owner/repo"
+	DeletedFiles        []FileRecord
+	CreatedSecrets      []SecretRecord
+	DeletedSecrets      []SecretRecord
+	Variables           []VariableRecord
+	DeletedVariables    []VariableRecord
+	DeletedOrgSecrets   []string // "org/name"
+	CreatedOrgVariables []OrgVariableRecord
+	DeletedOrgVariables []string // "org/name"
+	CreatedIssues       []CreatedIssueRecord
+	ClosedIssues        []ClosedIssueRecord
+	UpdatedIssueBodies  []UpdatedIssueBodyRecord
+	// TitleSearches records every SearchIssuesByTitle query, in call order.
+	TitleSearches           []IssueTitleQuery
 	UpdatedComments         []UpdatedCommentRecord
 	GetNoteOnParentCalls    []NoteOnParentRecord
 	UpdateNoteOnParentCalls []NoteOnParentRecord
@@ -629,17 +640,31 @@ func (f *FakeClient) UpdateRepoVisibility(_ context.Context, owner, repo string,
 	fullName := owner + "/" + repo
 	for i := range f.Repos {
 		if f.Repos[i].FullName == fullName {
-			f.Repos[i].Private = private
+			setFakeRepoPrivate(&f.Repos[i], private)
 			return nil
 		}
 	}
 	for i := range f.CreatedRepos {
 		if f.CreatedRepos[i].FullName == fullName {
-			f.CreatedRepos[i].Private = private
+			setFakeRepoPrivate(&f.CreatedRepos[i], private)
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: %s/%s", ErrNotFound, owner, repo)
+}
+
+// setFakeRepoPrivate keeps a seeded Visibility in step with Private, the way
+// GitLab's own update does, so a stale "private" cannot outlive a change to
+// public. A repository seeded without a Visibility keeps none.
+func setFakeRepoPrivate(r *Repository, private bool) {
+	r.Private = private
+	if r.Visibility == "" {
+		return
+	}
+	r.Visibility = "public"
+	if private {
+		r.Visibility = "private"
+	}
 }
 
 func (f *FakeClient) DeleteRepo(_ context.Context, owner, repo string) error {
@@ -1730,6 +1755,25 @@ func (f *FakeClient) AddIssueLabels(_ context.Context, owner, repo string, numbe
 	return fmt.Errorf("issue #%d not found", number)
 }
 
+func (f *FakeClient) AddMergeRequestLabels(_ context.Context, owner, repo string, number int, labels ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("AddMergeRequestLabels"); e != nil {
+		return e
+	}
+	key := owner + "/" + repo
+	for _, pr := range f.PullRequests[key] {
+		if pr.Number != number {
+			continue
+		}
+		for _, label := range labels {
+			f.AddedMergeRequestLabels = append(f.AddedMergeRequestLabels, fmt.Sprintf("%s/%s/%d/%s", owner, repo, number, label))
+		}
+		return nil
+	}
+	return fmt.Errorf("pull request #%d not found", number)
+}
+
 func (f *FakeClient) EnsureLabel(_ context.Context, owner, repo, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1744,6 +1788,40 @@ func (f *FakeClient) EnsureLabel(_ context.Context, owner, repo, name string) er
 		f.RepoLabels = make(map[string][]string)
 	}
 	f.RepoLabels[key] = append(f.RepoLabels[key], name)
+	return nil
+}
+
+// LabelExists reports whether RepoLabels has name for owner/repo, matched
+// exactly.
+func (f *FakeClient) LabelExists(_ context.Context, owner, repo, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("LabelExists"); e != nil {
+		return false, e
+	}
+	return slices.Contains(f.RepoLabels[owner+"/"+repo], name), nil
+}
+
+// CreateLabel appends def.Name to RepoLabels and def to CreatedLabels. A
+// name already in RepoLabels returns ErrAlreadyExists and changes nothing.
+func (f *FakeClient) CreateLabel(_ context.Context, owner, repo string, def LabelDefinition) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("CreateLabel"); e != nil {
+		return e
+	}
+	key := owner + "/" + repo
+	if slices.Contains(f.RepoLabels[key], def.Name) {
+		return fmt.Errorf("label %q: %w", def.Name, ErrAlreadyExists)
+	}
+	if f.RepoLabels == nil {
+		f.RepoLabels = make(map[string][]string)
+	}
+	if f.CreatedLabels == nil {
+		f.CreatedLabels = make(map[string][]LabelDefinition)
+	}
+	f.RepoLabels[key] = append(f.RepoLabels[key], def.Name)
+	f.CreatedLabels[key] = append(f.CreatedLabels[key], def)
 	return nil
 }
 
@@ -1822,6 +1900,47 @@ func (f *FakeClient) ListOpenIssues(_ context.Context, owner, repo string, label
 		}
 	}
 	return filtered, nil
+}
+
+// SearchIssuesByTitle searches OpenIssues for owner/repo, which despite
+// its name holds every fake issue: an empty State counts as open. A
+// candidate's title must contain every term as a whole word, compared
+// without regard to case. At most q.MaxResults candidates are returned;
+// Complete reports whether that bound held them all. Each query is
+// recorded in TitleSearches.
+func (f *FakeClient) SearchIssuesByTitle(_ context.Context, owner, repo string, q IssueTitleQuery) (*IssueSearchResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("SearchIssuesByTitle"); e != nil {
+		return nil, e
+	}
+	f.TitleSearches = append(f.TitleSearches, IssueTitleQuery{
+		Terms:      slices.Clone(q.Terms),
+		State:      q.State,
+		MaxResults: q.MaxResults,
+	})
+	result := &IssueSearchResult{Issues: []Issue{}, Complete: true}
+	for _, issue := range f.OpenIssues[owner+"/"+repo] {
+		state := issue.State
+		if state == "" {
+			state = IssueStateOpen
+		}
+		if q.State != IssueStateAll && q.State != state {
+			continue
+		}
+		words := strings.Fields(strings.ToLower(issue.Title))
+		if !slices.ContainsFunc(q.Terms, func(t string) bool { return !slices.Contains(words, strings.ToLower(t)) }) {
+			if len(result.Issues) >= q.MaxResults {
+				result.Complete = false
+				break
+			}
+			issue.State = state
+			issue.Labels = slices.Clone(issue.Labels)
+			issue.Assignees = slices.Clone(issue.Assignees)
+			result.Issues = append(result.Issues, issue)
+		}
+	}
+	return result, nil
 }
 
 func issueHasLabels(issue Issue, labels []string) bool {
@@ -2805,6 +2924,9 @@ func cloneProtectedBranchRule(rule *ProtectedBranchRule) *ProtectedBranchRule {
 	}
 	if rule.MergeAccessLevels != nil {
 		out.MergeAccessLevels = append([]ProtectedBranchAccess(nil), rule.MergeAccessLevels...)
+	}
+	if rule.UnprotectAccessLevels != nil {
+		out.UnprotectAccessLevels = append([]ProtectedBranchAccess(nil), rule.UnprotectAccessLevels...)
 	}
 	return &out
 }

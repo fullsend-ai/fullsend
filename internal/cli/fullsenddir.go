@@ -10,8 +10,6 @@ import (
 	"unicode"
 
 	"github.com/spf13/cobra"
-
-	"github.com/fullsend-ai/fullsend/internal/harness"
 )
 
 // defaultFullsendDir is the --fullsend-dir default for commands a user runs
@@ -138,22 +136,6 @@ func escapeHintArg(s string) string {
 	return b.String()
 }
 
-// lockForgeArg renders the --forge argument a printed lock-update hint
-// needs: empty unless a forge platform is set and the harness at
-// harnessPath declares no forge: block of its own — without --forge, lock
-// reads forge keys from the child only (#8988), so re-locking such a child
-// composes with platform "" and drops the forge-specific base files. An
-// empty harnessPath (the harness is not resolved yet) skips the check.
-func lockForgeArg(harnessPath, forgePlatform string) string {
-	if forgePlatform == "" || harnessPath == "" {
-		return ""
-	}
-	if rawH, err := harness.LoadRaw(harnessPath); err == nil && len(rawH.Forge) == 0 {
-		return " --forge " + forgePlatform
-	}
-	return ""
-}
-
 // escapeHintDisplay renders s for a printed hint's prose (outside the
 // quoted arguments): every control, format and separator character
 // becomes a visible backslash sequence — the same treatment escapeHintArg
@@ -180,19 +162,18 @@ func escapeHintDisplay(s string) string {
 // name cannot forge log lines in the prose, and the command part is the
 // shared lock-update argument form (lockUpdateArgs), whose own name is
 // escaped and dash-guarded.
-func unpinnedDepsWarning(agentName string, unpinned []string, fullsendDir, harnessPath, forgePlatform string) string {
+func unpinnedDepsWarning(agentName string, unpinned []string, fullsendDir string) string {
 	noun := "dependency"
 	if len(unpinned) > 1 {
 		noun = "dependencies"
 	}
 	return fmt.Sprintf("Lock entry for %s does not pin %d %s (%s…); run fullsend lock %s to pin them",
 		escapeHintDisplay(agentName), len(unpinned), noun, escapeHintDisplay(unpinned[0]),
-		lockUpdateArgs(agentName, fullsendDir, harnessPath, forgePlatform))
+		lockUpdateArgs(agentName, fullsendDir))
 }
 
 // lockUpdateHint returns the lock command the run, lint and lock advice
-// prints: it names the harness and succeeds as written, and carries
-// --forge when the re-lock needs the platform named (lockForgeArg). A name
+// prints: it names the harness and succeeds as written. A name
 // that starts with '-' is printed behind the "--" end-of-options marker,
 // with every flag before it: quoted or not, the CLI's own flag parser
 // would read such a name as a flag, so the guard is the only rendering
@@ -204,30 +185,35 @@ func unpinnedDepsWarning(agentName string, unpinned []string, fullsendDir, harne
 // advice names the --update command only as the re-pin path: --update
 // takes whatever the source now serves without checking the pinned
 // sha256, and an online run re-fetches the pinned content itself (it
-// falls back to normal resolution).
-func lockUpdateHint(agentName, fullsendDir, harnessPath, forgePlatform string, update bool) string {
-	dir, forge := fullsendDirArg(fullsendDir), lockForgeArg(harnessPath, forgePlatform)
+// falls back to normal resolution). forgeFlag repeats a --forge the user
+// passed to fullsend lock; other callers pass "", since a plain lock pins
+// every forge variant.
+func lockUpdateHint(agentName, fullsendDir, forgeFlag string, update bool) string {
+	dir := fullsendDirArg(fullsendDir)
+	if forgeFlag != "" {
+		dir += " --forge " + shellQuoteArg(forgeFlag)
+	}
 	if strings.HasPrefix(agentName, "-") {
 		if update {
-			return fmt.Sprintf("fullsend lock --update%s%s -- %s", dir, forge, shellQuoteArg(agentName))
+			return fmt.Sprintf("fullsend lock --update%s -- %s", dir, shellQuoteArg(agentName))
 		}
-		return fmt.Sprintf("fullsend lock%s%s -- %s", dir, forge, shellQuoteArg(agentName))
+		return fmt.Sprintf("fullsend lock%s -- %s", dir, shellQuoteArg(agentName))
 	}
 	if update {
-		return fmt.Sprintf("fullsend lock %s --update%s%s", shellQuoteArg(agentName), dir, forge)
+		return fmt.Sprintf("fullsend lock %s --update%s", shellQuoteArg(agentName), dir)
 	}
-	return fmt.Sprintf("fullsend lock %s%s%s", shellQuoteArg(agentName), dir, forge)
+	return fmt.Sprintf("fullsend lock %s%s", shellQuoteArg(agentName), dir)
 }
 
 // lockUpdateArgs renders the argument part of the advised lock-update
 // command for hints that print the flags before the name (run's
-// unpinned-dependencies advice): "--update<forge> <name><dir>", and the
+// unpinned-dependencies advice): "--update <name><dir>", and the
 // same "--"-guarded form as lockUpdateHint for a name that starts with
 // '-', so it cannot read as a flag.
-func lockUpdateArgs(agentName, fullsendDir, harnessPath, forgePlatform string) string {
-	dir, forge := fullsendDirArg(fullsendDir), lockForgeArg(harnessPath, forgePlatform)
+func lockUpdateArgs(agentName, fullsendDir string) string {
+	dir := fullsendDirArg(fullsendDir)
 	if strings.HasPrefix(agentName, "-") {
-		return fmt.Sprintf("--update%s%s -- %s", dir, forge, shellQuoteArg(agentName))
+		return fmt.Sprintf("--update%s -- %s", dir, shellQuoteArg(agentName))
 	}
-	return fmt.Sprintf("--update%s %s%s", forge, shellQuoteArg(agentName), dir)
+	return fmt.Sprintf("--update %s%s", shellQuoteArg(agentName), dir)
 }

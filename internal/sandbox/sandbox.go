@@ -87,8 +87,8 @@ const (
 
 	readyTimeout    = 120 * time.Second
 	readyPoll       = 2 * time.Second
-	readyCtxBuffer  = 10 * time.Second
 	maxReadyTimeout = 600 * time.Second
+	existsTimeout   = 30 * time.Second
 	transferTimeout = 5 * time.Minute
 	providerTimeout = 30 * time.Second
 
@@ -105,6 +105,11 @@ const (
 	providerRetries      = 3
 	providerRetryBackoff = 500 * time.Millisecond
 )
+
+// readyCtxBuffer is added to the ready timeout to bound both the create
+// command and the context of the readiness wait, so the last `sandbox get`
+// can finish. It is a variable only so tests can shorten it.
+var readyCtxBuffer = 10 * time.Second
 
 // RetrySleepFn is the function called between retry attempts in
 // CreateWithRetry. When nil (the default) the backoff is a cancellable
@@ -1099,8 +1104,11 @@ func Create(name string, providers []string, image, policy string) error {
 
 // CreateWithRetry creates a sandbox, retrying up to maxAttempts times with
 // exponential backoff on failure. Between attempts the failed sandbox is
-// deleted to avoid name conflicts. If readyTimeoutOverride is positive, it
-// overrides the default ready timeout.
+// deleted to avoid name conflicts. When it cannot be deleted and still
+// exists, the next attempt waits for that sandbox to become ready instead of
+// creating it again under the same name. If readyTimeoutOverride is positive,
+// it overrides the default ready timeout, which bounds the readiness wait but
+// not the create command itself.
 //
 // If keep is true (--keep-sandbox), a failed attempt is neither deleted nor
 // retried: retrying would require deleting the sandbox under the same name,
@@ -1166,8 +1174,19 @@ func CreateWithRetryContext(ctx context.Context, name string, providers []string
 	}
 
 	var lastErr error
+	// adopt is set when the previous attempt's sandbox could not be deleted
+	// and still exists, for example because a previous driver operation is
+	// still pending. Creating it again under the same name would fail with
+	// "already exists", so the next attempt waits for the existing sandbox
+	// to become Ready instead.
+	adopt := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		lastErr = createOnceContext(ctx, name, providers, image, policy, timeout)
+		if adopt {
+			fmt.Fprintf(os.Stderr, "  Sandbox %s could not be deleted and may still exist; waiting for it to become ready instead of creating it again\n", name)
+			lastErr = awaitSandboxReady(ctx, name, policy, timeout, adoptedCreateOutput, nil)
+		} else {
+			lastErr = createOnceContext(ctx, name, providers, image, policy, timeout)
+		}
 		if lastErr == nil {
 			return nil
 		}
@@ -1193,6 +1212,9 @@ func CreateWithRetryContext(ctx context.Context, name string, providers []string
 		}
 
 		if attempt < maxAttempts {
+			// Recreate only when the sandbox is confirmed missing; when
+			// the existence check itself fails, keep waiting for it.
+			adopt = errors.Is(lastErr, ErrCleanupFailed) && !sandboxMissing(ctx, name)
 			shift := uint(attempt - 1)
 			if shift > 30 {
 				shift = 30
@@ -1261,8 +1283,25 @@ func createOnce(name string, providers []string, image, policy string, timeout t
 }
 
 // createOnceContext is createOnce bounded by parent: cancelling parent stops
-// the create command and the readiness polling.
+// the create command and the readiness polling. The create command and the
+// readiness wait have separate deadlines, each timeout+readyCtxBuffer, so a
+// create call that runs long does not leave the readiness wait with an
+// expired context (#10208).
 func createOnceContext(parent context.Context, name string, providers []string, image, policy string, timeout time.Duration) error {
+	createOutput, createErr := runSandboxCreate(parent, name, providers, image, policy, timeout)
+	return awaitSandboxReady(parent, name, policy, timeout, createOutput, createErr)
+}
+
+// adoptedCreateOutput stands in for the create output when
+// CreateWithRetryContext waits for a sandbox left by a previous attempt.
+const adoptedCreateOutput = "(create not re-run: waiting for the sandbox left by the previous attempt)"
+
+// runSandboxCreate runs `openshell sandbox create --detach` under its own
+// deadline of timeout+readyCtxBuffer, derived from the effective ready
+// timeout, and returns the trimmed combined output. `sandbox create` streams
+// status until the sandbox is Ready, so the ready timeout bounds this call
+// as well as the wait that follows it (#10208).
+func runSandboxCreate(parent context.Context, name string, providers []string, image, policy string, timeout time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout+readyCtxBuffer)
 	defer cancel()
 
@@ -1294,18 +1333,52 @@ func createOnceContext(parent context.Context, name string, providers []string, 
 	cmd := exec.CommandContext(ctx, "openshell", args...)
 	cmd.Stdin = nil
 	out, err := cmd.CombinedOutput()
-	createOutput := strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), err
+}
 
-	if err != nil {
-		check := exec.CommandContext(ctx, "openshell", "sandbox", "get", name)
-		if checkErr := check.Run(); checkErr != nil {
-			// Wrap err too: when openshell cannot execute at all the
-			// combined output is empty and it is the only diagnostic.
-			return fmt.Errorf("sandbox create failed: %w (output: %s)", err, createOutput)
-		}
-		// Sandbox exists despite the create error — continue to the
-		// polling loop, but preserve createOutput for diagnostics.
+// sandboxExists reports whether `openshell sandbox get` finds the sandbox.
+// The check has its own short deadline under ctx, so it still runs after an
+// earlier command used up its own deadline.
+func sandboxExists(ctx context.Context, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, existsTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "openshell", "sandbox", "get", name).Run() == nil
+}
+
+// sandboxMissing reports whether the gateway positively says the sandbox does
+// not exist: `openshell sandbox get` ran, exited non-zero and its output says
+// "not found" or "does not exist". Any other failure (a gateway connection
+// error, the check's own deadline, openshell not starting) leaves existence
+// unknown, so it returns false rather than treating it as proof of absence.
+func sandboxMissing(ctx context.Context, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, existsTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "openshell", "sandbox", "get", name).CombinedOutput()
+	var exitErr *exec.ExitError
+	if err == nil || !errors.As(err, &exitErr) || ctx.Err() != nil {
+		return false
 	}
+	lower := strings.ToLower(string(out))
+	return strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist")
+}
+
+// awaitSandboxReady waits for the sandbox to become Ready and verifies its
+// policy. createOutput and createErr come from the create command; when
+// createErr is set, the sandbox is still waited for if it exists. The wait
+// runs on a fresh context derived from parent, bounded by
+// timeout+readyCtxBuffer, so it does not inherit the create command's
+// deadline.
+func awaitSandboxReady(parent context.Context, name, policy string, timeout time.Duration, createOutput string, createErr error) error {
+	ctx, cancel := context.WithTimeout(parent, timeout+readyCtxBuffer)
+	defer cancel()
+
+	if createErr != nil && !sandboxExists(ctx, name) {
+		// Wrap createErr too: when openshell cannot execute at all the
+		// combined output is empty and it is the only diagnostic.
+		return fmt.Errorf("sandbox create failed: %w (output: %s)", createErr, createOutput)
+	}
+	// Sandbox exists despite any create error — continue to the polling
+	// loop, but preserve createOutput for diagnostics.
 
 	// Wait for sandbox to be fully ready (image pull can take a while).
 	deadline := time.Now().Add(timeout)
