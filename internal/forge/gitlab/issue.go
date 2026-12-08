@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -187,6 +188,63 @@ func (c *LiveClient) EnsureLabel(ctx context.Context, owner, repo, name string) 
 			return nil
 		}
 		return fmt.Errorf("create label %q: %w", name, err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// maxLabelSearchPages bounds the label search in LabelExists.
+const maxLabelSearchPages = 20
+
+// LabelExists reports whether the project, or one of its ancestor groups,
+// has a label named exactly name. GitLab's search matches substrings, so
+// the results are compared exactly; the label-by-title endpoint is not
+// used because it reads an all-digit name as a label ID.
+func (c *LiveClient) LabelExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	proj := projectPath(owner, repo)
+	for page := 1; page <= maxLabelSearchPages; page++ {
+		q := url.Values{}
+		q.Set("search", name)
+		q.Set("include_ancestor_groups", "true")
+		q.Set("per_page", "100")
+		q.Set("page", strconv.Itoa(page))
+		resp, err := c.get(ctx, fmt.Sprintf("/projects/%s/labels?%s", proj, q.Encode()))
+		if err != nil {
+			return false, fmt.Errorf("search labels for %q: %w", name, err)
+		}
+		var labels []struct {
+			Name string `json:"name"`
+		}
+		if err := decodeJSON(resp, &labels); err != nil {
+			return false, fmt.Errorf("decode labels for %q: %w", name, err)
+		}
+		for _, l := range labels {
+			if l.Name == name {
+				return true, nil
+			}
+		}
+		if len(labels) < 100 {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("search labels for %q: %w", name, forge.ErrPaginationLimit)
+}
+
+// CreateLabel creates a project label with def's metadata. GitLab answers
+// 409 Conflict when the label exists; the returned error then wraps
+// forge.ErrAlreadyExists and the existing label is unchanged.
+func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def forge.LabelDefinition) error {
+	color := newLabelColor
+	if def.Color != "" {
+		color = "#" + def.Color
+	}
+	body := map[string]string{"name": def.Name, "color": color}
+	if def.Description != "" {
+		body["description"] = def.Description
+	}
+	resp, err := c.post(ctx, fmt.Sprintf("/projects/%s/labels", projectPath(owner, repo)), body)
+	if err != nil {
+		return fmt.Errorf("create label %q: %w", def.Name, err)
 	}
 	resp.Body.Close()
 	return nil
