@@ -37,6 +37,9 @@ commands when:
   the same way on every tracker.
 - A script needs to **list a Jira project's components**, or **add or
   remove one component** on an issue without overwriting the others.
+- A script has an issue's **web URL** (such as `ORIGINATING_URL`) and
+  needs to act on that issue without parsing the URL or checking its host
+  (see [`--from-url`](#addressing-an-issue-by-url)).
 - A script needs to **read or write typed fields** of an issue, several in
   one call (for example, prioritize's Reach, Impact, Effort, Confidence,
   and RICE Score fields) without reading fullsend configuration or calling
@@ -119,6 +122,77 @@ Credentials come only from the environment:
 
 `--token` is rejected with `--tracker jira`, so the token never appears on
 the command line.
+
+## Addressing an issue by URL
+
+The commands that act on one existing issue accept `--from-url` with the
+issue's web URL in place of `--tracker`, `--project`, and `--number`.
+A script can pass the URL it was given (for example `ORIGINATING_URL`)
+and leave URL parsing, host checks, and configuration reads to the CLI:
+
+```bash
+fullsend issues get --from-url "$ORIGINATING_URL" \
+  --fullsend-dir "$FULLSEND_DIR"
+
+fullsend issues post-comment --from-url "$ORIGINATING_URL" \
+  --fullsend-dir "$FULLSEND_DIR" \
+  --marker fullsend-retro --result summary.md
+```
+
+The URL's shape selects the tracker:
+
+| Tracker | Accepted URL |
+|---------|--------------|
+| GitHub (github.com or Enterprise) | `https://<host>/<owner>/<repo>/issues/<number>`, or `/pull/<number>` where the command supports pull requests |
+| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>` |
+| Jira | `<base_url>/browse/<PROJECT>-<number>` |
+
+A trailing slash, a query string, and a fragment (such as a comment
+anchor) are ignored. A URL with credentials, percent-encoded path
+characters, or any other path is rejected with exit code `1`.
+
+**The URL must be on the configured instance.** Before any client is
+built or any request is sent, the CLI checks the URL against the instance
+the command's client talks to. A URL on any other instance exits with
+code `12`. That applies even when it names the same Jira key or the same
+repository and number:
+
+- **Jira:** the site in `connections.jira.base_url` (or the legacy
+  `tracker.jira.base_url`), including scheme, port, and any context path.
+  Requests still go through the configured `api_url` gateway; the URL
+  never changes the API endpoint.
+- **GitHub:** the instance the command's client uses. For `add-label`,
+  `remove-label`, `get-fields`, and `set-fields` this is the connection's
+  `base_url` (selected by `--connection` for labels). Otherwise, and when
+  that connection has no `base_url`, it is the client's environment
+  fallback: `GITHUB_API_URL`, default `https://api.github.com`, which
+  is `https://github.com`.
+- **GitLab:** the connection's `base_url` (labels), otherwise the first
+  set of `FULLSEND_GITLAB_URL`, `GITLAB_API_URL`, and `CI_SERVER_URL`,
+  otherwise `https://gitlab.com`.
+
+**Explicit flags.** `--tracker`, `--project`, and `--number` may still be
+passed with `--from-url`, but they must agree with it. Project names
+compare without regard to case. A contradiction exits with code `1`.
+Either `--number` or `--from-url` is required. Without `--from-url`, the
+commands behave exactly as before. The URL then still goes through each
+command's own checks, such as `allowed_targets` for label, component,
+and field changes.
+
+**Pull and merge requests.** GitHub's issue endpoints share a pull
+request's number, so `get` and `post-comment` accept a GitHub pull request
+URL. Every other command, and every command given a GitLab merge request
+URL, sends no request and exits with code `14`. A merge request number is
+never used as an issue number.
+
+**Which commands accept it:**
+
+| Command | `--from-url` |
+|---------|--------------|
+| `get`, `post-comment` | Yes, including GitHub pull requests |
+| `transition`, `add-label`, `remove-label`, `add-component`, `remove-component`, `get-fields`, `set-fields` | Yes, issues only |
+| `create`, `find-duplicates`, `list-components` | No. These address a project, not an issue. Pass `--project`; an originating URL never redirects where a new issue is filed or searched |
+| `link` | No. Its two endpoints are Jira keys passed as `--from` and `--to` |
 
 ## `fullsend issues get`
 
@@ -295,7 +369,8 @@ esac
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
 | `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`) |
-| `--number` | Yes | Issue number (must be a positive integer) |
+| `--number` | Yes, unless `--from-url` | Issue number (must be a positive integer) |
+| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`; a GitHub pull request URL is accepted. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fields` | Jira only | Comma-separated Jira custom field IDs (`customfield_<digits>`) to include under `custom_fields`. Repeatable. |
 | `--max-comments` | No | Keep only the newest N comments, oldest first (default `0`: all) |
@@ -723,7 +798,8 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
 | `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`) |
-| `--number` | Yes | Issue number (must be a positive integer) |
+| `--number` | Yes, unless `--from-url` | Issue number (must be a positive integer) |
+| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`; a GitHub pull request URL is accepted. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
 | `--marker` | Yes | Marker identifying this agent's comments (e.g. `<!-- fullsend:my-agent -->`). GitHub/GitLab: hidden HTML comment in body. Jira: comment entity property. |
 | `--result` | No | Path to comment body file, or `-` for stdin (default: `-`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
@@ -875,7 +951,8 @@ and sends no update.
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
 | `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub), the full project path (GitLab), or project key (Jira, default: `tracker.jira.project`). Must be an [allowed destination](#allowed-destinations) |
-| `--number` | Yes | Issue number (Jira: the issue is `PROJECT-<number>`) |
+| `--number` | Yes, unless `--from-url` | Issue number (Jira: the issue is `PROJECT-<number>`) |
+| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
 | `--label` | Yes | Label name |
 | `--only-if-exists` | No | `add-label` only. Add the label only if the tracker already knows it; otherwise change nothing and exit with code `13`. Cannot be combined with `--color` or `--description` |
 | `--color` | No | `add-label` only. Color for a label definition the command creates: six hexadecimal digits, with or without a leading `#` (e.g. `0e8a16`). Ignored for Jira |
@@ -1005,7 +1082,8 @@ project.
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `14` |
 | `--project` | No | Jira project key (default: `tracker.jira.project`). Must be listed in `allowed_targets.projects`. The issue is `PROJECT-<number>` |
-| `--number` | Yes | Issue number |
+| `--number` | Yes, unless `--from-url` | Issue number |
+| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
 | `--component` | Yes | Component name, matched exactly |
 | `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the [Jira connection settings](#jira-connection-settings) |
@@ -1292,7 +1370,8 @@ version or later. `fullsend issues get --fields` is unchanged.
 | `--tracker` | Yes (unless config default set) | Tracker backend: `jira`, `github`, or `gitlab` |
 | `--project` | No (Jira), Yes (GitHub, GitLab) | Jira project key (default: `tracker.jira.project`, or the one project of the Jira sources on `connections.jira`), GitHub `owner/repo`, or the GitLab full project path (`group/project`) |
 | `--github-project` | No (GitHub only) | `OWNER/NUMBER` of a GitHub Project whose fields are the visible fields, instead of the repository's native issue fields |
-| `--number` | Yes | Issue number |
+| `--number` | Yes, unless `--from-url` | Issue number |
+| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
 | `--field` | Yes, repeatable | A field to read (`NAME` or `NAME:TYPE`) or write (`NAME:TYPE=VALUE`). `TYPE` is `string`, `number`, or `date`. Commas in a value do not split it |
 | `--hidden` | No | Use hidden storage instead of visible tracker fields, for every field of the call |
 | `--token` | No | GitHub or GitLab token override (GitLab default: `GITLAB_TOKEN`). Not accepted for Jira, which reads its credentials from the environment |
@@ -1332,7 +1411,10 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 | `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
 
 `--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token`
-follow the connection and authentication rules above. Jira rejects `--token`;
+follow the connection and authentication rules above. `--from-url` can
+replace `--tracker`, `--project`, and `--number` (see
+[Addressing an issue by URL](#addressing-an-issue-by-url)); a
+GitHub pull request or GitLab merge request URL exits with code `14`. Jira rejects `--token`;
 credentials remain in the existing environment variables. `--number` must be
 positive. GitHub pull request numbers are rejected before any write. Jira requires
 its connection settings in the configuration directory. The target project must be
