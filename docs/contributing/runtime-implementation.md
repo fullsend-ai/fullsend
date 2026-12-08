@@ -1793,3 +1793,10 @@ to Pi at `PI_VERSION` from `images/sandbox/Containerfile`:
 ```bash
 node --test internal/runtime/pi_extension/fullsend-tools.test.mjs
 ```
+
+Without the variable, the tests named `real Pi ...` are skipped. CI does not
+skip them. On every pull request and merge-queue run, the `test` job in
+`.github/workflows/lint.yml` installs that Pi version, sets
+`FULLSEND_TEST_PI_BIN`, and runs `make script-test` and
+`TestPiBootstrap_DirectMCPRealPi`. A pull request that changes `PI_VERSION`
+runs them against the new version.

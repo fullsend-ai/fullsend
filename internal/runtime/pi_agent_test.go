@@ -92,6 +92,8 @@ func TestParsePiAgent_ToolArgSpecs(t *testing.T) {
 			wantTools: []string{"Agent", "Task", "Read"}, want: []string{"Agent()", "Task( )"}},
 		{name: "after a bare entry, listed once", tools: `"Read, Read(src/**), Read(src/**)"`,
 			wantTools: []string{"Read"}, want: []string{"Read(src/**)"}},
+		{name: "an entry with no name is dropped", tools: `"(x), Read"`,
+			wantTools: []string{"Read"}},
 		{name: "list form", tools: "\n  - mcp__docs__search(query)\n  - Bash(go, make)\n  - Agent(Explore, worker)",
 			wantTools: []string{"mcp__docs__search", "Bash", "Agent"}, wantBash: []string{"go", "make"},
 			want: []string{"mcp__docs__search(query)", "Agent(Explore, worker)"}},

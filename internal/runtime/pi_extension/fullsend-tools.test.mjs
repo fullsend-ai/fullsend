@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { childArgs, childTools } from "./fullsend-agent.js";
-import { initializeSelector, selectTools, SELECTION_EXIT } from "./fullsend-tools.js";
+import toolSelector, { initializeSelector, selectTools, SELECTION_EXIT } from "./fullsend-tools.js";
 
 const native = (name = "inspect_record", path = "/vetted/inspect_record/index.js") => ({ name, exposure: "direct", sourceInfo: { path } });
 const manifest = (tools = ["inspect_record"]) => ({ strictTools: true, tools, nativeTools: ["inspect_record"], extensions: [{ path: "/vetted/inspect_record" }] });
@@ -18,6 +18,34 @@ test("missing, ambiguous and non-vetted registrations fail", () => {
     assert.throws(() => selectTools(manifest(), registry));
   }
   assert.throws(() => selectTools(manifest(), [{ ...native(), exposure: "hidden" }]), /hidden/);
+});
+// The origin check compares resolved paths: the tool's source must be a vetted
+// extension's own path or lie below it.
+test("a native tool is trusted only from inside a vetted extension path", () => {
+  const vetted = [{ path: "/vetted/inspect_record" }];
+  const from = (path, extensions) =>
+    selectTools({ ...manifest(), extensions }, [{ name: "inspect_record", exposure: "direct", sourceInfo: { path } }]);
+  for (const path of ["/vetted/inspect_record", "/vetted/inspect_record/index.js", "/vetted/inspect_record/lib/deep/tool.js", "/vetted/inspect_record/lib/../index.js"]) {
+    assert.deepEqual(from(path, vetted), ["inspect_record"], path);
+  }
+  assert.deepEqual(from("/vetted/inspect_record/index.js", [{ path: "/vetted/other" }, { path: "/vetted/inspect_record/" }]), ["inspect_record"]);
+  const outside = /native tool is not supplied by a vetted extension: inspect_record/;
+  for (const path of [
+    "/vetted/inspect_record/../other/index.js", // climbs out with ..
+    "/vetted/inspect_record/lib/../../index.js",
+    "/vetted/inspect_record-other/index.js", // the directory name is only a prefix
+    "/vetted/inspect_recor/index.js",
+    "/vetted/index.js", // beside the directory
+    "/vetted", // its parent
+    "/",
+    undefined, null, 42, // no path to check
+  ]) {
+    assert.throws(() => from(path, vetted), outside, String(path));
+  }
+  assert.throws(() => selectTools(manifest(), [{ name: "inspect_record", exposure: "direct" }]), outside);
+  for (const extensions of [undefined, [], [{}], [{ path: 42 }], [{ path: "/vetted/other" }]]) {
+    assert.throws(() => from("/vetted/inspect_record/index.js", extensions), outside);
+  }
 });
 test("session startup fails before activating a missing native tool", () => {
   const handlers = {};
@@ -57,6 +85,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// CI sets this: the `test` job in .github/workflows/lint.yml installs the Pi
+// version pinned in images/sandbox/Containerfile before `make script-test`, so
+// the real Pi tests below run on every pull request and merge-queue run.
 const realPi = process.env.FULLSEND_TEST_PI_BIN;
 const selectorPath = fileURLToPath(new URL("./fullsend-tools.js", import.meta.url));
 
@@ -157,6 +188,72 @@ test("real Pi refuses a modified manifest before inference", { skip: !realPi }, 
  const result = await actualSelection({ exercise: true, corruptManifest: true });
  assert.equal(result.code, SELECTION_EXIT, result.stderr);
  assert.doesNotMatch(result.stderr, /MODEL_START|EXECUTED=/);
+});
+
+test("real Pi refuses a malformed child selection before inference", { skip: !realPi }, async () => {
+ const result = await actualSelection({ exercise: true, child: { tools: ["inspect_record"], activeTools: ["bash"] } });
+ assert.equal(result.code, SELECTION_EXIT, result.stderr);
+ assert.match(result.stderr, /\[fullsend-tools\] invalid child selection/);
+ assert.doesNotMatch(result.stderr, /MODEL_START|EXECUTED=/);
+});
+
+// The child flag is read by the extension entry point, so drive that: a
+// manifest on disk with its digest, the reserved flag on the command line, and
+// process.exit made to throw so the test sees where the run would have stopped.
+test("a malformed child selection exits before any tool is active", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fullsend-child-flag-"));
+  const bytes = JSON.stringify(manifest(["inspect_record", "read"]));
+  const manifestPath = join(dir, "manifest.json"); writeFileSync(manifestPath, bytes);
+  const env = { FULLSEND_PI_MANIFEST: manifestPath, FULLSEND_PI_MANIFEST_SHA256: createHash("sha256").update(bytes).digest("hex") };
+  const saved = Object.keys(env).map((key) => [key, process.env[key]]);
+  const argv = process.argv;
+  t.after(() => {
+    process.argv = argv;
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  Object.assign(process.env, env);
+  process.argv = [...argv, "--fullsend-selected-tools"];
+  const errors = [];
+  t.mock.method(console, "error", (message) => { errors.push(message); });
+  t.mock.method(process, "exit", (code) => { throw Object.assign(new Error("process.exit"), { exitCode: code }); });
+
+  const start = (flag) => {
+    const handlers = {}; const run = { active: null, exit: null };
+    const pi = {
+      registerFlag: () => {}, getFlag: () => flag,
+      on: (name, fn) => { (handlers[name] ??= []).push(fn); },
+      getAllTools: () => [native(), { name: "read" }], getActiveTools: () => run.active ?? [], setActiveTools: (names) => { run.active = [...names]; },
+    };
+    toolSelector(pi);
+    try { for (const fn of handlers.session_start) fn(); } catch (err) {
+      if (!("exitCode" in err)) throw err;
+      run.exit = err.exitCode;
+    }
+    return run;
+  };
+
+  // A well-formed selection narrows the parent's tools and starts.
+  assert.deepEqual(start(JSON.stringify({ tools: ["inspect_record"], activeTools: ["inspect_record"] })), { active: ["inspect_record"], exit: null });
+  assert.deepEqual(errors, []);
+
+  const invalid = /^\[fullsend-tools\] invalid child selection$/;
+  const unreadable = /^\[fullsend-tools\] /;
+  for (const [flag, message] of [
+    [JSON.stringify({ tools: "inspect_record", activeTools: [] }), invalid], // tools is not a list
+    [JSON.stringify({ tools: ["inspect_record"] }), invalid], // no active list
+    [JSON.stringify({ tools: ["mcp__docs__*"], activeTools: [] }), invalid], // a pattern, not a resolved name
+    [JSON.stringify({ tools: [42], activeTools: [] }), invalid], // a name that is not a string
+    [JSON.stringify({ tools: ["inspect_record"], activeTools: ["read"] }), invalid], // active outside tools
+    ["null", unreadable],
+    ["{", unreadable], // not JSON
+    [undefined, unreadable], // the flag has no value
+  ]) {
+    errors.length = 0;
+    assert.deepEqual(start(flag), { active: null, exit: SELECTION_EXIT }, String(flag));
+    assert.equal(errors.length, 1, String(flag));
+    assert.match(errors[0], message, String(flag));
+  }
 });
 
 test("MCP patterns preserve late, deferred and active tool permissions", () => {
