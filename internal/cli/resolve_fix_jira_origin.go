@@ -8,12 +8,17 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 // The workflow calls this without Jira credentials, after fix authorization
 // and before forwarding any Jira secrets into the run action. Run rechecks
 // the live description before attaching the provider.
-func newResolveFixJiraOriginCmd() *cobra.Command {
+func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge.Client, error)) *cobra.Command {
+	newClient := resolvePostReviewClient
+	if len(factories) > 0 {
+		newClient = factories[0]
+	}
 	var repo, platform, directory, baseURL string
 	var number int
 	cmd := &cobra.Command{
@@ -36,7 +41,7 @@ func newResolveFixJiraOriginCmd() *cobra.Command {
 			if err == nil {
 				conn := lookupJiraConn(cfg)
 				if _, err := conn.get(); err == nil {
-					client, err := resolvePostReviewClient(platform, "", baseURL)
+					client, err := newClient(platform, "", baseURL)
 					if err == nil {
 						origin = fetchFixJiraOrigin(cmd.Context(), client, repo, number, conn)
 					}

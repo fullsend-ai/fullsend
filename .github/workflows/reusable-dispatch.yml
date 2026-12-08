@@ -2548,8 +2548,16 @@ jobs:
           PR_NUMBER: ${{ steps.context.outputs.pr_number }}
         run: |
           set -euo pipefail
-          status=$(fullsend resolve-fix-jira-origin --repo "${SOURCE_REPO}" \
-            --pr "${PR_NUMBER}" --fullsend-dir .fullsend | jq -r '.status')
+          status=unavailable
+          if result=$(fullsend resolve-fix-jira-origin --repo "${SOURCE_REPO}" \
+            --pr "${PR_NUMBER}" --fullsend-dir .fullsend); then
+            if ! status=$(printf '%s' "${result}" | jq -ser 'select(length == 1) | .[0].status | select(type == "string" and test("^[a-z_]+$"))'); then
+              status=unavailable
+              echo "::warning::Invalid Jira origin result; Jira access is disabled for this fix run"
+            fi
+          else
+            echo "::warning::Jira origin lookup failed; Jira access is disabled for this fix run"
+          fi
           echo "status=${status}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout target repository at PR HEAD

@@ -1266,6 +1266,12 @@ fullsend_check_ci_server_origin() {
 }
 # END fullsend_check_ci_server_origin
 if ! fullsend_check_ci_server_origin; then exit 1; fi
+_FS_ARTIFACT_POLICY_FILE=$(mktemp "${TMPDIR:-/tmp}/fullsend-artifact-policy.XXXXXXXX")
+_FS_EXIT_CLEANUP+=("${_FS_ARTIFACT_POLICY_FILE}")
+_FS_POLICY_ARGS=()
+if fullsend run --help | grep -F -- '--artifact-policy-file' >/dev/null; then
+  _FS_POLICY_ARGS+=(--artifact-policy-file "${_FS_ARTIFACT_POLICY_FILE}")
+fi
 # Protected Jira variables are inherited by this runner job. Keep them out
 # of a non-Jira-originated fix launch; the runtime rechecks before attaching
 # the provider. The lookup itself receives only the forge credential.
@@ -1299,6 +1305,7 @@ fullsend run "${STAGE}" \
   --run-url "${CI_PIPELINE_URL}" \
   --status-repo "${FULLSEND_PINNED_PROJECT_PATH}" \
   --status-number "${MR_NUMBER:-${STATUS_IID:-0}}" \
+  ${_FS_POLICY_ARGS[@]+"${_FS_POLICY_ARGS[@]}"} \
   ${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}
 RUN_STATUS=$?
 set -e
@@ -1326,6 +1333,7 @@ if _FS_ARTIFACT_LEVEL=$(fullsend prepare-artifacts \
   --output-dir "${CI_PROJECT_DIR}/output" \
   --artifact-dir "${_FS_ARTIFACT_DIR}" \
   --fullsend-dir .fullsend \
+  --run-policy-file "${_FS_ARTIFACT_POLICY_FILE}" \
   ${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}); then
   echo "Run artifact content level: ${_FS_ARTIFACT_LEVEL}"
   # GitLab archives an empty directory that matches artifacts: paths, so

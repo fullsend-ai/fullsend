@@ -266,6 +266,7 @@ fullsend
 │   ├── --mr-iid <int>                       #   Merge request IID (required)
 │   ├── --gitlab-url <url>                   #   GitLab instance URL (default: https://gitlab.com)
 │   └── --token <string>                     #   GitLab token (default: $GITLAB_TOKEN)
+├── resolve-fix-jira-origin                   # Check a fix PR/MR's Jira origin against trusted connection settings
 ├── ci                                       # Hidden workflow helpers
 │   └── check-e2e-authorization [PR] [OWNER/REPO]
 │       ├── --pr <int>                       #   Pull request number (default: positional or PR_NUMBER)

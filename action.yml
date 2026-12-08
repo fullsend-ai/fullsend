@@ -416,7 +416,10 @@ runs:
           echo "::warning::Release download failed; falling back to source build"
         fi
         echo "::add-mask::${GH_TOKEN}"
-        SRC="${RUNNER_TEMP}/fullsend-src"
+        # Each invocation builds in a fresh checkout, including install-only
+        # followed by a real agent in the same job.
+        SRC="$(mktemp -d "${RUNNER_TEMP}/fullsend-src.XXXXXXXX")"
+        echo "source-dir=${SRC}" >> "${GITHUB_OUTPUT}"
         REMOTE="https://x-access-token:${GH_TOKEN}@github.com/fullsend-ai/fullsend.git"
         echo "Cloning fullsend at ref: ${SOURCE_REF}"
         git init "${SRC}"
@@ -436,17 +439,19 @@ runs:
       if: steps.detect.outputs.install-method == 'source' || steps.download-release.outcome == 'failure'
       uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
       with:
-        go-version-file: ${{ runner.temp }}/fullsend-src/go.mod
-        cache-dependency-path: ${{ runner.temp }}/fullsend-src/go.sum
+        go-version-file: ${{ steps.clone-source.outputs.source-dir }}/go.mod
+        cache-dependency-path: ${{ steps.clone-source.outputs.source-dir }}/go.sum
 
     - name: Build fullsend from source
       id: build-source
       if: steps.detect.outputs.install-method == 'source' || steps.download-release.outcome == 'failure'
       shell: bash
+      env:
+        SOURCE_DIR: ${{ steps.clone-source.outputs.source-dir }}
       run: |
         set -euo pipefail
         mkdir -p "${RUNNER_TEMP}/fullsend"
-        cd "${RUNNER_TEMP}/fullsend-src"
+        cd "${SOURCE_DIR}"
         make go-build
         cp bin/fullsend "${RUNNER_TEMP}/fullsend/fullsend"
         echo "${RUNNER_TEMP}/fullsend" >> "${GITHUB_PATH}"
@@ -576,6 +581,18 @@ runs:
         echo "path=${path}" >> "${GITHUB_OUTPUT}"
         printf '%s' "${bundle}" > "${path}"
 
+    # The policy path is runner-owned and outside both output/ and the target
+    # checkout. A fresh empty file fails closed if startup never records it.
+    - name: Allocate run artifact policy
+      id: artifact-policy
+      if: inputs.agent != '__install_only__'
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        path="$(mktemp "${RUNNER_TEMP}/fullsend-artifact-policy.XXXXXXXX")"
+        echo "path=${path}" >> "${GITHUB_OUTPUT}"
+
     - name: Run fullsend
       id: run
       if: inputs.agent != '__install_only__'
@@ -598,6 +615,7 @@ runs:
         FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}
         FULLSEND_JIRA_CLIENT_ID: ${{ inputs.jira-client-id }}
         FULLSEND_JIRA_CLIENT_SECRET: ${{ inputs.jira-client-secret }}
+        ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
       run: |
         set -euo pipefail
         if [[ -z "${FULLSEND_JIRA_TOKEN}" ]]; then
@@ -638,12 +656,19 @@ runs:
         if [[ -n "${MINT_URL}" ]]; then
           MINT_FLAGS+=(--mint-url "${MINT_URL}")
         fi
+        POLICY_FLAGS=()
+        # Older CLIs can still run ordinary fixes. Without a recorded policy
+        # the artifact step withholds the upload.
+        if fullsend run --help | grep -F -- '--artifact-policy-file' >/dev/null; then
+          POLICY_FLAGS+=(--artifact-policy-file "${ARTIFACT_POLICY_FILE}")
+        fi
         # Replace this shell so Actions cancellation signals reach the CLI.
         exec fullsend run "${AGENT}" \
           --fullsend-dir "${FULLSEND_DIR}" \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --target-repo "${TARGET_REPO}" \
           "${STATUS_FLAGS[@]+"${STATUS_FLAGS[@]}"}" \
+          "${POLICY_FLAGS[@]+"${POLICY_FLAGS[@]}"}" \
           "${MINT_FLAGS[@]+"${MINT_FLAGS[@]}"}"
 
     # fullsend run deletes the staged bundle as soon as it reads it; this
@@ -722,6 +747,7 @@ runs:
       shell: bash
       env:
         FULLSEND_DIR: ${{ inputs.fullsend-dir }}
+        ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
       run: |
         set -uo pipefail
         FULLSEND_DIR="${FULLSEND_DIR:-${GITHUB_WORKSPACE}}"
@@ -730,7 +756,8 @@ runs:
         if LEVEL="$(fullsend prepare-artifacts \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --artifact-dir "${ARTIFACT_DIR}" \
-          --fullsend-dir "${FULLSEND_DIR}")"; then
+          --fullsend-dir "${FULLSEND_DIR}" \
+          --run-policy-file "${ARTIFACT_POLICY_FILE}")"; then
           echo "Run artifact content level: ${LEVEL}"
         else
           LEVEL="unresolved"
@@ -748,6 +775,13 @@ runs:
           fi
         fi
         echo "level=${LEVEL}" >> "${GITHUB_OUTPUT}"
+
+    - name: Remove run artifact policy
+      if: always() && steps.artifact-policy.outputs.path != ''
+      shell: bash
+      env:
+        ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
+      run: rm -f -- "${ARTIFACT_POLICY_FILE}"
 
     - name: Upload fullsend artifacts
       if: always() && inputs.agent != '__install_only__' && contains(fromJSON('["all","metadata"]'), steps.prepare-artifacts.outputs.level)

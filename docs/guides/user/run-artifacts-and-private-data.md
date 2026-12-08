@@ -351,3 +351,12 @@ business text.
 `fullsend prepare-artifacts` builds a filtered copy at the level you set, and
 CI uploads only that copy. The field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).
+
+A Jira-enabled fix keeps its GitHub or GitLab event identity, while applying
+the stricter of its forge and Jira settings for both progress logs and
+artifacts. Before sandbox startup, the runner records the artifact policy
+in a fresh host-only file. CI passes that file to
+`prepare-artifacts --run-policy-file`; it does not read the decision from
+sandbox output or look up the PR description again. Missing or invalid
+policy files withhold the upload. Older CLIs still run ordinary fixes,
+but this artifact handoff requires a CLI with `run --artifact-policy-file`.

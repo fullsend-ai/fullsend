@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 // FULLSEND_JIRA_ORIGIN describes the runner's origin lookup, not the event's
@@ -31,10 +33,15 @@ type fixJiraOrigin struct {
 	URL    string `json:"url,omitempty"`
 }
 
+// Dependencies belong to this invocation; tests do not replace process-wide
+// HTTP transports or Jira discovery options.
+type fixJiraDependencies struct {
+	newClient func() (forge.Client, error)
+	discover  jiraGatewayDiscoverer
+}
+
 var workItemMarkerStart = regexp.MustCompile(`(?i)<!--\s*fullsend:work-item\b`)
 var workItemMarker = regexp.MustCompile(`^<!-- fullsend:work-item (\{[^\r\n]*\}) -->$`)
-var originJiraKey = regexp.MustCompile(`^[A-Z][A-Z0-9]*-[1-9][0-9]*$`)
-var originJiraHost = regexp.MustCompile(`^[a-zA-Z0-9-]+\.atlassian\.net$`)
 
 // readFixJiraOrigin consumes the record written by agents' post-code script.
 // Parse Markdown so fenced/indented code and code spans remain examples.
@@ -94,11 +101,11 @@ func readFixJiraOrigin(body string) fixJiraOrigin {
 	}
 	var record map[string]string
 	if err := json.Unmarshal([]byte(match[1]), &record); err != nil || len(record) != 3 ||
-		record["source"] != "jira" || !originJiraKey.MatchString(record["key"]) {
+		record["source"] != "jira" || !jiraWorkItemKeyPattern.MatchString(record["key"]) {
 		return invalid
 	}
 	u, err := url.Parse(record["url"])
-	if err != nil || u.Scheme != "https" || u.User != nil || !originJiraHost.MatchString(u.Host) ||
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Port() != "" ||
 		u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Path != "/browse/"+record["key"] {
 		return invalid
 	}
@@ -128,10 +135,21 @@ func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, n
 	if err != nil {
 		return unavailable
 	}
-	if strings.TrimRight(configured.BaseURL, "/") != strings.Split(origin.URL, "/browse/")[0] {
+	base, _ := url.Parse(strings.TrimRight(configured.BaseURL, "/"))
+	issue, _ := url.Parse(origin.URL)
+	if !strings.EqualFold(base.Host, issue.Host) || base.Scheme != issue.Scheme || issue.Path != base.Path+"/browse/"+origin.Key {
 		return fixJiraOrigin{Status: "tenant_mismatch"}
 	}
 	return origin
+}
+
+// runProviderPlan keeps the effective definitions used by the Jira gate and
+// provider creation identical. In particular, removing a local Jira provider
+// must never activate a URL definition it shadowed.
+type runProviderPlan struct {
+	local, all []harness.ProviderDef
+	resolved   []resolve.ResolvedProvider
+	shadowed   []string
 }
 
 // gateFixJiraProvider runs only for the built-in fix entry point, before
@@ -139,7 +157,7 @@ func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, n
 // so removing the bare name cannot leave a second copy attached.
 func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir string, number int, offline bool, h *harness.Harness,
 	resolved *resolve.ResolveResult, conn jiraConn, getenv func(string) string,
-	newClient func() (forge.Client, error)) (*fixJiraOrigin, error) {
+	newClient func() (forge.Client, error), plans ...*runProviderPlan) (*fixJiraOrigin, error) {
 	// Local runs may leave --forge unset; the forge client defaults to GitHub.
 	if platform == "" {
 		platform = "github"
@@ -159,22 +177,19 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 			return nil, fmt.Errorf("loading fix provider definitions: %w", err)
 		}
 	}
-	selected := slices.Contains(h.Providers, "jira")
-	names := []string{"jira"}
-	for _, provider := range local {
+	resolved.Providers = dedupResolvedProviders(resolved.Providers)
+	defs := appendEmbeddedProviderDefs(local, resolved.Providers, h.Providers, ui.New(io.Discard))
+	all, selectedResolved, shadowed := mergeProviderDefs(defs, resolved.Providers)
+	var names []string
+	for _, provider := range all {
 		if strings.EqualFold(provider.Type, jiraProviderType) {
-			selected = true
 			names = append(names, provider.Name)
 		}
 	}
-	for _, provider := range resolved.Providers {
-		if strings.EqualFold(provider.Def.Type, jiraProviderType) {
-			selected = true
-			names = append(names, provider.Def.Name)
-		}
-	}
+	// Drop shadowed URL definitions before filtering so no fallback is revived.
+	resolved.Providers = selectedResolved
 	origin := fixJiraOrigin{Status: "not_configured"}
-	if selected {
+	if len(names) > 0 {
 		origin.Status = "unavailable"
 		if !offline {
 			client, err := newClient()
@@ -192,8 +207,13 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 	if origin.Status != "available" {
 		h.Providers = slices.DeleteFunc(h.Providers, func(name string) bool { return slices.Contains(names, name) })
 		resolved.Providers = slices.DeleteFunc(resolved.Providers, func(p resolve.ResolvedProvider) bool {
-			return strings.EqualFold(p.Def.Type, jiraProviderType)
+			return slices.Contains(names, p.Def.Name)
 		})
+		all = slices.DeleteFunc(all, func(p harness.ProviderDef) bool { return slices.Contains(names, p.Name) })
+		local = slices.DeleteFunc(local, func(p harness.ProviderDef) bool { return slices.Contains(names, p.Name) })
+	}
+	if len(plans) > 0 && plans[0] != nil {
+		*plans[0] = runProviderPlan{local: local, all: all, resolved: resolved.Providers, shadowed: shadowed}
 	}
 	return &origin, nil
 }

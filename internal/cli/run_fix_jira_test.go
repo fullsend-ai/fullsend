@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,7 +39,7 @@ func TestReadFixJiraOrigin(t *testing.T) {
 		{"earlier footer", fixOriginBody + "\n\n### Post-script verification\n", "invalid_origin"},
 		{"wrong source", strings.Replace(fixOriginBody, `"jira"`, `"github"`, 1), "invalid_origin"},
 		{"mismatched URL", strings.Replace(fixOriginBody, "/browse/PROJ-42", "/browse/PROJ-43", 1), "invalid_origin"},
-		{"wrong host", strings.Replace(fixOriginBody, "example.atlassian.net", "evil.example", 1), "invalid_origin"},
+		{"custom host", strings.Replace(fixOriginBody, "example.atlassian.net", "jira.example.com", 1), "available"},
 		{"query", strings.Replace(fixOriginBody, `/browse/PROJ-42"`, `/browse/PROJ-42?x=1"`, 1), "invalid_origin"},
 		{"extra JSON key", strings.Replace(fixOriginBody, `"source":`, `"extra":"x","source":`, 1), "invalid_origin"},
 		{"non-string JSON", strings.Replace(fixOriginBody, `"key":"PROJ-42"`, `"key":42`, 1), "invalid_origin"},
@@ -63,7 +61,7 @@ func TestReadFixJiraOrigin(t *testing.T) {
 			assert.Equal(t, tc.status, origin.Status)
 			if origin.Status == "available" {
 				assert.Equal(t, "PROJ-42", origin.Key)
-				assert.Equal(t, "https://example.atlassian.net/browse/PROJ-42", origin.URL)
+				assert.Contains(t, tc.body, origin.URL)
 			} else {
 				assert.Empty(t, origin.Key)
 				assert.Empty(t, origin.URL)
@@ -105,6 +103,55 @@ func TestFetchFixJiraOrigin(t *testing.T) {
 	client.PullRequestInfos["org/repo/42"] = info
 	assert.Equal(t, "fork", fetchFixJiraOrigin(context.Background(), client, "org/repo", 42, jiraTracking(testJiraSite, "")).Status)
 	assert.Equal(t, "unavailable", fetchFixJiraOrigin(context.Background(), nil, "org/repo", 42, jiraConn{}).Status)
+}
+
+func TestFixJiraOriginConnectionCompatibility(t *testing.T) {
+	for _, site := range []string{"https://nested.example.atlassian.net", "https://jira.example.com"} {
+		body := strings.ReplaceAll(fixOriginBody, testJiraSite, site)
+		body = strings.ReplaceAll(body, "PROJ-42", "OLD_PROJ-42")
+		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(site, ""))
+		assert.Equal(t, "available", got.Status)
+		assert.Equal(t, "OLD_PROJ-42", got.Key)
+		got = fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(testJiraSite, ""))
+		assert.Equal(t, "tenant_mismatch", got.Status)
+	}
+	for _, raw := range []string{"http://jira.example.com", "https://user@jira.example.com", "https://jira.example.com:8443", "https://jira.example.com?token=x", "https://jira.example.com#fragment"} {
+		assert.Equal(t, "invalid_origin", readFixJiraOrigin(strings.ReplaceAll(fixOriginBody, testJiraSite, raw)).Status)
+	}
+}
+
+func TestGateFixJiraProviderPrecedence(t *testing.T) {
+	for _, localJira := range []bool{false, true} {
+		t.Run(fmt.Sprint(localJira), func(t *testing.T) {
+			dir := t.TempDir()
+			localType, remoteType := "unrelated", jiraProviderType
+			if localJira {
+				localType, remoteType = remoteType, localType
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "alias.yaml"), []byte("name: alias\ntype: "+localType+"\n"), 0o600))
+			h := &harness.Harness{Providers: []string{"alias"}}
+			resolved := &resolve.ResolveResult{Providers: []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "alias", Type: remoteType}}}}
+			var plan runProviderPlan
+			lookups := 0
+			origin, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 42, false, h, resolved,
+				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo"}),
+				func() (forge.Client, error) { lookups++; return fixOriginClient("No origin"), nil }, &plan)
+			require.NoError(t, err)
+			assert.Empty(t, resolved.Providers, "a shadowed remote must never become active")
+			if localJira {
+				assert.Equal(t, "no_origin", origin.Status)
+				assert.Empty(t, h.Providers)
+				assert.Empty(t, plan.all)
+				assert.Equal(t, 1, lookups)
+			} else {
+				assert.Equal(t, "not_configured", origin.Status)
+				assert.Equal(t, []string{"alias"}, h.Providers)
+				require.Len(t, plan.all, 1)
+				assert.Equal(t, "unrelated", plan.all[0].Type)
+				assert.Zero(t, lookups)
+			}
+		})
+	}
 }
 
 func TestGateFixJiraProvider(t *testing.T) {
@@ -209,37 +256,24 @@ func TestResolveFixJiraOriginCommand(t *testing.T) {
 			"connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n",
 		} {
 			t.Run(platform+configText[:7], func(t *testing.T) {
-				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					assert.Equal(t, http.MethodGet, r.Method)
-					if platform == "github" {
-						assert.Equal(t, "/repos/org/repo/pulls/42", r.URL.Path)
-						_ = json.NewEncoder(w).Encode(map[string]any{"number": 42, "body": fixOriginBody,
-							"head": map[string]any{"repo": map[string]any{"full_name": "org/repo"}},
-							"base": map[string]any{"repo": map[string]any{"full_name": "org/repo"}}})
-					} else {
-						assert.Contains(t, r.URL.Path, "merge_requests/42")
-						_ = json.NewEncoder(w).Encode(map[string]any{"iid": 42, "description": fixOriginBody, "source_project_id": 1, "target_project_id": 1})
-					}
-				}))
-				t.Cleanup(srv.Close)
-				old := http.DefaultTransport
-				http.DefaultTransport = srv.Client().Transport
-				t.Cleanup(func() { http.DefaultTransport = old })
-				t.Setenv("GH_TOKEN", "fixture-token")
-				t.Setenv("GITLAB_TOKEN", "fixture-token")
-				t.Setenv("GITHUB_API_URL", srv.URL)
-				t.Setenv("GITLAB_API_URL", srv.URL)
 				dir := t.TempDir()
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(configText), 0o600))
 				var out bytes.Buffer
-				cmd := newResolveFixJiraOriginCmd()
+				lookups := 0
+				cmd := newResolveFixJiraOriginCmd(func(gotPlatform, token, baseURL string) (forge.Client, error) {
+					lookups++
+					assert.Equal(t, platform, gotPlatform)
+					assert.Empty(t, token)
+					assert.Empty(t, baseURL)
+					return fixOriginClient(fixOriginBody), nil
+				})
 				cmd.SetOut(&out)
 				cmd.SetArgs([]string{"--repo", "org/repo", "--pr", "42", "--forge", platform, "--fullsend-dir", dir})
 				require.NoError(t, cmd.Execute())
 				var origin fixJiraOrigin
 				require.NoError(t, json.Unmarshal(out.Bytes(), &origin))
 				assert.Equal(t, "available", origin.Status)
-				assert.NotContains(t, out.String(), "fixture-token")
+				assert.Equal(t, 1, lookups)
 				assert.NotContains(t, out.String(), "Description")
 			})
 		}
@@ -289,11 +323,13 @@ func TestFixJiraOriginEnvironment(t *testing.T) {
 
 func TestRunAgentFixJiraProviderGate(t *testing.T) {
 	for _, platform := range []string{"github", "gitlab"} {
-		for _, body := range []string{fixOriginBody, "No Jira origin", fixOriginMarker} {
-			t.Run(platform+"/"+readFixJiraOrigin(body).Status, func(t *testing.T) {
+		for _, tc := range []struct{ body, failure string }{
+			{fixOriginBody, ""}, {"No Jira origin", ""}, {fixOriginMarker, ""}, {fixOriginBody, "discovery"}, {fixOriginBody, "token"},
+		} {
+			body := tc.body
+			t.Run(platform+"/"+readFixJiraOrigin(body).Status+"/"+tc.failure, func(t *testing.T) {
 				unsetJiraToken(t)
 				t.Setenv("GITHUB_ACTIONS", "false")
-				t.Setenv("GH_TOKEN", "fixture-forge-token")
 				t.Setenv("GITLAB_TOKEN", "stale-token")
 				t.Setenv(forge.SecretGitLabCoderToken, "selected-coder-token")
 				t.Setenv("GITHUB_EVENT_PATH", "")
@@ -301,39 +337,12 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 				t.Setenv("PR_NUMBER", "42")
 				t.Setenv("FULLSEND_JIRA_CLIENT_ID", testJiraClientID)
 				t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", testJiraClientSecret)
-				calls := stubJiraProvider(t, time.Hour, nil)
-				prServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if platform == "gitlab" {
-						assert.Contains(t, r.URL.Path, "merge_requests/42")
-						assert.Equal(t, "selected-coder-token", r.Header.Get("PRIVATE-TOKEN"), "origin lookup must follow role selection")
-						_ = json.NewEncoder(w).Encode(map[string]any{"iid": 42, "description": body, "source_project_id": 1, "target_project_id": 1})
-						return
+				calls := stubJiraProvider(t, time.Hour, func(int32) error {
+					if tc.failure == "token" {
+						return errors.New("fixture mint rejection")
 					}
-					assert.Equal(t, "/repos/org/repo/pulls/42", r.URL.Path)
-					_ = json.NewEncoder(w).Encode(map[string]any{"number": 42, "body": body,
-						"head": map[string]any{"repo": map[string]any{"full_name": "org/repo"}},
-						"base": map[string]any{"repo": map[string]any{"full_name": "org/repo"}}})
-				}))
-				t.Cleanup(prServer.Close)
-				old := http.DefaultTransport
-				http.DefaultTransport = prServer.Client().Transport
-				t.Cleanup(func() { http.DefaultTransport = old })
-				t.Setenv("GITHUB_API_URL", prServer.URL)
-				t.Setenv("GITLAB_API_URL", prServer.URL)
-				t.Setenv("CI_SERVER_URL", prServer.URL)
-				jiraServer := newTenantInfoServer(t, http.StatusOK, nil)
-				jiraURL, err := url.Parse(jiraServer.URL)
-				require.NoError(t, err)
-				jiraClient := jiraServer.Client()
-				transport := jiraClient.Transport
-				jiraClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					r = r.Clone(r.Context())
-					r.URL.Scheme, r.URL.Host = jiraURL.Scheme, jiraURL.Host
-					return transport.RoundTrip(r)
+					return nil
 				})
-				oldOptions := jiraScopedTestOptions
-				jiraScopedTestOptions = []jira.Option{jira.WithHTTPClient(jiraClient)}
-				t.Cleanup(func() { jiraScopedTestOptions = oldOptions })
 				dir := writeJiraFullsendDir(t, "jira", nil)
 				harnessPath := filepath.Join(dir, "harness", "code.yaml")
 				harnessData, err := os.ReadFile(harnessPath)
@@ -342,9 +351,41 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 				require.NoError(t, os.Rename(filepath.Join(dir, "harness", "code.yaml"), filepath.Join(dir, "harness", "fix.yaml")))
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/fix.yaml\n"+testJiraTrackerConfig), 0o600))
 				log := recordingProvidersStub(t)
+				t.Setenv("GH_TOKEN", "fixture-forge-token")
+				policyFile := filepath.Join(t.TempDir(), "policy.json")
 				var output bytes.Buffer
 				err = runAgent(context.Background(), "fix", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", platform, "",
-					resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&output), false, runOverrideFlags{})
+					resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&output), false, runOverrideFlags{artifactPolicyFile: policyFile}, fixJiraDependencies{
+						newClient: func() (forge.Client, error) {
+							if platform == "gitlab" {
+								assert.Equal(t, "selected-coder-token", os.Getenv("GITLAB_TOKEN"), "lookup must follow role selection")
+							} else {
+								assert.Equal(t, "fixture-forge-token", os.Getenv("GH_TOKEN"))
+							}
+							return fixOriginClient(body), nil
+						},
+						discover: func(context.Context, jira.ScopedConfig) (string, error) {
+							if tc.failure == "discovery" {
+								return "", errors.New("fixture discovery outage")
+							}
+							return "https://api.atlassian.com/ex/jira/" + testJiraCloudID, nil
+						},
+					})
+				if tc.failure != "" {
+					require.Error(t, err)
+					if tc.failure == "discovery" {
+						assert.Contains(t, err.Error(), "Jira-enabled fix: required Jira connection initialization failed")
+						assert.Zero(t, calls.mints.Load())
+					} else {
+						assert.Contains(t, err.Error(), "fixture mint rejection")
+						assert.Equal(t, int32(1), calls.mints.Load())
+					}
+					assert.Empty(t, calls.creates)
+					return
+				}
+				policy, policyErr := readRunArtifactPolicy(policyFile)
+				require.NoError(t, policyErr)
+				assert.Equal(t, readFixJiraOrigin(body).Status == "available", policy.JiraAccess)
 				require.Error(t, err, "the fake sandbox stops execution after creation")
 				data, readErr := os.ReadFile(log)
 				require.NoError(t, readErr, output.String()+err.Error())

@@ -33,6 +33,7 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--model` | Override the harness/agent model for this run (alias, model id, or `provider/id` on pi, codex, and opencode — codex takes OpenAI ids and `gateway/<model>` only); also `FULLSEND_MODEL` |
 | `--effort` | Override the harness effort level for this run (`low`…`max`); also `FULLSEND_EFFORT` |
 | `--output-dir` | Base directory for run output (default: `/tmp/fullsend`) |
+| `--artifact-policy-file` | Write the resolved artifact policy before sandbox startup. CI uses a fresh host-only file outside the target repository and output directory, then passes it to `prepare-artifacts --run-policy-file`. Missing or invalid policy files withhold uploads. |
 | `--target-repo` | Path to the target repository; see the layout and setting restrictions below |
 | `--fullsend-binary` | Path to a Linux fullsend binary to copy into the sandbox |
 | `--env-file` | Load environment variables from a dotenv file (repeatable) |
@@ -572,6 +573,13 @@ matches the configured connection, and removes the Jira provider when the
 origin is absent, invalid, ambiguous, or unavailable. Code and triage keep
 their existing Jira-source behavior. The fix run's source and status target
 remain on the code forge.
+
+Jira-enabled fixes apply the stricter of the forge and Jira settings in
+`progress.by_source` and `artifacts.by_source`. CI carries the artifact
+decision from before sandbox startup in a host-only policy file; it does
+not infer access from agent output or reread the PR marker afterward.
+Required Jira metadata discovery and initial OAuth token failures stop
+the run before the agent starts.
 
 The managed GitHub fix workflow checks origin before forwarding Jira
 secrets. The GitLab runner removes its inherited Jira credentials from a
