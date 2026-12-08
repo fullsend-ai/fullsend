@@ -1570,6 +1570,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepWarn("Status notifications disabled: " + notifyErr.Error())
 		} else {
 			description := titleCase(strings.ReplaceAll(agentName, "-", " "))
+			if agentName == "review" {
+				// The review run posts several result comments after the
+				// start (risk assessment, review, open threads). Its status
+				// merges into the review comment itself — the one carrying
+				// the review marker — leaving the others as posted (#9335).
+				// Every other agent keeps the first-result rule.
+				notifier.SetPreferredResultMarker(reviewMarker)
+			}
 			if err := notifier.PostStart(ctx, description); err != nil {
 				printer.StepWarn("Failed to post start status: " + err.Error())
 			} else {

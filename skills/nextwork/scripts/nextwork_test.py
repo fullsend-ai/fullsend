@@ -1878,6 +1878,24 @@ class TestAgentTerminalSucceeded(unittest.TestCase):
         self.assertTrue(agent_terminal_succeeded("<!-- fullsend:status:terminal -->"))
         self.assertTrue(agent_terminal_succeeded("🤖 Finished Triage · done"))
 
+    def test_merged_result_text_below_status_line(self):
+        # Merged result comment (#9335): the outcome lives in the 🤖 status
+        # line; the agent's verbatim text below may quote failure vocabulary.
+        self.assertTrue(
+            agent_terminal_succeeded(
+                "<!-- fullsend:agent-status:1 -->\n<!-- fullsend:status:terminal -->\n"
+                "🤖 Finished Code · ✅ Success · Started 1:00 PM UTC\n\n"
+                "3 tests failed and I fixed them"
+            )
+        )
+        self.assertFalse(
+            agent_terminal_succeeded(
+                "<!-- fullsend:agent-status:1 -->\n<!-- fullsend:status:terminal -->\n"
+                "🤖 Finished Code · ❌ Failed · Started 1:00 PM UTC\n\n"
+                "looks like a success to me"
+            )
+        )
+
 
 class TestRoleWaitingStatus(unittest.TestCase):
     def test_uses_structured_prefix_not_skip_reason(self):
@@ -1891,6 +1909,28 @@ class TestRoleWaitingStatus(unittest.TestCase):
         self.assertEqual(
             _role_waiting_status("🤖 Review · Started 1:00 PM UTC"),
             "waiting_review",
+        )
+
+    def test_merged_result_role_below_status_line(self):
+        # Merged result comment (#9335): the role lives in the 🤖 status
+        # line; the agent's verbatim text below may quote another role's line.
+        from nextwork import _role_waiting_status
+
+        self.assertEqual(
+            _role_waiting_status(
+                "<!-- fullsend:agent-status:1 -->\n<!-- fullsend:status:terminal -->\n"
+                "🤖 Finished Prioritize · ✅ Success · Started 1:00 PM UTC\n\n"
+                "🤖 Code · Started 1:00 PM UTC"
+            ),
+            "waiting_agent",
+        )
+        self.assertEqual(
+            _role_waiting_status(
+                "<!-- fullsend:agent-status:1 -->\n<!-- fullsend:status:terminal -->\n"
+                "🤖 Finished Code · ✅ Success · Started 1:00 PM UTC\n\n"
+                "🤖 Prioritize · Started 1:00 PM UTC"
+            ),
+            "waiting_code",
         )
 
 

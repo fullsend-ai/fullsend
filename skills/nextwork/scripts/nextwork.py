@@ -343,17 +343,21 @@ def _is_trusted_fs_commenter(comment: dict[str, Any]) -> bool:
 def agent_terminal_succeeded(body: str) -> bool:
     """True when a terminal agent-status body reports success.
 
-    Failed/cancelled/terminated/skipped runs must not clear launch waits. Sticky
-    triage results without an explicit outcome are treated as success (legacy).
+    Failed/cancelled/terminated/skipped runs must not clear launch waits. The
+    outcome is read from the structured 🤖 status line only — a merged result
+    comment carries the agent's verbatim text below it, which may quote failure
+    vocabulary. Sticky triage results without an explicit outcome are treated
+    as success (legacy).
     """
-    lower = body.lower()
-    if "❌" in body or "⏭️" in body:
+    status_line = next((line for line in body.splitlines() if "🤖" in line), body)
+    lower = status_line.lower()
+    if "❌" in status_line or "⏭️" in status_line:
         return False
     if "terminated" in lower or "cancelled" in lower or "canceled" in lower:
         return False
     if re.search(r"\b(?:failure|failed|skipped)\b", lower):
         return False
-    if "✅" in body or re.search(r"\bsuccess\b", lower):
+    if "✅" in status_line or re.search(r"\bsuccess\b", lower):
         return True
     # Sticky triage / marker-only posts with no outcome line.
     return True
@@ -372,7 +376,7 @@ def parse_inflight_agent(comments: list[dict[str, Any]]) -> str | None:
 
 def _role_waiting_status(body: str) -> str:
     """Map an agent-status body to waiting_* using the structured 🤖 role prefix only."""
-    match = _ROLE_PREFIX_RE.search(body)
+    match = _ROLE_PREFIX_RE.search(next((line for line in body.splitlines() if "🤖" in line), body))
     if match:
         return _ROLE_TO_WAITING[match.group(1).lower()]
     return "waiting_agent"
