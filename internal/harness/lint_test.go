@@ -293,6 +293,336 @@ func TestLint_PreflightCheckPathLikeMatching(t *testing.T) {
 	}
 }
 
+// TestFieldTypePathUnshaped is the predicate table for the field-type rule
+// (ADR 0127 Decision 3, #8723): a value in a path-typed field is a
+// violation when it contains whitespace, quotes, a shell control
+// character, a backtick, or command substitution — any of which makes it
+// impossible to be a usable single-token path. It is the dual of
+// preflightPathLike: conforming values (single-token paths, ${VAR}
+// references, #sha256-pinned URLs, provider identifiers, ~-relative
+// paths) contain none of the flag characters, so they need no special
+// cases. Empty and whitespace-only values are skipped (unset ≈ inherit).
+func TestFieldTypePathUnshaped(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "command with shell operator", value: "npm ci && npm test", want: true},
+		{name: "interpreter invocation", value: "sh scripts/push.sh", want: true},
+		{name: "python inline", value: "python3 -c 'import x'", want: true},
+		{name: "semicolon", value: "a;b", want: true},
+		{name: "pipe", value: "a|b", want: true},
+		{name: "redirect out", value: "a>b", want: true},
+		{name: "redirect in", value: "a<b", want: true},
+		{name: "background", value: "a&b", want: true},
+		{name: "backtick-wrapped command", value: "`cmd`", want: true},
+		{name: "command substitution", value: "$(cmd)", want: true},
+		{name: "interior space", value: "a b", want: true},
+		{name: "interior tab", value: "a\tb", want: true},
+		{name: "interior newline", value: "a\nb", want: true},
+		{name: "double quote", value: `say "hi"`, want: true},
+		{name: "relative script", value: "scripts/a.sh", want: false},
+		{name: "dot-relative script", value: "./scripts/a.sh", want: false},
+		{name: "absolute path", value: "/usr/local/bin/tool", want: false},
+		{name: "var expansion in path", value: "${FULLSEND_DIR}/scripts/x.sh", want: false},
+		{name: "bare var reference", value: "${RUNNER_SECRET_FILE}", want: false},
+		{name: "pinned URL", value: "https://github.com/o/r/tree/main/s#sha256=abc", want: false},
+		{name: "provider identifier", value: "provider-name", want: false},
+		{name: "home-relative path", value: "~/.config/gcloud/creds.json", want: false},
+		{name: "empty", value: "", want: false},
+		{name: "whitespace only", value: "   ", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, fieldTypePathUnshaped(tc.value), "value %q", tc.value)
+		})
+	}
+}
+
+// TestLint_FieldTypeViolation covers the forward direction of the declared
+// field-type contract: a command inlined where a path belongs is one
+// error-level lint diagnostic, not a run-time stat failure whose message
+// suggests the wrong remedy.
+func TestLint_FieldTypeViolation(t *testing.T) {
+	h := &Harness{
+		Agent:     "agents/test.md",
+		Role:      "test",
+		PreScript: "npm ci && npm test",
+	}
+
+	diags := h.Lint()
+	require.Len(t, diags, 1)
+	assert.Equal(t, SeverityError, diags[0].Severity)
+	// The literal is pinned here because the code is the stable JSON
+	// output contract, identified by the rule rather than the message.
+	assert.Equal(t, "field-type-violation", diags[0].Code)
+	assert.Equal(t, "pre_script", diags[0].Field)
+	// Pinned substrings: additive message rewording lands without test
+	// churn, replacements update every pinned assertion in the same change.
+	assert.Contains(t, diags[0].Message, "not a path")
+	assert.Contains(t, diags[0].Message, "never executed as a command")
+	assert.Contains(t, diags[0].Message, "script file")
+	// The value is %q-quoted so harness-controlled text cannot inject
+	// control characters into diagnostic output.
+	assert.Contains(t, diags[0].Message, `"npm ci && npm test"`)
+}
+
+// TestLint_FieldTypeViolation_EveryTopLevelField sets a command-shaped
+// value in every covered top-level path-typed field on one harness and
+// asserts one finding per field with the exact field label, in the
+// walker's deterministic order (struct-field order, slice indices,
+// sorted override keys).
+func TestLint_FieldTypeViolation_EveryTopLevelField(t *testing.T) {
+	h := &Harness{
+		PreScript:  "npm ci && npm test",
+		PostScript: "sh scripts/push.sh",
+		AgentInput: "python3 -c 'import x'",
+		Doc:        "cat docs/README.md",
+		Agent:      "cat agents/test.md",
+		Policy:     "cat policy.yaml",
+		Skills: []SkillEntry{{
+			Source: "git clone skills.git",
+			Overrides: map[string]*string{
+				"sub-agents/security.md": strPtr("cat overrides/security.md"),
+			},
+		}},
+		Plugins:   []PluginSpec{{Path: "cp -r plugins/pi"}},
+		OpenShell: &OpenShellConfig{Profiles: []string{"echo profile"}},
+		Providers: []string{"echo provider"},
+		HostFiles: []HostFile{
+			{Src: "cp secrets.env", Dest: "mv secrets.env /sandbox"},
+		},
+		APIServers: []APIServer{
+			{Name: "api", Script: "node server.js &"},
+		},
+		ValidationLoop: &ValidationLoop{
+			Script: "npm run validate",
+			Schema: "cat schema.json",
+		},
+	}
+
+	want := []string{
+		"pre_script",
+		"post_script",
+		"agent_input",
+		"doc",
+		"agent",
+		"policy",
+		"skills[0].source",
+		`skills[0].overrides["sub-agents/security.md"]`,
+		"plugins[0].path",
+		"openshell.profiles[0]",
+		"providers[0]",
+		"host_files[0].src",
+		"host_files[0].dest",
+		"api_servers[0].script",
+		"validation_loop.script",
+		"validation_loop.schema",
+	}
+
+	diags := h.Lint()
+	require.Len(t, diags, len(want), "one finding per covered field, nothing else")
+	var fields []string
+	for _, d := range diags {
+		assert.Equal(t, SeverityError, d.Severity, "field %q", d.Field)
+		assert.Equal(t, CodeFieldTypeViolation, d.Code, "field %q", d.Field)
+		fields = append(fields, d.Field)
+	}
+	assert.Equal(t, want, fields)
+}
+
+// TestLint_FieldTypeConformingHarnessNoFindings is the dual of
+// TestLint_FieldTypeViolation_EveryTopLevelField: every covered top-level
+// path-typed field carries a conforming value — single-token paths, a
+// ${VAR} host_files src, a #sha256-pinned URL skill source, and a bare
+// provider identifier — and the harness produces no findings at all (the
+// design's conforming-harness goal). The shapes pass by construction with
+// no IsURL branch and no field-specific carve-outs, so this test is the
+// rule's false-positive budget: anything it reports is a predicate bug,
+// not an authoring mistake.
+func TestLint_FieldTypeConformingHarnessNoFindings(t *testing.T) {
+	h := &Harness{
+		Agent:      "agents/test.md",
+		Role:       "test",
+		PreScript:  "scripts/setup.sh",
+		PostScript: "scripts/teardown.sh",
+		AgentInput: "inputs/context.md",
+		Doc:        "docs/runbook.md",
+		Policy:     "policies/default.yaml",
+		Skills: []SkillEntry{{
+			Source: "https://github.com/org/skills/tree/abc/rust#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Overrides: map[string]*string{
+				"sub-agents/security.md": strPtr(".fullsend/overrides/security.md"),
+			},
+		}},
+		Plugins:   []PluginSpec{{Path: "plugins/pi"}},
+		OpenShell: &OpenShellConfig{Profiles: []string{"profiles/default.sh"}},
+		Providers: []string{"gcp-vertex"},
+		HostFiles: []HostFile{{
+			Src:  "${FULLSEND_DIR}/env/review.env",
+			Dest: "/sandbox/workspace/.env.d/review.env",
+		}},
+		APIServers:     []APIServer{{Name: "api", Script: "scripts/server.js"}},
+		ValidationLoop: &ValidationLoop{Script: "scripts/validate.sh", Schema: "schemas/result.json"},
+	}
+
+	assert.Empty(t, h.Lint())
+}
+
+// fieldTypeViolationFields returns the Field of every field-type violation
+// diagnostic, in order.
+func fieldTypeViolationFields(diags []Diagnostic) []string {
+	var fields []string
+	for _, d := range diags {
+		if d.Code == CodeFieldTypeViolation {
+			fields = append(fields, d.Field)
+		}
+	}
+	return fields
+}
+
+// TestLint_FieldTypeViolation_ExcludedFields pins design D2's deliberate
+// exclusions. Scalar and env-map values (env.runner, api_servers[].env,
+// plugins[].env, plugins[].pi.args) are declared scalars, never
+// interpreted as paths — env values legitimately hold commands (BUILD:
+// "npm ci && npm test"), so flagging them would be a false-positive
+// generator — and validation_loop.preflight_check is an inline-command
+// field where a command value is conforming (the #7600 preflight heuristic
+// owns the opposite mistake, a path where a command belongs). Every value
+// below would be flagged in a path-typed field; here each must yield no
+// diagnostic with Code == CodeFieldTypeViolation.
+func TestLint_FieldTypeViolation_ExcludedFields(t *testing.T) {
+	cases := []struct {
+		name    string
+		harness *Harness
+	}{
+		{
+			name: "env.runner",
+			harness: &Harness{
+				Agent: "agents/test.md",
+				Role:  "test",
+				Env:   &EnvConfig{Runner: map[string]string{"BUILD": "npm ci && npm test"}},
+			},
+		},
+		{
+			name: "api_servers[].env",
+			harness: &Harness{
+				Agent: "agents/test.md",
+				Role:  "test",
+				APIServers: []APIServer{{
+					Name:   "api",
+					Script: "scripts/server.js",
+					Env:    map[string]string{"BOOT": "node server.js &"},
+				}},
+			},
+		},
+		{
+			name: "plugins[].env",
+			harness: &Harness{
+				Agent: "agents/test.md",
+				Role:  "test",
+				Plugins: []PluginSpec{{
+					Path: "plugins/pi",
+					Env:  map[string]string{"HOOK": "gofmt -w . && git add -u"},
+				}},
+			},
+		},
+		{
+			name: "plugins[].pi.args",
+			harness: &Harness{
+				Agent: "agents/test.md",
+				Role:  "test",
+				Plugins: []PluginSpec{{
+					Path: "plugins/pi",
+					Pi:   &PiPluginOptions{Args: []string{"--fff-mode", "value with spaces"}},
+				}},
+			},
+		},
+		{
+			name: "validation_loop.preflight_check",
+			harness: &Harness{
+				Agent: "agents/test.md",
+				Role:  "test",
+				ValidationLoop: &ValidationLoop{
+					Script:         "scripts/validate.sh",
+					PreflightCheck: "python3 -c 'import jsonschema'",
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Empty(t, fieldTypeViolationFields(tc.harness.Lint()),
+				"excluded value must not be flagged as a field-type violation")
+		})
+	}
+}
+
+// TestLint_FieldTypeViolationsConsumedSections covers the forge blocks and
+// overlays that ResolveForge/ResolveOverlays consume before Lint() runs
+// (#8723, design D5): the capture snapshot reports each violation once, at
+// its declared position, mirroring TestLint_GithubIssueURLConsumedSections
+// (#8742). Without the capture, a merged forge value would be reported at
+// the merged top-level field — or missed entirely for non-matching entries,
+// since fullsend lint resolves overlays against an empty event map.
+func TestLint_FieldTypeViolationsConsumedSections(t *testing.T) {
+	t.Run("matching forge block reported once at its declared position", func(t *testing.T) {
+		path := writeTestHarness(t, t.TempDir(), "h.yaml", `
+agent: agents/test.md
+role: test
+forge:
+  github:
+    pre_script: "npm ci && npm test"
+`)
+		h, err := LoadWithOpts(path, LoadOpts{ForgePlatform: "github"})
+		require.NoError(t, err)
+		require.Nil(t, h.Forge, "forge consumed by the loader")
+		// The merged top-level field now carries the command-shaped value.
+		// The finding must still land at the declared forge position — the
+		// capture snapshot replaces the post-merge scan — never duplicated
+		// on the merged pre_script.
+		assert.Equal(t, "npm ci && npm test", h.PreScript, "forge pre_script merged into the top-level field")
+		assert.Equal(t, []string{"forge[github].pre_script"}, fieldTypeViolationFields(h.Lint()))
+	})
+
+	t.Run("non-matching overlay still reported", func(t *testing.T) {
+		path := writeTestHarness(t, t.TempDir(), "h.yaml", `
+agent: agents/test.md
+role: test
+overlays:
+  - when: runtime.forge == "gitlab"
+    pre_script: "npm ci && npm test"
+`)
+		h, err := LoadWithOpts(path, LoadOpts{ForgePlatform: "github"})
+		require.NoError(t, err)
+		require.Nil(t, h.Overlays, "overlays consumed by the loader")
+		assert.Empty(t, h.PreScript, "overlay must not have matched")
+		assert.Equal(t, []string{"overlays[0].pre_script"}, fieldTypeViolationFields(h.Lint()))
+	})
+
+	t.Run("unresolved forge blocks are scanned", func(t *testing.T) {
+		// A harness built in memory never resolves its forge blocks, so
+		// nothing was captured and lintFieldTypes falls back to the
+		// current-state scan: Lint() reports exactly its findings, at the
+		// blocks' declared positions (sorted forge keys).
+		h := &Harness{
+			Agent: "agents/test.md",
+			Role:  "test",
+			Forge: map[string]*ForgeConfig{
+				"github": {PreScript: "npm ci && npm test"},
+				"gitlab": {PostScript: "sh scripts/push.sh"},
+			},
+		}
+		scanned := fieldTypeViolationFields(h.scanFieldTypeViolations())
+		require.Equal(t, []string{
+			"forge[github].pre_script",
+			"forge[gitlab].post_script",
+		}, scanned)
+		assert.Equal(t, scanned, fieldTypeViolationFields(h.Lint()))
+	})
+}
+
 // A bare path-like top-level preflight_check value fails at lint time
 // (ADR 0128 Decision 2): the author probably expected pre_script-style
 // fetch/resolution, but the check runs verbatim as `sh -c` on the host
@@ -790,6 +1120,7 @@ func TestDiagnosticCodeConstantsMatchPattern(t *testing.T) {
 		CodeBlockDropsRuntimeFetch,
 		CodeBlockDropsCIVariableCred,
 		CodeBlockTriggerIgnored,
+		CodeFieldTypeViolation,
 	}
 	seen := map[string]struct{}{}
 	for _, c := range codes {
@@ -804,6 +1135,7 @@ func TestLint_AllRuleDiagnosticsHaveNonEmptyCodes(t *testing.T) {
 	h := &Harness{
 		Agent:                  "agents/test.md",
 		Role:                   "test",
+		PreScript:              "npm ci && npm test",
 		RunnerEnv:              map[string]string{"FOO": "bar", "GITHUB_ISSUE_URL": "x"},
 		AllowedRemoteResources: []string{"https://github.com/org/"},
 		Trigger:                "this is not cel",
@@ -821,8 +1153,16 @@ func TestLint_AllRuleDiagnosticsHaveNonEmptyCodes(t *testing.T) {
 	diags := h.Lint()
 	require.NotEmpty(t, diags)
 	re := regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`)
+	var foundFieldType bool
 	for _, d := range diags {
 		assert.NotEmpty(t, d.Code, "field %q", d.Field)
 		assert.True(t, re.MatchString(d.Code), "field %q code %q", d.Field, d.Code)
+		if d.Code == CodeFieldTypeViolation {
+			foundFieldType = true
+		}
 	}
+	// The field-type rule must actually fire in this harness; without this
+	// check the loop above would pass vacuously if the pre_script trigger
+	// stopped producing a diagnostic.
+	assert.True(t, foundFieldType, "expected a %s diagnostic among the lint findings", CodeFieldTypeViolation)
 }

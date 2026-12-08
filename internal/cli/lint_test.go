@@ -459,6 +459,42 @@ validation_loop:
 	assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
 }
 
+func TestLintCommand_FieldTypeViolationFails(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	// The harness is otherwise valid and loadable — a command-shaped
+	// pre_script is an error-level lint diagnostic (ADR 0127 Decision 3,
+	// #8723), not a load error — so the plain, non-strict lint run fails
+	// on the diagnostic itself. The file named after the command keeps
+	// ValidateFilesExist green: lint stats pre_script after it prints the
+	// diagnostics, and the stat target must exist (ResolveRelativeTo
+	// joins the relative value against the fullsend dir) so the
+	// field-type diagnostic is the fixture's only failure — the rule
+	// alone, not a missing-file error, drives the exit (design D6: the
+	// severity plumbing is the gate, no CLI changes).
+	writeLintAgentFixture(t, dir, "my-agent")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "npm ci && npm test"), []byte("#!/bin/sh\n"), 0o644))
+	harnessYAML := `role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+pre_script: "npm ci && npm test"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	cmd := newLintCmd()
+	out, err := executeCmd(cmd, []string{"--fullsend-dir", dir})
+	require.Error(t, err)
+	assert.Contains(t, out, "error: pre_script")
+	assert.Contains(t, out, "not a path")
+	assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
+}
+
 func TestLintCommand_StrictFailsOnWarningLevelDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	cfg := `version: "1"

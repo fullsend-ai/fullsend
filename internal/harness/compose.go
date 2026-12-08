@@ -813,6 +813,7 @@ func resolveLayerForgeAndOverlays(base *Harness, opts ComposeOpts, isBase bool) 
 	// forge and overlay blocks are still present (#8742). No-op when an
 	// ancestor merge in loadBaseChain already captured them.
 	base.captureDeprecatedIssueURL()
+	base.captureFieldTypeViolations()
 	// Record this layer's forge keys before the map is niled below so
 	// callers can still see which platforms the base chain configures
 	// (fullsend lock locks each of them; #8988). mergeBaseIntoChild
@@ -1025,6 +1026,16 @@ func mergeBaseIntoChild(base, child *Harness) error {
 			child.baseForgePlatforms = make(map[string]bool)
 		}
 		child.baseForgePlatforms[key] = true
+	}
+
+	// Field-type violations (ADR 0127 Decision 3, #8723): the same split —
+	// the child's own capture before base fields are merged into its top
+	// level, then the base's snapshot appended under a "base." prefix,
+	// which keeps its overlay indices distinct from the child's.
+	child.captureFieldTypeViolations()
+	for _, d := range base.lintFieldTypes() {
+		d.Field = "base." + d.Field
+		child.fieldTypeDiags = append(child.fieldTypeDiags, d)
 	}
 
 	// Scalars: child overrides if non-zero

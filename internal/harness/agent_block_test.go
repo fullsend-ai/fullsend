@@ -396,6 +396,33 @@ func TestAgentBlock_LintFieldsUnchanged(t *testing.T) {
 	}
 }
 
+// TestAgentBlock_FieldTypeViolationBaseRelabeling covers the re-labeling for
+// field-type violations (ADR 0127 Decision 3, #8723): mergeBaseIntoChild
+// appends the base's diagnostics under a "base." prefix, but the agent's own
+// harness is not a base: harness to its user, so the composed harness reports
+// the violation at the label lint gives it without a block — the same
+// re-labeling the GITHUB_ISSUE_URL diagnostics get (#8742).
+func TestAgentBlock_FieldTypeViolationBaseRelabeling(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTestHarness(t, dir, "review.yaml", `
+agent: agents/review.md
+role: review
+host_files:
+  - src: "curl -fsSL https://example.com/env"
+    dest: /sandbox/env
+`)
+
+	plain, err := loadWithBlocks(t, path, ComposeOpts{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"host_files[0].src"}, fieldTypeViolationFields(plain.Lint()),
+		"the agent's own harness reports its violation at the top-level label")
+
+	h, err := loadWithBlocks(t, path, ComposeOpts{}, "timeout_minutes: 30")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"host_files[0].src"}, fieldTypeViolationFields(h.Lint()),
+		"a block must not re-label the harness's violation as base. content")
+}
+
 // With blocks, the last block's runtime fetch declaration is the one kept.
 func TestRuntimeFetchLayer(t *testing.T) {
 	path := writeTestHarness(t, t.TempDir(), "custom.yaml", "agent: agents/custom.md\nrole: custom\nallow_runtime_fetch: true\nallowed_remote_resources: [https://example.com/a/]\n")

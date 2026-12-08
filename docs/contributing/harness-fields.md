@@ -162,6 +162,18 @@ finding — and mixed-version `base:` composition is rejected before any merge
 runs. Older pinned consumers must be upgraded before harness content using a
 new version is published to them.
 
+`Harness.Lint()` flags path-unshaped values in path-typed fields at
+`SeverityError`, per
+[ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md)
+Decision 3. A value is path-unshaped when it contains whitespace, quotes, or
+shell control characters: it cannot name a single-token file and is almost
+certainly an inlined command (`pre_script: "npm ci && npm test"`). The
+diagnostic is non-fatal at load and run — `fullsend lock` and `fullsend run`
+print it and continue; `fullsend lint` fails on it with no `--strict`
+required. `base:` is exempt: composition clears it before `Lint()` runs, and
+its URL/pin shape is load-checked. See the [`fullsend lint` diagnostics
+table](../cli/lint.md#diagnostics) for the covered fields and the message.
+
 ## Merge and inheritance rules
 
 When a forge block or overlay is merged into the harness top level, each

@@ -452,6 +452,15 @@ type Harness struct {
 	issueURLDiags         []Diagnostic `yaml:"-"`
 	issueURLDiagsCaptured bool         `yaml:"-"`
 
+	// fieldTypeDiags holds the path-unshaped-value diagnostics (ADR 0127
+	// Decision 3, #8723) captured from the raw harness before
+	// ResolveForge/ResolveOverlays (or base flattening) consumed its forge
+	// and overlay blocks, so Lint() can report every section at its
+	// declared position. Only meaningful when fieldTypeDiagsCaptured is
+	// true.
+	fieldTypeDiags         []Diagnostic `yaml:"-"`
+	fieldTypeDiagsCaptured bool         `yaml:"-"`
+
 	// declaredEnv holds the env names any layer declares, checked against
 	// an agents: entry's harness: block (ADR 0162).
 	declaredEnv declaredEnvNames `yaml:"-"`

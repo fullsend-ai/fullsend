@@ -115,12 +115,12 @@ via base, overlay, or forge composition are reported at the merged top-level fie
 (`env.runner`, `env.sandbox`, `runner_env`); unconsumed forge sections report their own
 position (`forge[<name>].…`).
 
-The `GITHUB_ISSUE_URL` check is the exception. It reads each harness file
-before composition, so it reports every forge variant and overlay once, at
-the position where it is declared (`forge[<name>].…`, `overlays[<n>].…`).
-This holds whether or not the variant or overlay matches the current
-platform or event. Content declared in a base harness gets one `base.`
-prefix per level (`base.env.runner`, `base.overlays[<n>].…`).
+The `GITHUB_ISSUE_URL` and field-type checks are the exceptions. They read
+each harness file before composition, so they report every forge variant and
+overlay once, at the position where it is declared (`forge[<name>].…`,
+`overlays[<n>].…`). This holds whether or not the variant or overlay matches
+the current platform or event. Content declared in a base harness gets one
+`base.` prefix per level (`base.env.runner`, `base.overlays[<n>].…`).
 
 | Field | Severity | Message |
 |-------|----------|---------|
@@ -132,6 +132,7 @@ prefix per level (`base.env.runner`, `base.overlays[<n>].…`).
 | `preflight_check` | error | The value looks like a bare script path (for example `scripts/common-preflight.sh`) rather than a self-contained command; `preflight_check` runs verbatim as a `sh -c` command on the host and is never fetched or resolved like `pre_script`/`post_script` — if a fetched harness script was intended, use `pre_script`; otherwise inline the command (for example `python3 -c 'import jsonschema'`) |
 | `validation_loop.preflight_check` | warning | `validation_loop.preflight_check` is deprecated; use the top-level `preflight_check` instead and keep the nested check in place until every pinned consumer runs a CLI that executes the top-level field ([ADR 0129](../ADRs/0129-extend-preflight-coverage-to-pre-and-post-scripts.md)) |
 | `validation_loop.preflight_check` | error | The value looks like a bare script path (for example `scripts/common-preflight.sh`) rather than a self-contained command; `validation_loop.preflight_check` runs verbatim as a `sh -c` command on the host and is never fetched or resolved like `pre_script`/`post_script` — if a fetched harness script was intended, use `pre_script`; otherwise inline the command (for example `python3 -c 'import jsonschema'`) |
+| `pre_script`, `post_script`, `agent_input`, `validation_loop.script`/`schema`, `host_files[<n>].src`/`.dest`, `api_servers[<n>].script`, `doc`, `agent`, `policy`, `skills[<n>].source`, `skills[<n>].overrides[<path>]`, `plugins[<n>].path`, `openshell.profiles[<n>]`, `providers[<n>]`, and their `forge[<name>]`/`overlays[<n>]`/`base.` variants | error | The value is not a path (for example `npm ci && npm test`): the field is a path-typed field ([ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md)) whose value is resolved as a local file or fetched resource, never executed as a command — a path is a single token with no whitespace, quotes, or shell operators; put the commands in a script file and reference it by path |
 | `runner_env`, `env.runner`, `env.sandbox`, `host_files[<n>].src`, `forge[<name>].…`, `overlays[<n>].…`, `base.…` | warning | An env entry named `GITHUB_ISSUE_URL`, or a value or `host_files` source referencing it (`$GITHUB_ISSUE_URL` / `${GITHUB_ISSUE_URL}`), which is deprecated; use `FULLSEND_WORK_ITEM_URL` instead |
 | `agents` | warning | `fullsend lint <agent-name>` only: `<n> other agents have lint errors; run fullsend lint to inspect them` — other agents' `agents[]` entries fail validation (see [Linting a single agent](#linting-a-single-agent)) |
 | `config.yaml` | error | Semantic validation of `config.yaml` fails — for example an unsupported `version`, an unknown `runtime`, or an `agents[]` entry whose `trigger` does not compile or does not return a boolean. Merged `agents[]` entries and model aliases are validated, including those inherited from `config.base.yaml`; other inherited settings (such as `version` or `runtime`) are not. Errors are labelled `config.yaml` even when the entry comes from the base file. When an `agents[]` entry is invalid, no agent harness is resolved, because every agent would fail with the same error. With an agent name, only the selected agent's `agents[]` entries are checked here; other agents' entries produce the `agents` warning above |
@@ -204,6 +205,7 @@ Codes appear only in `--format json`.
 | `trigger-invalid` | `trigger` fails CEL validation |
 | `preflight-check-path` | `preflight_check` or `validation_loop.preflight_check` looks like a bare script path |
 | `preflight-check-nested-deprecated` | `validation_loop.preflight_check` is set; use the top-level `preflight_check` |
+| `field-type-violation` | a path-typed field holds a value that is not a path (whitespace, quotes, or shell operators) |
 | `github-issue-url-deprecated` | `GITHUB_ISSUE_URL` is set or referenced |
 | `block-drops-runtime-fetch` | an `agents:` entry's `harness:` block leaves out a runtime fetch field that a layer below it sets, unless the block sets `allow_runtime_fetch: false` |
 | `block-drops-ci-variable-credential` | an `agents:` entry's `harness:` block leaves out `allow_ci_variable_credential` when a layer below it sets it to `true`, unless the block sets it to `false`; not reported when the forge is known and is not GitLab |
