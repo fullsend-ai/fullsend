@@ -73,7 +73,23 @@ See [Configuring with AGENTS.md](../guides/user/customizing-with-agents-md.md) a
 
 ### Variables
 
-None.
+Set these in the retro harness `env.runner`, typically through a `base:`
+overlay in `config.yaml`. The Jira-filing overlay and its required repository
+secrets and variables are documented in
+[Retro proposals in Jira](../guides/user/jira-integration.md#retro-proposals-in-jira).
+
+| Variable | Description | Default | Valid values |
+|----------|-------------|---------|--------------|
+| `FULLSEND_TRACKER` | Destination for retro proposals. Set to `jira` to file them in Jira instead of the forge; that opt-in makes `fullsend run` require a Jira credential and refuse a run without one before the pre-script starts. | Matches `FULLSEND_FORGE` | `jira`, or the forge value |
+| `RETRO_MODE` | Output mode. `summary_only` files no issue and skips every Jira requirement, so it needs no Jira credential. | `all` | `all`, `summary_only`, `issues_only` |
+| `RETRO_JIRA_PROJECT` | Jira project where proposals are filed when `FULLSEND_TRACKER=jira`. It must match `tracker.jira.project` or an allowed target. | None (required for Jira filing) | Jira project key |
+| `JIRA_BASE_URL` | Jira Cloud site the retro scripts read. On GitHub, dispatch exports it when the repository variable or the `jira_base_url` input is set; otherwise set it literally. | None | `https://<site>.atlassian.net` |
+| `JIRA_TOKEN` | Jira API token the scripts authenticate with. Map it from `FULLSEND_JIRA_TOKEN`; a `FULLSEND_JIRA_TOKEN` entry on its own does not authenticate the pre-script. | None (required for Jira filing) | Secret string |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials mapped as an alternative to `JIRA_TOKEN`. Set both under these `FULLSEND_` names, not as `JIRA_CLIENT_ID`/`JIRA_CLIENT_SECRET`. | None | Secret credentials |
+
+The full variable table, including the `RETRO_INFLIGHT_*`, `RETRO_ARCH_DOC_*`
+and Jira context-tuning knobs, lives in
+[`fullsend-ai/agents` — `docs/retro.md`](https://github.com/fullsend-ai/agents/blob/main/docs/retro.md#variables).
 
 ## Source
 
