@@ -653,6 +653,41 @@ func (c *LiveClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label s
 	return nil
 }
 
+// labelPageSize is the page size LabelExists asks for; Jira caps the
+// label listing at 1000 per page.
+const labelPageSize = 1000
+
+// labelPage is one page of GET /rest/api/3/label.
+type labelPage struct {
+	Values []string `json:"values"`
+	IsLast bool     `json:"isLast"`
+}
+
+// LabelExists reports whether label is in the site's label catalog (the
+// labels already used on the site, which Jira suggests), matched exactly.
+// Jira labels need no definition, so this catalog is the only record of
+// which labels Jira knows. A catalog longer than the pagination cap is
+// reported as an error wrapping forge.ErrPaginationLimit rather than as
+// absent.
+func (c *LiveClient) LabelExists(ctx context.Context, label string) (bool, error) {
+	startAt := 0
+	for page := 0; page < maxListPages; page++ {
+		path := fmt.Sprintf("/label?startAt=%d&maxResults=%d", startAt, labelPageSize)
+		var result labelPage
+		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+			return false, fmt.Errorf("list labels (startAt=%d): %w", startAt, err)
+		}
+		if slices.Contains(result.Values, label) {
+			return true, nil
+		}
+		if result.IsLast || len(result.Values) == 0 {
+			return false, nil
+		}
+		startAt += len(result.Values)
+	}
+	return false, fmt.Errorf("list labels: %w", forge.ErrPaginationLimit)
+}
+
 // CreateIssueInput describes a new Jira issue for CreateIssue.
 type CreateIssueInput struct {
 	// ProjectKey is the key of the project the issue is created in (e.g. "PROJ").

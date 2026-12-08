@@ -197,10 +197,13 @@ fullsend
 │   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
 │   │   ├── --number <int>                   #     Issue number
 │   │   ├── --label <name>                   #     Label to add
+│   │   ├── --only-if-exists                 #     Add only a label the tracker already knows; otherwise exit 13 unchanged
+│   │   ├── --color <hex>                    #     Color for a label definition this command creates (GitHub/GitLab)
+│   │   ├── --description <text>             #     Description for a label definition this command creates (GitHub/GitLab)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
-│   ├── remove-label                         #   Remove a label, keeping the others (idempotent); same flags as add-label
+│   ├── remove-label                         #   Remove a label, keeping the others (idempotent); add-label's flags without --only-if-exists, --color, --description
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
 │   │   ├── --number <int>                   #     Issue number
@@ -1075,7 +1078,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
-| `internal/cli/issues_label.go` | ~333 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
+| `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
