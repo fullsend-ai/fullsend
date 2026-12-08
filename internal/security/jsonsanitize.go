@@ -26,13 +26,15 @@ const (
 	failClosedInvalidJSON     = `{"error":"output removed because redaction would invalidate JSON"}`
 	failClosedCrossRecordJSON = `{"error":"output removed because a secret spanned multiple records"}`
 	failClosedUnwritableJSON  = `{"error":"output removed because it could not be redacted"}`
+	failClosedSplitPEMJSON    = `{"error":"output removed because a private key spanned JSON fields"}`
 )
 
-// RemovalReasonInvalidJSON, RemovalReasonCrossRecord and RemovalReasonUnwritable
-// name the reasons OutputRemoval reports. A caller that has no sanitized bytes to
-// write writes a marker through OutputRemovalDocument, so the reason it states
-// and the reason OutputRemoval reads back share these spellings rather than
-// repeating the prose in two places.
+// RemovalReasonInvalidJSON, RemovalReasonCrossRecord, RemovalReasonUnwritable
+// and RemovalReasonSplitPrivateKey name the reasons OutputRemoval reports. A
+// caller that has no sanitized bytes to write writes a marker through
+// OutputRemovalDocument, so the reason it states and the reason OutputRemoval
+// reads back share these spellings rather than repeating the prose in two
+// places.
 const (
 	// RemovalReasonInvalidJSON is the reason for a document whose redaction
 	// would break its syntax.
@@ -43,6 +45,11 @@ const (
 	// RemovalReasonUnwritable is the reason for content that could not be
 	// redacted without losing its structure.
 	RemovalReasonUnwritable = "it could not be redacted"
+	// RemovalReasonSplitPrivateKey is the reason for a JSON document whose
+	// private-key block was split across members, so no single value could be
+	// masked in place. It is its own reason so an operator alert names the real
+	// cause instead of a generic syntax failure (review finding on #10082).
+	RemovalReasonSplitPrivateKey = "a private key spanned JSON fields"
 )
 
 // utf8BOM is the encoding mark some tooling writes at the start of a UTF-8
@@ -97,6 +104,7 @@ var outputRemovalMarkers = []struct {
 	{failClosedInvalidJSON, RemovalReasonInvalidJSON},
 	{failClosedCrossRecordJSON, RemovalReasonCrossRecord},
 	{failClosedUnwritableJSON, RemovalReasonUnwritable},
+	{failClosedSplitPEMJSON, RemovalReasonSplitPrivateKey},
 }
 
 // OutputRemovalDocument returns the whole-file removal marker that states
@@ -198,7 +206,7 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// escape or invisible character is undone, so the check runs on them and
 	// fails the document closed.
 	if hasSplitPEMBlock(body) {
-		return restoreBOM(doc, []byte(failClosedInvalidJSON)), []Finding{{
+		return restoreBOM(doc, []byte(failClosedSplitPEMJSON)), []Finding{{
 			Scanner:  "secret_redactor",
 			Name:     "private_key",
 			Severity: "critical",
@@ -254,6 +262,60 @@ var decodedViewNormalizer = NewUnicodeNormalizer()
 // pattern the value scan uses, compiled once here so the pre-walk check and the
 // rebuilder cannot drift.
 var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
+
+// splitPEMProseRe matches two or more alphabetic words separated by spaces or
+// tabs on one line: natural-language prose rather than key material. A PEM body
+// holds base64 runs with no interior whitespace, and a body split across JSON
+// leaves is separated by newlines, so this is the shape that tells a review that
+// quotes the two markers in separate findings from a key that is actually split
+// across members (review finding on #10082).
+var splitPEMProseRe = regexp.MustCompile(`[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}`)
+
+// splitPEMBodyRunRe matches a single base64 run long enough to be a line of
+// private-key body. An inter-marker span that carries prose and one of these is
+// not a mere mention, so it still fails the document closed.
+var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+/=]{16,}`)
+
+// pemBlockIsProse reports whether a matched private-key block is prose that only
+// names the markers. A PEM body holds base64 runs with no interior whitespace,
+// and a body split across JSON leaves is separated by newlines, so prose between
+// the markers means a mention rather than a key — unless it also carries a base64
+// run long enough to be a body line (review finding on #10082).
+func pemBlockIsProse(block string) bool {
+	body, ok := splitPEMBody(block)
+	return ok && splitPEMProseRe.MatchString(body) && !splitPEMBodyRunRe.MatchString(body)
+}
+
+// hasPEMKeyMaterial reports whether text carries at least one private-key block
+// that is more than a prose mention of the markers.
+func hasPEMKeyMaterial(text string) bool {
+	for _, match := range splitPEMBlockRe.FindAllStringIndex(text, -1) {
+		if !pemBlockIsProse(text[match[0]:match[1]]) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitPEMBody returns the text between a matched block's BEGIN and END markers:
+// everything after the BEGIN line's closing ----- and before the END marker.
+func splitPEMBody(block string) (string, bool) {
+	begin := strings.Index(block, "-----BEGIN")
+	if begin < 0 {
+		return "", false
+	}
+	rest := block[begin+len("-----BEGIN"):]
+	lineEnd := strings.Index(rest, "-----")
+	if lineEnd < 0 {
+		return "", false
+	}
+	rest = rest[lineEnd+len("-----"):]
+	end := strings.Index(rest, "-----END")
+	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
 
 // decodedLeafView flattens every string in doc — object keys and scalar values,
 // in document order — into the decoded text a reader would see, joined by
@@ -316,12 +378,22 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 // written with a JSON escape or an invisible character only reads as a marker
 // after decoding and normalization (review findings on #10082). A block that
 // lives inside a single leaf is left to the walk, which masks it in place.
+//
+// A cross-leaf match is only treated as a split key when the text between its
+// markers reads like key material. Two findings that each quote one marker are
+// ordinary review prose, not a key: failing the whole document closed for them
+// would drop a legitimate review once the sanitizer is wired in (review finding
+// on #10082). Prose between the markers means a mention, unless it also carries
+// a base64 run long enough to be a body line.
 func hasSplitPEMBlock(doc []byte) bool {
 	view, bounds := decodedLeafView(doc)
 	if view == "" {
 		return false
 	}
 	for _, match := range splitPEMBlockRe.FindAllStringIndex(view, -1) {
+		if pemBlockIsProse(view[match[0]:match[1]]) {
+			continue
+		}
 		leaf := -1
 		split := false
 		for i, b := range bounds {
@@ -368,18 +440,47 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 // bytes is a redaction placeholder followed by JSON escape characters rather
 // than a secret, and masking it again would drop both the placeholder's prefix
 // and a non-secret backslash (#5705).
+//
+// A private-key run that only joins two prose mentions of the markers is not key
+// material: the markers were in different leaves, so the serialized form joins
+// them, but the body between them is prose. It is dropped from the findings and
+// the bytes are returned unchanged rather than failing the document closed for a
+// review that merely talks about PEM headers (review finding on #10082).
 func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
 	res := p.scanWholeValueSecrets(string(clean))
 	if len(res.Findings) == 0 {
 		return clean, nil
 	}
+	var keyMaterial bool
+	kept := res.Findings[:0]
 	for _, finding := range res.Findings {
-		// A private-key block that survives the leaf walk spans JSON framing,
-		// so it cannot be masked in place without breaking the document.
 		if finding.Name == "private_key" {
-			return []byte(failClosedInvalidJSON), res.Findings
+			// A private-key block that survives the leaf walk spans JSON
+			// framing, so it cannot be masked in place without breaking the
+			// document.
+			if hasPEMKeyMaterial(string(clean)) {
+				keyMaterial = true
+			}
+			continue
+		}
+		kept = append(kept, finding)
+	}
+	if keyMaterial {
+		return []byte(failClosedInvalidJSON), res.Findings
+	}
+	if len(kept) == 0 {
+		return clean, nil
+	}
+	res.Findings = kept
+	// The scan replaced every prose-only block with its mask; put those blocks
+	// back so a document whose only finding is a mention is not rewritten.
+	sanitized := res.Sanitized
+	for _, match := range splitPEMBlockRe.FindAllString(string(clean), -1) {
+		if pemBlockIsProse(match) {
+			sanitized = strings.Replace(sanitized, "[REDACTED PRIVATE KEY]", match, 1)
 		}
 	}
+	res.Sanitized = sanitized
 	if res.Sanitized == "" || !json.Valid([]byte(res.Sanitized)) {
 		return []byte(failClosedInvalidJSON), res.Findings
 	}

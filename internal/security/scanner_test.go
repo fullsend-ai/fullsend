@@ -3,6 +3,7 @@ package security
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -114,35 +115,58 @@ func TestContextInjectionScanner(t *testing.T) {
 	})
 }
 
-// TestSecretRedactor_JSONFieldSingleQuotedScalesLinearly pins that scanning many
-// single-quoted json_field values costs time linear in the input size. The
-// escape-reading resolver used to run an unanchored regexp over the whole
-// remainder of the input for every json_field match, whatever quote style the
-// match used, so the same input took time quadratic in its length: a large YAML
-// file, Python dict repr or log could stall the post-run scan until the job timed
-// out (review finding on #10082). The escape-reading pattern is anchored with \A
-// now, so the resolver only looks at the match start.
-func TestSecretRedactor_JSONFieldSingleQuotedScalesLinearly(t *testing.T) {
+// TestSecretRedactor_JSONFieldSingleQuotedDoesNotRescanRemainder pins that the
+// escape-reading resolver no longer rescans the whole remainder of the input for
+// every json_field match. That resolver used to run an unanchored regexp over the
+// remaining text for each match, whatever quote style the match used, so the same
+// input took time quadratic in its length and a large YAML file, Python dict
+// repr or log could stall the post-run scan until the job timed out (review
+// finding on #10082). The pattern is anchored with \A now, so the resolver only
+// looks at the match start.
+//
+// This is not a claim that the scan is linear: Scan still rebuilds its output
+// string once per match (current = current[:start] + masked + current[end:]), so
+// the fixed cost grows with the number of matches. The test guards the resolver
+// regression — seconds versus milliseconds at this size — with an order-of-
+// magnitude bound, not the copy cost (review finding on #10082).
+func TestSecretRedactor_JSONFieldSingleQuotedDoesNotRescanRemainder(t *testing.T) {
+	if testing.Short() {
+		t.Skip("wall-clock scaling test skipped under -short")
+	}
 	r := NewSecretRedactor()
 	scan := func(lines int) time.Duration {
 		var b strings.Builder
 		for i := 0; i < lines; i++ {
 			fmt.Fprintf(&b, "'api_key': 'abcdefghij%05d'\n", i)
 		}
-		start := time.Now()
-		r.Scan(b.String())
-		return time.Since(start)
+		input := b.String()
+		// Take the median of several runs so a scheduling spike on a loaded CI
+		// machine cannot turn one unlucky measurement into a failure.
+		timings := make([]time.Duration, 5)
+		for i := range timings {
+			start := time.Now()
+			r.Scan(input)
+			timings[i] = time.Since(start)
+		}
+		sort.Slice(timings, func(i, j int) bool { return timings[i] < timings[j] })
+		return timings[len(timings)/2]
 	}
 	// Warm the regexp caches so the first measurement is not inflated by
 	// one-time setup.
 	scan(50)
 	small := scan(500)
 	large := scan(4000)
-	// Linear scanning is about 8x for 8x the input; the unanchored resolver was
-	// about 64x. The bound is deliberately loose so a slow or noisy CI machine
-	// does not flake on a constant-factor difference.
+	// The anchored resolver is about 8x for 8x the input, plus the per-match copy
+	// cost; the unanchored one was about 64x. The bound is deliberately loose so a
+	// slow or noisy CI machine does not flake on constant-factor differences, and
+	// the floor keeps a very fast small run from turning those constants into a
+	// ratio failure.
+	const floor = 5 * time.Millisecond
+	if small < floor {
+		small = floor
+	}
 	if large > 20*small {
-		t.Fatalf("scanning 4000 lines took %s vs %s for 500; cost is not linear", large, small)
+		t.Fatalf("scanning 4000 lines took %s vs %s for 500; the resolver is rescanning the remainder", large, small)
 	}
 }
 

@@ -91,7 +91,7 @@ func TestSanitizeJSONDocument_ShortBodyChunksFailsClosed(t *testing.T) {
 	assert.NotContains(t, string(out), "PRIVATE KEY-----")
 	reason, removed := OutputRemoval(out)
 	assert.True(t, removed, "an unjoinable block must fail closed: %s", out)
-	assert.Equal(t, "redaction would invalidate JSON", reason)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
 }
 
 // TestSanitizeJSONDocument_ChunkedBodyBetweenMarkersFailsClosed pins the
@@ -181,7 +181,7 @@ func TestSanitizeJSONDocument_EscapedMarkersSplitAcrossLeavesFailsClosed(t *test
 	assert.NotContains(t, string(out), body, "key material must not survive")
 	reason, removed := OutputRemoval(out)
 	assert.True(t, removed, "an unlocalizable block must fail closed: %s", out)
-	assert.Equal(t, "redaction would invalidate JSON", reason)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
 }
 
 // TestSanitizeJSONLines_EscapedMarkersSplitAcrossLeavesFailsClosed is the JSONL
@@ -200,7 +200,7 @@ func TestSanitizeJSONLines_EscapedMarkersSplitAcrossLeavesFailsClosed(t *testing
 	require.NotEmpty(t, findings)
 	assert.NotContains(t, string(out), body, "key material must not survive")
 	assert.Contains(t, string(out), `{"status":"ok"}`, "a clean record must survive")
-	assert.Equal(t, []string{"redaction would invalidate JSON"}, OutputRecordRemovals(out))
+	assert.Equal(t, []string{RemovalReasonSplitPrivateKey}, OutputRecordRemovals(out))
 	for _, line := range bytes.Split(bytes.TrimSpace(out), []byte("\n")) {
 		assert.True(t, json.Valid(line), "every record must stay valid JSON: %s", line)
 	}
@@ -605,6 +605,7 @@ func TestOutputRemoval(t *testing.T) {
 		"invalid json":  {failClosedInvalidJSON + "\n", "redaction would invalidate JSON", true},
 		"cross-record":  {failClosedCrossRecordJSON, "a secret spanned multiple records", true},
 		"unwritable":    {failClosedUnwritableJSON, "it could not be redacted", true},
+		"split pem":     {failClosedSplitPEMJSON, RemovalReasonSplitPrivateKey, true},
 		"bom prefixed":  {"\ufeff" + failClosedCrossRecordJSON, "a secret spanned multiple records", true},
 		"bom and space": {"\ufeff " + failClosedInvalidJSON + "\r\n", "redaction would invalidate JSON", true},
 		"ordinary doc":  {`{"error":"not a removal marker"}`, "", false},
@@ -624,7 +625,7 @@ func TestOutputRemoval(t *testing.T) {
 // unwritable marker no sanitizer produces itself, and an unknown reason writes
 // nothing (#10082).
 func TestOutputRemovalDocument(t *testing.T) {
-	for _, reason := range []string{RemovalReasonInvalidJSON, RemovalReasonCrossRecord, RemovalReasonUnwritable} {
+	for _, reason := range []string{RemovalReasonInvalidJSON, RemovalReasonCrossRecord, RemovalReasonUnwritable, RemovalReasonSplitPrivateKey} {
 		doc, ok := OutputRemovalDocument(reason)
 		require.True(t, ok, "reason %q must write a marker", reason)
 		got, removed := OutputRemoval(doc)
@@ -1592,7 +1593,7 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed(t *test
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
 	reason, removed := OutputRemoval(out)
 	require.True(t, removed, "the document must fail closed at this commit: %s", out)
-	assert.Equal(t, "redaction would invalidate JSON", reason)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
 	for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "x9Kq2Lm"} {
 		assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
 	}
@@ -1624,6 +1625,27 @@ func TestSanitizeJSONDocument_SplitPEMUnderSensitiveKeyFailsClosed(t *testing.T)
 			assert.NotContains(t, string(out), body, "key material must not survive")
 		})
 	}
+}
+
+// TestSanitizeJSONDocument_MarkersMentionedInSeparateFindingsStayIntact pins
+// that the split-PEM pre-check does not drop a document whose fields only quote
+// the BEGIN and END markers as prose. A review of PEM-handling code routinely
+// names both markers in two findings; joining the decoded leaves put a match
+// across them, and the pre-check failed the whole document closed even though it
+// held no key material, losing the review once the sanitizer is wired in (review
+// finding on #10082).
+func TestSanitizeJSONDocument_MarkersMentionedInSeparateFindingsStayIntact(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"findings":[{"body":"The parser checks for the ` + pemBegin +
+		` header."},{"body":"It never checks for the ` + pemEnd +
+		` footer, so truncated files pass."}],"summary":"ok"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "prose that names the markers is not key material")
+	assert.Equal(t, string(doc), string(out), "a clean document must come back byte for byte")
+	_, removed := OutputRemoval(out)
+	assert.False(t, removed, "prose mentioning the markers must not fail the document closed: %s", out)
 }
 
 // TestSanitizeJSONDocument_CompletePEMInOneLeafStaysLeafMasked pins that the
@@ -1741,7 +1763,7 @@ func TestSanitizeJSONDocument_ShortFragmentAfterBodyLineFailsClosed(t *testing.T
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
 	reason, removed := OutputRemoval(out)
 	require.True(t, removed, "the document must fail closed at this commit: %s", out)
-	assert.Equal(t, "redaction would invalidate JSON", reason)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
 	assert.NotContains(t, string(out), longLine)
 	assert.NotContains(t, string(out), "AQAB", "a short fragment beside a body line must not survive")
 }
@@ -1761,7 +1783,7 @@ func TestSanitizeJSONDocument_PrefixedBodyFragmentsFailsClosed(t *testing.T) {
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
 	reason, removed := OutputRemoval(out)
 	require.True(t, removed, "the document must fail closed at this commit: %s", out)
-	assert.Equal(t, "redaction would invalidate JSON", reason)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
 	assert.NotContains(t, string(out), "MIIEowIB", "a prefixed body fragment must not survive")
 	assert.NotContains(t, string(out), "AAKCAQEA", "a prefixed body fragment must not survive")
 }
@@ -1787,7 +1809,7 @@ func TestSanitizeJSONDocument_BodyChunksWithLineFramingFailsClosed(t *testing.T)
 	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
 	reason, removed := OutputRemoval(out)
 	require.True(t, removed, "the document must fail closed at this commit: %s", out)
-	assert.Equal(t, "redaction would invalidate JSON", reason)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
 	assert.NotContains(t, string(out), "PRIVATE KEY-----")
 	for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "x9Kq2Lm0"} {
 		assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
