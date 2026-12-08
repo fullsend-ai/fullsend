@@ -270,7 +270,7 @@ allowed_remote_resources:
 	require.NoError(t, err)
 	require.NoError(t, h2.ResolveRelativeTo(dir))
 
-	lockResult, err := resolveFromLock(h2, entry, "fullsend lock --update", dir, nil, false, printer)
+	lockResult, err := resolveFromLock(h2, entry, "fullsend lock --update", dir, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// Verify the round-trip: agent resolved as file, skill resolved as directory.
@@ -610,7 +610,7 @@ func TestResolveFromLock_Success(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -637,7 +637,7 @@ func TestResolveFromLock_MissingCache(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", t.TempDir(), nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", t.TempDir(), nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not in cache")
 }
@@ -666,7 +666,7 @@ func TestResolveFromLock_SkillSlots(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 
@@ -692,7 +692,7 @@ func TestResolveFromLock_SkillPinMismatch(t *testing.T) {
 		AllowedRemoteResources: []string{"https://example.com/"},
 	}
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pinned to another revision than the lock file records")
 	assert.Equal(t, otherSource, h.Skills[0].Source, "the run must keep its pinned URL to resolve without the lock")
@@ -719,7 +719,7 @@ func TestResolveFromLock_TransitiveDeps(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -754,7 +754,7 @@ func TestResolveFromLock_DiamondDependency(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -791,7 +791,7 @@ func TestResolveFromLock_OverrideSlots(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -832,7 +832,7 @@ func TestResolveFromLock_OverrideSlotsPreservesExisting(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 
@@ -871,7 +871,7 @@ func TestResolveFromLock_OverrideURLRecordedUnderOtherField(t *testing.T) {
 		}},
 		AllowedRemoteResources: []string{"https://example.com/"},
 	}
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 
 	for key, want := range map[string][]byte{"sub-agents/x.md": agentContent, "sub-agents/y.md": forgeX} {
@@ -910,7 +910,7 @@ func TestResolveFromLock_OverrideURLMissingFromLock(t *testing.T) {
 	h := newHarness()
 	// An independent copy: no slice, map or pointer is shared with h.
 	want := newHarness()
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `skills[0]: override "sub-agents/x.md" URL `+missing+" has no entry in the lock file (it may come from an overlay that did not match at lock time); resolving without the lock")
 	assert.Equal(t, want, h, "the harness is unchanged")
@@ -936,7 +936,7 @@ func TestResolveFromLock_OverrideDoesNotCorruptSource(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	assert.Equal(t, "skills/pr-review", h.Skills[0].Source)
@@ -1069,7 +1069,7 @@ allowed_remote_resources:
 				})
 				require.NoError(t, err, e.name)
 				require.NoError(t, h.ResolveRelativeTo(dir), e.name)
-				_, err = resolveFromLock(h, e.entry, "fullsend lock --update", dir, nil, false, printer)
+				_, err = resolveFromLock(h, e.entry, "fullsend lock --update", dir, nil, false, true, printer)
 				require.NoError(t, err, e.name)
 
 				require.Len(t, h.Skills, 1, e.name)
@@ -1124,7 +1124,7 @@ func TestResolveFromLock_DirectoryType(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -1169,7 +1169,7 @@ func TestResolveFromLock_DirectoryTypeScript(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -1212,7 +1212,7 @@ func TestResolveFromLock_EmptyTypeDefaultsToFile(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.Equal(t, "file", lockResult.Deps[0].Type, "empty Type should default to file for backward compatibility")
@@ -1238,7 +1238,7 @@ func TestResolveFromLock_TransitivePolicySkipped(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -1271,7 +1271,7 @@ func TestResolveFromLock_NoPartialMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 
 	// Harness should be unchanged — no partial mutations.
@@ -1386,7 +1386,7 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 
 			entry := &lock.HarnessLock{Dependencies: append(slices.Clone(commonDeps), tt.failing)}
 			h := newHarness()
-			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.ErrorContains(t, err, tt.wantErr)
 			assert.Equal(t, newHarness(), h, "harness must equal its input after a lock replay error")
 		})
@@ -1460,7 +1460,7 @@ func TestResolveFromLock_BaseFieldNoOp(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// All three deps should be returned (base, agent, skill).
@@ -1524,7 +1524,7 @@ func TestResolveFromLock_AgentSourceNoOp(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// All three deps should be returned.
@@ -1563,7 +1563,7 @@ func TestResolveFromLock_ValidationLoopSchema(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 
@@ -1893,7 +1893,7 @@ forge:
 
 			h, err := loadThinChildOffline(dir, harnessPath, srv.URL)
 			require.NoError(t, err)
-			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", dir, []string{srv.URL + "/"}, true, printer)
+			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", dir, []string{srv.URL + "/"}, true, true, printer)
 			require.NoError(t, err)
 
 			// Every entry is still verified against the cache.
@@ -2159,7 +2159,7 @@ func TestResolveFromLock_ProfileReconstruction(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	require.Len(t, lockResult.Profiles, 1)
@@ -2220,7 +2220,7 @@ func TestResolveFromLock_ProfileSymlinkError(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "naming cached profile")
 }
@@ -2251,7 +2251,7 @@ func TestResolveFromLock_ProfileEmptyID(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no id")
 }
@@ -2280,7 +2280,7 @@ func TestResolveFromLock_ProviderReconstruction(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Providers, 1)
 	assert.Equal(t, "my-provider", lockResult.Providers[0].Def.Name)
@@ -2312,7 +2312,7 @@ func TestResolveFromLock_ProviderMissingName(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no name")
 }
@@ -2341,7 +2341,7 @@ func TestResolveFromLock_ProviderMissingType(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no type")
 }
@@ -2370,7 +2370,7 @@ func TestResolveFromLock_ProviderLiteralCredentialWarning(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.NotEmpty(t, lockResult.Deps[0].Warning)
@@ -2402,7 +2402,7 @@ func TestResolveFromLock_RejectsDisallowedURL(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no longer in allowed_remote_resources")
 	assert.Contains(t, err.Error(), "example.com")
@@ -2435,7 +2435,7 @@ func TestResolveFromLock_OrgAllowlistFallback(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, []string{"https://example.com/"}, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, []string{"https://example.com/"}, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.Equal(t, "agent", lockResult.Deps[0].Field)
@@ -2468,7 +2468,7 @@ func TestResolveFromLock_EmptyAllowlistDeniesURLs(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no longer in allowed_remote_resources")
 }
@@ -2506,7 +2506,7 @@ func TestResolveFromLock_PluginMalformedFieldError(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot parse plugin index")
 }
@@ -2543,7 +2543,7 @@ func TestResolveFromLock_PluginOutOfRangeError(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "out of range")
 }
@@ -2585,7 +2585,7 @@ func TestResolveFromLock_PluginExecutablePermissions(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2632,7 +2632,7 @@ func TestResolveFromLock_PluginSlots(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2676,7 +2676,7 @@ func TestResolveFromLock_PluginSharedURLWithSkill(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2724,7 +2724,7 @@ func TestResolveFromLock_PluginRawContentURL(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2778,7 +2778,7 @@ func TestResolveFromLock_SkillRawContentURL(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 	assert.Equal(t, []harness.SkillEntry{{Source: "skills/pr-review"}, {Source: "skills/code-review"}}, h.Skills)
@@ -2834,7 +2834,7 @@ func TestResolveFromLock_ForgeScopedSkillNoMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2884,7 +2884,7 @@ func TestResolveFromLock_OverlayScopedSkillNoMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2925,7 +2925,7 @@ func TestResolveFromLock_OverlayScriptNoMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2967,7 +2967,7 @@ func TestResolveFromLock_OverlayProviderParsed(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -3011,7 +3011,7 @@ func TestResolveFromLock_OverlayProfileParsed(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -3085,7 +3085,7 @@ func TestResolveFromLock_ForgeVariantsReplayOnlySelectedPlatform(t *testing.T) {
 				OpenShell:              &harness.OpenShellConfig{Profiles: tt.profiles},
 				AllowedRemoteResources: []string{"https://raw.githubusercontent.com/fullsend-ai/"},
 			}
-			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.NoError(t, err)
 
 			// Every entry is still verified against the cache.
@@ -3162,7 +3162,7 @@ func TestResolveFromLock_ForgeVariantsReplayOnlySelectedTransitiveSkills(t *test
 				Skills:                 []harness.SkillEntry{{Source: tt.source}},
 				AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 			}
-			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.NoError(t, err)
 			// Every entry is still verified against the cache.
 			assert.Len(t, lockResult.Deps, len(deps))
@@ -3224,7 +3224,7 @@ func TestResolveFromLock_ForgeVariantsSharedTransitiveSkill(t *testing.T) {
 		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
 		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 	}
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.Len(t, lockResult.Deps, len(deps))
 
@@ -3279,7 +3279,7 @@ func TestResolveFromLock_ForgeVariantsDependencyListedDirectlyByOtherVariant(t *
 		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
 		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 	}
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 
 	var names []string
@@ -3287,6 +3287,46 @@ func TestResolveFromLock_ForgeVariantsDependencyListedDirectlyByOtherVariant(t *
 		names = append(names, filepath.Base(s.Source))
 	}
 	assert.Equal(t, []string{"gl-skill", "a"}, names)
+}
+
+// TestResolveFromLock_NoTransitiveSkipsSkillDependencies replays the same lock
+// with transitive resolution off (--max-depth 0): resolve would not expand
+// gl-skill's SKILL.md, so replay must not add a, which only another forge
+// variant lists directly.
+func TestResolveFromLock_NoTransitiveSkipsSkillDependencies(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	urlOf := func(name string) string { return prefix + name }
+	hashes, files := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"a":        "---\nname: a\n---\n",
+		"b":        "---\nname: b\n---\n",
+		"gl-skill": "---\nname: gl-skill\ndependencies:\n  - ../skills/a\n  - ../skills/b\n---\n",
+	})
+	// a is another variant's direct skill; b is recorded as gl-skill's own
+	// dependency. Neither is resolved at --max-depth 0.
+	fields := map[string]string{"a": "skills[0]", "gl-skill": "skills[0]", "b": "skills[" + urlOf("gl-skill") + ":dep1]"}
+	var deps []lock.DependencyEntry
+	for _, name := range []string{"a", "gl-skill", "b"} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: fields[name], URL: urlOf(name), SHA256: hashes[name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, false, ui.New(io.Discard))
+	require.NoError(t, err)
+
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"gl-skill"}, names)
 }
 
 // TestResolveFromLock_URLSkillAtAnotherVariantsSlot checks that a URL skill the
@@ -3312,7 +3352,7 @@ func TestResolveFromLock_URLSkillAtAnotherVariantsSlot(t *testing.T) {
 		},
 		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 	}
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 	var names []string
 	for _, s := range h.Skills {
@@ -3344,7 +3384,7 @@ func TestResolveFromLock_TransitiveSkillAlreadyHeldNotDuplicated(t *testing.T) {
 		Skills:                 []harness.SkillEntry{{Source: prefix + "parent"}, {Source: depPath}},
 		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 	}
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 	var names []string
 	for _, s := range h.Skills {
@@ -3378,7 +3418,7 @@ func TestResolveFromLock_CachePathSkillDependenciesNotExpanded(t *testing.T) {
 		Skills:                 []harness.SkillEntry{{Source: namedPath}},
 		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 	}
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 	require.Len(t, h.Skills, 1)
 	assert.Equal(t, namedPath, h.Skills[0].Source)
@@ -3418,7 +3458,7 @@ func TestResolveFromLock_TransitiveSkillPinMismatch(t *testing.T) {
 			Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
 			AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 		}
-		_, err := resolveFromLock(h, &lock.HarnessLock{Dependencies: deps}, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+		_, err := resolveFromLock(h, &lock.HarnessLock{Dependencies: deps}, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 		return h, err
 	}
 
@@ -3449,7 +3489,7 @@ func TestResolveFromLock_TransitiveSkillPinMismatch(t *testing.T) {
 			Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill") + "#sha256=" + otherPin}},
 			AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
 		}
-		_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+		_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "pinned to another revision")
 	})
@@ -3491,15 +3531,15 @@ func TestResolveFromLock_ForgeEntryPinMismatch(t *testing.T) {
 	}
 	locked := []string{fetch.ComputeSHA256(provider), fetch.ComputeSHA256(profile)}
 
-	_, err := resolveFromLock(newHarness(locked[0], locked[1]), entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(newHarness(locked[0], locked[1]), entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 
-	_, err = resolveFromLock(newHarness(otherPin, locked[1]), entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err = resolveFromLock(newHarness(otherPin, locked[1]), entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "forge.github.providers[0]")
 	assert.Contains(t, err.Error(), "pinned to another revision")
 
-	_, err = resolveFromLock(newHarness(locked[0], otherPin), entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err = resolveFromLock(newHarness(locked[0], otherPin), entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "forge.github.openshell.profiles[0]")
 }
@@ -3537,7 +3577,7 @@ func TestResolveFromLock_SkillRepoRootURLRejected(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "skills[0]: URL must point to a directory inside the repo, not the repo root")
 }
@@ -3575,7 +3615,7 @@ func TestResolveFromLock_PluginInvalidBasenameRejected(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "contains invalid characters")
 }
@@ -3707,7 +3747,7 @@ func TestResolveFromLock_LocalPathsSurviveStrip(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// Local-path profile must survive the strip.
@@ -3756,7 +3796,7 @@ func TestResolveFromLock_ProfileAndProviderReconstruction(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Profiles, 1)
 	assert.Equal(t, "anthropic", lockResult.Profiles[0].ID)
@@ -3860,7 +3900,7 @@ func testURLBaseHostFileReplay(t *testing.T, hostFilesBlock, wantField string) {
 	hostFilesBefore := append([]harness.HostFile(nil), h.HostFiles...)
 	skillsBefore := append([]harness.SkillEntry(nil), h.Skills...)
 
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", dir, orgAllowlist, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", dir, orgAllowlist, false, true, printer)
 	require.NoError(t, err)
 
 	assert.Equal(t, skillsBefore, h.Skills, "host_files lock entries must not be appended as skills")
@@ -3887,7 +3927,7 @@ func TestResolveFromLock_UnknownFieldNotSkill(t *testing.T) {
 		AllowedRemoteResources: []string{"https://example.com/"},
 	}
 
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(os.Stdout))
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(os.Stdout))
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.Empty(t, h.Skills)

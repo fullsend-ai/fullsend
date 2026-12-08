@@ -1074,12 +1074,15 @@ func unpinnedDeps(deps []harness.Dependency, pins map[string]harness.LockedPin) 
 // an online run is already falling back to normal resolution, which re-fetches
 // the pinned content and verifies it against the lock.
 //
+// transitive is false when the run disables transitive resolution
+// (--max-depth 0); replay then adds no skill dependencies.
+//
 // All changes are made on a working copy of target (lockReplayCopy), which
 // replaces *target only when replay succeeds. Any error therefore leaves
 // target exactly as it was passed in, and the caller can safely fall back to
 // network-based resolution with it. Cache-side effects (named symlinks, file
 // permissions) may still have been applied.
-func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdateCommand, workspaceRoot string, orgAllowlist []string, offline bool, printer *ui.Printer) (resolve.ResolveResult, error) {
+func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdateCommand, workspaceRoot string, orgAllowlist []string, offline, transitive bool, printer *ui.Printer) (resolve.ResolveResult, error) {
 	h := lockReplayCopy(target)
 
 	// The cache-miss advice names what the run's mode can actually do: an
@@ -1297,7 +1300,7 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		}
 	}
 
-	replayTransitive, declaredSkillURLs, err := selectedTransitiveSkillFields(h.Skills, deps)
+	replayTransitive, declaredSkillURLs, err := selectedTransitiveSkillFields(h.Skills, deps, transitive)
 	if err != nil {
 		return resolve.ResolveResult{}, err
 	}
@@ -1753,8 +1756,9 @@ func transitiveSkillParentURL(field string) (string, bool) {
 // replay one the lock recorded under another variant's direct skills[N]
 // field. A selected skill or dependency whose #sha256 pin differs from the
 // locked hash, or an unreadable SKILL.md, is an error: the caller resolves
-// without the lock.
-func selectedTransitiveSkillFields(skills []harness.SkillEntry, deps []resolve.Dependency) (map[string]bool, map[string]bool, error) {
+// without the lock. When transitive is false, nothing beyond the run's own
+// skills is selected.
+func selectedTransitiveSkillFields(skills []harness.SkillEntry, deps []resolve.Dependency, transitive bool) (map[string]bool, map[string]bool, error) {
 	// Only directory entries can hold a SKILL.md.
 	localPaths := make(map[string]string, len(deps))
 	lockedHashes := make(map[string]string, len(deps))
@@ -1791,6 +1795,11 @@ func selectedTransitiveSkillFields(skills []harness.SkillEntry, deps []resolve.D
 	}
 	replay := make(map[string]bool)
 	declared := make(map[string]bool)
+	// With transitive resolution off (--max-depth 0), resolve adds no
+	// dependencies, so replay adds none either.
+	if !transitive {
+		return replay, declared, nil
+	}
 	for changed := true; changed; {
 		changed = false
 		// Add the dependencies each selected skill's SKILL.md declares.

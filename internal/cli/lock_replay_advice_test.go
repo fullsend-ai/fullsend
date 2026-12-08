@@ -44,7 +44,7 @@ func TestResolveFromLock_CacheMissAdviceNamesHarness(t *testing.T) {
 
 	for _, offline := range []bool{true, false} {
 		printer := ui.New(os.Stdout)
-		_, err := resolveFromLock(h, entry, lockUpdateHint("code", "/custom/dir", "", true), t.TempDir(), nil, offline, printer)
+		_, err := resolveFromLock(h, entry, lockUpdateHint("code", "/custom/dir", "", true), t.TempDir(), nil, offline, true, printer)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not in cache")
 		assert.Contains(t, err.Error(), "fullsend lock code --update")
@@ -174,7 +174,7 @@ func TestResolveFromLock_AdviceArmsNameHarness(t *testing.T) {
 			root := t.TempDir()
 			entry, h := tc.build(t, root)
 			printer := ui.New(os.Stdout)
-			_, err := resolveFromLock(h, entry, lockUpdateHint("code", "/custom/dir", "", true), root, nil, tc.offline, printer)
+			_, err := resolveFromLock(h, entry, lockUpdateHint("code", "/custom/dir", "", true), root, nil, tc.offline, true, printer)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
 			assert.Contains(t, err.Error(), "fullsend lock code --update")
