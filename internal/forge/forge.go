@@ -704,6 +704,10 @@ type Issue struct {
 	// CreatedAt is the issue's creation time as the forge reports it
 	// (RFC 3339). Only populated by GitHub's GetIssue.
 	CreatedAt string
+	// Confidential is GitLab's per-issue restriction. GitHub issues
+	// follow repository visibility, so this is always false there.
+	// Populated by GetIssue.
+	Confidential bool
 }
 
 // PullRequestAuthorizationContext carries PR fields used by the e2e CI

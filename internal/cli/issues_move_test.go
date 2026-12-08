@@ -295,6 +295,26 @@ func TestRunIssuesMove_ForbiddenIsDenied(t *testing.T) {
 	err := runIssuesMove(context.Background(), cfg)
 	assertIssueTargetDenied(t, err)
 	assert.ErrorIs(t, err, forge.ErrForbidden)
+	assert.Empty(t, fc.ClosedIssues)
+}
+
+func TestRunIssuesMove_ForbiddenCloseIsNotDenied(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	fc.Errors = map[string]error{"CloseIssue": forge.ErrForbidden}
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertNotIssueTargetDenied(t, err)
+	assert.ErrorIs(t, err, forge.ErrForbidden)
+	assert.Len(t, fc.CreatedIssues, 1)
 }
 
 func TestRunIssuesMove_TrackerError(t *testing.T) {

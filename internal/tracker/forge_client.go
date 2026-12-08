@@ -45,12 +45,14 @@ func (c *ForgeClient) GetIssue(ctx context.Context, project string, number int) 
 		return nil, wrapNotFound(err)
 	}
 	return &Issue{
-		ID:     issue.ID,
-		Number: issue.Number,
-		Title:  issue.Title,
-		Body:   Body(issue.Body),
-		URL:    issue.URL,
-		Labels: issue.Labels,
+		ID:            issue.ID,
+		Number:        issue.Number,
+		Title:         issue.Title,
+		Body:          Body(issue.Body),
+		URL:           issue.URL,
+		Labels:        issue.Labels,
+		IsPullRequest: issue.IsPullRequest,
+		Confidential:  issue.Confidential,
 	}, nil
 }
 

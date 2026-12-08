@@ -61,13 +61,14 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 	}
 
 	var result struct {
-		ID     int64        `json:"id"`
-		IID    int          `json:"iid"`
-		Title  string       `json:"title"`
-		Desc   string       `json:"description"`
-		WebURL string       `json:"web_url"`
-		Labels gitlabLabels `json:"labels"`
-		State  string       `json:"state"`
+		ID           int64        `json:"id"`
+		IID          int          `json:"iid"`
+		Title        string       `json:"title"`
+		Desc         string       `json:"description"`
+		WebURL       string       `json:"web_url"`
+		Labels       gitlabLabels `json:"labels"`
+		State        string       `json:"state"`
+		Confidential bool         `json:"confidential"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode issue #%d: %w", number, err)
@@ -80,13 +81,14 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		state = "open"
 	}
 	return &forge.Issue{
-		ID:     result.ID,
-		Number: result.IID,
-		Title:  result.Title,
-		Body:   result.Desc,
-		URL:    result.WebURL,
-		Labels: result.Labels.strings(),
-		State:  state,
+		ID:           result.ID,
+		Number:       result.IID,
+		Title:        result.Title,
+		Body:         result.Desc,
+		URL:          result.WebURL,
+		Labels:       result.Labels.strings(),
+		State:        state,
+		Confidential: result.Confidential,
 	}, nil
 }
 

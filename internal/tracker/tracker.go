@@ -93,6 +93,12 @@ type Issue struct {
 	// latter carries the key exactly as Jira returned it); it is empty
 	// for other trackers.
 	Key string
+	// IsPullRequest is true when GitHub's issues API returned a pull
+	// request for this number. False for GitLab and Jira.
+	IsPullRequest bool
+	// Confidential is GitLab's per-issue restriction. False for GitHub
+	// and Jira, which have no equivalent field.
+	Confidential bool
 }
 
 // Comment represents a comment on an issue.

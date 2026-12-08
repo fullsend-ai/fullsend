@@ -372,14 +372,19 @@ and destination must be different repositories.
 
 The destination must be an [allowed destination](#allowed-destinations).
 A denied `--target` exits with status `12` and does not create, comment,
-or close anything. A private issue is not moved into a public
-repository.
+or close anything. A tracker 403 while creating the destination also
+exits `12`. Failures after the destination exists (comment or close)
+are ordinary errors, not exit `12`.
+
+A private issue is not moved into a public repository. A GitLab
+confidential issue is refused, because destination create cannot
+preserve confidentiality. A GitHub pull request number is refused.
 
 `--dry-run` prints the plan as JSON (`dry_run: true`, no destination
 number or URL) without mutating issues.
 
 The destination issue body and a bot-authored comment on both issues
-record the move with a hidden `<!-- fullsend-move:... -->` marker so a
+record the move with a hidden `<!-- fullsend:move:... -->` marker so a
 later run can finish closing the source if the destination was already
 created.
 

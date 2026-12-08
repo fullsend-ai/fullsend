@@ -453,6 +453,29 @@ func TestGetIssue_StringLabels(t *testing.T) {
 	assert.Equal(t, []string{"feature", "docs"}, issue.Labels)
 	assert.Equal(t, "open", issue.State, "GitLab's \"opened\" is normalized to \"open\"")
 	assert.Empty(t, issue.StateReason)
+	assert.False(t, issue.Confidential)
+}
+
+func TestGetIssue_Confidential(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/9", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		writeJSON(t, w, http.StatusOK, map[string]any{
+			"iid":          9,
+			"title":        "Secret",
+			"description":  "internal only",
+			"web_url":      "https://gitlab.com/myorg/myrepo/-/issues/9",
+			"labels":       []string{},
+			"state":        "opened",
+			"confidential": true,
+		})
+	})
+
+	issue, err := client.GetIssue(ctx, "myorg", "myrepo", 9)
+	require.NoError(t, err)
+	assert.True(t, issue.Confidential)
 }
 
 func TestGetIssue_ObjectLabels(t *testing.T) {

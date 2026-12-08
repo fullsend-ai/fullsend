@@ -76,7 +76,7 @@ func TestForgeClient_MoveIssue(t *testing.T) {
 	if !strings.Contains(created.Body, "Moved from acme/widgets#42") {
 		t.Fatalf("body missing provenance: %q", created.Body)
 	}
-	if !strings.Contains(created.Body, `<!-- fullsend-move:{"source":"acme/widgets#42"} -->`) {
+	if !strings.Contains(created.Body, `<!-- fullsend:move:{"source":"acme/widgets#42"} -->`) {
 		t.Fatalf("body missing marker: %q", created.Body)
 	}
 
@@ -129,6 +129,35 @@ func TestForgeClient_MoveIssue_PrivateToPublicRejected(t *testing.T) {
 	}
 	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 {
 		t.Fatalf("mutations on refusal: created=%d closed=%d", len(fc.CreatedIssues), len(fc.ClosedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_ConfidentialRejected(t *testing.T) {
+	fc := newMoveFake(false, false)
+	fc.OpenIssues["acme/widgets"][0].Confidential = true
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "confidential") {
+		t.Fatalf("error = %v, want confidential refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 {
+		t.Fatalf("mutations on confidential refusal: created=%d closed=%d comments=%d",
+			len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments))
+	}
+}
+
+func TestForgeClient_MoveIssue_PullRequestRejected(t *testing.T) {
+	fc := newMoveFake(false, false)
+	fc.OpenIssues["acme/widgets"][0].IsPullRequest = true
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "pull request") {
+		t.Fatalf("error = %v, want pull request refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 {
+		t.Fatalf("mutations on PR refusal: created=%d closed=%d", len(fc.CreatedIssues), len(fc.ClosedIssues))
 	}
 }
 
@@ -267,13 +296,57 @@ func TestForgeClient_MoveIssue_RetryAfterSourceRecord(t *testing.T) {
 	}
 }
 
+func TestForgeClient_MoveIssue_OrdinaryMentionIsNotProvenance(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"acme/widgets/42": {{
+			Author: "fullsend[bot]",
+			Body:   "See acme/gadgets#1 for related work.",
+		}},
+	}
+	c := NewForgeClient(fc)
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	srcComments := fc.IssueComments["acme/widgets/42"]
+	if len(srcComments) != 2 {
+		t.Fatalf("source comments = %d, want mention plus move marker", len(srcComments))
+	}
+	if _, ok := parseMoveMarker(srcComments[1].Body); !ok {
+		t.Fatalf("move marker missing: %q", srcComments[1].Body)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(fc.CreatedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_IssueNumberPrefixIsNotProvenance(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"acme/widgets/42": {{
+			Author: "fullsend[bot]",
+			Body:   "See acme/gadgets#10.",
+		}},
+	}
+	c := NewForgeClient(fc)
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	srcComments := fc.IssueComments["acme/widgets/42"]
+	if len(srcComments) != 2 {
+		t.Fatalf("source comments = %d, want mention plus move marker", len(srcComments))
+	}
+}
+
 func TestForgeClient_MoveIssue_IgnoresPlantedMarker(t *testing.T) {
 	fc := newMoveFake(true, true)
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"acme/widgets/42": {{
 			ID:     9,
 			Author: "mallory",
-			Body:   "Moved to acme/gadgets#99.\n\n<!-- fullsend-move:{\"dest\":\"acme/gadgets#99\"} -->",
+			Body:   "Moved to acme/gadgets#99.\n\n<!-- fullsend:move:{\"dest\":\"acme/gadgets#99\"} -->",
 		}},
 	}
 	c := NewForgeClient(fc)
@@ -333,7 +406,7 @@ func TestForgeClient_MoveIssue_RecordedDestMissing(t *testing.T) {
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"acme/widgets/42": {{
 			Author: "fullsend[bot]",
-			Body:   "Moved to acme/gadgets#99.\n\n<!-- fullsend-move:{\"dest\":\"acme/gadgets#99\"} -->",
+			Body:   "Moved to acme/gadgets#99.\n\n<!-- fullsend:move:{\"dest\":\"acme/gadgets#99\"} -->",
 		}},
 	}
 	c := NewForgeClient(fc)
@@ -352,7 +425,7 @@ func TestForgeClient_MoveIssue_IgnoresDestForOtherProject(t *testing.T) {
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"acme/widgets/42": {{
 			Author: "fullsend[bot]",
-			Body:   "Moved to other/tools#1.\n\n<!-- fullsend-move:{\"dest\":\"other/tools#1\"} -->",
+			Body:   "Moved to other/tools#1.\n\n<!-- fullsend:move:{\"dest\":\"other/tools#1\"} -->",
 		}},
 	}
 	c := NewForgeClient(fc)
@@ -376,7 +449,7 @@ func TestForgeClient_MoveIssue_DestCommentErrorOnRetry(t *testing.T) {
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"acme/widgets/42": {{
 			Author: "fullsend[bot]",
-			Body:   "Moved to acme/gadgets#5.\n\n<!-- fullsend-move:{\"dest\":\"acme/gadgets#5\"} -->",
+			Body:   "Moved to acme/gadgets#5.\n\n<!-- fullsend:move:{\"dest\":\"acme/gadgets#5\"} -->",
 		}},
 	}
 	fc.Errors = map[string]error{"CreateIssueComment": errors.New("dest comment failed")}
@@ -420,14 +493,14 @@ func TestForgeClient_Helpers(t *testing.T) {
 		t.Fatal("parseMoveIssueRef negative")
 	}
 
-	if _, ok := parseMoveMarker("<!-- fullsend-move:{\"source\":\"x\"}"); ok {
+	if _, ok := parseMoveMarker("<!-- fullsend:move:{\"source\":\"x\"}"); ok {
 		t.Fatal("parseMoveMarker missing close")
 	}
-	if _, ok := parseMoveMarker("<!-- fullsend-move:not-json -->"); ok {
+	if _, ok := parseMoveMarker("<!-- fullsend:move:not-json -->"); ok {
 		t.Fatal("parseMoveMarker bad json")
 	}
 
-	m, ok := parseMoveMarker(`hello <!-- fullsend-move:{"source":"acme/widgets#42"} --> tail`)
+	m, ok := parseMoveMarker(`hello <!-- fullsend:move:{"source":"acme/widgets#42"} --> tail`)
 	if !ok || m.Source != "acme/widgets#42" || m.Dest != "" {
 		t.Fatalf("parseMoveMarker = %+v, ok=%v", m, ok)
 	}

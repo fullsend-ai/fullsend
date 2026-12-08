@@ -12,7 +12,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
-	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
 
@@ -71,7 +70,9 @@ group or its subgroups. For GitHub and GitLab the source repository
 ($GITHUB_REPOSITORY or $CI_PROJECT_PATH) is always allowed as a
 destination. A denied destination exits with status 12.
 
-A private issue is not moved into a public repository.
+A private issue is not moved into a public repository. A GitLab
+confidential issue is refused: destination create cannot preserve
+confidentiality. A GitHub pull request number is refused.
 
 --dry-run prints the plan as JSON without creating, commenting, or
 closing anything.`,
@@ -168,7 +169,7 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 
 	moved, err := mover.MoveIssue(ctx, sourceProject, number, targetProject)
 	if err != nil {
-		if forge.IsForbidden(err) {
+		if tracker.IsDestCreateForbidden(err) {
 			return issueCreateRefused(trackerName, targetProject, err)
 		}
 		return fmt.Errorf("moving issue: %w", err)

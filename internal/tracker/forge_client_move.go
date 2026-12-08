@@ -3,6 +3,7 @@ package tracker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,9 +12,30 @@ import (
 )
 
 const (
-	moveMarkerOpen  = "<!-- fullsend-move:"
+	moveMarkerOpen  = "<!-- fullsend:move:"
 	moveMarkerClose = " -->"
 )
+
+// DestCreateError is returned when creating the destination issue failed.
+// Callers can tell a destination-create refusal from later comment or
+// close failures.
+type DestCreateError struct {
+	Project string
+	Err     error
+}
+
+func (e *DestCreateError) Error() string {
+	return fmt.Sprintf("creating destination issue in %s: %s", e.Project, e.Err)
+}
+
+func (e *DestCreateError) Unwrap() error { return e.Err }
+
+// IsDestCreateForbidden reports whether err is a destination-create
+// refusal (HTTP 403) rather than a later comment or close failure.
+func IsDestCreateForbidden(err error) bool {
+	var dest *DestCreateError
+	return errors.As(err, &dest) && forge.IsForbidden(err)
+}
 
 // moveMarker is the hidden HTML payload that records a close-and-recreate
 // move. It lives in the destination issue body and in bot-authored
@@ -47,6 +69,12 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s#%d: %w", sourceProject, number, err)
 	}
+	if src.IsPullRequest {
+		return nil, fmt.Errorf("refusing to move pull request %s#%d; source must be an issue", sourceProject, number)
+	}
+	if src.Confidential {
+		return nil, fmt.Errorf("refusing to move confidential issue %s#%d: destination create cannot preserve confidentiality", sourceProject, number)
+	}
 
 	srcRepo, err := c.repo(ctx, sourceProject)
 	if err != nil {
@@ -75,17 +103,19 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	}
 
 	destRef := issueRef(targetProject, dest.Number)
-	srcComment := "Moved to " + destRef + ".\n\n" + formatMoveMarker(moveMarker{Dest: destRef})
-	if err := c.ensureOwnComment(ctx, sourceProject, number, srcComment, destRef, self); err != nil {
+	srcMarker := moveMarker{Dest: destRef}
+	srcComment := "Moved to " + destRef + ".\n\n" + formatMoveMarker(srcMarker)
+	if err := c.ensureOwnComment(ctx, sourceProject, number, srcComment, srcMarker, self); err != nil {
 		if created {
 			return nil, fmt.Errorf("created %s (%s) but failed to record the destination on the source issue: %w", destRef, dest.URL, err)
 		}
 		return nil, fmt.Errorf("recording destination %s on the source issue: %w", destRef, err)
 	}
 
+	dstMarker := moveMarker{Source: sourceRef}
 	dstComment := "This issue was moved from " + sourceRef + ". Comments on the original were not copied.\n\n" +
-		formatMoveMarker(moveMarker{Source: sourceRef})
-	if err := c.ensureOwnComment(ctx, targetProject, dest.Number, dstComment, sourceRef, self); err != nil {
+		formatMoveMarker(dstMarker)
+	if err := c.ensureOwnComment(ctx, targetProject, dest.Number, dstComment, dstMarker, self); err != nil {
 		return nil, fmt.Errorf("recording source %s on the destination issue: %w", sourceRef, err)
 	}
 
@@ -140,7 +170,7 @@ func (c *ForgeClient) resolveDestination(ctx context.Context, sourceProject stri
 	// exist in the destination repository.
 	filed, err := c.CreateIssue(ctx, targetProject, src.Title, Body(destBody(src.Body, sourceRef)), CreateIssueOptions{})
 	if err != nil {
-		return nil, false, fmt.Errorf("creating destination issue in %s: %w", targetProject, err)
+		return nil, false, &DestCreateError{Project: targetProject, Err: err}
 	}
 	return filed, true, nil
 }
@@ -171,13 +201,23 @@ func (c *ForgeClient) destFromSourceComments(ctx context.Context, sourceProject 
 	return nil, nil
 }
 
-func (c *ForgeClient) ensureOwnComment(ctx context.Context, project string, number int, body, needle, self string) error {
+func (c *ForgeClient) ensureOwnComment(ctx context.Context, project string, number int, body string, expected moveMarker, self string) error {
 	comments, err := c.ListComments(ctx, project, number)
 	if err != nil {
 		return err
 	}
 	for _, comment := range comments {
-		if comment.Author == self && strings.Contains(string(comment.Body), needle) {
+		if comment.Author != self {
+			continue
+		}
+		got, ok := parseMoveMarker(string(comment.Body))
+		if !ok {
+			continue
+		}
+		if expected.Dest != "" && got.Dest == expected.Dest {
+			return nil
+		}
+		if expected.Source != "" && got.Source == expected.Source {
 			return nil
 		}
 	}
