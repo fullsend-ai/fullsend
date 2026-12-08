@@ -944,11 +944,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"DispatchWorkflow": func(fc *FakeClient) []any {
 			return pack(fc.DispatchWorkflow(ctx, "o", "r", "ci.yml", "main", map[string]string{"k": "v"}))
 		},
-		"CreateIssue":    func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
-		"AddIssueLabels": func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
-    "AddMergeRequestLabels": func(fc *FakeClient) []any { return pack(fc.AddMergeRequestLabels(ctx, "o", "r", 1, "triaged")) },
-		"EnsureLabel":    func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
-		"LabelExists":    func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
+		"CreateIssue":           func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
+		"AddIssueLabels":        func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
+		"AddMergeRequestLabels": func(fc *FakeClient) []any { return pack(fc.AddMergeRequestLabels(ctx, "o", "r", 1, "triaged")) },
+		"EnsureLabel":           func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
+		"LabelExists":           func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
 		"CreateLabel": func(fc *FakeClient) []any {
 			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
 		},
