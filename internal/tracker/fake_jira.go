@@ -69,6 +69,12 @@ type FakeJiraClient struct {
 	// change.
 	LabelWrites int
 	LabelError  error
+
+	// CatalogLabels lists labels LabelExists reports in addition to the
+	// labels on Issues. CatalogError, when non-nil, is returned by
+	// LabelExists.
+	CatalogLabels []string
+	CatalogError  error
 }
 
 // FakeJiraLink is an issue link recorded by FakeJiraClient.LinkIssues.
@@ -324,4 +330,21 @@ func (f *FakeJiraClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, lab
 		issue.Fields.Labels = slices.DeleteFunc(issue.Fields.Labels, func(l string) bool { return l == label })
 	}
 	return nil
+}
+
+// LabelExists mirrors Jira's label catalog: a label exists when it is in
+// CatalogLabels or on any issue.
+func (f *FakeJiraClient) LabelExists(_ context.Context, label string) (bool, error) {
+	if f.CatalogError != nil {
+		return false, f.CatalogError
+	}
+	if slices.Contains(f.CatalogLabels, label) {
+		return true, nil
+	}
+	for _, issue := range f.Issues {
+		if slices.Contains(issue.Fields.Labels, label) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
