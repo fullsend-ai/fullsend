@@ -4706,6 +4706,7 @@ func TestGetPullRequestInfo(t *testing.T) {
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, http.StatusOK, map[string]any{
 			"iid":               5,
+			"description":       "Current MR description",
 			"web_url":           "https://gitlab.com/myorg/myrepo/-/merge_requests/5",
 			"sha":               "abc123",
 			"source_branch":     "feature",
@@ -4721,6 +4722,7 @@ func TestGetPullRequestInfo(t *testing.T) {
 	assert.Equal(t, "myorg/myrepo", info.HeadRepo)
 	assert.Equal(t, "myorg/myrepo", info.BaseRepo)
 	assert.Equal(t, "contributor", info.AuthorID)
+	assert.Equal(t, "Current MR description", info.Body)
 	assert.False(t, info.IsFork)
 }
 

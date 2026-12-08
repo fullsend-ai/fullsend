@@ -1093,6 +1093,27 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		defer mintCleanup()
 	}
 
+	// Look up the live origin with the selected runtime role credential,
+	// before provider creation or harness environment expansion.
+	fixOrigin, err := gateFixJiraProvider(ctx, agentName, forgePlatform, filepath.Join(absFullsendDir, "providers"), sOpts.statusNum, rFlags.offline, h, &result, runJiraConn, os.Getenv,
+		func() (forge.Client, error) { return resolvePostReviewClient(forgePlatform, "", "") })
+	if err != nil {
+		return err
+	}
+	if fixOrigin != nil {
+		printer.StepInfo("Fix Jira origin: " + fixOrigin.Status)
+		if fixOrigin.Status == "available" {
+			// Resolve metadata without changing event identity or status routing.
+			jiraEnv, err = resolveJiraRunEnv(ctx, "jira", runJiraConn, rFlags.offline, discoverJiraGatewayURL)
+			if err != nil {
+				return err
+			}
+			for k, v := range jiraEnv {
+				setFlagEnv(k, v)
+			}
+		}
+	}
+
 	// Resolve the per-run overrides (flag > env) and the runtime early so
 	// both appear in the plan block. The full backend is used later (step
 	// 5b) for sandbox setup. Overrides are resolved once, here; runtimes
@@ -2772,6 +2793,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepFail("Failed to bootstrap sandbox")
 		return err
 	}
+	if fixOrigin != nil {
+		// Append after harness env files: only the runner selects the origin.
+		command := "printf '%s\\n' " + shellQuote(fixOrigin.envLine()) + " >> " + shellQuote(sandbox.SandboxWorkspace+"/.env")
+		if _, stderr, code, err := sandbox.ExecContext(ctx, sandboxName, command, 10*time.Second); err != nil || code != 0 {
+			return fmt.Errorf("staging fix Jira origin: %v (exit %d): %s", err, code, stderr)
+		}
+	}
 	if err := uploadPersonaManifest(sandbox.Exec, sandbox.UploadFile, sandboxName, runDir); err != nil {
 		printer.StepFail("Failed to bootstrap sandbox")
 		return err
@@ -4053,6 +4081,7 @@ var reservedSandboxKeys = map[string]bool{
 	"FULLSEND_TIMEOUT_MINUTES":    true,
 	"FULLSEND_ITERATION_DEADLINE": true,
 	"FULLSEND_PERSONAS_FILE":      true,
+	envJiraOrigin:                 true,
 	"TRACEPARENT":                 true,
 	runnerPathVar:                 true,
 	// OPENAI_API_KEY is reserved through oidcDenyKeys (merged by init()).

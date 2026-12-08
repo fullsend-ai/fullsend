@@ -1266,6 +1266,31 @@ fullsend_check_ci_server_origin() {
 }
 # END fullsend_check_ci_server_origin
 if ! fullsend_check_ci_server_origin; then exit 1; fi
+# Protected Jira variables are inherited by this runner job. Keep them out
+# of a non-Jira-originated fix launch; the runtime rechecks before attaching
+# the provider. The lookup itself receives only the forge credential.
+if [ "${STAGE}" = "fix" ]; then
+  _FS_FIX_JIRA_STATUS="unavailable"
+  if _FS_FIX_JIRA_RESULT=$(env -u FULLSEND_JIRA_TOKEN -u FULLSEND_JIRA_EMAIL \
+    -u FULLSEND_JIRA_CLIENT_ID -u FULLSEND_JIRA_CLIENT_SECRET \
+    -u JIRA_TOKEN -u JIRA_USER_EMAIL \
+    fullsend resolve-fix-jira-origin --forge gitlab \
+    --base-url "${FULLSEND_PINNED_GITLAB_URL}" \
+    --repo "${FULLSEND_PINNED_PROJECT_PATH}" --pr "${MR_NUMBER}" \
+    --fullsend-dir .fullsend); then
+    if ! _FS_FIX_JIRA_STATUS=$(printf '%s' "${_FS_FIX_JIRA_RESULT}" | jq -er '.status | select(type == "string")'); then
+      _FS_FIX_JIRA_STATUS="unavailable"
+      echo "WARNING: Invalid Jira origin result; Jira access is disabled for this fix run" >&2
+    fi
+  else
+    echo "WARNING: Jira origin lookup failed; Jira access is disabled for this fix run" >&2
+  fi
+  if [ "${_FS_FIX_JIRA_STATUS}" != "available" ]; then
+    unset FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET
+    unset JIRA_TOKEN JIRA_USER_EMAIL
+  fi
+  unset _FS_FIX_JIRA_STATUS _FS_FIX_JIRA_RESULT
+fi
 fullsend run "${STAGE}" \
   --fullsend-dir .fullsend \
   --target-repo "${_FS_TARGET_REPO}" \

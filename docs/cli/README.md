@@ -42,6 +42,11 @@ To update an installed binary later, run [`fullsend self-update`](self-update.md
 | `fullsend issues transition` | Transition an issue: exactly one of `--state closed`, `--state started` (Jira), `--transition NAME` (Jira), or `--status NAME` (Jira). Jira `--state` selects by status category and prints a skip listing the candidates and exits with code 11 when no single transition fits. A Jira project outside `allowed_targets.projects` exits with code 12. Accepts `--resolution ID_OR_NAME` (Jira) and `--comment TEXT`, plus the existing `--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token` flags. See [Issue transitions](../guides/user/issues-commands.md#fullsend-issues-transition) for permissions, ambiguity handling, and partial failures. |
 | `fullsend issues add-label` / `fullsend issues remove-label` | Add a label to an issue or remove one from it, keeping the other labels, on GitHub, GitLab, or Jira. Both are idempotent: adding a label the issue has, or removing one it lacks, sends no update. Takes `--tracker`, `--project`, `--number`, `--label`, `--connection`, `--token`, and `--fullsend-dir`. The issue's project must be allowed by the connection's `allowed_targets` (the location the issue currently lives in too, after a Jira project move or a GitHub/GitLab rename or transfer); a denied project, or a tracker 403, exits with code 12. See [`issues add-label` and `remove-label`](../guides/user/issues-commands.md#fullsend-issues-add-label-and-remove-label) for label matching rules and exit codes. |
 
+For the managed fix workflow, `fullsend resolve-fix-jira-origin` reads the
+live PR/MR and returns its validated Jira origin as JSON before Jira secrets
+are forwarded. See [Jira origin in fix runs](run.md#jira-origin-in-fix-runs)
+for flags, statuses, and configuration requirements.
+
 ## Global flags
 
 All commands that interact with GitHub resolve authentication via `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token` (in that order). Explicit token flags such as `--token` and `--forge-token` override the chain. For GitLab, set `GITLAB_TOKEN` or pass `--gitlab-token` to `repos` subcommands. The CLI runs preflight checks and tells you exactly which OAuth scopes are missing before making any changes.
