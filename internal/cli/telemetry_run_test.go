@@ -1003,23 +1003,18 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 	dropEmptyOptionalRunnerEnv(env, "github", false)
 	assert.Equal(t, map[string]string{"JIRA_USER_EMAIL": "bot@example.com"}, env, "a present email alias is kept")
 
-	// The script-facing OAuth client-credential aliases are dropped with their
-	// source variables on every run: both host variables are unconditionally
-	// optional, so an empty JIRA_CLIENT_ID or JIRA_CLIENT_SECRET mapping is
-	// removed rather than exported empty. This keeps a script's presence guard
-	// from choosing OAuth on a token-only or non-Jira run (#9860 review).
-	env = map[string]string{"JIRA_CLIENT_ID": "", "JIRA_CLIENT_SECRET": "  "}
+	// The OAuth client-credential pair is read by jira_auth_select under its
+	// FULLSEND_ names, so an empty mapping of either is dropped, while the
+	// unprefixed JIRA_CLIENT_ID / JIRA_CLIENT_SECRET aliases no script
+	// consumes are not optional at all (#9860 review).
+	env = map[string]string{"FULLSEND_JIRA_CLIENT_ID": "", "FULLSEND_JIRA_CLIENT_SECRET": "  "}
 	dropEmptyOptionalRunnerEnv(env, "github", false)
-	assert.Empty(t, env, "empty client-credential aliases are dropped on a non-Jira run")
+	assert.Empty(t, env, "empty client-credential entries are dropped on a non-Jira run")
 
-	env = map[string]string{"JIRA_CLIENT_ID": ""}
-	dropEmptyOptionalRunnerEnv(env, "jira", true)
-	assert.Empty(t, env, "empty client-credential aliases are dropped even on a Jira-filing run")
-
-	env = map[string]string{"JIRA_CLIENT_ID": "client-id", "JIRA_CLIENT_SECRET": "client-secret"}
-	dropEmptyOptionalRunnerEnv(env, "github", false)
-	assert.Equal(t, map[string]string{"JIRA_CLIENT_ID": "client-id", "JIRA_CLIENT_SECRET": "client-secret"}, env,
-		"a present client-credential pair is kept")
+	assert.False(t, isOptionalHarnessEnvKeyForSource("JIRA_CLIENT_ID", "github", false),
+		"the unprefixed client-id alias is not a name any script reads")
+	assert.False(t, isOptionalHarnessEnvKeyForSource("JIRA_CLIENT_SECRET", "github", false),
+		"the unprefixed client-secret alias is not a name any script reads")
 }
 
 // TestRunAgent_ForgeJiraTokenOptionality drives the runAgent wiring, not
@@ -1059,14 +1054,15 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 	})
 
 	// An OAuth-only overlay opts in to Jira filing but maps only the client
-	// credentials. With neither the token nor the client credentials set, the
-	// client keys stay optional, so validation alone lets the run through and
-	// the pre-script would exit after start. The opt-in check must refuse the
-	// run before the pre-script instead (#9860 review).
+	// credentials, under the FULLSEND_ names jira_auth_select reads. With
+	// neither the token nor the client credentials set, the client keys stay
+	// optional, so validation alone lets the run through and the pre-script
+	// would exit after start. The opt-in check must refuse the run before the
+	// pre-script instead (#9860 review).
 	oauthOverlay := "env:\n  runner:\n" +
 		"    FULLSEND_TRACKER: jira\n" +
-		"    JIRA_CLIENT_ID: \"${FULLSEND_JIRA_CLIENT_ID}\"\n" +
-		"    JIRA_CLIENT_SECRET: \"${FULLSEND_JIRA_CLIENT_SECRET}\"\n"
+		"    FULLSEND_JIRA_CLIENT_ID: \"${FULLSEND_JIRA_CLIENT_ID}\"\n" +
+		"    FULLSEND_JIRA_CLIENT_SECRET: \"${FULLSEND_JIRA_CLIENT_SECRET}\"\n"
 
 	t.Run("OAuth-only opt-in without credentials fails before the pre-script", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "ran")
@@ -1111,6 +1107,38 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		require.NoError(t, run(t, dir, "github"))
 		assert.FileExists(t, marker, "a mapped JIRA_TOKEN satisfies the filing opt-in")
 	})
+
+	// RETRO_MODE=summary_only files no issue and the agents pre/post scripts
+	// skip every Jira requirement in it, so the opt-in must not demand a
+	// credential there: a previously working overlay keeps running (#9860
+	// review).
+	t.Run("summary_only opt-in runs without a credential", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t,
+			overlay+"    FULLSEND_TRACKER: jira\n    RETRO_MODE: summary_only\n", "touch "+marker+"\n")
+		require.NoError(t, run(t, dir, "github"))
+		assert.FileExists(t, marker, "summary_only files no issue, so it needs no Jira credential")
+	})
+
+	// The mode may arrive through an environment variable, as the tracker can.
+	t.Run("summary_only via env var runs without a credential", func(t *testing.T) {
+		t.Setenv("RETRO_MODE", "summary_only")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, overlay+"    FULLSEND_TRACKER: jira\n", "touch "+marker+"\n")
+		require.NoError(t, run(t, dir, "github"))
+		assert.FileExists(t, marker, "an inherited RETRO_MODE=summary_only is not a filing opt-in")
+	})
+
+	// A filing mode other than summary_only keeps the strict credential rule.
+	t.Run("non-summary_only RETRO_MODE still requires a credential", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t,
+			overlay+"    FULLSEND_TRACKER: jira\n    RETRO_MODE: all\n", "touch "+marker+"\n")
+		err := run(t, dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+		assert.NoFileExists(t, marker, "RETRO_MODE=all files issues, so the credential stays required")
+	})
 }
 
 // TestRunAgent_PartialOAuthPairRefused pins the alternative-credential rule on
@@ -1152,14 +1180,44 @@ func TestJiraFilingHelpers(t *testing.T) {
 	assert.True(t, isJiraRunSource("\tJira\n"))
 	assert.False(t, isJiraRunSource("github"))
 	assert.False(t, isJiraRunSource(""))
+
+	// The RETRO_MODE exemption reads the same routes as FULLSEND_TRACKER: a
+	// declared entry wins over the process environment, and the value is
+	// expanded the same way env.runner is (#9860 review).
+	assert.False(t, harnessRetroSummaryOnly(nil, nil))
+	assert.False(t, harnessRetroSummaryOnly(&harness.Harness{}, nil))
+	assert.False(t, harnessRetroSummaryOnly(&harness.Harness{Env: &harness.EnvConfig{}}, nil))
+
+	declared := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"RETRO_MODE": " summary_only "}}}
+	assert.True(t, harnessRetroSummaryOnly(declared, nil))
+	legacy := &harness.Harness{RunnerEnv: map[string]string{"RETRO_MODE": "summary_only"}}
+	assert.True(t, harnessRetroSummaryOnly(legacy, nil))
+
+	expand := func(key string) string {
+		if key == "RETRO_MODE" || key == "MODE_SELECTOR" {
+			return "summary_only"
+		}
+		return ""
+	}
+	fromVar := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"RETRO_MODE": "${MODE_SELECTOR}"}}}
+	assert.True(t, harnessRetroSummaryOnly(fromVar, expand), "an expanded selector counts")
+	assert.True(t, harnessRetroSummaryOnly(&harness.Harness{}, expand), "an undeclared mode comes from the environment")
+
+	// An explicit empty env.runner value overrides a legacy summary_only.
+	override := &harness.Harness{
+		Env:       &harness.EnvConfig{Runner: map[string]string{"RETRO_MODE": ""}},
+		RunnerEnv: map[string]string{"RETRO_MODE": "summary_only"},
+	}
+	assert.False(t, harnessRetroSummaryOnly(override, nil))
 }
 
-// TestJiraCredentialConfigured pins the opt-in credential check: a token under
-// either script name or a complete OAuth client-credential pair satisfies it,
-// and a bare client id, bare secret, or nothing does not. A credential that
-// exists only in the host process environment does not count, because
-// inheritedScriptDenyKeys keeps it out of the pre-script environment (#9860
-// review).
+// TestJiraCredentialConfigured pins the opt-in credential check: a JIRA_TOKEN
+// or a complete OAuth client-credential pair satisfies it, and a bare client
+// id, bare secret, FULLSEND_JIRA_TOKEN alone, or nothing does not — the built-in
+// scripts pass only JIRA_TOKEN to jira_auth_select and read the client pair
+// under its FULLSEND_ names (#9860 review). A credential that exists only in
+// the host process environment does not count either, because
+// inheritedScriptDenyKeys keeps it out of the pre-script environment.
 func TestJiraCredentialConfigured(t *testing.T) {
 	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
 		t.Setenv(key, "")
@@ -1167,26 +1225,27 @@ func TestJiraCredentialConfigured(t *testing.T) {
 	}
 
 	assert.False(t, jiraCredentialConfigured(nil), "no credential configured")
-	assert.True(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "token"}))
 	assert.True(t, jiraCredentialConfigured(map[string]string{"JIRA_TOKEN": "token"}),
-		"the mapped jira-ro provider name is a script credential")
-	assert.True(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "  token  "}))
-	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "  \n"}),
+		"JIRA_TOKEN is the token name the built-in scripts read")
+	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_TOKEN": "token"}),
+		"a FULLSEND_JIRA_TOKEN entry alone never reaches jira_auth_select")
+	assert.True(t, jiraCredentialConfigured(map[string]string{"JIRA_TOKEN": "  token  "}))
+	assert.False(t, jiraCredentialConfigured(map[string]string{"JIRA_TOKEN": "  \n"}),
 		"a whitespace-only token is not a credential")
 	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_CLIENT_ID": "id"}),
 		"a bare client id is not a complete OAuth credential")
 	assert.False(t, jiraCredentialConfigured(map[string]string{"JIRA_CLIENT_ID": "id"}),
-		"a bare mapped client id is not a complete OAuth credential")
+		"the unprefixed client-id alias is not a name any script reads")
 	assert.False(t, jiraCredentialConfigured(map[string]string{"FULLSEND_JIRA_CLIENT_SECRET": "secret"}),
 		"a bare client secret is not a complete OAuth credential")
 	assert.True(t, jiraCredentialConfigured(map[string]string{
 		"FULLSEND_JIRA_CLIENT_ID":     "id",
 		"FULLSEND_JIRA_CLIENT_SECRET": "secret",
 	}))
-	assert.True(t, jiraCredentialConfigured(map[string]string{
+	assert.False(t, jiraCredentialConfigured(map[string]string{
 		"JIRA_CLIENT_ID":     "id",
 		"JIRA_CLIENT_SECRET": "secret",
-	}), "the mapped OAuth pair is a script credential")
+	}), "the unprefixed client aliases are not a script credential")
 
 	// A credential exported only in the host process environment does not
 	// count: inheritedScriptDenyKeys strips it from the pre-script, so only an

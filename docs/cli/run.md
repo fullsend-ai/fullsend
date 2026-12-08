@@ -777,9 +777,11 @@ unset, and the entry is omitted rather than passed empty. The OAuth client crede
 a forge rather than Jira and the harness does not set `FULLSEND_TRACKER: jira` in `env.runner`. A
 Jira-originated run, or a harness that opts in to Jira filing, still requires the token unless
 the complete client-credential pair is set. The filing opt-in checks the script environment, so
-the credential must be mapped under `env.runner` as `JIRA_TOKEN` or `FULLSEND_JIRA_TOKEN` (or as
-both client-credential keys); a value present only in the `fullsend run` process environment
-never reaches the pre-script. See
+the credential must be mapped under `env.runner` as `JIRA_TOKEN` (or as both
+`FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`); a `FULLSEND_JIRA_TOKEN` entry on its
+own does not satisfy it, and a value present only in the `fullsend run` process environment
+never reaches the pre-script. A harness that also sets `RETRO_MODE: summary_only` files no issue
+and is not treated as a filing opt-in, so it needs no credential. See
 [Jira repository secrets in agent runs](../guides/user/jira-integration.md#jira-repository-secrets-in-agent-runs).
 
 Repo-level setup (provider, profile, `~/.npmrc`, code/fix overlays):

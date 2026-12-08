@@ -762,11 +762,15 @@ Host-side scripts receive them only when the harness declares them in
   mint an access token and does not make the token optional. One harness can
   therefore declare both credential types. A `FULLSEND_TRACKER: jira` opt-in
   must carry a complete credential set the scripts can read — a non-empty
-  token mapped as `JIRA_TOKEN` or `FULLSEND_JIRA_TOKEN`, or both
-  client-credential keys — so an OAuth-only overlay with neither configured,
-  or an overlay that relies on a credential present only in the `fullsend
-  run` process environment, fails before the pre-script instead of starting
-  and then exiting.
+  `JIRA_TOKEN` mapping, or both `FULLSEND_JIRA_CLIENT_ID` and
+  `FULLSEND_JIRA_CLIENT_SECRET` — so an OAuth-only overlay with neither
+  configured, or an overlay that relies on a credential present only in the
+  `fullsend run` process environment, fails before the pre-script instead of
+  starting and then exiting. A `FULLSEND_JIRA_TOKEN` entry on its own does not
+  satisfy it: the host-side scripts pass only `JIRA_TOKEN` to their auth
+  selector, so an overlay must map `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The
+  one exception is `RETRO_MODE: summary_only`, which files no issue and skips
+  every Jira requirement, so it needs no credential.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,
@@ -815,9 +819,32 @@ a harness configuration, not a dispatch trigger: add a `base:` overlay to the
 retro harness with `FULLSEND_TRACKER: jira`, `RETRO_JIRA_PROJECT`, and the
 Jira credential mapping. Set `FULLSEND_TRACKER: jira` only when the
 repository has a complete Jira credential: that opt-in makes `fullsend run`
-require a token, or both OAuth client-credential keys, and refuse a run
-without them before the pre-script starts. A repository without the overlay
-runs retro exactly as before.
+require a `JIRA_TOKEN` mapping, or both `FULLSEND_JIRA_CLIENT_ID` and
+`FULLSEND_JIRA_CLIENT_SECRET`, and refuse a run without them before the
+pre-script starts. A repository without the overlay runs retro exactly as
+before. `RETRO_MODE: summary_only` is the exception: that mode files no issue
+and the retro scripts skip every Jira requirement, so `fullsend run` does not
+require a credential for it.
+
+The overlay maps the credentials under the names the retro scripts read:
+
+```yaml
+env:
+  runner:
+    FULLSEND_TRACKER: jira
+    RETRO_MODE: all
+    JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+    # Instead of the token, map both client credentials under their
+    # FULLSEND_ names — jira_auth_select reads those, not a JIRA_CLIENT_ID
+    # alias:
+    # FULLSEND_JIRA_CLIENT_ID: "${FULLSEND_JIRA_CLIENT_ID}"
+    # FULLSEND_JIRA_CLIENT_SECRET: "${FULLSEND_JIRA_CLIENT_SECRET}"
+```
+
+A mapping of `FULLSEND_JIRA_TOKEN` on its own does not authenticate the
+pre-script, because the scripts pass only `JIRA_TOKEN` to their auth
+selector. A repository without the credential that keeps the overlay can set
+`RETRO_MODE: summary_only` to post the forge summary without filing issues.
 
 Dispatch forwards the Jira credential set to the retro role on
 GitHub-originated events, so the overlay's `env.runner` mapping resolves:

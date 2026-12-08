@@ -1311,8 +1311,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// A harness that opts in to Jira filing (FULLSEND_TRACKER=jira) needs the
 	// credential before it can authenticate, so a forge-originated run with
 	// that overlay refuses validation instead of starting and then exiting in
-	// the pre-script with no forge summary (#9860).
-	jiraFilingRequested := harnessRequestsJiraFiling(h, runnerExpander)
+	// the pre-script with no forge summary (#9860). RETRO_MODE=summary_only is
+	// the exception the agents scripts document: it files no issue and skips
+	// every Jira requirement, so it is not a filing opt-in and must keep
+	// working without a credential (#9860 review).
+	jiraFilingRequested := harnessRequestsJiraFiling(h, runnerExpander) &&
+		!harnessRetroSummaryOnly(h, runnerExpander)
 	lookup := func(key string) (string, bool) {
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
@@ -3916,13 +3920,11 @@ func isOptionalHarnessEnvKey(key string) bool {
 // before it can post anything, so validation refuses the run instead of
 // letting the pre-script exit with no forge summary (#9860 review).
 func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool {
-	// Resolve a script-facing alias before the optionality test so every
-	// script name inherits the optionality of the host variable it expands
-	// from (JIRA_USER_EMAIL -> FULLSEND_JIRA_EMAIL and the OAuth pair
-	// JIRA_CLIENT_ID / JIRA_CLIENT_SECRET -> FULLSEND_JIRA_CLIENT_ID /
-	// FULLSEND_JIRA_CLIENT_SECRET, all of which are always optional, and
+	// Resolve a script-facing alias before the optionality test so the script
+	// name inherits the optionality of the host variable it expands from:
 	// JIRA_TOKEN -> FULLSEND_JIRA_TOKEN, whose optionality the source/opt-in
-	// rules below refine).
+	// rules below refine, and JIRA_USER_EMAIL -> FULLSEND_JIRA_EMAIL, which is
+	// always optional.
 	if alias, ok := optionalHarnessEnvScriptAliases[key]; ok {
 		key = alias
 	}
@@ -3937,22 +3939,19 @@ func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool 
 
 // optionalHarnessEnvScriptAliases maps the script-facing runner-env keys a
 // harness conventionally maps a Jira credential to onto the host variable
-// they expand from. A script reads JIRA_TOKEN, JIRA_USER_EMAIL, and the OAuth
-// 2.0 client-credential pair JIRA_CLIENT_ID / JIRA_CLIENT_SECRET (the
-// jira-ro provider's names and the names the built-in post-scripts use),
-// while the repository secrets arrive as FULLSEND_JIRA_TOKEN,
-// FULLSEND_JIRA_EMAIL, FULLSEND_JIRA_CLIENT_ID, and FULLSEND_JIRA_CLIENT_SECRET,
-// so an alias entry is exactly as optional as its source variable: an empty
-// mapping is dropped for the script rather than passed on as an empty
-// variable. Honoring the client aliases here keeps the drop in step with
-// jiraCredentialConfigured, which treats the same two names as a complete
-// credential, so an empty client mapping never reaches a script and trips its
-// presence guard into choosing OAuth (#9860 review).
+// they expand from. The built-in host-side scripts read JIRA_TOKEN and
+// JIRA_USER_EMAIL while the repository secrets arrive as FULLSEND_JIRA_TOKEN
+// and FULLSEND_JIRA_EMAIL, so an alias entry is exactly as optional as its
+// source variable: an empty mapping is dropped for the script rather than
+// passed on as an empty variable (#9860 review). The OAuth client-credential
+// pair is deliberately absent: jira_auth_select reads it directly under the
+// FULLSEND_JIRA_CLIENT_ID / FULLSEND_JIRA_CLIENT_SECRET names, so no script
+// consumes an unprefixed JIRA_CLIENT_ID or JIRA_CLIENT_SECRET alias and
+// counting one as a credential would accept a mapping the scripts ignore
+// (#9860 review).
 var optionalHarnessEnvScriptAliases = map[string]string{
-	"JIRA_TOKEN":         jira.TokenEnvVar,
-	"JIRA_USER_EMAIL":    jira.EmailEnvVar,
-	"JIRA_CLIENT_ID":     jira.ClientIDEnvVar,
-	"JIRA_CLIENT_SECRET": jira.ClientSecretEnvVar,
+	"JIRA_TOKEN":      jira.TokenEnvVar,
+	"JIRA_USER_EMAIL": jira.EmailEnvVar,
 }
 
 // isJiraRunSource reports whether source names the Jira tracker. An unknown
@@ -3960,6 +3959,26 @@ var optionalHarnessEnvScriptAliases = map[string]string{
 // Jira token required.
 func isJiraRunSource(source string) bool {
 	return strings.EqualFold(strings.TrimSpace(source), string(normevent.SystemJira))
+}
+
+// harnessRunnerEnvValue returns the declared value of key in the harness
+// runner environment, and whether the harness declares it at all. env.runner
+// wins over the deprecated runner_env in the effective set (see the
+// effective-env merge in runCommand), so it is consulted first and the legacy
+// field is used only when the key is absent: an explicit empty env.runner
+// value overrides the legacy field and must not fall back to it (#9860
+// review).
+func harnessRunnerEnvValue(h *harness.Harness, key string) (string, bool) {
+	if h == nil {
+		return "", false
+	}
+	if h.Env != nil {
+		if v, ok := h.Env.Runner[key]; ok {
+			return v, true
+		}
+	}
+	v, ok := h.RunnerEnv[key]
+	return v, ok
 }
 
 // harnessRequestsJiraFiling reports whether the harness sets
@@ -3971,38 +3990,39 @@ func isJiraRunSource(source string) bool {
 // with SOME_VAR=jira counts as the opt-in; a nil expander leaves the raw
 // value (#9860 review).
 func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) bool {
-	if h == nil {
-		return false
-	}
-	// env.runner wins over the deprecated runner_env in the effective set
-	// (see the effective-env merge in runCommand), so consult it first and
-	// only fall back to the legacy field when the key is absent. An explicit
-	// empty env.runner value overrides the legacy field and must not fall
-	// back to it.
-	tracker := ""
-	found := false
-	if h.Env != nil {
-		if v, ok := h.Env.Runner["FULLSEND_TRACKER"]; ok {
-			tracker = v
-			found = true
-		}
-	}
-	if !found {
-		tracker = h.RunnerEnv["FULLSEND_TRACKER"]
-	}
+	tracker, _ := harnessRunnerEnvValue(h, "FULLSEND_TRACKER")
 	if expand != nil {
 		tracker = expandRunnerEntry("FULLSEND_TRACKER", tracker, expand)
 	}
 	return strings.EqualFold(strings.TrimSpace(tracker), "jira")
 }
 
+// harnessRetroSummaryOnly reports whether the harness runs retro with
+// RETRO_MODE=summary_only, the documented mode that files no Jira issue: the
+// retro pre- and post-scripts skip every Jira requirement in it (no site URL,
+// project, or credential), so a FULLSEND_TRACKER=jira overlay in that mode
+// must not require a credential either (#9860 review). The mode is resolved
+// the same way the scripts resolve it: a declared runner-env entry is expanded
+// like env.runner, and an undeclared one comes from the environment the
+// pre-script inherits.
+func harnessRetroSummaryOnly(h *harness.Harness, expand func(string) string) bool {
+	mode, declared := harnessRunnerEnvValue(h, "RETRO_MODE")
+	if expand != nil {
+		if declared {
+			mode = expandRunnerEntry("RETRO_MODE", mode, expand)
+		} else {
+			mode = expand("RETRO_MODE")
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(mode), "summary_only")
+}
+
 // dropEmptyOptionalRunnerEnv removes isOptionalHarnessEnvKeyForSource entries
 // whose value is empty or whitespace from runnerEnv, so a host-side script
 // gets no variable rather than an empty one. It covers the script-facing
-// aliases too: an empty JIRA_TOKEN, JIRA_USER_EMAIL, JIRA_CLIENT_ID, or
-// JIRA_CLIENT_SECRET mapping of an optional host variable is dropped the same
-// way. The shared Jira client trims the credentials the same way before
-// choosing the auth mode.
+// aliases too: an empty JIRA_TOKEN or JIRA_USER_EMAIL mapping of an optional
+// host variable is dropped the same way. The shared Jira client trims the
+// credentials the same way before choosing the auth mode.
 func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jiraFiling bool) {
 	for k, v := range runnerEnv {
 		if isOptionalHarnessEnvKeyForSource(k, source, jiraFiling) && strings.TrimSpace(v) == "" {
@@ -4012,25 +4032,27 @@ func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jira
 }
 
 // jiraScriptTokenKeys are the effective-runner-env keys that carry a Jira
-// token to a host-side script: the host variable the repository secret
-// arrives under (FULLSEND_JIRA_TOKEN), and JIRA_TOKEN, the name the jira-ro
-// provider and the built-in post-scripts read and ADR 0155 lets a Vault
-// connection supply. A harness maps whichever its scripts use, e.g.
-// `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"` or `JIRA_TOKEN: "${JIRA_TOKEN}"`.
-var jiraScriptTokenKeys = []string{jira.TokenEnvVar, "JIRA_TOKEN"}
+// token to a host-side script. All of the built-in pre- and post-scripts call
+// `jira_auth_select "${JIRA_TOKEN:-}" FULLSEND_JIRA_CLIENT_ID
+// FULLSEND_JIRA_CLIENT_SECRET`, so JIRA_TOKEN is the name they read. A
+// FULLSEND_JIRA_TOKEN entry alone is not a script credential: the scripts
+// never pass it to jira_auth_select, so counting it would accept an overlay
+// whose scripts still resolve to JIRA_AUTH_MODE=none and exit (#9860 review).
+var jiraScriptTokenKeys = []string{"JIRA_TOKEN"}
 
-// jiraScriptClientIDKeys and jiraScriptClientSecretKeys are the same two
-// naming routes for the OAuth 2.0 client-credential pair. Only a complete
-// pair is a credential: one half cannot mint an access token.
+// jiraScriptClientIDKeys and jiraScriptClientSecretKeys are the OAuth 2.0
+// client-credential names jira_auth_select reads indirectly, so they must stay
+// FULLSEND_-prefixed. Only a complete pair is a credential: one half cannot
+// mint an access token.
 var (
-	jiraScriptClientIDKeys     = []string{jira.ClientIDEnvVar, "JIRA_CLIENT_ID"}
-	jiraScriptClientSecretKeys = []string{jira.ClientSecretEnvVar, "JIRA_CLIENT_SECRET"}
+	jiraScriptClientIDKeys     = []string{jira.ClientIDEnvVar}
+	jiraScriptClientSecretKeys = []string{jira.ClientSecretEnvVar}
 )
 
 // jiraCredentialConfigured reports whether the effective runner env carries a
-// complete Jira credential set for a host-side script: a non-empty token under
-// either script name, or both OAuth 2.0 client-credential keys. runnerEnv is
-// the effective runner env after expansion and dropEmptyOptionalRunnerEnv.
+// complete Jira credential set for a host-side script: a non-empty JIRA_TOKEN,
+// or both OAuth 2.0 client-credential keys. runnerEnv is the effective runner
+// env after expansion and dropEmptyOptionalRunnerEnv.
 //
 // It deliberately does not consult the host process environment. The Jira
 // credential variables are inheritedScriptDenyKeys entries, so

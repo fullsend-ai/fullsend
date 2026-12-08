@@ -250,9 +250,12 @@ is optional even without client credentials unless the harness sets `FULLSEND_TR
 `env.runner`, which opts in to filing results in Jira and makes the token required. Without that
 opt-in an absent reference resolves empty and the entry is dropped instead of aborting the run; a
 Jira-originated run still requires the token (#9860). The opt-in is checked against the script
-environment, so the credential must be mapped under `env.runner` — a `JIRA_TOKEN` (or
-`FULLSEND_JIRA_TOKEN`) entry, or both client-credential keys; a value that exists only in the
-`fullsend run` process environment does not reach the pre-script and does not satisfy it.
+environment, so the credential must be mapped under `env.runner` — a `JIRA_TOKEN` entry, or both
+`FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`; a `FULLSEND_JIRA_TOKEN` entry on its
+own does not satisfy it (the scripts pass only `JIRA_TOKEN` to their auth selector), and a value
+that exists only in the `fullsend run` process environment does not reach the pre-script. A
+harness that also sets `RETRO_MODE: summary_only` files no issue and skips every Jira requirement,
+so it is not treated as a filing opt-in.
 Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
 overriding any `env.runner` value, so bytecode never breaks the hash-verified fetch cache.
 
