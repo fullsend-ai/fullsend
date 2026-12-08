@@ -321,16 +321,22 @@ func TestSecretRedactor(t *testing.T) {
 		// no group reaches the eight-character run minimum, and the line used
 		// to be excluded whole, so the body came back in clear text (review
 		// finding on #10082). The line's short majority-non-lowercase
-		// fragments now pool like the short material of a solid line.
+		// fragments now pool like the short material of a solid line, whether
+		// the chunk follows the prose word or sits between two.
 		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
 		end := "-----END RSA" + " PRIVATE KEY-----"
-		input := begin + "\nnote this is fine\npart: MIIE\npart: owIB\npart: AAKC\npart: AQEA\n" + end
-		result := r.Scan(input)
-		assert.False(t, result.Safe)
-		assert.True(t, hasFinding(result, "private_key"))
-		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
-		for _, chunk := range []string{"MIIE", "owIB", "AAKC", "AQEA"} {
-			assert.NotContains(t, result.Sanitized, chunk, "a padded chunk must not survive: %s", result.Sanitized)
+		for _, chunks := range []string{
+			"part: MIIE\npart: owIB\npart: AAKC\npart: AQEA",
+			"note this is fine MIIE\nnote this is fine owIB\nnote this is fine AAKC\nnote this is fine AQEA",
+		} {
+			input := begin + "\nnote this is fine\n" + chunks + "\n" + end
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "chunks: %q", chunks)
+			assert.True(t, hasFinding(result, "private_key"), "chunks: %q", chunks)
+			assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]", "chunks: %q", chunks)
+			for _, chunk := range []string{"MIIE", "owIB", "AAKC", "AQEA"} {
+				assert.NotContains(t, result.Sanitized, chunk, "a padded chunk must not survive: %q", chunks)
+			}
 		}
 	})
 

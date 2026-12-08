@@ -391,6 +391,22 @@ func pemBodyMaterial(line string) string {
 	return string(out)
 }
 
+// majorityNonLowercase reports whether more than half of material is not a
+// lowercase letter. Base64 draws 26 of its 64 characters from lowercase, so
+// real body material sits well above half non-lowercase — the "MII…" prefix
+// alone is all capitals — while a path, a camelCase identifier or a lowercase
+// word list sits far below it. Callers pass the material pemBodyMaterial
+// extracted, so separators are already gone.
+func majorityNonLowercase(material string) bool {
+	nonLower := 0
+	for i := 0; i < len(material); i++ {
+		if !('a' <= material[i] && material[i] <= 'z') {
+			nonLower++
+		}
+	}
+	return 2*nonLower > len(material)
+}
+
 // pemBodyHasKeyMaterial reports whether the span between the markers carries
 // material that reads as private-key body rather than as the prose, paths,
 // identifiers and hex tokens review output carries between findings. It reads
@@ -449,22 +465,6 @@ func pemBodyMaterial(line string) string {
 // reaches sixteen characters. #10084 masks a split body member by member from
 // a decoded view instead of trusting this classification to catch every
 // dicing.
-// majorityNonLowercase reports whether more than half of material is not a
-// lowercase letter. Base64 draws 26 of its 64 characters from lowercase, so
-// real body material sits well above half non-lowercase — the "MII…" prefix
-// alone is all capitals — while a path, a camelCase identifier or a lowercase
-// word list sits far below it. Callers pass the material pemBodyMaterial
-// extracted, so separators are already gone.
-func majorityNonLowercase(material string) bool {
-	nonLower := 0
-	for i := 0; i < len(material); i++ {
-		if !('a' <= material[i] && material[i] <= 'z') {
-			nonLower++
-		}
-	}
-	return 2*nonLower > len(material)
-}
-
 func pemBodyHasKeyMaterial(body string) bool {
 	var (
 		joined       strings.Builder
@@ -949,7 +949,8 @@ func failClosedRecordSpans(stream []byte, spans []recordSpan, scan ScanResult) [
 // so they can be paired with their copy in redacted; the records between two
 // anchors are the ones a replacement rewrote.
 func affectedRecords(original, redacted []string) []bool {
-	return affectedRecordsWithBudget(original, redacted, anchorSearchBudget)
+	budget := anchorSearchBudgetFactor * (len(original) + len(redacted))
+	return affectedRecordsWithBudget(original, redacted, budget)
 }
 
 // affectedRecordsWithBudget is affectedRecords with an explicit comparison
@@ -975,9 +976,11 @@ func affectedRecordsWithBudget(original, redacted []string, budget int) []bool {
 // the next anchor and the ranges before it are aligned recursively rather than
 // written off as affected: a cross-record replacement changes the bytes it
 // covers, not every record that happens to sit before a later untouched run, so
-// a clean record between two disjoint matches must survive. The recursion is
-// bounded by the same anchor budget, which is why running out marks the
-// remainder affected.
+// a clean record between two disjoint matches must survive. The recursion
+// shares the alignment's comparison budget; when the budget runs out with an
+// anchor already measured, that anchor is used and the scan continues, and a
+// resynchronization that has measured none marks the remainder affected, which
+// is why the budget scales with the stream.
 func alignRecords(original, redacted []string, positions map[string][]int, i0, i1, j0, j1 int, affected []bool, budget *int) {
 	for i0 < i1 {
 		if j0 < j1 && original[i0] == redacted[j0] {
@@ -1001,12 +1004,18 @@ func alignRecords(original, redacted []string, positions map[string][]int, i0, i
 	}
 }
 
-// anchorSearchBudget bounds the record comparisons one resynchronization may
-// spend, so a stream of many identical records cannot cost O(n²). Running out is
-// answered conservatively: the remaining records are treated as affected, because
-// a replaced record only loses content while a kept one can leak the bytes a match
-// covered.
-const anchorSearchBudget = 1 << 16
+// anchorSearchBudgetFactor scales the alignment's comparison budget with the
+// size of the streams: the budget covers the whole alignment, not one
+// resynchronization, so a fixed budget was spent by roughly the four-hundredth
+// distinct record and every clean record after it was replaced — the front
+// pairing and the first candidate of a resynchronization legitimately cost
+// about one comparison per record, and a factor of four leaves room for a few
+// resynchronizations each with an early best anchor. Running out is still
+// answered conservatively — the best anchor already measured is used, and a
+// resynchronization that has measured none treats the remaining records as
+// affected — because a replaced record only loses content while a kept one can
+// leak the bytes a match covered (review finding on #10082).
+const anchorSearchBudgetFactor = 4
 
 // nextAnchor returns the longest run of consecutive records that survives
 // verbatim in both streams inside the given ranges. On a tie it prefers the
@@ -1028,6 +1037,13 @@ const anchorSearchBudget = 1 << 16
 // of several identical records, the copy the redacted stream still carries is
 // the one after the break, so pairing it with an earlier copy would keep the
 // record the match covered and replace the clean later one (#10082).
+//
+// When the budget runs out mid-search, the best anchor already measured is
+// returned rather than discarded: a fully walked run is a valid anchor
+// whichever candidates were left unexamined, and dropping it made a
+// single-match stream of a few hundred distinct records lose every clean
+// record, because the remaining candidates could not have been examined
+// either (review finding on #10082).
 func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1, j0, j1 int, budget *int) (int, int, int, bool) {
 	bestK, bestL, bestRun, bestSurplus := 0, 0, 0, 0
 	for k := i0; k < i1; k++ {
@@ -1037,13 +1053,13 @@ func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1,
 			}
 			*budget--
 			if *budget < 0 {
-				return 0, 0, 0, false
+				return bestK, bestL, bestRun, bestRun > 0
 			}
 			run := 0
 			for k+run < i1 && l+run < j1 && original[k+run] == redacted[l+run] {
 				*budget--
 				if *budget < 0 {
-					return 0, 0, 0, false
+					return bestK, bestL, bestRun, bestRun > 0
 				}
 				run++
 			}

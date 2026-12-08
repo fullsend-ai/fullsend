@@ -806,6 +806,31 @@ func TestAffectedRecords_BudgetExhaustionFailsClosed(t *testing.T) {
 	assert.Equal(t, []bool{false, true, true}, affectedRecordsWithBudget(original, redacted, 0))
 }
 
+// TestAffectedRecords_LargeStreamKeepsCleanRecords pins the budget's scaling.
+// The comparison budget used to be a fixed 1<<16 shared by the whole
+// alignment, and nextAnchor charges it once per comparison while every
+// candidate in the clean tail walks that tail to its end — about n²/2 for
+// distinct records — so a single-match stream of roughly four hundred records
+// exhausted it, the best anchor already found was discarded, and every clean
+// record after the break was replaced. The budget now scales with the stream
+// and an exhausted search returns the anchor it already measured (review
+// finding on #10082).
+func TestAffectedRecords_LargeStreamKeepsCleanRecords(t *testing.T) {
+	const n = 5000
+	original := make([]string, n)
+	for i := range original {
+		original[i] = fmt.Sprintf(`{"v":%d}`, i)
+	}
+	// One cross-record match covers the first two records; the rest survive.
+	redacted := append([]string{`{"v":"rewritten"}`}, original[2:]...)
+
+	affected := affectedRecords(original, redacted)
+	require.Len(t, affected, n)
+	for i, want := range affected {
+		assert.Equal(t, i < 2, want, "record %d", i)
+	}
+}
+
 // TestAffectedRecords_TiedAnchorKeepsCleanRecordBetweenMatches pins the tie
 // a duplicate after the second break creates. Both disjoint matches collapse
 // a pair of records and the clean record between them has a duplicate later,
