@@ -27,6 +27,7 @@ type IssueFields struct {
 	Description any          `json:"description"` // ADF object or string
 	Status      Status       `json:"status"`
 	Labels      []string     `json:"labels"`
+	Components  []Component  `json:"components,omitempty"`
 	Reporter    User         `json:"reporter"`
 	Assignee    User         `json:"assignee"` // zero value when unassigned (Jira returns null)
 	Created     string       `json:"created"`
@@ -78,6 +79,14 @@ func (f *IssueFields) UnmarshalJSON(data []byte) error {
 	}
 	*f = IssueFields(p)
 	return nil
+}
+
+// Component is a component defined in a Jira project. An issue's
+// components field holds references to the components of its project.
+type Component struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 // IssueType represents the type of a Jira issue (e.g. Bug, Story, Task).

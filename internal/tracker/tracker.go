@@ -80,6 +80,10 @@ type Issue struct {
 	Body        Body
 	URL         string
 	Labels      []string
+	// Components holds the names of the issue's project components. Set
+	// by the Jira client (empty when the issue has none); nil for GitHub
+	// and GitLab, which have no components.
+	Components []string
 	// IssueType is the tracker's issue type name (e.g. "Bug", "Story").
 	// Set by the Jira client; empty for trackers that don't report one.
 	IssueType string
@@ -242,6 +246,42 @@ type Labeler interface {
 	// RemoveIssueLabel removes label from the issue (project, number),
 	// keeping its other labels.
 	RemoveIssueLabel(ctx context.Context, project string, number int, label string) error
+}
+
+// Component is a component defined in a tracker project (Jira project
+// components).
+type Component struct {
+	ID          string
+	Name        string
+	Description string
+}
+
+// Componenter is an optional capability for reading a project's
+// components and adding or removing a single component on an issue.
+// JiraClient implements it; GitHub and GitLab have no components and do
+// not implement it. Consumers should type-assert their tracker.Client to
+// Componenter and report ErrNotSupported when the tracker does not
+// implement it, never a successful no-op. The issue's current components
+// are read through GetIssue (Issue.Components).
+//
+// Component names match exactly. Add and remove are idempotent: adding a
+// component the issue already has and removing one it does not have
+// succeed without sending an update. Both change only the named
+// component, keeping every other component association, including ones
+// made concurrently. Adding a component the issue's project does not
+// define fails with an error satisfying IsNotFound.
+//
+// Authorizing the issue's project against the caller's allowlist is the
+// caller's job, not the implementation's.
+type Componenter interface {
+	// ListProjectComponents returns the components defined in project.
+	ListProjectComponents(ctx context.Context, project string) ([]Component, error)
+	// AddIssueComponent adds component to the issue (project, number),
+	// keeping its other components.
+	AddIssueComponent(ctx context.Context, project string, number int, component string) error
+	// RemoveIssueComponent removes component from the issue (project,
+	// number), keeping its other components.
+	RemoveIssueComponent(ctx context.Context, project string, number int, component string) error
 }
 
 // MoveMethod names the mechanism an implementation used to relocate an

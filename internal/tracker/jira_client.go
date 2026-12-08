@@ -60,6 +60,9 @@ type statusCommentProperty struct {
 type jiraClient interface {
 	AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
+	ListProjectComponents(ctx context.Context, projectIDOrKey string) ([]jira.Component, error)
+	AddIssueComponent(ctx context.Context, issueIDOrKey, name string) error
+	RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string) error
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
@@ -129,6 +132,10 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 		containerID = parseJiraID(issue.Fields.Project.ID)
 		projectKey = issue.Fields.Project.Key
 	}
+	components := make([]string, len(issue.Fields.Components))
+	for i, component := range issue.Fields.Components {
+		components[i] = component.Name
+	}
 	canonicalKey := issue.Key
 	if canonicalKey == "" {
 		canonicalKey = key
@@ -142,6 +149,7 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 		Body:         Body(jira.ADFToMarkdown(issue.Fields.Description)),
 		URL:          c.baseURL + "/browse/" + canonicalKey,
 		Labels:       issue.Fields.Labels,
+		Components:   components,
 		IssueType:    issueType,
 		CustomFields: issue.Fields.CustomFields,
 		Key:          canonicalKey,
@@ -516,4 +524,33 @@ func (c *JiraClient) AddIssueLabel(ctx context.Context, project string, number i
 // other labels. It implements Labeler; an absent label sends no update.
 func (c *JiraClient) RemoveIssueLabel(ctx context.Context, project string, number int, label string) error {
 	return c.jira.RemoveIssueLabel(ctx, issueKey(project, number), label)
+}
+
+// ListProjectComponents implements Componenter. project is a Jira project
+// key.
+func (c *JiraClient) ListProjectComponents(ctx context.Context, project string) ([]Component, error) {
+	components, err := c.jira.ListProjectComponents(ctx, project)
+	if err != nil {
+		return nil, wrapNotFound(err)
+	}
+	result := make([]Component, len(components))
+	for i, component := range components {
+		result[i] = Component{ID: component.ID, Name: component.Name, Description: component.Description}
+	}
+	return result, nil
+}
+
+// AddIssueComponent adds a project component to a Jira work item,
+// preserving its other components. It implements Componenter; an already
+// present component sends no update, and a component the issue's project
+// does not define is an error satisfying IsNotFound.
+func (c *JiraClient) AddIssueComponent(ctx context.Context, project string, number int, component string) error {
+	return wrapNotFound(c.jira.AddIssueComponent(ctx, issueKey(project, number), component))
+}
+
+// RemoveIssueComponent removes a component from a Jira work item,
+// preserving its other components. It implements Componenter; an absent
+// component sends no update.
+func (c *JiraClient) RemoveIssueComponent(ctx context.Context, project string, number int, component string) error {
+	return wrapNotFound(c.jira.RemoveIssueComponent(ctx, issueKey(project, number), component))
 }

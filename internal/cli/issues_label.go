@@ -207,7 +207,7 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 	ref := issueRef(trackerName, project, number)
 	printer.Header(op.header)
 	if trackerName == trackerJira {
-		if err := checkJiraIssueCurrentProject(ctx, tc, ref, project, cfg); err != nil {
+		if err := checkJiraIssueCurrentProject(ctx, tc, ref, project, cfg.number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			if forge.IsForbidden(err) {
 				return issueLabelRefused(trackerName, op, label, ref, err)
 			}
@@ -263,19 +263,19 @@ func issueRef(trackerName, project string, number int) string {
 // currently lives in against the connection's allowed_targets. Jira keeps an
 // issue's earlier keys after a move to another project, so the key built from
 // the already-checked --project can address an issue in a project that is not
-// allowed. The issue is read before any label is changed, using the key
-// built from --project, so that one read precedes this check; missing project
-// information in the response is refused like a disallowed project. The
-// caller converts a tracker 403 from the read into a denial.
-func checkJiraIssueCurrentProject(ctx context.Context, tc tracker.Client, ref, project string, cfg *issuesLabelConfig) error {
-	issue, err := tc.GetIssue(ctx, project, cfg.number)
+// allowed. The issue is read before any label or component is changed, using
+// the key built from --project, so that one read precedes this check; missing
+// project information in the response is refused like a disallowed project.
+// The caller converts a tracker 403 from the read into a denial.
+func checkJiraIssueCurrentProject(ctx context.Context, tc tracker.Client, ref, project string, number int, fullsendDir string, reader config.PerRepoConfigReader) error {
+	issue, err := tc.GetIssue(ctx, project, number)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", ref, err)
 	}
 	if issue.ProjectKey == "" {
 		return issueTargetDenied("Jira issue %s did not report its project, so it cannot be checked against allowed_targets", ref)
 	}
-	return checkJiraIssueTarget(issue.ProjectKey, cfg.fullsendDir, cfg.testConfigReader)
+	return checkJiraIssueTarget(issue.ProjectKey, fullsendDir, reader)
 }
 
 // resolveForgeIssueProject returns the repository (GitHub) or project path
