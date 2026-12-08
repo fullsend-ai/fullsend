@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harness"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
@@ -104,9 +106,14 @@ func readFixJiraOrigin(body string) fixJiraOrigin {
 		record["source"] != "jira" || !jiraWorkItemKeyPattern.MatchString(record["key"]) {
 		return invalid
 	}
+	// Syntax only: the issue must live at <context path>/browse/<key>. The
+	// context path is checked against the trusted connection's base path in
+	// fetchFixJiraOrigin, so a site served under /jira keeps working.
 	u, err := url.Parse(record["url"])
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Port() != "" ||
-		u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Path != "/browse/"+record["key"] {
+		u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.ForceQuery ||
+		!strings.HasPrefix(u.Path, "/") || path.Clean(u.Path) != u.Path ||
+		!strings.HasSuffix(u.Path, "/browse/"+record["key"]) {
 		return invalid
 	}
 	return fixJiraOrigin{Status: "available", Source: "jira", Key: record["key"], URL: record["url"]}
@@ -160,9 +167,9 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 	newClient func() (forge.Client, error), plans ...*runProviderPlan) (*fixJiraOrigin, error) {
 	// Local runs may leave --forge unset; the forge client defaults to GitHub.
 	if platform == "" {
-		platform = "github"
+		platform = repos.ForgeGitHub
 	}
-	if agent != "fix" || (platform != "github" && platform != "gitlab") {
+	if agent != "fix" || (platform != repos.ForgeGitHub && platform != repos.ForgeGitLab) {
 		return nil, nil
 	}
 	declared := make(map[string]struct{}, len(h.Providers))
@@ -197,7 +204,7 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 				if number <= 0 {
 					number, _ = strconv.Atoi(getenv("PR_NUMBER"))
 				}
-				if number <= 0 && platform == "gitlab" {
+				if number <= 0 && platform == repos.ForgeGitLab {
 					number, _ = strconv.Atoi(getenv("MR_NUMBER"))
 				}
 				origin = fetchFixJiraOrigin(ctx, client, getenv("REPO_FULL_NAME"), number, conn)

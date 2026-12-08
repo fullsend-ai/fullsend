@@ -2243,6 +2243,10 @@ func TestLayeredDirsMatchWorkspacePreparation(t *testing.T) {
 	}
 }
 
+// agentRunInvocation matches a shell line that starts an agent run, with or
+// without exec, and not a flag-only call such as `fullsend run --help`.
+var agentRunInvocation = regexp.MustCompile(`(?m)^\s*(?:exec\s+)?fullsend run\s+[^-\s]`)
+
 // TestGCPSetupOccursInsideSingleRun pins the per-agent route: dispatch passes
 // optional GCP inputs to the action, which invokes fullsend run once and lets
 // that process prepare credentials only when it resolves Vertex. Prioritize
@@ -2322,7 +2326,10 @@ func TestGCPSetupOccursInsideSingleRun(t *testing.T) {
 				If  string
 				Env map[string]string
 			}{If: step.If, Env: step.Env}
-			runInvocations += strings.Count(step.Run, "fullsend run ")
+			// Count agent executions only: a command position `fullsend run
+			// <agent>`. A `fullsend run --help` capability probe, or the
+			// words in an echoed message, is not an agent run.
+			runInvocations += len(agentRunInvocation.FindAllString(step.Run, -1))
 		}
 		for _, name := range []string{
 			"Resolve inference provider",

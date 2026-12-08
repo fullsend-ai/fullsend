@@ -41,6 +41,13 @@ func TestReadFixJiraOrigin(t *testing.T) {
 		{"mismatched URL", strings.Replace(fixOriginBody, "/browse/PROJ-42", "/browse/PROJ-43", 1), "invalid_origin"},
 		{"custom host", strings.Replace(fixOriginBody, "example.atlassian.net", "jira.example.com", 1), "available"},
 		{"query", strings.Replace(fixOriginBody, `/browse/PROJ-42"`, `/browse/PROJ-42?x=1"`, 1), "invalid_origin"},
+		{"context path", strings.Replace(fixOriginBody, "/browse/", "/jira/browse/", 1), "available"},
+		{"nested context path", strings.Replace(fixOriginBody, "/browse/", "/a/b/browse/", 1), "available"},
+		{"dot segments", strings.Replace(fixOriginBody, "/browse/", "/jira/../browse/", 1), "invalid_origin"},
+		{"empty segment", strings.Replace(fixOriginBody, "/browse/", "/jira//browse/", 1), "invalid_origin"},
+		{"encoded path", strings.Replace(fixOriginBody, "/browse/", "/ji%72a/browse/", 1), "invalid_origin"},
+		{"browse is not the final segment", strings.Replace(fixOriginBody, "/browse/PROJ-42", "/browse/PROJ-42/extra", 1), "invalid_origin"},
+		{"key under another segment", strings.Replace(fixOriginBody, "/browse/PROJ-42", "/other/PROJ-42", 1), "invalid_origin"},
 		{"extra JSON key", strings.Replace(fixOriginBody, `"source":`, `"extra":"x","source":`, 1), "invalid_origin"},
 		{"non-string JSON", strings.Replace(fixOriginBody, `"key":"PROJ-42"`, `"key":42`, 1), "invalid_origin"},
 		{"broken JSON", strings.Replace(fixOriginBody, `{"source"`, `{source`, 1), "invalid_origin"},
@@ -103,6 +110,40 @@ func TestFetchFixJiraOrigin(t *testing.T) {
 	client.PullRequestInfos["org/repo/42"] = info
 	assert.Equal(t, "fork", fetchFixJiraOrigin(context.Background(), client, "org/repo", 42, jiraTracking(testJiraSite, "")).Status)
 	assert.Equal(t, "unavailable", fetchFixJiraOrigin(context.Background(), nil, "org/repo", 42, jiraConn{}).Status)
+}
+
+// The marker's context path is validated relative to the trusted
+// connection's base path, never on its own.
+func TestFetchFixJiraOriginContextPath(t *testing.T) {
+	const site = "https://jira.example.com"
+	marker := func(path string) string {
+		return strings.ReplaceAll(fixOriginBody, "/browse/PROJ-42", path+"/browse/PROJ-42")
+	}
+	for _, tc := range []struct{ name, base, path, status string }{
+		{"matching context path", site + "/jira", "/jira", "available"},
+		{"trailing slash in connection", site + "/jira/", "/jira", "available"},
+		{"nested context path", site + "/a/b", "/a/b", "available"},
+		{"root site", site, "", "available"},
+		{"marker omits context path", site + "/jira", "", "tenant_mismatch"},
+		{"connection omits context path", site, "/jira", "tenant_mismatch"},
+		{"different context path", site + "/jira", "/other", "tenant_mismatch"},
+		{"sibling prefix", site + "/jira", "/jira2", "tenant_mismatch"},
+		{"extra marker segment", site + "/jira", "/jira/extra", "tenant_mismatch"},
+		{"different host", "https://other.example.com/jira", "/jira", "tenant_mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.ReplaceAll(marker(tc.path), testJiraSite, site)
+			origin := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(tc.base, ""))
+			assert.Equal(t, tc.status, origin.Status)
+			if tc.status == "available" {
+				assert.Equal(t, "PROJ-42", origin.Key)
+				assert.Equal(t, site+tc.path+"/browse/PROJ-42", origin.URL)
+			} else {
+				assert.Empty(t, origin.Key)
+				assert.Empty(t, origin.URL)
+			}
+		})
+	}
 }
 
 func TestFixJiraOriginConnectionCompatibility(t *testing.T) {
@@ -376,6 +417,8 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 					if tc.failure == "discovery" {
 						assert.Contains(t, err.Error(), "Jira-enabled fix: required Jira connection initialization failed")
 						assert.Zero(t, calls.mints.Load())
+						_, statErr := os.Stat(policyFile)
+						assert.True(t, os.IsNotExist(statErr), "startup failed before the artifact policy was recorded")
 					} else {
 						assert.Contains(t, err.Error(), "fixture mint rejection")
 						assert.Equal(t, int32(1), calls.mints.Load())

@@ -9,6 +9,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
 // The workflow calls this without Jira credentials, after fix authorization
@@ -33,7 +34,7 @@ func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge
 			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 				return fmt.Errorf("--repo must be in owner/repo format")
 			}
-			if platform != "github" && platform != "gitlab" {
+			if platform != repos.ForgeGitHub && platform != repos.ForgeGitLab {
 				return fmt.Errorf("--forge must be github or gitlab")
 			}
 			origin := fixJiraOrigin{Status: "unavailable"}
@@ -52,7 +53,7 @@ func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge
 	}
 	cmd.Flags().StringVar(&repo, "repo", "", "repository in owner/repo format (required)")
 	cmd.Flags().IntVar(&number, "pr", 0, "PR number or MR IID (required)")
-	cmd.Flags().StringVar(&platform, "forge", "github", "forge backend (github or gitlab)")
+	cmd.Flags().StringVar(&platform, "forge", repos.ForgeGitHub, "forge backend (github or gitlab)")
 	cmd.Flags().StringVar(&baseURL, "base-url", "", "trusted forge API base URL")
 	cmd.Flags().StringVar(&directory, "fullsend-dir", ".fullsend", "trusted Fullsend configuration directory")
 	_ = cmd.MarkFlagRequired("repo")

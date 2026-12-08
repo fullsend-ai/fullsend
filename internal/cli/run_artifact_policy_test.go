@@ -84,3 +84,24 @@ func TestPrepareArtifactsRunnerPolicyFlag(t *testing.T) {
 	assert.Empty(t, preparedFiles(t, artifact))
 	assert.Contains(t, publicTranscriptWarning(artifactResolution{source: "github", level: "all", jiraAccess: true}), "Run can read jira")
 }
+
+// CI allocates an empty policy file before the run. When startup fails before
+// the runner records the policy, that file stays empty; it must never be read
+// as "no Jira access", whatever artifacts.content allows.
+func TestRunArtifactPolicyEarlyStartupFailureWithholds(t *testing.T) {
+	dir, output, artifact := prepareFixture(t, "artifacts:\n  content: all\n")
+	path := filepath.Join(t.TempDir(), "policy.json")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	var stderr bytes.Buffer
+	level, err := runPrepareArtifacts(output, artifact, dir, "", &stderr, path)
+	require.Error(t, err)
+	assert.Empty(t, level)
+	assert.Contains(t, err.Error(), "policy is empty")
+	assert.Contains(t, stderr.String(), "run stopped before recording it")
+	assert.Empty(t, preparedFiles(t, artifact), "the raw output must not be uploaded in its place")
+	_, err = readRunArtifactPolicy(path)
+	assert.ErrorContains(t, err, "policy is empty")
+	require.NoError(t, os.WriteFile(path, []byte(" \n"), 0o600))
+	_, err = readRunArtifactPolicy(path)
+	assert.ErrorContains(t, err, "policy is empty")
+}

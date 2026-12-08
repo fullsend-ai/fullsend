@@ -33,7 +33,7 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--model` | Override the harness/agent model for this run (alias, model id, or `provider/id` on pi, codex, and opencode — codex takes OpenAI ids and `gateway/<model>` only); also `FULLSEND_MODEL` |
 | `--effort` | Override the harness effort level for this run (`low`…`max`); also `FULLSEND_EFFORT` |
 | `--output-dir` | Base directory for run output (default: `/tmp/fullsend`) |
-| `--artifact-policy-file` | Write the resolved artifact policy before sandbox startup. CI uses a fresh host-only file outside the target repository and output directory, then passes it to `prepare-artifacts --run-policy-file`. Missing or invalid policy files withhold uploads. |
+| `--artifact-policy-file` | Write the resolved artifact policy before sandbox startup. CI uses a fresh host-only file outside the target repository and output directory, then passes it to `prepare-artifacts --run-policy-file`. Missing, empty or invalid policy files withhold uploads, including when the run fails before it records the policy. |
 | `--target-repo` | Path to the target repository; see the layout and setting restrictions below |
 | `--fullsend-binary` | Path to a Linux fullsend binary to copy into the sandbox |
 | `--env-file` | Load environment variables from a dotenv file (repeatable) |
@@ -599,7 +599,10 @@ live description, so the workflow result is not an authorization override.
 
 The marker is the single `fullsend:work-item` HTML comment under the last
 exposed `### Post-script verification` heading, as written by the code
-agent. Examples in Markdown code are ignored. The canonical configuration
+agent. Its `url` ends in `/browse/<key>`; for a Jira site with a context path,
+such as `https://jira.example.com/jira`, the path must be exactly the
+configured base path followed by `/browse/<key>`. Examples in Markdown code are
+ignored. The canonical configuration
 resolver supports legacy `tracker.jira` and explicit `connections.jira`,
 including their base/overlay composition.
 
