@@ -3109,6 +3109,352 @@ func TestResolveFromLock_ForgeVariantsReplayOnlySelectedPlatform(t *testing.T) {
 	}
 }
 
+// TestResolveFromLock_ForgeVariantsReplayOnlySelectedTransitiveSkills checks
+// that the transitive skills the lock records for a platform the run did not
+// select are verified but not added to the run's skills (#8988). Nested
+// dependencies are recorded before their parent, as resolve does.
+func TestResolveFromLock_ForgeVariantsReplayOnlySelectedTransitiveSkills(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+
+	type skill struct{ name, field string }
+	urlOf := func(name string) string { return prefix + name }
+	hashes := make(map[string]string)
+	files := make(map[string]map[string][]byte)
+	for _, name := range []string{"gh-skill", "gh-dep", "gh-nested", "gl-skill", "gl-dep"} {
+		files[name] = map[string][]byte{"SKILL.md": []byte("---\nname: " + name + "\n---\n")}
+		hashes[name] = fetch.ComputeTreeHash(files[name])
+		_, err := fetch.CachePutDir(root, urlOf(name), files[name])
+		require.NoError(t, err)
+	}
+	var deps []lock.DependencyEntry
+	for _, s := range []skill{
+		{"gh-skill", "skills[0]"},
+		{"gh-nested", "skills[" + urlOf("gh-dep") + ":dep0]"},
+		{"gh-dep", "skills[" + urlOf("gh-skill") + ":dep0]"},
+		{"gl-skill", "skills[0]"},
+		{"gl-dep", "skills[" + urlOf("gl-skill") + ":dep0]"},
+	} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	treePath, _, err := fetch.CacheGetDir(root, hashes["gh-skill"])
+	require.NoError(t, err)
+	namedPath, err := fetch.CacheNamedSymlink(treePath, "gh-skill")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		source string
+		want   []string
+	}{
+		{"selected by URL", urlOf("gh-skill"), []string{"gh-skill", "gh-dep", "gh-nested"}},
+		{"selected by cache path", namedPath, []string{"gh-skill", "gh-dep", "gh-nested"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &harness.Harness{
+				Agent:                  "agents/code.md",
+				Skills:                 []harness.SkillEntry{{Source: tt.source}},
+				AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+			}
+			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			require.NoError(t, err)
+			// Every entry is still verified against the cache.
+			assert.Len(t, lockResult.Deps, len(deps))
+
+			var names []string
+			for _, s := range h.Skills {
+				names = append(names, filepath.Base(s.Source))
+			}
+			assert.ElementsMatch(t, tt.want, names)
+		})
+	}
+}
+
+// TestResolveFromLock_ForgeVariantsSharedTransitiveSkill checks that a
+// transitive skill shared by two forge variants' skills is replayed for the
+// later variant although the lock, which deduplicates dependencies by URL,
+// records it under the first variant's parent only (#8988). Its nested
+// dependencies follow, and a dependency only the other variant declares stays
+// verification-only.
+func TestResolveFromLock_ForgeVariantsSharedTransitiveSkill(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+
+	urlOf := func(name string) string { return prefix + name }
+	frontmatter := map[string]string{
+		"gh-skill": "---\nname: gh-skill\ndependencies:\n  - ../skills/shared\n  - ../skills/gh-only\n---\n",
+		"gl-skill": "---\nname: gl-skill\ndependencies:\n  - ../skills/shared\n---\n",
+		"shared":   "---\nname: shared\ndependencies:\n  - ../skills/nested\n---\n",
+		"nested":   "---\nname: nested\n---\n",
+		"gh-only":  "---\nname: gh-only\n---\n",
+	}
+	hashes := make(map[string]string)
+	files := make(map[string]map[string][]byte)
+	for name, md := range frontmatter {
+		files[name] = map[string][]byte{"SKILL.md": []byte(md)}
+		hashes[name] = fetch.ComputeTreeHash(files[name])
+		_, err := fetch.CachePutDir(root, urlOf(name), files[name])
+		require.NoError(t, err)
+	}
+	// The shared skill is recorded under the github parent only, and its
+	// nested dependency before it, as resolve does.
+	var deps []lock.DependencyEntry
+	for _, s := range []struct{ name, field string }{
+		{"gh-skill", "skills[0]"},
+		{"nested", "skills[" + urlOf("shared") + ":dep0]"},
+		{"shared", "skills[" + urlOf("gh-skill") + ":dep0]"},
+		{"gh-only", "skills[" + urlOf("gh-skill") + ":dep1]"},
+		{"gl-skill", "skills[0]"},
+	} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	require.NoError(t, err)
+	assert.Len(t, lockResult.Deps, len(deps))
+
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.ElementsMatch(t, []string{"gl-skill", "shared", "nested"}, names)
+}
+
+// lockSkillTreeFixture caches SKILL.md-only skill trees under prefix+name and
+// returns their lock entries' content hashes and file lists.
+func lockSkillTreeFixture(t *testing.T, root, prefix string, frontmatter map[string]string) (hashes map[string]string, files map[string]map[string][]byte) {
+	t.Helper()
+	hashes = make(map[string]string)
+	files = make(map[string]map[string][]byte)
+	for name, md := range frontmatter {
+		files[name] = map[string][]byte{"SKILL.md": []byte(md)}
+		hashes[name] = fetch.ComputeTreeHash(files[name])
+		_, err := fetch.CachePutDir(root, prefix+name, files[name])
+		require.NoError(t, err)
+	}
+	return hashes, files
+}
+
+// TestResolveFromLock_ForgeVariantsDependencyListedDirectlyByOtherVariant
+// checks that a skill one forge variant lists directly and another variant's
+// skill depends on is replayed for the second variant although the lock
+// records it under the first variant's direct field only (#8988).
+func TestResolveFromLock_ForgeVariantsDependencyListedDirectlyByOtherVariant(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	urlOf := func(name string) string { return prefix + name }
+	hashes, files := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"a":        "---\nname: a\n---\n",
+		"gl-skill": "---\nname: gl-skill\ndependencies:\n  - ../skills/a\n---\n",
+	})
+	var deps []lock.DependencyEntry
+	for _, s := range []struct{ name, field string }{
+		{"a", "skills[0]"},
+		{"gl-skill", "skills[0]"},
+	} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	require.NoError(t, err)
+
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"gl-skill", "a"}, names)
+}
+
+// TestResolveFromLock_URLSkillAtAnotherVariantsSlot checks that a URL skill the
+// lock recorded at another forge variant's skills[N] index is still replayed
+// from its cached path rather than dropped (#8985).
+func TestResolveFromLock_URLSkillAtAnotherVariantsSlot(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"xskill": "---\nname: xskill\n---\n",
+		"yskill": "---\nname: yskill\n---\n",
+	})
+	// github lists [yskill] and gitlab [xskill, yskill]; github is locked first.
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "skills[0]", URL: prefix + "yskill", SHA256: hashes["yskill"], Type: "directory"},
+		{Field: "skills[0]", URL: prefix + "xskill", SHA256: hashes["xskill"], Type: "directory"},
+	}}
+	h := &harness.Harness{
+		Agent: "agents/code.md",
+		Skills: []harness.SkillEntry{
+			{Source: prefix + "xskill#sha256=" + hashes["xskill"]},
+			{Source: prefix + "yskill#sha256=" + hashes["yskill"]},
+		},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	require.NoError(t, err)
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"xskill", "yskill"}, names)
+}
+
+// TestResolveFromLock_TransitiveSkillAlreadyHeldNotDuplicated checks that a
+// transitive skill the run already holds by cache path is not appended again.
+func TestResolveFromLock_TransitiveSkillAlreadyHeldNotDuplicated(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"parent": "---\nname: parent\ndependencies:\n  - ../skills/dep\n---\n",
+		"dep":    "---\nname: dep\n---\n",
+	})
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "skills[" + prefix + "parent:dep0]", URL: prefix + "dep", SHA256: hashes["dep"], Type: "directory"},
+		{Field: "skills[0]", URL: prefix + "parent", SHA256: hashes["parent"], Type: "directory"},
+	}}
+	treePath, _, err := fetch.CacheGetDir(root, hashes["dep"])
+	require.NoError(t, err)
+	depPath, err := fetch.CacheNamedSymlink(treePath, "dep")
+	require.NoError(t, err)
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: prefix + "parent"}, {Source: depPath}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	require.NoError(t, err)
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"parent", "dep"}, names)
+}
+
+// TestResolveFromLock_CachePathSkillDependenciesNotExpanded checks that a
+// skill composed to a cache path (from a base) does not pull in the
+// dependencies its SKILL.md declares, which resolve never expands for it,
+// even when another variant's entry holds one of them.
+func TestResolveFromLock_CachePathSkillDependenciesNotExpanded(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"base-skill": "---\nname: base-skill\ndependencies:\n  - ../skills/other\n---\n",
+		"other":      "---\nname: other\n---\n",
+	})
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "forge.github.skills[0]", URL: prefix + "base-skill", SHA256: hashes["base-skill"], Type: "directory"},
+		{Field: "skills[0]", URL: prefix + "other", SHA256: hashes["other"], Type: "directory"},
+	}}
+	treePath, _, err := fetch.CacheGetDir(root, hashes["base-skill"])
+	require.NoError(t, err)
+	namedPath, err := fetch.CacheNamedSymlink(treePath, "base-skill")
+	require.NoError(t, err)
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: namedPath}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	require.NoError(t, err)
+	require.Len(t, h.Skills, 1)
+	assert.Equal(t, namedPath, h.Skills[0].Source)
+}
+
+// TestResolveFromLock_TransitiveSkillPinMismatch checks that a selected skill
+// whose SKILL.md pins a dependency to another revision than the lock records
+// fails replay, because the lock collapses variants naming one URL to the
+// first pin recorded (#8988).
+func TestResolveFromLock_TransitiveSkillPinMismatch(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	urlOf := func(name string) string { return prefix + name }
+	otherPin := fetch.ComputeSHA256([]byte("another revision"))
+	sharedPin := fetch.ComputeTreeHash(map[string][]byte{"SKILL.md": []byte("---\nname: shared\n---\n")})
+
+	run := func(t *testing.T, glPin string) (*harness.Harness, error) {
+		t.Helper()
+		hashes, files := lockSkillTreeFixture(t, root, prefix, map[string]string{
+			"gh-skill": "---\nname: gh-skill\ndependencies:\n  - \"../skills/shared\"\n---\n",
+			"gl-skill": "---\nname: gl-skill\ndependencies:\n  - \"../skills/shared#sha256=" + glPin + "\"\n---\n",
+			"shared":   "---\nname: shared\n---\n",
+		})
+		var deps []lock.DependencyEntry
+		for _, s := range []struct{ name, field string }{
+			{"gh-skill", "skills[0]"},
+			{"shared", "skills[" + urlOf("gh-skill") + ":dep0]"},
+			{"gl-skill", "skills[0]"},
+		} {
+			deps = append(deps, lock.DependencyEntry{
+				Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+				Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+			})
+		}
+		h := &harness.Harness{
+			Agent:                  "agents/code.md",
+			Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+			AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+		}
+		_, err := resolveFromLock(h, &lock.HarnessLock{Dependencies: deps}, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+		return h, err
+	}
+
+	t.Run("mismatched pin", func(t *testing.T) {
+		_, err := run(t, otherPin)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pinned to another revision")
+	})
+	t.Run("matching pin", func(t *testing.T) {
+		h, err := run(t, sharedPin)
+		require.NoError(t, err)
+		require.Len(t, h.Skills, 2)
+		assert.Equal(t, "gl-skill", filepath.Base(h.Skills[0].Source))
+		assert.Equal(t, "shared", filepath.Base(h.Skills[1].Source))
+	})
+	t.Run("selected skill pinned to another revision", func(t *testing.T) {
+		// The run's own skill pins a revision the lock did not record, so
+		// expanding the locked SKILL.md would select another revision's
+		// dependencies.
+		hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+			"gl-skill": "---\nname: gl-skill\n---\n",
+		})
+		entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+			{Field: "skills[0]", URL: urlOf("gl-skill"), SHA256: hashes["gl-skill"], Type: "directory"},
+		}}
+		h := &harness.Harness{
+			Agent:                  "agents/code.md",
+			Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill") + "#sha256=" + otherPin}},
+			AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+		}
+		_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pinned to another revision")
+	})
+}
+
 // TestResolveFromLock_ForgeEntryPinMismatch checks that a provider or profile
 // whose declared #sha256 pin differs from the locked hash fails replay: the
 // lock collapses forge variants naming one URL to the first pin recorded, so
