@@ -86,8 +86,8 @@ at those limits arrives whole. It runs one real poll cycle against a fake Jira
 (`hack/prove-jira-poll-batch`), so the batch is as large as the driver allows,
 and sends it along the same path as the managed workflow: an artifact from
 the poll job to the matrix job, that job's output returned by a reusable
-workflow, then an input of a second reusable workflow, then one matrix job
-per record. Each matrix job compares the record it received with
+workflow, then an input of a second reusable workflow, then one job
+per record. Each record job compares the record it received with
 the one the batch held, and a last job checks that every record got a job. No
 agent runs, and the check needs no Jira site, secrets or mint.
 
@@ -96,8 +96,12 @@ record format, or how `reusable-poll-jira.yml`, the managed caller or
 `reusable-dispatch.yml` hand the matrix over:
 
 ```bash
-gh workflow run jira-poll-batch-check.yml -f case=records
+gh workflow run jira-poll-batch-check.yml --ref <your-branch> -f case=records
 ```
+
+GitHub only dispatches a workflow that exists on the default branch;
+[Running chosen scenarios in CI](behaviour-testing.md#running-chosen-scenarios-in-ci)
+shows how to run one from your fork.
 
 | Case | Batch |
 |------|-------|
@@ -113,9 +117,9 @@ of its records in a batch, and GitHub rejects that batch with
 `Job outputs exceed 1,048,576 bytes`.
 
 A run passes when its `Verify the batch arrived whole` job passes. That job
-prints the batch's record count and size. When the poll job's output is over
-GitHub's limit, GitHub fails the poll job, the dispatch job is skipped and
-the verify job fails.
+prints the batch's record count and size. When the matrix job's output is
+over GitHub's limit, GitHub fails that job (`Build dispatch matrix`), the
+dispatch job is skipped and the verify job fails.
 
 The check covers the hand-off only. It does not run agents, so it says
 nothing about runner capacity or about how long 250 agent runs take.

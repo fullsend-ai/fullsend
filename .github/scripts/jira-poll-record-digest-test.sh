@@ -33,7 +33,7 @@ reordered="$(digest '{
 }')"
 [[ "${reordered}" == "${want}" ]] || fail "key order and whitespace changed the digest"
 
-escaped="$(digest '{"agent":"triage","event_payload":{"body":"a<b 語","n":7}}')"
+escaped="$(digest '{"agent":"triage","event_payload":{"body":"a\u003cb \u8a9e","n":7}}')"
 [[ "${escaped}" == "${want}" ]] || fail "escaping a character changed the digest"
 
 changed="$(digest '{"agent":"triage","event_payload":{"body":"a<b 語","n":8}}')"

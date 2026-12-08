@@ -3,8 +3,8 @@
 # Stands in for the harness-run job of reusable-dispatch.yml. It takes the
 # matrix as a string input and turns it into one job per record with
 # fromJSON(inputs.matrix), as that job does. Each job hashes the record it
-# received and looks the digest up among the digests of the batch, where the
-# real job would run an agent.
+# received and compares the digest with the batch's digest at the job's own
+# index, where the real job would run an agent.
 name: Jira poll batch check (dispatch)
 
 on:
@@ -15,7 +15,7 @@ on:
         type: string
         required: true
       digests:
-        description: JSON array with the digest of every record of the batch.
+        description: JSON array with the digest of every record of the batch, in the batch's order.
         type: string
         required: true
 
@@ -46,8 +46,8 @@ jobs:
         run: |
           set -euo pipefail
           digest=$(printf '%s' "${RECORD}" | .github/scripts/jira-poll-record-digest.sh)
-          if ! jq -e --arg digest "${digest}" 'index($digest) != null' <<<"${DIGESTS}" > /dev/null; then
-            echo "::error::record ${INDEX} (${digest}) is not a record of the batch"
+          if ! jq -e --arg digest "${digest}" --argjson index "${INDEX}" '.[$index] == $digest' <<<"${DIGESTS}" > /dev/null; then
+            echo "::error::record ${INDEX} (${digest}) is not record ${INDEX} of the batch"
             exit 1
           fi
           echo "Record ${INDEX} arrived unchanged (${digest})."
