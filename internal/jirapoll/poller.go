@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -66,9 +68,6 @@ type Poller struct {
 
 // New creates a Jira Poller with the given options.
 func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
-	if opts.M == 0 {
-		opts.M = 50
-	}
 	if opts.N == 0 {
 		opts.N = 5
 	}
@@ -110,7 +109,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// Validate the project set and build the scoped search before the
 	// first Jira request, so an empty or malformed set (or a predicate that
 	// could escape the scope) never reaches Jira.
-	jql, err := p.searchJQL()
+	scoped, err := p.searchJQL()
 	if err != nil {
 		return fmt.Errorf("invalid poll scope: %w", err)
 	}
@@ -136,8 +135,9 @@ func (p *Poller) Run(ctx context.Context) error {
 	// as human follow-up re-dispatches the same agent in a loop.
 	p.selfAccountID = userID(*myself)
 
-	// Step 1: Execute JQL to get candidate issues.
-	candidates, err := p.searchCandidates(readCtx, jql)
+	// Step 1: Search for the issues that changed within the backfill
+	// window.
+	candidates, err := p.searchCandidates(readCtx, scoped)
 	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("poll cycle interrupted: %w", ctx.Err())
@@ -483,6 +483,10 @@ func (p *Poller) resolveActorRoles(ctx context.Context, roster *projectRoster, a
 	return nil
 }
 
+// newestChangeFirstRe matches an ORDER BY clause whose first key is the
+// updated time, newest first.
+var newestChangeFirstRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(date)?\s+desc\b`)
+
 // validateProjectSet checks that projects is a non-empty set of distinct
 // Jira project keys, each in the form tracker.jira.project accepts. Keys
 // are validated before they are interpolated into JQL.
@@ -522,13 +526,20 @@ func (p *Poller) searchJQL() (string, error) {
 	return config.ScopeJQLToProjects(p.opts.JiraProjects, query), nil
 }
 
-// searchCandidates runs the scoped search jql once, so the M limit and the
-// client's pagination budget apply across the whole project set, and
-// drops repeated rows of the same canonical issue (see uniqueIssues).
-func (p *Poller) searchCandidates(ctx context.Context, jql string) ([]jira.Issue, error) {
+// searchCandidates runs the scoped search once and returns every issue that
+// changed within the backfill window, with no row limit, in the query's sort
+// order, or oldest change first when the query has none (ADR 0085, Decision
+// item 2). The client's pagination budget applies across the whole project
+// set, and repeated rows of the same canonical issue are dropped (see
+// uniqueIssues).
+func (p *Poller) searchCandidates(ctx context.Context, scoped string) ([]jira.Issue, error) {
 	// The search returns each candidate's lastCheck, so the activity
 	// filter reads no property per candidate (ADR 0085, Decision item 2).
-	issues, err := p.client.SearchIssues(ctx, jql, p.opts.M, p.lastCheckKey())
+	issues, err := p.client.SearchIssues(ctx, p.windowJQL(scoped), 0, p.lastCheckKey())
+	if errors.Is(err, jira.ErrSearchTruncated) {
+		log.Printf("WARNING: the search stopped after %d issues with more remaining; the issues beyond them were not examined this cycle. Narrow the poll query so that fewer issues match", len(issues))
+		err = nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -556,6 +567,27 @@ func uniqueIssues(issues []jira.Issue) []jira.Issue {
 		unique = append(unique, issue)
 	}
 	return unique
+}
+
+// windowJQL limits query to the issues whose updated value falls within the
+// backfill window, the window that already bounds a first poll and clamps an
+// old lastCheck. It keeps the query's ORDER BY and adds oldest change first
+// when the query has none. A query that sorts newest change first draws a
+// WARNING, once per cycle: under a backlog that order can leave older
+// requests waiting until they leave the window.
+func (p *Poller) windowJQL(query string) string {
+	predicate, orderBy := config.SplitJQLOrderBy(query)
+	windowed := fmt.Sprintf(`updated >= "-%dh"`, int(math.Ceil(p.opts.FirstPollBackfillWindow.Hours())))
+	if predicate = strings.TrimSpace(predicate); predicate != "" {
+		windowed = "(" + predicate + ") AND " + windowed
+	}
+	switch {
+	case orderBy == "":
+		orderBy = "ORDER BY updated ASC"
+	case newestChangeFirstRe.MatchString(orderBy):
+		log.Print("WARNING: the poll query sorts newest change first (ORDER BY updated DESC); oldest change first is recommended, because under a backlog older requests can wait until they leave the backfill window. Remove the ORDER BY clause or use ORDER BY updated ASC")
+	}
+	return windowed + " " + orderBy
 }
 
 // filterActive keeps the candidates with new activity (see hasNewActivity)
