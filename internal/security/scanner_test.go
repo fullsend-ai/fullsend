@@ -315,6 +315,25 @@ func TestSecretRedactor(t *testing.T) {
 		assert.Empty(t, result.Sanitized)
 	})
 
+	t.Run("private key diced into prose-padded chunks is redacted", func(t *testing.T) {
+		// A dicing can pad each chunk with a prose word on the same line. The
+		// line's stripped material is half prose and fails the majority test,
+		// no group reaches the eight-character run minimum, and the line used
+		// to be excluded whole, so the body came back in clear text (review
+		// finding on #10082). The line's short majority-non-lowercase
+		// fragments now pool like the short material of a solid line.
+		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
+		end := "-----END RSA" + " PRIVATE KEY-----"
+		input := begin + "\nnote this is fine\npart: MIIE\npart: owIB\npart: AAKC\npart: AQEA\n" + end
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "private_key"))
+		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
+		for _, chunk := range []string{"MIIE", "owIB", "AAKC", "AQEA"} {
+			assert.NotContains(t, result.Sanitized, chunk, "a padded chunk must not survive: %s", result.Sanitized)
+		}
+	})
+
 	t.Run("db connection password redacted", func(t *testing.T) {
 		result := r.Scan("postgres://admin:hunter2secret@db:5432/app")
 		assert.False(t, result.Safe)
@@ -922,6 +941,24 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "innerstuff")
 		assert.NotContains(t, result.Sanitized, "x_secret",
 			"the nested field must be covered by the outer value's mask: %s", result.Sanitized)
+	})
+
+	t.Run("json_field nested capture reaching past the chained value keeps its suffix", func(t *testing.T) {
+		// A single-quoted value can carry a double-quoted field whose value
+		// runs past the outer value's closing quote, because the inner value's
+		// class accepts the outer quote character. The nested match starts
+		// inside the chained match, and dropping it as superseded left the
+		// suffix past the outer value's mask in clear text — a regression the
+		// chain introduced against the pre-chain code, which masked the whole
+		// nested capture (review finding on #10082). The nested match is now
+		// trimmed to the uncovered suffix and kept.
+		input := `'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff' restoutside"`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "aaaaaaaa")
+		assert.NotContains(t, result.Sanitized, "innerstuff")
+		assert.NotContains(t, result.Sanitized, "restoutside",
+			"the nested capture's suffix must be masked: %s", result.Sanitized)
 	})
 
 	t.Run("json_field keeps a field whose key a chained value spells out", func(t *testing.T) {

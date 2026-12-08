@@ -398,9 +398,11 @@ func pemBodyMaterial(line string) string {
 // across JSON leaves sits on a line of its own with no interior whitespace,
 // while the sentence a review writes between two marker mentions carries
 // spaces. Interior whitespace alone does not make a line prose, though: a
-// dicing can lay its groups out space-separated on one line, so such a line is
-// first judged by the material its whitespace hides and only then treated as
-// the prose that ends a run of short chunks (review findings on #10082).
+// dicing can lay its groups out space-separated on one line, or pad each chunk
+// with a prose word, so such a line is first judged by the material its
+// whitespace hides — whole, and as short per-word fragments that pool — and
+// only then treated as the prose that ends a run of short chunks (review
+// findings on #10082).
 //
 // A solid line — no interior whitespace — is judged by the base64 material
 // pemBodyMaterial extracts from it, and a whitespace line by the same material
@@ -515,6 +517,40 @@ func pemBodyHasKeyMaterial(body string) bool {
 			if material := pemBodyMaterial(trimmed); len(material) >= 8 && !isHexToken(material) &&
 				majorityNonLowercase(material) {
 				return true
+			}
+			// A dicing can also pad each chunk with a prose word on the same
+			// line — "part: MIIE" — so the stripped material is half prose,
+			// fails the majority test, and no group reaches the run minimum
+			// (review finding on #10082). The line's fragments below the run
+			// minimum are pooled like the short material of a solid line — a
+			// fragment of eight or more characters is an unbroken run in the
+			// raw text and belongs to the single-run test, which is also what
+			// keeps serialized framing from gluing chunks into one giant
+			// fragment — gated on the shape that tells a chunk from a prose
+			// word: at least four characters, at least two of them not
+			// lowercase — a capitalized word carries one and an all-lowercase
+			// word none, while base64 draws more than half its alphabet from
+			// non-lowercase — and not hexadecimal, so a hash quoted in the
+			// sentence stays out. The pool keeps its conservative majority
+			// shape, so prose words that do pool cannot turn a span into key
+			// material on their own.
+			for _, field := range strings.Fields(trimmed) {
+				fragment := pemBodyMaterial(field)
+				if len(fragment) < 4 || len(fragment) >= 8 || isHexToken(fragment) {
+					continue
+				}
+				fragmentNonLower := 0
+				for i := 0; i < len(fragment); i++ {
+					if !('a' <= fragment[i] && fragment[i] <= 'z') {
+						fragmentNonLower++
+					}
+				}
+				if fragmentNonLower < 2 {
+					continue
+				}
+				pooled.WriteString(fragment)
+				poolChars += len(fragment)
+				poolNonLower += fragmentNonLower
 			}
 			// A prose line ends the run of short chunks around it.
 			if shape() {

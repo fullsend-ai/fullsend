@@ -1673,6 +1673,27 @@ func TestSanitizeJSONDocument_SpaceDicedBodyFailsClosed(t *testing.T) {
 	}
 }
 
+// TestSanitizeJSONDocument_ProsePaddedChunksFailsClosed pins the padded form of
+// the dicing: every body leaf carries a prose word beside its chunk, so the
+// line's stripped material is half prose and no group reaches the run minimum
+// (review finding on #10082). The short majority-non-lowercase fragments of a
+// whitespace-carrying line now pool, so the document fails closed.
+func TestSanitizeJSONDocument_ProsePaddedChunksFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `","note":"this is fine here",` +
+		`"p1":"part: MIIE","p2":"part: owIB","p3":"part: AAKC","p4":"part: AQEA","z":"` + pemEnd + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a prose-padded dicing must fail the document closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	for _, chunk := range []string{"MIIE", "owIB", "AAKC", "AQEA"} {
+		assert.NotContains(t, string(out), chunk, "a padded chunk must not survive: %s", out)
+	}
+}
+
 // TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed pins the
 // regression a reviewer found: a PEM body split into short chunks stored in
 // separate object members lost its markers but kept every chunk, because each

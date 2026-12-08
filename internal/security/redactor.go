@@ -413,17 +413,26 @@ func resolveJSONFieldDoubleQuote(text string, matchStart, valueStart, valueEnd i
 	return start, end, true
 }
 
+// lastCaptureIndex returns the index of the last participating capture group
+// in loc, or -1 when loc has no capture group or none of them participated.
+func lastCaptureIndex(loc []int) int {
+	nGroups := len(loc)/2 - 1
+	for g := nGroups; g >= 1; g-- {
+		if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
+			return g
+		}
+	}
+	return -1
+}
+
 // lastCapture returns the bounds of the last participating capture group in
 // loc, which is the group scan masks as the secret value.
 // FindAllStringSubmatchIndex returns pairs: [full_start, full_end,
 // group1_start, group1_end, ...]. ok is false when loc has no capture group
 // or none of them participated.
 func lastCapture(loc []int) (int, int, bool) {
-	nGroups := len(loc)/2 - 1
-	for g := nGroups; g >= 1; g-- {
-		if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
-			return loc[g*2], loc[g*2+1], true
-		}
+	if g := lastCaptureIndex(loc); g >= 0 {
+		return loc[g*2], loc[g*2+1], true
 	}
 	return 0, 0, false
 }
@@ -499,18 +508,42 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) [][]int
 // A match is superseded when it starts at chained's last byte — the chain's
 // next search begins there, so it re-finds that match and processing both
 // would mask the same value twice at stale offsets — or when its captured
-// value starts inside chained's span, which chained's mask already covers:
-// dropping it is the fail-closed direction. A match whose capture reaches
-// past chained's end is kept — `"token": "my secret tag": "…"` holds both a
-// token value and a field whose key is that value — and stopping there is
-// what keeps expanded sorted and the chain from stepping past it.
+// value lies wholly inside chained's capture, which chained's mask already
+// covers: dropping it is the fail-closed direction. A match whose capture
+// starts past chained's capture is kept — `"token": "my secret tag": "…"`
+// holds both a token value and a field whose key is that value — and a match
+// that starts inside but reaches past is trimmed to the uncovered suffix
+// before it is kept: a single-quoted value can carry a double-quoted field
+// whose value runs past the outer closing quote, and dropping the inner match
+// whole left that suffix in clear text (review finding on #10082). The trim
+// keeps the two captures disjoint — scan replaces captures back to front, and
+// overlapping captures would splice at stale offsets — and stopping at a kept
+// match is what keeps expanded sorted and the chain from stepping past it.
 func dropSupersededLocs(locs [][]int, index *int, chained []int) bool {
+	ccs, cce, cok := lastCapture(chained)
 	for *index < len(locs) && locs[*index][0] < chained[1] {
 		o := locs[*index]
-		start, _, ok := lastCapture(o)
-		if o[0] == chained[1]-1 || ok && start < chained[1] {
+		if o[0] == chained[1]-1 {
 			*index++
 			continue
+		}
+		os, oe, ok := lastCapture(o)
+		if !ok || !cok {
+			// A match with no capture to mask splices nothing, so it cannot
+			// conflict; keep it and stop.
+			return true
+		}
+		if os >= ccs && oe <= cce {
+			// Wholly inside the chained capture: its mask already covers it.
+			*index++
+			continue
+		}
+		if os < cce && oe > cce {
+			// Starts inside and reaches past: keep it trimmed to the suffix
+			// the chained mask does not cover.
+			if g := lastCaptureIndex(o); g >= 0 {
+				o[g*2] = cce
+			}
 		}
 		return true
 	}
