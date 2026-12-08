@@ -3761,7 +3761,7 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	}
 	resp, err := c.post(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/labels", owner, repo, number), map[string][]string{"labels": labels})
 	if err != nil {
-		return fmt.Errorf("add issue labels: %w", err)
+		return fmt.Errorf("add issue labels: %w", wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
@@ -3819,7 +3819,7 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 			return nil, forge.ErrNotFound
 		}
-		return nil, fmt.Errorf("get issue #%d: %w", number, err)
+		return nil, fmt.Errorf("get issue #%d: %w", number, wrapForbidden(err))
 	}
 	var result struct {
 		ID      int64  `json:"id"`
@@ -3980,7 +3980,7 @@ func (c *LiveClient) RemoveIssueLabel(ctx context.Context, owner, repo string, n
 	if resp.StatusCode == http.StatusNotFound {
 		return forge.ErrNotFound
 	}
-	return checkStatus(resp, http.StatusNoContent, http.StatusOK)
+	return wrapForbidden(checkStatus(resp, http.StatusNoContent, http.StatusOK))
 }
 
 // ListIssueComments returns all comments on an issue, paginating automatically.

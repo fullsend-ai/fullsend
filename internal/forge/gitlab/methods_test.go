@@ -3741,11 +3741,62 @@ func TestErrNotSupported_E2EGateMethods(t *testing.T) {
 		_, err := client.ListIssueLabelEvents(ctx, "o", "r", 1)
 		require.ErrorIs(t, err, forge.ErrNotSupported)
 	})
+}
 
-	t.Run("RemoveIssueLabel", func(t *testing.T) {
-		err := client.RemoveIssueLabel(ctx, "o", "r", 1, "ok-to-test")
-		require.ErrorIs(t, err, forge.ErrNotSupported)
-	})
+func TestRemoveIssueLabel(t *testing.T) {
+	tests := []struct {
+		name      string
+		labels    []string
+		getStatus int
+		putStatus int
+		wantPut   bool
+		check     func(t *testing.T, err error)
+	}{
+		{"present", []string{"bug", "ok-to-test"}, http.StatusOK, http.StatusOK, true, func(t *testing.T, err error) {
+			require.NoError(t, err)
+		}},
+		{"absent", []string{"bug"}, http.StatusOK, http.StatusOK, false, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, forge.ErrNotFound)
+		}},
+		{"issue not found", nil, http.StatusNotFound, http.StatusOK, false, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, forge.ErrNotFound)
+		}},
+		{"write denied", []string{"ok-to-test"}, http.StatusOK, http.StatusForbidden, true, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, forge.ErrForbidden)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupTest(t)
+			puts, gets := 0, 0
+			mux.HandleFunc("/api/v4/projects/grp%2Fsub%2Fproj/issues/5", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					gets++
+					if tc.getStatus != http.StatusOK {
+						writeJSON(t, w, tc.getStatus, map[string]any{"message": "404 Not found"})
+						return
+					}
+					writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": tc.labels})
+					return
+				}
+				assert.Equal(t, http.MethodPut, r.Method)
+				puts++
+				var body map[string]string
+				readJSONBody(t, r, &body)
+				assert.Equal(t, map[string]string{"remove_labels": "ok-to-test"}, body)
+				writeJSON(t, w, tc.putStatus, map[string]any{"iid": 5})
+			})
+
+			err := client.RemoveIssueLabel(context.Background(), "grp/sub", "proj", 5, "ok-to-test")
+			tc.check(t, err)
+			assert.Equal(t, 1, gets, "the issue is read exactly once")
+			want := 0
+			if tc.wantPut {
+				want = 1
+			}
+			assert.Equal(t, want, puts)
+		})
+	}
 }
 
 func TestGetLatestWorkflowRun(t *testing.T) {

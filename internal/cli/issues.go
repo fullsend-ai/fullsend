@@ -64,6 +64,8 @@ FULLSEND_JIRA_CLIENT_SECRET.`,
 	cmd.AddCommand(newIssuesPostCommentCmd())
 	cmd.AddCommand(newIssuesLinkCmd())
 	cmd.AddCommand(newIssuesTransitionCmd())
+	cmd.AddCommand(newIssuesAddLabelCmd())
+	cmd.AddCommand(newIssuesRemoveLabelCmd())
 	return cmd
 }
 

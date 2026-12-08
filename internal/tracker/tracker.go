@@ -88,6 +88,13 @@ type Issue struct {
 	// client; nil for GitHub and GitLab.
 	CustomFields map[string]json.RawMessage
 
+	// ProjectKey is the key of the project the issue currently belongs to
+	// (e.g. "PROJ"), as the tracker reports it. It can differ from the
+	// project the issue was requested under after a cross-project move. It
+	// is set only by JiraClient.GetIssue and is empty when the tracker did
+	// not report one, and for other trackers.
+	ProjectKey string
+
 	// Key is the tracker-assigned issue key (e.g. "PROJ-43"). It is
 	// populated by JiraClient.GetIssue and JiraClient.CreateIssue (the
 	// latter carries the key exactly as Jira returned it); it is empty
@@ -219,6 +226,28 @@ type Linker interface {
 	// direction semantics are tracker-specific (for Jira, link type
 	// names such as "Blocks" are instance-specific).
 	LinkIssues(ctx context.Context, fromProject string, fromNumber int, toProject string, toNumber int, linkType string) error
+}
+
+// Labeler is an optional capability for adding and removing a single label
+// on an issue. ForgeClient (GitHub and GitLab) and JiraClient implement it.
+// Consumers should type-assert their tracker.Client to Labeler and report
+// ErrNotSupported when the tracker does not implement it.
+//
+// Both operations are idempotent: adding a label the issue already has and
+// removing a label it does not have succeed without sending an update, so a
+// repeated call leaves the same final state. Implementations make sure a
+// missing label definition does not fail an add: GitHub and GitLab create
+// the label when it is applied by name, and Jira labels need no definition.
+//
+// Authorizing the issue's project against the caller's allowlist is the
+// caller's job, not the implementation's.
+type Labeler interface {
+	// AddIssueLabel adds label to the issue (project, number), keeping
+	// its other labels.
+	AddIssueLabel(ctx context.Context, project string, number int, label string) error
+	// RemoveIssueLabel removes label from the issue (project, number),
+	// keeping its other labels.
+	RemoveIssueLabel(ctx context.Context, project string, number int, label string) error
 }
 
 // MoveMethod names the mechanism an implementation used to relocate an
