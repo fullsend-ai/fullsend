@@ -244,6 +244,37 @@ type Labeler interface {
 	RemoveIssueLabel(ctx context.Context, project string, number int, label string) error
 }
 
+// LabelSpec is the metadata a label definition is created with.
+type LabelSpec struct {
+	// Color is six hexadecimal digits without a leading "#" (e.g.
+	// "0e8a16"). Empty uses the tracker's default.
+	Color string
+	// Description is the label's description. Empty sets none.
+	Description string
+}
+
+// LabelCatalog is an optional capability for checking whether a tracker
+// knows a label and for creating a label definition before it is applied.
+// ForgeClient (GitHub and GitLab) and JiraClient implement it. Consumers
+// should type-assert their tracker.Client to LabelCatalog and report
+// ErrNotSupported when the tracker does not implement it.
+//
+// Authorizing the project against the caller's allowlist is the caller's
+// job, not the implementation's.
+type LabelCatalog interface {
+	// LabelExists reports whether the tracker knows label for project:
+	// a repository label on GitHub (matched without regard to case), a
+	// project or inherited group label on GitLab (matched exactly), or,
+	// on Jira, a label in the site's label catalog (labels already used
+	// in the site; matched exactly).
+	LabelExists(ctx context.Context, project, label string) (bool, error)
+	// EnsureLabel creates label for project with spec's metadata when the
+	// tracker does not know it yet. An existing label is left unchanged,
+	// including its metadata. Jira labels have no definition or metadata,
+	// so the Jira implementation does nothing.
+	EnsureLabel(ctx context.Context, project, label string, spec LabelSpec) error
+}
+
 // MoveMethod names the mechanism an implementation used to relocate an
 // issue. The two constants below are its only valid values.
 type MoveMethod string

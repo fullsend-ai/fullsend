@@ -456,9 +456,24 @@ already has, or removing a label it does not have, succeeds without
 sending an update, so repeating a command leaves the same final state
 and fires no new label event. A missing issue is an error.
 
-- **Label definitions.** GitHub and GitLab create a missing label
-  definition when the label is applied to an issue, so `add-label` needs
-  no separate step. Jira labels are free text and need no definition.
+- **Label definitions.** By default `add-label` creates a missing
+  label: GitHub and GitLab create the label definition when the label is
+  applied to an issue. With `--color` or `--description`, a missing
+  GitHub or GitLab label definition is created with that metadata first.
+  The metadata applies only when the label is created; an existing
+  label's color and description are never changed. Jira labels are free
+  text with no definition, color, or description, so Jira accepts
+  `--color` and `--description` and ignores them.
+- **Only existing labels.** With `--only-if-exists`, `add-label` adds
+  the label only when the tracker already knows it: a GitHub repository
+  label (matched without regard to letter case), a GitLab project label
+  or a label inherited from one of its groups (matched exactly), or a
+  label in the Jira site's label catalog, which lists labels already
+  used on the site (matched exactly). When the tracker does not know the
+  label, the issue is left unchanged and the command exits with code
+  `13`, so a script can tell a skipped add apart from success (`0`), a
+  denial (`12`), and a failure (`1`). `--only-if-exists` cannot be
+  combined with `--color` or `--description`.
 - **Letter case.** GitHub label names are case-insensitive, so both
   commands match GitHub labels without regard to letter case.
   `remove-label` removes the label under the name the issue carries, and
@@ -475,8 +490,20 @@ selected connection's `allowed_targets` before any request is sent,
 exactly as for `issues create`. This includes `--connection`, nested
 GitLab groups, and the implicitly allowed source repository. A denied
 project exits with code `12`, whether `allowed_targets` refused it or
-the tracker refused the change with HTTP 403. Every other failure exits
-with code `1`.
+the tracker refused the change, the label lookup, or the label creation
+with HTTP 403. Every other failure exits with code `1`.
+
+```bash
+rc=0
+fullsend issues add-label --fullsend-dir .fullsend --tracker github \
+  --project acme/widgets --number 42 --label duplicate --only-if-exists || rc=$?
+case ${rc} in
+  0) echo "label is on the issue" ;;
+  13) echo "label does not exist; issue unchanged" ;;
+  12) echo "destination not allowed" ;;
+  *) echo "failed" ;;
+esac
+```
 
 Jira keeps an issue's old keys after the issue moves to another project,
 so a key in an allowed project can lead to an issue that now lives in a
@@ -506,6 +533,9 @@ and sends no update.
 | `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub), the full project path (GitLab), or project key (Jira, default: `tracker.jira.project`). Must be an [allowed destination](#allowed-destinations) |
 | `--number` | Yes | Issue number (Jira: the issue is `PROJECT-<number>`) |
 | `--label` | Yes | Label name |
+| `--only-if-exists` | No | `add-label` only. Add the label only if the tracker already knows it; otherwise change nothing and exit with code `13`. Cannot be combined with `--color` or `--description` |
+| `--color` | No | `add-label` only. Color for a label definition the command creates: six hexadecimal digits, with or without a leading `#` (e.g. `0e8a16`). Ignored for Jira |
+| `--description` | No | `add-label` only. Description for a label definition the command creates. Ignored for Jira |
 | `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |

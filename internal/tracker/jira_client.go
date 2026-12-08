@@ -60,6 +60,7 @@ type statusCommentProperty struct {
 type jiraClient interface {
 	AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
+	LabelExists(ctx context.Context, label string) (bool, error)
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
@@ -516,4 +517,18 @@ func (c *JiraClient) AddIssueLabel(ctx context.Context, project string, number i
 // other labels. It implements Labeler; an absent label sends no update.
 func (c *JiraClient) RemoveIssueLabel(ctx context.Context, project string, number int, label string) error {
 	return c.jira.RemoveIssueLabel(ctx, issueKey(project, number), label)
+}
+
+// LabelExists implements LabelCatalog. Jira labels have no per-project
+// definition, so a label exists when it is in the site's label catalog
+// (labels already used on the site); project is not consulted.
+func (c *JiraClient) LabelExists(ctx context.Context, _ string, label string) (bool, error) {
+	return c.jira.LabelExists(ctx, label)
+}
+
+// EnsureLabel implements LabelCatalog. Jira labels need no definition and
+// carry no color or description, so there is nothing to create: the label
+// is recorded when it is first applied.
+func (c *JiraClient) EnsureLabel(context.Context, string, string, LabelSpec) error {
+	return nil
 }
