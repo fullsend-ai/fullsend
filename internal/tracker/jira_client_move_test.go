@@ -1,0 +1,633 @@
+package tracker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+)
+
+func seedOpenJiraIssue(t *testing.T, f *FakeJiraClient, key, summary, description, issueType string) {
+	t.Helper()
+	if issueType == "" {
+		issueType = "Task"
+	}
+	var desc any
+	if strings.TrimSpace(description) != "" {
+		adf, err := jira.MarkdownToADF(description)
+		if err != nil {
+			t.Fatalf("MarkdownToADF: %v", err)
+		}
+		desc = adf
+	}
+	project, _, err := splitJiraKey(key)
+	if err != nil {
+		t.Fatalf("splitJiraKey(%q): %v", key, err)
+	}
+	if f.Issues == nil {
+		f.Issues = map[string]*jira.Issue{}
+	}
+	f.Issues[key] = &jira.Issue{
+		Key: key,
+		Fields: jira.IssueFields{
+			Summary:     summary,
+			Description: desc,
+			IssueType:   &jira.IssueType{Name: issueType},
+			Labels:      []string{"bug", "needs-triage"},
+			Status:      jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}},
+			Project:     &jira.ProjectRef{Key: project},
+		},
+	}
+}
+
+func newJiraMoveClient(t *testing.T) (*JiraClient, *FakeJiraClient) {
+	t.Helper()
+	c, f, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOpenJiraIssue(t, f, "PROJ-42", "Widget is broken", "steps to reproduce", "Bug")
+	return c, f
+}
+
+func commentBodies(t *testing.T, f *FakeJiraClient, key string) []string {
+	t.Helper()
+	comments, err := f.ListComments(context.Background(), key)
+	if err != nil {
+		t.Fatalf("ListComments(%s): %v", key, err)
+	}
+	out := make([]string, len(comments))
+	for i, c := range comments {
+		out[i] = jira.ADFToMarkdown(c.Body)
+	}
+	return out
+}
+
+func TestJiraClient_MoveIssue(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+
+	got, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.Method != MoveMethodCloseAndRecreate {
+		t.Fatalf("Method = %q, want %q", got.Method, MoveMethodCloseAndRecreate)
+	}
+	if got.SourceProject != "PROJ" || got.SourceNumber != 42 {
+		t.Fatalf("source = %s-%d", got.SourceProject, got.SourceNumber)
+	}
+	if got.DestProject != "OPS" || got.DestNumber != 1 {
+		t.Fatalf("dest = %s-%d", got.DestProject, got.DestNumber)
+	}
+	if got.DestURL != "https://acme.atlassian.net/browse/OPS-1" {
+		t.Fatalf("DestURL = %q", got.DestURL)
+	}
+
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	created := f.CreatedIssues[0]
+	if created.ProjectKey != "OPS" {
+		t.Fatalf("created in %s", created.ProjectKey)
+	}
+	if created.Summary != "Widget is broken" {
+		t.Fatalf("summary = %q", created.Summary)
+	}
+	if created.IssueType != "Bug" {
+		t.Fatalf("issue type = %q, want source type", created.IssueType)
+	}
+	if !strings.Contains(created.Description, "steps to reproduce") {
+		t.Fatalf("body missing original text: %q", created.Description)
+	}
+	if !strings.Contains(created.Description, "Moved from PROJ-42") {
+		t.Fatalf("body missing provenance: %q", created.Description)
+	}
+	if strings.Contains(created.Description, "<!--") {
+		t.Fatalf("Jira dest body must not embed HTML markers: %q", created.Description)
+	}
+
+	src := f.Issues["PROJ-42"]
+	if src.Fields.Status.StatusCategory.Key != "done" {
+		t.Fatalf("source status category = %q, want done", src.Fields.Status.StatusCategory.Key)
+	}
+
+	srcComments := commentBodies(t, f, "PROJ-42")
+	if len(srcComments) != 1 || !strings.Contains(srcComments[0], "Moved to OPS-1") {
+		t.Fatalf("source comments = %v", srcComments)
+	}
+	if strings.Contains(srcComments[0], "<!--") {
+		t.Fatalf("source comment must not embed HTML markers: %q", srcComments[0])
+	}
+	dstComments := commentBodies(t, f, "OPS-1")
+	if len(dstComments) != 1 || !strings.Contains(dstComments[0], "moved from PROJ-42") {
+		t.Fatalf("dest comments = %v", dstComments)
+	}
+
+	comments, err := f.ListComments(context.Background(), "PROJ-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker, ok := moveMarkerFromComment(comments[0])
+	if !ok || marker.Dest != "OPS-1" {
+		t.Fatalf("source comment property = %+v, ok=%t", marker, ok)
+	}
+}
+
+func TestJiraClient_MoveIssue_DefaultIssueType(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.Issues["PROJ-42"].Fields.IssueType = nil
+
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if f.CreatedIssues[0].IssueType != defaultJiraMoveIssueType {
+		t.Fatalf("issue type = %q, want %q", f.CreatedIssues[0].IssueType, defaultJiraMoveIssueType)
+	}
+}
+
+func TestJiraClient_MoveIssue_SubtaskRejected(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.Issues["PROJ-42"].Fields.IssueType = &jira.IssueType{Name: "Sub-task", Subtask: true}
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "sub-task") {
+		t.Fatalf("error = %v, want sub-task refusal", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created dest for a sub-task")
+	}
+}
+
+func TestJiraClient_MoveIssue_SameProject(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "proj")
+	if err == nil || !strings.Contains(err.Error(), "same project") {
+		t.Fatalf("error = %v, want same project", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created issue in same project")
+	}
+}
+
+func TestJiraClient_MoveIssue_EmptyProjects(t *testing.T) {
+	c, _ := newJiraMoveClient(t)
+	if _, err := c.MoveIssue(context.Background(), " ", 42, "OPS"); err == nil {
+		t.Fatal("want error for empty source project")
+	}
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, " "); err == nil {
+		t.Fatal("want error for empty dest project")
+	}
+}
+
+func TestJiraClient_MoveIssue_EmptyAuthenticatedUser(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.Myself = jira.User{DisplayName: "no-id"}
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "authenticated user is empty") {
+		t.Fatalf("error = %v", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created without provenance identity")
+	}
+}
+
+func TestJiraClient_MoveIssue_AuthenticatedUserError(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.MyselfError = errors.New("401")
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestJiraClient_MoveIssue_CreateError(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.CreateIssueError = errors.New("boom")
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error = %v", err)
+	}
+	var dest *DestCreateError
+	if !errors.As(err, &dest) {
+		t.Fatalf("error = %v, want DestCreateError", err)
+	}
+	if f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key == "done" {
+		t.Fatal("closed source after create failure")
+	}
+}
+
+func TestJiraClient_MoveIssue_ForbiddenCreate(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.CreateIssueError = forge.ErrForbidden
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if !IsDestCreateForbidden(err) {
+		t.Fatalf("error = %v, want dest-create forbidden", err)
+	}
+}
+
+func TestJiraClient_MoveIssue_CloseErrorNamesDest(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.ApplyTransitionError = errors.New("locked")
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "locked") {
+		t.Fatalf("error = %v, want dest identity and close failure", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("destination should still have been created")
+	}
+}
+
+func TestJiraClient_MoveIssue_RetryAfterSourceRecord(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+
+	first, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatalf("first MoveIssue: %v", err)
+	}
+	f.CreateIssueError = errors.New("must not create again")
+	f.Issues["PROJ-42"].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+
+	second, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatalf("retry MoveIssue: %v", err)
+	}
+	if second.DestNumber != first.DestNumber || second.DestURL != first.DestURL {
+		t.Fatalf("retry dest = %+v, first = %+v", second, first)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	if f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key != "done" {
+		t.Fatal("retry did not close the source")
+	}
+	if len(commentBodies(t, f, "PROJ-42")) != 1 {
+		t.Fatalf("duplicated source comments: %v", commentBodies(t, f, "PROJ-42"))
+	}
+	if len(commentBodies(t, f, "OPS-1")) != 1 {
+		t.Fatalf("duplicated dest comments: %v", commentBodies(t, f, "OPS-1"))
+	}
+}
+
+func TestJiraClient_MoveIssue_OrdinaryMentionIsNotProvenance(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	if _, err := f.CreateComment(context.Background(), "PROJ-42", "See OPS-1 for related work."); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if len(commentBodies(t, f, "PROJ-42")) != 2 {
+		t.Fatalf("source comments = %v, want mention plus move marker", commentBodies(t, f, "PROJ-42"))
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(f.CreatedIssues))
+	}
+}
+
+func TestJiraClient_MoveIssue_IgnoresPlantedMarker(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	value, err := json.Marshal(moveMarker{Dest: "OPS-99"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Myself = jira.User{AccountID: "mallory", DisplayName: "mallory"}
+	if _, err := f.CreateCommentWithProperties(context.Background(), "PROJ-42", "Moved to OPS-99.", []jira.CommentProperty{{
+		Key: movePropertyKey, Value: value,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.Myself = FakeJiraBot
+
+	got, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestNumber != 1 {
+		t.Fatalf("used planted dest #%d", got.DestNumber)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(f.CreatedIssues))
+	}
+}
+
+func TestJiraClient_MoveIssue_EmptyBody(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.Issues["PROJ-42"].Fields.Description = nil
+
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	body := f.CreatedIssues[0].Description
+	if strings.Contains(body, "---") {
+		t.Fatalf("empty source body should not add a --- separator: %q", body)
+	}
+	if !strings.HasPrefix(body, "Moved from PROJ-42") {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestJiraClient_MoveIssue_SourceNotFound(t *testing.T) {
+	c, _ := newJiraMoveClient(t)
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 99, "OPS")
+	if !IsNotFound(err) {
+		t.Fatalf("error = %v, want IsNotFound", err)
+	}
+}
+
+func TestJiraClient_MoveIssue_RecordedDestMissing(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	value, err := json.Marshal(moveMarker{Dest: "OPS-99"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.CreateCommentWithProperties(context.Background(), "PROJ-42", "Moved to OPS-99.", []jira.CommentProperty{{
+		Key: movePropertyKey, Value: value,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if !IsNotFound(err) {
+		t.Fatalf("error = %v, want IsNotFound for recorded dest", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("recreated dest after a recorded destination went missing")
+	}
+}
+
+func TestJiraClient_MoveIssue_IgnoresDestForOtherProject(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	value, err := json.Marshal(moveMarker{Dest: "SEC-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.CreateCommentWithProperties(context.Background(), "PROJ-42", "Moved to SEC-1.", []jira.CommentProperty{{
+		Key: movePropertyKey, Value: value,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestProject != "OPS" {
+		t.Fatalf("DestProject = %q", got.DestProject)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(f.CreatedIssues))
+	}
+}
+
+func TestJiraClient_MoveIssue_PropertyWriteFailsFallsBackToComment(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.FieldState = &FakeJiraFields{PropertyError: errors.New("no properties")}
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "source issue property") || !strings.Contains(err.Error(), "OPS-1") {
+		t.Fatalf("error = %v, want named dest and property failure", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(f.CreatedIssues))
+	}
+	if len(commentBodies(t, f, "PROJ-42")) != 1 {
+		t.Fatalf("fallback comment missing: %v", commentBodies(t, f, "PROJ-42"))
+	}
+
+	f.CreateIssueError = errors.New("must not create again")
+	f.FieldState.PropertyError = nil
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS"); err != nil {
+		t.Fatalf("retry after comment fallback: %v", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues after retry = %d", len(f.CreatedIssues))
+	}
+}
+
+func TestJiraClient_MoveIssue_PropertyAndCommentFail(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.FieldState = &FakeJiraFields{PropertyError: errors.New("no properties")}
+	f.CreateCommentError = errors.New("no comments")
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "no comments") {
+		t.Fatalf("error = %v, want dest identity and both failures", err)
+	}
+}
+
+func TestJiraClient_MoveIssue_ResumeFromIssueProperty(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	first, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Comments = nil
+	f.CommentProperties = nil
+	f.CreateIssueError = errors.New("must not create again")
+	f.Issues["PROJ-42"].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+
+	second, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatalf("resume from issue property: %v", err)
+	}
+	if second.DestNumber != first.DestNumber {
+		t.Fatalf("resume dest = %+v, first = %+v", second, first)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(f.CreatedIssues))
+	}
+}
+
+func TestSplitJiraKey(t *testing.T) {
+	project, number, err := splitJiraKey("AISDLC-351")
+	if err != nil || project != "AISDLC" || number != 351 {
+		t.Fatalf("splitJiraKey = %q, %d, %v", project, number, err)
+	}
+	if _, _, err := splitJiraKey("OPS"); err == nil {
+		t.Fatal("want error for a key with no number")
+	}
+}
+
+func TestJiraDestFromSourceProperty_NoFieldClient(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	c.jira = struct{ jiraClient }{f}
+	got, err := c.jiraDestFromSourceProperty(context.Background(), "PROJ", 42, "OPS")
+	if err != nil || got != nil {
+		t.Fatalf("no field client: got %+v, %v", got, err)
+	}
+}
+
+type propertyGetErr struct {
+	*FakeJiraClient
+	err error
+}
+
+func (p *propertyGetErr) GetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) (json.RawMessage, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.FakeJiraClient.GetEntityProperty(ctx, issueIDOrKey, propertyKey)
+}
+
+func TestJiraDestFromSourceProperty_GetError(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	c.jira = &propertyGetErr{FakeJiraClient: f, err: errors.New("property exploded")}
+	_, err := c.jiraDestFromSourceProperty(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "property exploded") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestJiraDestFromSourceProperty_InvalidPayloads(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	ctx := context.Background()
+	f.fields().Properties = map[string]map[string]json.RawMessage{
+		"PROJ-42": {movePropertyKey: json.RawMessage(`not-json`)},
+	}
+	got, err := c.jiraDestFromSourceProperty(ctx, "PROJ", 42, "OPS")
+	if err != nil || got != nil {
+		t.Fatalf("invalid JSON: got %+v, %v", got, err)
+	}
+
+	if err := f.SetEntityProperty(ctx, "PROJ-42", movePropertyKey, moveMarker{Source: "PROJ-42"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.jiraDestFromSourceProperty(ctx, "PROJ", 42, "OPS")
+	if err != nil || got != nil {
+		t.Fatalf("empty dest: got %+v, %v", got, err)
+	}
+
+	if err := f.SetEntityProperty(ctx, "PROJ-42", movePropertyKey, moveMarker{Dest: "OPS"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.jiraDestFromSourceProperty(ctx, "PROJ", 42, "OPS")
+	if err != nil || got != nil {
+		t.Fatalf("malformed dest key: got %+v, %v", got, err)
+	}
+
+	if err := f.SetEntityProperty(ctx, "PROJ-42", movePropertyKey, moveMarker{Dest: "SEC-1"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.jiraDestFromSourceProperty(ctx, "PROJ", 42, "OPS")
+	if err != nil || got != nil {
+		t.Fatalf("other project: got %+v, %v", got, err)
+	}
+}
+
+func TestJiraDestFromSourceProperty_DestWithoutProvenance(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	seedOpenJiraIssue(t, f, "OPS-1", "unrelated", "no footer", "Task")
+	if err := f.SetEntityProperty(context.Background(), "PROJ-42", movePropertyKey, moveMarker{Dest: "OPS-1"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.jiraDestFromSourceProperty(context.Background(), "PROJ", 42, "OPS")
+	if err != nil || got != nil {
+		t.Fatalf("unrelated dest: got %+v, %v", got, err)
+	}
+}
+
+func TestJiraDestFromSourceProperty_RecordedDestMissing(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	if err := f.SetEntityProperty(context.Background(), "PROJ-42", movePropertyKey, moveMarker{Dest: "OPS-99"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.jiraDestFromSourceProperty(context.Background(), "PROJ", 42, "OPS")
+	if !IsNotFound(err) {
+		t.Fatalf("error = %v, want IsNotFound", err)
+	}
+}
+
+type twoDoneTransitions struct{ *FakeJiraClient }
+
+func (t *twoDoneTransitions) ListTransitions(ctx context.Context, issueIDOrKey string) ([]jira.Transition, error) {
+	if _, err := t.GetIssue(ctx, issueIDOrKey); err != nil {
+		return nil, err
+	}
+	return []jira.Transition{
+		{ID: "1", Name: "Finish", To: jira.Status{Name: "Wonky", StatusCategory: jira.StatusCategory{Key: "done"}}},
+		{ID: "2", Name: "Complete", To: jira.Status{Name: "AlsoWonky", StatusCategory: jira.StatusCategory{Key: "done"}}},
+	}, nil
+}
+
+func TestJiraClient_MoveIssue_SkippedClose(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	c.jira = &twoDoneTransitions{f}
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "could not close") {
+		t.Fatalf("error = %v, want skipped close naming dest", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d", len(f.CreatedIssues))
+	}
+}
+
+func TestJiraClient_MoveIssue_NoFieldClientRecordsComment(t *testing.T) {
+	type noFields struct{ jiraClient }
+	c, f := newJiraMoveClient(t)
+	c.jira = noFields{f}
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	// Create still works; property write is unsupported; comment fallback
+	// records dest, then the call still reports the property failure.
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") {
+		t.Fatalf("error = %v, want dest named after property failure", err)
+	}
+}
+
+func TestFakeJiraTransitions(t *testing.T) {
+	_, f := newJiraMoveClient(t)
+	ctx := context.Background()
+	trs, err := f.ListTransitions(ctx, "PROJ-42")
+	if err != nil || len(trs) != 1 {
+		t.Fatalf("ListTransitions open = %v, %v", trs, err)
+	}
+	f.Issues["PROJ-42"].Fields.Status = jira.Status{Name: "Done", StatusCategory: jira.StatusCategory{Key: "done"}}
+	trs, err = f.ListTransitions(ctx, "PROJ-42")
+	if err != nil || len(trs) != 0 {
+		t.Fatalf("ListTransitions done = %v, %v", trs, err)
+	}
+	if _, err := f.ListTransitions(ctx, "MISSING-1"); err == nil {
+		t.Fatal("want not found")
+	}
+	if err := f.ApplyTransition(ctx, "MISSING-1", jira.Transition{}, nil, ""); err == nil {
+		t.Fatal("want not found")
+	}
+	f.Issues["PROJ-42"].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+	if err := f.ApplyTransition(ctx, "PROJ-42", jira.Transition{To: jira.Status{Name: "Done", StatusCategory: jira.StatusCategory{Key: "done"}}}, nil, "closing"); err != nil {
+		t.Fatalf("ApplyTransition: %v", err)
+	}
+}
+
+func TestMoveMarkerFromComment_IgnoresOtherProperties(t *testing.T) {
+	marker, ok := moveMarkerFromComment(jira.Comment{Properties: []jira.CommentProperty{
+		{Key: "other", Value: json.RawMessage(`{"dest":"OPS-1"}`)},
+		{Key: movePropertyKey, Value: json.RawMessage(`{`)},
+	}})
+	if ok {
+		t.Fatalf("got %+v from invalid payloads", marker)
+	}
+}
+
+func TestJiraDestBody(t *testing.T) {
+	got := jiraDestBody("details", "PROJ-42")
+	if !strings.Contains(got, "details") || !strings.Contains(got, "Moved from PROJ-42") {
+		t.Fatalf("jiraDestBody = %q", got)
+	}
+	if strings.Contains(got, "<!--") {
+		t.Fatalf("HTML marker leaked into Jira dest body: %q", got)
+	}
+	if jiraDestBody("  \n", "PROJ-42") != "Moved from PROJ-42. Comments on the original were not copied." {
+		t.Fatalf("empty body footer = %q", jiraDestBody("  \n", "PROJ-42"))
+	}
+}

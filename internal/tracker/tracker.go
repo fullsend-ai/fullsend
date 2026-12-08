@@ -524,9 +524,9 @@ type MoveResult struct {
 // callers generally need not care which ran.
 //
 // ForgeClient implements close-and-recreate through forge.Client (create
-// in the destination, provenance comments, close the source). Native
-// transfer is not wired yet. Other tracker clients may still return
-// ErrNotSupported.
+// in the destination, provenance comments, close the source). JiraClient
+// implements the same mechanism, storing provenance in entity properties
+// instead of HTML comments. Native transfer is not wired yet.
 type Mover interface {
 	// MoveIssue relocates the issue (sourceProject, number) into
 	// targetProject and reports where it landed.

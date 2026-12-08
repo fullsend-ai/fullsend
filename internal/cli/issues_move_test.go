@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
 
@@ -451,4 +452,215 @@ func TestRunIssuesMove_TestForgeClient(t *testing.T) {
 	require.NoError(t, runIssuesMove(context.Background(), cfg))
 	assert.True(t, called)
 	assert.Len(t, fc.CreatedIssues, 1)
+}
+
+func jiraMoveFixture(t *testing.T) (tracker.Client, *tracker.FakeJiraClient) {
+	t.Helper()
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	require.NoError(t, err)
+	fake.Issues = map[string]*jira.Issue{
+		"PROJ-42": {
+			Key: "PROJ-42",
+			Fields: jira.IssueFields{
+				Summary:   "Widget is broken",
+				IssueType: &jira.IssueType{Name: "Task"},
+				Status:    jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}},
+				Project:   &jira.ProjectRef{Key: "PROJ"},
+			},
+		},
+	}
+	return tc, fake
+}
+
+func TestRunIssuesMove_Jira(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	var buf bytes.Buffer
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "OPS",
+		testClient:       tc,
+		testWriter:       &buf,
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+
+	require.Len(t, fake.CreatedIssues, 1)
+	assert.Equal(t, "OPS", fake.CreatedIssues[0].ProjectKey)
+	assert.Equal(t, "Task", fake.CreatedIssues[0].IssueType)
+	assert.Equal(t, "done", fake.Issues["PROJ-42"].Fields.Status.StatusCategory.Key)
+
+	result := decodeMoveResult(t, &buf)
+	assert.Equal(t, "PROJ", result.SourceProject)
+	assert.Equal(t, 42, result.SourceNumber)
+	assert.Equal(t, "OPS", result.DestProject)
+	assert.Equal(t, 1, result.DestNumber)
+	assert.Equal(t, "https://acme.atlassian.net/browse/OPS-1", result.DestURL)
+	assert.Equal(t, string(tracker.MoveMethodCloseAndRecreate), result.Method)
+}
+
+func TestRunIssuesMove_JiraHashSource(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ#42",
+		target:           "OPS",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	require.Len(t, fake.CreatedIssues, 1)
+}
+
+func TestRunIssuesMove_JiraDryRun(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	var buf bytes.Buffer
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "OPS",
+		dryRun:           true,
+		testClient:       tc,
+		testWriter:       &buf,
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	assert.Empty(t, fake.CreatedIssues)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &raw))
+	assert.Equal(t, true, raw["dry_run"])
+	assert.Equal(t, "PROJ", raw["source_project"])
+	assert.EqualValues(t, 42, raw["source_number"])
+	assert.Equal(t, "OPS", raw["dest_project"])
+	assert.NotContains(t, raw, "dest_number")
+}
+
+func TestRunIssuesMove_JiraDeniedDestination(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "SEC",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.Empty(t, fake.CreatedIssues)
+}
+
+func TestRunIssuesMove_JiraSameProject(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "proj",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "same project")
+	assert.Empty(t, fake.CreatedIssues)
+}
+
+func TestRunIssuesMove_JiraTokenRejected(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "OPS",
+		token:            "secret",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--token is not supported with --tracker jira")
+	assert.Empty(t, fake.CreatedIssues)
+}
+
+func TestRunIssuesMove_JiraForbiddenIsDenied(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	fake.CreateIssueError = forge.ErrForbidden
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "OPS",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.ErrorIs(t, err, forge.ErrForbidden)
+}
+
+func TestRunIssuesMove_JiraInvalidSourceProject(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "acme/widgets#42",
+		target:           "OPS",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid --source")
+	assert.Empty(t, fake.CreatedIssues)
+}
+
+func TestRunIssuesMove_JiraInvalidTarget(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid --target")
+	assert.Empty(t, fake.CreatedIssues)
+}
+
+func TestParseJiraIssueRef(t *testing.T) {
+	project, number, err := parseJiraIssueRef("AISDLC-351")
+	require.NoError(t, err)
+	assert.Equal(t, "AISDLC", project)
+	assert.Equal(t, 351, number)
+
+	project, number, err = parseJiraIssueRef("PROJ#12")
+	require.NoError(t, err)
+	assert.Equal(t, "PROJ", project)
+	assert.Equal(t, 12, number)
+
+	_, _, err = parseJiraIssueRef("PROJ")
+	require.Error(t, err)
+	_, _, err = parseJiraIssueRef("PROJ-0")
+	require.Error(t, err)
+	_, _, err = parseJiraIssueRef("PROJ#")
+	require.Error(t, err)
+	_, _, err = parseJiraIssueRef("PROJ#12#3")
+	require.Error(t, err)
+	_, _, err = parseJiraIssueRef("PROJ-abc")
+	require.Error(t, err)
+}
+
+func TestValidJiraProjectKey(t *testing.T) {
+	assert.True(t, validJiraProjectKey("OPS"))
+	assert.True(t, validJiraProjectKey("AISDLC"))
+	assert.False(t, validJiraProjectKey(""))
+	assert.False(t, validJiraProjectKey(" OPS"))
+	assert.False(t, validJiraProjectKey("O P"))
+	assert.False(t, validJiraProjectKey("acme/gadgets"))
+	assert.False(t, validJiraProjectKey("PROJ#1"))
 }

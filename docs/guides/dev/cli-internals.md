@@ -195,10 +195,10 @@ fullsend
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
-│   ├── move                                 #   Move an issue to another GitHub or GitLab repository (close-and-recreate)
-│   │   ├── --tracker <tracker>              #     Tracker backend: github or gitlab
-│   │   ├── --source <owner/repo#n>          #     Source issue
-│   │   ├── --target <owner/repo>            #     Destination repository (must be an allowed destination)
+│   ├── move                                 #   Move an issue to another GitHub or GitLab repository, or another Jira project (close-and-recreate)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --source <owner/repo#n>          #     Source issue (Jira: PROJECT-123 or PROJECT#123)
+│   │   ├── --target <owner/repo>            #     Destination repository or Jira project key (must be an allowed destination)
 │   │   ├── --method <method>                #     close-and-recreate (default); native is not implemented
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply
 │   │   ├── --dry-run                        #     Print the plan as JSON without moving
