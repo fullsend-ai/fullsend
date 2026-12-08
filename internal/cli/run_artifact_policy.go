@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -34,6 +35,12 @@ func readRunArtifactPolicy(path string) (runArtifactPolicy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return policy, fmt.Errorf("reading runner artifact policy: %w", err)
+	}
+	// CI allocates an empty file before the run. It stays empty when startup
+	// fails before the policy is recorded, which says nothing about whether
+	// Jira access was enabled, so the upload is withheld.
+	if len(bytes.TrimSpace(data)) == 0 {
+		return policy, fmt.Errorf("runner artifact policy is empty: the run stopped before recording it, so Jira access cannot be ruled out")
 	}
 	if err := json.Unmarshal(data, &policy); err != nil {
 		return policy, fmt.Errorf("invalid runner artifact policy: %w", err)

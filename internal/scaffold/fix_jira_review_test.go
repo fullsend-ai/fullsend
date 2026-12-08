@@ -97,3 +97,100 @@ func TestJiraPrivacyPolicyHandoffOnBothForges(t *testing.T) {
 	assert.Contains(t, script, `--artifact-policy-file "${_FS_ARTIFACT_POLICY_FILE}"`)
 	assert.Contains(t, script, `--run-policy-file "${_FS_ARTIFACT_POLICY_FILE}"`)
 }
+
+func TestInstallOnlySkipsSandboxHostAndValidationSetup(t *testing.T) {
+	steps := loadRootActionSteps(t)
+	const guard = "inputs.agent != '__install_only__'"
+	for _, name := range []string{
+		"Detect sandbox host",
+		"Install validation dependencies",
+		"Set up Go for target repo pre-commit hooks",
+	} {
+		assert.Contains(t, steps[name].If, guard, "%s must not run for install-only calls", name)
+	}
+	// Every step that consumes the detection result is skipped with it: a
+	// skipped step publishes no outputs, so these conditions are false.
+	for _, name := range []string{"Install Podman", "Configure rootless Podman", "Configure OpenShell gateway", "Install OpenShell CLI"} {
+		assert.Contains(t, steps[name].If, "steps.sandbox-host.outputs.", name)
+	}
+	// Install steps stay unconditional on the agent so install-only calls
+	// still put the CLI on the PATH.
+	for _, name := range []string{"Detect install method", "Print fullsend version"} {
+		assert.NotContains(t, steps[name].If, "__install_only__", name)
+	}
+}
+
+// preparePolicyCase runs the "Prepare fullsend artifacts" step against a fake
+// fullsend CLI and returns the step's outputs, its log and the prepare-artifacts
+// invocations the fake saw.
+func runPrepareArtifactsStep(t *testing.T, help, policy string, prepareFails bool) (outputs, logs string, calls string) {
+	t.Helper()
+	steps := loadRootActionSteps(t)
+	dir := t.TempDir()
+	callLog := filepath.Join(dir, "calls")
+	fake := `#!/bin/sh
+if [ "$1" = prepare-artifacts ] && [ "$2" = --help ]; then
+  case "$HELP" in
+    new) echo "      --output-dir string"; echo "      --run-policy-file string"; exit 0 ;;
+    old) echo "      --output-dir string"; exit 0 ;;
+    *) exit 1 ;;
+  esac
+fi
+if [ "$1" = prepare-artifacts ]; then
+  echo "$*" >> "$CALL_LOG"
+  [ "$PREPARE_FAILS" = 1 ] && exit 1
+  echo all
+  exit 0
+fi
+exit 1
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(fake), 0o700))
+	policyFile := filepath.Join(dir, "policy")
+	require.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
+	outFile := filepath.Join(dir, "outputs")
+	failFlag := "0"
+	if prepareFails {
+		failFlag = "1"
+	}
+	cmd := exec.Command("bash", "-c", steps["Prepare fullsend artifacts"].Run)
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GITHUB_OUTPUT="+outFile, "GITHUB_WORKSPACE="+dir, "RUNNER_TEMP="+dir, "FULLSEND_DIR="+dir,
+		"ARTIFACT_POLICY_FILE="+policyFile, "HELP="+help, "CALL_LOG="+callLog, "PREPARE_FAILS="+failFlag)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	data, err := os.ReadFile(outFile)
+	require.NoError(t, err)
+	called, _ := os.ReadFile(callLog)
+	return string(data), string(out), string(called)
+}
+
+func TestPrepareArtifactsStepCLICompatibility(t *testing.T) {
+	const policy = `{"version":1,"content":"metadata","jira_access":true}`
+	for _, tc := range []struct {
+		name, help, policy string
+		prepareFails       bool
+		level              string
+		wantFlag           bool
+		wantCalled         bool
+		warning            string
+	}{
+		{"current CLI with recorded policy", "new", policy, false, "all", true, true, ""},
+		{"older CLI records no policy", "old", "", false, "all", false, true, ""},
+		{"policy recorded but CLI cannot read it", "old", policy, false, "unresolved", false, false, "fullsend version mismatch"},
+		{"current CLI, startup failed before policy", "new", "", true, "unresolved", true, true, "stopped before it recorded its artifact policy"}, {"current CLI, invalid policy", "new", policy, true, "unresolved", true, true, "could not be resolved"},
+		{"CLI predates prepare-artifacts", "", "", true, "unresolved", false, true, "predates prepare-artifacts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outputs, logs, calls := runPrepareArtifactsStep(t, tc.help, tc.policy, tc.prepareFails)
+			assert.Contains(t, outputs, "level="+tc.level+"\n")
+			assert.Equal(t, tc.wantFlag, strings.Contains(calls, "--run-policy-file"), calls)
+			assert.Equal(t, tc.wantCalled, calls != "", "prepare-artifacts invocation: %q", calls)
+			if tc.warning == "" {
+				assert.NotContains(t, logs, "::warning::")
+			} else {
+				assert.Contains(t, logs, "::warning::")
+				assert.Contains(t, logs, tc.warning)
+			}
+		})
+	}
+}

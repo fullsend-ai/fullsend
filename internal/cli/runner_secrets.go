@@ -71,7 +71,7 @@ var workflowSetEnvNames = []string{
 	"STATUS_REPO", "STATUS_RUN_URL", "TARGET_BRANCH", "TARGET_REPO",
 	"TRIGGER_SOURCE",
 	"GIT_BOT_EMAIL", "OPENSHELL_VERSION", "OPENSHELL_SHA", "TARGET_REPO_DIR",
-	"JIRA_API_URL",
+	"JIRA_API_URL", "ARTIFACT_POLICY_FILE",
 }
 
 // runnerSecretRefusedNames are minted role tokens and other runner-owned
