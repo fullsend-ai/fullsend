@@ -801,9 +801,11 @@ after a rename), the move is refused before anything is created.
 ## `fullsend issues post-comment`
 
 Posts a comment carrying a hidden marker on an issue, or on a GitLab merge
-request. Every run adds
-a new comment at the end of the thread: nothing is edited in place and
-there are no collapsed "Previous run" sections — the thread itself is
+request. The command itself never edits a comment in place; when the run
+that posted it completes, its status merges into that comment (one comment
+per run, #9335), so the posted body gains the run's status header and a
+folded run-details section. There are no collapsed "Previous run" sections
+— the thread itself is
 the history. For GitHub and GitLab, the marker is embedded as an invisible
 HTML comment in the body. For Jira, the marker is stored as a comment
 entity property (Jira has no HTML comments, so a body-embedded marker
