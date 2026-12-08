@@ -111,8 +111,9 @@ const DefaultJiraAPIURL = "https://api.atlassian.com"
 
 // DefaultJiraPollQuery is the JQL predicate the Jira poller uses when
 // tracker.jira.poll.query is unset. It is always scoped to the configured
-// project (see JiraTrackingConfig.PollJQL).
-const DefaultJiraPollQuery = "statusCategory != Done ORDER BY updated DESC"
+// project (see JiraTrackingConfig.PollJQL). It carries no ORDER BY, so the
+// poller serves the oldest change first (ADR 0085, Decision item 2).
+const DefaultJiraPollQuery = "statusCategory != Done"
 
 // JiraTrackingConfig holds Jira issue-tracking settings: the Jira site and
 // project this repository is connected to, the cross-project issue
@@ -252,7 +253,7 @@ func ScopeJQLToProject(project, query string) string {
 // keys and the predicate's parentheses (see ValidJiraProjectKey and
 // JQLParensBalanced): this function only formats.
 func ScopeJQLToProjects(projects []string, query string) string {
-	predicate, orderBy := splitJQLOrderBy(query)
+	predicate, orderBy := SplitJQLOrderBy(query)
 	predicate = strings.TrimSpace(predicate)
 	// Quote each key so a reserved-word key (AND, OR, IN) stays a value.
 	quoted := make([]string, len(projects))
@@ -274,9 +275,9 @@ func ScopeJQLToProjects(projects []string, query string) string {
 	return scoped
 }
 
-// splitJQLOrderBy splits query at its last ORDER BY that is outside a
+// SplitJQLOrderBy splits query at its last ORDER BY that is outside a
 // quoted string, returning the predicate and the ORDER BY clause.
-func splitJQLOrderBy(query string) (string, string) {
+func SplitJQLOrderBy(query string) (string, string) {
 	query = strings.TrimSpace(query)
 	quoted := quotedRanges(query)
 	matches := jqlOrderByRe.FindAllStringIndex(query, -1)
