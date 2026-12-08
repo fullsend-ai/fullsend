@@ -21,9 +21,11 @@ gh run list --workflow=runner-image.yml --branch <tag> --limit=1
 
 All three must pass before proceeding. If one fails, investigate and
 resolve before continuing — a broken release or image affects all
-downstream consumers. Re-run a flake with `gh run rerun <run-id>
---failed`. If a re-run cannot fix it, cut a new patch release; never
-push a locally built image to the registry by hand.
+downstream consumers. A Release failure follows B2 and "When a release
+run fails" in the SKILL.md Notes. For an image workflow, re-run a
+flake with `gh run rerun <run-id> --failed`; if a re-run cannot fix a
+published release's image, cut a new patch release. Never push a
+locally built image to the registry by hand.
 
 ## B. Verify the release artifacts
 
@@ -186,21 +188,27 @@ The docs site builds a copy for the latest patch of each of the newest
 `MVB_MAX_MINORS` minors (`docs/.vitepress/config.ts`). It lists the git
 tags at build time, but a tag push does not trigger Build Site, so a
 final's docs appear only after the next site build. Build Site has no
-manual trigger: re-run its latest successful `main` run, which fetches
-the tags again. Its success triggers Deploy Site.
+manual trigger: re-run its latest `main` run, which builds that
+commit's site and fetches the tags again. Its success triggers Deploy
+Site.
 
-```
-gh run list --workflow=site-build.yml --branch main --status success --limit=1
+```sh
+gh run list --workflow=site-build.yml --branch main --limit=1
 gh run rerun <build-run-id>
 gh run watch <build-run-id>
 ```
 
-Deploy Site starts only after the build finishes, so look for it after
-the watch returns. Take the newest run created after the re-run, and
-watch it too:
+Re-run only the newest run. If it is still in progress, wait for it
+instead if it started after the tag push, since it already lists the new
+tag. If it failed, fix that first, since re-running an older run would
+deploy an older site.
 
-```
-gh run list --workflow=site-deploy.yml --branch main --limit=3
+Deploy Site starts only after the build finishes, so look for it after
+the watch returns. Take the newest `workflow_run` run on `main` created
+after the re-run (preview deploys run on PR branches), and watch it:
+
+```sh
+gh run list --workflow=site-deploy.yml --branch main --event workflow_run --limit=3
 gh run watch <deploy-run-id>
 ```
 

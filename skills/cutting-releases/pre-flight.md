@@ -115,7 +115,7 @@ merge (SKILL.md step 7). List the open ones so their owners can be told:
 
 ```
 gh pr list --state open --limit 100 --json number,title,files \
-  --jq '.[] | select([.files[].path] | any(startswith("images/sandbox") or startswith("images/code") or . == ".github/workflows/sandbox-images.yml")) | "#\(.number) \(.title)"'
+  --jq '.[] | select([.files[].path] | any(startswith("images/") or . == ".github/workflows/sandbox-images.yml" or . == ".github/workflows/runner-image.yml")) | "#\(.number) \(.title)"'
 ```
 
 ## A6. Confirm carry-in items
@@ -129,9 +129,17 @@ each one, confirm its merge commit is on `main`:
 git merge-base --is-ancestor <merge-sha> origin/main && echo included
 ```
 
+An ancestor check stays true after a revert, so also confirm the
+change is still in the tree, for example by reading the changed lines
+at `origin/main` or running the fix's regression test.
+
 Record how each item must be described. A fix for a draft advisory gets
-neutral wording (SKILL.md step 11) and its owner is told the version at
-step 14.
+neutral wording everywhere the release is public: the tag message
+(SKILL.md step 6), the repin issue (step 8), the highlights (step 11)
+and the announcement (step 13). Its owner is told the version at step
+14. Commit subjects on `main` are already public and land in the
+generated changelog as they are; if one names the advisory, raise it
+with the advisory owner before tagging.
 
 ## B. Audit scaffold and template changes
 

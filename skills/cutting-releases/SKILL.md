@@ -124,15 +124,18 @@ When it passes, GoReleaser publishes the `vX.Y.Z-rc.N` binaries as a
 prerelease. `v0` does not move, but `tag-agents` tags
 `fullsend-ai/agents` at `vX.Y.Z-rc.N`. The images come from the
 separate Sandbox Images and Runner Image runs for the same tag push.
-Neither is part of the release gate, so watch all three runs. A failed
-Runner Image run on the RC is a blocker: fix it on `main` and cut
-`rc.N+1`.
+Neither is part of the release gate, so watch all three runs. The
+final tag (step 9) needs a successful Runner Image run for this RC;
+a failed, cancelled or missing run is a blocker: fix it on `main` and
+cut `rc.N+1`.
 
 **Hold window:** from this push until the final tag is pushed, do not
-merge PRs touching `images/sandbox`, `images/code` or
-`.github/workflows/sandbox-images.yml` — any such merge forces
-`rc.N+1` at step 9. Tell the owners of the open PRs that pre-flight
-step A5 listed, and tell them again when step 14 lifts the hold.
+merge PRs touching the image paths: `images/`,
+`.github/workflows/sandbox-images.yml` or
+`.github/workflows/runner-image.yml`. Any such merge forces `rc.N+1`
+at step 9. Pre-flight A4 and A5 and step 9 use the same list. Tell the
+owners of the open PRs that pre-flight step A5 listed, and tell them
+again when step 14 lifts the hold.
 
 If the run fails, see "When a release run fails" in Notes.
 
@@ -183,9 +186,11 @@ digests. The final tag waits until this repin PR is merged.
    - **Exact change:** a table with one row per image: the harness
      files, the old digest and the new digest. Say "change the digest
      only; change no other files".
-   - **How to check:** the two `skopeo inspect` commands above and the
-     `<rc-sha>` the `org.opencontainers.image.revision` label must
-     show.
+   - **Verified digests:** say that you checked the digests and the
+     `org.opencontainers.image.revision` label (`<rc-sha>`) with the
+     `skopeo inspect` commands above. The code agent's sandbox cannot
+     reach the registry, so it only edits the harness files to match
+     the table.
    - **Done when:** `grep -rn 'image:.*fullsend-\(sandbox\|code\)'
      harness/` prints exactly the discovered lines with the new
      digests, and the PR title is `chore(harness): pin fleet images to
@@ -193,7 +198,11 @@ digests. The final tag waits until this repin PR is merged.
    - Links to the previous repin PRs, for example
      [fullsend-ai/agents#2222](https://github.com/fullsend-ai/agents/pull/2222).
 
-   ```
+   Keep draft-advisory details out of the issue (pre-flight step A6).
+   Unless the user has handed you the whole release, show them the
+   issue text with `AskUserQuestion` before filing it.
+
+   ```sh
    gh issue create --repo fullsend-ai/agents --title "Repin fleet harness images to the vX.Y.Z-rc.N release builds" --body-file <issue.md>
    ```
 
@@ -202,29 +211,35 @@ digests. The final tag waits until this repin PR is merged.
    matters: agents' `post-code.sh` discards a run whose commits carry a
    `Signed-off-by` trailer.
 
-   ```
-   printf '%s\n' '/fs-code' 'no `git commit -s`' \
-     | gh issue comment <issue> --repo fullsend-ai/agents --body-file -
+   ```sh
+   gh issue comment <issue> --repo fullsend-ai/agents --body $'/fs-code\nno `git commit -s`'
    ```
 
-   If you cannot write to agents, use `AskUserQuestion` to hand the
-   issue text to the user instead.
+   `/fs-code` starts a run only when the commenter has write access to
+   agents. Check that an agent status comment appears on the issue
+   within a few minutes; if none does, or you lack write access, use
+   `AskUserQuestion` to hand the issue URL to the user, who posts the
+   comment.
 
 4. **Review, approve and enqueue the repin PR.** The code agent opens
    its PR from a branch named `agent/<issue>-...`, usually within 15
-   minutes. Find its number `<n>`:
+   minutes. Find its number `<n>` and record its head commit:
 
-   ```
-   gh pr list --repo fullsend-ai/agents --state open --json number,headRefName \
-     --jq '.[] | select(.headRefName | startswith("agent/<issue>-")) | .number'
+   ```sh
+   gh pr list --repo fullsend-ai/agents --state open --json number,headRefName,headRefOid \
+     --jq '.[] | select(.headRefName | startswith("agent/<issue>-")) | "\(.number) \(.headRefOid)"'
    ```
 
-   Before approving, check that `gh pr diff <n> --repo
-   fullsend-ai/agents` changes only the `image:` lines, each to the
-   new digest. Once the checks pass, approve the PR and add it to the
-   merge queue:
+   Before approving, check `gh pr diff <n> --repo fullsend-ai/agents`
+   against the discovered lines: every discovered `image:` line changes
+   to its new digest, and nothing else changes. A missing line is as
+   much a failure as an extra one. Once the checks pass, confirm the
+   head commit is still the one you reviewed, then approve the PR and
+   add it to the merge queue. If the head moved, review the new diff
+   first.
 
-   ```
+   ```sh
+   gh pr view <n> --repo fullsend-ai/agents --json headRefOid --jq .headRefOid
    gh pr review <n> --repo fullsend-ai/agents --approve
    bash skills/merge-queue/scripts/enqueue-pr.sh https://github.com/fullsend-ai/agents/pull/<n>
    ```
@@ -247,7 +262,7 @@ commit instead, first check that the images have not changed since the
 RC:
 
 ```
-git log --oneline <rc-sha>..<final-sha> -- images/sandbox images/code .github/workflows/sandbox-images.yml
+git log --oneline <rc-sha>..<final-sha> -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml
 ```
 
 If it prints anything, do not tag the final: cut `rc.N+1` at
@@ -356,11 +371,9 @@ Check every link before handing the draft over. Each must return 200.
 For a link with a `#<anchor>`, fetch the page without the anchor and
 check that the `id` exists (a count of 1 or more):
 
-```
-page=$(mktemp)
-curl -s -L -o "$page" -w '%{http_code}\n' <url-without-anchor>
-grep -c 'id="<anchor>"' "$page"
-rm -f "$page"
+```sh
+curl -s -L -o /dev/null -w '%{http_code}\n' <url-without-anchor>
+curl -s -L <url-without-anchor> | grep -c 'id="<anchor>"'
 ```
 
 Show the draft with `AskUserQuestion`; the user posts it.
