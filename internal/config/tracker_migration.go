@@ -19,13 +19,6 @@ type TrackerLayerReplacement struct {
 	Source *EntitySource
 }
 
-// HasAllowedTargets reports whether the replacement connection carries a
-// work-item creation grant, including Jira's implicit primary-project grant.
-func (r *TrackerLayerReplacement) HasAllowedTargets() bool {
-	t := r.Connection.AllowedTargets
-	return t != nil && len(t.Orgs)+len(t.Groups)+len(t.Repos)+len(t.Projects) > 0
-}
-
 // TrackerLayerReplacementFor returns the explicit connections and
 // entity_sources entries equivalent to the tracker block t declared in one
 // configuration layer. It uses the same translation as runtime loading

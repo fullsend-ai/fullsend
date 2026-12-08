@@ -1388,9 +1388,12 @@ moves the `tracker` blocks of the managed `config:` layers in `repos.yaml` to
 the same provider-named `connections` entries and `entity_sources.jira`. By
 default it only previews the changes; `--write` applies them atomically. It
 refuses, and leaves the manifest unchanged, when any affected repository would
-behave differently. For example, it refuses when a layer grants
-`allowed_targets` or enables Jira polling, because some consumers still read
-only `tracker` for those settings.
+behave differently, when a harness overlay references `config.tracker`, or
+when a `config_base` preset declares `tracker`. Creation `allowed_targets` and
+enabled Jira polling migrate without agent bindings. Deploy a Fullsend release
+that includes #10133, #10134, and #10135 and agent definitions that include
+fullsend-ai/agents#2324 before migrating; see
+[Prerequisites](../cli/repos.md#prerequisites).
 
 **Compatibility.** `entity_sources`, entity connection kinds, and
 `agents[].entities` need a Fullsend release that reads managed configuration

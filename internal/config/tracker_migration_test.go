@@ -17,7 +17,6 @@ func TestTrackerLayerReplacementFor_GitHubKeepsExactGrants(t *testing.T) {
 	assert.Empty(t, rep.Connection.Kind, "the reserved github name implies its kind")
 	require.NotNil(t, rep.Connection.AllowedTargets)
 	assert.Equal(t, ConnectionAllowedTargets{Orgs: []string{"acme"}, Repos: []string{"other/repo", "acme/tools"}}, *rep.Connection.AllowedTargets)
-	assert.True(t, rep.HasAllowedTargets())
 	assert.Nil(t, rep.Source, "a GitHub block creates no entity source")
 }
 
@@ -25,7 +24,6 @@ func TestTrackerLayerReplacementFor_PolicyOnlyBlocks(t *testing.T) {
 	gh, err := TrackerLayerReplacementFor(&TrackingConfig{GitHub: &GitHubTrackingConfig{}})
 	require.NoError(t, err)
 	assert.Equal(t, SecretConnection{}, gh.Connection)
-	assert.False(t, gh.HasAllowedTargets())
 	assert.Nil(t, gh.Source)
 
 	gl, err := TrackerLayerReplacementFor(&TrackingConfig{GitLab: &GitLabTrackingConfig{AllowedTargets: GitLabAllowedTargets{

@@ -243,19 +243,6 @@ func planTrackerLayer(layer manifestLayerRef, t *config.TrackingConfig) (Tracker
 			blockers = append(blockers, fmt.Sprintf("%s: entity_sources.%s is already set next to tracker.%s; remove one of them, then re-run the migration", layer.path, provider, provider))
 		}
 	}
-	// The checks below cover behavior that current consumers derive only
-	// from legacy tracker settings. Relax each one when its consumer reads
-	// the canonical configuration.
-	if rep.HasAllowedTargets() {
-		grant := "tracker." + provider + ".allowed_targets"
-		if provider == config.TrackingProviderJira {
-			grant += " (including the implicit grant for tracker.jira.project)"
-		}
-		blockers = append(blockers, fmt.Sprintf("%s: %s would move to connections.%s.allowed_targets, but the triage and retro agents read creation targets only from tracker settings (fullsend-ai/agents#2240), so cross-repository issue creation would stop; keep tracker.%s until those agents read connection allowed_targets", layer.path, grant, provider, provider))
-	}
-	if rep.Source != nil && rep.Source.DiscoveryEnabled() {
-		blockers = append(blockers, fmt.Sprintf("%s: tracker.jira.poll.enabled is true, but the Jira poller polls an explicit entity_sources.jira only when an enabled agent binds it in entities.source, and this migration does not create agent bindings, so Jira polling would stop; keep tracker.jira until the poller supports migrated sources", layer.path))
-	}
 	return out, blockers
 }
 
@@ -499,8 +486,8 @@ func presetParseDiagnostic(err error) string {
 // trackerReferenceBlocker reports agents of layer whose harness block
 // references config.tracker.
 func trackerReferenceBlocker(layer string, agents []string) string {
-	return fmt.Sprintf("%s: agents %s reference %s in a harness block, but harness CEL sees %s only for legacy tracker settings and does not expose connections, so those expressions would change; "+
-		"remove the references, then re-run the migration", layer, strings.Join(agents, ", "), trackerConfigReference, trackerConfigReference)
+	return fmt.Sprintf("%s: agents %s reference %s in a harness block, but %s is the raw legacy tracker block and is absent once tracker is migrated, so those expressions would change; "+
+		"remove the references, then re-run the migration (to identify a Jira event, use event.source.system == \"jira\" instead; connections and entity sources are exposed as config.connections and config.entity_sources)", layer, strings.Join(agents, ", "), trackerConfigReference, trackerConfigReference)
 }
 
 // agentsReferencingTracker returns the agents entries of r whose harness

@@ -74,7 +74,7 @@ github:
 	assert.Contains(t, out, "has no legacy tracker settings; nothing to migrate")
 }
 
-func TestReposMigrateTrackerCmd_RefusalExitsNonZero(t *testing.T) {
+func TestReposMigrateTrackerCmd_MigratesJiraPolling(t *testing.T) {
 	const manifest = `version: 1
 defaults:
   inference:
@@ -91,12 +91,52 @@ github:
     - name: acme/api
 `
 	path := writeMigrateManifest(t, manifest)
+	out, err := runReposMigrateTracker(t, "-f", path)
+	require.NoError(t, err)
+	assert.Contains(t, out, "entity_sources:\n        jira:\n")
+	assert.Contains(t, out, "Preview only")
+
+	out, err = runReposMigrateTracker(t, "-f", path, "--write")
+	require.NoError(t, err)
+	assert.Contains(t, out, "Migrated 1 config layer(s) in "+path)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "tracker:")
+	assert.Contains(t, string(data), "entity_sources:")
+	assert.NotContains(t, string(data), "entities")
+}
+
+func TestReposMigrateTrackerCmd_RefusalExitsNonZero(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+    tracker:
+      jira:
+        base_url: https://acme.atlassian.net
+        project: PROJ
+  repos:
+    - name: acme/api
+      config:
+        agents:
+          - name: triage
+            harness:
+              overlays:
+                - when: 'has(config.tracker) && has(config.tracker.jira)'
+                  env:
+                    sandbox:
+                      X: y
+`
+	path := writeMigrateManifest(t, manifest)
 	out, err := runReposMigrateTracker(t, "-f", path, "--write")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tracker migration refused")
 	assert.Contains(t, out, "entity_sources:\n        jira:\n")
 	assert.Contains(t, out, "Migration refused; "+path+" was not changed:")
-	assert.Contains(t, out, "tracker.jira.poll.enabled is true")
+	assert.Contains(t, out, `agents "triage" reference config.tracker`)
+	assert.Contains(t, out, `event.source.system == "jira"`)
 	data, readErr := os.ReadFile(path)
 	require.NoError(t, readErr)
 	assert.Equal(t, manifest, string(data))

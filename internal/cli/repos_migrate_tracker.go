@@ -31,15 +31,28 @@ The file is replaced atomically, and unrelated values, comments, and ordering
 are kept. A manifest without tracker settings is left unchanged, so running
 the command again after a migration does nothing.
 
+Before migrating, deploy compatible versions: Fullsend must include #10133
+(issue-creation permissions read from connections), #10134 (Jira polling
+without agent entity bindings), and #10135 (tracker-agnostic issue label
+commands), and the agent definitions must include fullsend-ai/agents#2324.
+An installation pinned to older agents is not upgraded by that change.
+
 The migration is all or nothing. It is refused, with a non-zero exit status
 and the manifest unchanged, when any affected repository would behave
 differently afterwards. That includes the following cases:
-  - Jira polling would stop or change.
-  - Creation allowed_targets would move to a connection that the triage and
-    retro agents do not read yet.
-  - An agent harness block references config.tracker.
-  - A config_base preset declares tracker settings.
+  - An agent harness block references config.tracker, which is absent once
+    tracker is migrated. To identify a Jira event, use
+    event.source.system == "jira". Expressions are not rewritten.
+  - A config_base preset declares tracker settings, which the command cannot
+    rewrite.
   - Layers conflict, or values have no explicit equivalent.
+  - The effective connections, entity sources, issues command defaults, or
+    Jira polling of a repository would change.
+
+Jira polling keeps its state: enabled polling stays enabled without adding
+agent bindings, and omitted or false polling is written as discovery: false.
+Creation allowed_targets, including the implicit Jira primary-project grant,
+move to the connection unchanged.
 
 Secret values are never read or written, and no agent entity bindings,
 workflow files, or poll checkpoints are changed.`,

@@ -2196,23 +2196,53 @@ settings is left unchanged, so running the command again does nothing. The
 manifest must be a local file; for a manifest served over HTTPS, run the
 command on a local copy of its source.
 
+### Prerequisites
+
+Deploy compatible Fullsend and agent versions before you migrate. The migrated
+configuration depends on consumers that read the canonical model:
+
+- Fullsend must include
+  [#10133](https://github.com/fullsend-ai/fullsend/pull/10133) (the CLI enforces
+  effective issue-creation permissions, so `allowed_targets` on a connection
+  apply),
+  [#10134](https://github.com/fullsend-ai/fullsend/pull/10134) (Jira polling
+  does not require `agents[].entities.source` bindings), and
+  [#10135](https://github.com/fullsend-ai/fullsend/pull/10135) (tracker-agnostic
+  issue label commands).
+- The agent definitions must include
+  [fullsend-ai/agents#2324](https://github.com/fullsend-ai/agents/pull/2324).
+  The triage and retro agents then create issues and change labels through the
+  Fullsend CLI instead of reading `tracker.allowed_targets` themselves. An
+  installation pinned to older agents is not upgraded because that change
+  merged, so update the pin first.
+
+The command does not check which versions a repository runs.
+
+### What is preserved
+
+- **Creation permissions.** `allowed_targets` and Jira's implicit
+  primary-project grant move to the connection without dropping or widening
+  any grant.
+- **Jira polling.** Enabled polling stays enabled and creates no agent
+  bindings. Omitted or `false` `poll.enabled` stays disabled, written as
+  `discovery: false`.
+- **Endpoints and defaults.** Endpoint resolution, credential scope, the
+  existing Jira secret names, `fullsend issues` defaults, project and query
+  semantics, and the run-label mapping are unchanged.
+
 ### Refusals
 
 The migration is all or nothing. If any check below fails, the command lists
 every problem with the change that resolves it, exits non-zero, and does not
 write the manifest:
 
-- **Allowed targets.** A layer's `tracker.<provider>.allowed_targets`, or Jira's
-  primary `project` (an implicit creation grant), would move to
-  `connections.<provider>.allowed_targets`. The triage and retro agents read
-  creation targets only from `tracker` today
-  ([fullsend-ai/agents#2240](https://github.com/fullsend-ai/agents/issues/2240)).
-- **Jira polling.** A layer sets `tracker.jira.poll.enabled: true`. The Jira
-  poller polls an explicit `entity_sources.jira` only when an enabled agent
-  binds it in `entities.source`, and the migration creates no bindings.
 - **Harness overlays.** An agent `harness:` block in an affected layer or
-  `config_base` preset references `config.tracker`. Harness CEL sees
-  `config.tracker` only for legacy settings and does not expose connections.
+  `config_base` preset references `config.tracker`. `config.tracker` is only
+  the raw legacy block and is absent once `tracker` is migrated, and the
+  command does not recreate it. Remove the references before migrating. To
+  identify a Jira event, use `event.source.system == "jira"`; to condition on
+  configuration, use `config.connections` or `config.entity_sources`. The
+  command does not rewrite expressions.
 - **`config_base` presets.** An affected repository's `config_base` preset
   declares `tracker`, or cannot be read. The repository would inherit the
   preset's `tracker` next to the migrated connections. Migrate the preset at

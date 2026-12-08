@@ -182,27 +182,147 @@ func assertRefused(t *testing.T, content string, opts TrackerMigrationOptions, w
 	return res
 }
 
-func TestMigrateManifestTracker_RefusesAllowedTargets(t *testing.T) {
+// effectiveTrackerBehaviors resolves the tracker-dependent behavior of every
+// GitHub and GitLab repository entry of the manifest at path, keyed by
+// forge and entry name.
+func effectiveTrackerBehaviors(t *testing.T, path string) map[string]*trackerBehavior {
+	t.Helper()
+	m := loadSetManifest(t, path)
+	out := map[string]*trackerBehavior{}
+	for _, forgeName := range []string{ForgeGitHub, ForgeGitLab} {
+		p := m.PlatformFor(forgeName)
+		if p == nil {
+			continue
+		}
+		for _, e := range p.Repos {
+			owner, repo, _ := strings.Cut(e.Name, "/")
+			b, err := trackerBehaviorOf(m.ResolveConfigForEntry(owner, repo, forgeName, e), nil)
+			require.NoError(t, err, "%s %s", forgeName, e.Name)
+			out[forgeName+" "+e.Name] = b
+		}
+	}
+	return out
+}
+
+// assertMigrationPreservesBehavior migrates manifest and checks that: a
+// preview reports the layers without writing; the written manifest keeps
+// every repository's effective tracker behavior; and a second run changes
+// nothing. It returns the effective behavior of each repository before the
+// migration and the migrated manifest path.
+func assertMigrationPreservesBehavior(t *testing.T, manifest string) (map[string]*trackerBehavior, string) {
+	t.Helper()
+	path := writeSetManifest(t, manifest)
+	noPreset := func(context.Context, string, string) ([]byte, error) {
+		t.Fatal("no preset is expected to be loaded")
+		return nil, nil
+	}
+	before := effectiveTrackerBehaviors(t, path)
+
+	preview, err := MigrateManifestTracker(context.Background(), path, TrackerMigrationOptions{LoadPreset: noPreset})
+	require.NoError(t, err)
+	require.Empty(t, preview.Blockers)
+	require.NotEmpty(t, preview.Layers)
+	assert.False(t, preview.Written)
+	assert.Equal(t, manifest, readFile(t, path), "a preview does not write")
+
+	res, err := MigrateManifestTracker(context.Background(), path, TrackerMigrationOptions{Write: true, LoadPreset: noPreset})
+	require.NoError(t, err)
+	require.Empty(t, res.Blockers)
+	require.True(t, res.Written)
+	migrated := readFile(t, path)
+	assert.NotContains(t, migrated, "tracker")
+
+	after := effectiveTrackerBehaviors(t, path)
+	require.Len(t, after, len(before))
+	for name, want := range before {
+		assert.Empty(t, want.diff(after[name]), name)
+	}
+
+	again, err := MigrateManifestTracker(context.Background(), path, TrackerMigrationOptions{Write: true, LoadPreset: noPreset})
+	require.NoError(t, err)
+	assert.Empty(t, again.Layers)
+	assert.Empty(t, again.Blockers)
+	assert.False(t, again.Written)
+	assert.Equal(t, migrated, readFile(t, path), "a rerun leaves the migrated manifest byte-identical")
+	return before, path
+}
+
+func TestMigrateManifestTracker_MigratesGitHubCreationGrants(t *testing.T) {
+	// Defaults, a forge-level override, repository overrides, and a glob.
 	const manifest = `version: 1
 defaults:
   inference:
     auth: vertex-wif
+  config:
+    runtime: claude
+    tracker:
+      github:
+        allowed_targets:
+          orgs: [acme]
 github:
   repos:
+    - name: acme/inherits
     - name: acme/api
       config:
-        runtime: claude
         tracker:
           github:
             allowed_targets:
               orgs: [acme-labs]
               repos: [other/repo, acme/tools]
+    - name: "acme-labs/*"
+      config:
+        tracker:
+          github:
+            allowed_targets:
+              repos: [acme-labs/shared]
+    - name: acme/no-grants
+      config:
+        tracker:
+          github: {}
 `
-	res := assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config: tracker.github.allowed_targets`, "fullsend-ai/agents#2240")
-	// The planned connection carries exactly the same grants.
-	require.Len(t, res.Layers, 1)
-	require.NotNil(t, res.Layers[0].Replacement)
-	assert.Equal(t, &config.ConnectionAllowedTargets{Orgs: []string{"acme-labs"}, Repos: []string{"other/repo", "acme/tools"}}, res.Layers[0].Replacement.Connection.AllowedTargets)
+	before, path := assertMigrationPreservesBehavior(t, manifest)
+	grants := func(name string) config.ConnectionAllowedTargets {
+		return before["github "+name].connections["github"].AllowedTargets
+	}
+	assert.Equal(t, config.ConnectionAllowedTargets{Orgs: []string{"acme"}}, grants("acme/inherits"))
+	assert.Equal(t, config.ConnectionAllowedTargets{Orgs: []string{"acme-labs"}, Repos: []string{"other/repo", "acme/tools"}}, grants("acme/api"))
+	assert.Equal(t, config.ConnectionAllowedTargets{Repos: []string{"acme-labs/shared"}}, grants("acme-labs/*"))
+	assert.Equal(t, config.ConnectionAllowedTargets{}, grants("acme/no-grants"), "an empty override drops the inherited grants")
+
+	m := loadSetManifest(t, path)
+	assert.Contains(t, m.Defaults.Config.Writer().ConfigConnections(), "github")
+	assert.Contains(t, m.GitHub.Repos[1].Config.Writer().ConfigConnections(), "github")
+	assert.Equal(t, "claude", m.Defaults.Config.Writer().ConfigRuntime())
+}
+
+func TestMigrateManifestTracker_MigratesGitLabCreationGrants(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+gitlab:
+  url: https://gitlab.example.com
+  config:
+    tracker:
+      gitlab:
+        allowed_targets:
+          groups: [platform/tools]
+          repos: [platform/shared]
+  repos:
+    - name: platform/inherits
+    - name: platform/api
+      config:
+        tracker:
+          gitlab:
+            allowed_targets:
+              groups: [platform/other]
+    - name: "platform/*"
+`
+	before, _ := assertMigrationPreservesBehavior(t, manifest)
+	assert.Equal(t, config.ConnectionAllowedTargets{Groups: []string{"platform/tools"}, Repos: []string{"platform/shared"}},
+		before["gitlab platform/inherits"].connections["gitlab"].AllowedTargets)
+	assert.Equal(t, config.ConnectionAllowedTargets{Groups: []string{"platform/other"}},
+		before["gitlab platform/api"].connections["gitlab"].AllowedTargets)
 }
 
 const trackerMigrationJiraManifest = `version: 1
@@ -223,20 +343,94 @@ github:
     - name: acme/api
 `
 
-func TestMigrateManifestTracker_RefusesJiraPolling(t *testing.T) {
-	res := assertRefused(t, trackerMigrationJiraManifest, TrackerMigrationOptions{},
-		"github.config: tracker.jira.poll.enabled is true",
-		"implicit grant for tracker.jira.project")
-	require.Len(t, res.Layers, 1)
-	rep := res.Layers[0].Replacement
-	require.NotNil(t, rep)
-	assert.Equal(t, "jira", rep.Connection.Kind)
-	assert.Equal(t, "https://acme.atlassian.net", rep.Connection.BaseURL)
-	assert.Equal(t, "fullsend", rep.Connection.JiraAgentStartLabel)
-	require.NotNil(t, rep.Source)
-	assert.Equal(t, []string{"PROJ"}, rep.Source.Projects)
-	assert.Equal(t, "labels = fullsend", *rep.Source.Query)
-	assert.True(t, rep.Source.DiscoveryEnabled())
+func TestMigrateManifestTracker_MigratesJiraPollingWithoutBindings(t *testing.T) {
+	before, path := assertMigrationPreservesBehavior(t, trackerMigrationJiraManifest)
+	b := before["github acme/api"]
+	assert.True(t, b.jiraPollingEnabled)
+	assert.Equal(t, []string{"PROJ"}, b.connections["jira"].AllowedTargets.Projects, "the primary project stays an implicit grant")
+	assert.Equal(t, "fullsend", b.connections["jira"].JiraAgentStartLabel)
+	assert.Equal(t, "PROJ", b.commandProject)
+
+	m := loadSetManifest(t, path)
+	w := m.GitHub.Config.Writer()
+	assert.Nil(t, w.IssueTracking())
+	conn := w.ConfigConnections()["jira"]
+	assert.Equal(t, "https://acme.atlassian.net", conn.BaseURL)
+	assert.Equal(t, "fullsend", conn.JiraAgentStartLabel)
+	src := w.ConfigEntitySources()["jira"]
+	assert.Equal(t, []string{"PROJ"}, src.Projects)
+	require.NotNil(t, src.Query)
+	assert.Equal(t, "labels = fullsend", *src.Query)
+	assert.True(t, src.DiscoveryEnabled())
+	assert.Empty(t, w.AgentEntries(), "no agent entity bindings are created")
+	assert.NotContains(t, readFile(t, path), "entities")
+}
+
+func TestMigrateManifestTracker_KeepsJiraPollingDisabled(t *testing.T) {
+	for name, poll := range map[string]string{
+		"omitted":  "",
+		"empty":    "        poll: {}\n",
+		"disabled": "        poll:\n          enabled: false\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+    tracker:
+      jira:
+        base_url: https://acme.atlassian.net
+        project: PROJ
+` + poll + `  repos:
+    - name: acme/api
+`
+			before, path := assertMigrationPreservesBehavior(t, manifest)
+			assert.False(t, before["github acme/api"].jiraPollingEnabled)
+
+			src := loadSetManifest(t, path).GitHub.Config.Writer().ConfigEntitySources()["jira"]
+			require.NotNil(t, src.Discovery, "disabled polling is written as explicit discovery: false")
+			assert.False(t, *src.Discovery)
+			assert.False(t, src.DiscoveryEnabled())
+		})
+	}
+}
+
+func TestMigrateManifestTracker_MigratesJiraProjectPermissions(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    tracker:
+      jira:
+        base_url: https://acme.atlassian.net
+        project: PROJ
+github:
+  repos:
+    - name: acme/primary-only
+    - name: acme/explicit
+      config:
+        tracker:
+          jira:
+            base_url: https://acme.atlassian.net
+            project: PROJ
+            allowed_targets:
+              projects: [OTHER, PROJ]
+    - name: acme/other-primary
+      config:
+        tracker:
+          jira:
+            base_url: https://acme.atlassian.net
+            project: SECOND
+            allowed_targets:
+              projects: [OTHER]
+`
+	before, _ := assertMigrationPreservesBehavior(t, manifest)
+	assert.Equal(t, []string{"PROJ"}, before["github acme/primary-only"].connections["jira"].AllowedTargets.Projects)
+	assert.ElementsMatch(t, []string{"OTHER", "PROJ"}, before["github acme/explicit"].connections["jira"].AllowedTargets.Projects)
+	assert.ElementsMatch(t, []string{"OTHER", "SECOND"}, before["github acme/other-primary"].connections["jira"].AllowedTargets.Projects)
 }
 
 func TestMigrateManifestTracker_RefusesTrackerReferences(t *testing.T) {
@@ -260,7 +454,9 @@ github:
                     sandbox:
                       X: y
 `
-	assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config: agents "triage" reference config.tracker`)
+	res := assertRefused(t, manifest, TrackerMigrationOptions{}, `github.repos["acme/api"].config: agents "triage" reference config.tracker`,
+		`event.source.system == "jira"`)
+	assert.NotContains(t, blockersText(res), "does not expose connections", "harness CEL now exposes the canonical configuration")
 }
 
 func TestMigrateManifestTracker_RefusesOtherTrackerExpressions(t *testing.T) {
