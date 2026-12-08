@@ -272,23 +272,78 @@ var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
 // "part one" must not make a span of real body chunks read as prose.
 var splitPEMProseRe = regexp.MustCompile(`[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}`)
 
-// splitPEMBodyRunRe matches a run long enough to be a line of private-key body.
-// An inter-marker span that carries prose and one of these is not a mere mention,
-// so it still fails the document closed. The bound is 40 rather than a short
-// chunk length because review output routinely carries a file path or a Go
-// identifier between findings, and those must not read as key material (review
-// finding on #10082): a PEM body line is 64 base64 characters, while a path
-// segment or an identifier is shorter or broken by '/', '.' or '_'.
-var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+/=]{40,}`)
+// splitPEMBodyRunRe matches a maximal run of characters a private-key body is
+// made of. '/' is deliberately not in the class, whatever the base64 alphabet
+// says: a PEM body line is a contiguous run with no interior '/', while a file
+// path is segments joined by '/', so excluding it shatters a path into its
+// segments however long the path is, while a real body line stays one long run
+// (review finding on #10082 — the class used to include '/', so a long path
+// between two prose marker mentions read as a body line). '.' and '_' are not
+// base64 either, so a dotted path or an underscored identifier breaks the same
+// way. The 8-run minimum is where a run stops being word-sized; the shape test
+// in pemBodyRunIsKeyMaterial then decides whether it is key material, because
+// length alone cannot tell a commit SHA, a hex ID or a long identifier from key
+// material.
+var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+=]{8,}`)
+
+// pemBodyRunIsKeyMaterial reports whether a base64 run reads as private-key body
+// rather than as the paths, identifiers and hex tokens review output carries
+// between findings. A run that matched splitPEMBodyRunRe is already at least
+// eight base64 characters with no '/', '.', '_' or space; that is not enough on
+// its own, so one of two shapes must also hold (review findings on #10082):
+//
+//   - majority uppercase. Every DER-encoded key body begins with the base64 of
+//     0x30 0x82, which spells "MII…", so real key material carries a run of
+//     capitals that an English word, a lowercase path segment or a camelCase
+//     identifier (mostly lowercase letters) does not;
+//   - or at least sixteen characters holding both a letter and a digit, '+'
+//     or '=': the shape of a whole base64 or hex chunk. Below that bound a run
+//     is no more telling than an eight-character abbreviated commit SHA, and an
+//     all-digit run is a timestamp or an ID rather than body material.
+//
+// A run that holds neither shape is treated as prose even when the span around
+// it matches the word rule, because the alternative drops a legitimate review
+// that quotes an identifier between two marker mentions. The cost runs the other
+// way too: key material diced into runs shorter than eight characters, or into
+// lowercase digit-free runs of eight to fifteen, can still be read as prose.
+// That residue is why #10084 masks a split body member by member from a decoded
+// view instead of trusting this classification to catch every dicing.
+func pemBodyRunIsKeyMaterial(run string) bool {
+	var upper, letters, digits int
+	for i := 0; i < len(run); i++ {
+		switch c := run[i]; {
+		case 'A' <= c && c <= 'Z':
+			upper++
+			letters++
+		case 'a' <= c && c <= 'z':
+			letters++
+		default: // '0'-'9', '+' and '='
+			digits++
+		}
+	}
+	if 2*upper > len(run) {
+		return true
+	}
+	return len(run) >= 16 && letters > 0 && digits > 0
+}
 
 // pemBlockIsProse reports whether a matched private-key block is prose that only
 // names the markers. A PEM body holds base64 runs with no interior whitespace,
 // and a body split across JSON leaves is separated by newlines, so three words
-// between the markers mean a mention rather than a key — unless it also carries a
-// base64 run long enough to be a body line (review findings on #10082).
+// between the markers mean a mention rather than a key — unless the span also
+// carries a run whose shape reads as key material, which pemBodyRunIsKeyMaterial
+// decides (review findings on #10082).
 func pemBlockIsProse(block string) bool {
 	body, ok := splitPEMBody(block)
-	return ok && splitPEMProseRe.MatchString(body) && !splitPEMBodyRunRe.MatchString(body)
+	if !ok || !splitPEMProseRe.MatchString(body) {
+		return false
+	}
+	for _, run := range splitPEMBodyRunRe.FindAllString(body, -1) {
+		if pemBodyRunIsKeyMaterial(run) {
+			return false
+		}
+	}
+	return true
 }
 
 // splitPEMBody returns the text between a matched block's BEGIN and END markers:

@@ -1673,6 +1673,36 @@ func TestSanitizeJSONDocument_ShortBodyChunksUnderMultiwordKeysFailsClosed(t *te
 	}
 }
 
+// TestSanitizeJSONDocument_ShortBodyChunksBesideThreeWordProseFailsClosed pins
+// that the prose exemption does not apply just because a three-word sentence sits
+// between the markers. Three words is the word rule's threshold, so the span does
+// read as prose, but the exemption also requires that no run in the span is
+// key-shaped: "MIIEowIB" is majority uppercase like the "MII…" prefix every DER
+// key body starts with, and a sixteen-character hex chunk carries both letters
+// and digits, so chunks beside real prose still fail the document closed and no
+// chunk survives (review finding on #10082).
+func TestSanitizeJSONDocument_ShortBodyChunksBesideThreeWordProseFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	for name, doc := range map[string]string{
+		"three-word key":  `{"a":"` + pemBegin + `","part one and two":"MIIEowIB","also chunk two":"AAKCAQEA","z":"` + pemEnd + `"}`,
+		"three-word leaf": `{"lines":["` + pemBegin + `","some prose here","MIIEowIB","AAKCAQEA","` + pemEnd + `"]}`,
+		"hex chunk":       `{"lines":["` + pemBegin + `","some prose here","abcdef0123456789","` + pemEnd + `"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			reason, removed := OutputRemoval(out)
+			require.True(t, removed, "a split key must fail the document closed: %s", out)
+			assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+			for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "abcdef0123456789"} {
+				assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
+			}
+		})
+	}
+}
+
 // TestSanitizeJSONDocument_PathOrIdentifierBetweenProseMarkersStaysIntact pins
 // that a file path or a long Go identifier between two prose mentions of the
 // markers is not mistaken for key material. Review output routinely carries
@@ -1691,6 +1721,34 @@ func TestSanitizeJSONDocument_PathOrIdentifierBetweenProseMarkersStaysIntact(t *
 			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
 			require.NoError(t, err)
 			assert.Empty(t, findings, "a path or identifier is not key material")
+			assert.Equal(t, string(doc), string(out), "a clean document must come back byte for byte")
+			_, removed := OutputRemoval(out)
+			assert.False(t, removed, "a prose mention must not be removed: %s", out)
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_LongPathBetweenProseMarkersStaysIntact pins that a
+// path with no '.' or '_' is still not key material however long it is. The
+// body-run class excludes '/', so a path is broken into its segments and only
+// the segments are shape-tested; when the previous class still carried '/', a
+// slash-joined path longer than the body-run bound read as one giant body line
+// and failed the whole document closed (review finding on #10082).
+func TestSanitizeJSONDocument_LongPathBetweenProseMarkersStaysIntact(t *testing.T) {
+	p := OutputPipeline()
+	// 47 characters of path with no '.', '_' or uppercase segment: long enough
+	// to clear any whole-path body-run bound, while every segment stays short,
+	// lowercase and digit-free.
+	const longPath = "/home/agent/workspaces/sources/vendor/gopath/src"
+	require.Greater(t, len(longPath), 40)
+	for name, doc := range map[string]string{
+		"dotless long path": `{"findings":[{"d":"` + pemBegin + ` is checked here"},` +
+			`{"file":"` + longPath + `","d":"` + pemEnd + ` too"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			assert.Empty(t, findings, "a path is not key material however long")
 			assert.Equal(t, string(doc), string(out), "a clean document must come back byte for byte")
 			_, removed := OutputRemoval(out)
 			assert.False(t, removed, "a prose mention must not be removed: %s", out)
