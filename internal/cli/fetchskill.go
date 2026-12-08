@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -82,6 +83,7 @@ func runFetchSkill(ctx context.Context, skillURL string, stdout, stderr io.Write
 		}
 		return fmt.Errorf("%s", msg)
 	}
+	fetchResp.LocalPath = strings.TrimSpace(fetchResp.LocalPath)
 	if fetchResp.LocalPath == "" {
 		return fmt.Errorf("fetch service returned an empty local_path")
 	}

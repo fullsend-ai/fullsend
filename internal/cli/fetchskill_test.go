@@ -156,6 +156,50 @@ func TestRunFetchSkill_ErrorWithEmptyMessage(t *testing.T) {
 	}
 }
 
+func TestRunFetchSkill_EmptyLocalPath(t *testing.T) {
+	cases := []struct {
+		name       string
+		localPath  string
+		wantErr    bool
+		wantStdout string
+	}{
+		{name: "empty", localPath: "", wantErr: true},
+		{name: "whitespace", localPath: " ", wantErr: true},
+		{name: "newline", localPath: "\n", wantErr: true},
+		{name: "padded path", localPath: "  /skill/path  ", wantErr: false, wantStdout: "/skill/path\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(fetchsvc.FetchResponse{LocalPath: tc.localPath})
+			}))
+			defer srv.Close()
+
+			t.Setenv("FULLSEND_FETCH_URL", srv.URL)
+			t.Setenv("FULLSEND_FETCH_TOKEN", "test-token")
+
+			var stdout, stderr bytes.Buffer
+			err := runFetchSkill(context.Background(), "https://github.com/org/repo/tree/abc/skills/foo#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &stdout, &stderr)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "local_path") {
+					t.Fatalf("error = %v, want an error mentioning local_path", err)
+				}
+				if stdout.Len() != 0 {
+					t.Fatalf("stdout = %q, want empty output", stdout.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if stdout.String() != tc.wantStdout {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), tc.wantStdout)
+			}
+		})
+	}
+}
+
 func TestRunFetchSkill_MissingFetchURL(t *testing.T) {
 	t.Setenv("FULLSEND_FETCH_URL", "")
 	t.Setenv("FULLSEND_FETCH_TOKEN", "test-token")
@@ -303,30 +347,6 @@ func TestNewFetchSkillCmd_ExecutesThroughRunE(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "/skill/path") {
 		t.Fatalf("stdout should contain skill path, got %q", stdout.String())
-	}
-}
-
-func TestNewFetchSkillCmd_SuccessWithoutLocalPath(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(fetchsvc.FetchResponse{})
-	}))
-	defer srv.Close()
-
-	t.Setenv("FULLSEND_FETCH_URL", srv.URL)
-	t.Setenv("FULLSEND_FETCH_TOKEN", "test-token")
-
-	var stdout bytes.Buffer
-	cmd := newFetchSkillCmd()
-	cmd.SetOut(&stdout)
-	cmd.SetArgs([]string{"https://github.com/org/repo/tree/abc/skills/foo#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
-
-	err := cmd.Execute()
-	if err == nil || !strings.Contains(err.Error(), "local_path") {
-		t.Errorf("error = %v, want an error mentioning local_path", err)
-	}
-	if stdout.Len() != 0 {
-		t.Errorf("stdout = %q, want empty output", stdout.String())
 	}
 }
 
