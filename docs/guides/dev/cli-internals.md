@@ -250,6 +250,7 @@ fullsend
 │   ├── --result <path>                      #   Path to review result file, or '-' for stdin
 │   ├── --token <string>                     #   Forge token (default: $GH_TOKEN / $GITHUB_TOKEN / gh auth token, or $GITLAB_TOKEN)
 │   ├── --head-sha <sha>                     #   Expected PR HEAD SHA (skips review if HEAD moved)
+│   ├── --resolve-fixed-threads              #   Resolve review threads when findings are fixed (default: false)
 │   └── --dry-run                            #   Print what would be posted without API calls
 ├── review-dedup                             # Skip unchanged synchronize reviews or supersede prior skip notes
 │   ├── --repo <owner/repo>                  #   Repository in owner/repo format (required)

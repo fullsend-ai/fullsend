@@ -228,6 +228,8 @@ the review agent explicitly reports findings as resolved by change via
 `dispositions` with non-empty rationale and evidence. Default is `false` (threads remain open).
 Can be overridden on the command line via `--resolve-fixed-threads`. Uses pointer
 semantics in the layered config system — `nil` (omitted) falls through to parent.
+Appears under `resolve_fixed_threads` in `fullsend config effective` (`EffectiveYAML`)
+output to reflect the resolved setting.
 
 ### `runtime`
 
