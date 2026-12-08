@@ -1824,6 +1824,54 @@ func TestSanitizeJSONDocument_DicedChunkJoinBoundary(t *testing.T) {
 	}
 }
 
+// TestSanitizeJSONDocument_InterleavedProseDicingFailsClosed pins that padding
+// every chunk group with a three-word note does not keep each prose-reset join
+// under the bound and thereby buy the prose exemption. The short materials are
+// also pooled across the whole span, and the pool is tested with the
+// conservative shape alone — majority non-lowercase and not hex — so an
+// unmodified body carries its majority however it is diced, while a pooled list
+// of ordinary lowercase keys does not (review finding on #10082).
+func TestSanitizeJSONDocument_InterleavedProseDicingFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"lines":["` + pemBegin + `",` +
+		`"some prose here","MIIE",` +
+		`"more prose words","owIB",` +
+		`"extra prose here","AAKC",` +
+		`"final prose line","AQEA",` +
+		`"` + pemEnd + `"]}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a body diced around prose members must fail the document closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	for _, chunk := range []string{"MIIE", "owIB", "AAKC", "AQEA"} {
+		assert.NotContains(t, string(out), chunk, "a diced body chunk must not survive")
+	}
+}
+
+// TestSanitizeJSONDocument_PooledLowercaseKeysBetweenProseMarkersStayIntact is
+// the other face of the pooled test: review output whose findings carry short
+// lowercase field names and values between two prose mentions of the markers
+// pools well past sixteen characters, yet the pool is majority lowercase and
+// stays exempt, so the document comes back byte for byte (review finding on
+// #10082).
+func TestSanitizeJSONDocument_PooledLowercaseKeysBetweenProseMarkersStayIntact(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"findings":[{"d":"the ` + pemBegin + ` is checked here"},` +
+		`{"d":"x","file":"a","line":"b","note":"c"},` +
+		`{"d":"y","path":"e","type":"f","name":"g"},` +
+		`{"d":"the ` + pemEnd + ` is checked there"}]}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "pooled lowercase keys are not key material")
+	assert.Equal(t, string(doc), string(out), "a clean document must come back byte for byte")
+	_, removed := OutputRemoval(out)
+	assert.False(t, removed, "a review with ordinary keys must not fail the document closed: %s", out)
+}
+
 // TestSanitizeJSONDocument_CommitSHABetweenProseMarkersStaysIntact pins that a
 // commit SHA quoted between two prose mentions of the markers does not fail the
 // document closed. A full SHA is hexadecimal, and hexadecimal is not base64 key

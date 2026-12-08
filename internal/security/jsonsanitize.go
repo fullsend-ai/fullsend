@@ -421,21 +421,42 @@ func pemBodyMaterial(line string) string {
 //     through the join — four four-character chunks spell "MIIEowIBAAKCAQEA" —
 //     while a list of object keys does not, because lowercase words fail the
 //     shape test however many of them join. A prose line ends the join, so
-//     chunks on either side of a sentence are not pooled.
+//     chunks on either side of a sentence are not pooled;
+//   - because a prose member can be interleaved between chunk groups — an
+//     output that dices a body and pads every group with a three-word note
+//     keeps each join under the bound — the short materials are also pooled
+//     across the whole span, and the pool is tested with the conservative
+//     shape alone: majority non-lowercase and not hex, with no
+//     letters-and-digits branch, so a short digit-bearing field name cannot
+//     tip a pooled word list over the line. An unmodified key body cannot be
+//     partitioned entirely into pieces that read majority lowercase — base64
+//     draws 26 of its 64 characters from lowercase, so a real body holds well
+//     over half non-lowercase characters and some piece or some pool of them
+//     carries that majority — so dicing and interleaving do not evade the
+//     check. The price is that a span holding sixteen or more characters of
+//     short non-lowercase leaves, a run of ALL-CAPS field names for example,
+//     fails closed, which errs the way the rest of the sanitizer does.
 //
-// The residue is the same as the single-run test's, on its other face: material
-// diced into short lowercase digit-free chunks, or split by prose lines into
-// joins that never reach sixteen characters, still reads as prose. #10084 masks
-// a split body member by member from a decoded view instead of trusting this
-// classification to catch every dicing.
+// The residue is narrower than the single-run test's but real: material
+// re-encoded so it stops reading as base64 — a body hex-encoded between the
+// markers is skipped as a hash — and dicings whose pooled material never
+// reaches sixteen characters. #10084 masks a split body member by member from
+// a decoded view instead of trusting this classification to catch every
+// dicing.
 func pemBodyHasKeyMaterial(body string) bool {
 	var (
-		joined      strings.Builder
-		nonLower    int
-		letters     int
-		digits      int
-		joinedChars int
+		joined       strings.Builder
+		nonLower     int
+		letters      int
+		digits       int
+		joinedChars  int
+		pooled       strings.Builder
+		poolNonLower int
+		poolChars    int
 	)
+	// shape judges one run of consecutive short chunks: both shapes are
+	// available to it, because everything in it sits on adjacent lines the way
+	// a dicing lays out its chunks.
 	shape := func() bool {
 		s := joined.String()
 		if joinedChars < 16 || isHexToken(s) {
@@ -445,6 +466,14 @@ func pemBodyHasKeyMaterial(body string) bool {
 			return true
 		}
 		return letters > 0 && digits > 0
+	}
+	// pooledShape judges the whole span's short material at once. Only the
+	// conservative shape is available to it: pooling crosses prose lines, so a
+	// letters-and-digits branch would let one short digit-bearing field name
+	// turn a pooled list of ordinary keys into key material.
+	pooledShape := func() bool {
+		s := pooled.String()
+		return poolChars >= 16 && !isHexToken(s) && 2*poolNonLower > poolChars
 	}
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -485,21 +514,28 @@ func pemBodyHasKeyMaterial(body string) bool {
 		default:
 			joined.WriteString(material)
 			joinedChars += len(material)
+			pooled.WriteString(material)
+			poolChars += len(material)
 			for i := 0; i < len(material); i++ {
 				switch c := material[i]; {
 				case 'A' <= c && c <= 'Z':
 					nonLower++
 					letters++
+					poolNonLower++
 				case 'a' <= c && c <= 'z':
 					letters++
 				default:
 					nonLower++
 					digits++
+					poolNonLower++
 				}
 			}
 		}
 	}
-	return shape()
+	if shape() {
+		return true
+	}
+	return pooledShape()
 }
 
 // pemBlockIsProse reports whether a matched private-key block is prose that only
