@@ -224,8 +224,8 @@ func TestRun_InvalidScopeMakesNoJiraRequest(t *testing.T) {
 }
 
 // TestRun_TwoProjectsShareOneSearch: the set is searched once, scoped to
-// both projects and to the backfill window, with no row limit, and N
-// selects across it.
+// both projects and to the backfill window, with no row limit, and every
+// active issue of the set is processed in the search's order.
 func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newProjectRolesClient()
@@ -241,7 +241,6 @@ func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
 		JQL:          `labels = x OR project = OTHER ORDER BY created ASC`,
-		N:            2,
 	})
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -255,16 +254,16 @@ func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 	if want := `(project in ("ALPHA", "BETA") AND (labels = x OR project = OTHER)) AND updated >= "-24h" ORDER BY created ASC`; mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
-	// N = 2 of the candidates are processed: each processed issue gets its
-	// write-check property.
+	// Every issue of the set is processed: each gets its write-check
+	// property.
 	processed := 0
 	for _, key := range []string{"ALPHA-1", "BETA-1", "ALPHA-2", "BETA-2", "ALPHA-3"} {
 		if _, ok := mc.properties[key]; ok {
 			processed++
 		}
 	}
-	if processed > 2 {
-		t.Errorf("%d issues were processed, want at most N = 2 across the set", processed)
+	if processed != 5 {
+		t.Errorf("%d issues were processed, want all 5 across the set", processed)
 	}
 }
 
@@ -289,7 +288,6 @@ func TestRun_MixedProjectRoleResolution(t *testing.T) {
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
-		N:            50,
 	})
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -332,7 +330,6 @@ func TestRun_ProjectRosterFailureFailsClosedThenRetries(t *testing.T) {
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
-		N:            50,
 	}
 	p := newTestPoller(mc, newGateMatcher(harnessdispatch.AuthOptions{}), opts)
 	err := p.Run(context.Background())
@@ -395,7 +392,6 @@ func TestRun_DuplicateCanonicalIssueProcessedOnce(t *testing.T) {
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
-		N:            50,
 	})
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
