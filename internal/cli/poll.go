@@ -405,11 +405,11 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		}
 	}
 	// The per-cycle limit and the backfill window are read from
-	// tracker.jira.poll. They are validated with the rest of the block, and
-	// JiraDiscoveryScope above returns that error. A config with no tracker
-	// block gets the defaults.
+	// tracker.jira.poll only when tracker selects Jira alone. Only that block
+	// is translated and validated, and JiraDiscoveryScope above returns its
+	// error. Any other config gets the defaults.
 	var tracker *config.JiraTrackingConfig
-	if tracking := cfg.IssueTracking(); tracking != nil {
+	if tracking := cfg.IssueTracking(); tracking.Provider() == config.TrackingProviderJira {
 		tracker = tracking.Jira
 	}
 	return jiraPollSettings{

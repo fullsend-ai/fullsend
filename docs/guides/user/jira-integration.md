@@ -1767,6 +1767,7 @@ needs no change before the upgrade: both already run one cycle at a time.
   Fullsend v0.58.0 and older can't load a configuration that sets either,
   so polling and every other command that reads the configuration stop. For
   the same reason, remove them before you go back to an older version.
+  A configuration that declares `connections.jira` directly can't set them.
 
 **After you upgrade:**
 
@@ -1775,8 +1776,10 @@ needs no change before the upgrade: both already run one cycle at a time.
   more. The first cycles also serve the requests from the last 24 hours
   that were still waiting to be picked. To start fewer runs per cycle, set
   `tracker.jira.poll.max_dispatches_per_cycle` to a lower number, from 1 to
-  250. Requests then wait longer, and one that waits more than 24 hours is
-  lost.
+  250. Requests then wait longer, and one that waits longer than the
+  backfill window, 24 hours by default, is lost. A configuration that
+  declares `connections.jira` directly keeps the limit at 100, because
+  adding a `tracker.jira` block to it fails validation.
 - **A lost batch.** On GitHub the poller moves each issue's `lastCheck`
   before the dispatch jobs start. A batch that does not reach them fails the
   run. "Re-run failed jobs" can still deliver it for a day, while the poll
@@ -1792,7 +1795,9 @@ needs no change before the upgrade: both already run one cycle at a time.
 - **A longer window.** The 24 hours are now a default. Set
   `tracker.jira.poll.backfill_window_hours` to let requests wait longer, or
   to survive a longer stop of the poller; [Poll coordination](#poll-coordination)
-  says what a longer window costs.
+  says what a longer window costs. A configuration that declares
+  `connections.jira` directly keeps the 24-hour window, because adding a
+  `tracker.jira` block to it fails validation.
 - **`ORDER BY updated DESC`.** If `poll.query` ends in that clause, or in
   `ORDER BY updated` with no direction, which Jira sorts the same way, remove
   it. The query still runs, and the poller logs a WARNING every cycle: under
@@ -1812,7 +1817,7 @@ needs no change before the upgrade: both already run one cycle at a time.
   `writeCheck`, beside `lastCheck` on each issue it reads.
 - **After a long stop.** Requests more than 24 hours old were already lost
   when polling stopped for that long. They now leave no WARNING in the run
-  log unless the issue changed again within the last 24 hours.
+  log unless the issue changed again within the backfill window.
 
 [Poll coordination](#poll-coordination) describes each of these in full.
 
@@ -1876,7 +1881,9 @@ would take the `matrix` output past 768 KB. An issue that waits keeps its
 backfill window first. The run log says how many issues wait:
 `the cycle holds <N> dispatch records, at its limit of <M>; <K> active issue(s) wait for the next cycle`.
 The limit sets how fast a backlog drains: raise it if requests wait too long,
-and lower it to start fewer agent runs per cycle.
+and lower it to start fewer agent runs per cycle. A configuration that
+declares `connections.jira` directly keeps the limit at 100, because adding a
+`tracker.jira` block to it fails validation.
 
 **Backfill window.** The window is 24 hours long unless
 `tracker.jira.poll.backfill_window_hours` sets another length (whole hours,
@@ -1891,7 +1898,9 @@ cannot write to, or cannot read in time, is retried every cycle for as long as
 the window. And every cycle lists every issue that changed within the window
 (see **Every cycle lists the whole backfill window** below), so a window that
 holds more issues than a cycle can list makes the poller fall behind while its
-runs still succeed.
+runs still succeed. A configuration that declares `connections.jira` directly
+keeps the 24-hour window, because adding a `tracker.jira` block to it fails
+validation.
 
 > **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old comments. Per-issue dispatch is capped, and so is the number of dispatch records in one cycle, to bound the blast radius. A rewind does not move an issue in the line, so an editor who keeps rewinding issues near the front can hold back the requests behind them. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that the authorization gate keys on the *comment's* Jira role, so who can edit issues (and comments) matters as much as who holds `write`.
 
@@ -1922,8 +1931,9 @@ Three edge cases of checkpoint tracking are worth knowing:
   with no error anywhere. After a long gap many issues may have new activity
   at once; the poller serves them oldest change first, up to the per-cycle
   limit, so the newest requests wait for later cycles. If
-  your deployment cannot tolerate the 24-hour default, set a longer window
-  with `tracker.jira.poll.backfill_window_hours`. The
+  your deployment cannot tolerate the 24-hour default and its configuration
+  has a `tracker.jira` block, set a longer window with
+  `tracker.jira.poll.backfill_window_hours`. The
   scheduler is also pluggable: an external cron or Kubernetes CronJob that runs
   independently of GitHub Actions avoids the auto-disable risk.
 - **Comment edits count as new activity, and are attributed to the editor.** The poller filters comments on the later of their created and updated timestamps, so editing a comment (for example, adding a slash command to an old comment) is detected on the next cycle. Jira bumps a comment's updated timestamp on modifications other than body edits too (such as visibility changes), and any such bump counts as activity. The flip side: modifying a comment whose slash command was already dispatched makes it look new again and can re-dispatch it. An edit-detected comment is attributed to the account that last modified it (Jira's `updateAuthor`), not the original author — so a user who edits someone else's comment to inject a command is authorized on *their own* role, not the original author's.
@@ -2024,7 +2034,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | Duplicate dispatches that keep happening | Two poll cycles for the same repository ran at the same time: a second workflow or job polls the repository, or a scheduler other than the managed one lets cycles overlap | The poller keeps no per-issue lock, so overlapping cycles dispatch the same requests twice. Run one poller per repository and keep its cycles from overlapping; on GitHub Actions the poll job needs a concurrency group with `cancel-in-progress: false`. See [Scheduled workflow](#scheduled-workflow) |
 | `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, alone or above the error `all N active issues failed to process` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed or took longer than its time limit; the `WARNING` lines above the error give each issue's cause, which can be other than write access |
 | Old comment or label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the backfill window (24 hours by default) is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone re-trigger by commenting again |
-| Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the backfill window | The same window that bounds a first poll also bounds resumption — any `lastCheck` older than the window (24 hours by default) is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. An issue with no change inside the window is not returned by the search and leaves no log line, so its lost events are not reported. Have affected users re-trigger by commenting again. If stops that long can happen again, set a longer `tracker.jira.poll.backfill_window_hours`. See [Poll coordination](#poll-coordination) |
+| Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the backfill window | The same window that bounds a first poll also bounds resumption — any `lastCheck` older than the window (24 hours by default) is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. An issue with no change inside the window is not returned by the search and leaves no log line, so its lost events are not reported. Have affected users re-trigger by commenting again. If stops that long can happen again and the configuration has a `tracker.jira` block, set a longer `tracker.jira.poll.backfill_window_hours`. See [Poll coordination](#poll-coordination) |
 | GitLab Jira dispatch fails with `does not accept Jira work items` | The project's scaffold predates Jira dispatch | Rerun `fullsend repos install` for the project and merge the scaffold update. See [GitLab runtime](#gitlab-runtime) |
 | `WARNING: skipping event … for issue …: normalized event: …` in the poll log | The poller could not map the Jira event to a valid normalized event (for example a non-numeric issue id, or an author with neither an `accountId` nor a `name`) | The event is never dispatched: the checkpoint advances past it (for a GitLab target, once the issue's other dispatches succeed; until then each retry logs the warning again, see [Failures](#failures)) — unless *every* event of the cycle was dropped (failed validation or failed matching), in which case the poll fails and no checkpoint advances (see the next two rows). For an author with neither `accountId` nor `name`, a comment from another account maps cleanly and re-triggers. A non-numeric issue id belongs to the issue, so no new activity on it maps; report it to fullsend with the log line, which names the raw id Jira sent (an id the Jira UI does not show). An issue served without a `labels` field is treated as unlabeled, not skipped |
 | The poll fails with `all N events this cycle failed normalized-event validation` | Every event of the cycle was dropped for failing normalized-event validation — either a systemic cause (a Jira response-shape change, or an adapter gap) or the cycle's one event being bad: the guard counts events, not issues, so a single bad event in a one-event cycle is "every event" | No checkpoint was advanced, so the events are retried next cycle — and, while the dropped events are the cycle's only activity, every cycle: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` lines above the error for the cause; if they name one cause for every issue, the Jira response shape may have changed — report it to fullsend with the log lines |

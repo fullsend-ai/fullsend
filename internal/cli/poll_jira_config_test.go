@@ -422,6 +422,25 @@ func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
 	assert.Equal(t, 24*time.Hour, got.backfillWindow)
 }
 
+// A tracker block with two provider mappings selects no provider, so it is
+// neither translated nor validated. Its poll limits must not reach the
+// poller: the config polls with the defaults, even when the values are out
+// of range.
+func TestLoadJiraPollSettings_IgnoresAnUntranslatedTrackerBlock(t *testing.T) {
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t,
+		explicitDefaultJiraConnection("https://example.atlassian.net", "")+`tracker:
+  github: {}
+  jira:
+    poll:
+      max_dispatches_per_cycle: 1000
+      backfill_window_hours: 6000000
+`), "", "", "")
+	require.NoError(t, err)
+	assert.True(t, got.enabled)
+	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
+}
+
 // explicitDefaultJiraConnection is the canonical equivalent of a
 // tracker.jira block with polling enabled: connections.jira and a Jira
 // entity source with discovery enabled (the default), without any agent
