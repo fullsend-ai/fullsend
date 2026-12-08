@@ -24,10 +24,16 @@ const noFixLabel = "fullsend-no-fix"
 // triggers keyed on it see it).
 const fixOptInLabel = "fullsend-fix"
 
+// noReviewLabel suppresses automatic review dispatch on opened and
+// synchronized change proposals, matching GitHub's reusable-dispatch.yml
+// gate. /fs-review still dispatches. See docs/agents/review.md.
+const noReviewLabel = "fullsend-no-review"
+
 // IsControlLabel reports whether label is one of fullsend's own control
 // labels — the labels the router's gates and the shipped agent triggers
 // evaluate as control flow rather than data (the fix gate's stop and
-// opt-in labels; docs/agents/fix.md's Control labels section). The
+// opt-in labels; the review gate's stop label; docs/agents/fix.md and
+// docs/agents/review.md Control labels sections). The
 // transport labels bound (transport.go in this package) keeps them even past its byte
 // cap: the router matches on the bounded list, and dropping a stop label
 // under padding labels would fail that gate open — a kill switch must
@@ -36,7 +42,7 @@ const fixOptInLabel = "fullsend-fix"
 // anyone who can label the work item can also add or remove the label
 // itself.
 func IsControlLabel(label string) bool {
-	return label == noFixLabel || label == fixOptInLabel
+	return label == noFixLabel || label == fixOptInLabel || label == noReviewLabel
 }
 
 // HarnessRouter implements EventRouter by applying the default routing
@@ -266,6 +272,9 @@ func (r *HarnessRouter) routeOpened(event *NormalizedEvent) ([]string, string) {
 		return nil, "opened: agent \"triage\" is not installed"
 	case "change_proposal":
 		if r.validAgents["review"] {
+			if slices.Contains(event.State.Labels, noReviewLabel) {
+				return nil, "opened: " + noReviewLabel + " label is set"
+			}
 			return []string{"review"}, ""
 		}
 		return nil, "opened: agent \"review\" is not installed"
@@ -289,6 +298,9 @@ func (r *HarnessRouter) routeSynchronized(event *NormalizedEvent) ([]string, str
 		return nil, "push to fork or unknown-origin merge request is not reviewed automatically (use /fs-review)"
 	}
 	if r.validAgents["review"] {
+		if slices.Contains(event.State.Labels, noReviewLabel) {
+			return nil, "synchronized: " + noReviewLabel + " label is set"
+		}
 		return []string{"review"}, ""
 	}
 	return nil, "synchronized: agent \"review\" is not installed"

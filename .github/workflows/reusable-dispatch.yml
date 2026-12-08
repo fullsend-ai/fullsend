@@ -345,6 +345,12 @@ jobs:
             [[ -z "${login}" || "${login}" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || skip "a login has an unexpected format"
           done
 
+          # Labels are not on the workflow_run payload. Read only whether
+          # fullsend-no-review is present from the PR already fetched
+          # above; do not put raw label names in GITHUB_OUTPUT.
+          HAS_NO_REVIEW=$(jq -r 'any(.labels[]?; .name == "fullsend-no-review")' "${PR_FILE}")
+          [[ "${HAS_NO_REVIEW}" == "true" || "${HAS_NO_REVIEW}" == "false" ]] || skip "the no-review label flag is malformed"
+
           # The same fields the issue_comment path merges into the event
           # payload (see "Resolve PR head for issue_comment events").
           PR_JSON=$(jq -c '{number, html_url,
@@ -359,6 +365,7 @@ jobs:
             echo "action=${ACTION}"
             echo "author=${AUTHOR}"
             echo "closer=${CLOSER}"
+            echo "no_review_label=${HAS_NO_REVIEW}"
             echo "pr_file=${PR_FILE}"
             echo "pr_json<<${DELIM}"
             echo "${PR_JSON}"
@@ -395,6 +402,7 @@ jobs:
           FORK_PR_ACTION: ${{ steps.fork-pr.outputs.action }}
           FORK_PR_AUTHOR: ${{ steps.fork-pr.outputs.author }}
           FORK_PR_CLOSER: ${{ steps.fork-pr.outputs.closer }}
+          FORK_PR_NO_REVIEW: ${{ steps.fork-pr.outputs.no_review_label }}
         run: |
           set -euo pipefail
 
@@ -513,7 +521,16 @@ jobs:
 
           has_label() {
             local needle="$1"
-            local csv="${2:-${ISSUE_LABELS}}"
+            # Prefer an explicit second argument (including empty) so PR-label
+            # gates do not fall through to ISSUE_LABELS under `set -u` when
+            # scaffold tests omit the workflow env: block. One-arg callers
+            # still read issue labels.
+            local csv
+            if [[ $# -ge 2 ]]; then
+              csv="$2"
+            else
+              csv="${ISSUE_LABELS:-}"
+            fi
             IFS=',' read -ra labels <<< "${csv}"
             for l in "${labels[@]}"; do
               [[ "$l" == "$needle" ]] && return 0
@@ -630,8 +647,12 @@ jobs:
               fi
               case "${EVENT_ACTION}" in
                 opened|synchronize|ready_for_review)
-                  if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
-                    STAGE="review"
+                  # PR_LABELS may be unset in scaffold tests that extract this
+                  # step without the workflow env: block; default empty.
+                  if ! has_label "fullsend-no-review" "${PR_LABELS:-}"; then
+                    if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
+                      STAGE="review"
+                    fi
                   fi
                   ;;
                 labeled)
@@ -671,8 +692,12 @@ jobs:
                 else
                   ROUTED_ACTION="${FORK_PR_ACTION}"
                   ROUTED_SENDER="${FORK_PR_AUTHOR}"
-                  if is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
-                    STAGE="review"
+                  # FORK_PR_NO_REVIEW is unset when scaffold tests omit the
+                  # fork-pr outputs; treat unset as "not paused".
+                  if [[ "${FORK_PR_NO_REVIEW:-}" != "true" ]]; then
+                    if is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
+                      STAGE="review"
+                    fi
                   fi
                 fi
                 {
@@ -695,11 +720,11 @@ jobs:
                   # Human PRs need fullsend-fix + write+ author (not triage-only).
                   if [[ -n "${PR_HEAD_REPO}" && -n "${PR_BASE_REPO}" ]]; then
                     if [[ "${PR_HEAD_REPO}" == "${PR_BASE_REPO}" ]]; then
-                      if ! has_label "fullsend-no-fix" "${PR_LABELS}"; then
+                      if ! has_label "fullsend-no-fix" "${PR_LABELS:-}"; then
                         if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]]; then
                           STAGE="fix"
                           TRIGGER_SOURCE="${REVIEW_USER_LOGIN}"
-                        elif has_label "fullsend-fix" "${PR_LABELS}" && has_repo_permission "${PR_USER_LOGIN}" write; then
+                        elif has_label "fullsend-fix" "${PR_LABELS:-}" && has_repo_permission "${PR_USER_LOGIN}" write; then
                           STAGE="fix"
                           TRIGGER_SOURCE="${REVIEW_USER_LOGIN}"
                         fi

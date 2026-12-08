@@ -300,6 +300,10 @@ func TestDetermineStagePullRequest(t *testing.T) {
 	botOpened := pr("pull_request", "opened", "", "acme/widgets")
 	botOpened["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
 	botOpened["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
+	pausedOpened := pr("pull_request", "opened", "", "acme/widgets")
+	pausedOpened["PR_LABELS"] = "fullsend-no-review"
+	pausedReadyForReviewLabel := pr("pull_request", "labeled", "ready-for-review", "acme/widgets")
+	pausedReadyForReviewLabel["PR_LABELS"] = "fullsend-no-review,bug"
 	cases := []struct {
 		name      string
 		env       map[string]string
@@ -315,6 +319,10 @@ func TestDetermineStagePullRequest(t *testing.T) {
 		{"pull_request_target label", pr("pull_request_target", "labeled", "ready-for-review", "acme/widgets"), "review", true},
 		{"pull_request_target fork closed", pr("pull_request_target", "closed", "", "someone/widgets"), "retro", true},
 		{"same-repo bot opened", botOpened, "review", false},
+		// fullsend-no-review pauses opened/synchronize/ready_for_review; the
+		// ready-for-review label path is intentionally not gated.
+		{"same-repo opened with no-review label", pausedOpened, "", false},
+		{"same-repo ready-for-review label with no-review still routes", pausedReadyForReviewLabel, "review", false},
 		{"dependabot opened", dependabot("pull_request", "opened"), "", false},
 		{"dependabot closes its own PR", dependabot("pull_request", "closed"), "", false},
 		// A human push runs with the repository's secrets, so it routes.
