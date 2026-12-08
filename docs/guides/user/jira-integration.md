@@ -343,7 +343,8 @@ another account dispatch agents again. If the token belongs to a person:
 When a person adds a label that starts an agent, fullsend removes that label
 from the issue as the run starts, before the agent works
 ([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). To ask
-for the agent again, add the label again.
+for the agent again, add the label again, removing it first if the issue still
+has it.
 
 - Only that label comes off. Other labels stay, and so does the
   [run label](#tracking-runs-with-an-optional-label), even when it has the
