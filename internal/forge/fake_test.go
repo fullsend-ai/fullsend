@@ -944,14 +944,18 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"DispatchWorkflow": func(fc *FakeClient) []any {
 			return pack(fc.DispatchWorkflow(ctx, "o", "r", "ci.yml", "main", map[string]string{"k": "v"}))
 		},
-		"CreateIssue":           func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
-		"AddIssueLabels":        func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
-		"AddMergeRequestLabels": func(fc *FakeClient) []any { return pack(fc.AddMergeRequestLabels(ctx, "o", "r", 1, "triaged")) },
-		"EnsureLabel":           func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
-		"GetIssue":              func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
-		"CloseIssue":            func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
-		"ListOpenIssues":        func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
-		"ListIssueComments":     func(fc *FakeClient) []any { return pack(fc.ListIssueComments(ctx, "o", "r", 1)) },
+		"CreateIssue":    func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
+		"AddIssueLabels": func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
+    "AddMergeRequestLabels": func(fc *FakeClient) []any { return pack(fc.AddMergeRequestLabels(ctx, "o", "r", 1, "triaged")) },
+		"EnsureLabel":    func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
+		"LabelExists":    func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
+		"CreateLabel": func(fc *FakeClient) []any {
+			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
+		},
+		"GetIssue":          func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
+		"CloseIssue":        func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"ListOpenIssues":    func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
+		"ListIssueComments": func(fc *FakeClient) []any { return pack(fc.ListIssueComments(ctx, "o", "r", 1)) },
 		"CreateIssueComment": func(fc *FakeClient) []any {
 			return pack(fc.CreateIssueComment(ctx, "o", "r", 1, "b"))
 		},
@@ -1883,6 +1887,26 @@ func TestFakeClient_EnsureLabel(t *testing.T) {
 	assert.Equal(t, []string{"do-it"}, fc.RepoLabels["org/repo"])
 	assert.Equal(t, []string{"do-it"}, fc.RepoLabels["org/other"])
 	assert.Empty(t, fc.CreatedIssues, "no issue is opened")
+}
+
+func TestFakeClient_LabelExistsAndCreateLabel(t *testing.T) {
+	fc := NewFakeClient()
+	ctx := context.Background()
+
+	exists, err := fc.LabelExists(ctx, "org", "repo", "do-it")
+	require.NoError(t, err)
+	assert.False(t, exists)
+
+	def := LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "Triggers dispatch"}
+	require.NoError(t, fc.CreateLabel(ctx, "org", "repo", def))
+	exists, err = fc.LabelExists(ctx, "org", "repo", "do-it")
+	require.NoError(t, err)
+	assert.True(t, exists)
+
+	err = fc.CreateLabel(ctx, "org", "repo", LabelDefinition{Name: "do-it", Color: "ffffff"})
+	require.ErrorIs(t, err, ErrAlreadyExists)
+	assert.Equal(t, []LabelDefinition{def}, fc.CreatedLabels["org/repo"], "an existing label is not changed")
+	assert.Equal(t, []string{"do-it"}, fc.RepoLabels["org/repo"])
 }
 
 func TestFakeClient_AddIssueLabels_Idempotent(t *testing.T) {
