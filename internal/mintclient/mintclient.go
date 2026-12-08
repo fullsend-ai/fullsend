@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/retry"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -25,7 +27,7 @@ var httpClient HTTPDoer = &http.Client{Timeout: 30 * time.Second}
 // retries within oidcRetry (exponential backoff capped at 8s, and no new
 // attempt started more than 60s after the first — see oidcRetry), and callMint retries up to 5 times (1s+2s+4s+8s
 // backoff). Each HTTP round trip is individually bounded by httpClient's
-// 30s timeout (see doWithRetryPolicy, fetchOIDCJWT, callMint).
+// 30s timeout (see retry.Do, fetchOIDCJWT, callMint).
 //
 // The OIDC phase therefore ends within about 60s plus one attempt (at most
 // 90s even if that final attempt hangs for the full client timeout), and
@@ -162,8 +164,7 @@ func spanErrorClass(err error) string {
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	}
-	var re *retryableError
-	if errors.As(err, &re) {
+	if retry.IsRetryable(err) {
 		return "request_failed"
 	}
 	return "error"
@@ -210,7 +211,7 @@ func fetchOIDCJWT(ctx context.Context, audience string) (string, error) {
 
 	var body []byte
 	var statusCode int
-	err = doWithRetryPolicy(ctx, oidcRetry, func() error {
+	_, err = retry.Do(ctx, withBaseDelay(oidcRetry), func() error {
 		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, oidcURL, nil)
 		if rerr != nil {
 			return fmt.Errorf("creating request: %w", rerr)
@@ -219,7 +220,7 @@ func fetchOIDCJWT(ctx context.Context, audience string) (string, error) {
 
 		resp, rerr := httpClient.Do(httpReq)
 		if rerr != nil {
-			return &retryableError{fmt.Errorf("requesting OIDC token: %w", rerr)}
+			return retry.Retryable(fmt.Errorf("requesting OIDC token: %w", rerr))
 		}
 		defer resp.Body.Close()
 
@@ -230,7 +231,7 @@ func fetchOIDCJWT(ctx context.Context, audience string) (string, error) {
 		statusCode = resp.StatusCode
 
 		if statusCode >= 500 {
-			return &retryableError{fmt.Errorf("OIDC endpoint returned HTTP %d: %s", statusCode, truncateBody(body, 200))}
+			return retry.Retryable(fmt.Errorf("OIDC endpoint returned HTTP %d: %s", statusCode, truncateBody(body, 200)))
 		}
 		return nil
 	})
@@ -290,7 +291,7 @@ func callMint(ctx context.Context, mintURL, oidcJWT string, req MintRequest) (*M
 			span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
 		}
 	}()
-	err = doWithRetry(ctx, callMintMaxAttempts, func() error {
+	_, err = retry.Do(ctx, withBaseDelay(retry.Policy{MaxAttempts: callMintMaxAttempts}), func() error {
 		attempts++
 		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, mintEndpoint, bytes.NewReader(bodyBytes))
 		if rerr != nil {
@@ -302,7 +303,7 @@ func callMint(ctx context.Context, mintURL, oidcJWT string, req MintRequest) (*M
 
 		resp, rerr := httpClient.Do(httpReq)
 		if rerr != nil {
-			return &retryableError{fmt.Errorf("requesting token: %w", rerr)}
+			return retry.Retryable(fmt.Errorf("requesting token: %w", rerr))
 		}
 		defer resp.Body.Close()
 
@@ -313,7 +314,7 @@ func callMint(ctx context.Context, mintURL, oidcJWT string, req MintRequest) (*M
 		statusCode = resp.StatusCode
 
 		if statusCode >= 500 {
-			return &retryableError{fmt.Errorf("mint returned HTTP %d: %s", statusCode, truncateBody(body, 200))}
+			return retry.Retryable(fmt.Errorf("mint returned HTTP %d: %s", statusCode, truncateBody(body, 200)))
 		}
 		return nil
 	})
@@ -338,37 +339,11 @@ func callMint(ctx context.Context, mintURL, oidcJWT string, req MintRequest) (*M
 	return &result, nil
 }
 
-type retryableError struct{ error }
-
-// Unwrap exposes the wrapped error to errors.Is/errors.As so callers can
-// detect e.g. a context.DeadlineExceeded that occurred mid-request (wrapped
-// here to mark it retryable) rather than only one that fired between
-// retries (returned unwrapped by doWithRetry's ctx.Done() case below).
-// Without this, a caller bounding MintToken with a context deadline can't
-// distinguish a truncated retry from a genuine rejection when the deadline
-// happens to land while an HTTP request is in flight.
-func (e *retryableError) Unwrap() error { return e.error }
-
 var retryBaseDelay = time.Second
 
 // callMintMaxAttempts is how many times callMint tries the mint service
 // before giving up on retryable (5xx or transport) failures.
 const callMintMaxAttempts = 5
-
-// retryPolicy bounds how long doWithRetryPolicy keeps retrying retryable
-// failures. Backoff doubles from retryBaseDelay after each failed attempt.
-type retryPolicy struct {
-	// maxAttempts is the most attempts made, including the first.
-	maxAttempts int
-	// maxDelay caps a single backoff delay. Zero leaves it uncapped.
-	maxDelay time.Duration
-	// window, when positive, starts no attempt more than window after the
-	// first attempt began, so the total retry time stays bounded even when
-	// each attempt is slow (e.g. an upstream proxy that takes ~10s to
-	// report a connection timeout). The last backoff is shortened so one
-	// final attempt starts at the window boundary (see nextDelay).
-	window time.Duration
-}
 
 // oidcRetry is the retry policy for fetching the GitHub Actions OIDC JWT.
 // The token endpoint has been seen returning 503s for about a minute at a
@@ -376,71 +351,21 @@ type retryPolicy struct {
 // seconds callMint's schedule gives. The window is what ends retries:
 // with fast failures, attempts start at 0, 1, 3, 7, 15, 23, ..., 55 and a
 // final one at 60s (11 attempts); with attempts that each take ~10s it is
-// about 5 attempts over ~65s. maxAttempts sits above the 11 the window
+// about 5 attempts over ~65s. MaxAttempts sits above the 11 the window
 // allows, as a backstop for when retryBaseDelay is zero (tests). A
-// variable so tests can shorten the window.
-var oidcRetry = retryPolicy{
-	maxAttempts: 15,
-	maxDelay:    8 * time.Second,
-	window:      60 * time.Second,
+// variable so tests can shorten the window. BaseDelay is left zero here;
+// withBaseDelay fills it in from retryBaseDelay when the policy is used.
+var oidcRetry = retry.Policy{
+	MaxAttempts: 15,
+	MaxDelay:    8 * time.Second,
+	Window:      60 * time.Second,
 }
 
-// nextDelay returns the backoff before the next attempt, given how many
-// attempts have been made and how long ago the first one began. ok is
-// false once the window has run out. A delay that would carry the next
-// attempt past the window is shortened to end at the window, so the last
-// attempt starts at the window boundary instead of up to maxDelay before it.
-func (p retryPolicy) nextDelay(attempts int, elapsed time.Duration) (delay time.Duration, ok bool) {
-	delay = time.Duration(1<<uint(attempts-1)) * retryBaseDelay
-	if p.maxDelay > 0 && delay > p.maxDelay {
-		delay = p.maxDelay
-	}
-	if p.window > 0 {
-		remaining := p.window - elapsed
-		if remaining <= 0 {
-			return 0, false
-		}
-		if delay > remaining {
-			delay = remaining
-		}
-	}
-	return delay, true
-}
-
-func doWithRetry(ctx context.Context, maxAttempts int, fn func() error) error {
-	return doWithRetryPolicy(ctx, retryPolicy{maxAttempts: maxAttempts}, fn)
-}
-
-// doWithRetryPolicy calls fn until it succeeds, returns a non-retryable
-// error, or p is exhausted. When retries run out on a retryable error, the
-// returned error wraps it and states how many attempts were made.
-func doWithRetryPolicy(ctx context.Context, p retryPolicy, fn func() error) error {
-	start := time.Now()
-	var lastErr error
-	attempts := 0
-	for attempts < p.maxAttempts {
-		lastErr = fn()
-		attempts++
-		if lastErr == nil {
-			return nil
-		}
-		if _, ok := lastErr.(*retryableError); !ok {
-			return lastErr
-		}
-		if attempts >= p.maxAttempts {
-			break
-		}
-		delay, ok := p.nextDelay(attempts, time.Since(start))
-		if !ok {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
-		}
-	}
-	return fmt.Errorf("giving up after %d attempts: %w", attempts, lastErr)
+// withBaseDelay returns p with its backoff starting at retryBaseDelay, a
+// variable so tests can shorten the backoff.
+func withBaseDelay(p retry.Policy) retry.Policy {
+	p.BaseDelay = retryBaseDelay
+	return p
 }
 
 func truncateBody(b []byte, max int) string {
@@ -594,7 +519,7 @@ func isUnauthorizedErr(err error) bool {
 func callStatus(ctx context.Context, statusURL, bearerToken string) (*StatusResult, error) {
 	var body []byte
 	var statusCode int
-	err := doWithRetry(ctx, 3, func() error {
+	_, err := retry.Do(ctx, withBaseDelay(retry.Policy{MaxAttempts: 3}), func() error {
 		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, statusURL, nil)
 		if rerr != nil {
 			return fmt.Errorf("creating request: %w", rerr)
@@ -604,7 +529,7 @@ func callStatus(ctx context.Context, statusURL, bearerToken string) (*StatusResu
 
 		resp, rerr := httpClient.Do(httpReq)
 		if rerr != nil {
-			return &retryableError{fmt.Errorf("requesting status: %w", rerr)}
+			return retry.Retryable(fmt.Errorf("requesting status: %w", rerr))
 		}
 		defer resp.Body.Close()
 
@@ -615,7 +540,7 @@ func callStatus(ctx context.Context, statusURL, bearerToken string) (*StatusResu
 		statusCode = resp.StatusCode
 
 		if statusCode >= 500 {
-			return &retryableError{fmt.Errorf("status endpoint returned HTTP %d: %s", statusCode, truncateBody(body, 200))}
+			return retry.Retryable(fmt.Errorf("status endpoint returned HTTP %d: %s", statusCode, truncateBody(body, 200)))
 		}
 		return nil
 	})

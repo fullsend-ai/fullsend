@@ -671,7 +671,7 @@ Vendoring commit messages use title + body (upload and stale delete). `admin ins
 │  │    --dangerously-skip-permissions        │                   │
 │  │    'Run the agent task'                  │                   │
 │  │                                          │                   │
-│  │ Background: OIDC token refresh every 4m  │                   │
+│  │ Background: OIDC refresh about every 4m  │                   │
 │  └──────────┬───────────────────────────────┘                   │
 │             ▼                                                   │
 │  ┌──────────────────┐                                           │

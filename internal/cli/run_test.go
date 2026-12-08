@@ -5,7 +5,6 @@ import (
 	"context"
 	"debug/elf"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -38,6 +37,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
+	"github.com/fullsend-ai/fullsend/internal/retry"
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/security"
@@ -3241,7 +3241,7 @@ func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {
 
 // setOIDCRefreshRetryForTest swaps in a fast retry policy and a fixed
 // jitter (always the maximum) for the duration of the test.
-func setOIDCRefreshRetryForTest(t *testing.T, p oidcRetryPolicy) {
+func setOIDCRefreshRetryForTest(t *testing.T, p retry.Policy) {
 	t.Helper()
 	origPolicy, origJitter := oidcRefreshRetry, oidcJitterFn
 	oidcRefreshRetry = p
@@ -3269,7 +3269,7 @@ func statusThenOK(t *testing.T, calls *atomic.Int32, statuses ...int) *httptest.
 func TestRefreshOIDCTokenWithRetry_RecoversFromTransientStatus(t *testing.T) {
 	for _, status := range []int{http.StatusGatewayTimeout, http.StatusServiceUnavailable, http.StatusTooManyRequests} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			setOIDCRefreshRetryForTest(t, oidcRetryPolicy{maxAttempts: 6, baseDelay: time.Millisecond, maxDelay: 4 * time.Millisecond, window: 5 * time.Second})
+			setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
 			stubOpenshell(t, "exit 0")
 			var calls atomic.Int32
 			srv := statusThenOK(t, &calls, status)
@@ -3287,7 +3287,7 @@ func TestRefreshOIDCTokenWithRetry_RecoversFromTransientStatus(t *testing.T) {
 
 // A non-retryable 4xx fails fast: exactly one request.
 func TestRefreshOIDCTokenWithRetry_DoesNotRetry4xx(t *testing.T) {
-	setOIDCRefreshRetryForTest(t, oidcRetryPolicy{maxAttempts: 6, baseDelay: time.Millisecond, maxDelay: 4 * time.Millisecond, window: 5 * time.Second})
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
 	var calls atomic.Int32
 	srv := statusThenOK(t, &calls, http.StatusUnauthorized, http.StatusUnauthorized)
 
@@ -3301,7 +3301,7 @@ func TestRefreshOIDCTokenWithRetry_DoesNotRetry4xx(t *testing.T) {
 
 // A sandbox upload failure is not an endpoint problem and is not retried.
 func TestRefreshOIDCTokenWithRetry_DoesNotRetryUploadFailure(t *testing.T) {
-	setOIDCRefreshRetryForTest(t, oidcRetryPolicy{maxAttempts: 6, baseDelay: time.Millisecond, maxDelay: 4 * time.Millisecond, window: 5 * time.Second})
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
 	var calls atomic.Int32
 	srv := statusThenOK(t, &calls)
 
@@ -3314,7 +3314,7 @@ func TestRefreshOIDCTokenWithRetry_DoesNotRetryUploadFailure(t *testing.T) {
 
 // A persistent 503 stops at the attempt cap.
 func TestRefreshOIDCTokenWithRetry_StopsAtAttemptCap(t *testing.T) {
-	setOIDCRefreshRetryForTest(t, oidcRetryPolicy{maxAttempts: 3, baseDelay: time.Millisecond, maxDelay: 4 * time.Millisecond, window: 5 * time.Second})
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
 	var calls atomic.Int32
 	srv := statusThenOK(t, &calls, 503, 503, 503, 503, 503)
 
@@ -3329,7 +3329,7 @@ func TestRefreshOIDCTokenWithRetry_StopsAtAttemptCap(t *testing.T) {
 // A persistent 503 stops once the retry window has run out, even below
 // the attempt cap.
 func TestRefreshOIDCTokenWithRetry_StopsAtWindow(t *testing.T) {
-	setOIDCRefreshRetryForTest(t, oidcRetryPolicy{maxAttempts: 1000, baseDelay: 10 * time.Millisecond, maxDelay: 10 * time.Millisecond, window: 50 * time.Millisecond})
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 1000, BaseDelay: 10 * time.Millisecond, MaxDelay: 10 * time.Millisecond, Window: 50 * time.Millisecond})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
@@ -3350,13 +3350,12 @@ func TestRefreshOIDCToken_TransportErrorIsRetryable(t *testing.T) {
 
 	err := refreshOIDCToken(context.Background(), "sb", addr, "bearer test-auth")
 	require.Error(t, err)
-	var retryable *oidcRetryableError
-	assert.True(t, errors.As(err, &retryable), "transport error should be retryable: %v", err)
+	assert.True(t, retry.IsRetryable(err), "transport error should be retryable: %v", err)
 }
 
 // Cancelling the context during a backoff returns promptly.
 func TestRefreshOIDCTokenWithRetry_CancelDuringBackoff(t *testing.T) {
-	setOIDCRefreshRetryForTest(t, oidcRetryPolicy{maxAttempts: 6, baseDelay: time.Minute, maxDelay: time.Minute, window: time.Hour})
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Minute, MaxDelay: time.Minute, Window: time.Hour})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3388,7 +3387,7 @@ func TestRefreshOIDCTokenWithRetry_CancelDuringBackoff(t *testing.T) {
 // The background refresher retries a 504 within the same tick rather than
 // waiting a full interval, and logs the recovery (#9274).
 func TestRunOIDCRefresh_RetriesWithinTick(t *testing.T) {
-	setOIDCRefreshRetryForTest(t, oidcRetryPolicy{maxAttempts: 6, baseDelay: time.Millisecond, maxDelay: 4 * time.Millisecond, window: 5 * time.Second})
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
 	stubOpenshell(t, "exit 0")
 	origInterval, origJitter := oidcRefreshInterval, oidcRefreshJitter
 	oidcRefreshInterval, oidcRefreshJitter = time.Second, 0
@@ -3432,31 +3431,31 @@ func TestRunOIDCRefresh_RetriesWithinTick(t *testing.T) {
 	assert.Contains(t, out.String(), "OIDC token refreshed (refresh recovered after 2 attempts)")
 }
 
-func TestOIDCRetryPolicy_NextDelay(t *testing.T) {
-	p := oidcRetryPolicy{maxAttempts: 6, baseDelay: 2 * time.Second, maxDelay: 32 * time.Second, window: 60 * time.Second}
+func TestOIDCRefreshRetry_NextDelay(t *testing.T) {
+	p := retry.Policy{MaxAttempts: 6, BaseDelay: 2 * time.Second, MaxDelay: 32 * time.Second, Window: 60 * time.Second, Jitter: jitterOIDCRetryDelay}
 	orig := oidcJitterFn
 	t.Cleanup(func() { oidcJitterFn = orig })
 
 	// Maximum jitter: the full exponential schedule.
 	oidcJitterFn = func(max time.Duration) time.Duration { return max }
 	for attempts, want := range map[int]time.Duration{1: 2 * time.Second, 2: 4 * time.Second, 3: 8 * time.Second, 4: 16 * time.Second, 5: 32 * time.Second, 9: 32 * time.Second} {
-		got, ok := p.nextDelay(attempts, 0)
+		got, ok := p.NextDelay(attempts, 0)
 		require.True(t, ok)
 		assert.Equal(t, want, got, "attempts=%d", attempts)
 	}
 
 	// Minimum jitter: half the delay.
 	oidcJitterFn = func(time.Duration) time.Duration { return 0 }
-	got, ok := p.nextDelay(3, 0)
+	got, ok := p.NextDelay(3, 0)
 	require.True(t, ok)
 	assert.Equal(t, 4*time.Second, got)
 
 	// Shortened to end at the window, then exhausted.
 	oidcJitterFn = func(max time.Duration) time.Duration { return max }
-	got, ok = p.nextDelay(5, 50*time.Second)
+	got, ok = p.NextDelay(5, 50*time.Second)
 	require.True(t, ok)
 	assert.Equal(t, 10*time.Second, got)
-	_, ok = p.nextDelay(2, 60*time.Second)
+	_, ok = p.NextDelay(2, 60*time.Second)
 	assert.False(t, ok)
 }
 
