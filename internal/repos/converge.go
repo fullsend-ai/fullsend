@@ -86,8 +86,9 @@ type ConvergeConfig struct {
 	OpenAIAPIKey string
 
 	// JiraToken and JiraEmail are written as FULLSEND_JIRA_TOKEN and
-	// FULLSEND_JIRA_EMAIL to repositories whose effective
-	// tracker.jira.poll.enabled is true (#9076). The token is required
+	// FULLSEND_JIRA_EMAIL to repositories whose effective Jira discovery is
+	// enabled: a Jira entity source with discovery enabled, including the
+	// one normalized from tracker.jira.poll.enabled: true (#9076). The token is required
 	// when the repository has no FULLSEND_JIRA_TOKEN yet; an omitted value
 	// preserves the existing secret. Command-line input only: never
 	// persisted to the manifest and never logged or reported.
@@ -321,8 +322,8 @@ type convergeDiscovery struct {
 	// records its presence separately.
 	gcpRegionExists bool
 
-	// jira is the repository's Jira polling state: the effective
-	// tracker.jira mapping, whether polling is enabled, and whether the
+	// jira is the repository's Jira polling state: the resolved Jira
+	// discovery scope, whether polling is enabled, and whether the
 	// Jira credential secrets exist (#9076).
 	jira jiraPollState
 }
@@ -1186,16 +1187,16 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	}
 	if !usesJira {
 		if cfg.JiraToken != "" {
-			return nil, fmt.Errorf("--jira-token was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
+			return nil, fmt.Errorf("--jira-token was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
 		}
 		if cfg.JiraEmail != "" {
-			return nil, fmt.Errorf("--jira-email was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
+			return nil, fmt.Errorf("--jira-email was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
 		}
 		if cfg.JiraClientID != "" {
-			return nil, fmt.Errorf("--jira-client-id was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
+			return nil, fmt.Errorf("--jira-client-id was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
 		}
 		if cfg.JiraClientSecret != "" {
-			return nil, fmt.Errorf("--jira-client-secret was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a bound Jira source with discovery)")
+			return nil, fmt.Errorf("--jira-client-secret was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
 		}
 	}
 

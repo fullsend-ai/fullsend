@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -583,9 +584,26 @@ func (c *LiveClient) ListIssueLabelEvents(_ context.Context, _, _ string, _ int)
 	return nil, forge.ErrNotSupported
 }
 
-// RemoveIssueLabel is not supported on GitLab (e2e gate is GitHub-only).
-func (c *LiveClient) RemoveIssueLabel(_ context.Context, _, _ string, _ int, _ string) error {
-	return forge.ErrNotSupported
+// RemoveIssueLabel removes a label from an issue using GitLab's
+// remove_labels parameter, keeping the other labels. GitLab accepts the
+// removal of an absent label silently, so the issue is read first and
+// forge.ErrNotFound is returned when the label is already absent (or the
+// issue does not exist), matching the forge.Client contract.
+func (c *LiveClient) RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	issue, err := c.GetIssue(ctx, owner, repo, number)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(issue.Labels, label) {
+		return fmt.Errorf("remove label %q from issue #%d: %w", label, number, forge.ErrNotFound)
+	}
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	resp, err := c.put(ctx, path, map[string]string{"remove_labels": label})
+	if err != nil {
+		return fmt.Errorf("remove label from issue #%d: %w", number, err)
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // AddIssueReaction is not yet implemented for GitLab. GitLab has an

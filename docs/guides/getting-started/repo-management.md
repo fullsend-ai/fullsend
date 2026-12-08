@@ -822,7 +822,8 @@ branch is unprotected, dispatches nothing on either path until then.
 
 For installed GitLab repos, status also scans the default-branch CI
 configuration for unrelated CI work across trigger, agent child
-(`source=pipeline`) and scheduled (`source=schedule`) pipelines, whatever the
+(`source=pipeline`), API-dispatched agent (`source=api`) and scheduled
+(`source=schedule`) pipelines, whatever the
 trigger account state. Results appear as a warning section in table output and
 as `gitlab_unrelated_ci_work` in `--json` output, and they add no drift. See
 [`repos status` output](../../cli/repos.md#output).

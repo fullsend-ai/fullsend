@@ -1540,6 +1540,18 @@ func TestFakeClient_AddMergeRequestLabels(t *testing.T) {
 	require.Error(t, fc.AddMergeRequestLabels(context.Background(), "org", "repo", 999, "x"))
 }
 
+func TestFakeClient_RemoveIssueLabel(t *testing.T) {
+	fc := NewFakeClient()
+	issue, err := fc.CreateIssue(context.Background(), "org", "repo", "t", "b", "keep", "drop")
+	require.NoError(t, err)
+
+	require.NoError(t, fc.RemoveIssueLabel(context.Background(), "org", "repo", issue.Number, "drop"))
+	got, err := fc.GetIssue(context.Background(), "org", "repo", issue.Number)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep"}, got.Labels)
+	assert.Equal(t, []string{"org/repo/1/drop"}, fc.RemovedIssueLabels)
+}
+
 func TestFakeClient_AddIssueReaction(t *testing.T) {
 	fc := NewFakeClient()
 
