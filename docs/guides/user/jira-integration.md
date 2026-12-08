@@ -565,12 +565,19 @@ A Jira-sourced run fails closed. It stops before the sandbox starts, rather than
 | `fullsend run --offline` | The run stops: the gateway address needs a network lookup |
 | `connections.jira` (or `tracker.jira`) connection settings missing or invalid (for example `base_url` or `api_url` not `https`, or with credentials, a query, or a fragment) | The run stops; the URL is never printed |
 
-Reference these variables in overlays for Jira-sourced runs, or in a fix
-harness using the origin-gated built-in `jira` provider. For a fix run with
+Reference these variables in overlays for Jira-sourced runs. Selecting the
+`jira` provider in a fix harness does not guarantee that the variables are
+set: the origin gate can remove Jira access. Keep Jira metadata optional
+in harnesses that also support fixes without Jira. Avoid unconditional
+`${JIRA_API_URL}` or `${JIRA_BASE_URL}` references in harness environment
+settings; an unset reference fails validation. Read `FULLSEND_JIRA_ORIGIN`
+at runtime and skip Jira-specific steps unless its status is `available`.
+For a fix run with
 a valid origin marker and matching Jira configuration, Fullsend initializes
 the same URL and account metadata without changing the event source or
-status routing. Other forge-sourced runs leave these variables unchanged;
-an unset reference fails validation. The URLs and email are not secrets.
+status routing. Required metadata discovery and initial OAuth token failures
+stop a Jira-enabled fix before the agent starts. Other forge-sourced runs
+leave these variables unchanged. The URLs and email are not secrets.
 A [runner secret](../../cli/run.md#runner-secrets) cannot override
 `JIRA_API_URL`, `JIRA_BASE_URL`, or `JIRA_USER_EMAIL`. See
 [Jira origin in fix runs](../../cli/run.md#jira-origin-in-fix-runs) for the

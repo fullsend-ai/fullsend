@@ -502,6 +502,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().Lookup("debug").NoOptDefVal = "*"
 	cmd.Flags().StringVar(&forgeFlag, "forge", "", `forge platform to use (e.g. "github", "gitlab", "forgejo"); auto-detected from CI env vars when omitted`)
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "path to a normalized event JSON file for CEL overlay resolution (ADR 0088)")
+	cmd.Flags().StringVar(&oFlags.artifactPolicyFile, "artifact-policy-file", "", "write the runner's artifact policy to a host-only file for prepare-artifacts")
 	cmd.Flags().BoolVar(&rFlags.offline, "offline", false, "reject network fetches; only use cached remote resources")
 	cmd.Flags().IntVar(&rFlags.maxDepth, "max-depth", resolve.DefaultMaxDepth, "maximum dependency depth for transitive resolution (0 disables)")
 	cmd.Flags().IntVar(&rFlags.maxResources, "max-resources", resolve.DefaultMaxResources, "maximum total remote resources per harness")
@@ -518,7 +519,7 @@ func newRunCmd() *cobra.Command {
 	return cmd
 }
 
-func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRepo, fullsendBinary string, envFiles []string, noPostScript bool, debug string, forgeFlag string, eventFile string, rFlags resolveFlags, sOpts statusOpts, printer *ui.Printer, keepSandbox bool, oFlags runOverrideFlags) (runErr error) {
+func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRepo, fullsendBinary string, envFiles []string, noPostScript bool, debug string, forgeFlag string, eventFile string, rFlags resolveFlags, sOpts statusOpts, printer *ui.Printer, keepSandbox bool, oFlags runOverrideFlags, fixDeps ...fixJiraDependencies) (runErr error) {
 	printer.Banner(Version())
 	printer.Blank()
 	printer.Header("Running agent: " + agentName)
@@ -1095,8 +1096,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 	// Look up the live origin with the selected runtime role credential,
 	// before provider creation or harness environment expansion.
+	deps := fixJiraDependencies{
+		newClient: func() (forge.Client, error) { return resolvePostReviewClient(forgePlatform, "", "") },
+		discover:  discoverJiraGatewayURL,
+	}
+	if len(fixDeps) > 0 {
+		deps = fixDeps[0]
+	}
+	var fixProviders runProviderPlan
 	fixOrigin, err := gateFixJiraProvider(ctx, agentName, forgePlatform, filepath.Join(absFullsendDir, "providers"), sOpts.statusNum, rFlags.offline, h, &result, runJiraConn, os.Getenv,
-		func() (forge.Client, error) { return resolvePostReviewClient(forgePlatform, "", "") })
+		deps.newClient, &fixProviders)
 	if err != nil {
 		return err
 	}
@@ -1104,9 +1113,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepInfo("Fix Jira origin: " + fixOrigin.Status)
 		if fixOrigin.Status == "available" {
 			// Resolve metadata without changing event identity or status routing.
-			jiraEnv, err = resolveJiraRunEnv(ctx, "jira", runJiraConn, rFlags.offline, discoverJiraGatewayURL)
+			jiraEnv, err = resolveJiraRunEnv(ctx, "jira", runJiraConn, rFlags.offline, deps.discover)
 			if err != nil {
-				return err
+				return fmt.Errorf("Jira-enabled fix: required Jira connection initialization failed: %w", err)
 			}
 			for k, v := range jiraEnv {
 				setFlagEnv(k, v)
@@ -1206,7 +1215,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// the runner's own transcript-error and validation lines print. It
 	// fails closed to quiet, and leaves the log unchanged when it resolves
 	// to full.
-	progressVerbosity, progressRule := resolveRunProgressVerbosity(runCfg, absFullsendDir, eventFile)
+	jiraAccess := fixOrigin != nil && fixOrigin.Status == "available"
+	progressVerbosity, progressRule := resolveRunProgressVerbosity(runCfg, absFullsendDir, eventFile, jiraAccess)
+	if oFlags.artifactPolicyFile != "" {
+		if err := writeRunArtifactPolicy(oFlags.artifactPolicyFile, absFullsendDir, eventFile, jiraAccess); err != nil {
+			return err
+		}
+	}
 	if progressRule != "" {
 		printer.StepInfo(progressRule)
 	}
@@ -1897,18 +1912,27 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		for _, p := range h.Providers {
 			declared[p] = struct{}{}
 		}
-		localDefs, err := harness.LoadProviderDefs(providersDir, declared)
-		if err != nil {
-			printer.StepFail("Failed to load provider definitions")
-			return fmt.Errorf("loading provider definitions: %w", err)
-		}
+		var localDefs []harness.ProviderDef
+		var allDefs []harness.ProviderDef
+		var selectedResolved []resolve.ResolvedProvider
+		var shadowedResolved []string
+		if fixOrigin != nil {
+			localDefs, allDefs = fixProviders.local, fixProviders.all
+			selectedResolved, shadowedResolved = fixProviders.resolved, fixProviders.shadowed
+		} else {
+			localDefs, err = harness.LoadProviderDefs(providersDir, declared)
+			if err != nil {
+				printer.StepFail("Failed to load provider definitions")
+				return fmt.Errorf("loading provider definitions: %w", err)
+			}
 
-		// A bare provider name with no local or URL-resolved definition
-		// falls back to the definition the scaffold embeds in this binary
-		// (providers/<name>.yaml): workspace preparation layers providers/
-		// in CI, but a local per-repo checkout carries only a .gitkeep.
-		providerDefs := appendEmbeddedProviderDefs(localDefs, result.Providers, h.Providers, printer)
-		allDefs, selectedResolved, shadowedResolved := mergeProviderDefs(providerDefs, result.Providers)
+			// A bare provider name with no local or URL-resolved definition
+			// falls back to the definition the scaffold embeds in this binary
+			// (providers/<name>.yaml): workspace preparation layers providers/
+			// in CI, but a local per-repo checkout carries only a .gitkeep.
+			providerDefs := appendEmbeddedProviderDefs(localDefs, result.Providers, h.Providers, printer)
+			allDefs, selectedResolved, shadowedResolved = mergeProviderDefs(providerDefs, result.Providers)
+		}
 		if forgePlatform == repos.ForgeForgejo {
 			if err := rejectForgejoTokenUnderOtherKey(allDefs); err != nil {
 				printer.StepFail("A provider references FORGEJO_TOKEN outside a FORGEJO_TOKEN credential")
@@ -5343,7 +5367,7 @@ func emitTranscriptErrorsAt(tx agentruntime.TranscriptHandler, w io.Writer, summ
 // setting gets full and no line, so it logs exactly as before. runAgent
 // reads the event file before it calls this and fails on an unreadable
 // one; this rule does not rely on that ordering.
-func resolveRunProgressVerbosity(rc runConfig, absFullsendDir, eventFile string) (level, rule string) {
+func resolveRunProgressVerbosity(rc runConfig, absFullsendDir, eventFile string, jiraAccess ...bool) (level, rule string) {
 	source, how, err := artifactRunSource(absFullsendDir, eventFile)
 	if err != nil {
 		if !hasProgressSetting(rc.perRepo) {
@@ -5352,6 +5376,12 @@ func resolveRunProgressVerbosity(rc runConfig, absFullsendDir, eventFile string)
 		return config.ProgressVerbosityQuiet, "Progress log: quiet (the run source could not be resolved: the event file could not be read)"
 	}
 	level, err = config.ResolveProgressVerbosity(rc.perRepo, source)
+	if err == nil && len(jiraAccess) > 0 && jiraAccess[0] {
+		var jiraLevel string
+		jiraLevel, err = config.ResolveProgressVerbosity(rc.perRepo, "jira")
+		level = config.StricterProgressVerbosity(level, jiraLevel)
+		how += "; also applying Jira access restrictions"
+	}
 	if err != nil {
 		return config.ProgressVerbosityQuiet, "Progress log: quiet (the progress setting could not be resolved: " +
 			agentruntime.SanitizeOutput(err.Error()) + ")"

@@ -47,6 +47,11 @@ live PR/MR and returns its validated Jira origin as JSON before Jira secrets
 are forwarded. See [Jira origin in fix runs](run.md#jira-origin-in-fix-runs)
 for flags, statuses, and configuration requirements.
 
+Managed CI also passes a fresh host-only `run --artifact-policy-file` to
+`prepare-artifacts --run-policy-file`. This preserves the actual run's
+Jira restrictions when preparing artifacts. A missing, empty, or invalid
+policy file leaves the artifact directory empty and exits non-zero.
+
 ## Global flags
 
 All commands that interact with GitHub resolve authentication via `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token` (in that order). Explicit token flags such as `--token` and `--forge-token` override the chain. For GitLab, set `GITLAB_TOKEN` or pass `--gitlab-token` to `repos` subcommands. The CLI runs preflight checks and tells you exactly which OAuth scopes are missing before making any changes.
