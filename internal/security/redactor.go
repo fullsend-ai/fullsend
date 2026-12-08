@@ -309,6 +309,16 @@ const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
 // entry in defaultStructuralPatterns explains why each branch exists and why the
 // bounded branches come first.
 //
+// The bounded branches below end in `\r?$` and depend on the (?m) flag that
+// defaultStructuralPatterns prepends when it compiles every structural pattern:
+// with it, $ matches at each line end, so `\r?$` accepts an LF or a CRLF line
+// end; without it, $ matches only at end of text and those branches would match
+// nothing mid-document. If this pattern is ever compiled somewhere without the
+// (?m) prefix, re-check every `$` here. The boundary-free last-resort branches
+// (the trailing-backslash branch and the final single-line branch) are what mask
+// a value followed by prose rather than a field or line end, so they are not
+// redundant with the bounded branches.
+//
 // The single-line fallback — the last branch — ends at the value's own closing
 // quote and never consumes the text after it. Consuming that text would make the
 // match non-overlapping over the later sensitive field it swallowed, so a line
