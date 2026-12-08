@@ -60,6 +60,17 @@ func (c *JiraClient) MoveIssue(ctx context.Context, sourceProject string, number
 	if it := raw.Fields.IssueType; it != nil && it.Subtask {
 		return nil, fmt.Errorf("refusing to move sub-task %s: destination create requires a parent in the destination project", issueKey(sourceProject, number))
 	}
+	if raw.Fields.Security != nil {
+		label := strings.TrimSpace(raw.Fields.Security.Name)
+		if label == "" {
+			label = strings.TrimSpace(raw.Fields.Security.ID)
+		}
+		if label == "" {
+			label = "unknown"
+		}
+		return nil, fmt.Errorf("refusing to move %s: issue has security level %q; destination create cannot preserve it",
+			issueKey(sourceProject, number), label)
+	}
 
 	self, err := c.AuthenticatedUser(ctx)
 	if err != nil {
@@ -180,7 +191,7 @@ func (c *JiraClient) jiraDestFromSourceComments(ctx context.Context, sourceProje
 		if err != nil {
 			return nil, fmt.Errorf("recorded destination %s: %w", marker.Dest, err)
 		}
-		return issue, nil
+		return jiraRecordedDestInTarget(issue, marker.Dest, targetProject)
 	}
 	return nil, nil
 }
@@ -210,11 +221,58 @@ func (c *JiraClient) jiraDestFromSourceProperty(ctx context.Context, sourceProje
 	if err != nil {
 		return nil, fmt.Errorf("recorded destination %s: %w", marker.Dest, err)
 	}
-	wantSource := issueKey(sourceProject, number)
-	if strings.Contains(string(issue.Body), "Moved from "+wantSource) {
-		return issue, nil
+	if _, err := jiraRecordedDestInTarget(issue, marker.Dest, targetProject); err != nil {
+		return nil, err
 	}
-	return nil, nil
+	if !jiraBodyNamesMovedFrom(issue.Body, issueKey(sourceProject, number)) {
+		return nil, nil
+	}
+	return issue, nil
+}
+
+// jiraRecordedDestInTarget returns dest when it still lives in
+// targetProject. Jira resolves historical keys after later moves, so a
+// recorded OPS-1 may now be SEC-9; reuse would comment and close against
+// the relocated issue.
+func jiraRecordedDestInTarget(dest *Issue, recordedKey, targetProject string) (*Issue, error) {
+	if dest == nil {
+		return nil, fmt.Errorf("recorded destination %s: missing issue", recordedKey)
+	}
+	if strings.TrimSpace(dest.ProjectKey) == "" {
+		return nil, fmt.Errorf("recorded destination %s has no project key", recordedKey)
+	}
+	if !strings.EqualFold(dest.ProjectKey, targetProject) {
+		now := dest.Key
+		if now == "" {
+			now = recordedKey
+		}
+		return nil, fmt.Errorf("recorded destination %s now lives in project %q (now %s): refusing to reuse it as a move to %s",
+			recordedKey, dest.ProjectKey, now, targetProject)
+	}
+	return dest, nil
+}
+
+// jiraBodyNamesMovedFrom reports whether body names sourceKey as the
+// move source. The match requires a boundary after the key so
+// "Moved from PROJ-42" does not match "Moved from PROJ-420".
+func jiraBodyNamesMovedFrom(body Body, sourceKey string) bool {
+	needle := "Moved from " + sourceKey
+	s := string(body)
+	for {
+		i := strings.Index(s, needle)
+		if i < 0 {
+			return false
+		}
+		rest := s[i+len(needle):]
+		if rest == "" {
+			return true
+		}
+		switch rest[0] {
+		case '.', ' ', '\t', '\n', '\r':
+			return true
+		}
+		s = s[i+1:]
+	}
 }
 
 func (c *JiraClient) recordMoveProperty(ctx context.Context, issueKey string, marker moveMarker) error {

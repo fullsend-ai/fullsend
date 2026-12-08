@@ -749,10 +749,16 @@ A private issue is not moved into a public repository. A GitLab
 confidential issue is refused, because destination create cannot
 preserve confidentiality. A GitHub pull request number is refused. A
 Jira sub-task is refused, because destination create requires a parent
-in the destination project. The destination Jira issue uses the source
-issue type when it is set, otherwise `Task`. Closing the source uses the
-same Done/Closed/Resolved discovery as `fullsend issues transition
---state closed`.
+in the destination project. A Jira issue with a security level is
+refused, because destination create cannot preserve it. The destination
+Jira issue uses the source issue type when it is set, otherwise `Task`.
+Closing the source uses the same Done/Closed/Resolved discovery as
+`fullsend issues transition --state closed`.
+
+A recorded Jira destination is reused only while it still lives in the
+`--target` project. If that issue later moved (Jira keeps the old key),
+the command refuses instead of commenting on the relocated issue or
+closing the source against it.
 
 `--dry-run` prints the plan as JSON (`dry_run: true`, no destination
 number or URL) without mutating issues.

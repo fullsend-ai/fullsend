@@ -80,7 +80,8 @@ A private issue is not moved into a public repository. A GitLab
 confidential issue is refused: destination create cannot preserve
 confidentiality. A GitHub pull request number is refused. A Jira
 sub-task is refused: destination create requires a parent in the
-destination project.
+destination project. A Jira issue with a security level is refused:
+destination create cannot preserve it.
 
 GitHub and GitLab record the move with a hidden <!-- fullsend:move:... -->
 marker. Jira has no HTML comments, so the same payload is stored as the
@@ -325,8 +326,5 @@ func parseJiraIssueRef(ref string) (string, int, error) {
 }
 
 func validJiraProjectKey(project string) bool {
-	if project == "" || strings.TrimSpace(project) != project {
-		return false
-	}
-	return !strings.ContainsAny(project, "/# \t\n\r")
+	return config.ValidJiraProjectKey(project)
 }

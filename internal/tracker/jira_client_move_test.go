@@ -632,6 +632,155 @@ func TestJiraDestBody(t *testing.T) {
 	}
 }
 
+func TestJiraClient_MoveIssue_SecurityLevelRefused(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	f.Issues["PROJ-42"].Fields.Security = &jira.SecurityLevel{ID: "10000", Name: "Reporter Only"}
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "security level") || !strings.Contains(err.Error(), "Reporter Only") {
+		t.Fatalf("error = %v, want security-level refusal", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created dest for a restricted issue")
+	}
+	if got := f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key; got != "new" {
+		t.Fatalf("source status category = %q, want unchanged", got)
+	}
+	if bodies := commentBodies(t, f, "PROJ-42"); len(bodies) != 0 {
+		t.Fatalf("commented on source: %v", bodies)
+	}
+}
+
+func relocateRecordedJiraDest(t *testing.T, f *FakeJiraClient, recordedKey, newKey string) {
+	t.Helper()
+	issue, ok := f.Issues[recordedKey]
+	if !ok {
+		t.Fatalf("recorded dest %s missing", recordedKey)
+	}
+	project, _, err := splitJiraKey(newKey)
+	if err != nil {
+		t.Fatalf("splitJiraKey(%q): %v", newKey, err)
+	}
+	issue.Key = newKey
+	issue.Fields.Project = &jira.ProjectRef{Key: project}
+}
+
+func TestJiraClient_MoveIssue_RecordedDestRelocated(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS"); err != nil {
+		t.Fatalf("first MoveIssue: %v", err)
+	}
+	f.CreateIssueError = errors.New("must not create again")
+	f.Issues["PROJ-42"].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+	relocateRecordedJiraDest(t, f, "OPS-1", "SEC-9")
+	srcComments := len(commentBodies(t, f, "PROJ-42"))
+	dstComments := len(commentBodies(t, f, "OPS-1"))
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "SEC") {
+		t.Fatalf("error = %v, want relocated dest refusal", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	if got := f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key; got != "new" {
+		t.Fatalf("source status category = %q, want unchanged", got)
+	}
+	if got := len(commentBodies(t, f, "PROJ-42")); got != srcComments {
+		t.Fatalf("source comments = %d, want %d", got, srcComments)
+	}
+	if got := len(commentBodies(t, f, "OPS-1")); got != dstComments {
+		t.Fatalf("dest comments = %d, want %d", got, dstComments)
+	}
+}
+
+func TestJiraClient_MoveIssue_PropertyDestRelocated(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS"); err != nil {
+		t.Fatalf("first MoveIssue: %v", err)
+	}
+	f.Comments = nil
+	f.CommentProperties = nil
+	f.CreateIssueError = errors.New("must not create again")
+	f.Issues["PROJ-42"].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+	relocateRecordedJiraDest(t, f, "OPS-1", "SEC-9")
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "SEC") {
+		t.Fatalf("error = %v, want relocated dest refusal", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	if got := f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key; got != "new" {
+		t.Fatalf("source status category = %q, want unchanged", got)
+	}
+	if bodies := commentBodies(t, f, "PROJ-42"); len(bodies) != 0 {
+		t.Fatalf("commented on source: %v", bodies)
+	}
+	if bodies := commentBodies(t, f, "OPS-1"); len(bodies) != 0 {
+		t.Fatalf("commented on dest: %v", bodies)
+	}
+}
+
+func TestJiraClient_MoveIssue_RecordedDestMissingProjectKey(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	if _, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS"); err != nil {
+		t.Fatalf("first MoveIssue: %v", err)
+	}
+	f.CreateIssueError = errors.New("must not create again")
+	f.Issues["PROJ-42"].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+	f.Issues["OPS-1"].Fields.Project = nil
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "no project key") {
+		t.Fatalf("error = %v, want missing project key", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	if got := f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key; got != "new" {
+		t.Fatalf("source status category = %q, want unchanged", got)
+	}
+}
+
+func TestJiraClient_MoveIssue_PrefixOverlapDoesNotReuseDest(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	seedOpenJiraIssue(t, f, "OPS-1", "unrelated", "Moved from PROJ-420. Comments on the original were not copied.", "Task")
+	if err := f.SetEntityProperty(context.Background(), "PROJ-42", movePropertyKey, moveMarker{Dest: "OPS-1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestNumber != 2 {
+		t.Fatalf("DestNumber = %d, want a new copy instead of the prefix-overlapping OPS-1", got.DestNumber)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	if got := f.Issues["OPS-1"].Fields.Status.StatusCategory.Key; got != "new" {
+		t.Fatalf("unrelated dest status = %q, want unchanged", got)
+	}
+}
+
+func TestJiraBodyNamesMovedFrom(t *testing.T) {
+	if !jiraBodyNamesMovedFrom("Moved from PROJ-42. Comments on the original were not copied.", "PROJ-42") {
+		t.Fatal("want match for generated footer")
+	}
+	if jiraBodyNamesMovedFrom("Moved from PROJ-420. Comments on the original were not copied.", "PROJ-42") {
+		t.Fatal("prefix overlap matched PROJ-420")
+	}
+	if !jiraBodyNamesMovedFrom("see Moved from PROJ-42\nnext", "PROJ-42") {
+		t.Fatal("want match at line end")
+	}
+	if jiraBodyNamesMovedFrom("no provenance", "PROJ-42") {
+		t.Fatal("matched missing footer")
+	}
+}
+
 func TestJiraClient_MoveIssue_SourceAlreadyInDestination(t *testing.T) {
 	c, f := newJiraMoveClient(t)
 	// PROJ-42 is a historical key: the issue now lives in OPS as OPS-7.

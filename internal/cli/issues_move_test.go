@@ -556,7 +556,7 @@ func TestRunIssuesMove_JiraSameProject(t *testing.T) {
 	cfg := &issuesMoveConfig{
 		trackerName:      trackerJira,
 		source:           "PROJ-42",
-		target:           "proj",
+		target:           "PROJ",
 		testClient:       tc,
 		testWriter:       &bytes.Buffer{},
 		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
@@ -658,11 +658,17 @@ func TestParseJiraIssueRef(t *testing.T) {
 func TestValidJiraProjectKey(t *testing.T) {
 	assert.True(t, validJiraProjectKey("OPS"))
 	assert.True(t, validJiraProjectKey("AISDLC"))
+	assert.True(t, validJiraProjectKey("FOO_BAR"))
 	assert.False(t, validJiraProjectKey(""))
 	assert.False(t, validJiraProjectKey(" OPS"))
 	assert.False(t, validJiraProjectKey("O P"))
 	assert.False(t, validJiraProjectKey("acme/gadgets"))
 	assert.False(t, validJiraProjectKey("PROJ#1"))
+	assert.False(t, validJiraProjectKey("proj"))
+	assert.False(t, validJiraProjectKey("FOO-BAR"))
+	assert.False(t, validJiraProjectKey("1ABC"))
+	assert.False(t, validJiraProjectKey("FOO;rm"))
+	assert.False(t, validJiraProjectKey(".."))
 }
 
 func TestRunIssuesMove_JiraDeniedSource(t *testing.T) {
