@@ -108,6 +108,10 @@ func composeAgentBlocks(h *Harness, opts ComposeOpts) (*Harness, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Snapshot the block's declared field values before its skill
+		// sources are absolutized against the workspace root below: Lint()
+		// must judge the declared values, not the resolved ones (#8723).
+		block.captureFieldTypeViolations()
 		// allow_runtime_fetch: false turns runtime fetch off on purpose, so
 		// nothing below that block counts as dropped.
 		if b.Sets("allow_runtime_fetch") && !block.AllowRuntimeFetch {
@@ -133,7 +137,6 @@ func composeAgentBlocks(h *Harness, opts ComposeOpts) (*Harness, error) {
 			return nil, err
 		}
 		block.captureDeprecatedIssueURL()
-		block.captureFieldTypeViolations()
 		own := len(block.issueURLDiags)
 		ownFieldTypes := len(block.fieldTypeDiags)
 		if err := mergeBaseIntoChild(base, block); err != nil {

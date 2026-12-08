@@ -322,6 +322,11 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	if err != nil {
 		return nil, nil, err
 	}
+	// Snapshot the declared field values before composition rewrites them
+	// (skill sources absolutized below, URL fetches replacing scripts and
+	// resources with cache paths): Lint() must judge the declared values,
+	// not the resolved ones (#8723).
+	child.captureFieldTypeViolations()
 	// A local harness's relative skill paths are resolved against the
 	// workspace root now, so every merge below compares declared names;
 	// ResolveRelativeTo later finds them absolute. The root comes from the
@@ -597,6 +602,10 @@ func loadBaseChain(
 		if err != nil {
 			return nil, nil, fmt.Errorf("parsing base harness from %s: %w", cleanURL, err)
 		}
+		// Snapshot the base's declared field values before the fetch steps
+		// below rewrite them to cache paths or clear agent_input: Lint()
+		// must judge the declared values, not the resolved ones (#8723).
+		base.captureFieldTypeViolations()
 
 		// Resolve script fields in the base by fetching them from the base's
 		// source URL. Must run before resolveBaseForgeAndOverlays, which nils
@@ -723,6 +732,10 @@ func loadBaseChain(
 		if err != nil {
 			return nil, nil, fmt.Errorf("loading base harness %s: %w", resolvedBasePath, err)
 		}
+		// Snapshot the base's declared field values before its skill sources
+		// are absolutized against the workspace root below: Lint() must
+		// judge the declared values, not the resolved ones (#8723).
+		base.captureFieldTypeViolations()
 		// Same root as the child's skills: a local base's relative skill
 		// paths resolve against the workspace root after the merge.
 		if opts.WorkspaceRoot != "" {
