@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,8 +22,10 @@ import (
 // as project components on GitHub or GitLab. It differs from 1 (any other
 // error) and IssueTargetDeniedExitCode so a tracker-agnostic script can
 // tell "this tracker has no such concept" apart from a failure or a
-// denial, without the command ever reporting a successful no-op.
-const IssueOperationUnsupportedExitCode = 13
+// denial, without the command ever reporting a successful no-op. It is
+// distinct from LabelSkippedExitCode (13), the "label does not exist"
+// code of add-label --only-if-exists.
+const IssueOperationUnsupportedExitCode = 14
 
 // issueOperationUnsupportedError reports an operation the tracker does
 // not support. It matches tracker.ErrNotSupported and carries
@@ -51,7 +54,7 @@ type componentOp struct {
 	verb   string // "add" or "remove", used in messages
 	header string // printer header
 	done   string // printer step text; %q is the component, %s the issue
-	apply  func(ctx context.Context, c tracker.Componenter, project string, number int, component string) error
+	apply  func(ctx context.Context, c tracker.Componenter, project string, number int, component string, authorize tracker.ProjectAuthorizer) error
 }
 
 var (
@@ -60,8 +63,8 @@ var (
 		verb:   "add",
 		header: "Add Component",
 		done:   "Component %q is on %s",
-		apply: func(ctx context.Context, c tracker.Componenter, project string, number int, component string) error {
-			return c.AddIssueComponent(ctx, project, number, component)
+		apply: func(ctx context.Context, c tracker.Componenter, project string, number int, component string, authorize tracker.ProjectAuthorizer) error {
+			return c.AddIssueComponent(ctx, project, number, component, authorize)
 		},
 	}
 	componentRemove = componentOp{
@@ -69,8 +72,8 @@ var (
 		verb:   "remove",
 		header: "Remove Component",
 		done:   "Component %q is not on %s",
-		apply: func(ctx context.Context, c tracker.Componenter, project string, number int, component string) error {
-			return c.RemoveIssueComponent(ctx, project, number, component)
+		apply: func(ctx context.Context, c tracker.Componenter, project string, number int, component string, authorize tracker.ProjectAuthorizer) error {
+			return c.RemoveIssueComponent(ctx, project, number, component, authorize)
 		},
 	}
 )
@@ -123,14 +126,16 @@ by someone else are kept. Repeating the command leaves the same final
 state.
 
 Only Jira has project components. With --tracker github or gitlab the
-command sends no request and exits with status 13.
+command sends no request and exits with status 14.
 
 --project is the Jira project key (e.g. "PROJ"), defaults to
 tracker.jira.project, and the issue is PROJ-<number>. The project must be
 allowed by the Jira connection's allowed_targets, checked before any
 request is sent. The issue's current project, which can differ from
---project after a move, must be allowed too: the issue is read once,
-using the key built from --project, before any component change. A
+--project after a move, must be allowed too: it is checked on the same
+read of the issue that the component change is resolved from, before any
+update is sent. A move between that read and the update cannot be
+guarded, so restrict the credential's writable projects as well. A
 denied project, whether refused by allowed_targets or by Jira with HTTP
 403, exits with status 12. Other failures exit with status 1.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -138,7 +143,7 @@ denied project, whether refused by allowed_targets or by Jira with HTTP
 		},
 	}
 
-	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira (github and gitlab exit with status 13; required unless a default is set via config)")
+	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira (github and gitlab exit with status 14; required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", "Jira project key (default: tracker.jira.project, or the one project of the Jira sources on connections.jira)")
 	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
 	cmd.Flags().StringVar(&cfg.component, "component", "", "component name, matched exactly (required)")
@@ -196,13 +201,20 @@ func runIssuesComponent(ctx context.Context, cfg *issuesComponentConfig, op comp
 
 	ref := issueRef(trackerName, project, cfg.number)
 	printer.Header(op.header)
-	if err := checkJiraIssueCurrentProject(ctx, tc, ref, project, cfg.number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
-		if forge.IsForbidden(err) {
-			return issueComponentRefused(op, component, ref, err)
+	// The issue's current project is authorized from the read the
+	// component change itself is resolved from, so a move between two
+	// separate reads cannot bypass allowed_targets.
+	authorize := func(issueProject string) error {
+		if issueProject == "" {
+			return issueTargetDenied("Jira issue %s did not report its project, so it cannot be checked against allowed_targets", ref)
 		}
-		return err
+		return checkJiraIssueTarget(issueProject, cfg.fullsendDir, cfg.testConfigReader)
 	}
-	if err := op.apply(ctx, componenter, project, cfg.number, component); err != nil {
+	if err := op.apply(ctx, componenter, project, cfg.number, component, authorize); err != nil {
+		var denied *issueTargetDeniedError
+		if errors.As(err, &denied) {
+			return err
+		}
 		if forge.IsForbidden(err) {
 			return issueComponentRefused(op, component, ref, err)
 		}
@@ -259,13 +271,13 @@ tracker.jira.project. Read an issue's current components with
 "fullsend issues get", whose Jira output includes "components".
 
 Only Jira has project components. With --tracker github or gitlab the
-command sends no request and exits with status 13.`,
+command sends no request and exits with status 14.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesListComponents(cmd.Context(), &cfg)
 		},
 	}
 
-	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira (github and gitlab exit with status 13; required unless a default is set via config)")
+	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira (github and gitlab exit with status 14; required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", "Jira project key (default: tracker.jira.project, or the one project of the Jira sources on connections.jira)")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)

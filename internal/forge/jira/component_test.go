@@ -3,6 +3,7 @@ package jira
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -167,7 +168,7 @@ func TestAddIssueComponent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := tc.srv
-			err := s.start(t).AddIssueComponent(context.Background(), "PROJ-7", tc.component)
+			err := s.start(t).AddIssueComponent(context.Background(), "PROJ-7", tc.component, nil)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -237,7 +238,7 @@ func TestRemoveIssueComponent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := tc.srv
-			err := s.start(t).RemoveIssueComponent(context.Background(), "PROJ-7", tc.component)
+			err := s.start(t).RemoveIssueComponent(context.Background(), "PROJ-7", tc.component, nil)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -253,6 +254,53 @@ func TestRemoveIssueComponent(t *testing.T) {
 			assert.Zero(t, s.projectQueries, "removing never reads the project components")
 		})
 	}
+}
+
+// TestComponentAuthorize checks that authorize sees the project reported by
+// the read the change is resolved from, and that a refusal leaves the
+// issue untouched, even when the change would be a no-op.
+func TestComponentAuthorize(t *testing.T) {
+	refused := errors.New("project not allowed")
+	for _, tc := range []struct {
+		name        string
+		issue       string
+		component   string
+		wantProject string
+	}{
+		{"key", issueWithBackend, "Frontend", "PROJ"},
+		{"id only", `{"key":"PROJ-7","fields":{"project":{"id":"10"},"components":[]}}`, "Frontend", "10"},
+		{"not reported", `{"key":"PROJ-7","fields":{}}`, "Frontend", ""},
+		{"no-op change", issueWithBackend, "Backend", "PROJ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, op := range []string{"add", "remove"} {
+				s := &componentServer{issue: tc.issue, project: projectComponents}
+				client := s.start(t)
+				var seen []string
+				authorize := func(project string) error {
+					seen = append(seen, project)
+					return refused
+				}
+				var err error
+				if op == "add" {
+					err = client.AddIssueComponent(context.Background(), "PROJ-7", tc.component, authorize)
+				} else {
+					err = client.RemoveIssueComponent(context.Background(), "PROJ-7", tc.component, authorize)
+				}
+				require.ErrorIs(t, err, refused, op)
+				assert.Equal(t, []string{tc.wantProject}, seen, op)
+				assert.Empty(t, s.puts, "%s sends no update", op)
+				assert.Zero(t, s.projectQueries, "%s reads no project components", op)
+			}
+		})
+	}
+
+	t.Run("allowed", func(t *testing.T) {
+		s := &componentServer{issue: issueWithBackend, project: projectComponents}
+		err := s.start(t).AddIssueComponent(context.Background(), "PROJ-7", "Frontend", func(string) error { return nil })
+		require.NoError(t, err)
+		assert.Len(t, s.puts, 1)
+	})
 }
 
 func TestFindComponent(t *testing.T) {

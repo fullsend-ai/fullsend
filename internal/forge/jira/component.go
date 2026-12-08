@@ -33,10 +33,21 @@ func (c *LiveClient) ListProjectComponents(ctx context.Context, projectIDOrKey s
 //
 // The update uses Jira's incremental "add" operation, so a component
 // association made concurrently by someone else is kept.
-func (c *LiveClient) AddIssueComponent(ctx context.Context, issueIDOrKey, name string) error {
+//
+// authorize, when non-nil, is called with the project key (or ID) the
+// issue reports in the very read this operation acts on ("" when it
+// reports none), before the component is looked up or any update is sent.
+// Its error is returned unchanged and nothing is written. A move between
+// that read and the update cannot be guarded.
+func (c *LiveClient) AddIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
 	issue, err := c.GetIssue(ctx, issueIDOrKey)
 	if err != nil {
 		return err
+	}
+	if authorize != nil {
+		if err := authorize(issueProject(issue)); err != nil {
+			return err
+		}
 	}
 	if _, ok := FindComponent(issue.Fields.Components, name); ok {
 		return nil
@@ -67,10 +78,17 @@ func (c *LiveClient) AddIssueComponent(ctx context.Context, issueIDOrKey, name s
 //
 // The update uses Jira's incremental "remove" operation, so a component
 // association made concurrently by someone else is kept.
-func (c *LiveClient) RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string) error {
+//
+// authorize is called as in AddIssueComponent, before any update is sent.
+func (c *LiveClient) RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
 	issue, err := c.GetIssue(ctx, issueIDOrKey)
 	if err != nil {
 		return err
+	}
+	if authorize != nil {
+		if err := authorize(issueProject(issue)); err != nil {
+			return err
+		}
 	}
 	component, ok := FindComponent(issue.Fields.Components, name)
 	if !ok {

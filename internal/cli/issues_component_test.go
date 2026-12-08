@@ -181,11 +181,57 @@ func TestRunIssuesComponent_MovedIssueDenied(t *testing.T) {
 	}
 }
 
-// forbiddenReadClient refuses every issue read with a Jira HTTP 403.
+// forbiddenReadClient refuses the issue read of every component change
+// with a Jira HTTP 403.
 type forbiddenReadClient struct{ *tracker.JiraClient }
 
-func (forbiddenReadClient) GetIssue(context.Context, string, int) (*tracker.Issue, error) {
-	return nil, fmt.Errorf("jira api: 403: %w", forge.ErrForbidden)
+func (forbiddenReadClient) AddIssueComponent(context.Context, string, int, string, tracker.ProjectAuthorizer) error {
+	return fmt.Errorf("get issue: jira api: 403: %w", forge.ErrForbidden)
+}
+
+func (forbiddenReadClient) RemoveIssueComponent(context.Context, string, int, string, tracker.ProjectAuthorizer) error {
+	return fmt.Errorf("get issue: jira api: 403: %w", forge.ErrForbidden)
+}
+
+// racingClient models an issue that moves from an allowed project to a
+// disallowed one between two reads: a separate GetIssue reports PROJ, but
+// the read a component change resolves from reports SEC. The change must be
+// authorized from the latter.
+type racingClient struct {
+	*tracker.JiraClient
+	writes int
+}
+
+func (c *racingClient) AddIssueComponent(_ context.Context, _ string, _ int, _ string, authorize tracker.ProjectAuthorizer) error {
+	if err := authorize("SEC"); err != nil {
+		return err
+	}
+	c.writes++
+	return nil
+}
+
+func (c *racingClient) RemoveIssueComponent(_ context.Context, _ string, _ int, _ string, authorize tracker.ProjectAuthorizer) error {
+	if err := authorize("SEC"); err != nil {
+		return err
+	}
+	c.writes++
+	return nil
+}
+
+func TestRunIssuesComponent_MovedDuringOperationDenied(t *testing.T) {
+	for _, op := range []componentOp{componentAdd, componentRemove} {
+		t.Run(op.verb, func(t *testing.T) {
+			tc, fake := newComponentJiraFake(t)
+			rc := &racingClient{JiraClient: tc.(*tracker.JiraClient)}
+			cfg := componentCfg(rc, "PROJ", "keep")
+			cfg.testConfigReader = jiraCreateConfig(t, "PROJ", "PROJ")
+			err := runIssuesComponent(context.Background(), &cfg, op)
+			assertIssueTargetDenied(t, err)
+			assert.Contains(t, err.Error(), `Jira project "SEC" is not allowed`)
+			assert.Zero(t, rc.writes)
+			assert.Zero(t, fake.ComponentWrites)
+		})
+	}
 }
 
 func TestRunIssuesComponent_Refusal(t *testing.T) {
@@ -212,7 +258,7 @@ func TestRunIssuesComponent_Refusal(t *testing.T) {
 	err = runIssuesComponent(context.Background(), &cfg, componentRemove)
 	assertNotIssueTargetDenied(t, err)
 	assert.True(t, tracker.IsNotFound(err))
-	assert.Contains(t, err.Error(), "read PROJ-99")
+	assert.Contains(t, err.Error(), "get issue PROJ-99")
 }
 
 func TestRunIssuesComponent_Unsupported(t *testing.T) {

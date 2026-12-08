@@ -355,10 +355,19 @@ func (f *FakeJiraClient) ListProjectComponents(_ context.Context, projectIDOrKey
 // AddIssueComponent mirrors jira.LiveClient.AddIssueComponent: an already
 // present component is left alone and not counted in ComponentWrites, and
 // a component the issue's project does not define is a not-found error.
-func (f *FakeJiraClient) AddIssueComponent(ctx context.Context, issueIDOrKey, name string) error {
+func (f *FakeJiraClient) AddIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
 	issue, err := f.GetIssue(ctx, issueIDOrKey)
 	if err != nil {
 		return err
+	}
+	if authorize != nil {
+		project := ""
+		if issue.Fields.Project != nil {
+			project = issue.Fields.Project.Key
+		}
+		if err := authorize(project); err != nil {
+			return err
+		}
 	}
 	if _, ok := jira.FindComponent(issue.Fields.Components, name); ok {
 		return nil
@@ -385,10 +394,19 @@ func (f *FakeJiraClient) AddIssueComponent(ctx context.Context, issueIDOrKey, na
 
 // RemoveIssueComponent mirrors jira.LiveClient.RemoveIssueComponent: an
 // absent component is left alone and not counted in ComponentWrites.
-func (f *FakeJiraClient) RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string) error {
+func (f *FakeJiraClient) RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
 	issue, err := f.GetIssue(ctx, issueIDOrKey)
 	if err != nil {
 		return err
+	}
+	if authorize != nil {
+		project := ""
+		if issue.Fields.Project != nil {
+			project = issue.Fields.Project.Key
+		}
+		if err := authorize(project); err != nil {
+			return err
+		}
 	}
 	if _, ok := jira.FindComponent(issue.Fields.Components, name); !ok {
 		return nil

@@ -272,17 +272,29 @@ type Component struct {
 // define fails with an error satisfying IsNotFound.
 //
 // Authorizing the issue's project against the caller's allowlist is the
-// caller's job, not the implementation's.
+// caller's job, not the implementation's. Because the project an issue
+// belongs to can change between two reads, add and remove take a
+// ProjectAuthorizer that the implementation calls with the project
+// reported by the same read it resolves the change from, before any
+// update is sent.
 type Componenter interface {
 	// ListProjectComponents returns the components defined in project.
 	ListProjectComponents(ctx context.Context, project string) ([]Component, error)
 	// AddIssueComponent adds component to the issue (project, number),
-	// keeping its other components.
-	AddIssueComponent(ctx context.Context, project string, number int, component string) error
+	// keeping its other components. A non-nil authorize is called first
+	// (see ProjectAuthorizer); its error is returned and nothing changes.
+	AddIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error
 	// RemoveIssueComponent removes component from the issue (project,
-	// number), keeping its other components.
-	RemoveIssueComponent(ctx context.Context, project string, number int, component string) error
+	// number), keeping its other components. authorize is applied as in
+	// AddIssueComponent.
+	RemoveIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error
 }
+
+// ProjectAuthorizer decides whether a change may be made to an issue in
+// the project the tracker reports for it, which can differ from the
+// project the caller addressed after a move. It receives "" when the
+// tracker reports no project. A non-nil error refuses the change.
+type ProjectAuthorizer func(issueProject string) error
 
 // LabelSpec is the metadata a label definition is created with.
 type LabelSpec struct {

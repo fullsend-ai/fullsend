@@ -61,8 +61,8 @@ type jiraClient interface {
 	AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	ListProjectComponents(ctx context.Context, projectIDOrKey string) ([]jira.Component, error)
-	AddIssueComponent(ctx context.Context, issueIDOrKey, name string) error
-	RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string) error
+	AddIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error
+	RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error
 	LabelExists(ctx context.Context, label string) (bool, error)
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
@@ -544,16 +544,18 @@ func (c *JiraClient) ListProjectComponents(ctx context.Context, project string) 
 // AddIssueComponent adds a project component to a Jira work item,
 // preserving its other components. It implements Componenter; an already
 // present component sends no update, and a component the issue's project
-// does not define is an error satisfying IsNotFound.
-func (c *JiraClient) AddIssueComponent(ctx context.Context, project string, number int, component string) error {
-	return wrapNotFound(c.jira.AddIssueComponent(ctx, issueKey(project, number), component))
+// does not define is an error satisfying IsNotFound. authorize is applied
+// as described on Componenter.
+func (c *JiraClient) AddIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error {
+	return wrapNotFound(c.jira.AddIssueComponent(ctx, issueKey(project, number), component, authorize))
 }
 
 // RemoveIssueComponent removes a component from a Jira work item,
 // preserving its other components. It implements Componenter; an absent
-// component sends no update.
-func (c *JiraClient) RemoveIssueComponent(ctx context.Context, project string, number int, component string) error {
-	return wrapNotFound(c.jira.RemoveIssueComponent(ctx, issueKey(project, number), component))
+// component sends no update. authorize is applied as described on
+// Componenter.
+func (c *JiraClient) RemoveIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error {
+	return wrapNotFound(c.jira.RemoveIssueComponent(ctx, issueKey(project, number), component, authorize))
 }
 
 // LabelExists implements LabelCatalog. Jira labels have no per-project

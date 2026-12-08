@@ -579,14 +579,16 @@ To read the components an issue has now, use
 `components`.
 
 Only Jira has project components. With `--tracker github` or
-`--tracker gitlab`, the command sends no request and exits with code `13`,
+`--tracker gitlab`, the command sends no request and exits with code `14`,
 so a script can tell a tracker without components apart from a failure.
+Exit code `14` is distinct from `13`, which `add-label --only-if-exists`
+uses for a skipped add.
 
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `13` |
+| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `14` |
 | `--project` | No | Jira project key (default: `tracker.jira.project`) |
 | `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
@@ -629,18 +631,23 @@ missing issue is an error.
 The issue's project must be listed in the Jira connection's
 `allowed_targets.projects`. The command checks it before it sends any
 request. Jira keeps an issue's old keys after the issue moves to another
-project. So both commands also read the issue (one read-only request,
-made with the key built from `--project`) and check the project it
-belongs to now before they change any component. The command exits with
-code `12` and sends no update when:
+project. So both commands check the project the issue belongs to now,
+using the same read of the issue that the component change is resolved
+from, before they send any update. The command exits with code `12` and
+sends no update when:
 
 - `allowed_targets` does not list `--project`, or does not list the
   project the issue belongs to now.
 - Jira does not report the issue's project.
 - Jira refuses the read or the change with HTTP 403.
 
+A move that happens after that read, before Jira applies the update,
+cannot be guarded. Restrict the Jira credential's writable projects to the
+ones in `allowed_targets` as well.
+
 Only Jira has project components. With `--tracker github` or
-`--tracker gitlab`, both commands send no request and exit with code `13`.
+`--tracker gitlab`, both commands send no request and exit with code `14`
+(not `13`, which `add-label --only-if-exists` uses for a skipped add).
 They never report success for a change they cannot make. Every other
 failure exits with code `1`.
 
@@ -651,7 +658,7 @@ project.
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `13` |
+| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `14` |
 | `--project` | No | Jira project key (default: `tracker.jira.project`). Must be listed in `allowed_targets.projects`. The issue is `PROJECT-<number>` |
 | `--number` | Yes | Issue number |
 | `--component` | Yes | Component name, matched exactly |
