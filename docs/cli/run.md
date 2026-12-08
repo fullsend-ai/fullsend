@@ -802,7 +802,8 @@ the credential must be mapped under `env.runner` as `JIRA_TOKEN` (or as both
 own does not satisfy it, and a value present only in the `fullsend run` process environment
 never reaches the pre-script. A retro harness that also sets `RETRO_MODE: summary_only` files no
 issue on a run that originates from the forge and is not treated as a filing opt-in, so it needs
-no credential there; a run that started from a Jira issue (a Jira-originated run, or one whose
+no credential there and its `${JIRA_BASE_URL}` reference resolves empty as well; a run that
+started from a Jira issue (a Jira-originated run, or one whose
 `ORIGINATING_URL` is a Jira issue URL) still posts its summary back to that issue and keeps the
 credential required. See
 [Jira repository secrets in agent runs](../guides/user/jira-integration.md#jira-repository-secrets-in-agent-runs).

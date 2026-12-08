@@ -1045,7 +1045,10 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 	// RETRO_MODE=summary_only bypasses the credential gate, FULLSEND_TRACKER
 	// turns it on, and a Jira ORIGINATING_URL blocks the summary_only
 	// exemption. Clear them alongside the Jira credentials (#9860 review).
-	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", "FULLSEND_TRACKER", "RETRO_MODE", "ORIGINATING_URL"} {
+	// JIRA_BASE_URL joins them because the summary_only subtests below
+	// assert the site-URL reference and the entry the pre-script sees
+	// (#9860 review).
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", "FULLSEND_TRACKER", "RETRO_MODE", "ORIGINATING_URL", "JIRA_BASE_URL"} {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
 	}
@@ -1321,6 +1324,72 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
 		assert.NoFileExists(t, marker, "RETRO_MODE=all files issues, so the credential stays required")
+	})
+
+	// The summary_only exemption must relax the overlay's whole Jira surface,
+	// not only the credential: the documented overlay maps
+	// JIRA_BASE_URL: "${JIRA_BASE_URL}" as well, and jira-retro-ops.lib.sh
+	// requires the site URL only outside summary_only. A repository with
+	// neither the credential nor the JIRA_BASE_URL variable keeps the
+	// overlay, and the unset reference resolves empty and is dropped, so the
+	// pre-script sees the variable absent and the forge summary is still
+	// posted instead of the run aborting in validation (#9860 review).
+	siteURLOverlay := overlay + "    JIRA_BASE_URL: \"${JIRA_BASE_URL}\"\n"
+
+	t.Run("summary_only with an unset JIRA_BASE_URL reference reaches the pre-script", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t,
+			siteURLOverlay+"    FULLSEND_TRACKER: jira\n    RETRO_MODE: summary_only\n",
+			`[ -z "${JIRA_BASE_URL+set}" ] || exit 21`+"\n"+
+				"touch "+marker+"\n")
+		require.NoError(t, run(t, "retro", dir, "github"))
+		assert.FileExists(t, marker, "summary_only needs no site URL, so the reference must not abort validation")
+	})
+
+	// A configured variable survives the exemption untouched: the run keeps
+	// the site URL the repository set.
+	t.Run("summary_only keeps a configured JIRA_BASE_URL", func(t *testing.T) {
+		t.Setenv("JIRA_BASE_URL", "https://example.atlassian.net")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t,
+			siteURLOverlay+"    FULLSEND_TRACKER: jira\n    RETRO_MODE: summary_only\n",
+			`[ "${JIRA_BASE_URL:-}" = "https://example.atlassian.net" ] || exit 22`+"\n"+
+				"touch "+marker+"\n")
+		require.NoError(t, run(t, "retro", dir, "github"))
+		assert.FileExists(t, marker, "a configured site URL reaches the pre-script on an exempt run")
+	})
+
+	// Outside the exemption the site-URL reference stays required: a filing
+	// run (RETRO_MODE=all) with no configured JIRA_BASE_URL fails validation
+	// and names the variable, exactly as it does at the merge base. The
+	// overlay maps no credential, so the site URL is the only failing
+	// reference and the error is deterministic (#9860 review).
+	t.Run("non-summary_only run with an unset JIRA_BASE_URL reference fails before the pre-script", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t,
+			"env:\n  runner:\n    FULLSEND_TRACKER: jira\n    RETRO_MODE: all\n    JIRA_BASE_URL: \"${JIRA_BASE_URL}\"\n",
+			"touch "+marker+"\n")
+		err := run(t, "retro", dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "JIRA_BASE_URL is not set")
+		assert.NoFileExists(t, marker, "a filing run must name the missing site URL before the pre-script")
+	})
+
+	// The relaxation is scoped to the exemption exactly like the credential:
+	// a run that started from a Jira issue keeps the site-URL reference
+	// required even in summary_only, because its summary is posted back to
+	// that issue (#9860 review).
+	t.Run("summary_only with a Jira ORIGINATING_URL keeps the JIRA_BASE_URL reference required", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t,
+			"env:\n  runner:\n    FULLSEND_TRACKER: jira\n    RETRO_MODE: summary_only\n"+
+				"    ORIGINATING_URL: https://example.atlassian.net/browse/ABC-123\n"+
+				"    JIRA_BASE_URL: \"${JIRA_BASE_URL}\"\n",
+			"touch "+marker+"\n")
+		err := run(t, "retro", dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "JIRA_BASE_URL is not set")
+		assert.NoFileExists(t, marker, "a Jira-originated summary keeps the site-URL reference required")
 	})
 }
 

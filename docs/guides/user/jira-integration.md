@@ -838,10 +838,12 @@ pre-script starts. A repository without the overlay runs retro exactly as
 before. `RETRO_MODE: summary_only` is the exception, and only on a run that
 originates from the forge: that mode files no issue and the retro scripts
 skip every Jira requirement, so `fullsend run` does not require a credential
-for it. A run that started from a Jira issue (a Jira-originated run, or a
-manually dispatched one whose `ORIGINATING_URL` is a Jira issue URL) still
-needs a credential in `summary_only`, because its summary is posted back to
-the Jira issue.
+for it, and the overlay's `${JIRA_BASE_URL}` reference resolves empty there
+instead of failing validation (see the `JIRA_BASE_URL` row below). A run
+that started from a Jira issue (a Jira-originated run, or a manually
+dispatched one whose `ORIGINATING_URL` is a Jira issue URL) still needs a
+credential in `summary_only`, because its summary is posted back to the
+Jira issue.
 
 The overlay maps the credentials under the names the retro scripts read:
 
@@ -867,7 +869,9 @@ env:
 A mapping of `FULLSEND_JIRA_TOKEN` on its own does not authenticate the
 pre-script, because the scripts pass only `JIRA_TOKEN` to their auth
 selector. A repository without the credential that keeps the overlay can set
-`RETRO_MODE: summary_only` to post the forge summary without filing issues.
+`RETRO_MODE: summary_only` to post the forge summary without filing issues:
+on a forge-originated run in that mode, both the credential mapping and the
+`${JIRA_BASE_URL}` reference resolve empty instead of failing validation.
 
 Dispatch forwards the Jira credential set to the retro role on
 GitHub-originated events, so the overlay's `env.runner` mapping resolves:
@@ -877,7 +881,7 @@ GitHub-originated events, so the overlay's `env.runner` mapping resolves:
 | `FULLSEND_JIRA_TOKEN` | Repository secret, forwarded as the `jira-token` action input | Yes, unless the OAuth client credentials are used |
 | `FULLSEND_JIRA_EMAIL` | Repository secret, forwarded as `jira-email` | Only for a bot user's token; map it as `JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"`, because the scripts inherit no `FULLSEND_` email. Omit it for a service account |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Repository secrets, forwarded as `jira-client-id` and `jira-client-secret` | Alternative to the token; set both |
-| `JIRA_BASE_URL` | Repository variable (or the `jira_base_url` dispatch input), exported to the retro step only when set | Yes when the overlay references `${JIRA_BASE_URL}`; otherwise set the site URL literally in the overlay |
+| `JIRA_BASE_URL` | Repository variable (or the `jira_base_url` dispatch input), exported to the retro step only when set | Yes when the overlay references `${JIRA_BASE_URL}`; otherwise set the site URL literally in the overlay. Not required on a forge-originated `summary_only` retro: the reference resolves empty there |
 | `RETRO_JIRA_PROJECT` | Retro harness `env.runner` | Yes; it must match `tracker.jira.project` or an allowed target |
 | `FULLSEND_DIR` | Retro harness `env.runner` | Yes; the scripts read `tracker.jira` from it. `fullsend run` expands `${FULLSEND_DIR}` but does not pass it to the scripts unless the overlay maps it |
 | `tracker.jira.base_url`, `tracker.jira.project` | `.fullsend/config.yaml` | Yes, even when polling is disabled; the CLI reads the site, project, allowed targets and API gateway from this block |
@@ -898,9 +902,18 @@ credential set reaches only the retro action input; other forge-originated
 stages still receive no Jira credential.
 
 On a GitLab-originated run the project's CI/CD variables already reach the
-agent job, so the same overlay works without a dispatch change. Jira-originated
-runs are unchanged: they require the credential, and retro is not dispatched
-from Jira.
+agent job, so the same overlay works without a dispatch change. GitLab has
+no dispatch input or repository variable for the site URL: define
+`JIRA_BASE_URL` as a project CI/CD variable (or a group one), or set the
+site URL literally in the overlay. The same applies to the credential —
+define `FULLSEND_JIRA_TOKEN` (or the `FULLSEND_JIRA_CLIENT_ID` /
+`FULLSEND_JIRA_CLIENT_SECRET` pair) as a project CI/CD variable under the
+name the overlay maps. Note that `fullsend repos install` stores the Jira
+secrets as protected, masked variables, and a protected variable reaches
+only pipelines on protected refs (branches or tags): a retro triggered from
+an unprotected branch needs the variable unprotected, or the overlay's
+literal values. Jira-originated runs are unchanged: they require the
+credential, and retro is not dispatched from Jira.
 
 ### Sandbox credentials and network access
 

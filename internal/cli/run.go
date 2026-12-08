@@ -1353,6 +1353,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
 		}
+		// The forge summary_only exemption relaxes the JIRA_BASE_URL
+		// reference too, not just the credential: the retro scripts
+		// require a site URL only outside summary_only, so a repository
+		// with neither the credential nor the JIRA_BASE_URL variable
+		// keeps the documented overlay and still posts its forge summary
+		// instead of failing validation before the pre-script (#9860
+		// review). JIRA_BASE_URL is a workflow-set name, never an
+		// expansion-denied key, so this bypasses no refusal.
+		if summaryOnlyExempt && key == envJiraBaseURL {
+			return os.Getenv(key), true
+		}
 		// Refuse OIDC credential vars and provider-only keys (#5832, #6649).
 		// Unlike expander (which silently returns "" to produce an empty
 		// expansion), lookup returns false so ValidateRunnerEnvWith treats
@@ -1464,6 +1475,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// forge-originated run that does not opt in to Jira filing,
 	// FULLSEND_JIRA_TOKEN is optional too (#9860).
 	dropEmptyOptionalRunnerEnv(effectiveRunnerEnv, validationSource, jiraFilingRequested)
+	// The summary_only exemption resolves an unset ${JIRA_BASE_URL}
+	// reference empty; drop the entry the same way, so the pre-script sees
+	// the variable absent rather than empty (#9860 review).
+	if summaryOnlyExempt {
+		dropEmptyJiraSiteURL(effectiveRunnerEnv)
+	}
 	// A harness that opts in to Jira filing must actually carry a credential
 	// its host-side scripts can read. Validation requires the token only when
 	// the overlay references it, so an OAuth-only overlay with
@@ -4196,6 +4213,20 @@ func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jira
 		if isOptionalHarnessEnvKeyForSource(key, source, jiraFiling, oauthConfigured) && strings.TrimSpace(v) == "" {
 			delete(runnerEnv, k)
 		}
+	}
+}
+
+// dropEmptyJiraSiteURL removes an empty JIRA_BASE_URL entry from runnerEnv,
+// for a run that carries the forge summary_only exemption. The retro scripts
+// require the site URL only outside summary_only (jira-retro-ops.lib.sh
+// guards JIRA_BASE_URL with RETRO_MODE != summary_only), so an overlay
+// reference to an unconfigured repository variable resolves empty on an
+// exempt run and is dropped here: the pre-script sees the variable absent
+// rather than empty, the way an optional credential entry is treated (#9860
+// review). A configured variable survives untouched.
+func dropEmptyJiraSiteURL(runnerEnv map[string]string) {
+	if v, ok := runnerEnv[envJiraBaseURL]; ok && strings.TrimSpace(v) == "" {
+		delete(runnerEnv, envJiraBaseURL)
 	}
 }
 

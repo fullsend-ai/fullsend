@@ -313,7 +313,8 @@ environment, so the credential must be mapped under `env.runner` — a `JIRA_TOK
 own does not satisfy it (the scripts pass only `JIRA_TOKEN` to their auth selector), and a value
 that exists only in the `fullsend run` process environment does not reach the pre-script. A retro
 harness that also sets `RETRO_MODE: summary_only` files no issue and skips every Jira requirement
-on a run that originates from the forge, so it is not treated as a filing opt-in there; a run that
+on a run that originates from the forge, so it is not treated as a filing opt-in there and its
+`${JIRA_BASE_URL}` reference resolves empty instead of failing validation; a run that
 started from a Jira issue still posts its summary back to that issue and keeps the opt-in.
 Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
 overriding any `env.runner` value, so bytecode never breaks the hash-verified fetch cache.
