@@ -45,9 +45,10 @@ Use --all to lock every harness in the harness directory at once.
 
 When --forge is specified, the named platform's forge overrides are applied
 before locking. When --forge is omitted and the harness has a forge: section,
-all forge variants are resolved and the union of dependencies is locked. A
-harness with no forge: section of its own locks the forge variants declared
-anywhere in its base chain, as well as the harness without a platform.
+all forge variants are resolved and the union of dependencies is locked. When
+--forge is omitted, a harness with no forge: section of its own locks its
+platform-independent dependencies and every forge variant declared in the
+bases it inherits.
 
 The lock file should be committed to version control so all environments
 use the same pinned dependencies.
