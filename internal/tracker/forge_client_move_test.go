@@ -132,6 +132,28 @@ func TestForgeClient_MoveIssue_PrivateToPublicRejected(t *testing.T) {
 	}
 }
 
+func TestForgeClient_MoveIssue_PrivateToInternalRejected(t *testing.T) {
+	fc := newMoveFake(true, true)
+	for i, r := range fc.Repos {
+		switch r.FullName {
+		case "acme/widgets":
+			fc.Repos[i].Visibility = "private"
+		case "acme/gadgets":
+			fc.Repos[i].Visibility = "internal"
+		}
+	}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "internal") {
+		t.Fatalf("error = %v, want private→internal refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {
+		t.Fatalf("mutations on refusal: created=%d closed=%d comments=%d bodies=%d",
+			len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments), len(fc.UpdatedIssueBodies))
+	}
+}
+
 func TestForgeClient_MoveIssue_ConfidentialRejected(t *testing.T) {
 	fc := newMoveFake(false, false)
 	fc.OpenIssues["acme/widgets"][0].Confidential = true
@@ -517,10 +539,11 @@ func TestForgeClient_MoveIssue_CanonicalNameCaseInsensitive(t *testing.T) {
 // so the destination exists but the source comment is never written.
 type failSourceCommentForge struct {
 	*forge.FakeClient
+	owner, repo string
 }
 
 func (f *failSourceCommentForge) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
-	if owner == "acme" && repo == "widgets" {
+	if owner == f.owner && repo == f.repo {
 		return nil, errors.New("source comment failed")
 	}
 	return f.FakeClient.CreateIssueComment(ctx, owner, repo, number, body)
@@ -528,7 +551,7 @@ func (f *failSourceCommentForge) CreateIssueComment(ctx context.Context, owner, 
 
 func TestForgeClient_MoveIssue_RetryAfterFailedSourceComment(t *testing.T) {
 	fc := newMoveFake(true, true)
-	c := NewForgeClient(&failSourceCommentForge{FakeClient: fc})
+	c := NewForgeClient(&failSourceCommentForge{FakeClient: fc, owner: "acme", repo: "widgets"})
 
 	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
 	if err == nil || !strings.Contains(err.Error(), "acme/gadgets#1") || !strings.Contains(err.Error(), "source comment failed") {
@@ -561,6 +584,42 @@ func TestForgeClient_MoveIssue_RetryAfterFailedSourceComment(t *testing.T) {
 	}
 	if len(fc.ClosedIssues) != 1 {
 		t.Fatalf("ClosedIssues = %d, want 1 on retry", len(fc.ClosedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_ChainedMoveRetryReusesDest(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.Repos = append(fc.Repos, forge.Repository{FullName: "acme/gizmos", Private: true})
+	c := NewForgeClient(fc)
+
+	first, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("A→B: %v", err)
+	}
+	if first.DestNumber != 1 {
+		t.Fatalf("A→B dest = %d, want 1", first.DestNumber)
+	}
+
+	createdAfterFirst := len(fc.CreatedIssues)
+	_, err = NewForgeClient(&failSourceCommentForge{FakeClient: fc, owner: "acme", repo: "gadgets"}).
+		MoveIssue(context.Background(), "acme/gadgets", first.DestNumber, "acme/gizmos")
+	if err == nil || !strings.Contains(err.Error(), "acme/gizmos#") || !strings.Contains(err.Error(), "source comment failed") {
+		t.Fatalf("B→C first error = %v, want dest identity and comment failure", err)
+	}
+	if len(fc.CreatedIssues) != createdAfterFirst+1 {
+		t.Fatalf("CreatedIssues = %d, want %d after B→C create", len(fc.CreatedIssues), createdAfterFirst+1)
+	}
+
+	fc.Errors = map[string]error{"CreateIssue": errors.New("must not create again")}
+	second, err := NewForgeClient(fc).MoveIssue(context.Background(), "acme/gadgets", first.DestNumber, "acme/gizmos")
+	if err != nil {
+		t.Fatalf("B→C retry: %v", err)
+	}
+	if second.DestNumber != fc.CreatedIssues[len(fc.CreatedIssues)-1].Number {
+		t.Fatalf("retry dest = %d, want recorded %d", second.DestNumber, fc.CreatedIssues[len(fc.CreatedIssues)-1].Number)
+	}
+	if len(fc.CreatedIssues) != createdAfterFirst+1 {
+		t.Fatalf("CreatedIssues = %d after retry, want %d", len(fc.CreatedIssues), createdAfterFirst+1)
 	}
 }
 
@@ -629,5 +688,11 @@ func TestForgeClient_Helpers(t *testing.T) {
 	}
 	if _, ok := parseMoveMarker("no marker"); ok {
 		t.Fatal("parsed a body with no marker")
+	}
+
+	all := parseMoveMarkers(`<!-- fullsend:move:{"source":"acme/widgets#42"} -->` +
+		` later <!-- fullsend:move:{"dest":"acme/gizmos#2"} -->`)
+	if len(all) != 2 || all[0].Source != "acme/widgets#42" || all[1].Dest != "acme/gizmos#2" {
+		t.Fatalf("parseMoveMarkers = %+v", all)
 	}
 }

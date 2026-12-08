@@ -93,8 +93,9 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	if !strings.EqualFold(dstRepo.FullName, targetProject) {
 		return nil, fmt.Errorf("destination %s resolves to %q; pass the canonical repository name", targetProject, dstRepo.FullName)
 	}
-	if srcRepo.Private && !dstRepo.Private {
-		return nil, fmt.Errorf("refusing to move a private issue from %s into the public repository %s", sourceProject, targetProject)
+	if repoRestriction(srcRepo) > repoRestriction(dstRepo) {
+		return nil, fmt.Errorf("refusing to move a %s issue from %s into the %s repository %s",
+			repoVisibilityLabel(srcRepo), sourceProject, repoVisibilityLabel(dstRepo), targetProject)
 	}
 
 	self, err := c.AuthenticatedUser(ctx)
@@ -212,23 +213,26 @@ func (c *ForgeClient) resolveDestination(ctx context.Context, sourceProject stri
 // is accepted only when its own body carries the move marker for this
 // source.
 func (c *ForgeClient) destFromSourceBody(ctx context.Context, sourceProject string, number int, targetProject string, src *Issue) (*Issue, error) {
-	marker, ok := parseMoveMarker(string(src.Body))
-	if !ok || marker.Dest == "" {
-		return nil, nil
+	wantSource := issueRef(sourceProject, number)
+	for _, marker := range parseMoveMarkers(string(src.Body)) {
+		if marker.Dest == "" {
+			continue
+		}
+		destProject, destNumber, ok := parseMoveIssueRef(marker.Dest)
+		if !ok || !strings.EqualFold(destProject, targetProject) {
+			continue
+		}
+		issue, err := c.GetIssue(ctx, destProject, destNumber)
+		if err != nil {
+			return nil, fmt.Errorf("recorded destination %s: %w", marker.Dest, err)
+		}
+		for _, destMarker := range parseMoveMarkers(string(issue.Body)) {
+			if destMarker.Source == wantSource {
+				return issue, nil
+			}
+		}
 	}
-	destProject, destNumber, ok := parseMoveIssueRef(marker.Dest)
-	if !ok || !strings.EqualFold(destProject, targetProject) {
-		return nil, nil
-	}
-	issue, err := c.GetIssue(ctx, destProject, destNumber)
-	if err != nil {
-		return nil, fmt.Errorf("recorded destination %s: %w", marker.Dest, err)
-	}
-	destMarker, ok := parseMoveMarker(string(issue.Body))
-	if !ok || destMarker.Source != issueRef(sourceProject, number) {
-		return nil, nil
-	}
-	return issue, nil
+	return nil, nil
 }
 
 func (c *ForgeClient) destFromSourceComments(ctx context.Context, sourceProject string, number int, targetProject, self string) (*Issue, error) {
@@ -240,19 +244,20 @@ func (c *ForgeClient) destFromSourceComments(ctx context.Context, sourceProject 
 		if comment.Author != self {
 			continue
 		}
-		marker, ok := parseMoveMarker(string(comment.Body))
-		if !ok || marker.Dest == "" {
-			continue
+		for _, marker := range parseMoveMarkers(string(comment.Body)) {
+			if marker.Dest == "" {
+				continue
+			}
+			destProject, destNumber, ok := parseMoveIssueRef(marker.Dest)
+			if !ok || !strings.EqualFold(destProject, targetProject) {
+				continue
+			}
+			issue, err := c.GetIssue(ctx, destProject, destNumber)
+			if err != nil {
+				return nil, fmt.Errorf("recorded destination %s: %w", marker.Dest, err)
+			}
+			return issue, nil
 		}
-		destProject, destNumber, ok := parseMoveIssueRef(marker.Dest)
-		if !ok || !strings.EqualFold(destProject, targetProject) {
-			continue
-		}
-		issue, err := c.GetIssue(ctx, destProject, destNumber)
-		if err != nil {
-			return nil, fmt.Errorf("recorded destination %s: %w", marker.Dest, err)
-		}
-		return issue, nil
 	}
 	return nil, nil
 }
@@ -266,15 +271,13 @@ func (c *ForgeClient) ensureOwnComment(ctx context.Context, project string, numb
 		if comment.Author != self {
 			continue
 		}
-		got, ok := parseMoveMarker(string(comment.Body))
-		if !ok {
-			continue
-		}
-		if expected.Dest != "" && got.Dest == expected.Dest {
-			return nil
-		}
-		if expected.Source != "" && got.Source == expected.Source {
-			return nil
+		for _, got := range parseMoveMarkers(string(comment.Body)) {
+			if expected.Dest != "" && got.Dest == expected.Dest {
+				return nil
+			}
+			if expected.Source != "" && got.Source == expected.Source {
+				return nil
+			}
 		}
 	}
 	_, err = c.CreateComment(ctx, project, number, Body(body))
@@ -312,18 +315,59 @@ func formatMoveMarker(m moveMarker) string {
 }
 
 func parseMoveMarker(body string) (moveMarker, bool) {
-	i := strings.Index(body, moveMarkerOpen)
-	if i < 0 {
+	all := parseMoveMarkers(body)
+	if len(all) == 0 {
 		return moveMarker{}, false
 	}
-	rest := body[i+len(moveMarkerOpen):]
-	j := strings.Index(rest, moveMarkerClose)
-	if j < 0 {
-		return moveMarker{}, false
+	return all[0], true
+}
+
+func parseMoveMarkers(body string) []moveMarker {
+	var out []moveMarker
+	rest := body
+	for {
+		i := strings.Index(rest, moveMarkerOpen)
+		if i < 0 {
+			return out
+		}
+		rest = rest[i+len(moveMarkerOpen):]
+		j := strings.Index(rest, moveMarkerClose)
+		if j < 0 {
+			return out
+		}
+		var m moveMarker
+		if err := json.Unmarshal([]byte(rest[:j]), &m); err == nil {
+			out = append(out, m)
+		}
+		rest = rest[j+len(moveMarkerClose):]
 	}
-	var m moveMarker
-	if err := json.Unmarshal([]byte(rest[:j]), &m); err != nil {
-		return moveMarker{}, false
+}
+
+// repoRestriction ranks forge visibility so a move cannot widen access.
+// GitLab internal projects are Private=true, so callers must use Visibility
+// (see forge.Repository). Empty Visibility falls back to the Private flag.
+func repoRestriction(r *forge.Repository) int {
+	switch strings.ToLower(r.Visibility) {
+	case "private":
+		return 2
+	case "internal":
+		return 1
+	case "public":
+		return 0
 	}
-	return m, true
+	if r.Private {
+		return 2
+	}
+	return 0
+}
+
+func repoVisibilityLabel(r *forge.Repository) string {
+	switch strings.ToLower(r.Visibility) {
+	case "private", "internal", "public":
+		return strings.ToLower(r.Visibility)
+	}
+	if r.Private {
+		return "private"
+	}
+	return "public"
 }
