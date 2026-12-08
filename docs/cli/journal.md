@@ -17,7 +17,12 @@ Set `FULLSEND_JOURNAL_PROFILE` in trusted host installation state. Its strict JS
 fields are `forge` (`gitlab`), `base_url` (HTTPS site origin), `owner` (namespace),
 `repo`, `branch`, `path` (relative JSON file), `role`, and
 `experimental_gitlab` (boolean, defaults to false). Source checkouts, tracker
-properties and model output cannot supply this profile. The journal branch must
+properties and model output cannot supply this profile. The control repository
+must have GitLab visibility `private`. The journal refuses internal and public
+projects, because GitLab can show their commits to people outside the project,
+and stops when it cannot read the visibility. It checks on each access and
+cannot hide commits already written if the project is opened up later. The
+journal branch must
 already exist and be protected. Every exact or wildcard rule matching the
 branch must allow push and merge only to the journal writer's numeric user ID
 (or nobody), with at least one push grant for the writer. Role-level, group
@@ -26,7 +31,8 @@ Maintainer grants. Every matching rule must explicitly grant unprotect access
 only to that writer. GitLab treats an empty unprotect list as its default
 policy, so the journal refuses missing or empty lists. It also refuses custom
 member-role grants. An overlapping permissive rule blocks access. The
-credential must be able to list protection rules and identify its user.
+credential must be able to read the project, list protection rules and
+identify its user.
 Named-user protection grants require
 [GitLab Premium or Ultimate](https://docs.gitlab.com/user/project/repository/branches/protected/#in-a-project).
 Instances without these grants cannot host this journal backend.
@@ -47,8 +53,9 @@ other registered role whose credential is available on the host. The client
 compares token values and verifies those users through GitLab before access;
 unverifiable identities stop the operation. Keep the independent writer's
 credentials outside assessment sandboxes. Journal credentials stay on trusted hosts. The client
-rechecks scope, current profile, authenticating credential and branch protection
-on access. Neither ambient `GITLAB_TOKEN` nor a local database is a fallback.
+rechecks scope, current profile, authenticating credential, repository
+visibility and branch protection on access. Neither ambient `GITLAB_TOKEN` nor
+a local database is a fallback.
 
 Missing storage reports `journal not initialized`. Inspect the control branch
 and its history before initializing or recovering missing state; never recreate
@@ -86,8 +93,9 @@ After admission and claim, leased mutations require `--id`, `--owner` and the
 | `read` | No mutation flags or stdin |
 
 The effect states are `intended`, `in_flight`, `ambiguous` and `confirmed`.
-Transition checks and immutable receipts prevent a stale owner or repeated
-in-flight admission from authorizing another external write. The CLI retries a
+While writers are serialized, transition checks and immutable receipts prevent
+a stale owner or repeated in-flight admission from authorizing another external
+write. The CLI retries a
 mutation at most twice (three attempts total), only when the conditional write
 was definitively rejected. It reloads state and rechecks all predicates on each
 attempt, with short cancellation-aware backoff. It reads stdin once. Initialization and reads are not
@@ -137,7 +145,8 @@ spellings. Extract the raw value without parsing and reserializing it through a
 serializer that changes those bytes. Go callers can use `json.Marshal(record.Data)`
 to obtain the same representation. Storage indentation does not affect the digest.
 Every mutation checks all parent requirements on its fresh loaded snapshot, including idempotent no-op paths, and again in the
-whole-document conditional write. A changed parent rejects the mutation. A
+whole-document conditional write. While writers are serialized, a changed
+parent rejects the mutation. A
 concurrent revision conflict can trigger the bounded transaction retry above;
 a newly stale parent then fails its fresh check. This does not retry a model call
 or external publication.

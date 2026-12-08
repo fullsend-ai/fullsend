@@ -77,7 +77,11 @@ type Document struct {
 	Checksum      string            `json:"checksum"`
 }
 
-// Backend must atomically replace the entire document only at the supplied revision.
+// Backend replaces the entire document only at the supplied revision. The
+// engine's ownership, budget and effect guarantees assume that replacement is
+// atomic. ForgeBackend on GitLab does not provide that by itself: GitLab checks
+// the revision separately from the branch update, so every writer of a journal
+// must also hold one external lock (see docs/cli/journal.md).
 // There is no retry after an ambiguous write. All effect authority lives in this one file.
 type Backend interface {
 	Load(context.Context) (Document, string, error)
@@ -213,7 +217,8 @@ func (e *Engine) owns(r Record, l Lease) bool {
 	return l.Owner != "" && r.Lease.Owner == l.Owner && r.Generation == l.Generation && r.Lease.Generation == l.Generation && r.Lease.ExpiresAt.After(e.clock())
 }
 
-// Update is a single CAS transaction. A conflict requires caller re-evaluation.
+// Update is a single conditional-write transaction, as atomic as its Backend.
+// A conflict requires caller re-evaluation.
 // Identity/lease fields are immutable; counters cannot fall and effects cannot be erased.
 func (e *Engine) Update(ctx context.Context, id string, l Lease, update func(*Record) error) (*Record, error) {
 	d, rev, err := e.loadMutation(ctx)

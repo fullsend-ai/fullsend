@@ -11,8 +11,10 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
-// ReadVersionedFile returns GitLab's last_commit_id, which is the precondition
-// its file update API actually enforces. A branch tip is not equivalent.
+// ReadVersionedFile returns GitLab's last_commit_id, the value the Files API
+// compares on update. A branch tip is not equivalent. GitLab makes that
+// comparison before, and separately from, the branch update, so the revision
+// guards a write only while writers are serialized externally.
 func (c *LiveClient) ReadVersionedFile(ctx context.Context, owner, repo, branch, path string) ([]byte, string, error) {
 	// Resolve the branch through the branch endpoint, then read its immutable
 	// commit. The Files API also accepts tag names for ref.
@@ -47,7 +49,10 @@ func (c *LiveClient) ReadVersionedFile(ctx context.Context, owner, repo, branch,
 	return data, f.Revision, nil
 }
 
-// WriteFileIfRevision never downgrades or retries a conditional write.
+// WriteFileIfRevision never downgrades or retries a conditional write. It is
+// not an atomic compare-and-swap: GitLab validates last_commit_id first and
+// updates the branch afterwards, so a commit that lands in between can be
+// overwritten with a success response. Callers must serialize writers.
 func (c *LiveClient) WriteFileIfRevision(ctx context.Context, owner, repo, branch, path, revision, message string, content []byte) error {
 	payload := map[string]string{"branch": branch, "content": base64.StdEncoding.EncodeToString(content), "encoding": "base64", "commit_message": message}
 	method := http.MethodPost

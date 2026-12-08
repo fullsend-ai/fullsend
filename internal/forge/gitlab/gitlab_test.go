@@ -397,6 +397,42 @@ func TestGetRepo_Fork(t *testing.T) {
 	assert.True(t, repo.Fork)
 }
 
+// GitLab has three visibility levels. Private stays true for everything that
+// is not public, so Visibility carries the exact level for callers that need
+// members-only access.
+func TestGetRepo_Visibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		visibility any
+		want       string
+		private    bool
+	}{
+		{"private", "private", "private", true},
+		{"internal", "internal", "internal", true},
+		{"public", "public", "public", false},
+		{"not reported", nil, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupTest(t)
+			mux.HandleFunc("/api/v4/projects/mygroup%2Fmyrepo", func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(map[string]any{
+					"id":                  42,
+					"name":                "myrepo",
+					"path_with_namespace": "mygroup/myrepo",
+					"default_branch":      "main",
+					"visibility":          tc.visibility,
+				})
+			})
+
+			repo, err := client.GetRepo(context.Background(), "mygroup", "myrepo")
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, repo.Visibility)
+			assert.Equal(t, tc.private, repo.Private)
+		})
+	}
+}
+
 func TestGetRepo_NotFound(t *testing.T) {
 	client, mux := setupTest(t)
 	mux.HandleFunc("/api/v4/projects/owner%2Fgone", func(w http.ResponseWriter, r *http.Request) {
@@ -697,6 +733,7 @@ func TestListOrgRepos(t *testing.T) {
 	assert.Equal(t, "public-repo", repos[0].Name)
 	assert.Equal(t, "myorg/public-repo", repos[0].FullName)
 	assert.Equal(t, int64(1), repos[0].ID)
+	assert.Equal(t, "public", repos[0].Visibility)
 	assert.Equal(t, 1, callCount, "only one page fetched because first page had fewer than 100 items")
 }
 
@@ -736,6 +773,7 @@ func TestCreateRepo(t *testing.T) {
 	assert.Equal(t, "new-repo", repo.Name)
 	assert.Equal(t, "myorg/new-repo", repo.FullName)
 	assert.True(t, repo.Private)
+	assert.Equal(t, "private", repo.Visibility)
 }
 
 func TestCreateRepo_Public(t *testing.T) {

@@ -25,6 +25,12 @@ func trustedEnv(t *testing.T) map[string]string {
 func getenv(env map[string]string) func(string) string {
 	return func(key string) string { return env[key] }
 }
+
+// privateControlRepo registers the profile's repository with the fake as a
+// private GitLab project, which the authorizer requires.
+func privateControlRepo(fc *forge.FakeClient, p Profile) {
+	fc.Repos = append(fc.Repos, forge.Repository{FullName: p.Owner + "/" + p.Repo, Private: true, Visibility: "private"})
+}
 func TestLoadStrictTrustedProfile(t *testing.T) {
 	env := trustedEnv(t)
 	p, err := Load(getenv(env))
@@ -94,6 +100,7 @@ func TestAuthorizerBindsCredentialScopeAndProtectedBranch(t *testing.T) {
 	p, err := Load(getenv(env))
 	require.NoError(t, err)
 	fc := forge.NewFakeClient()
+	privateControlRepo(fc, p)
 	fc.ProtectedBranches[p.Owner+"/"+p.Repo+"/"+p.Branch] = true
 	fc.ProtectedBranchRules[p.Owner+"/"+p.Repo+"/"+p.Branch] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, UnprotectAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{AccessLevel: 0}}}
 	authorize := p.Authorizer(writerClient{FakeClient: fc, id: 42}, getenv(env), "journal-private-token")
@@ -138,6 +145,7 @@ func TestAuthorizerStopsWhenProtectedProfileChanges(t *testing.T) {
 	p, err := Load(getenv(env))
 	require.NoError(t, err)
 	fc := forge.NewFakeClient()
+	privateControlRepo(fc, p)
 	fc.ProtectedBranches[p.Owner+"/"+p.Repo+"/"+p.Branch] = true
 	fc.ProtectedBranchRules[p.Owner+"/"+p.Repo+"/"+p.Branch] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, UnprotectAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{AccessLevel: 0}}}
 	authorize := p.Authorizer(writerClient{FakeClient: fc, id: 42}, getenv(env), "journal-private-token")
@@ -157,6 +165,74 @@ func TestJournalCredentialCannotReuseAssessmentRole(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, token)
 	require.NotContains(t, err.Error(), "assessment-only-secret")
+}
+
+func TestAuthorizerRequiresPrivateControlRepository(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		visibility string
+		private    bool
+		want       error
+	}{
+		{"private", "private", true, nil},
+		{"internal", "internal", true, errPrivateRepository},
+		{"public", "public", false, errPrivateRepository},
+		{"visibility not reported", "", true, errVisibilityUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := trustedEnv(t)
+			p, err := Load(getenv(env))
+			require.NoError(t, err)
+			fc := forge.NewFakeClient()
+			fc.Repos = []forge.Repository{{FullName: p.Owner + "/" + p.Repo, Private: tc.private, Visibility: tc.visibility}}
+			key := p.Owner + "/" + p.Repo + "/" + p.Branch
+			fc.ProtectedBranches[key] = true
+			fc.ProtectedBranchRules[key] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{}}, UnprotectAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}}
+			authorize := p.Authorizer(writerClient{FakeClient: fc, id: 42}, getenv(env), "journal-private-token")
+			for _, action := range []string{"initialize", "read", "write"} {
+				err = authorize(context.Background(), p.Location(), action)
+				if tc.want == nil {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
+type nilRepoClient struct{ writerClient }
+
+func (nilRepoClient) GetRepo(context.Context, string, string) (*forge.Repository, error) {
+	return nil, nil
+}
+
+func TestAuthorizerRechecksRepositoryVisibility(t *testing.T) {
+	ctx := context.Background()
+	env := trustedEnv(t)
+	p, err := Load(getenv(env))
+	require.NoError(t, err)
+	fc := forge.NewFakeClient()
+	privateControlRepo(fc, p)
+	key := p.Owner + "/" + p.Repo + "/" + p.Branch
+	fc.ProtectedBranches[key] = true
+	fc.ProtectedBranchRules[key] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{}}, UnprotectAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}}
+	client := writerClient{FakeClient: fc, id: 42}
+	authorize := p.Authorizer(client, getenv(env), "journal-private-token")
+	require.NoError(t, authorize(ctx, p.Location(), "write"))
+	// A project opened up after the first access is refused on the next one.
+	require.NoError(t, fc.UpdateRepoVisibility(ctx, p.Owner, p.Repo, false))
+	require.ErrorIs(t, authorize(ctx, p.Location(), "write"), errPrivateRepository)
+	fc.Repos[0].Visibility = "internal"
+	require.ErrorIs(t, authorize(ctx, p.Location(), "write"), errPrivateRepository)
+	// An unreadable or failing lookup never counts as private.
+	fc.Repos = nil
+	require.ErrorIs(t, authorize(ctx, p.Location(), "read"), errVisibilityUnverified)
+	fc.Errors["GetRepo"] = errors.New("server says journal-private-token")
+	err = authorize(ctx, p.Location(), "read")
+	require.ErrorIs(t, err, errVisibilityUnverified)
+	require.NotContains(t, err.Error(), "journal-private-token")
+	require.ErrorIs(t, p.verifyPrivateRepository(ctx, nilRepoClient{client}), errVisibilityUnverified)
 }
 
 type writerClient struct {
@@ -194,6 +270,7 @@ func TestAuthorizerRequiresWriterOnlyEffectiveGrants(t *testing.T) {
 			p, err := Load(getenv(env))
 			require.NoError(t, err)
 			fc := forge.NewFakeClient()
+			privateControlRepo(fc, p)
 			key := p.Owner + "/" + p.Repo + "/"
 			fc.ProtectedBranches[key+p.Branch] = true
 			fc.ProtectedBranchRules[key+p.Branch] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, UnprotectAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{}}}
@@ -305,6 +382,7 @@ func TestAuthorizerRejectsOtherRoleUserIdentities(t *testing.T) {
 			p, err := Load(getenv(env))
 			require.NoError(t, err)
 			fc := forge.NewFakeClient()
+			privateControlRepo(fc, p)
 			key := p.Owner + "/" + p.Repo + "/" + p.Branch
 			fc.ProtectedBranches[key] = true
 			fc.ProtectedBranchRules[key] = &forge.ProtectedBranchRule{Name: p.Branch, PushAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}, MergeAccessLevels: []forge.ProtectedBranchAccess{{}}, UnprotectAccessLevels: []forge.ProtectedBranchAccess{{UserID: 42}}}

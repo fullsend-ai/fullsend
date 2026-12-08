@@ -120,6 +120,9 @@ func (p Profile) authorizer(client forge.Client, getenv func(string) string, aut
 		if client == nil || authenticatingToken == "" || subtle.ConstantTimeCompare([]byte(current), []byte(authenticatingToken)) != 1 {
 			return gitlabroles.ErrIdentityMismatch
 		}
+		if err := p.verifyPrivateRepository(ctx, client); err != nil {
+			return err
+		}
 		protected, err := client.IsProtectedBranch(ctx, p.Owner, p.Repo, p.Branch)
 		if err != nil {
 			return errProtectionUnverified
@@ -156,6 +159,22 @@ func Open(getenv func(string) string) (*journal.Engine, *journal.ForgeBackend, e
 		return nil, nil, errors.New("journal profile rejected")
 	}
 	return journal.New(backend, nil), backend, nil
+}
+
+// verifyPrivateRepository refuses internal and public control repositories:
+// GitLab can show their journal commits to people outside the project. Private
+// alone cannot tell, because the GitLab adapter sets it for internal projects.
+// A visibility that cannot be read, or that the forge did not report, is
+// unverified and stops the journal as well.
+func (p Profile) verifyPrivateRepository(ctx context.Context, client forge.Client) error {
+	repo, err := client.GetRepo(ctx, p.Owner, p.Repo)
+	if err != nil || repo == nil || repo.Visibility == "" {
+		return errVisibilityUnverified
+	}
+	if repo.Visibility != "private" {
+		return errPrivateRepository
+	}
+	return nil
 }
 
 // verifyWriterIsolation checks every matching rule: GitLab combines overlapping

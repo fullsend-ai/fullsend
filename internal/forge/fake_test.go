@@ -2672,6 +2672,23 @@ func TestFakeClient_UpdateRepoVisibility(t *testing.T) {
 		assert.False(t, fc.CreatedRepos[0].Private)
 	})
 
+	t.Run("keeps a seeded visibility level in step", func(t *testing.T) {
+		fc := &FakeClient{
+			Repos: []Repository{
+				{Name: "repo", FullName: "org/repo", Private: true, Visibility: "internal"},
+				{Name: "plain", FullName: "org/plain", Private: true},
+			},
+		}
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "repo", false))
+		assert.Equal(t, "public", fc.Repos[0].Visibility)
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "repo", true))
+		assert.Equal(t, "private", fc.Repos[0].Visibility)
+
+		// A repository seeded without a level keeps none.
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "plain", false))
+		assert.Empty(t, fc.Repos[1].Visibility)
+	})
+
 	t.Run("returns ErrNotFound for missing repo", func(t *testing.T) {
 		fc := &FakeClient{}
 		err := fc.UpdateRepoVisibility(ctx, "org", "missing", true)

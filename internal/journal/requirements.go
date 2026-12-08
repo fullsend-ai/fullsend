@@ -9,7 +9,9 @@ import (
 )
 
 // Requirement binds a mutation to another record's currently admitted inputs
-// and exact state. The same document CAS protects both records against races.
+// and exact state. Both records travel in the same whole-document conditional
+// write, so they share its guarantee and its limit: where that write is not
+// atomic, as on GitLab, only the external writer lock excludes races.
 type Requirement struct {
 	ID      string
 	Binding string

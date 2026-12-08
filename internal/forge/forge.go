@@ -567,6 +567,12 @@ type Repository struct {
 	Private       bool
 	Archived      bool
 	Fork          bool
+	// Visibility is the forge's own visibility level. GitLab reports
+	// "private", "internal" or "public", and its adapter sets Private for
+	// internal projects too, so a caller that needs members-only access must
+	// check Visibility. Populated by the GitLab adapter; other forges leave
+	// it empty.
+	Visibility string
 	// Description is the repository description. Populated by CreateRepo
 	// and GetRepo; list operations may leave it empty.
 	Description string
@@ -1206,11 +1212,19 @@ type Client interface {
 	// GitLab supports this contract; other backends may return ErrNotSupported.
 	ReadVersionedFile(ctx context.Context, owner, repo, branch, path string) (content []byte, revision string, err error)
 
-	// WriteFileIfRevision performs one conditional whole-file replacement.
-	// An empty revision creates only if absent; otherwise the revision must
-	// match the file's last modification. Conflicts wrap ErrConflict. The
-	// request is never retried after an ambiguous result. Callers authorize
-	// the control repository and path before invoking this operation.
+	// WriteFileIfRevision replaces the whole file once, guarded by the
+	// supplied revision. An empty revision creates only if absent; otherwise
+	// the revision must match the file's last modification. Conflicts wrap
+	// ErrConflict. The request is never retried after an ambiguous result.
+	// Callers authorize the control repository and path before invoking this
+	// operation.
+	//
+	// The guard is only as strong as the backend's own check: this method
+	// does not promise an atomic compare-and-swap. GitLab compares the
+	// revision before, and separately from, the branch update, so a
+	// concurrent write that lands between the two can be overwritten
+	// without a conflict. Callers must serialize every writer of a file
+	// outside the forge, under one lock per file.
 	WriteFileIfRevision(ctx context.Context, owner, repo, branch, path, revision, message string, content []byte) error
 
 	// CommitFiles atomically commits multiple files to the repository's
