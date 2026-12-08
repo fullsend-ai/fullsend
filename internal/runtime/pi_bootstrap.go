@@ -305,6 +305,19 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 		}
 		return fmt.Errorf("pi tool selections must be exact names (MCP selectors may use supported patterns): %q", unsupported)
 	}
+	// pi's --tools takes whole tool names, and this runtime reads an
+	// argument list only on Bash (the first-token allowlist). On an exact
+	// extension tool name the entry would grant the whole tool, where an
+	// unmapped name granted nothing before exact selection existed, so it
+	// is refused. Any other entry runs without its arguments, as it always
+	// has on pi. Nothing said so before, so warn.
+	nativeArgs, otherArgs := piToolArgSpecs(def.ToolArgSpecs)
+	if len(otherArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: tools: arguments on %q are not applied on the pi runtime; each entry is read without them\n", otherArgs)
+	}
+	if len(nativeArgs) > 0 {
+		return fmt.Errorf("pi extension tool selections take no arguments: %q; each entry would grant the whole tool, so remove the arguments or drop the entry", nativeArgs)
+	}
 	// Children always have an explicit selection, even for a default-mode parent.
 	if err := uploadBytes(sandboxName, cfg+"/"+piToolSelectionExtensionFile, piToolSelectionExtensionJS); err != nil {
 		return fmt.Errorf("installing tool selector: %w", err)

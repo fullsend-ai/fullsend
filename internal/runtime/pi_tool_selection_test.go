@@ -60,6 +60,127 @@ func TestPiToolSelectorBootstrap(t *testing.T) {
 	require.ErrorContains(t, PiRuntime{}.Bootstrap(input), `reserved Pi tool name "read": use Claude spelling "Read"`)
 }
 
+// An entry written with arguments is sorted by its name: an exact extension
+// tool is refused, anything else only runs without its arguments.
+func TestPiToolArgSpecs(t *testing.T) {
+	t.Parallel()
+	native, other := piToolArgSpecs([]string{
+		"inspect_record(read_only)", "WebFetch(domain:example.com)", "inspect_record()", "my-tool (x)",
+		"Read(src/**)", "Agent(Explore, worker)", "Task()", "Skill(pr-review)",
+		"mcp__docs__search(query)", "mcp__docs(query)", "ListMcpResourcesTool(docs)", "bash(gh)", "native*(x)",
+	})
+	assert.Equal(t, []string{"inspect_record(read_only)", "WebFetch(domain:example.com)", "inspect_record()", "my-tool (x)"}, native)
+	assert.Equal(t, []string{"Read(src/**)", "Agent(Explore, worker)", "Task()", "Skill(pr-review)",
+		"mcp__docs__search(query)", "mcp__docs(query)", "ListMcpResourcesTool(docs)", "bash(gh)", "native*(x)"}, other)
+	native, other = piToolArgSpecs(nil)
+	assert.Empty(t, native)
+	assert.Empty(t, other)
+
+	// A child gets neither Agent nor Task, so a persona's warning leaves them out.
+	assert.Equal(t, []string{"Read(src/**)", "Skill(pr-review)"},
+		piPersonaArgSpecs([]string{"Agent(Explore)", "Read(src/**)", "Task ()", "Skill(pr-review)"}))
+	assert.Empty(t, piPersonaArgSpecs([]string{"Agent(Explore)", "Task()"}))
+}
+
+// This runtime reads an argument list only on Bash. On an exact extension
+// tool name the entry would be granted as the whole tool, so Bootstrap
+// refuses it before the manifest is written. Any other entry runs without
+// its arguments, as it always has on pi, and Bootstrap now says so.
+func TestPiToolSelectorBootstrap_ToolArguments(t *testing.T) {
+	const notApplied = "are not applied on the pi runtime"
+	// Each call gets its own sandbox store, so a manifest one case writes
+	// is never taken for another's. manifest is nil when none was written.
+	bootstrap := func(t *testing.T, tools string) (manifest *piManifest, stderr string, err error) {
+		t.Helper()
+		work := t.TempDir()
+		store := filepath.Join(work, "store")
+		fakeOpenshellPi(t, filepath.Join(work, "openshell.log"), store, "/dev/null")
+		stderr = captureStderr(t, func() {
+			err = PiRuntime{}.Bootstrap(bootstrapInput{sandboxName: "tool-arguments-test", agentName: "assess",
+				agentPath: writeAgentFile(t, "---\nname: assess\ntools: \""+tools+"\"\n---\nAssess the admitted target.")})
+		})
+		data, readErr := os.ReadFile(filepath.Join(store, strings.ReplaceAll(PiRuntime{}.piManifestPath(), "/", "_")))
+		if readErr != nil {
+			require.ErrorIs(t, readErr, os.ErrNotExist)
+			return nil, stderr, err
+		}
+		manifest = &piManifest{}
+		require.NoError(t, json.Unmarshal(data, manifest))
+		return manifest, stderr, err
+	}
+
+	for _, tc := range []struct {
+		name, tools string
+		refused     []string // the entries the error names
+		warned      string   // the list the warning names, "" for no warning
+	}{
+		{name: "exact extension tool", tools: "inspect_record(read_only)", refused: []string{`"inspect_record(read_only)"`}},
+		{name: "Claude-only tool", tools: "WebFetch(domain:example.com)", refused: []string{`"WebFetch(domain:example.com)"`}},
+		{name: "empty argument list", tools: "inspect_record()", refused: []string{`"inspect_record()"`}},
+		{name: "after the bare name", tools: "inspect_record, inspect_record(read_only)", refused: []string{`"inspect_record(read_only)"`}},
+		{name: "beside entries that only warn", tools: "Bash(gh), Read(src/**), inspect_record(read_only), lookup(cve)",
+			refused: []string{`"inspect_record(read_only)"`, `"lookup(cve)"`}, warned: `["Read(src/**)"]`},
+	} {
+		t.Run("refused/"+tc.name, func(t *testing.T) {
+			manifest, stderr, err := bootstrap(t, tc.tools)
+			require.ErrorContains(t, err, "pi extension tool selections take no arguments")
+			for _, spec := range tc.refused {
+				assert.ErrorContains(t, err, spec)
+			}
+			assert.NotContains(t, err.Error(), `"Bash(gh)"`, "Bash arguments are the allowlist, not a refused entry")
+			assert.NotContains(t, err.Error(), `"Read(src/**)"`, "a mapped tool is warned about, not refused")
+			if tc.warned == "" {
+				assert.NotContains(t, stderr, notApplied)
+			} else {
+				assert.Contains(t, stderr, "Warning: tools: arguments on "+tc.warned+" "+notApplied)
+			}
+			assert.Nil(t, manifest, "a refused definition leaves no manifest for Run")
+		})
+	}
+
+	for _, tc := range []struct {
+		name, tools, bare, warned string
+	}{
+		{name: "mapped built-in", tools: "Read(src/**), Grep", bare: "Read, Grep", warned: `["Read(src/**)"]`},
+		{name: "sub-agent types", tools: "Agent(Explore, worker), Read", bare: "Agent, Read", warned: `["Agent(Explore, worker)"]`},
+		{name: "empty sub-agent list", tools: "Task(), Read", bare: "Task, Read", warned: `["Task()"]`},
+		{name: "MCP selector", tools: "mcp__docs__search(query), Read", bare: "mcp__docs__search, Read", warned: `["mcp__docs__search(query)"]`},
+		{name: "skill", tools: "Skill(pr-review), Grep", bare: "Skill, Grep", warned: `["Skill(pr-review)"]`},
+		{name: "several entries", tools: "Bash(gh), Read(src/**), Agent(Explore)", bare: "Bash(gh), Read, Agent", warned: `["Read(src/**)" "Agent(Explore)"]`},
+	} {
+		t.Run("warned/"+tc.name, func(t *testing.T) {
+			manifest, stderr, err := bootstrap(t, tc.tools)
+			require.NoError(t, err)
+			require.NotNil(t, manifest)
+			assert.Contains(t, stderr, "Warning: tools: arguments on "+tc.warned+" "+notApplied)
+
+			// The definition runs exactly as the same entries without arguments do.
+			want, bareStderr, err := bootstrap(t, tc.bare)
+			require.NoError(t, err)
+			require.NotNil(t, want)
+			assert.NotContains(t, bareStderr, notApplied)
+			assert.NotEmpty(t, want.Tools)
+			assert.Equal(t, want.Tools, manifest.Tools)
+			assert.Equal(t, want.NativeTools, manifest.NativeTools)
+			assert.Equal(t, want.BashAllowlist, manifest.BashAllowlist)
+			assert.Equal(t, want.StrictTools, manifest.StrictTools)
+		})
+	}
+
+	// A reserved pi spelling is still reported as that, not as an argument.
+	_, _, err := bootstrap(t, "bash(gh)")
+	require.ErrorContains(t, err, `reserved Pi tool name "bash": use Claude spelling "Bash"`)
+
+	// Bash keeps its arguments beside an exact extension tool, with no warning.
+	manifest, stderr, err := bootstrap(t, "Bash(gh,jq), inspect_record")
+	require.NoError(t, err)
+	require.NotNil(t, manifest)
+	assert.NotContains(t, stderr, notApplied)
+	assert.Equal(t, []string{"bash", "inspect_record"}, manifest.Tools)
+	assert.Equal(t, []string{"inspect_record"}, manifest.NativeTools)
+	assert.Equal(t, []string{"gh", "jq"}, manifest.BashAllowlist)
+}
+
 func TestPiToolSelectorGuard(t *testing.T) {
 	t.Parallel()
 	if err := exec.Command("sh", "-c", "command -p sha256sum /dev/null && command -p cut -d' ' -f1 /dev/null").Run(); err != nil {

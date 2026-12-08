@@ -19,6 +19,7 @@ type piPersona struct {
 	Model         string   // frontmatter model (alias or id); empty = inherit parent
 	Tools         []string // Claude tool names; nil = parent's set
 	BashAllowlist []string // Bash(a,b) prefixes; nil = unrestricted
+	ToolArgSpecs  []string // other entries written with (...) arguments, as written
 	// Description, Body and Frontmatter are what a Codex role file and its
 	// diagnostics need (#6970). They are not serialized into the pi manifest.
 	Description string
@@ -164,6 +165,7 @@ func discoverPersonas(skillDirs []string, agentName string) ([]piPersona, []piSk
 					Model:         def.Model,
 					Tools:         def.Tools,
 					BashAllowlist: def.BashAllowlist,
+					ToolArgSpecs:  def.ToolArgSpecs,
 					Description:   def.Description,
 					Body:          def.Body,
 					Frontmatter:   def.Frontmatter,
@@ -358,6 +360,12 @@ func resolvePersonaModels(
 				continue
 			}
 			entry.Tools = filtered
+			// Arguments on the persona's tools are not applied on the
+			// child either: each entry is read as its bare name, as it
+			// always has been.
+			if args := piPersonaArgSpecs(p.ToolArgSpecs); len(args) > 0 {
+				fmt.Fprintf(os.Stderr, "Warning: persona %q: arguments on %q are not applied on the pi runtime; each entry is read without them\n", p.Name, args)
+			}
 		}
 
 		resolvedSpec := entry.Model
@@ -368,6 +376,20 @@ func resolvePersonaModels(
 		result[p.Name] = entry
 	}
 	return result, defaultSpec, skippedOut, nil
+}
+
+// piPersonaArgSpecs is the entries written with arguments that a persona's
+// warning names. Agent(...) and Task(...) are left out: piPersonaTools drops
+// both names, since children cannot dispatch.
+func piPersonaArgSpecs(specs []string) []string {
+	var out []string
+	for _, spec := range specs {
+		name, _, _ := strings.Cut(spec, "(")
+		if name = strings.TrimSpace(name); name != piAgentToolName && name != piAgentToolAlias {
+			out = append(out, spec)
+		}
+	}
+	return out
 }
 
 // piClaudeToolNames returns the Claude-vocabulary tool names the pi runtime

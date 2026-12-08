@@ -549,7 +549,8 @@ On pi, select a vetted harness extension's native tool with its exact registered
 name, for example `tools: [inspect_record]`. Missing or ambiguous tools fail
 before inference. An explicit `tools: []` exposes no tools unless the runner
 adds `read` for skills. When migrating, remove previously ignored Claude-only
-names or provide the extension that implements them. See
+names or provide the extension that implements them. An extension tool name
+takes no arguments on pi: `inspect_record(read_only)` fails setup. See
 [Pi extension tool selection](../../runtimes/pi.md#extension-tools-and-tools).
 
 

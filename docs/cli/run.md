@@ -142,8 +142,10 @@ The runtime for a run is resolved once, in this order: `--runtime` flag, `FULLSE
 
 With `--runtime pi`, native extension tools in agent `tools:` frontmatter must
 resolve to exact names from vetted harness extensions before inference. Unknown
-names are no longer silently dropped. An explicit empty list excludes built-in
-and extension tools; the runner may still add `read` for skills. See
+names are no longer silently dropped. An extension tool name written with
+arguments, such as `inspect_record(read_only)`, fails setup. An explicit empty
+list excludes built-in and extension tools; the runner may still add `read` for
+skills. See
 [Pi tool selection and migration](../runtimes/pi.md#extension-tools-and-tools).
 
 

@@ -1770,6 +1770,23 @@ MCP patterns retain asynchronous registration and callable/active separation.
 Children receive concrete callable and active intersections through the
 runner-owned selector flag, alongside the same verified extension code.
 
+`parseClaudeToolSpecs` keeps every `name(args)` entry other than `Bash(...)`
+as written in `ToolArgSpecs`. pi's `--tools` selects tools by name, and the Pi
+runtime reads arguments only on Bash (the first-token allowlist, advisory
+unless `FULLSEND_PI_BASH_ALLOWLIST=enforce`). Pi Bootstrap sorts the entries
+with `piToolArgSpecs`. One whose name is an exact native selection fails
+Bootstrap, because it would grant the whole extension tool. Any other is
+warned about and runs without its arguments, as it did before the warning
+existed. That includes an `Agent(...)` type list: the Claude Code runtime
+applies it (`claudeAgentDispatchAllowlist`), and the pi dispatcher has no such
+check. `resolvePersonaModels` prints the same warning for a persona it
+registers, leaving out `Agent(...)` and `Task(...)`, which a child never gets.
+The other runtimes do not read `ToolArgSpecs`. Claude Code reads `tools:`
+itself, and Codex has no native tool restriction. OpenCode goes by the name
+alone (`openCodePermissionRecord`): a name it maps is allowed whole, with no
+warning about the arguments, and a name it does not map is dropped with a
+warning, as it is without arguments.
+
 Run the offline pinned-Pi acceptance tests with `FULLSEND_TEST_PI_BIN` pointing
 to Pi at `PI_VERSION` from `images/sandbox/Containerfile`:
 

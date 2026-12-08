@@ -26,7 +26,13 @@ type piAgentDef struct {
 	// BashAllowlist holds the prefixes from `Bash(a,b,c)`; nil when Bash is
 	// unrestricted or absent.
 	BashAllowlist []string
-	Body          string
+	// ToolArgSpecs are the `tools:` entries other than Bash that carry a
+	// `(...)` argument list, as written: "Agent(Explore)", "Read(src/**)".
+	// Tools holds only their names. The pi runtime applies none of these
+	// arguments: its Bootstrap refuses one on an exact extension tool name
+	// and warns about the rest (piToolArgSpecs).
+	ToolArgSpecs []string
+	Body         string
 	// Frontmatter is the raw YAML between the fences, for a caller that
 	// reports keys piAgentFrontmatter does not parse.
 	Frontmatter []byte
@@ -87,7 +93,7 @@ func parsePiAgent(data []byte) (*piAgentDef, error) {
 		return nil, err
 	}
 	if specs != nil {
-		def.Tools, def.BashAllowlist = parseClaudeToolSpecs(specs)
+		def.Tools, def.BashAllowlist, def.ToolArgSpecs = parseClaudeToolSpecs(specs)
 	}
 	return def, nil
 }
@@ -153,18 +159,31 @@ func splitTopLevelCommas(s string) []string {
 
 // parseClaudeToolSpecs turns specs like "Bash(gh,curl,jq)" and "Skill" into
 // the tool-name list and the Bash prefix allowlist. An unparenthesized
-// "Bash" leaves Bash unrestricted.
-func parseClaudeToolSpecs(specs []string) (tools, bashAllowlist []string) {
+// "Bash" leaves Bash unrestricted. argSpecs lists every other spec written
+// with a `(...)` argument list, as written and once each. An empty list
+// such as "Agent()" counts: the Claude runtime reads it as allowing no
+// sub-agent type (claudeAgentDispatchAllowlist).
+func parseClaudeToolSpecs(specs []string) (tools, bashAllowlist, argSpecs []string) {
 	tools = []string{}
 	seen := map[string]bool{}
 	for _, spec := range specs {
 		name := spec
 		var args string
+		parens := false
 		if i := strings.IndexByte(spec, '('); i >= 0 && strings.HasSuffix(spec, ")") {
 			name = strings.TrimSpace(spec[:i])
 			args = spec[i+1 : len(spec)-1]
+			parens = true
 		}
-		if name == "" || seen[name] {
+		if name == "" {
+			continue
+		}
+		// Recorded before the duplicate check, so "Read, Read(src/**)" still
+		// reports the entry that carries arguments.
+		if parens && name != "Bash" && !hasTool(argSpecs, spec) {
+			argSpecs = append(argSpecs, spec)
+		}
+		if seen[name] {
 			continue
 		}
 		seen[name] = true
@@ -177,7 +196,7 @@ func parseClaudeToolSpecs(specs []string) (tools, bashAllowlist []string) {
 			}
 		}
 	}
-	return tools, bashAllowlist
+	return tools, bashAllowlist, argSpecs
 }
 
 // piToolForClaude maps the Claude Code tool names an agent definition may
@@ -339,6 +358,23 @@ func piNativeToolsFor(specs []string) []string {
 		}
 	}
 	return out
+}
+
+// piToolArgSpecs splits the entries written with arguments (ToolArgSpecs) by
+// what the pi runtime does with them. native are the ones whose name is an
+// exact extension tool selection: Bootstrap refuses them, because the entry
+// would grant the whole tool. other are the rest, which run without their
+// arguments.
+func piToolArgSpecs(specs []string) (native, other []string) {
+	for _, spec := range specs {
+		name, _, _ := strings.Cut(spec, "(")
+		if len(piNativeToolsFor([]string{strings.TrimSpace(name)})) > 0 {
+			native = append(native, spec)
+		} else {
+			other = append(other, spec)
+		}
+	}
+	return native, other
 }
 
 func piReservedUnmappedToolName(name string) bool {

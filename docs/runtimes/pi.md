@@ -287,7 +287,8 @@ What a local pi run needs, beyond the guide:
 - **The agent body is appended** to pi's own system prompt rather than replacing it, so pi's default
   tool guidance stays. Claude Code's `--agent` replaces it.
 - **`--tools` is enforced strictly**, unlike Claude Code. `Bash(a,b)` becomes a first-token allowlist
-  that is advisory by default; `FULLSEND_PI_BASH_ALLOWLIST=enforce` makes it block.
+  that is advisory by default; `FULLSEND_PI_BASH_ALLOWLIST=enforce` makes it block. Arguments on any
+  other entry are not applied ([What to write in `tools:`](#what-to-write-in-tools)).
 - **Failed tool calls are sanitized too** — pi fires its post-tool event on failures, which Claude
   Code does not, so redaction and unicode normalization apply on both paths.
 - **Fast release cadence** (~weekly minors, with wire-format changes inside a minor) — versions are
@@ -312,9 +313,25 @@ What a local pi run needs, beyond the guide:
 | `Glob` | `find` | `find` takes a **glob pattern**, not a bare directory. A model that means "list this directory" and sends `{"path": "docs/"}` gets a validation error and has to retry |
 | `LS` | `ls` | The tool to grant for directory listing. Claude Code itself dropped `LS`, so the entry does nothing on that runtime, and codex lists through the shell — it is pi where it counts |
 | Exact native extension name | unchanged | Must resolve to one tool supplied by a vetted harness extension before inference; for example `inspect_record` |
+| Exact native extension name with arguments, such as `inspect_record(read_only)` | nothing: setup fails | The entry would grant the whole extension tool |
+| Any other entry but `Bash` with arguments, such as `Read(src/**)` | the same as without the arguments | The runner warns that the arguments are not applied |
 
 So an agent that browses the tree wants `Glob` **and** `LS`: `Glob` to match a pattern, `LS` to see
 what is in a directory. With `Glob` alone the model tends to reach for a listing it cannot make.
+
+`Bash(a,b)` is the only entry whose arguments the runner reads on pi. pi's
+`--tools` selects tools by name, and the runner applies no other arguments. An
+exact native extension name written with arguments, such as
+`inspect_record(read_only)`, fails setup, because the entry would grant the
+whole extension tool. Any other entry runs as it does without its arguments,
+and the runner prints a warning that names it. `Read(src/**)` grants all of
+`Read`. `Agent(Explore)` does not limit which sub-agent types the agent can
+dispatch, where Claude Code
+[allows only the ones named](claude.md#per-persona-models). `Agent()` and
+`Task()` still let the agent dispatch sub-agents, where the Claude Code
+runtime [allows no sub-agent type](claude.md#per-persona-models). A persona's
+`tools:` gets the same warning, except for `Agent(...)` and `Task(...)`, which
+a child never gets.
 
 If your org enables the optional `tool_allowlist_pretool.py` hook, write `LS` in
 `FULLSEND_TOOL_ALLOWLIST` too — the hook's vocabulary is Claude Code's, and pi's `ls` arrives as
@@ -394,7 +411,9 @@ and contain only ASCII letters, digits, underscores and hyphens; wildcards are
 reserved for supported MCP selectors. The tool must come from the declared,
 vetted harness extensions. Missing, hidden, ambiguous or non-vetted native
 selections fail before inference. Selecting one tool exposes neither its
-siblings nor built-in shell or editing tools.
+siblings nor built-in shell or editing tools. A native name takes no
+arguments: `inspect_record(read_only)` fails setup
+([What to write in `tools:`](#what-to-write-in-tools)).
 
 An explicit `tools: []` exposes no built-in or extension tools. An agent without
 `tools:` retains pi's default tools plus its extensions. Skills still require
@@ -418,6 +437,10 @@ and checks the registry for a matching tool from a vetted extension.
 Remove stale Claude-only names such as `WebFetch` unless a vetted extension
 registers them. Correct typos and declare the extension that supplies each
 requested tool. Invalid native patterns now fail setup instead of being dropped.
+So does an unmapped name written with arguments, such as
+`WebFetch(domain:example.com)`: remove the arguments, or drop the entry.
+Arguments on mapped tools, `Agent`, `Skill` and MCP selectors are still not
+applied, as before; the runner now warns about them.
 Tool selection does not grant shell, network or publication authority; sandbox
 policy and hooks continue to apply, using each native tool's unchanged name.
 
@@ -967,6 +990,14 @@ failure. The shell guard emits `fullsend: pi tool selector missing or modified; 
 if the selector file fails its digest check. Check that selected non-MCP tools
 are registered by the runtime or a vetted extension, and rerun Bootstrap if
 the selector file is missing or changed.
+
+**`pi extension tool selections take no arguments`.** The agent's `tools:` names an extension tool
+with arguments, such as `inspect_record(read_only)`, and the message lists each such entry. The
+runner does not apply those arguments, so the entry would grant the whole tool, and setup stops
+before the agent starts. Remove the arguments or drop the entry
+([What to write in `tools:`](#what-to-write-in-tools)). A `Warning:` line that says arguments
+`are not applied on the pi runtime` is not an error: the entries it names, on the agent or on a
+persona, run without their arguments.
 
 **`fullsend: pi edit-repair extension missing or modified; refusing to run` (exit 93).** The
 runner-owned `/sandbox/pi-config/fullsend-edit-repair.js` is not the copy bootstrap wrote. Treat it
