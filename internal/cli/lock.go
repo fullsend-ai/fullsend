@@ -1210,6 +1210,16 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		if strings.HasPrefix(lockDep.Field, "openshell.profiles[") ||
 			(strings.HasPrefix(lockDep.Field, "forge.") && strings.Contains(lockDep.Field, ".openshell.profiles[")) ||
 			(strings.HasPrefix(lockDep.Field, "overlays[") && strings.Contains(lockDep.Field, ".openshell.profiles[")) {
+			// A lock entry for a platform other than the run's must not
+			// become an imported profile (#8988).
+			selected, err := lockForgeEntrySelected(lockDep, localPath, h.OpenShellProfiles())
+			if err != nil {
+				return resolve.ResolveResult{}, err
+			}
+			if !selected {
+				deps = append(deps, dep)
+				continue
+			}
 			id, err := resolve.ParseProfileID(cachedContent)
 			if err != nil {
 				return resolve.ResolveResult{}, fmt.Errorf("cached profile %s: %w", lockDep.Field, err)
@@ -1226,6 +1236,17 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		} else if strings.HasPrefix(lockDep.Field, "providers[") ||
 			(strings.HasPrefix(lockDep.Field, "forge.") && strings.Contains(lockDep.Field, ".providers[")) ||
 			(strings.HasPrefix(lockDep.Field, "overlays[") && strings.Contains(lockDep.Field, ".providers[")) {
+			// A lock entry for a platform other than the run's must not
+			// attach its provider, and the credential scope it carries, to
+			// this run's sandbox (#8988).
+			selected, err := lockForgeEntrySelected(lockDep, localPath, h.Providers)
+			if err != nil {
+				return resolve.ResolveResult{}, err
+			}
+			if !selected {
+				deps = append(deps, dep)
+				continue
+			}
 			var def harness.ProviderDef
 			if err := yaml.Unmarshal(cachedContent, &def); err != nil {
 				return resolve.ResolveResult{}, fmt.Errorf("parsing cached provider %s: %w", lockDep.Field, err)
@@ -1440,6 +1461,11 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				// The merged list's slot N may be a different skill from
 				// the base's slot N the entry was recorded for.
 				if lockFieldHolds(h.Skills[idx].Source, m.url) {
+					// As for policy: variants of one URL collapse to the
+					// first pin the lock recorded.
+					if _, pin, _ := harness.ParseIntegrityHash(h.Skills[idx].Source); pin != "" && pin != m.sha256 {
+						return resolve.ResolveResult{}, fmt.Errorf("skill %s is pinned to another revision than the lock file records (the lock records sha256=%s); resolving without the lock", h.Skills[idx].Source, m.sha256)
+					}
 					h.Skills[idx].Source = m.localPath
 				}
 			} else if isTransitiveSkillLockField(m.field) {
@@ -1599,6 +1625,31 @@ func lockReplayCopy(h *harness.Harness) *harness.Harness {
 		c.ValidationLoop = &validationLoop
 	}
 	return &c
+}
+
+// lockForgeEntrySelected reports whether a provider or profile lock entry
+// belongs to the composed harness and may be rebuilt on replay. A lock without
+// --forge records every forge variant, and a base chain's absolute-URL
+// provider or profile is recorded as providers[N] or openshell.profiles[N]
+// with no platform prefix, so membership in selected (the run's provider or
+// profile list, by URL or cache path) is what tells the run's entries from
+// another platform's. Unselected entries are still verified against the cache.
+// A declared #sha256 pin that differs from the locked hash is an error.
+func lockForgeEntrySelected(lockDep lock.DependencyEntry, localPath string, selected []string) (bool, error) {
+	for _, s := range selected {
+		if s == localPath {
+			return true, nil
+		}
+		clean, pin, _ := harness.ParseIntegrityHash(s)
+		if lockDep.URL == "" || clean != lockDep.URL {
+			continue
+		}
+		if pin != "" && pin != lockDep.SHA256 {
+			return false, fmt.Errorf("%s %s is pinned to another revision than the lock file records (sha256=%s); resolving without the lock", lockDep.Field, s, lockDep.SHA256)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // lockFieldHolds reports whether a harness field value is the URL a lock
