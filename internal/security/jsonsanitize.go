@@ -29,9 +29,15 @@ const (
 // and the reason OutputRemoval reads back share these spellings rather than
 // repeating the prose in two places.
 const (
+	// RemovalReasonInvalidJSON is the reason for a document whose redaction
+	// would break its syntax.
 	RemovalReasonInvalidJSON = "redaction would invalidate JSON"
+	// RemovalReasonCrossRecord is the reason for a JSONL stream that carried a
+	// secret spanning more than one record.
 	RemovalReasonCrossRecord = "a secret spanned multiple records"
-	RemovalReasonUnwritable  = "it could not be redacted"
+	// RemovalReasonUnwritable is the reason for content that could not be
+	// redacted without losing its structure.
+	RemovalReasonUnwritable = "it could not be redacted"
 )
 
 // utf8BOM is the encoding mark some tooling writes at the start of a UTF-8
@@ -182,8 +188,9 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// sensitive-named key is masked by the leaf walk, and the rebuilt-document
 	// backstop that runs after the walk then sees only the body and the other
 	// marker, so the key material would be returned in clear text (review
-	// finding on #10082). The raw bytes are the only form that still carries
-	// both markers, so the check runs on them and fails the document closed.
+	// finding on #10082). The decoded leaves are the form that still carries both
+	// markers once a sensitive value would be masked, so the check runs on them
+	// and fails the document closed.
 	if hasSplitPEMBlock(body) {
 		return restoreBOM(doc, []byte(failClosedInvalidJSON)), []Finding{{
 			Scanner:  "secret_redactor",
@@ -237,26 +244,77 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 // invisible characters stripped and compatibility forms folded.
 var decodedViewNormalizer = NewUnicodeNormalizer()
 
-// splitPEMBlockRe finds a private-key block in raw JSON bytes. It is the same
+// splitPEMBlockRe finds a private-key block in decoded JSON text. It is the same
 // pattern the value scan uses, compiled once here so the pre-walk check and the
 // rebuilder cannot drift.
 var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
 
-// hasSplitPEMBlock reports whether the raw document carries a private-key block
-// that crosses a leaf boundary. A JSON string literal cannot contain a raw quote,
-// so a match that spans one necessarily runs from a marker in one leaf to a
-// marker in another, and the walk cannot mask it leaf by leaf.
+// decodedLeafView flattens every string in doc — object keys and scalar values,
+// in document order — into the decoded text a reader would see, joined by
+// newlines, and returns the byte bounds of each leaf in that view.
+//
+// Decoding matters: a PEM marker stored as the JSON escape \u002d----BEGIN RSA
+// PRIVATE KEY----- is a literal marker once unescaped but never appears as one
+// in the encoded bytes. Scanning the raw document, as the first version of
+// hasSplitPEMBlock did, therefore missed a split block whose marker was written
+// with a JSON escape (#10082). Leaves are separated by a newline (which a PEM
+// block tolerates between its markers) rather than glued together, so unrelated
+// leaves cannot form a spurious cross-leaf match.
+func decodedLeafView(doc []byte) (string, [][2]int) {
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.UseNumber()
+	var (
+		view   strings.Builder
+		bounds [][2]int
+	)
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		s, ok := tok.(string)
+		if !ok {
+			// Delimiters, numbers, booleans and null carry no PEM material.
+			continue
+		}
+		start := view.Len()
+		view.WriteString(s)
+		bounds = append(bounds, [2]int{start, view.Len()})
+		view.WriteByte('\n')
+	}
+	return view.String(), bounds
+}
+
+// hasSplitPEMBlock reports whether the document carries a private-key block that
+// crosses a leaf boundary. A JSON string literal cannot contain a raw quote, so a
+// match that spans one necessarily runs from a marker in one leaf to a marker in
+// another, and the walk cannot mask it leaf by leaf. The check runs on the decoded
+// view: the leaf walk masks a marker stored under a sensitive-named key, so after
+// the walk the rebuilt-document backstop sees only the body and the surviving
+// marker and would return the key material in clear text (review finding on
+// #10082). A block that lives inside a single leaf is left to the walk, which
+// masks it in place.
 func hasSplitPEMBlock(doc []byte) bool {
-	for _, match := range splitPEMBlockRe.FindAll(doc, -1) {
-		for i := 0; i < len(match); i++ {
-			if match[i] != '"' {
-				continue
+	view, bounds := decodedLeafView(doc)
+	if view == "" {
+		return false
+	}
+	for _, match := range splitPEMBlockRe.FindAllStringIndex(view, -1) {
+		leaf := -1
+		split := false
+		for i, b := range bounds {
+			if match[0] < b[1] && match[1] > b[0] {
+				if leaf != -1 && leaf != i {
+					split = true
+					break
+				}
+				leaf = i
 			}
-			// An escaped quote inside a JSON string is always preceded by a
-			// backslash; only an unescaped one is framing.
-			if i == 0 || match[i-1] != '\\' {
-				return true
-			}
+		}
+		if leaf == -1 || split {
+			// A match that touches no leaf, or more than one, is not a block
+			// the walk can mask in place.
+			return true
 		}
 	}
 	return false

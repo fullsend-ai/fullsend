@@ -308,6 +308,13 @@ const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
 // by the value branches in match-priority order. The comment on the json_field
 // entry in defaultStructuralPatterns explains why each branch exists and why the
 // bounded branches come first.
+//
+// The single-line fallback — the last branch — ends at the value's own closing
+// quote and never consumes the text after it. Consuming that text would make the
+// match non-overlapping over the later sensitive field it swallowed, so a line
+// such as `"password": "abcdefghij" said "token": "secret0"` would mask the first
+// value and return the second in clear text, on the text path every existing
+// Pipeline.Scan caller uses (#10082).
 var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
 	`"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|` +
 	jsonFieldEscapeReadingValue + `[ \t]*(?:,|\}|\]|\r?$)|` +
@@ -318,14 +325,19 @@ var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
 	`"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|` +
 	`"([^"\r\n]*\\)"|` +
 	`"((?:\\[\s\S]|[^"\\\r\n])*[\r\n](?:\\[\s\S]|[^\\\r\n])*)"[^\r\n]*$|` +
-	`"((?:\\[\s\S]|[^"\\\r\n])*)"[^\r\n]*$` +
+	`"((?:\\[\s\S]|[^"\\\r\n])*)"` +
 	`)`
 
 // jsonFieldEscapeReadingRe is the json_field pattern restricted to the
 // escape-reading double-quoted value branch. scan runs it against the same
 // match start to compare the escape reading with the bounded reading the full
 // pattern returns first; see resolveJSONFieldDoubleQuote.
-var jsonFieldEscapeReadingRe = regexp.MustCompile(`(?i)` + jsonFieldKeyPrefix + jsonFieldEscapeReadingValue)
+//
+// It is anchored with \A because the resolver only accepts a match at offset 0:
+// an unanchored pattern would keep scanning the whole remainder of the input
+// whenever the match start begins a value the escape reading does not apply to,
+// which is quadratic over the number of json_field matches (#10082).
+var jsonFieldEscapeReadingRe = regexp.MustCompile(`(?i)\A` + jsonFieldKeyPrefix + jsonFieldEscapeReadingValue)
 
 // jsonValueBoundaryRe matches the text that may follow a complete JSON string
 // value: a member or element separator, a closing bracket, or the end of the
@@ -527,30 +539,27 @@ func defaultStructuralPatterns() []secretPattern {
 		// than ending the field (resolveJSONFieldDoubleQuote). The strict
 		// double-quoted branch stops at a raw newline, so a JSON value ending in \"
 		// cannot run on to the next line's quote and swallow the field there
-		// (#9944). A value folded across physical lines (a YAML or log string, not
-		// JSON) still needs to be matchable when its closing quote ends the field or
-		// the line: the sixth branch allows raw newlines but only at that boundary,
-		// so it cannot run on to a later field's quote. The seventh branch keeps a
-		// multiline value matchable when prose follows its closing quote on the
-		// last line — a log line such as "password": "firs...\n...cret" (rotated):
-		// the prose must run to the end of the line and carry no quote character of
-		// its own, so the branch cannot run on to a later field's quote and swallow
-		// the separator between two fields. A value that ends in a literal
-		// backslash and is followed by neither a field nor a line end — a log line
-		// such as "password": "Abc123xyzQ\" (rotated) — is matched by the
+		// (#9944). A value that ends in a literal backslash and is followed by
+		// neither a field nor a line end — a log line such as
+		// "password": "Abc123xyzQ\" (rotated) — is matched by the
 		// trailing-backslash branch, which takes any such value so it can never
 		// fall through unmasked. A folded value whose closing quote is followed by
 		// prose that carries a quote of its own matched no branch above; the ninth
 		// branch masks the rest of that physical line, which can hide trailing
 		// prose but is the fail-closed direction. The tenth branch is the
-		// single-line equivalent, and because its capture excludes quotes it stops
-		// at the value's own closing quote and keeps the trailing prose. Both come
-		// after every bounded and escape-reading branch, so they only win when
-		// nothing else matches. The single-quoted branch
-		// keeps a raw newline inside the value matchable, as it was before the
-		// escape handling was added. The minimum length is enforced in scan, not
-		// here. The pattern itself lives in jsonFieldPattern so the key prefix and
-		// the escape-reading branch are shared with jsonFieldEscapeReadingRe.
+		// single-line equivalent, and it deliberately ends at the value's own
+		// closing quote instead of consuming the line suffix: consuming it would
+		// make the match non-overlapping over any later sensitive field on the
+		// line, so `"password": "abcdefghij" said "token": "secret0"` would mask
+		// the first value and return the second in clear text (review finding on
+		// #10082). Because its capture excludes raw newlines it cannot run on to a
+		// later line's quote either. It comes after every bounded and
+		// escape-reading branch, so it only wins when nothing else matches. The
+		// plain single-quoted branch keeps a raw newline inside the value
+		// matchable, as it was before the escape handling was added. The minimum
+		// length is enforced in scan, not here. The pattern itself lives in
+		// jsonFieldPattern so the key prefix and the escape-reading branch are
+		// shared with jsonFieldEscapeReadingRe.
 		{"json_field", jsonFieldPattern},
 		// The optional quote covers YAML: authorization: "Bearer <token>".
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},

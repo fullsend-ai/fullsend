@@ -1643,6 +1643,54 @@ func TestSanitizeJSONDocument_CompletePEMInOneLeafStaysLeafMasked(t *testing.T) 
 	assert.Contains(t, string(out), "keep")
 }
 
+// TestSanitizeJSONDocument_EscapedSplitPEMUnderSensitiveKeyFailsClosed pins that
+// the pre-walk split check works on the decoded document, not the encoded bytes.
+// A BEGIN marker written with a JSON escape (\u002d for its leading dash) is a
+// literal marker once decoded but never appears as one in the raw bytes, so a
+// check on the raw document missed it: the leaf walk then masked the sensitive
+// value, destroying the marker, and the body survived (review finding on #10082).
+func TestSanitizeJSONDocument_EscapedSplitPEMUnderSensitiveKeyFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const body = "MIIEowIBAAKCAQEA"
+	// `\u002d` is the escaped leading dash of the marker; the marker text itself
+	// stays split so the source carries no literal PEM header.
+	const escapedBegin = `\u002d` + "----BEGIN RSA" + " PRIVATE KEY-----"
+	const escapedEnd = `\u002d` + "----END RSA" + " PRIVATE KEY-----"
+	for name, doc := range map[string]string{
+		"escaped begin under sensitive key": `{"password":"` + escapedBegin + `","b":"` + body + `","c":"` + pemEnd + `"}`,
+		"escaped end under sensitive key":   `{"a":"` + pemBegin + `","b":"` + body + `","password":"` + escapedEnd + `"}`,
+		"both escaped under sensitive keys": `{"password":"` + escapedBegin + `","body":"` + body + `","token":"` + escapedEnd + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			_, removed := OutputRemoval(out)
+			require.True(t, removed, "the document must fail closed: %s", out)
+			assert.NotContains(t, string(out), body, "key material must not survive")
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_CompleteEscapedPEMInOneLeafStaysLeafMasked pins that
+// the decoded check does not fail a document closed when the whole block,
+// escaped marker included, lives inside a single string: the walk masks it in
+// place as before.
+func TestSanitizeJSONDocument_CompleteEscapedPEMInOneLeafStaysLeafMasked(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"private_key":"` + `\u002d` + "----BEGIN RSA" + " PRIVATE KEY-----" + `\nMIIEowIBAAKCAQEA\n` + pemEnd + `","clean":"keep"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	_, removed := OutputRemoval(out)
+	assert.False(t, removed, "a block inside one leaf must be masked in place: %s", out)
+	assert.NotContains(t, string(out), "MIIEowIBAAKCAQEA")
+	assert.Contains(t, string(out), "keep")
+}
+
 // TestSanitizeJSONDocument_ShortFragmentAfterBodyLineFailsClosed pins that a
 // short final fragment beside a recognized body line does not survive, whether it
 // is masked with the run or the document fails closed. At this commit the join

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
@@ -111,6 +112,38 @@ func TestContextInjectionScanner(t *testing.T) {
 		r := s.Scan(content)
 		assert.True(t, r.Safe)
 	})
+}
+
+// TestSecretRedactorJSONFieldSingleQuotedScalesLinearly pins that scanning many
+// single-quoted json_field values costs time linear in the input size. The
+// escape-reading resolver used to run an unanchored regexp over the whole
+// remainder of the input for every json_field match, whatever quote style the
+// match used, so the same input took time quadratic in its length: a large YAML
+// file, Python dict repr or log could stall the post-run scan until the job timed
+// out (review finding on #10082). The escape-reading pattern is anchored with \A
+// now, so the resolver only looks at the match start.
+func TestSecretRedactorJSONFieldSingleQuotedScalesLinearly(t *testing.T) {
+	r := NewSecretRedactor()
+	scan := func(lines int) time.Duration {
+		var b strings.Builder
+		for i := 0; i < lines; i++ {
+			fmt.Fprintf(&b, "'api_key': 'abcdefghij%05d'\n", i)
+		}
+		start := time.Now()
+		r.Scan(b.String())
+		return time.Since(start)
+	}
+	// Warm the regexp caches so the first measurement is not inflated by
+	// one-time setup.
+	scan(50)
+	small := scan(500)
+	large := scan(4000)
+	// Linear scanning is about 8x for 8x the input; the unanchored resolver was
+	// about 64x. The bound is deliberately loose so a slow or noisy CI machine
+	// does not flake on a constant-factor difference.
+	if large > 20*small {
+		t.Fatalf("scanning 4000 lines took %s vs %s for 500; cost is not linear", large, small)
+	}
 }
 
 func TestSecretRedactor(t *testing.T) {
@@ -719,6 +752,25 @@ func TestSecretRedactor(t *testing.T) {
 		assert.True(t, hasFinding(result, "json_field"))
 		assert.NotContains(t, result.Sanitized, "abcdefghij")
 		assert.Contains(t, result.Sanitized, ` said "x"`, "the prose must survive: %s", result.Sanitized)
+	})
+
+	t.Run("json_field keeps a second field after a single-line value and quoted prose", func(t *testing.T) {
+		// The single-line fallback must end at the value's own closing quote. If
+		// its full match consumed the rest of the line, FindAll would not rescan
+		// the later sensitive field it swallowed, and that field's value would go
+		// out in clear text (review finding on #10082). The same holds when the
+		// first value is below the minimum length and is skipped unmasked.
+		const value = "secondsecret99"
+		for _, input := range []string{
+			`"password": "abcdefghij" said "token": "` + value + `"`,
+			`"password": "abc" said "token": "` + value + `"`,
+			`"password": "abcdefghij" see "x" and "token": "` + value + `"`,
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %s", input)
+			assert.NotContains(t, result.Sanitized, value,
+				"the later field's secret must be masked: %s", result.Sanitized)
+		}
 	})
 
 	t.Run("json_field redacts a double-quoted value ending in a literal backslash on a CRLF line", func(t *testing.T) {
