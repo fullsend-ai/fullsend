@@ -1333,6 +1333,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// appears there, and a process-environment pair the harness does not map
 	// never reaches a script (#9860 review).
 	oauthPairConfigured := harnessJiraOAuthPairConfigured(h, runnerExpander)
+	// validationSource adds the event-less Jira-forge case to the normalized
+	// source: a run with no normalized event but a resolved forge platform of
+	// "jira" is Jira-native, so its Jira credential stays required instead of
+	// being treated as forge-originated (#9860 review).
+	validationSource := validationSourceFor(sOpts.trackerSource, forgePlatform)
 	lookup := func(key string) (string, bool) {
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
@@ -1343,7 +1348,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// the reference as an unresolvable variable and fails validation.
 		// The run source and the harness's Jira-filing opt-in decide whether
 		// the Jira credential is required (#9860).
-		return harnessEnvLookupForSource(key, sOpts.trackerSource, jiraFilingRequested, oauthPairConfigured)
+		return harnessEnvLookupForSource(key, validationSource, jiraFilingRequested, oauthPairConfigured)
 	}
 	// Runner secrets (ADR 0136) may be referenced only from env.runner.
 	// Refuse every other reference first, so the secret-aware lookup below
@@ -1447,7 +1452,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// omitted, so scripts see it absent rather than empty (#9079). On a
 	// forge-originated run that does not opt in to Jira filing,
 	// FULLSEND_JIRA_TOKEN is optional too (#9860).
-	dropEmptyOptionalRunnerEnv(effectiveRunnerEnv, sOpts.trackerSource, jiraFilingRequested)
+	dropEmptyOptionalRunnerEnv(effectiveRunnerEnv, validationSource, jiraFilingRequested)
 	// A harness that opts in to Jira filing must actually carry a credential
 	// its host-side scripts can read. Validation requires the token only when
 	// the overlay references it, so an OAuth-only overlay with
@@ -3944,15 +3949,15 @@ func isOptionalHarnessEnvKey(key string, oauthConfigured bool) bool {
 // effective runner env, never from the fullsend process environment, because
 // a process-environment pair the harness does not map never reaches a script
 // (#9860 review).
+//
+// This helper judges a host variable name, so it is alias-free: a
+// script-facing name such as JIRA_TOKEN or JIRA_USER_EMAIL is resolved by
+// dropEmptyOptionalRunnerEnv before it calls here. Resolving the alias inside
+// this helper would also loosen the ${VAR} reference lookup, where
+// ${JIRA_TOKEN} and ${JIRA_USER_EMAIL} are references a harness must still
+// resolve (an unset one fails validation) rather than runner-env keys (#9860
+// review).
 func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling, oauthConfigured bool) bool {
-	// Resolve a script-facing alias before the optionality test so the script
-	// name inherits the optionality of the host variable it expands from:
-	// JIRA_TOKEN -> FULLSEND_JIRA_TOKEN, whose optionality the source/opt-in
-	// rules below refine, and JIRA_USER_EMAIL -> FULLSEND_JIRA_EMAIL, which is
-	// always optional.
-	if alias, ok := optionalHarnessEnvScriptAliases[key]; ok {
-		key = alias
-	}
 	if isOptionalHarnessEnvKey(key, oauthConfigured) {
 		return true
 	}
@@ -3966,14 +3971,17 @@ func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling, oauthConfi
 // harness conventionally maps a Jira credential to onto the host variable
 // they expand from. The built-in host-side scripts read JIRA_TOKEN and
 // JIRA_USER_EMAIL while the repository secrets arrive as FULLSEND_JIRA_TOKEN
-// and FULLSEND_JIRA_EMAIL, so an alias entry is exactly as optional as its
-// source variable: an empty mapping is dropped for the script rather than
-// passed on as an empty variable (#9860 review). The OAuth client-credential
-// pair is deliberately absent: jira_auth_select reads it directly under the
-// FULLSEND_JIRA_CLIENT_ID / FULLSEND_JIRA_CLIENT_SECRET names, so no script
-// consumes an unprefixed JIRA_CLIENT_ID or JIRA_CLIENT_SECRET alias and
-// counting one as a credential would accept a mapping the scripts ignore
-// (#9860 review).
+// and FULLSEND_JIRA_EMAIL, so an alias key inherits the optionality of its
+// source variable: dropEmptyOptionalRunnerEnv resolves the alias and drops an
+// empty mapping instead of passing it on as an empty variable (#9860 review).
+// The resolution is deliberately confined to dropEmptyOptionalRunnerEnv, not
+// isOptionalHarnessEnvKeyForSource: that helper also backs the ${VAR}
+// reference lookup, and an alias name there is a reference the harness must
+// resolve. The OAuth client-credential pair is deliberately absent:
+// jira_auth_select reads it directly under the FULLSEND_JIRA_CLIENT_ID /
+// FULLSEND_JIRA_CLIENT_SECRET names, so no script consumes an unprefixed
+// JIRA_CLIENT_ID or JIRA_CLIENT_SECRET alias and counting one as a credential
+// would accept a mapping the scripts ignore (#9860 review).
 var optionalHarnessEnvScriptAliases = map[string]string{
 	"JIRA_TOKEN":      jira.TokenEnvVar,
 	"JIRA_USER_EMAIL": jira.EmailEnvVar,
@@ -3984,6 +3992,23 @@ var optionalHarnessEnvScriptAliases = map[string]string{
 // Jira token required.
 func isJiraRunSource(source string) bool {
 	return strings.EqualFold(strings.TrimSpace(source), string(normevent.SystemJira))
+}
+
+// validationSourceFor returns the run source that decides Jira credential
+// strictness during validation. An event-less run has no normalized source,
+// but a run whose resolved forge platform is "jira" (the triage-agent PoC) is
+// still Jira-native: its overlays map JIRA_TOKEN from FULLSEND_JIRA_TOKEN
+// without setting FULLSEND_TRACKER, so the token must stay required rather
+// than being treated as a forge-originated run (#9860 review). A non-empty
+// source always wins; only an empty source falls back to the forge platform.
+func validationSourceFor(source, forgePlatform string) string {
+	if strings.TrimSpace(source) != "" {
+		return source
+	}
+	if strings.EqualFold(strings.TrimSpace(forgePlatform), string(normevent.SystemJira)) {
+		return string(normevent.SystemJira)
+	}
+	return source
 }
 
 // harnessRunnerEnvValue returns the declared value of key in the harness
@@ -4096,7 +4121,17 @@ func harnessRetroSummaryOnly(h *harness.Harness, declaredExpand, inheritedExpand
 func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jiraFiling bool) {
 	oauthConfigured := jiraOAuthPairConfigured(runnerEnv)
 	for k, v := range runnerEnv {
-		if isOptionalHarnessEnvKeyForSource(k, source, jiraFiling, oauthConfigured) && strings.TrimSpace(v) == "" {
+		// Resolve a script-facing alias (JIRA_TOKEN -> FULLSEND_JIRA_TOKEN,
+		// JIRA_USER_EMAIL -> FULLSEND_JIRA_EMAIL) so an empty mapping of an
+		// optional host variable is dropped rather than passed on empty. The
+		// resolution belongs here, where k is a runner-env key, not in
+		// isOptionalHarnessEnvKeyForSource, which also backs the ${VAR}
+		// reference lookup (#9860 review).
+		key := k
+		if alias, ok := optionalHarnessEnvScriptAliases[key]; ok {
+			key = alias
+		}
+		if isOptionalHarnessEnvKeyForSource(key, source, jiraFiling, oauthConfigured) && strings.TrimSpace(v) == "" {
 			delete(runnerEnv, k)
 		}
 	}

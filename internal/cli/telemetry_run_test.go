@@ -817,7 +817,7 @@ func TestHarnessEnvLookup_OAuthClientCredentials(t *testing.T) {
 // or a harness that explicitly opts in with FULLSEND_TRACKER=jira keeps
 // requiring the credential (#9860).
 func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
-	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", "JIRA_TOKEN", "JIRA_USER_EMAIL"} {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
 	}
@@ -836,6 +836,19 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 			require.NoError(t, h.ValidateRunnerEnvWith(lookup),
 				"a forge-originated run must not abort on an absent Jira credential")
 		})
+	}
+
+	// A ${VAR} reference to a script-facing name is not a runner-env key: the
+	// alias resolution that lets dropEmptyOptionalRunnerEnv drop an empty
+	// mapping must not leak into lookup, or an unset ${JIRA_USER_EMAIL} or
+	// ${JIRA_TOKEN} would silently resolve on a forge run and skip the
+	// documented "unset reference fails the run" behavior (#9860 review).
+	githubLookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "github", false, false) }
+	if _, resolved := githubLookup("JIRA_USER_EMAIL"); resolved {
+		t.Error("an unset JIRA_USER_EMAIL reference must still fail lookup")
+	}
+	if _, resolved := githubLookup("JIRA_TOKEN"); resolved {
+		t.Error("an unset JIRA_TOKEN reference must still fail lookup on a forge run")
 	}
 
 	// An explicit FULLSEND_TRACKER=jira opt-in asks the agent to
@@ -1171,6 +1184,21 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		assert.FileExists(t, marker, "a mapped JIRA_TOKEN satisfies the filing opt-in")
 	})
 
+	// An event-less run whose resolved forge platform is "jira" is still
+	// Jira-native: its overlay maps JIRA_TOKEN from FULLSEND_JIRA_TOKEN
+	// without setting FULLSEND_TRACKER, so the token stays required even
+	// though no normalized event supplies a source (#9860 review).
+	t.Run("event-less Jira forge run keeps the token required", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, overlay, "touch "+marker+"\n")
+		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "",
+			"jira", "", resolveFlags{maxDepth: 10, maxResources: 50},
+			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+		assert.NoFileExists(t, marker, "an event-less Jira forge run must refuse before the pre-script")
+	})
+
 	// RETRO_MODE=summary_only files no issue and the agents pre/post scripts
 	// skip every Jira requirement in it, so the opt-in must not demand a
 	// credential there: a previously working overlay keeps running (#9860
@@ -1249,6 +1277,19 @@ func TestJiraFilingHelpers(t *testing.T) {
 	assert.True(t, isJiraRunSource("\tJira\n"))
 	assert.False(t, isJiraRunSource("github"))
 	assert.False(t, isJiraRunSource(""))
+
+	// An event-less Jira-forge run derives "jira" as its validation source,
+	// so an unset FULLSEND_JIRA_TOKEN stays required (#9860 review).
+	t.Setenv("FULLSEND_JIRA_TOKEN", "")
+	require.NoError(t, os.Unsetenv("FULLSEND_JIRA_TOKEN"))
+	assert.Equal(t, "jira", validationSourceFor("", "jira"))
+	assert.Equal(t, "", validationSourceFor("", "github"))
+	assert.Equal(t, "github", validationSourceFor("github", "jira"))
+	assert.True(t, isJiraRunSource(validationSourceFor(" JIRA ", "github")))
+	assert.Equal(t, "github", validationSourceFor("github", ""))
+	if _, resolved := harnessEnvLookupForSource("FULLSEND_JIRA_TOKEN", validationSourceFor("", "jira"), false, false); resolved {
+		t.Error("an unset token on an event-less Jira-forge run must fail lookup")
+	}
 
 	// An undeclared FULLSEND_TRACKER comes from the process environment the
 	// pre- and post-scripts inherit, but only for a harness that also maps a
