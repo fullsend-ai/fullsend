@@ -263,38 +263,32 @@ var decodedViewNormalizer = NewUnicodeNormalizer()
 // rebuilder cannot drift.
 var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
 
-// splitPEMProseRe matches two or more alphabetic words separated by spaces or
-// tabs on one line: natural-language prose rather than key material. A PEM body
-// holds base64 runs with no interior whitespace, and a body split across JSON
-// leaves is separated by newlines, so this is the shape that tells a review that
-// quotes the two markers in separate findings from a key that is actually split
-// across members (review finding on #10082).
-var splitPEMProseRe = regexp.MustCompile(`[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}`)
+// splitPEMProseRe matches three or more alphabetic words separated by spaces or
+// tabs on one line: a phrase a person wrote, not a PEM body or a two-word field
+// name. A PEM body holds base64 runs with no interior whitespace, and a body
+// split across JSON leaves is separated by newlines, so three words is the shape
+// that tells a review quoting the two markers from a key split across members
+// (review findings on #10082). Two words are not enough: an object key such as
+// "part one" must not make a span of real body chunks read as prose.
+var splitPEMProseRe = regexp.MustCompile(`[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}`)
 
-// splitPEMBodyRunRe matches a single base64 run long enough to be a line of
-// private-key body. An inter-marker span that carries prose and one of these is
-// not a mere mention, so it still fails the document closed.
-var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+/=]{16,}`)
+// splitPEMBodyRunRe matches a run long enough to be a line of private-key body.
+// An inter-marker span that carries prose and one of these is not a mere mention,
+// so it still fails the document closed. The bound is 40 rather than a short
+// chunk length because review output routinely carries a file path or a Go
+// identifier between findings, and those must not read as key material (review
+// finding on #10082): a PEM body line is 64 base64 characters, while a path
+// segment or an identifier is shorter or broken by '/', '.' or '_'.
+var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+/=]{40,}`)
 
 // pemBlockIsProse reports whether a matched private-key block is prose that only
 // names the markers. A PEM body holds base64 runs with no interior whitespace,
-// and a body split across JSON leaves is separated by newlines, so prose between
-// the markers means a mention rather than a key — unless it also carries a base64
-// run long enough to be a body line (review finding on #10082).
+// and a body split across JSON leaves is separated by newlines, so three words
+// between the markers mean a mention rather than a key — unless it also carries a
+// base64 run long enough to be a body line (review findings on #10082).
 func pemBlockIsProse(block string) bool {
 	body, ok := splitPEMBody(block)
 	return ok && splitPEMProseRe.MatchString(body) && !splitPEMBodyRunRe.MatchString(body)
-}
-
-// hasPEMKeyMaterial reports whether text carries at least one private-key block
-// that is more than a prose mention of the markers.
-func hasPEMKeyMaterial(text string) bool {
-	for _, match := range splitPEMBlockRe.FindAllStringIndex(text, -1) {
-		if !pemBlockIsProse(text[match[0]:match[1]]) {
-			return true
-		}
-	}
-	return false
 }
 
 // splitPEMBody returns the text between a matched block's BEGIN and END markers:
@@ -441,46 +435,22 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 // than a secret, and masking it again would drop both the placeholder's prefix
 // and a non-secret backslash (#5705).
 //
-// A private-key run that only joins two prose mentions of the markers is not key
-// material: the markers were in different leaves, so the serialized form joins
-// them, but the body between them is prose. It is dropped from the findings and
-// the bytes are returned unchanged rather than failing the document closed for a
-// review that merely talks about PEM headers (review finding on #10082).
+// A private-key run that only brackets prose mentions of the markers never
+// reaches this scan as a finding: the redactor skips a prose-only block, so it
+// cannot be masked, and a document that merely talks about PEM headers is
+// returned unchanged instead of failing closed (review finding on #10082).
 func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
 	res := p.scanWholeValueSecrets(string(clean))
 	if len(res.Findings) == 0 {
 		return clean, nil
 	}
-	var keyMaterial bool
-	kept := res.Findings[:0]
 	for _, finding := range res.Findings {
+		// A private-key block that survives the leaf walk spans JSON framing,
+		// so it cannot be masked in place without breaking the document.
 		if finding.Name == "private_key" {
-			// A private-key block that survives the leaf walk spans JSON
-			// framing, so it cannot be masked in place without breaking the
-			// document.
-			if hasPEMKeyMaterial(string(clean)) {
-				keyMaterial = true
-			}
-			continue
-		}
-		kept = append(kept, finding)
-	}
-	if keyMaterial {
-		return []byte(failClosedInvalidJSON), res.Findings
-	}
-	if len(kept) == 0 {
-		return clean, nil
-	}
-	res.Findings = kept
-	// The scan replaced every prose-only block with its mask; put those blocks
-	// back so a document whose only finding is a mention is not rewritten.
-	sanitized := res.Sanitized
-	for _, match := range splitPEMBlockRe.FindAllString(string(clean), -1) {
-		if pemBlockIsProse(match) {
-			sanitized = strings.Replace(sanitized, "[REDACTED PRIVATE KEY]", match, 1)
+			return []byte(failClosedInvalidJSON), res.Findings
 		}
 	}
-	res.Sanitized = sanitized
 	if res.Sanitized == "" || !json.Valid([]byte(res.Sanitized)) {
 		return []byte(failClosedInvalidJSON), res.Findings
 	}

@@ -797,6 +797,22 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
+	t.Run("json_field single-quoted value below the minimum keeps the next field", func(t *testing.T) {
+		// The last-resort single-quoted branch carries its minimum length in the
+		// pattern. When it accepted any length, a short value such as 'abc '
+		// matched and swallowed the next field's opening quote, so FindAll could
+		// never rescan that field and its secret went out in clear text — a
+		// regression against the {8,} quantifier the pattern used before the
+		// escape handling was added (review finding on #10082).
+		const value = "secretvalue12345"
+		input := `'password': 'abc 'token': '` + value + `'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, value,
+			"the later field's secret must be masked: %s", result.Sanitized)
+		assert.Contains(t, result.Sanitized, `'abc '`, "the short value must survive: %s", result.Sanitized)
+	})
+
 	t.Run("json_field redacts a double-quoted value ending in a literal backslash on a CRLF line", func(t *testing.T) {
 		// A CRLF line ends with \r\n, and (?m)$ only matches before \n, so the
 		// bounded branch used to reject the CRLF field and the escape-reading

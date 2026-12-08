@@ -172,6 +172,15 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 		if p.name == "private_key" {
 			matches := p.regex.FindAllString(current, -1)
 			for _, match := range matches {
+				// A lazy block can bracket two ordinary mentions of the markers
+				// rather than a key: review prose, or two findings that each
+				// quote one marker. Masking that replaces legitimate text with
+				// "[REDACTED PRIVATE KEY]", and in the JSON walk it fails a
+				// document closed for content that holds no secret, so a prose
+				// mention is left alone (review finding on #10082).
+				if pemBlockIsProse(match) {
+					continue
+				}
 				result.Findings = append(result.Findings, Finding{
 					Scanner:  "secret_redactor",
 					Name:     p.name,
@@ -330,7 +339,7 @@ var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
 	jsonFieldEscapeReadingValue + `[ \t]*(?:,|\}|\]|\r?$)|` +
 	`'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|` +
 	`'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'[ \t]*(?:,|\}|\]|\r?$)|` +
-	`'([^']*)'|` +
+	`'([^']{8,})'|` +
 	`"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|` +
 	`"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|` +
 	`"([^"\r\n]*\\)"|` +
@@ -566,9 +575,14 @@ func defaultStructuralPatterns() []secretPattern {
 		// later line's quote either. It comes after every bounded and
 		// escape-reading branch, so it only wins when nothing else matches. The
 		// plain single-quoted branch keeps a raw newline inside the value
-		// matchable, as it was before the escape handling was added. The minimum
-		// length is enforced in scan, not here. The pattern itself lives in
-		// jsonFieldPattern so the key prefix and the escape-reading branch are
+		// matchable, as it was before the escape handling was added, and it
+		// carries the minimum length in the pattern itself ({8,}): a shorter
+		// last-resort match would still consume the value's closing quote, which
+		// on a malformed or unbalanced line is the next field's opening quote, so
+		// `'password': 'abc 'token': 'secret...'` skipped the token value and
+		// returned it in clear text (review finding on #10082). The other
+		// branches still rely on the length gate in scan. The pattern itself lives
+		// in jsonFieldPattern so the key prefix and the escape-reading branch are
 		// shared with jsonFieldEscapeReadingRe.
 		{"json_field", jsonFieldPattern},
 		// The optional quote covers YAML: authorization: "Bearer <token>".

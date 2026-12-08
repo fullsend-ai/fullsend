@@ -1648,6 +1648,98 @@ func TestSanitizeJSONDocument_MarkersMentionedInSeparateFindingsStayIntact(t *te
 	assert.False(t, removed, "prose mentioning the markers must not fail the document closed: %s", out)
 }
 
+// TestSanitizeJSONDocument_ShortBodyChunksUnderMultiwordKeysFailsClosed pins
+// that a two-word object key or leaf between the markers does not make a span of
+// real body chunks read as prose. The prose exemption requires three alphabetic
+// words, so "part one" is a field name rather than a sentence, and the chunks of
+// a split key still fail the document closed (review finding on #10082).
+func TestSanitizeJSONDocument_ShortBodyChunksUnderMultiwordKeysFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	for name, doc := range map[string]string{
+		"multiword keys": `{"a":"` + pemBegin + `","part one":"MIIEowIB","part two":"AAKCAQEA","z":"` + pemEnd + `"}`,
+		"prose leaf":     `{"lines":["` + pemBegin + `","some prose","MIIEowIB","AAKCAQEA","` + pemEnd + `"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			_, removed := OutputRemoval(out)
+			require.True(t, removed, "a split key must fail the document closed: %s", out)
+			for _, chunk := range []string{"MIIEowIB", "AAKCAQEA"} {
+				assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
+			}
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_PathOrIdentifierBetweenProseMarkersStaysIntact pins
+// that a file path or a long Go identifier between two prose mentions of the
+// markers is not mistaken for key material. Review output routinely carries
+// either between findings, and neither is a PEM body: a path is broken by '/'
+// and '.', and an identifier is shorter than a body line (review finding on
+// #10082).
+func TestSanitizeJSONDocument_PathOrIdentifierBetweenProseMarkersStaysIntact(t *testing.T) {
+	p := OutputPipeline()
+	for name, doc := range map[string]string{
+		"file path": `{"findings":[{"d":"` + pemBegin + ` is checked here"},` +
+			`{"file":"internal/security/jsonsanitize.go","d":"` + pemEnd + ` too"}]}`,
+		"identifier": `{"findings":[{"d":"` + pemBegin + ` is checked here"},` +
+			`{"d":"validatePrivateKeyPEMHeader","note":"` + pemEnd + ` too"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			assert.Empty(t, findings, "a path or identifier is not key material")
+			assert.Equal(t, string(doc), string(out), "a clean document must come back byte for byte")
+			_, removed := OutputRemoval(out)
+			assert.False(t, removed, "a prose mention must not be removed: %s", out)
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_ProseMarkerBlockDoesNotUndoRuntimeSecret pins that
+// the prose exemption cannot put a redacted runtime value back. The framing-
+// spanning runtime value is masked by the whole-value scan; the private-key block
+// that brackets readable prose is skipped rather than restored from the original
+// bytes, so the masked value is not written back in clear text (review finding on
+// #10082).
+func TestSanitizeJSONDocument_ProseMarkerBlockDoesNotUndoRuntimeSecret(t *testing.T) {
+	resetRuntimeSecrets()
+	t.Cleanup(resetRuntimeSecrets)
+	const secret = `header.","b":"It`
+	require.True(t, RegisterRuntimeSecret(secret))
+
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + ` header.","b":"It mentions the whole ` + pemEnd + ` too"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "a framing-spanning runtime value must be reported")
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), secret, "the runtime value must not be written back")
+	assert.Contains(t, string(out), "***", "the runtime value must stay masked")
+}
+
+// TestSanitizeJSONLines_MarkerProseInSeparateRecordsKept is the JSONL half of
+// the prose-mention case: records that each quote one marker are left alone,
+// while the same strings inside one document are already kept. Agent transcripts
+// are JSONL, so failing the stream closed here would drop every record between
+// two ordinary mentions of PEM headers once the sanitizer is wired in (review
+// finding on #10082).
+func TestSanitizeJSONLines_MarkerProseInSeparateRecordsKept(t *testing.T) {
+	p := OutputPipeline()
+	content := []byte(
+		`{"d":"the header ` + pemBegin + ` is quoted here"}` + "\n" +
+			`{"d":"and the footer ` + pemEnd + ` too"}` + "\n")
+
+	out, findings, err := SanitizeJSONLines(content, p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "prose that names the markers is not key material")
+	assert.Equal(t, string(content), string(out), "clean records must come back byte for byte")
+	assert.Empty(t, OutputRecordRemovals(out), "no record may be replaced for a prose mention")
+}
+
 // TestSanitizeJSONDocument_CompletePEMInOneLeafStaysLeafMasked pins that the
 // pre-walk split check does not fire for a block that lives inside a single
 // string: that document is rewritten leaf by leaf instead of failing closed.
