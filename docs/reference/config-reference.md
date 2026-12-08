@@ -82,7 +82,7 @@ tracker:                             # Issue tracker. At most one provider block
   #     enabled: true                # Managed poll workflow switch (see the tracker.jira section)
   #     query: 'labels = "fullsend"'  # JQL; always scoped to project
   #     max_dispatches_per_cycle: 100 # Dispatch records at which a poll cycle stops reading issues (1-250)
-  #     backfill_window_hours: 24    # Hours of changes the poller searches and can replay (1 or more)
+  #     backfill_window_hours: 24    # Hours of changes the poller searches and can replay (1-2,562,047)
 
 # ── Authorization ────────────────────────────────────────────
 authorization:                       # Extra sources of permission for triggering agents
@@ -606,9 +606,11 @@ tracker:
   `(project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`.
   Without an `ORDER BY` the poller sorts oldest change first
   (`ORDER BY updated ASC`), which is recommended. A query with its own
-  `ORDER BY` is searched in that order, and `ORDER BY updated DESC` logs a
-  WARNING every cycle: when more issues changed within the window than the
-  search reads, newest change first leaves the oldest requests out. See
+  `ORDER BY` is searched in that order. A query that sorts newest change
+  first logs a WARNING every cycle. That includes `ORDER BY updated DESC`,
+  and `ORDER BY updated` with no direction, which Jira sorts the same way.
+  Under a sustained backlog, newest change first can leave the older
+  requests waiting until they leave the window. See
   [Custom JQL](../guides/user/jira-integration.md#custom-jql).
 - **`tracker.jira.poll.max_dispatches_per_cycle`** — The number of dispatch
   records at which a poll cycle stops reading issues. A whole number from 1
@@ -619,12 +621,13 @@ tracker:
   drains: a request that waits longer than the backfill window is
   lost. 250 is GitHub's limit of 256 jobs in a matrix less a small margin.
   New after fullsend v0.58.0: a CLI or reusable workflow of that release or
-  an older one rejects a config that sets it, and stops polling, so set it
-  after the upgrade. A config that declares `connections.jira` directly has
-  no `tracker.jira.poll` block, so it polls with the default. See
+  an older one can't load a config that sets it, so polling and every other
+  command that reads the config stop. Set it after the upgrade. A config
+  that declares `connections.jira` directly has no `tracker.jira.poll`
+  block, so it polls with the default. See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 - **`tracker.jira.poll.backfill_window_hours`** — The length of the poller's
-  backfill window, in hours. A whole number, 1 or more; it defaults to 24.
+  backfill window in whole hours, from 1 to 2,562,047; it defaults to 24.
   The window is how far back the search reaches, how far back the first poll
   of an issue reads, and where a `lastCheck` older than the window is clamped
   to. A request that waits longer than the window is lost, and so is activity

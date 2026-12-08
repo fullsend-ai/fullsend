@@ -1107,7 +1107,8 @@ in that order. The order decides who waits when a cycle cannot serve every
 issue (see [Poll coordination](#poll-coordination)): under a sustained
 backlog an order other than oldest change first can leave older requests
 waiting until they leave the window, where they are lost. A query that
-sorts newest change first (`ORDER BY updated DESC`) logs a WARNING every
+sorts newest change first (`ORDER BY updated DESC`, or `ORDER BY updated`
+with no direction, which Jira sorts the same way) logs a WARNING every
 cycle that recommends oldest change first. Oldest change first has a cost
 of its own: any change to a waiting issue, including a comment from anyone
 allowed to comment, moves it to the back of the line.
@@ -1739,7 +1740,7 @@ poller needs do not change.
 | | Up to v0.58.0 | After v0.58.0 |
 |---|---|---|
 | Issues served in a cycle | Five, picked at random from the first 50 the query returned | Every issue with new activity, in the query's order, until the cycle holds 100 dispatch records |
-| What the search covers | The first 50 issues of the query, newest change first by default | Every issue that matches the query and changed within the last 24 hours, oldest change first by default |
+| What the search covers | The first 50 issues of the query, newest change first by default | Every issue that matches the query and changed within the backfill window, 24 hours by default, oldest change first by default |
 | Default `poll.query` | `statusCategory != Done ORDER BY updated DESC` | `statusCategory != Done` |
 | Two cycles at the same time | Kept apart by a lock on each issue | Not kept apart: the scheduler runs one cycle at a time |
 | Time a cycle may take | Limited only by the job's timeout | Reading stops after five minutes, and after two minutes on one issue; what is left waits for the next cycle |
@@ -1758,11 +1759,14 @@ needs no change before the upgrade: both already run one cycle at a time.
   [custom poller example](custom-poller-example.md) does. The workflow that
   earlier versions of this guide had you copy has one. Without the lock,
   overlapping cycles dispatch the same requests twice.
-- **The new settings.** Leave `tracker.jira.poll.max_dispatches_per_cycle`
-  and `tracker.jira.poll.backfill_window_hours` out of the configuration
-  until the upgrade is in place. Fullsend v0.58.0 and older reject a
-  configuration that sets either, and stop polling. For the same reason,
-  remove them before you go back to an older version.
+- **The new settings.** Upgrade `fullsend_ref`, and any CLI your own
+  scheduler installs, before you set
+  `tracker.jira.poll.max_dispatches_per_cycle` or
+  `tracker.jira.poll.backfill_window_hours` (see
+  [Rolling out a new fullsend version](../getting-started/repo-management.md#rolling-out-a-new-fullsend-version)).
+  Fullsend v0.58.0 and older can't load a configuration that sets either,
+  so polling and every other command that reads the configuration stop. For
+  the same reason, remove them before you go back to an older version.
 
 **After you upgrade:**
 
@@ -1773,14 +1777,27 @@ needs no change before the upgrade: both already run one cycle at a time.
   `tracker.jira.poll.max_dispatches_per_cycle` to a lower number, from 1 to
   250. Requests then wait longer, and one that waits more than 24 hours is
   lost.
+- **A lost batch.** On GitHub the poller moves each issue's `lastCheck`
+  before the dispatch jobs start. A batch that does not reach them fails the
+  run. "Re-run failed jobs" can still deliver it for a day, while the poll
+  job's saved copy is kept. A batch the poll job cannot save, for example
+  one that holds a Jira credential, is lost. With more runs per cycle, one
+  such failure loses more requests
+  ([#9746](https://github.com/fullsend-ai/fullsend/issues/9746)).
+- **The kill switch.** While
+  [`kill_switch`](../../reference/config-reference.md#kill_switch) is
+  `true`, a cycle still drops the requests it reads and moves each issue's
+  `lastCheck`, as before. It now does that for every active issue it reads,
+  where it read five.
 - **A longer window.** The 24 hours are now a default. Set
   `tracker.jira.poll.backfill_window_hours` to let requests wait longer, or
   to survive a longer stop of the poller; [Poll coordination](#poll-coordination)
   says what a longer window costs.
-- **`ORDER BY updated DESC`.** If `poll.query` ends in that clause, remove it.
-  The query still runs, and the poller logs a WARNING every cycle: when a
-  cycle cannot serve every issue, newest change first leaves the older
-  requests waiting until they leave the backfill window. See
+- **`ORDER BY updated DESC`.** If `poll.query` ends in that clause, or in
+  `ORDER BY updated` with no direction, which Jira sorts the same way, remove
+  it. The query still runs, and the poller logs a WARNING every cycle: under
+  a sustained backlog, newest change first can leave the older requests
+  waiting until they leave the backfill window. See
   [Custom JQL](#custom-jql).
 - **Log lines.** If you search the run logs for the poller's lines, the
   summary now reads
@@ -1862,8 +1879,8 @@ The limit sets how fast a backlog drains: raise it if requests wait too long,
 and lower it to start fewer agent runs per cycle.
 
 **Backfill window.** The window is 24 hours long unless
-`tracker.jira.poll.backfill_window_hours` sets another length (a whole number of
-hours, 1 or more). One length serves three purposes: the search reads the issues
+`tracker.jira.poll.backfill_window_hours` sets another length (whole hours,
+1 to 2,562,047). One length serves three purposes: the search reads the issues
 that changed within the window, the first poll of an issue reads only the
 activity within it, and a `lastCheck` older than the window is clamped to its
 start. So it is also how long a request can wait, and how long polling can stay

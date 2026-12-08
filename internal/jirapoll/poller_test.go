@@ -308,14 +308,21 @@ func TestNew(t *testing.T) {
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
+	if p.opts.FirstPollBackfillWindow != 24*time.Hour {
+		t.Errorf("FirstPollBackfillWindow = %v, want default 24h", p.opts.FirstPollBackfillWindow)
+	}
 	// A limit below zero gets the default too. Otherwise every read would
 	// start past its deadline, and a cycle would stop before its first issue.
-	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second})
+	// A window below zero would make a search Jira rejects, updated >= "--1h".
+	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour})
 	if p.opts.MaxDispatchesPerCycle != 100 {
 		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the default 100", p.opts.MaxDispatchesPerCycle)
 	}
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits below zero = %v per cycle, %v per issue; want the defaults", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
+	}
+	if p.opts.FirstPollBackfillWindow != 24*time.Hour {
+		t.Errorf("FirstPollBackfillWindow below zero = %v, want the default 24h", p.opts.FirstPollBackfillWindow)
 	}
 }
 
@@ -1707,7 +1714,18 @@ func TestWindowJQL(t *testing.T) {
 		{name: "newest change first", query: `project = "PROJ" ORDER BY updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated DESC`, warn: true},
 		{name: "newest change first, lowercase alias and a second key", query: `project = "PROJ" order by updatedDate desc, key`, want: `(project = "PROJ") AND updated >= "-24h" order by updatedDate desc, key`, warn: true},
 		{name: "oldest change first", query: `project = "PROJ" ORDER BY updated ASC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated ASC`},
-		{name: "updated without a direction", query: `project = "PROJ" ORDER BY updated`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated`},
+		{name: "updated without a direction", query: `project = "PROJ" ORDER BY updated`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated`, warn: true},
+		{name: "updated without a direction and a second key", query: `project = "PROJ" ORDER BY updatedDate, key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updatedDate, key`, warn: true},
+		{name: "oldest change first and a second key", query: `project = "PROJ" ORDER BY updated ASC, key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated ASC, key`},
+		{name: "a field whose name starts with updated", query: `project = "PROJ" ORDER BY updatedBy DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updatedBy DESC`},
+		{name: "a quoted field name", query: `project = "PROJ" ORDER BY "updated" DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updated" DESC`, warn: true},
+		{name: "a single-quoted alias without a direction", query: `project = "PROJ" ORDER BY 'updatedDate'`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY 'updatedDate'`, warn: true},
+		{name: "a single-quoted field name", query: `project = "PROJ" ORDER BY 'updated' DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY 'updated' DESC`, warn: true},
+		{name: "a quoted alias with no space around it", query: `project = "PROJ" ORDER BY"updatedDate"DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY"updatedDate"DESC`, warn: true},
+		{name: "oldest change first, quoted", query: `project = "PROJ" ORDER BY "updated" ASC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updated" ASC`},
+		{name: "a quoted field whose name starts with updated", query: `project = "PROJ" ORDER BY "updatedBy" DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updatedBy" DESC`},
+		{name: "a space before the comma", query: `project = "PROJ" ORDER BY updated , key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated , key`, warn: true},
+		{name: "tabs and newlines between the words", query: "project = \"PROJ\" ORDER\tBY\nupdated\nDESC", want: "(project = \"PROJ\") AND updated >= \"-24h\" ORDER\tBY\nupdated\nDESC", warn: true},
 		{name: "another order", query: `project = "PROJ" ORDER BY created DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY created DESC`},
 		{name: "updated as a later key", query: `project = "PROJ" ORDER BY priority, updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY priority, updated DESC`},
 		{name: "order by inside quotes", query: `summary ~ "order by updated desc"`, want: `(summary ~ "order by updated desc") AND updated >= "-24h" ORDER BY updated ASC`},

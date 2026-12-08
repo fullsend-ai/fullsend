@@ -70,7 +70,7 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.MaxDispatchesPerCycle <= 0 {
 		opts.MaxDispatchesPerCycle = 100
 	}
-	if opts.FirstPollBackfillWindow == 0 {
+	if opts.FirstPollBackfillWindow <= 0 {
 		opts.FirstPollBackfillWindow = 24 * time.Hour
 	}
 	if opts.CycleTimeLimit <= 0 {
@@ -512,8 +512,9 @@ func (p *Poller) resolveActorRoles(ctx context.Context, roster *projectRoster, a
 }
 
 // newestChangeFirstRe matches an ORDER BY clause whose first key is the
-// updated time, newest first.
-var newestChangeFirstRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(date)?\s+desc\b`)
+// updated time, quoted or not, newest first: DESC, or no direction, which
+// Jira sorts newest first. A quoted name needs no space around it.
+var newestChangeFirstRe = regexp.MustCompile(`(?i)^order\s+by(\s+updated(date)?(\s+desc)?|\s*("updated(date)?"|'updated(date)?')(\s*desc)?)\s*(,|$)`)
 
 // validateProjectSet checks that projects is a non-empty set of distinct
 // Jira project keys, each in the form tracker.jira.project accepts. Keys
