@@ -162,7 +162,9 @@ const (
 
 	// Jira credentials (#9076). `fullsend repos install` writes them on
 	// GitHub and GitLab from --jira-token and --jira-email for
-	// repositories whose effective tracker.jira.poll.enabled is true. An
+	// repositories whose effective Jira discovery is enabled (a Jira
+	// entity source with discovery enabled, including
+	// tracker.jira.poll.enabled: true normalized in memory). An
 	// omitted flag preserves the existing secret. Disabling polling does
 	// not delete them, since other Jira consumers may still need them.
 	// The token is a bearer credential and is never stored unmasked; the

@@ -172,8 +172,8 @@ func TestSetupGitLabPipelineSchedules_DeletesExisting(t *testing.T) {
 	require.Len(t, fake.CreatedSchedules, 2)
 }
 
-// The Jira poll schedule is converged from tracker.jira.poll.enabled by
-// repos install (#9108), so recreating the managed polling schedules must
+// The Jira poll schedule is converged from the effective Jira discovery
+// setting by repos install (#9108), so recreating the managed polling schedules must
 // leave it alone, while uninstall cleanup still removes it.
 func TestGitLabPipelineSchedules_JiraPollSchedule(t *testing.T) {
 	ctx := context.Background()

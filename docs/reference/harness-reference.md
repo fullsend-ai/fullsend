@@ -780,6 +780,50 @@ Coordinate these changes with the operator of your OpenShell gateway:
 > at runtime. Migration: move `runner_env:` entries under `env: runner:` and
 > delete the `runner_env:` block.
 
+## Overlay `config` fields
+
+Overlay `when` expressions can read `event`, `runtime` and `config`.
+`config` holds non-sensitive fields of the repository's effective
+`config.yaml`: `forge`, `runtime`, `roles`, `version`, `kill_switch`,
+`agents` (`name`, `source`, `enabled`, `runtime`, `model`, `effort`),
+`allowed_remote_resources`, `status_notifications` and the fields below.
+`mint_url` and `inference` are never included.
+
+- **`config.connections.<name>`** — Each effective connection, with only
+  `kind` (`github`, `gitlab`, `jira`, `forgejo` or `vault`) and `origin`
+  (`explicit`, or `translated` when the connection is normalized in memory
+  from a legacy `tracker` block). Endpoints, credentials and secret
+  references are not included.
+- **`config.entity_sources.<name>`** — Each effective entity source, with
+  only `connection`, `projects` (Jira), `repositories` (forge sources that
+  declare them), `discovery` and `origin`. Queries and endpoints are not
+  included. The native source that defaults from the clone is not listed.
+- **`config.tracker.<provider>`** — The raw legacy `tracker` block, with the
+  provider key and any `allowed_targets`. It exists only while the
+  configuration declares `tracker`. It is not built from `connections`, so
+  after `tracker` is migrated it is absent.
+
+`config.connections` and `config.entity_sources` hold the same entries
+whether the configuration declares them directly or through a legacy
+`tracker` block. For an overlay that applies only while handling a Jira
+event, such as one that adds Jira credentials, providers or scripts,
+condition on the event instead of on how Jira is configured:
+
+```yaml
+overlays:
+  # Before: true only while config.yaml uses the legacy tracker block.
+  # - when: 'has(config.tracker) && has(config.tracker.jira)'
+  - when: 'has(event.source) && event.source.system == "jira"'
+    pre_script: scripts/pre-jira.sh
+```
+
+To check whether Jira is configured at all, use
+`has(config.connections) && has(config.connections.jira)`, which matches both
+forms. Fullsend does not rewrite custom harnesses. An overlay that still
+checks `config.tracker` stops matching once the repository's `tracker` block
+is migrated to `connections` and `entity_sources`, so update it before you
+migrate. The harnesses Fullsend ships do not read `config.tracker`.
+
 ## Field merge rules (for `base` and `overlays`)
 
 Overlays use merge-all-matching: every overlay whose `when` evaluates to true

@@ -150,6 +150,45 @@ func TestCreateIssueReturnsNonLabelErrors(t *testing.T) {
 	var apiErr *APIError
 	require.True(t, errors.As(err, &apiErr))
 	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.True(t, forge.IsForbidden(err), "a non-rate-limit 403 on create is a permission refusal")
+}
+
+func TestCreateIssueNotFoundIsNotForbidden(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.CreateIssue(context.Background(), "owner", "repo", "Follow-up", "Body")
+	require.Error(t, err)
+	assert.True(t, forge.IsNotFound(err))
+	assert.False(t, forge.IsForbidden(err))
+}
+
+func TestCreateIssueForbiddenAfterLabelRetry(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			json.NewEncoder(w).Encode(map[string]any{
+				"message": "Validation Failed",
+				"errors":  []map[string]any{{"resource": "Issue", "field": "labels", "code": "invalid"}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.CreateIssue(context.Background(), "owner", "repo", "Follow-up", "Body", "type/chore")
+	require.Error(t, err)
+	assert.Equal(t, 2, calls)
+	assert.True(t, forge.IsForbidden(err))
 }
 
 func TestListOpenIssuesSkipsPullRequests(t *testing.T) {

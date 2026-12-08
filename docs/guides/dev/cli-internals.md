@@ -177,7 +177,8 @@ fullsend
 │   │   ├── --body <string>                  #     Issue description (Markdown), or '-' for stdin
 │   │   ├── --type <id-or-name>              #     Jira issue type ID or name (required for Jira; Jira only)
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml)
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
 │   ├── post-comment                         #   Post a marked comment on an issue
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
@@ -191,6 +192,22 @@ fullsend
 │   │   ├── --to <key>                       #     Target issue key (e.g. PROJ-456)
 │   │   ├── --type <name>                    #     Link type name (e.g. Blocks), passed through verbatim
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (resolves default --tracker)
+│   ├── add-label                            #   Add a label, keeping the others (idempotent)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --label <name>                   #     Label to add
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── remove-label                         #   Remove a label, keeping the others (idempotent); same flags as add-label
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --label <name>                   #     Label to remove
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
@@ -1058,6 +1075,8 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/issues_label.go` | ~333 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
+| `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
 | `internal/mint/main.go` | ~95 | GCF token mint entry point (wiring only) |

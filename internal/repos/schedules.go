@@ -35,7 +35,9 @@ var pipelineScheduleSpecs = []ScheduleSpec{
 
 // jiraPollScheduleSpec is the Fullsend-owned GitLab Jira poll schedule
 // (#9108). It is deliberately not in pipelineScheduleSpecs: it exists only
-// while the repository's effective tracker.jira.poll.enabled is true, and it
+// while the repository's effective Jira discovery is enabled (a Jira entity
+// source with discovery enabled, including tracker.jira.poll.enabled: true
+// normalized in memory), and it
 // is converged by gitlabJiraPollReconciler alone. The poll template selects
 // the Jira poll mode from this description, and the schedule carries no
 // pipeline variables: every Jira setting comes from .fullsend/config.yaml.
@@ -49,7 +51,7 @@ var jiraPollScheduleSpec = ScheduleSpec{
 // JiraPollScheduleDescription returns the description of the Fullsend-owned
 // GitLab Jira poll schedule. Callers that recreate the managed polling
 // schedules (PipelineScheduleSpecs) must leave it alone: repos install
-// converges it from tracker.jira.poll.enabled.
+// converges it from the effective Jira discovery setting.
 func JiraPollScheduleDescription() string {
 	return jiraPollScheduleSpec.Description
 }
