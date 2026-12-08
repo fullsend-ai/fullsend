@@ -3201,7 +3201,7 @@ func TestRefreshOIDCToken_CancelledContext(t *testing.T) {
 
 	err := refreshOIDCToken(ctx, "nonexistent-sandbox", srv.URL, "bearer test-auth")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "fetching OIDC token")
+	assert.Contains(t, err.Error(), "requesting OIDC token")
 }
 
 func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {

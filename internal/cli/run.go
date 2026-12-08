@@ -47,6 +47,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/oidcfetch"
 	"github.com/fullsend-ai/fullsend/internal/pluginformat"
 	"github.com/fullsend-ai/fullsend/internal/prescript"
 	"github.com/fullsend-ai/fullsend/internal/randutil"
@@ -6935,29 +6936,9 @@ var oidcHTTPClient = &http.Client{Timeout: 30 * time.Second}
 // a 429) is marked retry.Retryable; other failures (4xx, malformed
 // responses, sandbox upload errors) are returned plain and are not retried.
 func refreshOIDCToken(ctx context.Context, sandboxName, oidcURL, oidcAuth string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", oidcURL, nil)
+	body, err := oidcfetch.Get(ctx, oidcHTTPClient, oidcURL, oidcAuth, 0)
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
-	}
-	req.Header.Set("Authorization", oidcAuth)
-
-	resp, err := oidcHTTPClient.Do(req)
-	if err != nil {
-		return retry.Retryable(fmt.Errorf("fetching OIDC token: %w", err))
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("OIDC endpoint returned HTTP %d", resp.StatusCode)
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-			return retry.Retryable(err)
-		}
 		return err
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return retry.Retryable(fmt.Errorf("reading OIDC token response: %w", err))
 	}
 	if len(body) == 0 {
 		return fmt.Errorf("OIDC endpoint returned empty token")

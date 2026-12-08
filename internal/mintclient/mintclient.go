@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/oidcfetch"
 	"github.com/fullsend-ai/fullsend/internal/retry"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -210,38 +211,13 @@ func fetchOIDCJWT(ctx context.Context, audience string) (string, error) {
 	oidcURL := parsedOIDC.String()
 
 	var body []byte
-	var statusCode int
 	_, err = retry.Do(ctx, withBaseDelay(oidcRetry), func() error {
-		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, oidcURL, nil)
-		if rerr != nil {
-			return fmt.Errorf("creating request: %w", rerr)
-		}
-		httpReq.Header.Set("Authorization", "bearer "+requestToken)
-
-		resp, rerr := httpClient.Do(httpReq)
-		if rerr != nil {
-			return retry.Retryable(fmt.Errorf("requesting OIDC token: %w", rerr))
-		}
-		defer resp.Body.Close()
-
-		body, rerr = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		if rerr != nil {
-			return fmt.Errorf("reading response: %w", rerr)
-		}
-		statusCode = resp.StatusCode
-
-		if statusCode >= 500 {
-			return retry.Retryable(fmt.Errorf("OIDC endpoint returned HTTP %d: %s", statusCode, truncateBody(body, 200)))
-		}
-		return nil
+		var gerr error
+		body, gerr = oidcfetch.Get(ctx, httpClient, oidcURL, "bearer "+requestToken, 200)
+		return gerr
 	})
 	if err != nil {
 		return "", err
-	}
-
-	if statusCode != http.StatusOK {
-		excerpt := truncateBody(body, 200)
-		return "", fmt.Errorf("OIDC endpoint returned HTTP %d: %s", statusCode, excerpt)
 	}
 
 	var tokenResp oidcTokenResponse

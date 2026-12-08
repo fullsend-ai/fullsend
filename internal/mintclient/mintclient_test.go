@@ -1250,6 +1250,31 @@ func TestMintToken_OIDCPersistent503ReportsAttempts(t *testing.T) {
 	}
 }
 
+// A 429 from the OIDC endpoint is retried, matching the CLI's OIDC refresh.
+func TestMintToken_OIDC429Retried(t *testing.T) {
+	var oidcAttempts atomic.Int32
+	oidcServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if oidcAttempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		json.NewEncoder(w).Encode(oidcTokenResponse{Value: "jwt"})
+	}))
+	defer oidcServer.Close()
+	useOIDCServer(t, oidcServer.URL)
+
+	if _, err := MintToken(context.Background(), MintRequest{
+		MintURL: newMintServer(t).URL,
+		Role:    "triage",
+		Repos:   []string{"r"},
+	}); err != nil {
+		t.Fatalf("MintToken() error = %v, want success after one OIDC 429", err)
+	}
+	if got := oidcAttempts.Load(); got != 2 {
+		t.Errorf("oidcAttempts = %d, want 2", got)
+	}
+}
+
 func TestMintToken_OIDC4xxNotRetried(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
