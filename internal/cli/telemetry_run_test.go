@@ -1039,7 +1039,12 @@ func TestDropEmptyOptionalRunnerEnv_OAuth(t *testing.T) {
 // the pre-script (#9860).
 func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 	usePreScriptStub(t)
-	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
+	// An undeclared FULLSEND_TRACKER and RETRO_MODE are read from the
+	// process environment, so a developer shell that exports either would
+	// change the outcome of the early subtests: RETRO_MODE=summary_only
+	// bypasses the credential gate and FULLSEND_TRACKER=jira turns it on.
+	// Clear them alongside the Jira credentials (#9860 review).
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", "FULLSEND_TRACKER", "RETRO_MODE"} {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
 	}

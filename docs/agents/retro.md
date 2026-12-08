@@ -85,6 +85,8 @@ secrets and variables are documented in
 | `RETRO_JIRA_PROJECT` | Jira project where proposals are filed when `FULLSEND_TRACKER=jira`. It must match `tracker.jira.project` or an allowed target. | None (required for Jira filing) | Jira project key |
 | `JIRA_BASE_URL` | Jira Cloud site the retro scripts read. On GitHub, dispatch exports it when the repository variable or the `jira_base_url` input is set; otherwise set it literally. | None | `https://<site>.atlassian.net` |
 | `JIRA_TOKEN` | Jira API token the scripts authenticate with. Map it from `FULLSEND_JIRA_TOKEN`; a `FULLSEND_JIRA_TOKEN` entry on its own does not authenticate the pre-script. | None (required for Jira filing) | Secret string |
+| `JIRA_USER_EMAIL` | Bot user's email for Basic auth. Map it from `FULLSEND_JIRA_EMAIL`; the scripts inherit no `FULLSEND_` email, and without it they use Bearer auth. | None (optional; omit for a service account) | Email address |
+| `FULLSEND_DIR` | `.fullsend` directory the scripts read `tracker.jira` from. `fullsend run` expands `${FULLSEND_DIR}` but does not pass it to the scripts unless the overlay maps it. | None (required for Jira filing) | Directory path |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | OAuth client credentials mapped as an alternative to `JIRA_TOKEN`. Set both under these `FULLSEND_` names, not as `JIRA_CLIENT_ID`/`JIRA_CLIENT_SECRET`. | None | Secret credentials |
 
 The full variable table, including the `RETRO_INFLIGHT_*`, `RETRO_ARCH_DOC_*`
