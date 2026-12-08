@@ -206,14 +206,13 @@ GITLAB_TOKEN for GitLab and GH_TOKEN / GITHUB_TOKEN for GitHub.`,
 			// Resolve resolve_fixed_threads: explicit --resolve-fixed-threads flag
 			// takes precedence, otherwise fall back to config.yaml via --fullsend-dir.
 			fullsendDir, _ := cmd.Flags().GetString("fullsend-dir")
-			resolvedResolveFixed := resolveFixedThreads
-			if !cmd.Flags().Changed("resolve-fixed-threads") {
-				var rfFlag *bool // nil = not explicitly set
-				resolved, resolveErr := resolveFixedThreadsConfig(rfFlag, fullsendDir, nil)
-				if resolveErr != nil {
-					printer.StepWarn(fmt.Sprintf("Warning: %v; defaulting to resolve_fixed_threads=false", resolveErr))
-				}
-				resolvedResolveFixed = resolved
+			var rfFlag *bool
+			if cmd.Flags().Changed("resolve-fixed-threads") {
+				rfFlag = &resolveFixedThreads
+			}
+			resolvedResolveFixed, resolveErr := resolveFixedThreadsConfig(rfFlag, fullsendDir, nil)
+			if resolveErr != nil {
+				printer.StepWarn(fmt.Sprintf("Warning: %v; defaulting to resolve_fixed_threads=false", resolveErr))
 			}
 
 			// Stale-head check: refuse to post a review against code

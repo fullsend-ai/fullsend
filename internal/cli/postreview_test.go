@@ -1259,6 +1259,16 @@ resolve_fixed_threads: true
 	got, err = resolveFixedThreadsConfig(nil, fullsendDir, nil)
 	require.NoError(t, err)
 	assert.True(t, got)
+
+	// Invalid config in fullsendDir returns error and defaults to false
+	invalidDir := t.TempDir()
+	invalidFullsendDir := filepath.Join(invalidDir, ".fullsend")
+	require.NoError(t, os.MkdirAll(invalidFullsendDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(invalidFullsendDir, "config.yaml"), []byte(":\ninvalid yaml"), 0o600))
+	got, err = resolveFixedThreadsConfig(nil, invalidFullsendDir, nil)
+	require.Error(t, err)
+	assert.False(t, got)
+	assert.Contains(t, err.Error(), "loading config for resolve_fixed_threads")
 }
 
 func TestCheckStaleHead_CaseInsensitive(t *testing.T) {
@@ -3129,6 +3139,42 @@ func TestPostReviewCmd_GitLabCoderCannotApprove(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, gitlabroles.ErrCapabilityDenied)
 	assert.NotContains(t, err.Error(), "glpat-")
+}
+
+func TestPostReviewCmd_ConfigLoadErrorWarnsAndDefaultsFalse(t *testing.T) {
+	dir := t.TempDir()
+	result := filepath.Join(dir, "result.json")
+	require.NoError(t, os.WriteFile(result, []byte(`{"action":"comment","body":"LGTM"}`), 0o644))
+
+	invalidFullsendDir := filepath.Join(dir, ".fullsend")
+	require.NoError(t, os.MkdirAll(invalidFullsendDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(invalidFullsendDir, "config.yaml"), []byte(":\ninvalid yaml"), 0o600))
+
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+
+	cmd := newPostReviewCmd()
+	cmd.SetArgs([]string{
+		"--repo", "acme/repo",
+		"--pr", "1",
+		"--result", result,
+		"--token", "ghp-test",
+		"--fullsend-dir", invalidFullsendDir,
+		"--dry-run",
+	})
+	execErr := cmd.Execute()
+
+	w.Close()
+	os.Stdout = oldStdout
+
+	require.NoError(t, execErr)
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	output := buf.String()
+	assert.Contains(t, output, "Warning: loading config for resolve_fixed_threads")
+	assert.Contains(t, output, "defaulting to resolve_fixed_threads=false")
 }
 
 // The review-findings-v2 projection marker that the agents post-review
