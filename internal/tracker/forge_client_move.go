@@ -203,6 +203,11 @@ func (c *ForgeClient) resolveDestination(ctx context.Context, sourceProject stri
 		return filed, true, err
 	}
 	if err := wrapNotFound(c.forge.UpdateIssueBody(ctx, owner, repo, number, recorded)); err != nil {
+		srcMarker := moveMarker{Dest: destRef}
+		srcComment := "Moved to " + destRef + ".\n\n" + formatMoveMarker(srcMarker)
+		if cerr := c.ensureOwnComment(ctx, sourceProject, number, srcComment, srcMarker, self); cerr != nil {
+			return filed, true, fmt.Errorf("created %s (%s) but failed to record the destination on the source issue: %w", destRef, filed.URL, errors.Join(err, cerr))
+		}
 		return filed, true, fmt.Errorf("created %s (%s) but failed to record the destination on the source issue body: %w", destRef, filed.URL, err)
 	}
 	return filed, true, nil

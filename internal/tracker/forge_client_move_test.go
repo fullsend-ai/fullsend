@@ -649,8 +649,30 @@ func TestForgeClient_MoveIssue_UpdateSourceBodyError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "acme/gadgets#1") || !strings.Contains(err.Error(), "body locked") {
 		t.Fatalf("error = %v, want dest identity and body failure", err)
 	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(fc.CreatedIssues))
+	}
+	srcComments := fc.IssueComments["acme/widgets/42"]
+	if len(srcComments) != 1 || !strings.Contains(srcComments[0].Body, `<!-- fullsend:move:{"dest":"acme/gadgets#1"} -->`) {
+		t.Fatalf("source comment fallback missing: %+v", srcComments)
+	}
 	if len(fc.ClosedIssues) != 0 {
 		t.Fatalf("source closed after failed record")
+	}
+
+	fc.Errors = map[string]error{"CreateIssue": errors.New("must not create again"), "UpdateIssueBody": errors.New("body locked")}
+	second, err := NewForgeClient(fc).MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("retry MoveIssue: %v", err)
+	}
+	if second.DestNumber != 1 {
+		t.Fatalf("retry DestNumber = %d, want 1", second.DestNumber)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d after retry, want 1", len(fc.CreatedIssues))
+	}
+	if len(fc.ClosedIssues) != 1 {
+		t.Fatalf("ClosedIssues = %d, want 1 on retry", len(fc.ClosedIssues))
 	}
 }
 

@@ -956,8 +956,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"CreateLabel": func(fc *FakeClient) []any {
 			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
 		},
-		"GetIssue":       func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
-		"CloseIssue":     func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"GetIssue":   func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
+		"CloseIssue": func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"UpdateIssueBody": func(fc *FakeClient) []any {
+			return pack(fc.UpdateIssueBody(ctx, "o", "r", 1, "updated"))
+		},
 		"ListOpenIssues": func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
 		"SearchIssuesByTitle": func(fc *FakeClient) []any {
 			return pack(fc.SearchIssuesByTitle(ctx, "o", "r", IssueTitleQuery{Terms: []string{"x"}, State: IssueStateAll, MaxResults: 1}))

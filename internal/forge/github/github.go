@@ -1281,6 +1281,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description   string    `json:"description"`
 		DefaultBranch string    `json:"default_branch"`
 		Private       bool      `json:"private"`
+		Visibility    string    `json:"visibility"`
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
@@ -1296,6 +1297,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description:   r.Description,
 		DefaultBranch: r.DefaultBranch,
 		Private:       r.Private,
+		Visibility:    r.Visibility,
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
