@@ -33,9 +33,11 @@ jobs:
   poll:
     runs-on: ubuntu-24.04
     # The jira-poll driver keeps no per-issue lock: two overlapping cycles
-    # for one repository dispatch the same requests twice. This group queues
-    # the runs of this workflow; do not poll the same repository from a
-    # second workflow.
+    # for one repository dispatch the same requests twice. This group runs
+    # one cycle of this workflow at a time: a new run waits for the running
+    # one, and GitHub keeps only the newest waiting run. A dropped waiting
+    # run loses nothing, the next cycle reads the same checkpoints. Do not
+    # poll the same repository from a second workflow.
     concurrency:
       group: ${{ github.workflow }}-poll
       cancel-in-progress: false

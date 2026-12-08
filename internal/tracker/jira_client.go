@@ -59,6 +59,7 @@ type statusCommentProperty struct {
 // jira.LiveClient; faked in tests.
 type jiraClient interface {
 	AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error
+	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
@@ -123,8 +124,10 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 		issueType = issue.Fields.IssueType.Name
 	}
 	var containerID int64
+	var projectKey string
 	if issue.Fields.Project != nil {
 		containerID = parseJiraID(issue.Fields.Project.ID)
+		projectKey = issue.Fields.Project.Key
 	}
 	canonicalKey := issue.Key
 	if canonicalKey == "" {
@@ -133,6 +136,7 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 	return &Issue{
 		ID:           parseJiraID(issue.ID),
 		ContainerID:  containerID,
+		ProjectKey:   projectKey,
 		Number:       number,
 		Title:        issue.Fields.Summary,
 		Body:         Body(jira.ADFToMarkdown(issue.Fields.Description)),
@@ -503,6 +507,13 @@ func commentEdited(c jira.Comment) bool {
 }
 
 // AddIssueLabel adds a label to a Jira work item, preserving existing labels.
+// It implements Labeler; an already present label sends no update.
 func (c *JiraClient) AddIssueLabel(ctx context.Context, project string, number int, label string) error {
 	return c.jira.AddIssueLabel(ctx, issueKey(project, number), label)
+}
+
+// RemoveIssueLabel removes a label from a Jira work item, preserving the
+// other labels. It implements Labeler; an absent label sends no update.
+func (c *JiraClient) RemoveIssueLabel(ctx context.Context, project string, number int, label string) error {
+	return c.jira.RemoveIssueLabel(ctx, issueKey(project, number), label)
 }
