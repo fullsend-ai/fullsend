@@ -4,6 +4,19 @@ Provisions GitLab Runner VMs on OpenShift Virtualization or GCE (Google
 Compute Engine) with a Podman custom executor and OpenShell gateway for
 fullsend agent jobs.
 
+These runners, and runner hubs built from them, are for **agent jobs
+only**. Route agent jobs here with `gitlab.agent_runner_tags`. Do not
+put `RUNNER_TAG` (default `fullsend-gitlab-runner`) in
+`gitlab.control_runner_tags`. Control jobs (the poll jobs and the webhook
+dispatcher) only call APIs, but the executor's prepare stage runs the full
+sandbox setup for every job it receives: Podman storage prune, secret store
+probe, runner image pull, and a per-job OpenShell gateway with image
+provenance checks, including unauthenticated GitHub API lookups (#10196).
+Control jobs on these runners therefore run slower, can fail, and hold job
+slots that agent jobs from other projects wait for. Send control jobs to a
+general-purpose shared runner or a separate lightweight control fleet. See
+[Runner Configuration](../../docs/guides/getting-started/configuring-gitlab.md#runner-configuration).
+
 ## Architecture
 
 Each runner VM runs:
