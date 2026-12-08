@@ -196,23 +196,17 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 		// Other structural patterns: process matches in reverse order so
 		// byte offsets remain valid as we replace substrings.
 		locs := p.regex.FindAllStringSubmatchIndex(current, -1)
+		if p.name == "json_field" {
+			// A json_field value branch can close on the next field's opening
+			// quote, and FindAll cannot then report that field; the chain
+			// re-finds it (review finding on #10082).
+			locs = chainJSONFieldMatches(current, p.regex, locs)
+		}
 		for i := len(locs) - 1; i >= 0; i-- {
 			loc := locs[i]
 			// Use last non-negative capture group as the secret value.
-			// FindAllStringSubmatchIndex returns pairs: [full_start, full_end, group1_start, group1_end, ...]
-			nGroups := len(loc)/2 - 1
-			if nGroups < 1 {
-				continue
-			}
-			start, end := -1, -1
-			for g := nGroups; g >= 1; g-- {
-				if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
-					start = loc[g*2]
-					end = loc[g*2+1]
-					break
-				}
-			}
-			if start < 0 || end < 0 {
+			start, end, ok := lastCapture(loc)
+			if !ok {
 				continue
 			}
 			// A double-quoted value that ends in a backslash is ambiguous: the
@@ -345,7 +339,10 @@ const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
 // match non-overlapping over the later sensitive field it swallowed, so a line
 // such as `"password": "abcdefghij" said "token": "secret0"` would mask the first
 // value and return the second in clear text, on the text path every existing
-// Pipeline.Scan caller uses (#10082).
+// Pipeline.Scan caller uses (#10082). The closing quote itself can still be the
+// next field's opening quote on an unbalanced line, which the pattern cannot
+// express without a lookahead; scan closes that gap by chaining a re-run of the
+// pattern from the closing quote (chainJSONFieldMatches).
 var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
 	`"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|` +
 	jsonFieldEscapeReadingValue + `[ \t]*(?:,|\}|\]|\r?$)|` +
@@ -414,6 +411,124 @@ func resolveJSONFieldDoubleQuote(text string, matchStart, valueStart, valueEnd i
 		return 0, 0, false
 	}
 	return start, end, true
+}
+
+// lastCapture returns the bounds of the last participating capture group in
+// loc, which is the group scan masks as the secret value.
+// FindAllStringSubmatchIndex returns pairs: [full_start, full_end,
+// group1_start, group1_end, ...]. ok is false when loc has no capture group
+// or none of them participated.
+func lastCapture(loc []int) (int, int, bool) {
+	nGroups := len(loc)/2 - 1
+	for g := nGroups; g >= 1; g-- {
+		if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
+			return loc[g*2], loc[g*2+1], true
+		}
+	}
+	return 0, 0, false
+}
+
+// chainJSONFieldMatches returns locs plus the json_field matches that
+// FindAllStringSubmatchIndex cannot report on an unbalanced line. The
+// last-resort value branches close on the next quote whatever that quote
+// opens, so for `"password": "abcdefghij "token": "…"` the password match
+// consumes the token field's opening quote as its own closing quote. FindAll
+// does not overlap, so the token key began inside an earlier match, its field
+// could never match again, and its value went out in clear text — the same
+// leak the bounded branches close for trailing-backslash values, on the shapes
+// they cannot cover (review finding on #10082).
+//
+// RE2 has no lookahead, so the swallowed field cannot be kept out of the
+// pattern without also keeping out the values whose closing quote is followed
+// by prose, which is the reason the last-resort branches carry no boundary.
+// Instead the chain re-runs the pattern from each match's last byte when that
+// byte is a quote: a match starting exactly there is the field the quote
+// opened, and it is appended to the result. A match found any later is one
+// FindAll already reported, so nothing is added twice. Chaining repeats from
+// each appended match's own closing quote, and every appended match ends past
+// the one before it, so the chain always terminates.
+//
+// An original match can begin inside an appended match's span: a nested
+// quoted field a value carries, or a later field whose key the value's text
+// spells out. dropSupersededLocs drops the ones the appended match supersedes
+// and stops at one that is kept, and the chain stops with it, because a kept
+// match's key closes at the appended match's closing quote and its colon
+// follows — so no key can start at that quote — while stepping past a kept
+// match could append one whose capture overlaps it, and scan replaces
+// captures back to front at offsets an earlier splice has already shifted.
+func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) [][]int {
+	var (
+		expanded [][]int
+		i        int
+		changed  bool
+	)
+	for i < len(locs) {
+		loc := locs[i]
+		i++
+		expanded = append(expanded, loc)
+		for {
+			last := expanded[len(expanded)-1]
+			quote := last[1] - 1
+			if quote < 0 || quote >= len(text) || (text[quote] != '"' && text[quote] != '\'') {
+				break
+			}
+			// The pattern carries no ^, and its $ anchors match at the end of
+			// a tail just as at the end of the whole text, so slicing cannot
+			// change which matches exist.
+			follow := re.FindStringSubmatchIndex(text[quote:])
+			if follow == nil || follow[0] != 0 {
+				break
+			}
+			chained := shiftSubmatch(follow, quote)
+			expanded = append(expanded, chained)
+			changed = true
+			if dropSupersededLocs(locs, &i, chained) {
+				break
+			}
+		}
+	}
+	if !changed {
+		return locs
+	}
+	return expanded
+}
+
+// dropSupersededLocs advances *index past the locs entries that chained
+// supersedes and reports whether it stopped on a match that is kept.
+//
+// A match is superseded when it starts at chained's last byte — the chain's
+// next search begins there, so it re-finds that match and processing both
+// would mask the same value twice at stale offsets — or when its captured
+// value starts inside chained's span, which chained's mask already covers:
+// dropping it is the fail-closed direction. A match whose capture reaches
+// past chained's end is kept — `"token": "my secret tag": "…"` holds both a
+// token value and a field whose key is that value — and stopping there is
+// what keeps expanded sorted and the chain from stepping past it.
+func dropSupersededLocs(locs [][]int, index *int, chained []int) bool {
+	for *index < len(locs) && locs[*index][0] < chained[1] {
+		o := locs[*index]
+		start, _, ok := lastCapture(o)
+		if o[0] == chained[1]-1 || ok && start < chained[1] {
+			*index++
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// shiftSubmatch moves a FindStringSubmatchIndex result computed on a tail of
+// the text to absolute offsets. Groups that did not participate are -1 and
+// stay -1.
+func shiftSubmatch(loc []int, offset int) []int {
+	shifted := make([]int, len(loc))
+	for i, v := range loc {
+		if v >= 0 {
+			v += offset
+		}
+		shifted[i] = v
+	}
+	return shifted
 }
 
 // isExemptJSONKey reports whether a json_field match has the key "author",
@@ -592,7 +707,10 @@ func defaultStructuralPatterns() []secretPattern {
 		// last-resort match would still consume the value's closing quote, which
 		// on a malformed or unbalanced line is the next field's opening quote, so
 		// `'password': 'abc 'token': 'secret...'` skipped the token value and
-		// returned it in clear text (review finding on #10082). The other
+		// returned it in clear text (review finding on #10082). A value at or
+		// above the minimum has the same swallowed-quote shape; the chain in
+		// scan recovers the field it hid, for both quote styles and both
+		// lengths. The other
 		// branches still rely on the length gate in scan. The pattern itself lives
 		// in jsonFieldPattern so the key prefix and the escape-reading branch are
 		// shared with jsonFieldEscapeReadingRe.

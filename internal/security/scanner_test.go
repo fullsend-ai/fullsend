@@ -816,6 +816,89 @@ func TestSecretRedactor(t *testing.T) {
 		assert.Contains(t, result.Sanitized, `'abc '`, "the short value must survive: %s", result.Sanitized)
 	})
 
+	t.Run("json_field masks the field an unterminated value's quote opened", func(t *testing.T) {
+		// The last-resort branches close on the next quote whatever it opens, so
+		// on an unbalanced line a value's closing quote is the next field's
+		// opening quote. FindAll does not overlap, so that field could never
+		// match again and its value went out in clear text — for values at or
+		// above the minimum, which the {8,} gate below does not cover (review
+		// finding on #10082). The chain in scan re-runs the pattern from the
+		// closing quote and masks both fields. The space-separated variant hides
+		// the same way, because the key prefix accepts the space inside the key
+		// the quote opens; the below-minimum double-quoted value shows the chain
+		// also recovers the field a length-gated match consumed.
+		const value = "secretvalue12345"
+		for _, input := range []string{
+			`"password": "abcdefghij "token": "` + value + `"`,
+			`'password': 'abcdefghij 'token': '` + value + `'`,
+			`{"password": "abcdefg "token": "` + value + `"}`,
+			`"password": "abcdefghij " token": "` + value + `"`,
+			`"password": "abc "token": "` + value + `"`,
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %s", input)
+			assert.NotContains(t, result.Sanitized, value,
+				"the later field's secret must be masked: %s", result.Sanitized)
+		}
+		// The below-minimum first value is skipped unmasked by the length gate;
+		// only the recovered field is masked.
+		short := r.Scan(`"password": "abc "token": "` + value + `"`)
+		assert.Contains(t, short.Sanitized, `"abc "`, "the short value must survive: %s", short.Sanitized)
+	})
+
+	t.Run("json_field chains past several swallowed opening quotes", func(t *testing.T) {
+		// Each value's closing quote opens the next field, so every field after
+		// the first is invisible to FindAll. The chain repeats from each
+		// recovered match's own closing quote and masks all three; the original
+		// match for the last field is dropped and re-found by the chain, so it
+		// is masked once, not twice (review finding on #10082).
+		input := `"password": "aaaaaaaaaa "token": "bbbbbbbbbb "api_key": "cccccccccc"`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		findings := 0
+		for _, f := range result.Findings {
+			if f.Name == "json_field" {
+				findings++
+			}
+		}
+		assert.Equal(t, 3, findings, "all three fields must be detected and redacted")
+		assert.NotContains(t, result.Sanitized, "aaaaaaaaaa")
+		assert.NotContains(t, result.Sanitized, "bbbbbbbbbb")
+		assert.NotContains(t, result.Sanitized, "cccccccccc")
+	})
+
+	t.Run("json_field nested field inside a chained value is covered by its mask", func(t *testing.T) {
+		// A single-quoted value can carry a nested double-quoted field. The
+		// chained match for the outer value and the FindAll match for the nested
+		// one overlap, and processing both would splice at stale offsets, so the
+		// nested match is dropped: the outer value is masked whole, which
+		// covers it. That is the fail-closed direction (review finding on
+		// #10082).
+		input := `'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff" cd'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "aaaaaaaa")
+		assert.NotContains(t, result.Sanitized, "innerstuff")
+		assert.NotContains(t, result.Sanitized, "x_secret",
+			"the nested field must be covered by the outer value's mask: %s", result.Sanitized)
+	})
+
+	t.Run("json_field keeps a field whose key a chained value spells out", func(t *testing.T) {
+		// A value that itself reads as a quoted key — "my secret tag" — is both
+		// the token field's value and the key of the field that follows it.
+		// Dropping the inner match would leak that field's value, so it is kept:
+		// its capture starts past the chained match's capture, and the two are
+		// masked back to front without overlap. The chain stops at the kept
+		// match rather than step past it (review finding on #10082).
+		input := `"password": "aaaaaaaa "token": "my secret tag": "xyzwabcd"`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "aaaaaaaa")
+		assert.NotContains(t, result.Sanitized, "my secret tag")
+		assert.NotContains(t, result.Sanitized, "xyzwabcd",
+			"the field whose key the value spells out must be masked: %s", result.Sanitized)
+	})
+
 	t.Run("json_field redacts a double-quoted value ending in a literal backslash on a CRLF line", func(t *testing.T) {
 		// A CRLF line ends with \r\n, and (?m)$ only matches before \n, so the
 		// bounded branch used to reject the CRLF field and the escape-reading

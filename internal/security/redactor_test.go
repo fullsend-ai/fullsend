@@ -181,7 +181,30 @@ func TestSecretRedactor_AuthorExemptionKeepsCredentialsMasked(t *testing.T) {
 	}
 }
 
+// TestLastCapture pins the capture-group selection scan masks: the last
+// group that participated, and no group at all when none did. The chain in
+// chainJSONFieldMatches relies on the same selection when it decides which
+// original matches an appended match supersedes.
+func TestLastCapture(t *testing.T) {
+	start, end, ok := lastCapture([]int{0, 30, -1, -1, 10, 20})
+	assert.True(t, ok)
+	assert.Equal(t, 10, start)
+	assert.Equal(t, 20, end)
+
+	// A participating earlier group wins when the last one did not match.
+	start, end, ok = lastCapture([]int{0, 30, 4, 9, -1, -1})
+	assert.True(t, ok)
+	assert.Equal(t, 4, start)
+	assert.Equal(t, 9, end)
+
+	_, _, ok = lastCapture([]int{0, 30})
+	assert.False(t, ok, "a match with no capture groups has no secret value")
+	_, _, ok = lastCapture([]int{0, 30, -1, -1})
+	assert.False(t, ok, "a match whose groups did not participate has no secret value")
+}
+
 func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
+
 	assert.False(t, isExemptJSONKey(""))
 	assert.False(t, isExemptJSONKey(`"author`))
 }
