@@ -348,10 +348,8 @@ func runLint(cmd *cobra.Command, fullsendDir, forgeFlag, only string, strict, of
 		}
 		agentOpts.Blocks = config.HarnessBlocksFor(entries, agentName)
 		agentOpts.Agent = agentName
-		// Offline-miss errors advise the named command, same as run,
-		// including --forge for a forge-less child composed under a forge
-		// platform (#8988).
-		agentOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, harnessPath, forgePlatform, true)
+		// Offline-miss errors advise the named command, same as run.
+		agentOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, "", true)
 		h, _, err := harness.LoadWithBase(cmd.Context(), harnessPath, agentOpts)
 		if err != nil {
 			wrapped := fmt.Errorf("loading harness for agent %q: %w", agentName, err)

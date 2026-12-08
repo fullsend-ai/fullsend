@@ -356,12 +356,10 @@ func lockOneAgent(ctx context.Context, agentName, fullsendDir, absFullsendDir, f
 			Agent:         agentName,
 			// --update re-resolves from the source, not the URL index, so an
 			// upstream change is recorded even on the cache that wrote the
-			// lock. Offline-miss errors advise the named command, which
-			// carries --forge when the user named a platform for a child
-			// with no forge: block (#8988).
+			// lock. Offline-miss errors advise the named command.
 			BypassURLIndex:    update,
 			ResolvedKeys:      resolvedKeys,
-			LockUpdateCommand: lockUpdateHint(agentName, fullsendDir, harnessPath, forgeFlag, true),
+			LockUpdateCommand: lockUpdateHint(agentName, fullsendDir, forgeFlag, true),
 		})
 		if loadErr != nil {
 			printer.StepFail(fmt.Sprintf("Failed to load harness (forge: %s)", platform))

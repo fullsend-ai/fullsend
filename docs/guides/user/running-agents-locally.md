@@ -439,7 +439,10 @@ When `--forge` is specified, only that platform variant is locked. When omitted,
 all forge variants defined in the harness are resolved and the union of their
 dependencies is locked. A harness with no `forge:` block of its own, such as a
 thin child over a `base:` harness, locks every forge variant declared anywhere
-in its base chain, so the base's `forge.<platform>.*` files are pinned too.
+in its base chain, so the base's `forge.<platform>.*` files are pinned too. If the
+variant of a platform you don't run on fails to resolve (the output names it,
+for example `(forge: gitlab)`), lock the platform you run with
+`--forge <platform>`.
 
 When the lock entry is current (the SHA256 of the harness and its `harness:`
 block matches), dependencies are resolved from the local cache without network
@@ -461,8 +464,7 @@ cache has since fetched newer content for the same URL. `fullsend run` prints
 content is missing from the cache, an `--offline` run fails and its error
 suggests rerunning without `--offline` to fetch the pinned content, naming
 `fullsend lock <agent> --update` (with `--fullsend-dir` when the directory is
-not the default, and `--forge <platform>` when the run composed forge-specific
-files for a child with no `forge:` block) only as the way to re-pin to what the
+not the default) only as the way to re-pin to what the
 source now serves, and an online run re-fetches it and fails if it no longer
 matches the lock (the same command re-pins it). A lock entry for
 an agent fetched from a URL that was written before fullsend recorded these
