@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,6 +94,47 @@ func TestGet_CancelledContext(t *testing.T) {
 	_, err := Get(ctx, srv.Client(), srv.URL, "bearer tok", 0)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, context.Canceled))
+}
+
+// stalledBody blocks Read until its context is done, then returns the
+// context's error, like a response body cut off by a caller deadline.
+type stalledBody struct{ ctx context.Context }
+
+func (b stalledBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+func (stalledBody) Close() error { return nil }
+
+type stalledDoer struct{ status int }
+
+func (d stalledDoer) Do(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: d.status, Body: stalledBody{req.Context()}}, nil
+}
+
+// A non-200 whose body stalls until the caller's context ends keeps the
+// context cause in the returned error.
+func TestGet_NonOKBodyReadKeepsContextCause(t *testing.T) {
+	for name, mk := range map[string]func() (context.Context, context.CancelFunc){
+		"canceled": func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(10*time.Millisecond, cancel)
+			return ctx, cancel
+		},
+		"deadline": func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 10*time.Millisecond)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := mk()
+			defer cancel()
+
+			_, err := Get(ctx, stalledDoer{http.StatusServiceUnavailable}, "http://example.invalid", "bearer tok", 0)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ctx.Err()), "got %v", err)
+			assert.Contains(t, err.Error(), "OIDC endpoint returned HTTP 503")
+		})
+	}
 }
 
 func TestGet_BuildRequestErrorNotRetryable(t *testing.T) {

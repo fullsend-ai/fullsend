@@ -33,7 +33,9 @@ type HTTPDoer interface {
 // A non-200 error reads "OIDC endpoint returned HTTP <code>". When
 // excerptLen is positive, up to that many characters of the response body
 // are appended, so a caller that wants the endpoint's explanation in its
-// error text gets it; otherwise the body is left out.
+// error text gets it; otherwise the body is left out. If reading a non-200
+// body fails, that read error is wrapped too, so errors.Is still sees a
+// context cancellation or deadline.
 func Get(ctx context.Context, client HTTPDoer, url, authorization string, excerptLen int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -55,6 +57,11 @@ func Get(ctx context.Context, client HTTPDoer, url, authorization string, excerp
 			msg += ": " + excerpt(body, excerptLen)
 		}
 		err := fmt.Errorf("%s", msg)
+		if readErr != nil {
+			// Keep the read failure (notably a context cancellation or
+			// deadline hit while the body stalled) visible to errors.Is.
+			err = fmt.Errorf("%w (reading response body: %w)", err, readErr)
+		}
 		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			return nil, retry.Retryable(err)
 		}
