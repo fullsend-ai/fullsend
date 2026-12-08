@@ -82,6 +82,64 @@ func TestParseReviewResult_Findings(t *testing.T) {
 	assert.EqualValues(t, "f_abc123", result.Findings[0].ID)
 }
 
+func TestParseReviewResult_DispositionsWireJSON(t *testing.T) {
+	input := `{
+		"body": "Review body",
+		"action": "comment",
+		"head_sha": "abc1234567890abcdef1234567890abcdef123456",
+		"dispositions": [
+			{
+				"id": "f_fixed1",
+				"status": "resolved_by_change",
+				"rationale": "Bug was fixed in commit xyz",
+				"evidence": "verified line is removed"
+			},
+			{
+				"id": "f_open1",
+				"status": "open",
+				"rationale": "still reproducible"
+			},
+			{
+				"id": "f_rec1",
+				"status": "reclassified",
+				"rationale": "downgraded to minor",
+				"evidence": "perf impact is negligible"
+			},
+			{
+				"id": "f_dismissed1",
+				"status": "dismissed_by_human",
+				"rationale": "accepted risk per issue #123"
+			}
+		]
+	}`
+	result, err := parseReviewResult(input)
+	require.NoError(t, err)
+	assert.Equal(t, "Review body", result.Body)
+	assert.Equal(t, "comment", result.Action)
+	assert.Equal(t, "abc1234567890abcdef1234567890abcdef123456", result.HeadSHA)
+	require.Len(t, result.Dispositions, 4)
+
+	assert.Equal(t, "f_fixed1", result.Dispositions[0].ID)
+	assert.Equal(t, "resolved_by_change", result.Dispositions[0].Status)
+	assert.Equal(t, "Bug was fixed in commit xyz", result.Dispositions[0].Rationale)
+	assert.Equal(t, "verified line is removed", result.Dispositions[0].Evidence)
+
+	assert.Equal(t, "f_open1", result.Dispositions[1].ID)
+	assert.Equal(t, "open", result.Dispositions[1].Status)
+	assert.Equal(t, "still reproducible", result.Dispositions[1].Rationale)
+	assert.Empty(t, result.Dispositions[1].Evidence)
+
+	assert.Equal(t, "f_rec1", result.Dispositions[2].ID)
+	assert.Equal(t, "reclassified", result.Dispositions[2].Status)
+	assert.Equal(t, "downgraded to minor", result.Dispositions[2].Rationale)
+	assert.Equal(t, "perf impact is negligible", result.Dispositions[2].Evidence)
+
+	assert.Equal(t, "f_dismissed1", result.Dispositions[3].ID)
+	assert.Equal(t, "dismissed_by_human", result.Dispositions[3].Status)
+	assert.Equal(t, "accepted risk per issue #123", result.Dispositions[3].Rationale)
+	assert.Empty(t, result.Dispositions[3].Evidence)
+}
+
 func TestParseReviewResult_NonStringIDIgnored(t *testing.T) {
 	tests := []struct {
 		name string
@@ -865,7 +923,7 @@ func TestResolveFixedReviewThreads(t *testing.T) {
 	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
 
 	require.Len(t, fc.ResolvedPRReviewThreads, 1)
-	assert.Equal(t, "thread-fixed", fc.ResolvedPRReviewThreads[0].ThreadID)
+	assert.Equal(t, forge.ResolvedReviewThreadRecord{Owner: "o", Repo: "r", Number: 1, ThreadID: "thread-fixed"}, fc.ResolvedPRReviewThreads[0])
 	assert.True(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
 	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[1].IsResolved)
 	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[2].IsResolved)
@@ -873,6 +931,116 @@ func TestResolveFixedReviewThreads(t *testing.T) {
 	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[4].IsResolved)
 	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[5].IsResolved)
 	assert.Contains(t, buf.String(), "Resolved 1 fixed review thread(s)")
+}
+
+func TestResolveFixedReviewThreads_NegativeDispositions(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-1",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_invalid -->\nFinding 1",
+						},
+					},
+				},
+				{
+					ID:         "thread-2",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_dismissed -->\nFinding 2",
+						},
+					},
+				},
+				{
+					ID:         "thread-3",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_norationale -->\nFinding 3",
+						},
+					},
+				},
+				{
+					ID:         "thread-4",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_noevidence -->\nFinding 4",
+						},
+					},
+				},
+				{
+					ID:         "thread-5",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_reclassified -->\nFinding 5",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{
+				ID:        "f-invalid", // non-matching regex
+				Status:    "resolved_by_change",
+				Rationale: "fixed",
+				Evidence:  "evidence",
+			},
+			{
+				ID:        "f_dismissed",
+				Status:    "dismissed_by_human",
+				Rationale: "dismissed by team lead",
+				Evidence:  "evidence",
+			},
+			{
+				ID:        "f_norationale",
+				Status:    "resolved_by_change",
+				Rationale: "   ",
+				Evidence:  "evidence",
+			},
+			{
+				ID:        "f_noevidence",
+				Status:    "resolved_by_change",
+				Rationale: "rationale",
+				Evidence:  "",
+			},
+			{
+				ID:        "f_reclassified",
+				Status:    "reclassified",
+				Rationale: "reclassified to warning",
+				Evidence:  "evidence",
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads, "no thread should be resolved for negative disposition cases")
+	for i, thread := range fc.PRReviewThreads["o/r/1"].Threads {
+		assert.False(t, thread.IsResolved, "thread %d (%s) should remain unresolved", i, thread.ID)
+	}
 }
 
 func TestResolveFixedReviewThreads_Dispositions(t *testing.T) {
