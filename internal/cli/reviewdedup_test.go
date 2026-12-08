@@ -375,12 +375,20 @@ func TestPublishReviewSkip_FailsOpenOnPublicationErrors(t *testing.T) {
 }
 
 func TestSupersedeReviewSkip_UpdatesOnlyVerifiedBotNotes(t *testing.T) {
+	// A skip note a run's completion merged its status preamble onto
+	// (#9335) carries the run's terminal record, so it must be left
+	// alone even though the skip marker starts a line of its body.
+	mergedSkipNote := "<!-- fullsend:agent-status:run-7 -->\n" +
+		"<!-- fullsend:status:terminal -->\n" +
+		"🤖 Finished Review · ✅ Success · Started 2:34 PM UTC · Completed 2:39 PM UTC\n\n" +
+		reviewSkipMarker + "\nskip text"
 	fc := forge.NewFakeClient()
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"o/r/1": {
 			{ID: 1, Author: "o-review[bot]", AppClientID: "client", Body: reviewSkipMarker + "\nold"},
 			{ID: 2, Author: "o-review[bot]", AppClientID: "other", Body: reviewSkipMarker + "\nleave me alone"},
 			{ID: 3, Author: "human", AppClientID: "client", Body: reviewSkipMarker + "\nleave me alone"},
+			{ID: 4, Author: "o-review[bot]", AppClientID: "client", Body: mergedSkipNote},
 		},
 	}
 
@@ -391,6 +399,8 @@ func TestSupersedeReviewSkip_UpdatesOnlyVerifiedBotNotes(t *testing.T) {
 	assert.Contains(t, comments[0].Body, "superseded by a full review")
 	assert.Equal(t, reviewSkipMarker+"\nleave me alone", comments[1].Body)
 	assert.Equal(t, reviewSkipMarker+"\nleave me alone", comments[2].Body)
+	assert.Equal(t, mergedSkipNote, comments[3].Body, "a merged skip note keeps the run's terminal record")
+	require.Len(t, fc.UpdatedComments, 1)
 }
 
 func TestSupersedeReviewSkip_SkipsAlreadySupersededNotes(t *testing.T) {

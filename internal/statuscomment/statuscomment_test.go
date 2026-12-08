@@ -122,7 +122,7 @@ func TestPostCompletion_NewComment_WhenInterveningHumanActivity(t *testing.T) {
 	assert.Contains(t, comments[2].Body, "Finished Triaging issue")
 }
 
-func TestPostCompletion_EditStart_WhenAgentPostedOutput(t *testing.T) {
+func TestPostCompletion_MergesIntoResultComment_WhenAgentPostedOutput(t *testing.T) {
 	fc := forge.NewFakeClient()
 	cfg := config.StatusNotificationConfig{
 		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
@@ -139,17 +139,21 @@ func TestPostCompletion_EditStart_WhenAgentPostedOutput(t *testing.T) {
 	err = n.PostCompletion(context.Background(), "Triaging issue", "success")
 	require.NoError(t, err)
 
-	// Start comment should be updated in place — agent output is the visible signal.
+	// The result absorbs the status (#9335): the agent's comment is the one
+	// rewritten, carrying the terminal status and the folded run details.
 	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Equal(t, 2, fc.UpdatedComments[0].CommentID)
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Triaging issue")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Triage result here")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "<!-- fullsend:triage-agent -->")
 
-	// No new completion comment should be created (only start + agent output = 2).
+	// The start comment is deleted: one comment per run.
+	require.Equal(t, []int{1}, fc.DeletedComments)
 	comments := fc.IssueComments["org/repo/7"]
-	assert.Len(t, comments, 2)
+	assert.Len(t, comments, 1)
 }
 
-func TestPostCompletion_EditStart_WhenAgentAndHumanPosted(t *testing.T) {
+func TestPostCompletion_MergesIntoResultComment_WhenAgentAndHumanPosted(t *testing.T) {
 	fc := forge.NewFakeClient()
 	cfg := config.StatusNotificationConfig{
 		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
@@ -165,16 +169,25 @@ func TestPostCompletion_EditStart_WhenAgentAndHumanPosted(t *testing.T) {
 		Body:   "Human question here",
 		Author: "some-human",
 	})
-	fc.CreateIssueComment(context.Background(), "org", "repo", 7, "<!-- fullsend:review-agent -->\nReview findings")
+	agentComment, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7, "<!-- fullsend:review-agent -->\nReview findings")
+	require.NoError(t, err)
 
 	n.now = func() time.Time { return fixedTime().Add(7 * time.Minute) }
 	err = n.PostCompletion(context.Background(), "Reviewing this PR", "success")
 	require.NoError(t, err)
 
-	// Agent posted output → edit start in place, even though human also commented.
+	// Agent posted output → merge into it, even though a human also commented;
+	// the human's comment stays untouched and the start comment is deleted.
 	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Equal(t, agentComment.ID, fc.UpdatedComments[0].CommentID)
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Reviewing this PR")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Review findings")
+	require.Equal(t, []int{1}, fc.DeletedComments)
+
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, 9999, comments[0].ID, "the human's comment stays first and untouched")
+	assert.Equal(t, agentComment.ID, comments[1].ID)
 }
 
 func TestPostCompletion_Cancelled(t *testing.T) {
@@ -610,8 +623,9 @@ func TestAnalyzeTimeline_UsesStartCommentAuthor(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, fc.UpdatedComments, 1)
-	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Equal(t, 2, fc.UpdatedComments[0].CommentID, "the bot's own comment is the merged result")
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Reviewing this PR")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Review findings here")
 }
 
 func TestShortSHA_NonHexRejected(t *testing.T) {

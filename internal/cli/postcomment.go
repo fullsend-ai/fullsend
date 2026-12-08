@@ -32,9 +32,11 @@ DEPRECATED: This command targets GitHub only. Use
 'fullsend issues post-comment --tracker github' for GitHub, GitLab,
 or Jira support.
 
-Every run adds a new comment at the end of the thread: nothing is
-edited in place and there are no collapsed "Previous run" sections —
-the thread itself is the history.
+Every run adds a new comment at the end of the thread. The command
+itself never edits a comment in place; when the run that posted it
+completes, its status merges into that comment (one comment per run).
+There are no collapsed "Previous run" sections — the thread itself is
+the history.
 
 The --marker flag identifies this agent's comments. Each agent should
 use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
