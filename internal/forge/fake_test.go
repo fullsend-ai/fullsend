@@ -1111,7 +1111,8 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"GetCommentActor": func(fc *FakeClient) []any { return pack(fc.GetCommentActor(ctx, "node")) },
 
 		// GitLabExtensions
-		"GetNoteOnParent": func(fc *FakeClient) []any { return pack(fc.GetNoteOnParent(ctx, "o", "r", "issue", 1, 1)) },
+		"GetNoteOnParent":          func(fc *FakeClient) []any { return pack(fc.GetNoteOnParent(ctx, "o", "r", "issue", 1, 1)) },
+		"ProjectHasUntaggedRunner": func(fc *FakeClient) []any { return pack(fc.ProjectHasUntaggedRunner(ctx, "o", "r")) },
 		"UpdateNoteOnParent": func(fc *FakeClient) []any {
 			return pack(fc.UpdateNoteOnParent(ctx, "o", "r", "issue", 1, 1, "edited"))
 		},
@@ -1177,8 +1178,8 @@ func TestFakeClient_ThreadSafety(t *testing.T) {
 }
 
 // TestFakeClient_CoversAllMethods fails when an exported FakeClient method
-// (every forge.Client, GitHubExtensions, GitLabExtensions and ProjectLeaser
-// method) has no entry in fakeClientCalls, or when an entry names a method
+// (every forge.Client, GitHubExtensions, GitLabExtensions, ProjectLeaser and
+// GitLabRunnerInspector method) has no entry in fakeClientCalls, or when an entry names a method
 // that no longer exists.
 func TestFakeClient_CoversAllMethods(t *testing.T) {
 	calls := fakeClientCalls(context.Background())

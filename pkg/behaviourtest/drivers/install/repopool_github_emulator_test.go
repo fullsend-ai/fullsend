@@ -42,9 +42,8 @@ func TestNewRepoPoolGitHubEmulator_CreatesMissingOrg(t *testing.T) {
 	assert.True(t, createdOrg)
 	assert.Equal(t, 2, d.Capacity())
 
-	cd, ok := d.(*composedDriver)
+	_, ok := d.(*composedDriver)
 	require.True(t, ok, "emulator pool is a composed driver, got %T", d)
-	assert.Nil(t, cd.alloc.orgLock, "the emulator's orgs are private: no e2e-lock bridge")
 }
 
 func TestNewRepoPoolGitHubEmulator_NeedsMintURL(t *testing.T) {

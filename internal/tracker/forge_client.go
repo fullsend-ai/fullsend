@@ -25,6 +25,9 @@ type ForgeClient struct {
 	// are case-insensitive, but GitLab allows labels that differ only by
 	// case, so a GitLab client must compare names exactly.
 	exactLabels bool
+	// githubProject, when set, selects the GitHub project whose fields are
+	// the issue's visible fields (see WithGitHubProject).
+	githubProject *forge.GitHubProjectRef
 }
 
 // NewForgeClient returns a tracker.Client backed by fc.

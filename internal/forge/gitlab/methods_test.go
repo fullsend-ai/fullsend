@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1651,12 +1650,15 @@ func TestCreatePullRequestReview_Comment_DiffRefsDecodeErrorFallsBackToNote(t *t
 		writeJSON(t, w, http.StatusCreated, map[string]any{"id": len(notes)})
 	})
 
+	logBuf := captureLog(t)
+
 	err := client.CreatePullRequestReview(ctx, "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
 		{Path: "main.go", Line: 10, Body: "Fix this"},
 	})
 	require.NoError(t, err)
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "`main.go:10`")
+	assert.Contains(t, logBuf.String(), "diff refs failed, falling back to notes")
 }
 
 func TestCreatePullRequestReview_Comment_IncompleteDiffRefsFallsBackToNote(t *testing.T) {
@@ -1703,6 +1705,8 @@ func TestCreatePullRequestReview_Comment_DiscussionErrorFallsBackToNote(t *testi
 		})
 	})
 
+	logBuf := captureLog(t)
+
 	err := client.CreatePullRequestReview(ctx, "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
 		{Path: "main.go", Line: 10, Body: "Fix this"},
 	})
@@ -1710,14 +1714,23 @@ func TestCreatePullRequestReview_Comment_DiscussionErrorFallsBackToNote(t *testi
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "`main.go:10`")
 	assert.Contains(t, notes[0], "Fix this")
+	assert.Empty(t, logBuf.String(), "a 400 position rejection is the expected fallback and must stay silent")
 }
 
-// TestCreatePullRequestReview_Comment_ServerErrorFallsBackToNoteAndLogs
-// verifies that a 5xx from the Discussions API still falls back to the
-// note path (same as a 4xx rejection), but — unlike a 4xx — is logged,
-// since it may indicate a systemic Discussions API outage rather than
-// an expected diff-position rejection.
-func TestCreatePullRequestReview_Comment_ServerErrorFallsBackToNoteAndLogs(t *testing.T) {
+// TestCreatePullRequestReview_Comment_UnexpectedErrorFallsBackToNoteAndLogs
+// verifies that any Discussions API failure other than the expected 400
+// position rejection still falls back to the note path but is logged,
+// including non-transient 4xx such as 401/403/429.
+func TestCreatePullRequestReview_Comment_UnexpectedErrorFallsBackToNoteAndLogs(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			testUnexpectedDiscussionErrorLogs(t, status)
+		})
+	}
+}
+
+func testUnexpectedDiscussionErrorLogs(t *testing.T, status int) {
+	t.Helper()
 	client, mux := setupTest(t)
 	ctx := context.Background()
 
@@ -1731,14 +1744,12 @@ func TestCreatePullRequestReview_Comment_ServerErrorFallsBackToNoteAndLogs(t *te
 		writeJSON(t, w, http.StatusCreated, map[string]any{"id": len(notes)})
 	})
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/discussions", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(t, w, http.StatusInternalServerError, map[string]string{
-			"message": "internal error",
+		writeJSON(t, w, status, map[string]string{
+			"message": "unexpected error",
 		})
 	})
 
-	var logBuf bytes.Buffer
-	log.SetOutput(&logBuf)
-	defer log.SetOutput(os.Stderr)
+	logBuf := captureLog(t)
 
 	err := client.CreatePullRequestReview(ctx, "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
 		{Path: "main.go", Line: 10, Body: "Fix this"},
@@ -1747,7 +1758,104 @@ func TestCreatePullRequestReview_Comment_ServerErrorFallsBackToNoteAndLogs(t *te
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "`main.go:10`")
 	assert.Contains(t, logBuf.String(), "falling back to note")
-	assert.Contains(t, logBuf.String(), "main.go:10")
+	assert.Contains(t, logBuf.String(), `"main.go":10`)
+}
+
+// TestCreatePullRequestReview_Comment_TransportErrorFallsBackToNoteAndLogs
+// covers the non-APIError side of the silence check: a dropped connection
+// is not the expected 400 and must be logged.
+func TestCreatePullRequestReview_Comment_TransportErrorFallsBackToNoteAndLogs(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mockMRDiffRefs(t, mux, "sha123")
+
+	var notes []string
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/notes", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		notes = append(notes, body["body"])
+		writeJSON(t, w, http.StatusCreated, map[string]any{"id": len(notes)})
+	})
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/discussions", func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler) // drops the connection without a response
+	})
+
+	logBuf := captureLog(t)
+
+	err := client.CreatePullRequestReview(ctx, "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
+		{Path: "main.go", Line: 10, Body: "Fix this"},
+	})
+	require.NoError(t, err)
+	require.Len(t, notes, 1)
+	assert.Contains(t, logBuf.String(), "post diff discussion")
+	assert.Contains(t, logBuf.String(), "falling back to note")
+}
+
+// TestCreatePullRequestReview_Comment_DiffRefsServerErrorFallsBackToNoteAndLogs
+// verifies an HTTP failure (not only a decode error) fetching diff refs
+// is logged before every inline comment falls back to a note.
+func TestCreatePullRequestReview_Comment_DiffRefsServerErrorFallsBackToNoteAndLogs(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusInternalServerError, map[string]string{"message": "internal error"})
+	})
+
+	var notes []string
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/notes", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		notes = append(notes, body["body"])
+		writeJSON(t, w, http.StatusCreated, map[string]any{"id": len(notes)})
+	})
+
+	logBuf := captureLog(t)
+
+	err := client.CreatePullRequestReview(ctx, "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
+		{Path: "main.go", Line: 10, Body: "Fix this"},
+	})
+	require.NoError(t, err)
+	require.Len(t, notes, 1)
+	assert.Contains(t, logBuf.String(), "diff refs failed, falling back to notes")
+}
+
+// TestCreatePullRequestReview_Comment_LogEscapesServerText verifies a
+// GitLab error message with an embedded newline stays on one log line.
+func TestCreatePullRequestReview_Comment_LogEscapesServerText(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mockMRDiffRefs(t, mux, "sha123")
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/notes", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusCreated, map[string]any{"id": 1})
+	})
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/discussions", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]string{"message": "denied\n2026/01/01 00:00:00 forged entry"})
+	})
+
+	logBuf := captureLog(t)
+
+	err := client.CreatePullRequestReview(ctx, "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
+		{Path: "main.go", Line: 10, Body: "Fix this"},
+	})
+	require.NoError(t, err)
+	out := strings.TrimSuffix(logBuf.String(), "\n")
+	assert.NotContains(t, out, "\n", "server-controlled text must not split the log line")
+	assert.Contains(t, out, `denied\n2026`)
+}
+
+// captureLog redirects the process-global logger for the rest of the test
+// and restores it on cleanup. Tests using it must not call t.Parallel.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
 }
 
 func TestCreatePullRequestReview_Comment_MixedPositionedAndFileLevel(t *testing.T) {

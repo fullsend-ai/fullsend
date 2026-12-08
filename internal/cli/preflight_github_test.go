@@ -286,6 +286,41 @@ func TestCheckSandboxGitHubConnectivity_RetriesOnConnectionReset(t *testing.T) {
 	assert.Equal(t, []time.Duration{2 * time.Second}, *slept)
 }
 
+// gh's output for a failed DNS lookup (a *net.DNSError). See #10206.
+const preflightGhDNSError = "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com"
+
+func TestCheckSandboxGitHubConnectivity_RetriesOnGhDNSError(t *testing.T) {
+	slept := useNoSleepPreflightGitHub(t)
+	var buf bytes.Buffer
+	usePreflightGitHubExec(t, connectivityExec(t, []fakeExecResult{
+		{stdout: preflightGhDNSError, exitCode: 1},
+		{},
+	}))
+	result, err := checkSandboxGitHubConnectivity("sb", true, ui.New(&buf))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, []time.Duration{2 * time.Second}, *slept)
+	logs := buf.String()
+	assert.Contains(t, logs, "attempt 1/4")
+	assert.Contains(t, logs, "DNS lookup failed")
+}
+
+func TestCheckSandboxGitHubConnectivity_FailsAfterMaxRetriesOnPersistentGhDNSError(t *testing.T) {
+	slept := useNoSleepPreflightGitHub(t)
+	usePreflightGitHubExec(t, connectivityExec(t, []fakeExecResult{
+		{stdout: preflightGhDNSError, exitCode: 1},
+		{stdout: preflightGhDNSError, exitCode: 1},
+		{stdout: preflightGhDNSError, exitCode: 1},
+		{stdout: preflightGhDNSError, exitCode: 1},
+	}))
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.Contains(t, err.Error(), "failed after 4 attempts")
+	assert.Contains(t, err.Error(), "DNS resolution failed")
+	assert.Equal(t, []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}, *slept)
+}
+
 func TestCheckSandboxGitHubConnectivity_RetriesOnTimeout(t *testing.T) {
 	slept := useNoSleepPreflightGitHub(t)
 	timeoutErr := fmt.Errorf("command timed out after %s", preflightGitHubTimeout)
@@ -299,7 +334,9 @@ func TestCheckSandboxGitHubConnectivity_RetriesOnTimeout(t *testing.T) {
 	assert.Equal(t, []time.Duration{2 * time.Second}, *slept)
 }
 
-func TestCheckSandboxGitHubConnectivity_DoesNotRetryOnDNSFailure(t *testing.T) {
+// Resolver-style DNS text (curl, getaddrinfo) is not retried. gh never prints
+// it; gh's own DNS failure is retried (see RetriesOnGhDNSError).
+func TestCheckSandboxGitHubConnectivity_DoesNotRetryOnResolverDNSText(t *testing.T) {
 	slept := useNoSleepPreflightGitHub(t)
 	calls := 0
 	execFn := func(_, cmd string, _ time.Duration) (string, string, int, error) {
@@ -393,6 +430,15 @@ func TestIsRetryablePreflightGitHubFailure(t *testing.T) {
 		{name: "401 wins over EOF", output: "HTTP 401 Unauthorized: EOF", want: false},
 		{name: "unrelated unexpected EOF is not a connection EOF", exitCode: 1, output: "yaml: line 1: unexpected EOF", want: false},
 		{name: "EOF letters inside a word", exitCode: 1, output: "GEOFENCE policy rejected", want: false},
+		{name: "gh DNS error", exitCode: 1, output: preflightGhDNSError, want: true},
+		{
+			name: "gh DNS error wrapped in connectivity check error", exitCode: 1,
+			err:  fmt.Errorf("GitHub API connectivity check failed (exit 1):\n%s", preflightGhDNSError),
+			want: true,
+		},
+		{name: "401 wins over gh DNS error", exitCode: 1, output: "HTTP 401 Unauthorized\n" + preflightGhDNSError, want: false},
+		{name: "gh DNS error for a GH_HOST", exitCode: 1, output: "error connecting to github.example.com\ncheck your internet connection or https://githubstatus.com", want: true},
+		{name: "error connecting to without gh's DNS hint", exitCode: 1, output: "error connecting to api.github.com", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -435,6 +481,11 @@ func TestDiagnosePreflightGitHubFailure(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "connection closed before a response")
 
+	err = diagnosePreflightGitHubFailure(1, nil, preflightGhDNSError)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "DNS resolution failed")
+	assert.Contains(t, err.Error(), "error connecting to api.github.com")
+
 	err = diagnosePreflightGitHubFailure(2, nil, "mystery")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exit 2")
@@ -455,5 +506,6 @@ func TestPreflightGitHubRetryReason(t *testing.T) {
 	assert.Equal(t, "EOF", preflightGitHubRetryReason(1, nil, `Get "https://api.github.com/rate_limit": EOF`))
 	assert.Equal(t, "connection reset", preflightGitHubRetryReason(1, nil, "connection reset by peer"))
 	assert.Equal(t, "connection reset", preflightGitHubRetryReason(1, nil, "Connection reset by peer"))
+	assert.Equal(t, "DNS lookup failed", preflightGitHubRetryReason(1, nil, preflightGhDNSError))
 	assert.Equal(t, "transient network error", preflightGitHubRetryReason(1, nil, "other"))
 }

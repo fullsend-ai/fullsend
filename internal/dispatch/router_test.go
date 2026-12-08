@@ -1245,3 +1245,56 @@ func TestHarnessRouter_RouteWithReason(t *testing.T) {
 		})
 	}
 }
+
+// TestIssueEventStages pins IssueEventStages to the stages HarnessRouter
+// actually routes an issue webhook event to (an opened issue, a closed issue,
+// and a label addition on an issue). `repos install` keeps the project webhook
+// subscribed to issue events only while one of these stages is enabled.
+func TestIssueEventStages(t *testing.T) {
+	builtins := []string{"triage", "code", "review", "fix", "retro", "prioritize"}
+	events := map[string]*NormalizedEvent{
+		"issue opened": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "opened"},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+		"issue closed": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "closed"},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+		"ready-to-code added": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-to-code", Action: "added"}},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+		"other label added": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "bug", Action: "added"}},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+	}
+	routed := map[string]bool{}
+	for _, name := range builtins {
+		r := NewHarnessRouter([]string{name})
+		for desc, ev := range events {
+			stages, err := r.Route(ev)
+			if err != nil {
+				t.Fatalf("%s with only %q enabled: %v", desc, name, err)
+			}
+			if len(stages) > 0 {
+				routed[name] = true
+			}
+		}
+	}
+	want := IssueEventStages()
+	for _, name := range builtins {
+		if routed[name] != slices.Contains(want, name) {
+			t.Errorf("stage %q: routed by an issue webhook event = %v, but IssueEventStages = %v", name, routed[name], want)
+		}
+	}
+}
