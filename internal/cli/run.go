@@ -1315,8 +1315,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// the exception the agents scripts document: it files no issue and skips
 	// every Jira requirement, so it is not a filing opt-in and must keep
 	// working without a credential (#9860 review).
-	jiraFilingRequested := harnessRequestsJiraFiling(h, runnerExpander) &&
-		!harnessRetroSummaryOnly(h, runnerExpander)
+	//
+	// A declared env.runner value expands with the runner-secret bundle
+	// (runnerExpander), exactly as env.runner does. An undeclared name is
+	// resolved from the process environment the scripts inherit (expander),
+	// never from the bundle: a bundle entry reaches a script only through an
+	// explicit env.runner mapping, so expanding the undeclared name through
+	// the bundle would judge a value the scripts never receive (#9860 review).
+	jiraFilingRequested := harnessRequestsJiraFiling(h, runnerExpander, expander) &&
+		!harnessRetroSummaryOnly(h, runnerExpander, expander)
 	// The OAuth 2.0 client-credential alternative to FULLSEND_JIRA_TOKEN is
 	// read by jira_auth_select under its FULLSEND_ names, and those names are
 	// inheritedScriptDenyKeys, so only a mapping the harness declares reaches
@@ -1450,8 +1457,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// before the pre-script (#9860 review).
 	if jiraFilingRequested && !jiraCredentialConfigured(effectiveRunnerEnv) {
 		printer.StepFail("Jira filing requested but no Jira credential reaches the scripts")
-		return fmt.Errorf("harness sets FULLSEND_TRACKER=jira but provides no Jira credential its scripts can read: map JIRA_TOKEN from a repository secret in env.runner (%s: \"${%s}\"), or both %s and %s",
-			"JIRA_TOKEN", jira.TokenEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar)
+		origin := "harness sets FULLSEND_TRACKER=jira"
+		if _, declared := harnessRunnerEnvValue(h, "FULLSEND_TRACKER"); !declared {
+			origin = "the inherited FULLSEND_TRACKER=jira"
+		}
+		return fmt.Errorf("%s but provides no Jira credential its scripts can read: map JIRA_TOKEN from a repository secret in env.runner (%s: \"${%s}\"), or both %s and %s",
+			origin, "JIRA_TOKEN", jira.TokenEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar)
 	}
 	// NOTE: after this point h.RunnerEnv contains the merged effective set
 	// (runner_env + env.runner), not just the declared runner_env entries.
@@ -3995,31 +4006,56 @@ func harnessRunnerEnvValue(h *harness.Harness, key string) (string, bool) {
 	return v, ok
 }
 
-// harnessRequestsJiraFiling reports whether the harness sets
+// harnessDeclaresJiraCredentialMapping reports whether the harness maps any
+// Jira credential key into the script environment, under the name the built-in
+// scripts read: JIRA_TOKEN, or the FULLSEND_JIRA_CLIENT_ID /
+// FULLSEND_JIRA_CLIENT_SECRET pair. A declared mapping is what marks a run as
+// Jira-filing even when FULLSEND_TRACKER arrives from the inherited
+// environment, so an unrelated agent that merely inherits FULLSEND_TRACKER
+// from a workflow or GitLab project does not acquire the credential gate
+// (#9860 review).
+func harnessDeclaresJiraCredentialMapping(h *harness.Harness) bool {
+	for _, key := range []string{"JIRA_TOKEN", jira.ClientIDEnvVar, jira.ClientSecretEnvVar} {
+		if _, ok := harnessRunnerEnvValue(h, key); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// harnessRequestsJiraFiling reports whether the harness opts in to Jira filing:
 // FULLSEND_TRACKER=jira in env.runner (or the deprecated top-level
-// runner_env). That is the documented opt-in for filing results in Jira from
-// a run that did not originate there (the retro overlay), so it decides
-// whether a forge-originated run must carry the Jira credential. The value is
-// expanded the same way env.runner is, so FULLSEND_TRACKER: "${SOME_VAR}"
-// with SOME_VAR=jira counts as the opt-in; a nil expander leaves the raw
-// value (#9860 review).
+// runner_env). That is the documented opt-in for filing results in Jira from a
+// run that did not originate there (the retro overlay), so it decides whether
+// a forge-originated run must carry the Jira credential.
+//
+// A declared FULLSEND_TRACKER value is expanded the same way env.runner is
+// (declaredExpand), so FULLSEND_TRACKER: "${SOME_VAR}" with SOME_VAR=jira
+// counts as the opt-in and a value resolved from the runner-secret bundle
+// counts too.
 //
 // An undeclared FULLSEND_TRACKER falls back to the environment the pre- and
-// post-scripts inherit, exactly as harnessRetroSummaryOnly resolves an
-// undeclared RETRO_MODE: the scripts read
-// FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}", and neither name
-// is an inheritedScriptDenyKeys entry, so a workflow- or GitLab-project-level
-// FULLSEND_TRACKER=jira opts in just as a declared one does. Ignoring it
-// would skip the credential gate and let the pre-script exit after the run
-// started, the silent no-forge-summary failure #9860 fixes (#9860 review).
-func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) bool {
-	tracker, declared := harnessRunnerEnvValue(h, "FULLSEND_TRACKER")
-	if expand != nil {
-		if declared {
-			tracker = expandRunnerEntry("FULLSEND_TRACKER", tracker, expand)
-		} else {
-			tracker = expand("FULLSEND_TRACKER")
+// post-scripts inherit, because the scripts read
+// FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}" and neither name
+// is an inheritedScriptDenyKeys entry. That fallback is read from the process
+// environment (inheritedExpand), not the runner-secret bundle, and it counts
+// only when the harness also maps a Jira credential
+// (harnessDeclaresJiraCredentialMapping): a workflow- or GitLab-project-level
+// FULLSEND_TRACKER=jira must not turn on the credential gate for an unrelated
+// agent that maps no Jira credential (#9860 review).
+func harnessRequestsJiraFiling(h *harness.Harness, declaredExpand, inheritedExpand func(string) string) bool {
+	if tracker, declared := harnessRunnerEnvValue(h, "FULLSEND_TRACKER"); declared {
+		if declaredExpand != nil {
+			tracker = expandRunnerEntry("FULLSEND_TRACKER", tracker, declaredExpand)
 		}
+		return strings.EqualFold(strings.TrimSpace(tracker), "jira")
+	}
+	if !harnessDeclaresJiraCredentialMapping(h) {
+		return false
+	}
+	tracker := ""
+	if inheritedExpand != nil {
+		tracker = inheritedExpand("FULLSEND_TRACKER")
 	}
 	return strings.EqualFold(strings.TrimSpace(tracker), "jira")
 }
@@ -4030,16 +4066,19 @@ func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) b
 // project, or credential), so a FULLSEND_TRACKER=jira overlay in that mode
 // must not require a credential either (#9860 review). The mode is resolved
 // the same way the scripts resolve it: a declared runner-env entry is expanded
-// like env.runner, and an undeclared one comes from the environment the
-// pre-script inherits.
-func harnessRetroSummaryOnly(h *harness.Harness, expand func(string) string) bool {
-	mode, declared := harnessRunnerEnvValue(h, "RETRO_MODE")
-	if expand != nil {
-		if declared {
-			mode = expandRunnerEntry("RETRO_MODE", mode, expand)
-		} else {
-			mode = expand("RETRO_MODE")
+// like env.runner (declaredExpand), and an undeclared one comes from the
+// process environment the pre-script inherits (inheritedExpand), never from
+// the runner-secret bundle.
+func harnessRetroSummaryOnly(h *harness.Harness, declaredExpand, inheritedExpand func(string) string) bool {
+	if mode, declared := harnessRunnerEnvValue(h, "RETRO_MODE"); declared {
+		if declaredExpand != nil {
+			mode = expandRunnerEntry("RETRO_MODE", mode, declaredExpand)
 		}
+		return strings.EqualFold(strings.TrimSpace(mode), "summary_only")
+	}
+	mode := ""
+	if inheritedExpand != nil {
+		mode = inheritedExpand("RETRO_MODE")
 	}
 	return strings.EqualFold(strings.TrimSpace(mode), "summary_only")
 }

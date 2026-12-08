@@ -847,8 +847,8 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 		"JIRA_USER_EMAIL":  "${FULLSEND_JIRA_EMAIL}",
 		"FULLSEND_TRACKER": "jira",
 	}}}
-	require.True(t, harnessRequestsJiraFiling(filing, nil))
-	require.False(t, harnessRequestsJiraFiling(h, nil))
+	require.True(t, harnessRequestsJiraFiling(filing, nil, nil))
+	require.False(t, harnessRequestsJiraFiling(h, nil, nil))
 
 	// The tracker value is expanded like env.runner, so an indirection
 	// through another variable still selects the strict credential path
@@ -858,8 +858,8 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 		"FULLSEND_TRACKER": "${RETRO_TRACKER}",
 	}}}
 	expand := func(key string) string { return os.Getenv(key) }
-	require.True(t, harnessRequestsJiraFiling(indirect, expand))
-	require.False(t, harnessRequestsJiraFiling(indirect, nil),
+	require.True(t, harnessRequestsJiraFiling(indirect, expand, nil))
+	require.False(t, harnessRequestsJiraFiling(indirect, nil, nil),
 		"the raw, unexpanded value alone is not the opt-in")
 
 	// env.runner also expands with the runner-secret bundle, so a tracker
@@ -873,15 +873,15 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 		map[string]string{"BUNDLE_TRACKER": "jira"},
 		func(string) string { return "" },
 	)
-	require.True(t, harnessRequestsJiraFiling(bundleIndirect, secretExpander),
+	require.True(t, harnessRequestsJiraFiling(bundleIndirect, secretExpander, nil),
 		"a tracker selector from the runner-secret bundle must count as the opt-in")
-	require.False(t, harnessRequestsJiraFiling(bundleIndirect, func(string) string { return "" }),
+	require.False(t, harnessRequestsJiraFiling(bundleIndirect, func(string) string { return "" }, nil),
 		"the bundle-only selector is not visible without the runner-secret expander")
 
 	// The deprecated top-level runner_env field also feeds the effective
 	// runner environment, so it opts in too.
 	legacy := &harness.Harness{RunnerEnv: map[string]string{"FULLSEND_TRACKER": "jira"}}
-	require.True(t, harnessRequestsJiraFiling(legacy, nil),
+	require.True(t, harnessRequestsJiraFiling(legacy, nil, nil),
 		"the deprecated runner_env field also opts in")
 
 	// An explicit empty env.runner value overrides the legacy runner_env
@@ -890,7 +890,7 @@ func TestHarnessEnvLookup_ForgeRunJiraTokenOptional(t *testing.T) {
 		Env:       &harness.EnvConfig{Runner: map[string]string{"FULLSEND_TRACKER": ""}},
 		RunnerEnv: map[string]string{"FULLSEND_TRACKER": "jira"},
 	}
-	require.False(t, harnessRequestsJiraFiling(overridden, nil),
+	require.False(t, harnessRequestsJiraFiling(overridden, nil, nil),
 		"an explicit empty env.runner value must not fall back to runner_env")
 	filingLookup := func(key string) (string, bool) { return harnessEnvLookupForSource(key, "github", true, false) }
 	_, ok := filingLookup("FULLSEND_JIRA_TOKEN")
@@ -1127,6 +1127,18 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		assert.FileExists(t, marker, "an inherited opt-in with a mapped credential still runs")
 	})
 
+	// An agent that maps no Jira credential must not be gated by a
+	// workflow- or GitLab-project-level FULLSEND_TRACKER=jira: only a harness
+	// that also maps a credential opts in through the inherited value, so an
+	// unrelated role keeps running (#9860 review).
+	t.Run("inherited tracker without a credential mapping does not gate a run", func(t *testing.T) {
+		t.Setenv("FULLSEND_TRACKER", "jira")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, "env:\n  runner:\n    UNRELATED_SETTING: value\n", "touch "+marker+"\n")
+		require.NoError(t, run(t, dir, "github"))
+		assert.FileExists(t, marker, "an inherited tracker must not gate a harness that maps no Jira credential")
+	})
+
 	// The guard must judge the pre-script's environment, not the parent
 	// process: inheritedScriptDenyKeys strips the Jira credential names from
 	// the inherited env, so a process-environment token that the overlay never
@@ -1228,9 +1240,9 @@ func TestPartialOAuthPairKeepsJiraTokenRequired(t *testing.T) {
 // on: the nil-harness and nil-Env returns and the case/whitespace
 // normalization of the run source (#9860 review).
 func TestJiraFilingHelpers(t *testing.T) {
-	assert.False(t, harnessRequestsJiraFiling(nil, nil))
-	assert.False(t, harnessRequestsJiraFiling(&harness.Harness{}, nil))
-	assert.False(t, harnessRequestsJiraFiling(&harness.Harness{Env: &harness.EnvConfig{}}, nil))
+	assert.False(t, harnessRequestsJiraFiling(nil, nil, nil))
+	assert.False(t, harnessRequestsJiraFiling(&harness.Harness{}, nil, nil))
+	assert.False(t, harnessRequestsJiraFiling(&harness.Harness{Env: &harness.EnvConfig{}}, nil, nil))
 
 	assert.True(t, isJiraRunSource("jira"))
 	assert.True(t, isJiraRunSource(" JIRA "))
@@ -1238,33 +1250,60 @@ func TestJiraFilingHelpers(t *testing.T) {
 	assert.False(t, isJiraRunSource("github"))
 	assert.False(t, isJiraRunSource(""))
 
-	// An undeclared FULLSEND_TRACKER comes from the environment the pre- and
-	// post-scripts inherit, exactly as an undeclared RETRO_MODE does, and a
-	// declared value still wins over it (#9860 review).
+	// An undeclared FULLSEND_TRACKER comes from the process environment the
+	// pre- and post-scripts inherit, but only for a harness that also maps a
+	// Jira credential: a workflow- or GitLab-project-level FULLSEND_TRACKER
+	// must not gate an unrelated agent that maps no Jira credential (#9860
+	// review).
 	trackerExpand := func(key string) string {
 		if key == "FULLSEND_TRACKER" {
 			return " jira "
 		}
 		return ""
 	}
-	assert.True(t, harnessRequestsJiraFiling(&harness.Harness{}, trackerExpand),
-		"an undeclared tracker comes from the environment")
-	assert.True(t, harnessRequestsJiraFiling(nil, trackerExpand))
-	declaredEmptyTracker := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"FULLSEND_TRACKER": ""}}}
-	assert.False(t, harnessRequestsJiraFiling(declaredEmptyTracker, trackerExpand),
+	assert.False(t, harnessRequestsJiraFiling(&harness.Harness{}, nil, trackerExpand),
+		"an inherited tracker alone does not gate a harness that maps no Jira credential")
+	assert.False(t, harnessRequestsJiraFiling(nil, nil, trackerExpand),
+		"an inherited tracker alone does not gate a nil harness")
+	credentialMapped := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{
+		"JIRA_TOKEN": "${FULLSEND_JIRA_TOKEN}",
+	}}}
+	assert.True(t, harnessRequestsJiraFiling(credentialMapped, nil, trackerExpand),
+		"a harness that maps a Jira credential honours the inherited tracker")
+	declaredEmptyTracker := &harness.Harness{
+		Env: &harness.EnvConfig{Runner: map[string]string{
+			"FULLSEND_TRACKER": "",
+			"JIRA_TOKEN":       "${FULLSEND_JIRA_TOKEN}",
+		}},
+	}
+	assert.False(t, harnessRequestsJiraFiling(declaredEmptyTracker, nil, trackerExpand),
 		"a declared value wins over the environment")
+
+	// The undeclared lookup reads the process environment, never the
+	// runner-secret bundle: a bundle FULLSEND_TRACKER that no env.runner
+	// mapping references reaches no script, so a conflicting inherited value
+	// must decide the opt-in (#9860 review).
+	bundleConflicts := withRunnerSecretExpander(
+		map[string]string{"FULLSEND_TRACKER": "jira"},
+		func(string) string { return "github" },
+	)
+	assert.False(t, harnessRequestsJiraFiling(credentialMapped, bundleConflicts,
+		func(string) string { return "github" }),
+		"an unreferenced bundle entry must not override the inherited value")
+	assert.True(t, harnessRequestsJiraFiling(credentialMapped, bundleConflicts, trackerExpand),
+		"the inherited value, not an unreferenced bundle entry, decides the opt-in")
 
 	// The RETRO_MODE exemption reads the same routes as FULLSEND_TRACKER: a
 	// declared entry wins over the process environment, and the value is
 	// expanded the same way env.runner is (#9860 review).
-	assert.False(t, harnessRetroSummaryOnly(nil, nil))
-	assert.False(t, harnessRetroSummaryOnly(&harness.Harness{}, nil))
-	assert.False(t, harnessRetroSummaryOnly(&harness.Harness{Env: &harness.EnvConfig{}}, nil))
+	assert.False(t, harnessRetroSummaryOnly(nil, nil, nil))
+	assert.False(t, harnessRetroSummaryOnly(&harness.Harness{}, nil, nil))
+	assert.False(t, harnessRetroSummaryOnly(&harness.Harness{Env: &harness.EnvConfig{}}, nil, nil))
 
 	declared := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"RETRO_MODE": " summary_only "}}}
-	assert.True(t, harnessRetroSummaryOnly(declared, nil))
+	assert.True(t, harnessRetroSummaryOnly(declared, nil, nil))
 	legacy := &harness.Harness{RunnerEnv: map[string]string{"RETRO_MODE": "summary_only"}}
-	assert.True(t, harnessRetroSummaryOnly(legacy, nil))
+	assert.True(t, harnessRetroSummaryOnly(legacy, nil, nil))
 
 	expand := func(key string) string {
 		if key == "RETRO_MODE" || key == "MODE_SELECTOR" {
@@ -1273,15 +1312,15 @@ func TestJiraFilingHelpers(t *testing.T) {
 		return ""
 	}
 	fromVar := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"RETRO_MODE": "${MODE_SELECTOR}"}}}
-	assert.True(t, harnessRetroSummaryOnly(fromVar, expand), "an expanded selector counts")
-	assert.True(t, harnessRetroSummaryOnly(&harness.Harness{}, expand), "an undeclared mode comes from the environment")
+	assert.True(t, harnessRetroSummaryOnly(fromVar, expand, nil), "an expanded selector counts")
+	assert.True(t, harnessRetroSummaryOnly(&harness.Harness{}, nil, expand), "an undeclared mode comes from the environment")
 
 	// An explicit empty env.runner value overrides a legacy summary_only.
 	override := &harness.Harness{
 		Env:       &harness.EnvConfig{Runner: map[string]string{"RETRO_MODE": ""}},
 		RunnerEnv: map[string]string{"RETRO_MODE": "summary_only"},
 	}
-	assert.False(t, harnessRetroSummaryOnly(override, nil))
+	assert.False(t, harnessRetroSummaryOnly(override, nil, nil))
 }
 
 // TestJiraCredentialConfigured pins the opt-in credential check: a JIRA_TOKEN
