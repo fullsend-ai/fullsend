@@ -1064,10 +1064,13 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 	// only the code fixture registered, resolveAgentSource falls back to the
 	// fullsend-ai/agents repo and fetches the real retro harness, whose
 	// ORIGINATING_URL/REPO_FULL_NAME/RETRO_COMMENT references have nothing
-	// to resolve against here.
+	// to resolve against here. The fixture registers role: retro — the
+	// built-in retro harness's role and the field dispatch keys its Jira
+	// credential forwarding on — so the exemption subtests below exercise
+	// the role-keyed gate the matrix path uses (#9860 review).
 	retroDir := func(t *testing.T, harnessExtra, preScriptBody string) string {
 		t.Helper()
-		return newRunnerSecretAgentHarnessDir(t, "retro", harnessExtra, preScriptBody)
+		return newRunnerSecretAgentHarnessDirWithRole(t, "retro", "retro", harnessExtra, preScriptBody)
 	}
 
 	t.Run("forge run reaches the pre-script", func(t *testing.T) {
@@ -1315,6 +1318,32 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		assert.NoFileExists(t, marker, "RETRO_MODE must not lift the gate for an agent whose scripts do not read it")
 	})
 
+	// The retro check is the harness role, the field dispatch keys its Jira
+	// credential forwarding on (matrix.role == 'retro'), not the agent
+	// name: a custom harness that composes the retro scripts under another
+	// name must get the summary_only exemption too (#9860 review).
+	t.Run("summary_only exempts a retro role under another agent name", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretAgentHarnessDirWithRole(t, "retro-jira", "retro",
+			overlay+"    FULLSEND_TRACKER: jira\n    RETRO_MODE: summary_only\n", "touch "+marker+"\n")
+		require.NoError(t, run(t, "retro-jira", dir, "github"))
+		assert.FileExists(t, marker, "a retro-role harness gets the exemption whatever its name")
+	})
+
+	// The reverse: an agent named retro registered under another role gets
+	// no Jira credentials from the matrix path (matrix.role != 'retro'), so
+	// the Go gate must not exempt it either — the two gates stay aligned
+	// (#9860 review).
+	t.Run("summary_only does not exempt a non-retro role for the retro agent name", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretAgentHarnessDirWithRole(t, "retro", "test",
+			overlay+"    FULLSEND_TRACKER: jira\n    RETRO_MODE: summary_only\n", "touch "+marker+"\n")
+		err := run(t, "retro", dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+		assert.NoFileExists(t, marker, "a non-retro role keeps the gate even for the retro agent name")
+	})
+
 	// A filing mode other than summary_only keeps the strict credential rule.
 	t.Run("non-summary_only RETRO_MODE still requires a credential", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "ran")
@@ -1438,6 +1467,21 @@ func TestJiraFilingHelpers(t *testing.T) {
 	assert.True(t, isJiraRunSource("\tJira\n"))
 	assert.False(t, isJiraRunSource("github"))
 	assert.False(t, isJiraRunSource(""))
+
+	// The retro check for the summary_only exemption is the harness role,
+	// the field dispatch keys its Jira credential forwarding on, and it
+	// wins over the agent name; the name is only the fallback for a harness
+	// that declares no role (#9860 review).
+	assert.True(t, retroRun(&harness.Harness{Role: "retro"}, "code"),
+		"a retro role exempts the run whatever the agent name")
+	assert.False(t, retroRun(&harness.Harness{Role: "test"}, "retro"),
+		"a non-retro role keeps the gate even for the retro agent name")
+	assert.True(t, retroRun(&harness.Harness{}, "retro"),
+		"a harness with no role falls back to the agent name")
+	assert.True(t, retroRun(nil, "retro"),
+		"a nil harness falls back to the agent name")
+	assert.False(t, retroRun(&harness.Harness{}, "code"))
+	assert.False(t, retroRun(nil, "code"))
 
 	// An event-less Jira-forge run derives "jira" as its validation source,
 	// so an unset FULLSEND_JIRA_TOKEN stays required (#9860 review).

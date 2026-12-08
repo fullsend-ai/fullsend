@@ -1326,7 +1326,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// issue, and forge_require_token refuses summary_only with a Jira
 	// ORIGINATING_URL), so a Jira validation source or a Jira-issue
 	// ORIGINATING_URL keeps the gate, and so does a non-retro agent that
-	// merely inherits RETRO_MODE (#9860 review).
+	// merely inherits RETRO_MODE (#9860 review). The retro check itself is
+	// the harness role (retroRun) — the same field dispatch keys its Jira
+	// credential forwarding on — so a retro-role harness under another name
+	// is exempt and an agent named retro under another role is not.
 	//
 	// A declared env.runner value expands with the runner-secret bundle
 	// (runnerExpander), exactly as env.runner does. An undeclared name is
@@ -1334,7 +1337,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// never from the bundle: a bundle entry reaches a script only through an
 	// explicit env.runner mapping, so expanding the undeclared name through
 	// the bundle would judge a value the scripts never receive (#9860 review).
-	summaryOnlyExempt := agentName == "retro" &&
+	summaryOnlyExempt := retroRun(h, agentName) &&
 		harnessRetroSummaryOnly(h, runnerExpander, expander) &&
 		!isJiraRunSource(validationSource) &&
 		!harnessOriginatesFromJiraIssue(h, runnerExpander, expander)
@@ -4090,6 +4093,24 @@ func harnessDeclaresJiraCredentialMapping(h *harness.Harness) bool {
 		}
 	}
 	return false
+}
+
+// retroRun reports whether the run executes a retro harness, resolved the
+// way dispatch resolves it: the harness role field. The harness matrix path
+// forwards the Jira credentials on matrix.role == 'retro' whatever the
+// harness's name, and a custom harness that composes the retro scripts
+// under another name declares role: retro (docs/agents/retro.md), so it
+// must receive the summary_only exemption the built-in retro agent gets,
+// while an agent named retro registered under another role gets no
+// credentials there and must not be exempt either. A harness with no role
+// field — possible only for a composed overlay, since a whole harness
+// requires one — falls back to the agent name, the way the built-in retro
+// stage is invoked (#9860 review).
+func retroRun(h *harness.Harness, agentName string) bool {
+	if h != nil && h.Role != "" {
+		return h.Role == "retro"
+	}
+	return agentName == "retro"
 }
 
 // harnessRequestsJiraFiling reports whether the harness opts in to Jira filing:

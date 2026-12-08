@@ -772,6 +772,17 @@ func newRunnerSecretHarnessDir(t *testing.T, harnessExtra, preScriptBody string)
 // local config instead of the fullsend-ai/agents fallback.
 func newRunnerSecretAgentHarnessDir(t *testing.T, agent, harnessExtra, preScriptBody string) string {
 	t.Helper()
+	return newRunnerSecretAgentHarnessDirWithRole(t, agent, "test", harnessExtra, preScriptBody)
+}
+
+// newRunnerSecretAgentHarnessDirWithRole is newRunnerSecretAgentHarnessDir
+// with the harness role parameterized, independent of the agent name:
+// dispatch keys its Jira credential forwarding on the role (matrix.role),
+// so a fixture must be able to register role: retro for the summary_only
+// exemption, or run an agent under a non-retro role to pin that the
+// exemption does not reach it (#9860 review).
+func newRunnerSecretAgentHarnessDirWithRole(t *testing.T, agent, role, harnessExtra, preScriptBody string) string {
+	t.Helper()
 	dir := t.TempDir()
 	writePolicyFixture(t, dir)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
@@ -779,7 +790,7 @@ func newRunnerSecretAgentHarnessDir(t *testing.T, agent, harnessExtra, preScript
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", agent+".md"), []byte("You are a coding agent."), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/"+agent+".yaml\n"), 0o644))
 	body := preScriptBody + `echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"` + "\n"
-	harnessYAML := "agent: agents/" + agent + ".md\nrole: test\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
+	harnessYAML := "agent: agents/" + agent + ".md\nrole: " + role + "\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", agent+".yaml"), []byte(harnessYAML), 0o644))
 	return dir
 }

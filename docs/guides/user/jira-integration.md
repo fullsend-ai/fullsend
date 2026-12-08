@@ -780,8 +780,12 @@ Host-side scripts receive them only when the harness declares them in
   scripts pass only `JIRA_TOKEN` to their auth selector, so an overlay must map
   `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The one exception is
   `RETRO_MODE: summary_only` on a run that originates from the forge: it files
-  no issue and skips every Jira requirement, so it needs no credential. A run
-  that started from a Jira issue — a Jira-originated run, or one whose
+  no issue and skips every Jira requirement, so it needs no credential. The
+  exemption is scoped to the retro harness role (`role: retro`, the field
+  dispatch keys its Jira credential forwarding on), so a custom retro harness
+  under another name gets it and an agent named `retro` under another role
+  does not. A run that started from a Jira issue — a Jira-originated run, or
+  one whose
   `ORIGINATING_URL` is a Jira issue URL — still posts its summary back to that
   issue, so the credential stays required even in `summary_only`.
 - **Breaking change: sandbox-bound expansion.** On every forge:
@@ -839,8 +843,12 @@ before. `RETRO_MODE: summary_only` is the exception, and only on a run that
 originates from the forge: that mode files no issue and the retro scripts
 skip every Jira requirement, so `fullsend run` does not require a credential
 for it, and the overlay's `${JIRA_BASE_URL}` reference resolves empty there
-instead of failing validation (see the `JIRA_BASE_URL` row below). A run
-that started from a Jira issue (a Jira-originated run, or a manually
+instead of failing validation (see the `JIRA_BASE_URL` row below). The
+exemption follows the harness `role:` — the field dispatch keys its Jira
+credential forwarding on, so a custom retro harness under `role: retro` is
+exempt whatever its name, and an agent named `retro` registered under
+another role is not. A run that started from a Jira issue (a
+Jira-originated run, or a manually
 dispatched one whose `ORIGINATING_URL` is a Jira issue URL) still needs a
 credential in `summary_only`, because its summary is posted back to the
 Jira issue.
