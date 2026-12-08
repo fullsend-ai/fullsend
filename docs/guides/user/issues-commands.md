@@ -4,7 +4,9 @@ Read and write issue content across GitHub, GitLab, and Jira from
 custom agent scripts using `fullsend issues get`,
 `fullsend issues create`, `fullsend issues post-comment`,
 `fullsend issues link`, `fullsend issues transition`,
-`fullsend issues add-label`, and `fullsend issues remove-label`.
+`fullsend issues add-label`, `fullsend issues remove-label`, and, for Jira
+project components, `fullsend issues list-components`,
+`fullsend issues add-component`, and `fullsend issues remove-component`.
 
 ## When to use
 
@@ -25,6 +27,8 @@ commands when:
   including Jira sub-tasks under a parent issue.
 - A triage or retro script needs to **add or remove a label** on an issue
   the same way on every tracker.
+- A script needs to **list a Jira project's components**, or **add or
+  remove one component** on an issue without overwriting the others.
 
 ## Jira connection settings
 
@@ -49,10 +53,11 @@ tracker:
   `https://api.atlassian.com`. Issue links in the output use `base_url`.
 - `project` is the repository's primary project and the default
   `--project`.
-- `issues create`, `issues transition`, `issues add-label`, and
-  `issues remove-label` may target only `project` or a project listed in
-  `allowed_targets.projects`. Any other project is refused before Jira is
-  called.
+- `issues create`, `issues transition`, `issues add-label`,
+  `issues remove-label`, `issues add-component`, and
+  `issues remove-component` may target only `project` or a project listed
+  in `allowed_targets.projects`. Any other project is refused before Jira
+  is called.
 
 The same settings can be declared as a
 [`connections.jira`](../../reference/config-reference.md#connections) entry
@@ -62,8 +67,8 @@ supply the default `--project`. If they scope exactly one project, that
 project is the default. If they scope several projects, the default is
 ambiguous and `--project` is required. Only the connection's
 `allowed_targets.projects` lists the projects that `issues create`,
-`issues transition`, `issues add-label`, and `issues remove-label` may
-target. The default project only fills in an omitted
+`issues transition`, `issues add-label`, `issues remove-label`,
+`issues add-component`, and `issues remove-component` may target. The default project only fills in an omitted
 `--project` and grants no destination, so list it in
 `allowed_targets.projects` too if it must be targetable:
 
@@ -123,7 +128,8 @@ fullsend issues get \
 
 The output JSON has `number`, `title`, `body`, `url`, `labels`, and
 `comments`. For Jira, it also always includes `issue_type` (for example
-`"Bug"`, `"Story"`, or `"Task"`).
+`"Bug"`, `"Story"`, or `"Task"`) and `components`, the names of the
+issue's project components (`[]` when it has none).
 
 To read Jira custom fields, pass their field IDs with `--fields`. The
 raw value of each requested field appears under `custom_fields`. A
@@ -146,6 +152,7 @@ fullsend issues get \
   "url": "https://myteam.atlassian.net/browse/PROJ-101",
   "labels": [],
   "issue_type": "Bug",
+  "components": ["Backend"],
   "custom_fields": {
     "customfield_10875": "https://github.com/acme/widgets/pull/7",
     "customfield_12345": null
@@ -155,8 +162,8 @@ fullsend issues get \
 ```
 
 Values keep the shape Jira returns, so select-list or user fields are
-objects, not strings. GitHub and GitLab output has no `issue_type` or
-`custom_fields`. For those trackers, `--fields` prints a warning and is
+objects, not strings. GitHub and GitLab output has no `issue_type`,
+`components`, or `custom_fields`. For those trackers, `--fields` prints a warning and is
 otherwise ignored.
 
 ### Flags
@@ -539,6 +546,124 @@ and sends no update.
 | `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues list-components`
+
+Prints the components defined in a Jira project as a JSON array. Each
+element has `id` and `name`, and `description` when the component has
+one. A project with no components prints `[]`.
+
+```bash
+fullsend issues list-components \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --project PROJ
+```
+
+```json
+[
+  {
+    "id": "10000",
+    "name": "Backend",
+    "description": "Server-side services"
+  },
+  {
+    "id": "10001",
+    "name": "Frontend"
+  }
+]
+```
+
+To read the components an issue has now, use
+[`fullsend issues get`](#fullsend-issues-get). Its Jira output includes
+`components`.
+
+Only Jira has project components. With `--tracker github` or
+`--tracker gitlab`, the command sends no request and exits with code `14`,
+so a script can tell a tracker without components apart from a failure.
+Exit code `14` is distinct from `13`, which `add-label --only-if-exists`
+uses for a skipped add.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `14` |
+| `--project` | No | Jira project key (default: `tracker.jira.project`) |
+| `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues add-component` and `remove-component`
+
+Adds a Jira project component to an issue or removes one from it. The
+issue keeps its other components.
+
+```bash
+fullsend issues add-component \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 42 \
+  --component Backend
+
+fullsend issues remove-component \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 42 \
+  --component Backend
+```
+
+Both commands are idempotent. The issue is read first. Adding a component
+it already has, or removing a component it does not have, succeeds without
+sending an update. Repeating a command leaves the same final state. A
+missing issue is an error.
+
+- **Defined components only.** `add-component` looks the name up among
+  the components of the project the issue belongs to. If that project
+  does not define the component, the command fails with exit code `1` and
+  changes nothing. Use
+  [`list-components`](#fullsend-issues-list-components) to see the defined
+  names.
+- **Exact names.** Component names match exactly, including letter case.
+- **Concurrent changes.** Each command sends one incremental Jira update
+  for the named component. A component that someone else adds or removes
+  at the same time keeps that change.
+
+The issue's project must be listed in the Jira connection's
+`allowed_targets.projects`. The command checks it before it sends any
+request. Jira keeps an issue's old keys after the issue moves to another
+project. So both commands check the project the issue belongs to now,
+using the same read of the issue that the component change is resolved
+from, before they send any update. The command exits with code `12` and
+sends no update when:
+
+- `allowed_targets` does not list `--project`, or does not list the
+  project the issue belongs to now.
+- Jira does not report the issue's project.
+- Jira refuses the read or the change with HTTP 403.
+
+A move that happens after that read, before Jira applies the update,
+cannot be guarded. Restrict the Jira credential's writable projects to the
+ones in `allowed_targets` as well.
+
+Only Jira has project components. With `--tracker github` or
+`--tracker gitlab`, both commands send no request and exit with code `14`
+(not `13`, which `add-label --only-if-exists` uses for a skipped add).
+They never report success for a change they cannot make. Every other
+failure exits with code `1`.
+
+The Jira account needs **Browse Projects** and **Edit Issues** on the
+project.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `14` |
+| `--project` | No | Jira project key (default: `tracker.jira.project`). Must be listed in `allowed_targets.projects`. The issue is `PROJECT-<number>` |
+| `--number` | Yes | Issue number |
+| `--component` | Yes | Component name, matched exactly |
+| `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the [Jira connection settings](#jira-connection-settings) |
 
 ## `fullsend issues transition`
 

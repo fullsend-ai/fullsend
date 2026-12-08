@@ -65,6 +65,9 @@ FULLSEND_JIRA_CLIENT_SECRET.`,
 	cmd.AddCommand(newIssuesTransitionCmd())
 	cmd.AddCommand(newIssuesAddLabelCmd())
 	cmd.AddCommand(newIssuesRemoveLabelCmd())
+	cmd.AddCommand(newIssuesListComponentsCmd())
+	cmd.AddCommand(newIssuesAddComponentCmd())
+	cmd.AddCommand(newIssuesRemoveComponentCmd())
 	return cmd
 }
 
@@ -76,6 +79,10 @@ type issueGetResult struct {
 	URL       string   `json:"url"`
 	Labels    []string `json:"labels"`
 	IssueType string   `json:"issue_type,omitempty"`
+	// Components holds the names of the issue's project components (Jira
+	// only). It is a pointer so a Jira issue without components still
+	// emits [], while GitHub and GitLab output omits the field.
+	Components *[]string `json:"components,omitempty"`
 	// CustomFields holds the --fields requested by the caller (Jira only).
 	// Every requested ID is present; a field the issue doesn't have, or
 	// whose value is unset, is emitted as null.
@@ -122,7 +129,8 @@ the Jira project key (e.g. "PROJ") and the issue number maps to
 PROJ-<number>; it defaults to tracker.jira.project.
 
 For Jira, the output always includes "issue_type" (e.g. "Bug",
-"Story"). Pass --fields with comma-separated Jira custom field IDs
+"Story") and "components", the names of the issue's project components
+([] when it has none). Pass --fields with comma-separated Jira custom field IDs
 (e.g. "customfield_10875") to include those fields' raw values under
 "custom_fields"; a requested field the issue does not have is emitted
 as null. --fields is ignored, with a warning, for GitHub and GitLab.`,
@@ -192,6 +200,10 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		Labels:    labels,
 		IssueType: issue.IssueType,
 		Comments:  make([]issueCommentGetResult, len(comments)),
+	}
+	if issue.Components != nil {
+		components := issue.Components
+		result.Components = &components
 	}
 	if len(fields) > 0 {
 		if _, isJira := tc.(*tracker.JiraClient); isJira {

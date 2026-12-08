@@ -70,6 +70,16 @@ type FakeJiraClient struct {
 	LabelWrites int
 	LabelError  error
 
+	// ProjectComponents maps a project key to the components the project
+	// defines. ListProjectComponents reports a project missing from the
+	// map as not found.
+	ProjectComponents map[string][]jira.Component
+	// ComponentWrites counts component adds and removes that changed an
+	// issue. ComponentError, when non-nil, is returned instead of making
+	// such a change.
+	ComponentWrites int
+	ComponentError  error
+
 	// CatalogLabels lists labels LabelExists reports in addition to the
 	// labels on Issues. CatalogError, when non-nil, is returned by
 	// LabelExists.
@@ -329,6 +339,83 @@ func (f *FakeJiraClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, lab
 		f.LabelWrites++
 		issue.Fields.Labels = slices.DeleteFunc(issue.Fields.Labels, func(l string) bool { return l == label })
 	}
+	return nil
+}
+
+// ListProjectComponents returns ProjectComponents[projectIDOrKey], or a
+// not-found error when the project is missing from the map.
+func (f *FakeJiraClient) ListProjectComponents(_ context.Context, projectIDOrKey string) ([]jira.Component, error) {
+	components, ok := f.ProjectComponents[projectIDOrKey]
+	if !ok {
+		return nil, fmt.Errorf("list components of project %s: %w", projectIDOrKey, forge.ErrNotFound)
+	}
+	return slices.Clone(components), nil
+}
+
+// AddIssueComponent mirrors jira.LiveClient.AddIssueComponent: an already
+// present component is left alone and not counted in ComponentWrites, and
+// a component the issue's project does not define is a not-found error.
+func (f *FakeJiraClient) AddIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if authorize != nil {
+		project := ""
+		if issue.Fields.Project != nil {
+			project = issue.Fields.Project.Key
+		}
+		if err := authorize(project); err != nil {
+			return err
+		}
+	}
+	if _, ok := jira.FindComponent(issue.Fields.Components, name); ok {
+		return nil
+	}
+	if issue.Fields.Project == nil || issue.Fields.Project.Key == "" {
+		return fmt.Errorf("add component %q to issue %s: the issue did not report its project", name, issueIDOrKey)
+	}
+	defined, err := f.ListProjectComponents(ctx, issue.Fields.Project.Key)
+	if err != nil {
+		return err
+	}
+	component, ok := jira.FindComponent(defined, name)
+	if !ok {
+		return fmt.Errorf("add component %q to issue %s: project %s defines no component named %q: %w",
+			name, issueIDOrKey, issue.Fields.Project.Key, name, forge.ErrNotFound)
+	}
+	if f.ComponentError != nil {
+		return f.ComponentError
+	}
+	f.ComponentWrites++
+	issue.Fields.Components = append(issue.Fields.Components, component)
+	return nil
+}
+
+// RemoveIssueComponent mirrors jira.LiveClient.RemoveIssueComponent: an
+// absent component is left alone and not counted in ComponentWrites.
+func (f *FakeJiraClient) RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if authorize != nil {
+		project := ""
+		if issue.Fields.Project != nil {
+			project = issue.Fields.Project.Key
+		}
+		if err := authorize(project); err != nil {
+			return err
+		}
+	}
+	if _, ok := jira.FindComponent(issue.Fields.Components, name); !ok {
+		return nil
+	}
+	if f.ComponentError != nil {
+		return f.ComponentError
+	}
+	f.ComponentWrites++
+	issue.Fields.Components = slices.DeleteFunc(issue.Fields.Components, func(c jira.Component) bool { return c.Name == name })
 	return nil
 }
 
