@@ -746,15 +746,24 @@ func TestChildScriptEnv_StripsRunnerSecretsBundle(t *testing.T) {
 // declares harnessExtra and runs preScriptBody before skipping.
 func newRunnerSecretHarnessDir(t *testing.T, harnessExtra, preScriptBody string) string {
 	t.Helper()
+	return newRunnerSecretAgentHarnessDir(t, "code", harnessExtra, preScriptBody)
+}
+
+// newRunnerSecretAgentHarnessDir is newRunnerSecretHarnessDir with the agent
+// name parameterized, so a test can run its fixture harness under another
+// built-in agent name (retro, for instance) and still resolve it from the
+// local config instead of the fullsend-ai/agents fallback.
+func newRunnerSecretAgentHarnessDir(t *testing.T, agent, harnessExtra, preScriptBody string) string {
+	t.Helper()
 	dir := t.TempDir()
 	writePolicyFixture(t, dir)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", "code.md"), []byte("You are a coding agent."), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/code.yaml\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", agent+".md"), []byte("You are a coding agent."), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/"+agent+".yaml\n"), 0o644))
 	body := preScriptBody + `echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"` + "\n"
-	harnessYAML := "agent: agents/code.md\nrole: test\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "code.yaml"), []byte(harnessYAML), 0o644))
+	harnessYAML := "agent: agents/" + agent + ".md\nrole: test\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", agent+".yaml"), []byte(harnessYAML), 0o644))
 	return dir
 }
 

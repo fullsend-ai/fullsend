@@ -779,8 +779,11 @@ Host-side scripts receive them only when the harness declares them in
   `FULLSEND_JIRA_TOKEN` entry on its own does not satisfy it: the host-side
   scripts pass only `JIRA_TOKEN` to their auth selector, so an overlay must map
   `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The one exception is
-  `RETRO_MODE: summary_only`, which files no issue and skips every Jira
-  requirement, so it needs no credential.
+  `RETRO_MODE: summary_only` on a run that originates from the forge: it files
+  no issue and skips every Jira requirement, so it needs no credential. A run
+  that started from a Jira issue — a Jira-originated run, or one whose
+  `ORIGINATING_URL` is a Jira issue URL — still posts its summary back to that
+  issue, so the credential stays required even in `summary_only`.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,
@@ -832,9 +835,13 @@ repository has a complete Jira credential: that opt-in makes `fullsend run`
 require a `JIRA_TOKEN` mapping, or both `FULLSEND_JIRA_CLIENT_ID` and
 `FULLSEND_JIRA_CLIENT_SECRET`, and refuse a run without them before the
 pre-script starts. A repository without the overlay runs retro exactly as
-before. `RETRO_MODE: summary_only` is the exception: that mode files no issue
-and the retro scripts skip every Jira requirement, so `fullsend run` does not
-require a credential for it.
+before. `RETRO_MODE: summary_only` is the exception, and only on a run that
+originates from the forge: that mode files no issue and the retro scripts
+skip every Jira requirement, so `fullsend run` does not require a credential
+for it. A run that started from a Jira issue (a Jira-originated run, or a
+manually dispatched one whose `ORIGINATING_URL` is a Jira issue URL) still
+needs a credential in `summary_only`, because its summary is posted back to
+the Jira issue.
 
 The overlay maps the credentials under the names the retro scripts read:
 

@@ -1308,13 +1308,25 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// supplied through the bundle still selects the strict credential path
 	// (#9860 review).
 	runnerExpander := withRunnerSecretExpander(runnerSecrets, expander)
+	// validationSource adds the event-less Jira-forge case to the normalized
+	// source: a run with no normalized event but a resolved forge platform of
+	// "jira" is Jira-native, so its Jira credential stays required instead of
+	// being treated as forge-originated (#9860 review). It also decides,
+	// below, whether RETRO_MODE=summary_only may exempt the run.
+	validationSource := validationSourceFor(sOpts.trackerSource, forgePlatform)
 	// A harness that opts in to Jira filing (FULLSEND_TRACKER=jira) needs the
 	// credential before it can authenticate, so a forge-originated run with
 	// that overlay refuses validation instead of starting and then exiting in
 	// the pre-script with no forge summary (#9860). RETRO_MODE=summary_only is
-	// the exception the agents scripts document: it files no issue and skips
-	// every Jira requirement, so it is not a filing opt-in and must keep
-	// working without a credential (#9860 review).
+	// the exception the agents scripts document, scoped to what those scripts
+	// actually do: only the retro agent's scripts read RETRO_MODE, and they
+	// skip every Jira requirement in summary_only only on a run that
+	// originates from the forge. A run that started from a Jira issue still
+	// authenticates in that mode (the summary is posted back to the Jira
+	// issue, and forge_require_token refuses summary_only with a Jira
+	// ORIGINATING_URL), so a Jira validation source or a Jira-issue
+	// ORIGINATING_URL keeps the gate, and so does a non-retro agent that
+	// merely inherits RETRO_MODE (#9860 review).
 	//
 	// A declared env.runner value expands with the runner-secret bundle
 	// (runnerExpander), exactly as env.runner does. An undeclared name is
@@ -1322,8 +1334,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// never from the bundle: a bundle entry reaches a script only through an
 	// explicit env.runner mapping, so expanding the undeclared name through
 	// the bundle would judge a value the scripts never receive (#9860 review).
+	summaryOnlyExempt := agentName == "retro" &&
+		harnessRetroSummaryOnly(h, runnerExpander, expander) &&
+		!isJiraRunSource(validationSource) &&
+		!harnessOriginatesFromJiraIssue(h, runnerExpander, expander)
 	jiraFilingRequested := harnessRequestsJiraFiling(h, runnerExpander, expander) &&
-		!harnessRetroSummaryOnly(h, runnerExpander, expander)
+		!summaryOnlyExempt
 	// The OAuth 2.0 client-credential alternative to FULLSEND_JIRA_TOKEN is
 	// read by jira_auth_select under its FULLSEND_ names, and those names are
 	// inheritedScriptDenyKeys, so only a mapping the harness declares reaches
@@ -1333,11 +1349,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// appears there, and a process-environment pair the harness does not map
 	// never reaches a script (#9860 review).
 	oauthPairConfigured := harnessJiraOAuthPairConfigured(h, runnerExpander)
-	// validationSource adds the event-less Jira-forge case to the normalized
-	// source: a run with no normalized event but a resolved forge platform of
-	// "jira" is Jira-native, so its Jira credential stays required instead of
-	// being treated as forge-originated (#9860 review).
-	validationSource := validationSourceFor(sOpts.trackerSource, forgePlatform)
 	lookup := func(key string) (string, bool) {
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
@@ -4086,14 +4097,18 @@ func harnessRequestsJiraFiling(h *harness.Harness, declaredExpand, inheritedExpa
 }
 
 // harnessRetroSummaryOnly reports whether the harness runs retro with
-// RETRO_MODE=summary_only, the documented mode that files no Jira issue: the
-// retro pre- and post-scripts skip every Jira requirement in it (no site URL,
-// project, or credential), so a FULLSEND_TRACKER=jira overlay in that mode
-// must not require a credential either (#9860 review). The mode is resolved
-// the same way the scripts resolve it: a declared runner-env entry is expanded
-// like env.runner (declaredExpand), and an undeclared one comes from the
-// process environment the pre-script inherits (inheritedExpand), never from
-// the runner-secret bundle.
+// RETRO_MODE=summary_only, the documented mode that files no Jira issue. On a
+// run that originates from the forge, the retro pre- and post-scripts skip
+// every Jira requirement in it (no site URL, project, or credential), so a
+// FULLSEND_TRACKER=jira overlay in that mode must not require a credential
+// either (#9860 review). A run that started from a Jira issue is the
+// exception the scripts keep: they still authenticate and post the summary
+// back to that issue, so runAgent refuses the summary_only exemption there
+// (harnessOriginatesFromJiraIssue). The mode is resolved the same way the
+// scripts resolve it: a declared runner-env entry is expanded like env.runner
+// (declaredExpand), and an undeclared one comes from the process environment
+// the pre-script inherits (inheritedExpand), never from the runner-secret
+// bundle.
 func harnessRetroSummaryOnly(h *harness.Harness, declaredExpand, inheritedExpand func(string) string) bool {
 	if mode, declared := harnessRunnerEnvValue(h, "RETRO_MODE"); declared {
 		if declaredExpand != nil {
@@ -4106,6 +4121,37 @@ func harnessRetroSummaryOnly(h *harness.Harness, declaredExpand, inheritedExpand
 		mode = inheritedExpand("RETRO_MODE")
 	}
 	return strings.EqualFold(strings.TrimSpace(mode), "summary_only")
+}
+
+// jiraIssueURLPattern is the ORIGINATING_URL shape of a run that started from
+// a Jira issue: https://<site>/browse/<PROJECT>-<number>. It mirrors the
+// regex the retro scripts use to set JIRA_ORIGINATING=true
+// (forge_parse_originating_url and forge_require_token), so the credential
+// gate agrees with the scripts about which runs are Jira-originated (#9860
+// review).
+var jiraIssueURLPattern = regexp.MustCompile(`^https://[a-zA-Z0-9.-]+/browse/[A-Z][A-Z0-9]*-[0-9]+$`)
+
+// harnessOriginatesFromJiraIssue reports whether the run's ORIGINATING_URL
+// names the Jira issue it started from. The retro scripts authenticate for
+// such a run even in RETRO_MODE=summary_only — _retro_jira_init mints a token
+// and forge_post_comment posts the summary back to the issue — so it keeps
+// the Jira credential requirement. The URL is resolved the way the scripts
+// see it: a declared runner-env entry is expanded like env.runner
+// (declaredExpand), and an undeclared one is read from the process
+// environment the scripts inherit (inheritedExpand), never from the
+// runner-secret bundle (#9860 review).
+func harnessOriginatesFromJiraIssue(h *harness.Harness, declaredExpand, inheritedExpand func(string) string) bool {
+	if url, declared := harnessRunnerEnvValue(h, "ORIGINATING_URL"); declared {
+		if declaredExpand != nil {
+			url = expandRunnerEntry("ORIGINATING_URL", url, declaredExpand)
+		}
+		return jiraIssueURLPattern.MatchString(strings.TrimSpace(url))
+	}
+	url := ""
+	if inheritedExpand != nil {
+		url = inheritedExpand("ORIGINATING_URL")
+	}
+	return jiraIssueURLPattern.MatchString(strings.TrimSpace(url))
 }
 
 // dropEmptyOptionalRunnerEnv removes isOptionalHarnessEnvKeyForSource entries

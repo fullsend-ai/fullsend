@@ -81,7 +81,7 @@ secrets and variables are documented in
 | Variable | Description | Default | Valid values |
 |----------|-------------|---------|--------------|
 | `FULLSEND_TRACKER` | Destination for retro proposals. Set to `jira` to file them in Jira instead of the forge; that opt-in makes `fullsend run` require a Jira credential and refuse a run without one before the pre-script starts. | Matches `FULLSEND_FORGE` | `jira`, or the forge value |
-| `RETRO_MODE` | Output mode. `summary_only` files no issue and skips every Jira requirement, so it needs no Jira credential. | `all` | `all`, `summary_only`, `issues_only` |
+| `RETRO_MODE` | Output mode. `summary_only` files no issue and skips every Jira requirement on a run that originates from the forge (a PR, MR or issue), so it needs no Jira credential there. A run that started from a Jira issue — a Jira-originated run, or a manually dispatched one whose `ORIGINATING_URL` is a Jira issue URL — still posts its summary back to that issue, so the credential stays required even in `summary_only`. | `all` | `all`, `summary_only`, `issues_only` |
 | `RETRO_JIRA_PROJECT` | Jira project where proposals are filed when `FULLSEND_TRACKER=jira`. It must match `tracker.jira.project` or an allowed target. | None (required for Jira filing) | Jira project key |
 | `JIRA_BASE_URL` | Jira Cloud site the retro scripts read. On GitHub, dispatch exports it when the repository variable or the `jira_base_url` input is set; otherwise set it literally. | None | `https://<site>.atlassian.net` |
 | `JIRA_TOKEN` | Jira API token the scripts authenticate with. Map it from `FULLSEND_JIRA_TOKEN`; a `FULLSEND_JIRA_TOKEN` entry on its own does not authenticate the pre-script. | None (required for Jira filing) | Secret string |
