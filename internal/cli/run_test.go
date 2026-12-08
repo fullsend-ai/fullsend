@@ -3243,10 +3243,10 @@ func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {
 // jitter (always the maximum) for the duration of the test.
 func setOIDCRefreshRetryForTest(t *testing.T, p oidcRetryPolicy) {
 	t.Helper()
-	origPolicy, origJitter := oidcRefreshRetry, oidcJitter
+	origPolicy, origJitter := oidcRefreshRetry, oidcJitterFn
 	oidcRefreshRetry = p
-	oidcJitter = func(max time.Duration) time.Duration { return max }
-	t.Cleanup(func() { oidcRefreshRetry, oidcJitter = origPolicy, origJitter })
+	oidcJitterFn = func(max time.Duration) time.Duration { return max }
+	t.Cleanup(func() { oidcRefreshRetry, oidcJitterFn = origPolicy, origJitter })
 }
 
 // statusThenOK serves the given statuses in order, then a valid token.
@@ -3361,15 +3361,21 @@ func TestRefreshOIDCTokenWithRetry_CancelDuringBackoff(t *testing.T) {
 	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
-		cancel()
 	}))
 	defer srv.Close()
 
+	var out syncBuffer
 	done := make(chan error, 1)
 	go func() {
-		_, err := refreshOIDCTokenWithRetry(ctx, "sb", srv.URL, "bearer test-auth", ui.New(io.Discard))
+		_, err := refreshOIDCTokenWithRetry(ctx, "sb", srv.URL, "bearer test-auth", ui.New(&out))
 		done <- err
 	}()
+	// Cancel only once the retry warning shows the call is in its backoff;
+	// cancelling from the handler could land mid-request and return the 502.
+	require.Eventually(t, func() bool {
+		return strings.Contains(out.String(), "retrying in")
+	}, 5*time.Second, 5*time.Millisecond)
+	cancel()
 	select {
 	case err := <-done:
 		require.Error(t, err)
@@ -3404,17 +3410,17 @@ func TestRunOIDCRefresh_RetriesWithinTick(t *testing.T) {
 	defer srv.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	var out bytes.Buffer
+	var out syncBuffer
 	finished := make(chan struct{})
 	go func() {
 		runOIDCRefresh(ctx, "sb", srv.URL, "bearer test-auth", ui.New(&out))
 		close(finished)
 	}()
 
+	// Cancel only after the recovery message is written, so the cancel cannot
+	// race the successful response being read.
 	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(times) >= 2
+		return strings.Contains(out.String(), "OIDC token refreshed (refresh recovered after 2 attempts)")
 	}, 5*time.Second, 5*time.Millisecond)
 	cancel()
 	<-finished
@@ -3428,11 +3434,11 @@ func TestRunOIDCRefresh_RetriesWithinTick(t *testing.T) {
 
 func TestOIDCRetryPolicy_NextDelay(t *testing.T) {
 	p := oidcRetryPolicy{maxAttempts: 6, baseDelay: 2 * time.Second, maxDelay: 32 * time.Second, window: 60 * time.Second}
-	orig := oidcJitter
-	t.Cleanup(func() { oidcJitter = orig })
+	orig := oidcJitterFn
+	t.Cleanup(func() { oidcJitterFn = orig })
 
 	// Maximum jitter: the full exponential schedule.
-	oidcJitter = func(max time.Duration) time.Duration { return max }
+	oidcJitterFn = func(max time.Duration) time.Duration { return max }
 	for attempts, want := range map[int]time.Duration{1: 2 * time.Second, 2: 4 * time.Second, 3: 8 * time.Second, 4: 16 * time.Second, 5: 32 * time.Second, 9: 32 * time.Second} {
 		got, ok := p.nextDelay(attempts, 0)
 		require.True(t, ok)
@@ -3440,13 +3446,13 @@ func TestOIDCRetryPolicy_NextDelay(t *testing.T) {
 	}
 
 	// Minimum jitter: half the delay.
-	oidcJitter = func(time.Duration) time.Duration { return 0 }
+	oidcJitterFn = func(time.Duration) time.Duration { return 0 }
 	got, ok := p.nextDelay(3, 0)
 	require.True(t, ok)
 	assert.Equal(t, 4*time.Second, got)
 
 	// Shortened to end at the window, then exhausted.
-	oidcJitter = func(max time.Duration) time.Duration { return max }
+	oidcJitterFn = func(max time.Duration) time.Duration { return max }
 	got, ok = p.nextDelay(5, 50*time.Second)
 	require.True(t, ok)
 	assert.Equal(t, 10*time.Second, got)
@@ -3455,25 +3461,25 @@ func TestOIDCRetryPolicy_NextDelay(t *testing.T) {
 }
 
 func TestNextOIDCRefreshWait(t *testing.T) {
-	origInterval, origJitterMax, origJitter := oidcRefreshInterval, oidcRefreshJitter, oidcJitter
-	t.Cleanup(func() { oidcRefreshInterval, oidcRefreshJitter, oidcJitter = origInterval, origJitterMax, origJitter })
+	origInterval, origJitterMax, origJitter := oidcRefreshInterval, oidcRefreshJitter, oidcJitterFn
+	t.Cleanup(func() { oidcRefreshInterval, oidcRefreshJitter, oidcJitterFn = origInterval, origJitterMax, origJitter })
 	oidcRefreshInterval, oidcRefreshJitter = 4*time.Minute, 30*time.Second
 
-	oidcJitter = func(max time.Duration) time.Duration { return max }
+	oidcJitterFn = func(max time.Duration) time.Duration { return max }
 	assert.Equal(t, 3*time.Minute+30*time.Second, nextOIDCRefreshWait())
-	oidcJitter = func(time.Duration) time.Duration { return 0 }
+	oidcJitterFn = func(time.Duration) time.Duration { return 0 }
 	assert.Equal(t, 4*time.Minute, nextOIDCRefreshWait())
 
 	// Jitter larger than half the interval is capped so the wait stays positive.
 	oidcRefreshInterval = 40 * time.Second
-	oidcJitter = func(max time.Duration) time.Duration { return max }
+	oidcJitterFn = func(max time.Duration) time.Duration { return max }
 	assert.Equal(t, 20*time.Second, nextOIDCRefreshWait())
 
 	// The real jitter stays within [0, max].
-	oidcJitter = origJitter
-	assert.Equal(t, time.Duration(0), oidcJitter(0))
+	oidcJitterFn = origJitter
+	assert.Equal(t, time.Duration(0), oidcJitterFn(0))
 	for range 20 {
-		j := oidcJitter(time.Second)
+		j := oidcJitterFn(time.Second)
 		assert.GreaterOrEqual(t, j, time.Duration(0))
 		assert.LessOrEqual(t, j, time.Second)
 	}

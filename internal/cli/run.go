@@ -6833,9 +6833,9 @@ func acquireSandboxLock(ctx context.Context, notify func(waited time.Duration)) 
 // expires is never reduced.
 var oidcRefreshJitter = 30 * time.Second
 
-// oidcJitter returns a random duration in [0, limit]. A variable so tests
-// can make the schedule deterministic.
-var oidcJitter = func(limit time.Duration) time.Duration {
+// oidcJitterFn returns a random duration in [0, limit]. Override in tests to
+// make the schedule deterministic.
+var oidcJitterFn = func(limit time.Duration) time.Duration {
 	if limit <= 0 {
 		return 0
 	}
@@ -6847,7 +6847,7 @@ var oidcJitter = func(limit time.Duration) time.Duration {
 // capped at half the interval so the wait always stays positive.
 func nextOIDCRefreshWait() time.Duration {
 	jitter := min(oidcRefreshJitter, oidcRefreshInterval/2)
-	return oidcRefreshInterval - oidcJitter(jitter)
+	return oidcRefreshInterval - oidcJitterFn(jitter)
 }
 
 // oidcRetryPolicy bounds the retries of a single OIDC token refresh.
@@ -6892,7 +6892,7 @@ func (p oidcRetryPolicy) nextDelay(attempts int, elapsed time.Duration) (time.Du
 	if delay > p.maxDelay || delay < 0 {
 		delay = p.maxDelay
 	}
-	delay = delay/2 + oidcJitter(delay-delay/2)
+	delay = delay/2 + oidcJitterFn(delay-delay/2)
 	return min(delay, remaining), true
 }
 
