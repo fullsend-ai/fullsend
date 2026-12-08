@@ -275,6 +275,9 @@ type FakeClient struct {
 	IssueLabelEvents map[string][]IssueLabelEvent
 	// RemovedIssueLabels records RemoveIssueLabel calls as "owner/repo/number/label".
 	RemovedIssueLabels []string
+	// AddedMergeRequestLabels records AddMergeRequestLabels calls as
+	// "owner/repo/number/label".
+	AddedMergeRequestLabels []string
 	// RepoLabels maps "owner/repo" → repository label names, in creation
 	// order. EnsureLabel and CreateLabel append to it.
 	RepoLabels map[string][]string
@@ -1716,6 +1719,25 @@ func (f *FakeClient) AddIssueLabels(_ context.Context, owner, repo string, numbe
 		return nil
 	}
 	return fmt.Errorf("issue #%d not found", number)
+}
+
+func (f *FakeClient) AddMergeRequestLabels(_ context.Context, owner, repo string, number int, labels ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("AddMergeRequestLabels"); e != nil {
+		return e
+	}
+	key := owner + "/" + repo
+	for _, pr := range f.PullRequests[key] {
+		if pr.Number != number {
+			continue
+		}
+		for _, label := range labels {
+			f.AddedMergeRequestLabels = append(f.AddedMergeRequestLabels, fmt.Sprintf("%s/%s/%d/%s", owner, repo, number, label))
+		}
+		return nil
+	}
+	return fmt.Errorf("pull request #%d not found", number)
 }
 
 func (f *FakeClient) EnsureLabel(_ context.Context, owner, repo, name string) error {

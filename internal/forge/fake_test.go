@@ -944,10 +944,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"DispatchWorkflow": func(fc *FakeClient) []any {
 			return pack(fc.DispatchWorkflow(ctx, "o", "r", "ci.yml", "main", map[string]string{"k": "v"}))
 		},
-		"CreateIssue":    func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
-		"AddIssueLabels": func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
-		"EnsureLabel":    func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
-		"LabelExists":    func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
+		"CreateIssue":           func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
+		"AddIssueLabels":        func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
+		"AddMergeRequestLabels": func(fc *FakeClient) []any { return pack(fc.AddMergeRequestLabels(ctx, "o", "r", 1, "triaged")) },
+		"EnsureLabel":           func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
+		"LabelExists":           func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
 		"CreateLabel": func(fc *FakeClient) []any {
 			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
 		},
@@ -1529,6 +1530,18 @@ func TestFakeClient_AddIssueLabels(t *testing.T) {
 	assert.Contains(t, got.Labels, "ready-for-triage")
 
 	require.Error(t, fc.AddIssueLabels(context.Background(), "org", "repo", 999, "x"))
+}
+
+func TestFakeClient_AddMergeRequestLabels(t *testing.T) {
+	fc := NewFakeClient()
+	fc.PullRequests = map[string][]ChangeProposal{
+		"org/repo": {{Number: 7}},
+	}
+
+	require.NoError(t, fc.AddMergeRequestLabels(context.Background(), "org", "repo", 7, "fullsend-no-fix"))
+	assert.Equal(t, []string{"org/repo/7/fullsend-no-fix"}, fc.AddedMergeRequestLabels)
+
+	require.Error(t, fc.AddMergeRequestLabels(context.Background(), "org", "repo", 999, "x"))
 }
 
 func TestFakeClient_RemoveIssueLabel(t *testing.T) {
