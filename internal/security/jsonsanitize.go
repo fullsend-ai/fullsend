@@ -97,7 +97,11 @@ func restoreBOM(original, sanitized []byte) []byte {
 }
 
 // outputRemovalMarkers lists every whole-file removal marker with the reason it
-// states.
+// states. The table is compiled in, like the patterns around it: nothing in the
+// package writes it at run time, and Go cannot make a slice literal immutable,
+// so that contract is pinned here — the spellings are a stable surface
+// downstream tooling parses, and any change is a deliberate edit to this
+// declaration, not a runtime mutation.
 var outputRemovalMarkers = []struct {
 	document, reason string
 }{

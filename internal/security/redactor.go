@@ -65,10 +65,10 @@ func RuntimeSecrets() []string { return runtimeSecretSnapshot() }
 
 // resetRuntimeSecrets clears the registry; tests only.
 //
-// The registry is process-wide, so a test that registers a value must restore
-// it with t.Cleanup(resetRuntimeSecrets) and must not run in parallel: the
-// package has no t.Parallel today, and the mutations would leak across tests
-// once it does.
+// The registry is process-wide. Tests register values through
+// registerTestRuntimeSecrets, which starts from an empty registry and restores
+// it with t.Cleanup, so no registration leaks across tests; that helper is also
+// why the package must not call t.Parallel in a test that touches this state.
 func resetRuntimeSecrets() {
 	runtimeSecretsMu.Lock()
 	defer runtimeSecretsMu.Unlock()

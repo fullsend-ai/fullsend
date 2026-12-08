@@ -2,11 +2,15 @@
 #
 # The vendored review-result schema is a test fixture copied from
 # fullsend-ai/agents, the repository that defines the review result contract.
-# Nothing checks it automatically: re-vendor the schema and update this pin by
-# hand whenever the upstream schema changes, with
+# Nothing checks the upstream revision automatically: re-vendor the schema and
+# update this pin by hand whenever the upstream schema changes, with
 # `gh api repos/<repo>/contents/<path>?ref=<commit> --jq .content | base64 -d`.
 # The pin records the upstream revision the vendored copy came from, so a stale
-# fixture can be traced and refreshed.
+# fixture can be traced and refreshed. The sha256 digest ties the vendored bytes
+# to this pin: TestReviewResultSchemaPinMatchesVendoredSchema fails when the two
+# drift, so editing the schema or refreshing the pin is a deliberate two-file
+# change rather than a silent fixture edit.
 repo=fullsend-ai/agents
 commit=cec09212b99fcd78bf7afc7637d8fe0b2007e109
 path=schemas/review-result.schema.json
+sha256=c86865091ac2e56b070ebe638bcaf062b80d0e3109011e949dbcf684b3c7f568

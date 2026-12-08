@@ -4,14 +4,32 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
+// registerTestRuntimeSecrets makes the package-level runtime secret registry
+// hold exactly values for the duration of the test. The registry is process
+// wide, so every test that touches it comes through here: the helper refuses to
+// start from a non-empty registry — a leftover value means an earlier test
+// registered one without cleaning up, which would silently change what this
+// test's scans mask — and it restores the empty registry when the test ends.
+// The start-empty check is what makes the no-Parallel rule below self-enforcing:
+// a leaked registration fails the next registry-touching test instead of
+// quietly altering its results.
+func registerTestRuntimeSecrets(t *testing.T, values ...string) {
+	t.Helper()
+	require.Empty(t, runtimeSecretSnapshot(), "the runtime secret registry must be empty at the start of a test; an earlier test leaked a registration")
 	resetRuntimeSecrets()
 	t.Cleanup(resetRuntimeSecrets)
+	for _, value := range values {
+		require.True(t, RegisterRuntimeSecret(value))
+	}
+}
 
+func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 	const token = "opaque-token-value-with-no-known-prefix-$1"
-	assert.True(t, RegisterRuntimeSecret(token))
+	registerTestRuntimeSecrets(t, token)
+
 	assert.True(t, RegisterRuntimeSecret(token), "idempotent")
 	assert.False(t, RegisterRuntimeSecret("short"), "below the minimum length: refused")
 	assert.Len(t, runtimeSecretSnapshot(), 1)
@@ -36,10 +54,7 @@ func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 // A shorter value that is a substring of a longer one, registered first,
 // must not leave part of the longer value visible.
 func TestSecretRedactor_RuntimeSecretsLongestFirst(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
-	assert.True(t, RegisterRuntimeSecret("opaqueAA"))
-	assert.True(t, RegisterRuntimeSecret("opaqueAABBBBBBBB"))
+	registerTestRuntimeSecrets(t, "opaqueAA", "opaqueAABBBBBBBB")
 
 	res := NewSecretRedactor().Scan("token opaqueAABBBBBBBB and opaqueAA")
 	assert.Equal(t, "token *** and ***", res.Sanitized)

@@ -2,6 +2,7 @@ package security
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -21,11 +22,12 @@ var (
 	pemEnd   = "-----END RSA" + " PRIVATE KEY-----"
 )
 
-// Tests that call resetRuntimeSecrets and RegisterRuntimeSecret mutate the
-// package-level runtime secret registry and rely on t.Cleanup to restore it.
-// That is safe only because no test in this package calls t.Parallel; adding
-// parallelism later would leak registrations between tests, so any parallel
-// test must not touch this registry without its own seam.
+// Tests that need registered runtime secrets come through
+// registerTestRuntimeSecrets (redactor_runtime_test.go), which asserts the
+// registry starts empty and restores it when the test ends. That is safe only
+// because no test in this package calls t.Parallel; adding parallelism later
+// would leak registrations between tests, so any parallel test must not touch
+// this registry without its own seam.
 
 // TestSanitizeJSONDocument_DuplicateKeyEarlierOccurrenceRedacted pins that a
 // secret in an earlier, overwritten duplicate-key occurrence is still found.
@@ -210,10 +212,8 @@ func TestSanitizeJSONLines_EscapedMarkersSplitAcrossLeavesFailsClosed(t *testing
 // runtime secret that only exists across JSON framing is still reported and
 // removed, and that the bytes written back are valid JSON (#5705).
 func TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `","field2":"`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	doc := []byte(`{"field1":"foo","field2":"bar"}`)
@@ -231,10 +231,8 @@ func TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed(t *testing
 // the value exists only in the bytes a clean document writes back, and the
 // backstop has to scan those too (#10082).
 func TestSanitizeJSONDocument_FramingSecretAcrossWhitespaceFailsClosed(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `foo", "b":"bar`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	doc := []byte(`{"a":"foo", "b":"bar"}`)
@@ -251,10 +249,8 @@ func TestSanitizeJSONDocument_FramingSecretAcrossWhitespaceFailsClosed(t *testin
 // the clean key keeps its value, the sanitized one moves to "<key>_1", and
 // intentional duplicate keys survive the rewrite (#5705).
 func TestSanitizeJSONDocument_DuplicateKeySanitizedKeyCollision(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = "abcdefghijk"
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	doc := []byte(`{"` + secret + `":1,"***":2,"d":0,"d":1}`)
@@ -275,10 +271,8 @@ func TestSanitizeJSONDocument_DuplicateKeySanitizedKeyCollision(t *testing.T) {
 // TestSanitizeJSONLines_CrossRecordRuntimeSecretFailsClosed pins that a
 // runtime secret spanning two individually valid records is not discarded.
 func TestSanitizeJSONLines_CrossRecordRuntimeSecretFailsClosed(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `one"}` + "\n" + `{"key`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	content := []byte("{\"key_one\":\"one\"}\n{\"key_two\":\"two\"}\n")
@@ -336,12 +330,9 @@ func TestSanitizeJSONLines_BenignEscapedAssignmentKeepsRecord(t *testing.T) {
 // the records a cross-record match touches are replaced. A single first-to-last
 // changed region used to swallow every record between two disjoint matches.
 func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepCleanRecord(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const first = `one"}` + "\n" + `{"b`
 	const second = `three"}` + "\n" + `{"d`
-	require.True(t, RegisterRuntimeSecret(first))
-	require.True(t, RegisterRuntimeSecret(second))
+	registerTestRuntimeSecrets(t, first, second)
 
 	p := OutputPipeline()
 	content := []byte(
@@ -373,12 +364,9 @@ func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepCleanRecord(t *testing.
 // whole skipped prefix as affected, so the longer tail swallowed the clean middle
 // record (review finding on #10082).
 func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepTrailingCleanRecords(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const first = `one"}` + "\n" + `{"b`
 	const second = `three"}` + "\n" + `{"d`
-	require.True(t, RegisterRuntimeSecret(first))
-	require.True(t, RegisterRuntimeSecret(second))
+	registerTestRuntimeSecrets(t, first, second)
 
 	p := OutputPipeline()
 	content := []byte(
@@ -413,12 +401,9 @@ func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepTrailingCleanRecords(t 
 // between the matches as affected, so an untouched duplicate was replaced with a
 // marker although its bytes were still in the redacted stream.
 func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepCleanDuplicateRecords(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const first = `one"}` + "\n" + `{"b`
 	const second = `three"}` + "\n" + `{"d`
-	require.True(t, RegisterRuntimeSecret(first))
-	require.True(t, RegisterRuntimeSecret(second))
+	registerTestRuntimeSecrets(t, first, second)
 
 	p := OutputPipeline()
 	content := []byte(
@@ -450,10 +435,8 @@ func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepCleanDuplicateRecords(t
 // spanning secret from the stream and keeps the record count, even though the
 // copies cannot be told apart.
 func TestSanitizeJSONLines_RepeatedRecordCoveredByMatchFailsClosed(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `{"rep":"same"}` + "\n" + `{"s`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	content := []byte(
@@ -475,10 +458,8 @@ func TestSanitizeJSONLines_RepeatedRecordCoveredByMatchFailsClosed(t *testing.T)
 // the record a cross-record match covered was written back verbatim while the
 // clean later duplicate was replaced with a marker (review finding on #10082).
 func TestSanitizeJSONLines_TiedDuplicateKeepsLaterCleanCopy(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `aaa"}` + "\n" + `{"v":"bbb`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	content := []byte("{\"v\":\"aaa\"}\n{\"v\":\"bbb\"}\n{\"v\":\"aaa\"}\n")
@@ -525,12 +506,9 @@ func TestSanitizeJSONDocument_BackstopKeepsEarlierMask(t *testing.T) {
 // runtime secret exposed only by serializing the parsed document is still
 // handled when another runtime secret was already found in a leaf.
 func TestSanitizeJSONDocument_BackstopRedactsSecondRuntimeSecret(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const leafSecret = "leafonlysecretvalue"
 	const serializedSecret = `","field2":"`
-	require.True(t, RegisterRuntimeSecret(leafSecret))
-	require.True(t, RegisterRuntimeSecret(serializedSecret))
+	registerTestRuntimeSecrets(t, leafSecret, serializedSecret)
 
 	p := OutputPipeline()
 	doc := []byte(`{"field1":"leafonlysecretvalue","field2":"bar"}`)
@@ -707,10 +685,8 @@ func TestSanitizeJSONDocument_DuplicateKeyNestedContainers(t *testing.T) {
 // TestSanitizeJSONDocument_ScalarAndContainerCoverage exercises every scalar
 // branch and nested collection of the walker.
 func TestSanitizeJSONDocument_ScalarAndContainerCoverage(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const numericSecret = "123456789012"
-	require.True(t, RegisterRuntimeSecret(numericSecret))
+	registerTestRuntimeSecrets(t, numericSecret)
 
 	p := OutputPipeline()
 	doc := []byte(`{"list":["plain",42,` + numericSecret + `,true,null],` +
@@ -835,10 +811,8 @@ func TestAffectedRecords_BudgetExhaustionFailsClosed(t *testing.T) {
 // original bytes would write the spanning secret back out. Duplicates outside
 // the changed region are still preserved.
 func TestSanitizeJSONLines_RepeatedRecordsFailsClosed(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `aaa"}` + "\n" + `{"v":"bbb`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	content := []byte(
@@ -968,10 +942,8 @@ func TestSanitizeJSONLines_DuplicateKeyEscapedSecretRedacted(t *testing.T) {
 // spanning one record's own framing is redacted without adding or removing
 // lines.
 func TestSanitizeJSONLines_FramingSecretPreservesLineCount(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `","field2":"`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	content := []byte("{\"field1\":\"foo\",\"field2\":\"bar\"}\n{\"field3\":\"second record\"}\n")
@@ -1156,12 +1128,10 @@ func TestSanitizeJSONLines_PreservesBlankAndCleanRecords(t *testing.T) {
 // framing-spanning secret whose in-place redaction would leave invalid JSON is
 // replaced with a valid marker instead of corrupted syntax.
 func TestSanitizeJSONDocument_TextRedactionThatBreaksJSONFailsClosed(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	// Spans the closing quote, comma and next key, so masking it breaks the
 	// document.
 	const secret = `"v1","k2"`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	doc := []byte(`{"k1":"v1","k2":"v2"}`)
@@ -1295,6 +1265,10 @@ func TestSanitizeJSONDocument_DuplicateKeyWithSecretKey(t *testing.T) {
 // testdata/review-result.schema.pin; re-vendor the schema together with that pin.
 const reviewResultSchemaPath = "testdata/review-result.schema.json"
 
+// reviewResultSchemaPinPath records the upstream revision and digest the
+// vendored schema at reviewResultSchemaPath came from.
+const reviewResultSchemaPinPath = "testdata/review-result.schema.pin"
+
 // reviewResultSchema is the subset of the vendored schema the checks below use.
 type reviewResultSchema struct {
 	topLevel       map[string]bool
@@ -1304,6 +1278,33 @@ type reviewResultSchema struct {
 	categories     []string
 	repoPattern    string
 	headSHAPattern string
+	// actionRequirements maps each action to the members its allOf branch
+	// requires, loaded from the schema rather than restated here.
+	actionRequirements map[string][]string
+}
+
+// TestReviewResultSchemaPinMatchesVendoredSchema pins the vendored schema to the
+// digest recorded in its pin file. The pin records upstream provenance by hand;
+// without the digest nothing tied the vendored bytes to it, so a schema edited
+// without re-vendoring — or a pin refreshed without the schema — kept passing
+// with a fixture nobody meant to change. The digest makes the pair consistent:
+// touching either file is now a deliberate two-file change (review finding on
+// #10082).
+func TestReviewResultSchemaPinMatchesVendoredSchema(t *testing.T) {
+	raw, err := os.ReadFile(reviewResultSchemaPath)
+	require.NoError(t, err, "the vendored review-result schema must be readable")
+	pinRaw, err := os.ReadFile(reviewResultSchemaPinPath)
+	require.NoError(t, err, "the review-result schema pin must be readable")
+
+	var digest string
+	for _, line := range strings.Split(string(pinRaw), "\n") {
+		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "sha256="); ok {
+			digest = after
+		}
+	}
+	require.NotEmpty(t, digest, "the pin must record a sha256= digest of the vendored schema")
+	assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256(raw)), digest,
+		"the vendored schema does not match its pin; re-vendor deliberately and refresh both files")
 }
 
 // loadReviewResultSchema reads the pinned schema and extracts the constraints
@@ -1323,16 +1324,48 @@ func loadReviewResultSchema(t *testing.T) reviewResultSchema {
 				} `json:"properties"`
 			} `json:"finding"`
 		} `json:"$defs"`
+		AllOf []struct {
+			If struct {
+				Properties map[string]struct {
+					Const string `json:"const"`
+				} `json:"properties"`
+			} `json:"if"`
+			Then struct {
+				Required []string `json:"required"`
+			} `json:"then"`
+		} `json:"allOf"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &doc), "the pinned review-result schema must decode")
 
-	schema := reviewResultSchema{topLevel: map[string]bool{}, findingMembers: map[string]bool{}}
+	schema := reviewResultSchema{
+		topLevel:           map[string]bool{},
+		findingMembers:     map[string]bool{},
+		actionRequirements: map[string][]string{},
+	}
 	for key := range doc.Properties {
 		schema.topLevel[key] = true
 	}
 	for key := range doc.Defs.Finding.Properties {
 		schema.findingMembers[key] = true
 	}
+	// The per-action requirements come from the schema's own allOf branches —
+	// the same reasoning as the patterns below: a re-vendor that changes which
+	// members an action needs, or adds an action, is followed here instead of
+	// leaving a restated list validating the stale shape (review finding on
+	// #10082). A branch keyed on something other than a single action const is
+	// not an action requirement and is skipped.
+	for _, branch := range doc.AllOf {
+		if len(branch.If.Properties) != 1 {
+			continue
+		}
+		for _, action := range branch.If.Properties {
+			if action.Const == "" {
+				continue
+			}
+			schema.actionRequirements[action.Const] = append(schema.actionRequirements[action.Const], branch.Then.Required...)
+		}
+	}
+	require.NotEmpty(t, schema.actionRequirements, "the schema must state per-action requirements in its allOf branches; without them the action checks below would silently stop running")
 
 	var action struct {
 		Enum []string `json:"enum"`
@@ -1389,17 +1422,32 @@ func assertReviewResultSchemaValid(t *testing.T, doc []byte) {
 	require.NoError(t, json.Unmarshal(result["pr_number"], &prNumber), "pr_number is required")
 	assert.Positive(t, prNumber, "pr_number must be at least 1")
 
-	if action == "comment" || action == "approve" || action == "request-changes" || action == "reject" {
-		var headSHA, body string
-		require.NoError(t, json.Unmarshal(result["head_sha"], &headSHA), "%s requires head_sha", action)
-		require.NoError(t, json.Unmarshal(result["body"], &body), "%s requires body", action)
-		assert.Regexp(t, schema.headSHAPattern, headSHA, "head_sha must match the schema pattern")
-		assert.NotEmpty(t, body, "body must be at least one character")
+	// Every member the schema's allOf branch requires for this action must be
+	// present and a string; findings is validated as a structure below. The
+	// requirements are loaded from the schema, so a re-vendor that adds or drops
+	// one is followed rather than silently missed (review finding on #10082).
+	requirements := schema.actionRequirements[action]
+	for _, member := range requirements {
+		if member == "findings" {
+			continue
+		}
+		raw, ok := result[member]
+		require.True(t, ok, "%s requires %s", action, member)
+		var value string
+		require.NoError(t, json.Unmarshal(raw, &value), "%s requires %s to be a string", action, member)
+		switch member {
+		case "body":
+			assert.NotEmpty(t, value, "body must be at least one character")
+		case "head_sha":
+			assert.Regexp(t, schema.headSHAPattern, value, "head_sha must match the schema pattern")
+		case "reason":
+			assert.NotEmpty(t, value, "reason must be at least one character")
+		}
 	}
 
 	rawFindings, hasFindings := result["findings"]
 	if !hasFindings {
-		assert.NotContains(t, []string{"request-changes", "reject"}, action, "%s requires findings", action)
+		assert.NotContains(t, requirements, "findings", "%s requires findings", action)
 		return
 	}
 	var findings []map[string]json.RawMessage
@@ -1763,10 +1811,8 @@ func TestSanitizeJSONDocument_LongPathBetweenProseMarkersStaysIntact(t *testing.
 // bytes, so the masked value is not written back in clear text (review finding on
 // #10082).
 func TestSanitizeJSONDocument_ProseMarkerBlockDoesNotUndoRuntimeSecret(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
 	const secret = `header.","b":"It`
-	require.True(t, RegisterRuntimeSecret(secret))
+	registerTestRuntimeSecrets(t, secret)
 
 	p := OutputPipeline()
 	doc := []byte(`{"a":"` + pemBegin + ` header.","b":"It mentions the whole ` + pemEnd + ` too"}`)
