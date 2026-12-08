@@ -100,13 +100,15 @@ fails; that failure is logged as a warning so a posted verdict is
 not reported as a workflow Failure.
 
 Every run adds a new comment with a hidden HTML marker at the end of
-the thread: nothing is edited in place and there are no collapsed
-"Previous run" sections — the thread itself is the history. Once the
-new review comment is posted, the same user's earlier review comments
-are minimized as outdated, and stale formal reviews by the same user
-are minimized before submitting a new one. Stale-head and failure
-notices never minimize a review. Forges without comment minimization
-(GitLab) leave earlier comments visible.
+the thread. The command never edits an earlier run's comment; when the
+run that posted it completes, its status merges into that comment (one
+comment per run). There are no collapsed "Previous run" sections — the
+thread itself is the history. Once the new review comment is posted,
+the same user's earlier review comments are minimized as outdated, and
+stale formal reviews by the same user are minimized before submitting
+a new one. Stale-head and failure notices never minimize a review.
+Forges without comment minimization (GitLab) leave earlier comments
+visible.
 
 The --result flag accepts a file path containing a JSON review result
 (with action, body, and optionally head_sha fields), or reads from

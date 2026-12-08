@@ -99,12 +99,29 @@ type Notifier struct {
 	warnf                func(string, ...any)
 	runInfo              *RunInfo
 	cancellationGuidance string
+	// preferredResultMarker, when set, names the marker of the comment
+	// this run's status merges into. See SetPreferredResultMarker.
+	preferredResultMarker string
 }
 
 // SetCancellationGuidance sets optional caller-provided text appended to a
 // cancelled completion comment. Presentation policy belongs to the caller.
 func (n *Notifier) SetCancellationGuidance(guidance string) {
 	n.cancellationGuidance = guidance
+}
+
+// SetPreferredResultMarker names the marker of the comment this run's
+// status merges into when the run posts several result comments after the
+// start (#9335). The review run sets it to the review marker: its status
+// merges into the review comment itself, and the other comments the run
+// posts — the risk assessment, the open-threads summary — are left exactly
+// as posted. A run without a preferred marker keeps the first-result rule:
+// the bot's first non-status comment after the start is the result. When
+// no comment after the start carries the marker, nothing merges and the
+// start-comment rules apply, so a run whose preferred result failed to
+// post never rewrites one of its other comments instead.
+func (n *Notifier) SetPreferredResultMarker(marker string) {
+	n.preferredResultMarker = marker
 }
 
 // New creates a Notifier. The runID becomes either an invisible HTML marker
@@ -333,15 +350,27 @@ func (n *Notifier) PostCompletion(ctx context.Context, description, status strin
 // it is sanitized before rendering — see sanitizeDetail.
 //
 // Placement follows three rules:
-//  1. If the agent posted output after the start comment (a bot-authored
-//     comment that is not a status marker), the start comment is updated
-//     in place — the agent's output is the visible forward signal and a
-//     separate end comment would be redundant.
-//  2. If no agent output was posted and the start comment is still the
+//  1. If the agent posted a result after the start comment (a bot-authored
+//     comment that is not a status marker), that comment is rewritten to
+//     carry the terminal status and the folded run details, and the start
+//     comment is deleted — one comment per run (#9335). Another status
+//     comment of the same bot after the start bounds the scan: the run
+//     then falls to rule 2, leaving the other run's comments alone.
+//     Which comment counts as the result depends on the run: a run with a
+//     preferred result marker (see SetPreferredResultMarker — the review
+//     run) merges into the comment carrying that marker and leaves its
+//     other result comments as posted; every other run merges into its
+//     first non-status comment.
+//  2. If no agent result was posted and the start comment is still the
 //     last entry on the timeline, the start comment is updated in place.
 //  3. Otherwise (other activity pushed past the start, but no agent
-//     output), a new completion comment is posted so the user sees the
+//     result), a new completion comment is posted so the user sees the
 //     result while reading forward.
+//
+// The merge in rule 1 requires a start comment: a run whose start comment
+// is suppressed (comment.completion: on_failure, or comment.start:
+// disabled) posts its completion as a separate comment even when the
+// agent posted a result.
 func (n *Notifier) PostCompletionWithDetail(ctx context.Context, description, status, detail string) error {
 	completionTime := n.now().UTC()
 
@@ -377,19 +406,58 @@ func (n *Notifier) PostCompletionWithDetail(ctx context.Context, description, st
 	body := n.buildCompletionBody(description, status, detail, completionTime)
 
 	if n.startCommentID != "" {
-		agentPosted, startIsLast, err := n.analyzeTimeline(ctx)
+		result, startIsLast, err := n.analyzeTimeline(ctx)
 		if err != nil {
 			n.warnf("failed to analyze timeline, updating start comment in place: %v", err)
 			if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
 				return fmt.Errorf("updating start comment with completion: %w", err)
 			}
-		} else if agentPosted || startIsLast {
+		} else if result != nil {
+			// The result absorbs the status (#9335): the agent's result
+			// comment becomes the run's one comment, rewritten to carry the
+			// terminal status and the folded run details, and the start
+			// comment is removed so the thread keeps one comment per run.
+			merged := n.buildMergedResultBody(string(result.Body), description, status, detail, completionTime)
+			mergeErr := updateStatusComment(ctx, n.client, n.project, n.number, result.ID, tracker.Body(merged), n.marker, true)
+			if mergeErr != nil {
+				n.warnf("failed to rewrite the result comment, updating start comment in place: %v", mergeErr)
+			} else if err := n.client.DeleteComment(ctx, n.project, n.number, n.startCommentID); err != nil {
+				// The merge succeeded, but the start comment could not be
+				// removed.
+				n.warnf("failed to delete start comment after merging the result into it: %v", err)
+				mergeErr = err
+			}
+			if mergeErr != nil {
+				// The run did not end as one merged comment. Finalize the
+				// start comment so no non-terminal marker of this run
+				// remains for reconcile-status to report as interrupted.
+				if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
+					return fmt.Errorf("updating start comment with completion: %w", err)
+				}
+			}
+		} else if startIsLast {
 			if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
 				return fmt.Errorf("updating start comment with completion: %w", err)
 			}
 		} else {
 			if _, err := createStatusComment(ctx, n.client, n.project, n.number, tracker.Body(body), n.marker, true); err != nil {
 				return fmt.Errorf("posting completion comment: %w", err)
+			}
+			if n.preferredResultMarker != "" {
+				// No comment carried the preferred marker (a review whose
+				// review comment failed to post), so this run reached the
+				// separate-completion rule where it previously merged into
+				// its first result. Remove the start comment so no
+				// non-terminal marker of this run survives for
+				// reconcile-status to report as interrupted (#9335); if it
+				// cannot be removed, finalize it in place for the same
+				// reason.
+				if err := n.client.DeleteComment(ctx, n.project, n.number, n.startCommentID); err != nil {
+					n.warnf("failed to delete start comment after posting a separate completion: %v", err)
+					if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
+						return fmt.Errorf("updating start comment with completion: %w", err)
+					}
+				}
 			}
 		}
 	} else {
@@ -450,12 +518,25 @@ func (n *Notifier) postCompletionReaction(ctx context.Context, status string, cl
 }
 
 // analyzeTimeline lists comments and determines two things:
-//   - agentPosted: whether the bot posted non-status output after the start comment
-//   - startIsLast: whether the start comment is the last on the timeline
-func (n *Notifier) analyzeTimeline(ctx context.Context) (agentPosted, startIsLast bool, err error) {
+//   - result: the comment the run's status merges into — the bot's first
+//     non-status comment after the start comment, or, for a run with a
+//     preferred result marker (see SetPreferredResultMarker), the comment
+//     carrying that marker — or nil when there is none
+//   - startIsLast: whether the start comment is the last on the timeline;
+//     the status-comment bound below also reports it true out of position,
+//     as the instruction to finalize the start comment in place — callers
+//     must read it as "finalize in place", not as the start comment's
+//     actual position
+//
+// Another status comment of the same bot after the start bounds the scan:
+// the comments beyond it belong to that run, not this one, so result is
+// nil and startIsLast is reported true, routing the caller to finalize
+// the start comment in place (no non-terminal marker of this run survives
+// for reconcile-status, and the other run's comments are left alone).
+func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment, startIsLast bool, err error) {
 	comments, err := n.client.ListComments(ctx, n.project, n.number)
 	if err != nil {
-		return false, false, err
+		return nil, false, err
 	}
 
 	startIdx := -1
@@ -467,34 +548,52 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (agentPosted, startIsLas
 	}
 	if startIdx < 0 {
 		n.warnf("start comment %s not found on timeline; it may have been deleted externally", n.startCommentID)
-		return false, false, nil
+		return nil, false, nil
 	}
 
 	startIsLast = startIdx == len(comments)-1
 
 	botUser := comments[startIdx].Author
 	if botUser == "" {
-		return false, startIsLast, nil
+		return nil, startIsLast, nil
 	}
 
-	for _, c := range comments[startIdx+1:] {
+	statusClient, hasStatusProps := n.client.(tracker.StatusCommentClient)
+	for i, c := range comments[startIdx+1:] {
 		if c.Author != botUser {
 			continue
 		}
 		isStatus := strings.Contains(string(c.Body), statusMarkerOpener)
-		if statusClient, ok := n.client.(tracker.StatusCommentClient); ok {
+		if hasStatusProps {
 			isStatus, err = statusClient.IsStatusComment(ctx, n.project, n.number, c.ID)
 			if err != nil {
-				return false, false, fmt.Errorf("checking whether comment %s is a status comment: %w", c.ID, err)
+				return nil, false, fmt.Errorf("checking whether comment %s is a status comment: %w", c.ID, err)
 			}
 		}
 		if !isStatus {
-			agentPosted = true
+			if n.preferredResultMarker != "" && !strings.Contains(string(c.Body), n.preferredResultMarker) {
+				// A run with a preferred result marker posts several
+				// comments (the review run: risk assessment, review,
+				// open threads); only the comment carrying the marker is
+				// its result, so the others are skipped and left as
+				// posted (#9335).
+				continue
+			}
+			result = &comments[startIdx+1+i]
 			break
 		}
+		// Another status comment of the same bot bounds this run's result:
+		// anything after it was posted under that run — or under a run that
+		// terminated inside this window — so it is not this run's result.
+		// Stop scanning and report the start comment as the placement
+		// anchor: the caller finalizes the start comment in place, so no
+		// non-terminal marker of this run survives for reconcile-status to
+		// resurrect as a false interrupted status, and the other run's
+		// comments are left alone (#9335).
+		return nil, true, nil
 	}
 
-	return agentPosted, startIsLast, nil
+	return result, startIsLast, nil
 }
 
 func (n *Notifier) buildStartBody(description string) string {
@@ -512,18 +611,12 @@ func (n *Notifier) buildStartBody(description string) string {
 }
 
 func (n *Notifier) buildCompletionBody(description, status, detail string, completionTime time.Time) string {
-	statusLabel := statusEmoji(status) + " " + capitalize(status)
-	if d := sanitizeDetail(detail); d != "" {
-		statusLabel += " (" + d + ")"
-	}
-
 	var b strings.Builder
 	b.WriteString(n.marker)
 	b.WriteString("\n")
 	b.WriteString(terminalTag)
 	b.WriteString("\n")
-	fmt.Fprintf(&b, "🤖 Finished %s · %s · Started %s · Completed %s",
-		description, statusLabel, formatTime(n.startTime), formatTime(completionTime))
+	b.WriteString(n.buildStatusHeader(description, status, detail, completionTime))
 
 	line2 := n.buildSecondLine()
 	if line2 != "" {
@@ -540,6 +633,65 @@ func (n *Notifier) buildCompletionBody(description, status, detail string, compl
 		b.WriteString(n.cancellationGuidance)
 	}
 	return b.String()
+}
+
+// buildStatusHeader renders the one-line terminal status header shared by
+// the completion comment and the merged result comment.
+func (n *Notifier) buildStatusHeader(description, status, detail string, completionTime time.Time) string {
+	statusLabel := statusEmoji(status) + " " + capitalize(status)
+	if d := sanitizeDetail(detail); d != "" {
+		statusLabel += " (" + d + ")"
+	}
+	return fmt.Sprintf("🤖 Finished %s · %s · Started %s · Completed %s",
+		description, statusLabel, formatTime(n.startTime), formatTime(completionTime))
+}
+
+// buildMergedResultBody renders the run's one comment when the agent's
+// result absorbs the status (#9335): the terminal status header, the
+// agent's result body as posted, and the run details folded into a
+// <details> section so the outcome and the result stay visible. The result
+// body is kept verbatim — including its own hidden markers, which other
+// agents and later runs look for.
+func (n *Notifier) buildMergedResultBody(resultBody, description, status, detail string, completionTime time.Time) string {
+	var b strings.Builder
+	b.WriteString(n.marker)
+	b.WriteString("\n")
+	b.WriteString(terminalTag)
+	b.WriteString("\n")
+	b.WriteString(n.buildStatusHeader(description, status, detail, completionTime))
+
+	if resultBody = strings.TrimSpace(resultBody); resultBody != "" {
+		b.WriteString("\n\n")
+		b.WriteString(resultBody)
+	}
+
+	if section := n.buildRunDetailsSection(); section != "" {
+		b.WriteString("\n\n")
+		b.WriteString(section)
+	}
+	if status == "cancelled" && n.cancellationGuidance != "" {
+		b.WriteString("\n\n")
+		b.WriteString(n.cancellationGuidance)
+	}
+	return b.String()
+}
+
+// buildRunDetailsSection folds the run details the status comment reported
+// — commit, workflow run link, runtime, model, effort, cost — into a
+// collapsed <details> section. Returns an empty string when there is
+// nothing to report, so no empty section is left behind.
+func (n *Notifier) buildRunDetailsSection() string {
+	var lines []string
+	if line2 := n.buildSecondLine(); line2 != "" {
+		lines = append(lines, line2)
+	}
+	if footer := BuildRunInfoFooter(n.runInfo); footer != "" {
+		lines = append(lines, footer)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "<details>\n<summary>Run details</summary>\n\n" + strings.Join(lines, "\n") + "\n\n</details>"
 }
 
 // BuildRunInfoFooter renders the optional runtime/model/effort/cost line

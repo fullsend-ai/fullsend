@@ -58,6 +58,27 @@ func TestMinimize_NothingStaleMinimizesNothing(t *testing.T) {
 	assert.Empty(t, client.MinimizedComments)
 }
 
+// A merged result comment (#9335) carries the run's status marker and
+// terminal tag before the agent's own marker, so the plain prefix check
+// would never fold it; MarkerStartsLine matches the marker behind the
+// run's status preamble instead. A marker quoted mid-body — with or
+// without the preamble in front — still must not fold.
+func TestMinimize_FoldsMergedResultComments(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {
+			{ID: 100, NodeID: "IC_100", Body: "<!-- fullsend:agent-status:run-1 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Triage · ✅ Success\n\n" + testMarker + "\nMerged result body.", Author: "bot"},
+			{ID: 101, NodeID: "IC_101", Body: "<!-- fullsend:agent-status:run-2 -->\n🤖 Finished Triage · ✅ Success", Author: "bot"},
+			{ID: 102, NodeID: "IC_102", Body: "<!-- fullsend:agent-status:run-3 -->\n🤖 Finished\n\nQuoting " + testMarker + " mid-body.", Author: "bot"},
+		},
+	}
+	newest := forge.IssueComment{ID: 103, NodeID: "IC_103", Author: "bot"}
+
+	var out bytes.Buffer
+	Minimize(context.Background(), client, "o", "r", 1, testMarker, &newest, ui.New(&out))
+	assert.Equal(t, []string{"IC_100"}, minimizedNodeIDs(client))
+}
+
 func TestMinimize_SkipsCommentsPostedAfterNewest(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.IssueComments = map[string][]forge.IssueComment{

@@ -13,14 +13,27 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
+// MarkerStartsLine reports whether body carries marker at the start of a
+// line: as the body's first line, or on the line a merged result comment
+// (#9335) carries it on, behind the run's status preamble (status marker,
+// terminal tag, status header). A marker quoted mid-line does not match:
+// agent-written marker copies are escaped at every posting door, so a
+// live marker that begins a line of a bot-authored comment is the
+// runner's own.
+func MarkerStartsLine(body, marker string) bool {
+	return strings.HasPrefix(body, marker) || strings.Contains(body, "\n"+marker)
+}
+
 // Minimize folds, as OUTDATED, the comments on the thread that the newly
 // created comment newest supersedes: comments posted before it whose body
-// starts with marker and whose author is exactly newest's author — the
-// identity that just posted. newest itself stays visible, and so does any
-// comment from another author or one posted after newest. When newest's
-// author is unknown nothing is minimized: matching on the marker alone
-// would fold a comment anyone could write. Nothing is minimized either
-// when newest's ID is unknown (0).
+// carries marker at the start of a line — first line, or the line a
+// merged result comment (#9335) carries it on behind the run's status
+// preamble — and whose author is exactly newest's author — the identity
+// that just posted. newest itself stays visible, and so does any comment
+// from another author or one posted after newest. When newest's author is
+// unknown nothing is minimized: matching on the marker alone would fold a
+// comment anyone could write. Nothing is minimized either when newest's
+// ID is unknown (0).
 //
 // It is best effort and returns nothing: the new comment is already
 // posted, so a listing or minimize failure is logged and the earlier
@@ -49,7 +62,7 @@ func Minimize(ctx context.Context, client forge.Client, owner, repo string, numb
 		if c.ID >= newest.ID {
 			continue
 		}
-		if c.Author == newest.Author && c.NodeID != "" && strings.HasPrefix(c.Body, marker) {
+		if c.Author == newest.Author && c.NodeID != "" && MarkerStartsLine(c.Body, marker) {
 			stale = append(stale, c)
 		}
 	}
