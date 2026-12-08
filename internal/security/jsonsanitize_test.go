@@ -1673,6 +1673,40 @@ func TestSanitizeJSONDocument_EscapedSplitPEMUnderSensitiveKeyFailsClosed(t *tes
 	}
 }
 
+// TestSanitizeJSONDocument_ObfuscatedSplitPEMUnderSensitiveKeyFailsClosed pins
+// that the pre-walk split check normalizes the decoded leaves the same way the
+// leaf walk does. The walk strips invisible characters and folds compatibility
+// forms before matching, so a BEGIN marker spelled with a zero-width space or a
+// fullwidth dash is a literal marker to it: the walk masked the sensitive-named
+// value carrying the marker, destroying it, and the body survived the
+// rebuilt-document backstop because no BEGIN marker remained to match (review
+// finding on #10082). The pre-walk check normalizes each leaf, so it sees the
+// marker the walk would and fails the document closed.
+func TestSanitizeJSONDocument_ObfuscatedSplitPEMUnderSensitiveKeyFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const body = "MIIEowIBAAKCAQEA"
+	// The obfuscated markers are assembled at run time so the source carries no
+	// literal PEM header, and the zero-width space / fullwidth dash are written as
+	// escapes so the break is visible.
+	zeroWidthBegin := "-----\u200bBEGIN RSA" + " PRIVATE KEY-----"
+	fullwidthBegin := "－－－－－BEGIN RSA" + " PRIVATE KEY-----"
+	for name, doc := range map[string]string{
+		"zero-width begin under sensitive key": `{"password":"` + zeroWidthBegin + `","b":"` + body + `","c":"` + pemEnd + `"}`,
+		"fullwidth begin under sensitive key":  `{"password":"` + fullwidthBegin + `","b":"` + body + `","c":"` + pemEnd + `"}`,
+		"zero-width end under sensitive key":   `{"a":"` + pemBegin + `","b":"` + body + `","password":"` + "-----\u200bEND RSA" + " PRIVATE KEY-----" + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			_, removed := OutputRemoval(out)
+			require.True(t, removed, "the document must fail closed: %s", out)
+			assert.NotContains(t, string(out), body, "key material must not survive")
+		})
+	}
+}
+
 // TestSanitizeJSONDocument_CompleteEscapedPEMInOneLeafStaysLeafMasked pins that
 // the decoded check does not fail a document closed when the whole block,
 // escaped marker included, lives inside a single string: the walk masks it in

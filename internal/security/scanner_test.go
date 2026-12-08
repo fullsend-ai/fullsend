@@ -114,7 +114,7 @@ func TestContextInjectionScanner(t *testing.T) {
 	})
 }
 
-// TestSecretRedactorJSONFieldSingleQuotedScalesLinearly pins that scanning many
+// TestSecretRedactor_JSONFieldSingleQuotedScalesLinearly pins that scanning many
 // single-quoted json_field values costs time linear in the input size. The
 // escape-reading resolver used to run an unanchored regexp over the whole
 // remainder of the input for every json_field match, whatever quote style the
@@ -122,7 +122,7 @@ func TestContextInjectionScanner(t *testing.T) {
 // file, Python dict repr or log could stall the post-run scan until the job timed
 // out (review finding on #10082). The escape-reading pattern is anchored with \A
 // now, so the resolver only looks at the match start.
-func TestSecretRedactorJSONFieldSingleQuotedScalesLinearly(t *testing.T) {
+func TestSecretRedactor_JSONFieldSingleQuotedScalesLinearly(t *testing.T) {
 	r := NewSecretRedactor()
 	scan := func(lines int) time.Duration {
 		var b strings.Builder

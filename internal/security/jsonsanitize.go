@@ -193,9 +193,10 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// sensitive-named key is masked by the leaf walk, and the rebuilt-document
 	// backstop that runs after the walk then sees only the body and the other
 	// marker, so the key material would be returned in clear text (review
-	// finding on #10082). The decoded leaves are the form that still carries both
-	// markers once a sensitive value would be masked, so the check runs on them
-	// and fails the document closed.
+	// finding on #10082). The decoded, normalized leaves are the form that still
+	// carries both markers once a sensitive value would be masked and once an
+	// escape or invisible character is undone, so the check runs on them and
+	// fails the document closed.
 	if hasSplitPEMBlock(body) {
 		return restoreBOM(doc, []byte(failClosedInvalidJSON)), []Finding{{
 			Scanner:  "secret_redactor",
@@ -262,9 +263,21 @@ var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
 // PRIVATE KEY----- is a literal marker once unescaped but never appears as one
 // in the encoded bytes. Scanning the raw document, as the first version of
 // hasSplitPEMBlock did, therefore missed a split block whose marker was written
-// with a JSON escape (#10082). Leaves are separated by a newline (which a PEM
-// block tolerates between its markers) rather than glued together, so unrelated
-// leaves cannot form a spurious cross-leaf match.
+// with a JSON escape (#10082).
+//
+// Normalizing matters too, and for the same reason: the leaf walk runs every
+// value through Pipeline.Scan, which strips invisible characters and folds
+// compatibility forms before matching. A BEGIN marker spelled with a zero-width
+// space or a fullwidth dash is a literal marker by the time the walk sees it, so
+// a check on the merely-decoded text missed the block: the walk then masked the
+// sensitive value that carried the marker, destroying it, and the body survived
+// the rebuilt-document backstop (review finding on #10082). Each leaf is
+// normalized here with the same normalizer, and its bounds track the normalized
+// text, so the pre-walk check and the walk agree on what a marker is.
+//
+// Leaves are separated by a newline (which a PEM block tolerates between its
+// markers) rather than glued together, so unrelated leaves cannot form a
+// spurious cross-leaf match.
 func decodedLeafView(doc []byte) (string, [][2]int) {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.UseNumber()
@@ -282,6 +295,9 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 			// Delimiters, numbers, booleans and null carry no PEM material.
 			continue
 		}
+		// Normalize exactly as the leaf walk will, so an obfuscated marker is
+		// matched as the marker it decodes to.
+		s = decodedViewNormalizer.Scan(s).Sanitized
 		start := view.Len()
 		view.WriteString(s)
 		bounds = append(bounds, [2]int{start, view.Len()})
@@ -294,11 +310,12 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 // crosses a leaf boundary. A JSON string literal cannot contain a raw quote, so a
 // match that spans one necessarily runs from a marker in one leaf to a marker in
 // another, and the walk cannot mask it leaf by leaf. The check runs on the decoded
-// view: the leaf walk masks a marker stored under a sensitive-named key, so after
-// the walk the rebuilt-document backstop sees only the body and the surviving
-// marker and would return the key material in clear text (review finding on
-// #10082). A block that lives inside a single leaf is left to the walk, which
-// masks it in place.
+// and normalized view: the leaf walk masks a marker stored under a sensitive-named
+// key, so after the walk the rebuilt-document backstop sees only the body and the
+// surviving marker and would return the key material in clear text; and a marker
+// written with a JSON escape or an invisible character only reads as a marker
+// after decoding and normalization (review findings on #10082). A block that
+// lives inside a single leaf is left to the walk, which masks it in place.
 func hasSplitPEMBlock(doc []byte) bool {
 	view, bounds := decodedLeafView(doc)
 	if view == "" {
@@ -444,12 +461,19 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// a record boundary, so only those are scanned here.
 	//
 	// The scan runs on the rebuilt stream as encoded, which is deliberate: a
-	// value pattern over decoded records already ran in the per-record pass. One
-	// gap follows from that: a private-key marker written as a JSON escape
-	// (\u002d----BEGIN) in one record and its END marker in another is not a
-	// literal -----BEGIN here, so the block is not joined. Closing it needs a
-	// decoded view of the whole stream, built before any record is rewritten;
-	// #10084 adds that together with the cross-member case.
+	// value pattern over decoded records already ran in the per-record pass. Two
+	// gaps follow from that, and both belong to #10084's decoded, pre-rewrite
+	// view of the whole stream, which also builds the cross-member case:
+	//
+	//   - a private-key marker written as a JSON escape (\u002d----BEGIN) in one
+	//     record and its END marker in another is not a literal -----BEGIN here,
+	//     so the block is not joined;
+	//   - a marker under a sensitive-named key is masked by its own record's
+	//     pass before this scan runs, so the stream never sees a BEGIN marker to
+	//     join to a later record's body.
+	//
+	// Closing either needs a decoded, normalized view of the original stream,
+	// built before any record is rewritten.
 	stream := p.scanWholeValueSecrets(string(rebuilt))
 	if len(stream.Findings) == 0 {
 		return rebuilt, findings, nil
