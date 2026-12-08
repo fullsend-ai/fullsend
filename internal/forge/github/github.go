@@ -3787,6 +3787,47 @@ func (c *LiveClient) EnsureLabel(ctx context.Context, owner, repo, name string) 
 	return nil
 }
 
+// LabelExists reports whether the repository has a label named name.
+// GitHub looks label names up without regard to case.
+func (c *LiveClient) LabelExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	path := fmt.Sprintf("/repos/%s/%s/labels/%s", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(name))
+	resp, err := c.get(ctx, path)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("get label %q: %w", name, wrapForbidden(err))
+	}
+	resp.Body.Close()
+	return true, nil
+}
+
+// CreateLabel creates a repository label with def's metadata. GitHub
+// answers 422 with an already_exists validation error when the label
+// exists; that is reported as forge.ErrAlreadyExists and changes nothing.
+func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def forge.LabelDefinition) error {
+	color := def.Color
+	if color == "" {
+		color = newLabelColor
+	}
+	body := map[string]string{"name": def.Name, "color": color}
+	if def.Description != "" {
+		body["description"] = def.Description
+	}
+	path := fmt.Sprintf("/repos/%s/%s/labels", url.PathEscape(owner), url.PathEscape(repo))
+	resp, err := c.post(ctx, path, body)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && isAlreadyExistsValidationError(apiErr) {
+			return fmt.Errorf("create label %q: %w: %w", def.Name, forge.ErrAlreadyExists, err)
+		}
+		return fmt.Errorf("create label %q: %w", def.Name, wrapForbidden(err))
+	}
+	resp.Body.Close()
+	return nil
+}
+
 // isAlreadyExistsValidationError reports whether err is a 422 whose
 // validation errors include an already_exists entry.
 func isAlreadyExistsValidationError(err *APIError) bool {
