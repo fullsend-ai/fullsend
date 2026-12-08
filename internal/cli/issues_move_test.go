@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -598,6 +599,61 @@ func TestRunIssuesMove_JiraForbiddenIsDenied(t *testing.T) {
 	err := runIssuesMove(context.Background(), cfg)
 	assertIssueTargetDenied(t, err)
 	assert.ErrorIs(t, err, forge.ErrForbidden)
+}
+
+// jiraMoveReadClient refuses the source GetIssue that
+// checkJiraIssueCurrentProject runs before any write. FakeJiraClient.GetIssue
+// can only fail as not-found, so this wrapper is the seam that reaches the
+// 403-to-jiraReadRefused branch (exit 12) and the 404-stays-ordinary converse.
+type jiraMoveReadClient struct {
+	*tracker.JiraClient
+	err error
+}
+
+func (c jiraMoveReadClient) GetIssue(context.Context, string, int) (*tracker.Issue, error) {
+	return nil, c.err
+}
+
+func TestRunIssuesMove_JiraReadForbiddenIsDenied(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName: trackerJira,
+		source:      "PROJ-42",
+		target:      "OPS",
+		testClient: jiraMoveReadClient{
+			JiraClient: tc.(*tracker.JiraClient),
+			err:        fmt.Errorf("read: jira api: 403: %w", forge.ErrForbidden),
+		},
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertJiraReadDenied(t, err, "Jira refused to read issue PROJ-42")
+	assert.Empty(t, fake.CreatedIssues)
+	assert.Equal(t, "new", fake.Issues["PROJ-42"].Fields.Status.StatusCategory.Key)
+	comments, cerr := fake.ListComments(context.Background(), "PROJ-42")
+	require.NoError(t, cerr)
+	assert.Empty(t, comments)
+}
+
+func TestRunIssuesMove_JiraReadNotFoundIsOrdinary(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName: trackerJira,
+		source:      "PROJ-42",
+		target:      "OPS",
+		testClient: jiraMoveReadClient{
+			JiraClient: tc.(*tracker.JiraClient),
+			err:        fmt.Errorf("read: jira api: 404: %w", forge.ErrNotFound),
+		},
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertOrdinaryFailure(t, err)
+	assert.ErrorIs(t, err, forge.ErrNotFound)
+	assert.Empty(t, fake.CreatedIssues)
+	assert.Equal(t, "new", fake.Issues["PROJ-42"].Fields.Status.StatusCategory.Key)
 }
 
 func TestRunIssuesMove_JiraInvalidSourceProject(t *testing.T) {

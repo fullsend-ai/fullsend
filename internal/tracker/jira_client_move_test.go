@@ -580,8 +580,23 @@ func TestJiraClient_MoveIssue_NoFieldClientRecordsComment(t *testing.T) {
 	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
 	// Create still works; property write is unsupported; comment fallback
 	// records dest, then the call still reports the property failure.
-	if err == nil || !strings.Contains(err.Error(), "OPS-1") {
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "source issue property") {
 		t.Fatalf("error = %v, want dest named after property failure", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	srcComments := commentBodies(t, f, "PROJ-42")
+	if len(srcComments) != 1 || !strings.Contains(srcComments[0], "Moved to OPS-1") {
+		t.Fatalf("source comments = %v, want fallback recording dest", srcComments)
+	}
+	comments, listErr := f.ListComments(context.Background(), "PROJ-42")
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
+	marker, ok := moveMarkerFromComment(comments[0])
+	if !ok || marker.Dest != "OPS-1" {
+		t.Fatalf("source comment property = %+v, ok=%t", marker, ok)
 	}
 }
 
