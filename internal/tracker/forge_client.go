@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -229,6 +230,40 @@ func (c *ForgeClient) RemoveIssueLabel(ctx context.Context, project string, numb
 	}
 	err = c.forge.RemoveIssueLabel(ctx, owner, repo, number, applied)
 	if forge.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// LabelExists implements LabelCatalog by asking the forge whether the
+// repository or project has the label definition.
+func (c *ForgeClient) LabelExists(ctx context.Context, project, label string) (bool, error) {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return false, err
+	}
+	return c.forge.LabelExists(ctx, owner, repo, label)
+}
+
+// EnsureLabel implements LabelCatalog. It creates the label definition
+// with spec's metadata only when the forge does not have it; an existing
+// label, including one created concurrently between the check and the
+// create, is left unchanged.
+func (c *ForgeClient) EnsureLabel(ctx context.Context, project, label string, spec LabelSpec) error {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return err
+	}
+	exists, err := c.forge.LabelExists(ctx, owner, repo, label)
+	if err != nil || exists {
+		return err
+	}
+	err = c.forge.CreateLabel(ctx, owner, repo, forge.LabelDefinition{
+		Name:        label,
+		Color:       spec.Color,
+		Description: spec.Description,
+	})
+	if errors.Is(err, forge.ErrAlreadyExists) {
 		return nil
 	}
 	return err

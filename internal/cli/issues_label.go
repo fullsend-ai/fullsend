@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -58,6 +59,13 @@ type issuesLabelConfig struct {
 	fullsendDir string
 	connection  string
 
+	// add-label only. onlyIfExists adds the label only when the tracker
+	// already knows it; color and description are the metadata a missing
+	// label definition is created with.
+	onlyIfExists bool
+	color        string
+	description  string
+
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client or writing os.Stdout. Not set by CLI flag parsing.
 	testClient       tracker.Client
@@ -77,9 +85,22 @@ func newIssuesLabelCmd(op labelOp) *cobra.Command {
 
 	short := "Add a label to an issue"
 	effect := `Adds --label to the issue, keeping its other labels. Adding a label the
-issue already has succeeds without sending an update. GitHub and GitLab
-create a missing label definition when the label is applied; Jira labels
-need no definition.`
+issue already has succeeds without sending an update.
+
+By default a missing label is created: GitHub and GitLab create the label
+definition, with --color and --description when given and the tracker's
+defaults otherwise; Jira labels need no definition and have no color or
+description, so --color and --description are accepted and ignored. They
+only apply when the label is created: an existing label's metadata is
+never changed. --color is six hexadecimal digits, with or without a
+leading "#".
+
+With --only-if-exists the label is added only when the tracker already
+knows it: a GitHub repository label (matched without regard to case), a
+GitLab project or inherited group label, or a label in the Jira site's
+label catalog (labels already used on the site). When it does not, the
+issue is left unchanged and the command exits with status 13.
+--only-if-exists cannot be combined with --color or --description.`
 	if op.verb == labelRemove.verb {
 		short = "Remove a label from an issue"
 		effect = `Removes --label from the issue, keeping its other labels. Removing a
@@ -124,6 +145,13 @@ Other failures exit with status 1.`,
 	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
 	_ = cmd.MarkFlagRequired("number")
 	_ = cmd.MarkFlagRequired("label")
+	if op.verb == labelAdd.verb {
+		cmd.Flags().BoolVar(&cfg.onlyIfExists, "only-if-exists", false, "add the label only if the tracker already knows it; otherwise change nothing and exit with status 13")
+		cmd.Flags().StringVar(&cfg.color, "color", "", `color for a label definition this command creates, as six hexadecimal digits with or without a leading "#" (GitHub and GitLab only)`)
+		cmd.Flags().StringVar(&cfg.description, "description", "", "description for a label definition this command creates (GitHub and GitLab only)")
+		cmd.MarkFlagsMutuallyExclusive("only-if-exists", "color")
+		cmd.MarkFlagsMutuallyExclusive("only-if-exists", "description")
+	}
 
 	return cmd
 }
@@ -140,6 +168,10 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 	label := cfg.label
 	if strings.TrimSpace(label) == "" {
 		return fmt.Errorf("--label must not be empty")
+	}
+	spec, err := labelSpecFromFlags(cfg)
+	if err != nil {
+		return err
 	}
 
 	trackerName, err := resolveTracker(cfg.trackerName, cfg.fullsendDir, cfg.testConfigReader)
@@ -231,6 +263,30 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 			ref = issueRef(trackerName, project, number)
 		}
 	}
+	if cfg.onlyIfExists || spec != (tracker.LabelSpec{}) {
+		catalog, ok := tc.(tracker.LabelCatalog)
+		if !ok {
+			return fmt.Errorf("tracker %s client does not support label definitions: %w", trackerName, tracker.ErrNotSupported)
+		}
+		if cfg.onlyIfExists {
+			exists, err := catalog.LabelExists(ctx, project, label)
+			if err != nil {
+				if forge.IsForbidden(err) {
+					return issueLabelRefused(trackerName, op, label, ref, err)
+				}
+				return fmt.Errorf("look up label %q for %s: %w", label, ref, err)
+			}
+			if !exists {
+				printer.StepInfo(fmt.Sprintf("Label %q does not exist; %s left unchanged", label, ref))
+				return &labelSkippedError{label: label, ref: ref}
+			}
+		} else if err := catalog.EnsureLabel(ctx, project, label, spec); err != nil {
+			if forge.IsForbidden(err) {
+				return issueLabelRefused(trackerName, op, label, ref, err)
+			}
+			return fmt.Errorf("create label %q for %s: %w", label, ref, err)
+		}
+	}
 	if err := op.apply(ctx, labeler, project, number, label); err != nil {
 		if forge.IsForbidden(err) {
 			return issueLabelRefused(trackerName, op, label, ref, err)
@@ -239,6 +295,47 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 	}
 	printer.StepDone(fmt.Sprintf(op.done, label, ref))
 	return nil
+}
+
+// LabelSkippedExitCode is the process exit code used when "fullsend issues
+// add-label --only-if-exists" leaves the issue unchanged because the
+// tracker does not know the label. It differs from 0 (label on the issue),
+// 1 (any other error), StaleHeadExitCode, TransitionAmbiguousExitCode, and
+// IssueTargetDeniedExitCode so a script can tell a skipped add apart from
+// success, denial, and failure without parsing the message.
+const LabelSkippedExitCode = 13
+
+// labelSkippedError reports an add skipped by --only-if-exists. It carries
+// LabelSkippedExitCode through the ExitCode() hook in main.go.
+type labelSkippedError struct{ label, ref string }
+
+func (e *labelSkippedError) Error() string {
+	return fmt.Sprintf("label %q not added to %s: the tracker does not know it (--only-if-exists)", e.label, e.ref)
+}
+
+// ExitCode returns LabelSkippedExitCode.
+func (e *labelSkippedError) ExitCode() int { return LabelSkippedExitCode }
+
+// labelColorPattern matches a --color value: six hexadecimal digits with
+// an optional leading "#".
+var labelColorPattern = regexp.MustCompile(`^#?[0-9A-Fa-f]{6}$`)
+
+// labelSpecFromFlags validates --color and --description and returns the
+// metadata for a label definition the command creates. The color is
+// normalized to lowercase hex without "#"; each tracker adds its own
+// prefix.
+func labelSpecFromFlags(cfg *issuesLabelConfig) (tracker.LabelSpec, error) {
+	if cfg.onlyIfExists && (cfg.color != "" || cfg.description != "") {
+		return tracker.LabelSpec{}, fmt.Errorf("--color and --description apply only when a label is created and cannot be combined with --only-if-exists")
+	}
+	spec := tracker.LabelSpec{Description: cfg.description}
+	if cfg.color != "" {
+		if !labelColorPattern.MatchString(cfg.color) {
+			return tracker.LabelSpec{}, fmt.Errorf("--color %q must be six hexadecimal digits, optionally prefixed with \"#\" (e.g. 0e8a16)", cfg.color)
+		}
+		spec.Color = strings.ToLower(strings.TrimPrefix(cfg.color, "#"))
+	}
+	return spec, nil
 }
 
 // issueLabelRefused reports a tracker HTTP 403 as an authorization denial

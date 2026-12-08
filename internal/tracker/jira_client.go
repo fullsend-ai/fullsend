@@ -63,6 +63,7 @@ type jiraClient interface {
 	ListProjectComponents(ctx context.Context, projectIDOrKey string) ([]jira.Component, error)
 	AddIssueComponent(ctx context.Context, issueIDOrKey, name string) error
 	RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string) error
+	LabelExists(ctx context.Context, label string) (bool, error)
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
@@ -553,4 +554,18 @@ func (c *JiraClient) AddIssueComponent(ctx context.Context, project string, numb
 // component sends no update.
 func (c *JiraClient) RemoveIssueComponent(ctx context.Context, project string, number int, component string) error {
 	return wrapNotFound(c.jira.RemoveIssueComponent(ctx, issueKey(project, number), component))
+}
+
+// LabelExists implements LabelCatalog. Jira labels have no per-project
+// definition, so a label exists when it is in the site's label catalog
+// (labels already used on the site); project is not consulted.
+func (c *JiraClient) LabelExists(ctx context.Context, _ string, label string) (bool, error) {
+	return c.jira.LabelExists(ctx, label)
+}
+
+// EnsureLabel implements LabelCatalog. Jira labels need no definition and
+// carry no color or description, so there is nothing to create: the label
+// is recorded when it is first applied.
+func (c *JiraClient) EnsureLabel(context.Context, string, string, LabelSpec) error {
+	return nil
 }
