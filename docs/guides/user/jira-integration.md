@@ -922,15 +922,19 @@ On a GitLab-originated run the project's CI/CD variables already reach the
 agent job, so the same overlay works without a dispatch change. GitLab has
 no dispatch input or repository variable for the site URL: define
 `JIRA_BASE_URL` as a project CI/CD variable (or a group one), or set the
-site URL literally in the overlay. The same applies to the credential —
+site URL literally in the overlay — the only Jira value the overlay may
+hold literally. The credential must never be written into the overlay:
 define `FULLSEND_JIRA_TOKEN` (or the `FULLSEND_JIRA_CLIENT_ID` /
 `FULLSEND_JIRA_CLIENT_SECRET` pair) as a project CI/CD variable under the
 name the overlay maps. Note that `fullsend repos install` stores the Jira
 secrets as protected, masked variables, and a protected variable reaches
-only pipelines on protected refs (branches or tags): a retro triggered from
-an unprotected branch needs the variable unprotected, or the overlay's
-literal values. Jira-originated runs are unchanged: they require the
-credential, and retro is not dispatched from Jira.
+only pipelines on protected refs (branches or tags), so a retro triggered
+from an unprotected branch cannot see them. Prefer running such a retro
+from a protected ref, or provisioning a separate, scoped and rotatable
+credential for that branch, over unprotecting the shared Jira secret,
+which would expose it to pipelines on every branch. Jira-originated runs
+are unchanged: they require the credential, and retro is not dispatched
+from Jira.
 
 ### Sandbox credentials and network access
 
