@@ -264,6 +264,9 @@ func TestRunJiraPoll_DisabledSkipsCycle(t *testing.T) {
 	for name, body := range map[string]string{
 		"poll omitted":  "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n",
 		"enabled false": "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      enabled: false\n",
+		"explicit discovery false": "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
+			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n    discovery: false\n" +
+			"agents:\n  - name: triage\n    entities:\n      source: [jira]\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			clearPollEnv(t)
@@ -379,15 +382,13 @@ agents:
     entities:
       source: [sa]
 `
-	differingBindings := namedConnection + `  - name: code
-    entities:
-      source: []
-`
+	// Without bindings, the same sources are selected.
+	unboundNamedConnection, _, _ := strings.Cut(namedConnection, "agents:")
 	for name, tc := range map[string]struct{ body, wantErr string }{
-		"unknown binding":    {"agents:\n  - name: triage\n    entities:\n      source: [missing]\n", "invalid entity-source configuration"},
-		"two connections":    {twoConnections, "one Jira connection per cycle"},
-		"named connection":   {namedConnection, `entity source "sa" uses Jira connection "ja"`},
-		"differing bindings": {differingBindings, "does not yet apply per-agent source bindings"},
+		"unknown binding":          {"agents:\n  - name: triage\n    entities:\n      source: [missing]\n", "invalid entity-source configuration"},
+		"two connections":          {twoConnections, "one Jira connection per cycle"},
+		"named connection":         {namedConnection, `entity source "sa" uses Jira connection "ja"`},
+		"unbound named connection": {unboundNamedConnection, `entity source "sa" uses Jira connection "ja"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
@@ -399,7 +400,8 @@ agents:
 
 // explicitDefaultJiraConnection is the canonical equivalent of a
 // tracker.jira block with polling enabled: connections.jira and a Jira
-// entity source bound in an enabled agent's source slot.
+// entity source with discovery enabled (the default), without any agent
+// binding, as a migrated configuration has.
 func explicitDefaultJiraConnection(baseURL, apiURL string) string {
 	body := "connections:\n  jira:\n    kind: jira\n    base_url: " + baseURL + "\n"
 	if apiURL != "" {
@@ -409,11 +411,39 @@ func explicitDefaultJiraConnection(baseURL, apiURL string) string {
   jira:
     projects: [PROJ]
     query: 'labels = "fullsend" ORDER BY updated DESC'
-agents:
-  - name: triage
-    entities:
-      source: [jira]
 `
+}
+
+// TestLoadJiraPollSettings_IgnoresAgentBindings checks that the jira-poll
+// event driver's scope does not depend on agents[].entities: unbound,
+// partly bound, and differently bound configurations poll the same
+// discovery-enabled sources.
+func TestLoadJiraPollSettings_IgnoresAgentBindings(t *testing.T) {
+	base := explicitDefaultJiraConnection("https://example.atlassian.net", "") + `  other:
+    connection: jira
+    projects: [OTHER, MORE]
+    query: 'labels = "fullsend" ORDER BY updated DESC'
+  lookup:
+    connection: jira
+    projects: [LOOKUP]
+    query: ''
+    discovery: false
+`
+	for name, agents := range map[string]string{
+		"no agents":               "",
+		"agents without bindings": "agents:\n  - name: triage\n    runtime: claude\n",
+		"mixed bound and unbound": "agents:\n  - name: triage\n    entities:\n      source: [jira]\n",
+		"differing bindings":      "agents:\n  - name: triage\n    entities:\n      source: [jira]\n  - name: code\n    entities:\n      source: []\n",
+		"lookup source bound":     "agents:\n  - name: triage\n    entities:\n      source: [lookup]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := loadJiraPollSettings(writeJiraPollConfig(t, base+agents), "", "", "")
+			require.NoError(t, err)
+			assert.True(t, got.enabled)
+			assert.Equal(t, []string{"jira", "other"}, got.sources)
+			assert.Equal(t, []string{"PROJ", "OTHER", "MORE"}, got.projects)
+		})
+	}
 }
 
 func TestLoadJiraPollSettings_ExplicitDefaultConnection(t *testing.T) {
