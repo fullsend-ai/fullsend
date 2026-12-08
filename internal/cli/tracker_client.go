@@ -51,7 +51,8 @@ func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, 
 		if err != nil {
 			return nil, err
 		}
-		return tracker.NewForgeClient(fc), nil
+		// GitLab labels that differ only by case are distinct labels.
+		return tracker.NewForgeClient(fc).WithExactLabels(), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported tracker %q: use %q, %q, or %q", trackerName, trackerGitHub, trackerGitLab, trackerJira)

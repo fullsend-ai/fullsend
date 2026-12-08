@@ -2075,6 +2075,12 @@ func (f *FakeClient) RemoveIssueLabel(_ context.Context, owner, repo string, num
 		return e
 	}
 	f.RemovedIssueLabels = append(f.RemovedIssueLabels, fmt.Sprintf("%s/%s/%d/%s", owner, repo, number, label))
+	issues := f.OpenIssues[owner+"/"+repo]
+	for i := range issues {
+		if issues[i].Number == number {
+			issues[i].Labels = slices.DeleteFunc(issues[i].Labels, func(l string) bool { return l == label })
+		}
+	}
 	return nil
 }
 
