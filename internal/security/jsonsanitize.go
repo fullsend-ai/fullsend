@@ -18,13 +18,18 @@ import (
 // Each marker names the reason its content was dropped: the CLI turns that
 // reason into an operator alert, because a replaced file loses whatever the
 // agent wrote into it (#5705).
+//
+// These spellings and the RemovalReason* constants below are a stable surface:
+// downstream tooling parses the marker documents out of output artifacts, so a
+// change to either is a versioned API change, not a wording tweak.
 const (
 	failClosedInvalidJSON     = `{"error":"output removed because redaction would invalidate JSON"}`
 	failClosedCrossRecordJSON = `{"error":"output removed because a secret spanned multiple records"}`
 	failClosedUnwritableJSON  = `{"error":"output removed because it could not be redacted"}`
 )
 
-// The reasons OutputRemoval reports. A caller that has no sanitized bytes to
+// RemovalReasonInvalidJSON, RemovalReasonCrossRecord and RemovalReasonUnwritable
+// name the reasons OutputRemoval reports. A caller that has no sanitized bytes to
 // write writes a marker through OutputRemovalDocument, so the reason it states
 // and the reason OutputRemoval reads back share these spellings rather than
 // repeating the prose in two places.
