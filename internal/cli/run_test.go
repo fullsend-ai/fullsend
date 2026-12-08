@@ -3459,6 +3459,45 @@ func TestOIDCRefreshRetry_NextDelay(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// The window, not the attempt cap, must end retries at every jitter, so an
+// endpoint that recovers just before the window closes is still caught
+// (#9274). This steps the production policy through its backoffs on a
+// virtual clock with instant failures, at minimum, mid and maximum jitter.
+func TestOIDCRefreshRetry_WindowEndsRetriesAtAnyJitter(t *testing.T) {
+	orig := oidcJitterFn
+	t.Cleanup(func() { oidcJitterFn = orig })
+
+	p := oidcRefreshRetry
+	p.Jitter = jitterOIDCRetryDelay
+	// Recovery just before the window closes.
+	const recoversAt = 55 * time.Second
+
+	for name, jitter := range map[string]func(time.Duration) time.Duration{
+		"min": func(time.Duration) time.Duration { return 0 },
+		"mid": func(max time.Duration) time.Duration { return max / 2 },
+		"max": func(max time.Duration) time.Duration { return max },
+	} {
+		t.Run(name, func(t *testing.T) {
+			oidcJitterFn = jitter
+			var elapsed time.Duration
+			attempts := 1 // the first attempt, at 0s
+			for attempts < max(p.MaxAttempts, 1) {
+				delay, ok := p.NextDelay(attempts, elapsed)
+				if !ok {
+					break
+				}
+				elapsed += delay
+				attempts++
+			}
+			assert.Equal(t, p.Window, elapsed,
+				"the last attempt should start at the window boundary, not be cut off by the attempt cap (attempts=%d)", attempts)
+			assert.Less(t, attempts, p.MaxAttempts+1)
+			assert.GreaterOrEqual(t, elapsed, recoversAt,
+				"an endpoint recovering at %s must be retried afterwards", recoversAt)
+		})
+	}
+}
+
 func TestNextOIDCRefreshWait(t *testing.T) {
 	origInterval, origJitterMax, origJitter := oidcRefreshInterval, oidcRefreshJitter, oidcJitterFn
 	t.Cleanup(func() { oidcRefreshInterval, oidcRefreshJitter, oidcJitterFn = origInterval, origJitterMax, origJitter })

@@ -6856,13 +6856,16 @@ func nextOIDCRefreshWait() time.Duration {
 // tick, 5-minute token), and the OIDC endpoint has been seen returning
 // 5xx for about a minute at a time (#8276, #9274), so retries span roughly
 // that long instead of leaving the token stale until the next tick. With
-// fast failures, attempts start at about 0, 2, 6, 14, 30 and 60s (backoff
-// 2s, 4s, 8s, 16s, then shortened to the window), less jitter. Each
-// attempt is bounded by oidcHTTPClient's timeout. Jitter and Notify are
-// supplied per call by refreshOIDCTokenWithRetry. A variable so tests can
-// shorten it.
+// fast failures and maximum jitter, attempts start at about 0, 2, 6, 14,
+// 30 and 60s (backoff 2s, 4s, 8s, 16s, then shortened to the window). With
+// minimum jitter the backoffs halve (1s, 2s, 4s, 8s, 16s, 16s, 16s, ...),
+// so attempts start at about 0, 1, 3, 7, 15, 31, 47 and 60s. MaxAttempts is
+// only a backstop above that eight-attempt worst case, so the window, not
+// the cap, ends retries at every jitter. Each attempt is bounded by
+// oidcHTTPClient's timeout. Jitter and Notify are supplied per call by
+// refreshOIDCTokenWithRetry. A variable so tests can shorten it.
 var oidcRefreshRetry = retry.Policy{
-	MaxAttempts: 6,
+	MaxAttempts: 10,
 	BaseDelay:   2 * time.Second,
 	MaxDelay:    32 * time.Second,
 	Window:      60 * time.Second,
