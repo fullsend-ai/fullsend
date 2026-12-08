@@ -105,7 +105,7 @@ shown to be a flake. List the image changes since the last final; the
 repin issue (SKILL.md step 8) quotes them:
 
 ```
-git log --oneline --no-merges v0..origin/main -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml
+git log --oneline --no-merges v0..origin/main -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml .github/scripts/openshell-version.sh
 ```
 
 ## A5. List PRs the hold window will block
@@ -115,7 +115,7 @@ merge (SKILL.md step 7). List the open ones so their owners can be told:
 
 ```
 gh pr list --state open --limit 100 --json number,title,files \
-  --jq '.[] | select([.files[].path] | any(startswith("images/") or . == ".github/workflows/sandbox-images.yml" or . == ".github/workflows/runner-image.yml")) | "#\(.number) \(.title)"'
+  --jq '.[] | select([.files[].path] | any(startswith("images/") or . == ".github/workflows/sandbox-images.yml" or . == ".github/workflows/runner-image.yml" or . == ".github/scripts/openshell-version.sh")) | "#\(.number) \(.title)"'
 ```
 
 ## A6. Confirm carry-in items

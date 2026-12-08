@@ -131,8 +131,10 @@ cut `rc.N+1`.
 
 **Hold window:** from this push until the final tag is pushed, do not
 merge PRs touching the image paths: `images/`,
-`.github/workflows/sandbox-images.yml` or
-`.github/workflows/runner-image.yml`. Any such merge forces `rc.N+1`
+`.github/workflows/sandbox-images.yml`,
+`.github/workflows/runner-image.yml` or
+`.github/scripts/openshell-version.sh` (the runner image copies it to
+pin the OpenShell CLI). Any such merge forces `rc.N+1`
 at step 9. Pre-flight A4 and A5 and step 9 use the same list. Tell the
 owners of the open PRs that pre-flight step A5 listed, and tell them
 again when step 14 lifts the hold.
@@ -262,7 +264,7 @@ commit instead, first check that the images have not changed since the
 RC:
 
 ```
-git log --oneline <rc-sha>..<final-sha> -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml
+git log --oneline <rc-sha>..<final-sha> -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml .github/scripts/openshell-version.sh
 ```
 
 If it prints anything, do not tag the final: cut `rc.N+1` at
