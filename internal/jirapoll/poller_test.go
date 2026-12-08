@@ -718,18 +718,52 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 			Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
 	}
-	checkpoint, err := p.processIssue(context.Background(), issue)
+	pc, err := p.processIssue(context.Background(), issue)
 	if err != nil {
 		t.Fatalf("processIssue() error: %v", err)
 	}
 	// The clamp puts maxSeen ~10s before now, which is before the stored
 	// lastCheck — the returned checkpoint must be zero (skip advance), not
 	// an earlier-than-stored value.
-	if !checkpoint.IsZero() && checkpoint.Before(storedLastCheck) {
-		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", checkpoint, storedLastCheck)
+	if !pc.t.IsZero() && pc.t.Before(storedLastCheck) {
+		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", pc.t, storedLastCheck)
 	}
-	if len(p.dispatches) == 0 {
+	if len(pc.records) == 0 {
 		t.Error("expected the comment after lastCheck to still dispatch")
+	}
+}
+
+// processIssue hands back an issue's records together with its checkpoint
+// and adds nothing to the cycle itself, so Run takes or leaves an issue's
+// records as one unit. The records are the issue's own events, in the order
+// of its comments, and the checkpoint is the newest comment's time.
+func TestProcessIssue_ReturnsRecordsAsOneUnit(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	addTriageComment(mc, "PROJ-1", "501", now.Add(-2*time.Minute))
+	addTriageComment(mc, "PROJ-1", "502", now.Add(-time.Minute))
+	mc.comments["PROJ-1"][0].Body = "/fs-triage first"
+	mc.comments["PROJ-1"][1].Body = "/fs-triage second"
+	p := idleTestPoller(mc, t)
+	p.matcher = embeddingMatcher{} // each record carries its event
+
+	pc, err := p.processIssue(context.Background(), idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute)))
+	if err != nil {
+		t.Fatalf("processIssue() error: %v", err)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("processIssue added %d records to the cycle, want 0", len(p.dispatches))
+	}
+	if pc.issueKey != "PROJ-1" || pc.t.IsZero() || len(pc.records) != 2 {
+		t.Fatalf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both comments' records", pc.issueKey, pc.t, len(pc.records))
+	}
+	if want := now.Add(-time.Minute); !pc.t.Equal(want) {
+		t.Errorf("checkpoint = %v, want the newest comment's time %v", pc.t, want)
+	}
+	for i, want := range []string{"/fs-triage first", "/fs-triage second"} {
+		if rec := pc.records[i]; rec.StatusNumber != "PROJ-1" || !strings.Contains(string(rec.EventPayload), want) {
+			t.Errorf("record %d = issue %q, payload %s; want PROJ-1's %q comment", i, rec.StatusNumber, rec.EventPayload, want)
+		}
 	}
 }
 
@@ -1058,7 +1092,7 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if _, err := p.processIssue(context.Background(), jira.Issue{
+	pc, err := p.processIssue(context.Background(), jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
 		Fields: jira.IssueFields{
@@ -1066,13 +1100,14 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 			Reporter: jira.User{AccountID: "reporter-id"},
 			Created:  now.Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		// seed a lastCheck so it's not a first poll
 		_ = lastCheck
 		t.Fatalf("processIssue() error: %v", err)
 	}
-	if len(p.dispatches) != maxEventsPerIssue {
-		t.Errorf("dispatched %d records, want capped at %d", len(p.dispatches), maxEventsPerIssue)
+	if len(pc.records) != maxEventsPerIssue {
+		t.Errorf("dispatched %d records, want capped at %d", len(pc.records), maxEventsPerIssue)
 	}
 }
 
@@ -1428,7 +1463,7 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 
 // A lock property left by an earlier version is neither read, honoured nor
 // removed (ADR 0085, Decision item 1): the issue is processed, and the
-// write-access check writes its own property.
+// write-access check writes its own property, which is never read either.
 func TestRunIgnoresLegacyLock(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -1446,11 +1481,21 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 	}
 
 	const legacyLockKey = "fullsend.poll.acme.platform.lock"
+	writeCheckKey := writeCheckPropertyKey("acme", "platform")
 	legacyLock := json.RawMessage(`{"id":"other-poller-uuid","ts":"` + now.Format(time.RFC3339) + `","phase":"running"}`)
-	mc.properties["PROJ-123"] = map[string]json.RawMessage{legacyLockKey: legacyLock}
+	// An earlier cycle's write check is stored too: the mock only calls the
+	// hook for a property that exists, so without it a read would go unseen.
+	earlierCheck := now.Add(-time.Hour)
+	mc.properties["PROJ-123"] = map[string]json.RawMessage{
+		legacyLockKey: legacyLock,
+		writeCheckKey: json.RawMessage(`"` + earlierCheck.Format(time.RFC3339) + `"`),
+	}
 	mc.getPropertyHook = func(issueKey, propKey string) {
-		if propKey == legacyLockKey {
+		switch propKey {
+		case legacyLockKey:
 			t.Errorf("read the legacy lock of %s", issueKey)
+		case writeCheckKey:
+			t.Errorf("read the write-check property of %s", issueKey)
 		}
 	}
 
@@ -1472,11 +1517,11 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 		t.Errorf("legacy lock = %s, want it untouched", got)
 	}
 	var checked string
-	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckPropertyKey("acme", "platform")], &checked); err != nil {
+	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckKey], &checked); err != nil {
 		t.Fatalf("write-check property: %v", err)
 	}
-	if _, err := time.Parse(time.RFC3339, checked); err != nil {
-		t.Errorf("write-check property = %q, want an RFC 3339 time: %v", checked, err)
+	if got, err := time.Parse(time.RFC3339, checked); err != nil || !got.After(earlierCheck) {
+		t.Errorf("write-check property = %q (parse error %v), want this cycle's RFC 3339 time", checked, err)
 	}
 	if n := mc.propertySetCalls["PROJ-123"]; n != 2 {
 		t.Errorf("wrote %d properties, want 2: one write check and one lastCheck", n)
@@ -1545,6 +1590,19 @@ func TestRunWriteAccessCheck(t *testing.T) {
 		}
 		if want := "WARNING: processing PROJ-1: check write access to PROJ-1"; !strings.Contains(logs.String(), want) {
 			t.Errorf("log lacks %q:\n%s", want, logs)
+		}
+
+		// Cycle 2, with the denial lifted: the denied issue is picked again
+		// and its request goes out; the served issue has nothing new.
+		p2 := poller(mc)
+		if err := p2.Run(context.Background()); err != nil {
+			t.Fatalf("cycle 2: %v", err)
+		}
+		if len(p2.dispatches) != 1 || p2.dispatches[0].StatusNumber != "10001" {
+			t.Errorf("cycle 2 dispatched %+v, want PROJ-1's request only", p2.dispatches)
+		}
+		if storedLastCheckAt(t, mc, "PROJ-1").IsZero() {
+			t.Error("cycle 2 did not commit the retried issue's lastCheck")
 		}
 	})
 

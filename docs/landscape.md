@@ -273,7 +273,13 @@ Two observability pieces are worth borrowing: [SPEC Section 13.5](https://github
 **Implementation reusability:** The Elixir/OTP reference is a prototype; the spec is the product. Four pieces are worth borrowing, in rough order of value:
 
 1. *Workspace safety invariants (Section 9.5).* Cwd-validation + prefix-containment + sanitization-with-hash is a useful baseline regardless of containment strategy. Fullsend's sandbox should enforce these *and* containment.
-2. *Continuation-turn semantics (Sections 7.1, 10.3).* First turn = full prompt; continuation turns = continuation guidance on the same thread; single subprocess across turns. This is an intra-run session-reuse axis — fresh subprocess per turn vs. one thread for the life of an issue run — distinct from the stateless-vs-stateful [open question](problems/agent-architecture.md#open-questions) in agent-architecture.md, which is about cross-task/codebase memory, not multi-turn execution within a single run.
+2. *Continuation-turn semantics (Sections 7.1, 10.3).* First turn = full prompt;
+   continuation turns = continuation guidance on the same thread; single
+   subprocess across turns. This is an intra-run session-reuse axis — fresh
+   subprocess per turn vs. one thread for the life of an issue run — distinct
+   from the [open question](problems/agent-architecture.md#open-questions)
+   about cross-task memory, which does not concern multi-turn execution within
+   one run.
 3. *SSH worker extension (Appendix A).* Central orchestrator, remote worker hosts, host-as-part-of-run-identity, failover-on-startup-failure-only. One concrete answer to the Kubernetes-or-not question in [agent-infrastructure.md](problems/agent-infrastructure.md).
 4. *Token-accounting rules (Section 13.5).* Absolute-totals-not-deltas is small but correct.
 
