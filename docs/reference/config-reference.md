@@ -574,7 +574,8 @@ tracker:
   Configuration validation rejects invalid names. At runtime, an invalid name
   produces a warning and skips the run label without blocking Jira runs or
   polling. Other labels are preserved, except the label that asked for the run,
-  which fullsend removes whether or not a run label is set (see
+  which fullsend removes whether or not a run label is set, unless the run
+  label has the same name (see
   [the Jira guide](../guides/user/jira-integration.md#the-label-that-asks-for-a-run-comes-off)).
   Adding the run label sends no update when the issue already has it. This
   runs independently of status-comment settings. API failures warn without
