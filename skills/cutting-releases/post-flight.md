@@ -204,8 +204,9 @@ tag. If it failed, fix that first, since re-running an older run would
 deploy an older site.
 
 Deploy Site starts only after the build finishes, so look for it after
-the watch returns. Take the newest `workflow_run` run on `main` created
-after the re-run (preview deploys run on PR branches), and watch it:
+the watch returns. PR preview deploys show up in the same list, because
+every `workflow_run` run is listed under `main`. Take the run that
+started just after your re-run finished, and watch it:
 
 ```sh
 gh run list --workflow=site-deploy.yml --branch main --event workflow_run --limit=3
