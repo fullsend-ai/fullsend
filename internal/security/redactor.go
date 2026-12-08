@@ -301,11 +301,23 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 // 8- and 9-byte paths such as /root/qa stay masked, as before #9944.
 var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
 
+// sensitiveKeyAlternation lists the words that mark an object key as sensitive.
+// It is the single source of truth for both passes that key off member names:
+// the json_field pattern here and sensitiveJSONKeyRe in the structural JSON
+// walk. Keeping one list matters because the two passes must agree about which
+// keys count as sensitive — the walk masks a value under a sensitive name even
+// when no secret pattern matches it, so a word added to one list and not the
+// other would leave the text scan and the structural scan masking different
+// members (review finding on #10082).
+const sensitiveKeyAlternation = `key|token|secret|password|credential|auth`
+
 // jsonFieldKeyPrefix matches the quoted key of a JSON or YAML field whose name
 // marks its value as sensitive, through the separating colon. json_field and
 // jsonFieldEscapeReadingRe share it so they cannot drift: the escape reading can
-// only be compared with the full pattern if both start at the same byte.
-const jsonFieldKeyPrefix = `(?:"[^"]*(?:key|token|secret|password|credential|auth)[^"]*"|'[^']*(?:key|token|secret|password|credential|auth)[^']*')\s*:\s*`
+// only be compared with the full pattern if both start at the same byte. The
+// alternation is interpolated non-capturing: the pattern's capture groups index
+// the secret value, so a capturing group here would shift them.
+const jsonFieldKeyPrefix = `(?:"[^"]*(?:` + sensitiveKeyAlternation + `)[^"]*"|'[^']*(?:` + sensitiveKeyAlternation + `)[^']*')\s*:\s*`
 
 // jsonFieldEscapeReadingValue is the double-quoted value branch that reads
 // backslash escapes, capturing the value between the quotes. The full pattern

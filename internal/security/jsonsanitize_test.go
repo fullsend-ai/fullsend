@@ -1724,17 +1724,19 @@ func TestSanitizeJSONDocument_ShortBodyChunksUnderMultiwordKeysFailsClosed(t *te
 // TestSanitizeJSONDocument_ShortBodyChunksBesideThreeWordProseFailsClosed pins
 // that the prose exemption does not apply just because a three-word sentence sits
 // between the markers. Three words is the word rule's threshold, so the span does
-// read as prose, but the exemption also requires that no run in the span is
+// read as prose, but the exemption also requires that no material in the span is
 // key-shaped: "MIIEowIB" is majority uppercase like the "MII…" prefix every DER
-// key body starts with, and a sixteen-character hex chunk carries both letters
-// and digits, so chunks beside real prose still fail the document closed and no
+// key body starts with, and a lowercase chunk that mixes letters and digits —
+// hex excluded, since a hex run is a hash rather than base64, see
+// TestSanitizeJSONDocument_CommitSHABetweenProseMarkersStaysIntact — carries the
+// other shape, so chunks beside real prose still fail the document closed and no
 // chunk survives (review finding on #10082).
 func TestSanitizeJSONDocument_ShortBodyChunksBesideThreeWordProseFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	for name, doc := range map[string]string{
 		"three-word key":  `{"a":"` + pemBegin + `","part one and two":"MIIEowIB","also chunk two":"AAKCAQEA","z":"` + pemEnd + `"}`,
 		"three-word leaf": `{"lines":["` + pemBegin + `","some prose here","MIIEowIB","AAKCAQEA","` + pemEnd + `"]}`,
-		"hex chunk":       `{"lines":["` + pemBegin + `","some prose here","abcdef0123456789","` + pemEnd + `"]}`,
+		"mixed chunk":     `{"lines":["` + pemBegin + `","some prose here","ow1b2c3d4e5f6g7h","` + pemEnd + `"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
@@ -1744,9 +1746,106 @@ func TestSanitizeJSONDocument_ShortBodyChunksBesideThreeWordProseFailsClosed(t *
 			reason, removed := OutputRemoval(out)
 			require.True(t, removed, "a split key must fail the document closed: %s", out)
 			assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
-			for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "abcdef0123456789"} {
+			for _, chunk := range []string{"MIIEowIB", "AAKCAQEA", "ow1b2c3d4e5f6g7h"} {
 				assert.NotContains(t, string(out), chunk, "a body chunk must not survive")
 			}
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_ShortDicedChunksBesideProseFailsClosed pins that a
+// body diced across leaves into chunks too short for the single-run test does
+// not read as prose just because a three-word sentence sits beside it. The
+// chunks reassemble when the short materials of consecutive solid lines are
+// joined, and the join is shape-tested as one piece: four four-character chunks
+// spell "MIIEowIBAAKCAQEA" (review finding on #10082). A slash-bearing body
+// line whose '/'-separated segments are each below the run minimum is the same
+// shape at line level: its material is judged whole rather than fragmented at
+// each '/' the run class excludes (review finding on #10082).
+func TestSanitizeJSONDocument_ShortDicedChunksBesideProseFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	for name, doc := range map[string]string{
+		"four-character chunks":  `{"lines":["` + pemBegin + `","some prose here","MIIE","owIB","AAKC","AQEA","` + pemEnd + `"]}`,
+		"three-character chunks": `{"lines":["` + pemBegin + `","some prose here","MII","Eow","IB","AAK","CAQ","EA1","` + pemEnd + `"]}`,
+		"slash-bearing line":     `{"lines":["` + pemBegin + `","some prose here","MIIEow+/AKCAQEA","` + pemEnd + `"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			reason, removed := OutputRemoval(out)
+			require.True(t, removed, "diced key material must fail the document closed: %s", out)
+			assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+			for _, chunk := range []string{"MIIE", "owIB", "AAKC", "AQEA", "MII", "Eow", "AKCAQEA", "MIIEow"} {
+				assert.NotContains(t, string(out), chunk, "a diced body chunk must not survive")
+			}
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_DicedChunkJoinBoundary pins where the joined-chunk
+// test stops: sixteen joined characters of diced material beside three-word
+// prose fail the document closed, fifteen do not. The bound is the same
+// sixteen-character threshold the single-run letters-and-digits branch uses, and
+// below it a handful of short chunks is indistinguishable from a list of short
+// object keys — "MII", "Eow" and friends are not more telling than "body",
+// "path", "note" until enough of them join to carry the shape of a body line.
+// The residue is documented on pemBodyHasKeyMaterial: #10084 masks a split body
+// member by member instead of trusting any join bound (review finding on
+// #10082).
+func TestSanitizeJSONDocument_DicedChunkJoinBoundary(t *testing.T) {
+	p := OutputPipeline()
+	fifteen := []string{"MII", "Eow", "IBA", "AAK", "CAQ"}
+	require.Equal(t, 15, len(strings.Join(fifteen, "")))
+	sixteen := []string{"MIIE", "owIB", "AAKC", "AQEA"}
+	require.Equal(t, 16, len(strings.Join(sixteen, "")))
+	quote := func(parts []string) string {
+		quoted := []string{`"` + pemBegin + `"`, `"some prose here"`}
+		for _, part := range parts {
+			quoted = append(quoted, `"`+part+`"`)
+		}
+		return `{"lines":[` + strings.Join(quoted, ",") + `,"` + pemEnd + `"]}`
+	}
+
+	out, findings, err := SanitizeJSONDocument([]byte(quote(fifteen)), p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "fifteen joined characters are below the bound and read as prose")
+	assert.Equal(t, quote(fifteen), string(out), "a clean document must come back byte for byte")
+
+	out, findings, err = SanitizeJSONDocument([]byte(quote(sixteen)), p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "sixteen joined characters must fail the document closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	for _, chunk := range sixteen {
+		assert.NotContains(t, string(out), chunk, "a diced body chunk must not survive")
+	}
+}
+
+// TestSanitizeJSONDocument_CommitSHABetweenProseMarkersStaysIntact pins that a
+// commit SHA quoted between two prose mentions of the markers does not fail the
+// document closed. A full SHA is hexadecimal, and hexadecimal is not base64 key
+// material: a hash is hex by construction while real key material draws from the
+// whole base64 alphabet, so the SHA is skipped whether it sits inside a sentence
+// or on a line of its own (review finding on #10082).
+func TestSanitizeJSONDocument_CommitSHABetweenProseMarkersStaysIntact(t *testing.T) {
+	p := OutputPipeline()
+	const sha = "9f2c1a4e7b8d3c5a6e0f1a2b3c4d5e6f7a8b9c0d"
+	for name, doc := range map[string]string{
+		"sha inside prose": `{"findings":[{"body":"The ` + pemBegin + ` header is checked here"},` +
+			`{"body":"Introduced in commit ` + sha + `, which regrouped the marker checks"},` +
+			`{"body":"The ` + pemEnd + ` footer is checked there"}],"summary":"ok"}`,
+		"sha on its own line": `{"lines":["` + pemBegin + `","some prose here","` + sha + `","` + pemEnd + `"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+			require.NoError(t, err)
+			assert.Empty(t, findings, "a commit SHA is not key material")
+			assert.Equal(t, doc, string(out), "a clean document must come back byte for byte")
+			_, removed := OutputRemoval(out)
+			assert.False(t, removed, "a review that quotes a SHA must not fail the document closed: %s", out)
 		})
 	}
 }

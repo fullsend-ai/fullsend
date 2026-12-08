@@ -160,12 +160,15 @@ func TestSecretRedactor_JSONFieldSingleQuotedDoesNotRescanRemainder(t *testing.T
 	// cost; the unanchored one was about 64x. The bound is deliberately loose so a
 	// slow or noisy CI machine does not flake on constant-factor differences, and
 	// the floor keeps a very fast small run from turning those constants into a
-	// ratio failure.
+	// ratio failure. Measured on a dev laptop the anchored ratio sits at 8-13x,
+	// so 32x leaves roughly 2.5x of headroom above the healthy path — enough for
+	// allocator and GC pressure on the copy term under load — while staying half
+	// of the quadratic regression (review finding on #10082).
 	const floor = 5 * time.Millisecond
 	if small < floor {
 		small = floor
 	}
-	if large > 20*small {
+	if large > 32*small {
 		t.Fatalf("scanning 4000 lines took %s vs %s for 500; the resolver is rescanning the remainder", large, small)
 	}
 }

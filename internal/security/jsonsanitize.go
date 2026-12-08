@@ -170,8 +170,11 @@ func OutputRecordRemovals(sanitized []byte) []string {
 }
 
 // sensitiveJSONKeyRe matches object keys whose values are masked even when the
-// value itself does not match a secret pattern.
-var sensitiveJSONKeyRe = regexp.MustCompile(`(?i)(?:key|token|secret|password|credential|auth)`)
+// value itself does not match a secret pattern. The word list is
+// sensitiveKeyAlternation in redactor.go, shared with the json_field pattern, so
+// the structural walk and the text scan cannot disagree about which keys count
+// as sensitive (review finding on #10082).
+var sensitiveJSONKeyRe = regexp.MustCompile(`(?i)(?:` + sensitiveKeyAlternation + `)`)
 
 // redactedJSONKey replaces an object key that sanitization removed entirely
 // (a key made only of bidi overrides or other invisible characters, for
@@ -288,7 +291,35 @@ var splitPEMProseRe = regexp.MustCompile(`[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}[ \t]+[A
 // in pemBodyRunIsKeyMaterial then decides whether it is key material, because
 // length alone cannot tell a commit SHA, a hex ID or a long identifier from key
 // material.
+//
+// A run is only one of the shapes a chunk of body can take, which is why
+// pemBodyHasKeyMaterial also reads the span line by line: a slash-bearing body
+// line whose '/'-separated segments are each shorter than eight characters
+// yields no qualifying run, and a body diced across leaves into chunks shorter
+// than eight characters yields no run at all, yet both are key material once
+// their material is judged as one piece (review findings on #10082).
 var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+=]{8,}`)
+
+// isHexToken reports whether s is entirely hexadecimal. Base64 draws from 64
+// characters and hex from 22 of them, so sixteen or more characters of real key
+// material spelling nothing outside [0-9A-Fa-f] has odds around one in a
+// billion, while a commit SHA, a Git object ID or any other hash a review
+// quotes is hexadecimal by construction. A hex run is a hash or an ID, never a
+// body chunk (review finding on #10082).
+func isHexToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case '0' <= c && c <= '9', 'a' <= c && c <= 'f', 'A' <= c && c <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // pemBodyRunIsKeyMaterial reports whether a base64 run reads as private-key body
 // rather than as the paths, identifiers and hex tokens review output carries
@@ -301,9 +332,14 @@ var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+=]{8,}`)
 //     capitals that an English word, a lowercase path segment or a camelCase
 //     identifier (mostly lowercase letters) does not;
 //   - or at least sixteen characters holding both a letter and a digit, '+'
-//     or '=': the shape of a whole base64 or hex chunk. Below that bound a run
-//     is no more telling than an eight-character abbreviated commit SHA, and an
+//     or '=': the shape of a whole base64 chunk. Below that bound a run is no
+//     more telling than an eight-character abbreviated commit SHA, and an
 //     all-digit run is a timestamp or an ID rather than body material.
+//
+// A run that is entirely hexadecimal is never key material, whatever its length
+// or case: isHexToken explains why. A full commit SHA between two prose marker
+// mentions is therefore ordinary review content, not a split key, and the
+// document that quotes it stays intact (review finding on #10082).
 //
 // A run that holds neither shape is treated as prose even when the span around
 // it matches the word rule, because the alternative drops a legitimate review
@@ -313,6 +349,9 @@ var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+=]{8,}`)
 // That residue is why #10084 masks a split body member by member from a decoded
 // view instead of trusting this classification to catch every dicing.
 func pemBodyRunIsKeyMaterial(run string) bool {
+	if isHexToken(run) {
+		return false
+	}
 	var upper, letters, digits int
 	for i := 0; i < len(run); i++ {
 		switch c := run[i]; {
@@ -331,12 +370,145 @@ func pemBodyRunIsKeyMaterial(run string) bool {
 	return len(run) >= 16 && letters > 0 && digits > 0
 }
 
+// pemBodyMaterial extracts the base64 material of one line of a marker span:
+// the characters a private-key body is made of, with everything that carries
+// none of it dropped. '/' is the one that matters: it is a valid base64
+// character, so a real body line can hold it, but it is also what joins the
+// segments of a file path, which is why splitPEMBodyRunRe excludes it. Dropping
+// it here instead lets a slash-bearing body line be judged as one piece while a
+// path is still judged by its letters and digits — lowercase words either way —
+// so the path false positive the '/' exclusion fixed does not come back (review
+// finding on #10082).
+func pemBodyMaterial(line string) string {
+	out := make([]byte, 0, len(line))
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9', c == '+', c == '=':
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
+
+// pemBodyHasKeyMaterial reports whether the span between the markers carries
+// material that reads as private-key body rather than as the prose, paths,
+// identifiers and hex tokens review output carries between findings. It reads
+// the span line by line, the way the span is laid out: a chunk of body split
+// across JSON leaves sits on a line of its own with no interior whitespace,
+// while the sentence a review writes between two marker mentions always carries
+// spaces (review findings on #10082).
+//
+// A solid line — no interior whitespace — is judged by the base64 material
+// pemBodyMaterial extracts from it:
+//
+//   - a line whose material is entirely hexadecimal is a hash, an ID or a
+//     commit SHA, not body material, and is skipped (isHexToken explains why);
+//   - a line whose material is at least eight characters is shape-tested on its
+//     own: it is key material when more than half of the material is not a
+//     lowercase letter. Base64 draws 26 of its 64 characters from lowercase, so
+//     real body material sits well above half — the "MII…" prefix alone is all
+//     capitals — while a path, a camelCase identifier or a lowercase word list
+//     sits far below it. There is deliberately no letters-and-digits branch
+//     here: a versioned path such as go/pkg/mod/golang.org/x/tool@v0.28.0 has
+//     letters and digits in its material and is not key material, and its runs
+//     are too short for the single-run test to catch it either;
+//   - a line whose material is shorter than eight characters — below the
+//     single-run minimum — is held with its neighbours: consecutive short
+//     materials are joined, and once the join reaches sixteen characters it is
+//     shape-tested like a run (majority non-lowercase, or letters and digits
+//     and not hex). A body diced across leaves into short chunks reassembles
+//     through the join — four four-character chunks spell "MIIEowIBAAKCAQEA" —
+//     while a list of object keys does not, because lowercase words fail the
+//     shape test however many of them join. A prose line ends the join, so
+//     chunks on either side of a sentence are not pooled.
+//
+// The residue is the same as the single-run test's, on its other face: material
+// diced into short lowercase digit-free chunks, or split by prose lines into
+// joins that never reach sixteen characters, still reads as prose. #10084 masks
+// a split body member by member from a decoded view instead of trusting this
+// classification to catch every dicing.
+func pemBodyHasKeyMaterial(body string) bool {
+	var (
+		joined      strings.Builder
+		nonLower    int
+		letters     int
+		digits      int
+		joinedChars int
+	)
+	shape := func() bool {
+		s := joined.String()
+		if joinedChars < 16 || isHexToken(s) {
+			return false
+		}
+		if 2*nonLower > joinedChars {
+			return true
+		}
+		return letters > 0 && digits > 0
+	}
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsAny(trimmed, " \t") {
+			// A prose line ends the run of short chunks around it.
+			if shape() {
+				return true
+			}
+			joined.Reset()
+			joinedChars, nonLower, letters, digits = 0, 0, 0, 0
+			continue
+		}
+		material := pemBodyMaterial(trimmed)
+		switch {
+		case material == "":
+			continue
+		case len(material) >= 8 && isHexToken(material):
+			// A hash, an ID or a commit SHA: not body material.
+			continue
+		case len(material) >= 8:
+			// Majority non-lowercase is the shape of base64, not of a path
+			// or an identifier: pemBodyMaterial has already dropped the
+			// separators, so the counts are over the material itself.
+			var lineNonLower int
+			for i := 0; i < len(material); i++ {
+				switch c := material[i]; {
+				case 'a' <= c && c <= 'z':
+				default:
+					lineNonLower++
+				}
+			}
+			if 2*lineNonLower > len(material) {
+				return true
+			}
+		default:
+			joined.WriteString(material)
+			joinedChars += len(material)
+			for i := 0; i < len(material); i++ {
+				switch c := material[i]; {
+				case 'A' <= c && c <= 'Z':
+					nonLower++
+					letters++
+				case 'a' <= c && c <= 'z':
+					letters++
+				default:
+					nonLower++
+					digits++
+				}
+			}
+		}
+	}
+	return shape()
+}
+
 // pemBlockIsProse reports whether a matched private-key block is prose that only
 // names the markers. A PEM body holds base64 runs with no interior whitespace,
 // and a body split across JSON leaves is separated by newlines, so three words
 // between the markers mean a mention rather than a key — unless the span also
-// carries a run whose shape reads as key material, which pemBodyRunIsKeyMaterial
-// decides (review findings on #10082).
+// carries key material: a qualifying run anywhere in it (review findings on
+// #10082), or material that reads as a body line or as diced chunks when the
+// span is read line by line, which pemBodyHasKeyMaterial decides.
 func pemBlockIsProse(block string) bool {
 	body, ok := splitPEMBody(block)
 	if !ok || !splitPEMProseRe.MatchString(body) {
@@ -347,7 +519,7 @@ func pemBlockIsProse(block string) bool {
 			return false
 		}
 	}
-	return true
+	return !pemBodyHasKeyMaterial(body)
 }
 
 // splitPEMBody returns the text between a matched block's BEGIN and END markers:
