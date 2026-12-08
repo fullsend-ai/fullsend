@@ -794,6 +794,15 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 					} else if wf == ".github/workflows/reusable-prioritize.yml" {
 						payloadExpr = "fromJSON(inputs.event_payload)"
 					}
+					if marker == "Run fix agent" {
+						for input, secret := range map[string]string{
+							"jira-token": token, "jira-email": email,
+							"jira-client-id": "FULLSEND_JIRA_CLIENT_ID", "jira-client-secret": "FULLSEND_JIRA_CLIENT_SECRET",
+						} {
+							assert.Contains(t, section, input+": ${{ steps.jira-origin.outputs.status == 'available' && secrets."+secret+" || '' }}")
+						}
+						return
+					}
 					assert.Contains(t, section, "jira-token: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+token+" || '' }}", "%s must pass the Jira token only for Jira-originated runs", marker)
 					assert.Contains(t, section, "jira-email: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+email+" || '' }}", "%s must pass the optional Jira email only for Jira-originated runs", marker)
 					assert.Contains(t, section, "jira-client-id: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}", "%s must pass the OAuth client ID only for Jira-originated runs", marker)
@@ -833,6 +842,28 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 	assert.Contains(t, action, "  jira-client-secret:\n", "action.yml must declare jira-client-secret")
 }
 
+func TestFixJiraOriginLookupPrecedesSecretDelivery(t *testing.T) {
+	body := string(loadRepoFile(".github/workflows/reusable-dispatch.yml")(t))
+	start := strings.Index(body, "\n  fix:\n")
+	require.Greater(t, start, 0)
+	section := body[start:]
+	end := strings.Index(section, "\n  retro:\n")
+	require.Greater(t, end, 0)
+	section = section[:end]
+	check := strings.Index(section, "- name: Resolve fix Jira origin")
+	assert.Greater(t, check, strings.Index(section, "run: bash .defaults/.github/scripts/check-fix-eligibility.sh"))
+	assert.Less(t, check, strings.Index(section, "- name: Checkout target repository at PR HEAD"))
+	assert.Less(t, check, strings.Index(section, "- name: Run fix agent"))
+	lookup := extractStepSection(t, section, "Resolve fix Jira origin")
+	assert.Contains(t, lookup, "fullsend resolve-fix-jira-origin")
+	assert.Contains(t, lookup, "GH_TOKEN: ${{ steps.app-token.outputs.token }}")
+	assert.NotContains(t, lookup, "secrets.", "origin lookup receives no Jira secret")
+	assert.NotContains(t, lookup, "gh api", "forge reads belong in forge.Client")
+	install := extractStepSection(t, section, "Install Fullsend for Jira origin lookup")
+	assert.Contains(t, install, "agent: __install_only__")
+	assert.NotContains(t, install, "secrets.")
+}
+
 // TestRunnerSecretsThreading validates the in-repo half of the
 // FULLSEND_GITHUB_RUNNER_SECRETS channel (ADR 0136): the scaffold shim forwards
 // the secret with its one fixed line, the composite action reads its
@@ -859,6 +890,7 @@ func TestRunnerSecretsThreading(t *testing.T) {
 	}
 
 	stage := actionStep("Stage runner secrets")
+	assert.Contains(t, stage, "inputs.agent != '__install_only__'", "install-only calls must not stage runner secrets")
 	assert.Contains(t, stage, "id: runner-secrets\n")
 	assert.Contains(t, stage, "FULLSEND_GITHUB_RUNNER_SECRETS: ${{ inputs.runner_secrets }}",
 		"the staging step must carry runner_secrets in its own env")
@@ -867,6 +899,7 @@ func TestRunnerSecretsThreading(t *testing.T) {
 		"runner_secrets must reach no composite step other than Stage runner secrets")
 
 	run := actionStep("Run fullsend")
+	assert.Contains(t, run, "if: inputs.agent != '__install_only__'", "install-only calls must not execute an agent")
 	assert.Contains(t, run, "FULLSEND_GITHUB_RUNNER_SECRETS_FILE: ${{ steps.runner-secrets.outputs.path }}",
 		"Run fullsend step must receive the staged file path")
 	assert.NotContains(t, run, "FULLSEND_GITHUB_RUNNER_SECRETS:", "Run fullsend step must not receive the bundle itself")
@@ -885,7 +918,7 @@ func TestRunnerSecretsThreading(t *testing.T) {
 	for _, wf := range []string{".github/workflows/reusable-dispatch.yml", ".github/workflows/reusable-prioritize.yml"} {
 		body := string(loadRepoFile(wf)(t))
 		assert.Contains(t, body, "\n      FULLSEND_GITHUB_RUNNER_SECRETS:\n", "%s must declare FULLSEND_GITHUB_RUNNER_SECRETS", wf)
-		runSteps := strings.Count(body, "\n          agent: ")
+		runSteps := strings.Count(body, "\n          agent: ") - strings.Count(body, "\n          agent: __install_only__\n")
 		require.Positive(t, runSteps, "%s must have fullsend run steps", wf)
 		assert.Equal(t, runSteps, strings.Count(body, "runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}"),
 			"%s: every fullsend run step must pass runner_secrets", wf)
@@ -2242,7 +2275,7 @@ func TestGCPSetupOccursInsideSingleRun(t *testing.T) {
 						assert.Equal(t, "env.FULLSEND_LEGACY_GCP_SETUP == 'true'", step.If)
 						assert.Equal(t, "${{ inputs.fullsend_version != '' && secrets.FULLSEND_GCP_WIF_PROVIDER != '' && secrets.FULLSEND_GCP_PROJECT_ID != '' }}", job.Env["FULLSEND_LEGACY_GCP_SETUP"])
 					}
-					if step.Uses == "./.defaults/" {
+					if step.Uses == "./.defaults/" && step.With["agent"] != "__install_only__" {
 						found = true
 						assert.Equal(t, "${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}", step.With["gcp_wif_provider"])
 						assert.Equal(t, "${{ secrets.FULLSEND_GCP_PROJECT_ID }}", step.With["gcp_project_id"])

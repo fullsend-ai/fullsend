@@ -57,6 +57,7 @@ var (
 // longer derives from any emitter, so the descriptions cannot go stale.
 var sandboxEnvGates = map[string]string{
 	"FULLSEND_SLUG":               "the harness sets a slug",
+	"FULLSEND_JIRA_ORIGIN":        "a GitHub or GitLab fix run stages its Jira-origin lookup result",
 	"FULLSEND_OUTPUT_SCHEMA":      "an output schema is configured (validation_loop.schema, or the legacy FULLSEND_OUTPUT_SCHEMA runner env) and its file uploads into the sandbox",
 	"FULLSEND_OUTPUT_FILE":        "the legacy runner_env FULLSEND_OUTPUT_FILE is set",
 	"FULLSEND_FETCH_URL":          "the runtime fetch service is enabled (ADR 0038)",
@@ -105,6 +106,7 @@ func TestEnvManifestCollector(t *testing.T) {
 			"FULLSEND_FETCH_TOKEN",
 			"FULLSEND_FETCH_URL",
 			"FULLSEND_ITERATION_DEADLINE",
+			"FULLSEND_JIRA_ORIGIN",
 			"FULLSEND_OUTPUT_FILE",
 			"FULLSEND_OUTPUT_SCHEMA",
 			"FULLSEND_SLUG",
@@ -255,6 +257,7 @@ func TestEnvManifestCollector(t *testing.T) {
 			"FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN",
 			"FULLSEND_INFERENCE_GATEWAY_API_KEY",
 			"FULLSEND_ITERATION_DEADLINE",
+			"FULLSEND_JIRA_ORIGIN",
 			"FULLSEND_OPENAI_API_KEY",
 			"FULLSEND_OPENAI_AUDIENCE",
 			"FULLSEND_OPENAI_IDENTITY_PROVIDER_ID",
@@ -406,6 +409,10 @@ func collectSandboxEnvManifest(t *testing.T) *envmanifest.Manifest {
 	}
 
 	iterationCmd := iterationEnvCommand(30, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), envManifestTraceparent)
+	origin := fixJiraOrigin{Status: "no_origin"}
+	for _, key := range sandboxEnvFileKeys(t, "printf '%s\\n' "+shellQuote(origin.envLine())+" > "+shellQuote(sandbox.SandboxWorkspace+"/.env")) {
+		conditional[key] = true
+	}
 	for _, key := range sandboxEnvFileKeys(t, iterationCmd) {
 		if !alwaysKeys[key] {
 			conditional[key] = true

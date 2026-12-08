@@ -388,10 +388,12 @@ request](#if-you-rerun-without-closing-the-pull-request) for what happens.
 
 3. Wait for the fix agent's new commits on the same pull request.
 
-The fix agent reads the pull request and your comment. It does not read the
-Jira issue, so it does not see an edit you made there. Restate the change in
-the comment. The Jira issue shows no update for this step, because fix does
-not write to Jira (see
+Older fix agents read the pull request and your comment without rereading
+Jira, so restate changed requirements in the comment. Provider-backed fix
+agents can receive Jira access through the platform's
+[origin gate](../../cli/run.md#jira-origin-in-fix-runs); this needs the
+companion agent release and a compatible Fullsend deployment. The Jira issue
+shows no update for this step, because fix does not write to Jira (see
 [Where built-in agent results appear](#where-built-in-agent-results-appear)).
 
 #### Check whether a code run has ended
@@ -563,7 +565,16 @@ A Jira-sourced run fails closed. It stops before the sandbox starts, rather than
 | `fullsend run --offline` | The run stops: the gateway address needs a network lookup |
 | `connections.jira` (or `tracker.jira`) connection settings missing or invalid (for example `base_url` or `api_url` not `https`, or with credentials, a query, or a fragment) | The run stops; the URL is never printed |
 
-Reference these variables only in a harness overlay that applies to Jira runs (`when: 'has(event.source) && event.source.system == "jira"'`). On a GitHub- or GitLab-sourced run, fullsend leaves them as they are, and an unset reference fails the run. The URLs and the email identify the site and the account; they are not authentication secrets. A [runner secret](../../cli/run.md#runner-secrets) (a key in `FULLSEND_GITHUB_RUNNER_SECRETS`) cannot override `JIRA_API_URL`, `JIRA_BASE_URL` or `JIRA_USER_EMAIL`.
+Reference these variables in overlays for Jira-sourced runs, or in a fix
+harness using the origin-gated built-in `jira` provider. For a fix run with
+a valid origin marker and matching Jira configuration, Fullsend initializes
+the same URL and account metadata without changing the event source or
+status routing. Other forge-sourced runs leave these variables unchanged;
+an unset reference fails validation. The URLs and email are not secrets.
+A [runner secret](../../cli/run.md#runner-secrets) cannot override
+`JIRA_API_URL`, `JIRA_BASE_URL`, or `JIRA_USER_EMAIL`. See
+[Jira origin in fix runs](../../cli/run.md#jira-origin-in-fix-runs) for the
+workflow credential gate and companion agent requirements.
 
 For sandboxed use, the network profile must allow the gateway host. The built-in agents' `jira-ro` provider profile allows `api.atlassian.com`. The legacy `atlassian-cloud` profile below allows only `*.atlassian.net`, so it serves bot-user calls to the site URL only.
 
@@ -714,7 +725,10 @@ write results to the Jira issue. See
 or CI/CD variables (see [Jira polling](../../cli/repos.md#jira-polling)).
 They reach the poller and Jira-originated agent runs through their own path,
 not through `FULLSEND_GITHUB_RUNNER_SECRETS`, because that bundle refuses
-every `FULLSEND_*` name. The runtime mapping is:
+every `FULLSEND_*` name. The managed fix workflow also forwards them after
+checking the live PR/MR's Jira origin; the runtime rechecks before attaching
+the provider. A fix without an available origin receives no Jira provider.
+The runtime mapping is:
 
 | Hop | API token | OAuth 2.0 client credentials |
 |---|---|---|

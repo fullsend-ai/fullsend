@@ -261,6 +261,10 @@
           "description": "writeIterationEnv succeeds; the run warns and continues when it fails"
         },
         {
+          "const": "FULLSEND_JIRA_ORIGIN",
+          "description": "a GitHub or GitLab fix run stages its Jira-origin lookup result"
+        },
+        {
           "const": "FULLSEND_OUTPUT_FILE",
           "description": "the legacy runner_env FULLSEND_OUTPUT_FILE is set"
         },
@@ -407,6 +411,7 @@
         "FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN",
         "FULLSEND_INFERENCE_GATEWAY_API_KEY",
         "FULLSEND_ITERATION_DEADLINE",
+        "FULLSEND_JIRA_ORIGIN",
         "FULLSEND_OPENAI_API_KEY",
         "FULLSEND_OPENAI_AUDIENCE",
         "FULLSEND_OPENAI_IDENTITY_PROVIDER_ID",
