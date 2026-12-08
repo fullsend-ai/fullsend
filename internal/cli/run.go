@@ -1317,6 +1317,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// working without a credential (#9860 review).
 	jiraFilingRequested := harnessRequestsJiraFiling(h, runnerExpander) &&
 		!harnessRetroSummaryOnly(h, runnerExpander)
+	// The OAuth 2.0 client-credential alternative to FULLSEND_JIRA_TOKEN is
+	// read by jira_auth_select under its FULLSEND_ names, and those names are
+	// inheritedScriptDenyKeys, so only a mapping the harness declares reaches
+	// the scripts. Judge it from the declared env.runner values, expanded like
+	// env.runner so a pair mapped from the runner-secret bundle counts,
+	// instead of the process environment: a runner-secret-mapped pair never
+	// appears there, and a process-environment pair the harness does not map
+	// never reaches a script (#9860 review).
+	oauthPairConfigured := harnessJiraOAuthPairConfigured(h, runnerExpander)
 	lookup := func(key string) (string, bool) {
 		if key == "FULLSEND_DIR" {
 			return absFullsendDir, true
@@ -1327,7 +1336,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// the reference as an unresolvable variable and fails validation.
 		// The run source and the harness's Jira-filing opt-in decide whether
 		// the Jira credential is required (#9860).
-		return harnessEnvLookupForSource(key, sOpts.trackerSource, jiraFilingRequested)
+		return harnessEnvLookupForSource(key, sOpts.trackerSource, jiraFilingRequested, oauthPairConfigured)
 	}
 	// Runner secrets (ADR 0136) may be referenced only from env.runner.
 	// Refuse every other reference first, so the secret-aware lookup below
@@ -1441,7 +1450,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// before the pre-script (#9860 review).
 	if jiraFilingRequested && !jiraCredentialConfigured(effectiveRunnerEnv) {
 		printer.StepFail("Jira filing requested but no Jira credential reaches the scripts")
-		return fmt.Errorf("harness sets FULLSEND_TRACKER=jira but provides no Jira credential its scripts can read: map %s (or %s) from a repository secret in env.runner, or both %s and %s",
+		return fmt.Errorf("harness sets FULLSEND_TRACKER=jira but provides no Jira credential its scripts can read: map JIRA_TOKEN from a repository secret in env.runner (%s: \"${%s}\"), or both %s and %s",
 			"JIRA_TOKEN", jira.TokenEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar)
 	}
 	// NOTE: after this point h.RunnerEnv contains the merged effective set
@@ -3894,18 +3903,18 @@ var optionalHarnessEnvKeys = map[string]bool{
 
 // isOptionalHarnessEnvKey reports whether a harness ${VAR} reference to key
 // resolves even when key is unset: an optionalHarnessEnvKeys entry, or
-// FULLSEND_JIRA_TOKEN on a deployment that authenticates with OAuth 2.0
-// client credentials instead, so one harness can declare both credential
-// types (#9176). The OAuth alternative counts only as a complete pair: one
-// half of the pair cannot mint an access token, so a deployment that sets
-// just one of the client keys leaves the token required (#9860 review).
-func isOptionalHarnessEnvKey(key string) bool {
+// FULLSEND_JIRA_TOKEN when oauthConfigured reports that the host-side script
+// environment carries the complete OAuth 2.0 client-credential pair the
+// scripts can authenticate with instead, so one harness can declare both
+// credential types (#9176). The OAuth alternative counts only as a complete
+// pair: one half of the pair cannot mint an access token, so a run that
+// supplies just one of the client keys leaves the token required (#9860
+// review).
+func isOptionalHarnessEnvKey(key string, oauthConfigured bool) bool {
 	if optionalHarnessEnvKeys[key] {
 		return true
 	}
-	return key == jira.TokenEnvVar &&
-		strings.TrimSpace(os.Getenv(jira.ClientIDEnvVar)) != "" &&
-		strings.TrimSpace(os.Getenv(jira.ClientSecretEnvVar)) != ""
+	return key == jira.TokenEnvVar && oauthConfigured
 }
 
 // isOptionalHarnessEnvKeyForSource reports whether key may be unset for a run
@@ -3919,7 +3928,12 @@ func isOptionalHarnessEnvKey(key string) bool {
 // that opts in with FULLSEND_TRACKER=jira: it asks the agent to authenticate
 // before it can post anything, so validation refuses the run instead of
 // letting the pre-script exit with no forge summary (#9860 review).
-func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool {
+// oauthConfigured reports whether the script environment carries the complete
+// OAuth 2.0 client-credential pair; callers derive it from the harness or the
+// effective runner env, never from the fullsend process environment, because
+// a process-environment pair the harness does not map never reaches a script
+// (#9860 review).
+func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling, oauthConfigured bool) bool {
 	// Resolve a script-facing alias before the optionality test so the script
 	// name inherits the optionality of the host variable it expands from:
 	// JIRA_TOKEN -> FULLSEND_JIRA_TOKEN, whose optionality the source/opt-in
@@ -3928,7 +3942,7 @@ func isOptionalHarnessEnvKeyForSource(key, source string, jiraFiling bool) bool 
 	if alias, ok := optionalHarnessEnvScriptAliases[key]; ok {
 		key = alias
 	}
-	if isOptionalHarnessEnvKey(key) {
+	if isOptionalHarnessEnvKey(key, oauthConfigured) {
 		return true
 	}
 	if key != jira.TokenEnvVar {
@@ -3989,10 +4003,23 @@ func harnessRunnerEnvValue(h *harness.Harness, key string) (string, bool) {
 // expanded the same way env.runner is, so FULLSEND_TRACKER: "${SOME_VAR}"
 // with SOME_VAR=jira counts as the opt-in; a nil expander leaves the raw
 // value (#9860 review).
+//
+// An undeclared FULLSEND_TRACKER falls back to the environment the pre- and
+// post-scripts inherit, exactly as harnessRetroSummaryOnly resolves an
+// undeclared RETRO_MODE: the scripts read
+// FULLSEND_TRACKER="${FULLSEND_TRACKER:-${FULLSEND_FORGE}}", and neither name
+// is an inheritedScriptDenyKeys entry, so a workflow- or GitLab-project-level
+// FULLSEND_TRACKER=jira opts in just as a declared one does. Ignoring it
+// would skip the credential gate and let the pre-script exit after the run
+// started, the silent no-forge-summary failure #9860 fixes (#9860 review).
 func harnessRequestsJiraFiling(h *harness.Harness, expand func(string) string) bool {
-	tracker, _ := harnessRunnerEnvValue(h, "FULLSEND_TRACKER")
+	tracker, declared := harnessRunnerEnvValue(h, "FULLSEND_TRACKER")
 	if expand != nil {
-		tracker = expandRunnerEntry("FULLSEND_TRACKER", tracker, expand)
+		if declared {
+			tracker = expandRunnerEntry("FULLSEND_TRACKER", tracker, expand)
+		} else {
+			tracker = expand("FULLSEND_TRACKER")
+		}
 	}
 	return strings.EqualFold(strings.TrimSpace(tracker), "jira")
 }
@@ -4022,13 +4049,55 @@ func harnessRetroSummaryOnly(h *harness.Harness, expand func(string) string) boo
 // gets no variable rather than an empty one. It covers the script-facing
 // aliases too: an empty JIRA_TOKEN or JIRA_USER_EMAIL mapping of an optional
 // host variable is dropped the same way. The shared Jira client trims the
-// credentials the same way before choosing the auth mode.
+// credentials the same way before choosing the auth mode. The OAuth
+// alternative is read from runnerEnv itself — the environment the scripts
+// receive — so a pair that exists only in the fullsend process environment
+// never makes the token optional (#9860 review). It is resolved before the
+// loop because an empty client-credential entry is dropped in the same pass.
 func dropEmptyOptionalRunnerEnv(runnerEnv map[string]string, source string, jiraFiling bool) {
+	oauthConfigured := jiraOAuthPairConfigured(runnerEnv)
 	for k, v := range runnerEnv {
-		if isOptionalHarnessEnvKeyForSource(k, source, jiraFiling) && strings.TrimSpace(v) == "" {
+		if isOptionalHarnessEnvKeyForSource(k, source, jiraFiling, oauthConfigured) && strings.TrimSpace(v) == "" {
 			delete(runnerEnv, k)
 		}
 	}
+}
+
+// jiraOAuthPairConfigured reports whether env carries a complete OAuth 2.0
+// client-credential pair, the alternative to FULLSEND_JIRA_TOKEN. Only an
+// entry in the script environment counts: the client-credential names are
+// inheritedScriptDenyKeys, so a value that exists only in the fullsend
+// process environment never reaches a host-side script and cannot stand in
+// for the token (#9860 review). One half of the pair cannot mint an access
+// token, so it does not count either.
+func jiraOAuthPairConfigured(env map[string]string) bool {
+	return strings.TrimSpace(env[jira.ClientIDEnvVar]) != "" &&
+		strings.TrimSpace(env[jira.ClientSecretEnvVar]) != ""
+}
+
+// harnessJiraOAuthPairConfigured reports whether the harness supplies its
+// host-side scripts with a complete OAuth 2.0 client-credential pair. It
+// reads the declared env.runner values (falling back to the deprecated
+// runner_env like harnessRunnerEnvValue) and expands them the way env.runner
+// is expanded, so a pair mapped from the runner-secret bundle counts even
+// though neither name appears in the fullsend process environment (#9860
+// review). Only a declared mapping counts: the names are
+// inheritedScriptDenyKeys, so an unmapped process-environment pair never
+// reaches a script.
+func harnessJiraOAuthPairConfigured(h *harness.Harness, expand func(string) string) bool {
+	keys := append(append([]string{}, jiraScriptClientIDKeys...), jiraScriptClientSecretKeys...)
+	declared := make(map[string]string, len(keys))
+	for _, key := range keys {
+		v, ok := harnessRunnerEnvValue(h, key)
+		if !ok {
+			continue
+		}
+		if expand != nil {
+			v = expandRunnerEntry(key, v, expand)
+		}
+		declared[key] = v
+	}
+	return jiraOAuthPairConfigured(declared)
 }
 
 // jiraScriptTokenKeys are the effective-runner-env keys that carry a Jira
@@ -4200,21 +4269,27 @@ func expandRunnerEntry(key, v string, expander func(string) string) string {
 // with no run source (tests, and the strict default). Denied keys return
 // false so a harness that references them fails validation rather than
 // expanding empty. Keys isOptionalHarnessEnvKey matches always resolve, to
-// their value or empty.
+// their value or empty. It knows of no harness, so it cannot see a declared
+// OAuth client-credential pair and keeps FULLSEND_JIRA_TOKEN required; the
+// run path uses harnessEnvLookupForSource with the harness-derived value.
 func harnessEnvLookup(key string) (string, bool) {
-	return harnessEnvLookupForSource(key, string(normevent.SystemJira), false)
+	return harnessEnvLookupForSource(key, string(normevent.SystemJira), false, false)
 }
 
 // harnessEnvLookupForSource is harnessEnvLookup for a run whose normalized
 // source is source and whose harness does or does not opt in to Jira filing.
 // It is the lookup fullsend run uses, so a Jira overlay on a forge-originated
 // run may reference an absent FULLSEND_JIRA_TOKEN unless the overlay asks to
-// file in Jira (#9860).
-func harnessEnvLookupForSource(key, source string, jiraFiling bool) (string, bool) {
+// file in Jira (#9860). oauthConfigured reports whether the harness supplies
+// the complete OAuth 2.0 client-credential pair to its scripts
+// (harnessJiraOAuthPairConfigured); the process environment is deliberately
+// not consulted, because a pair the harness does not map never reaches a
+// script (#9860 review).
+func harnessEnvLookupForSource(key, source string, jiraFiling, oauthConfigured bool) (string, bool) {
 	if harnessExpansionDenied(key) {
 		return "", false
 	}
-	if isOptionalHarnessEnvKeyForSource(key, source, jiraFiling) {
+	if isOptionalHarnessEnvKeyForSource(key, source, jiraFiling, oauthConfigured) {
 		return os.Getenv(key), true
 	}
 	return os.LookupEnv(key)
