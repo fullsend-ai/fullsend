@@ -209,7 +209,8 @@ type claudeModelUsage struct {
 // model; ReasoningTokens is likewise the sum of thinkingTokens across entries.
 // Otherwise the parent-only usage block and the parser's reasoningTokens are
 // used as before. Requests is left zero: the result event has no counterpart for it.
-// The cost counts as reported only when the result carries total_cost_usd.
+// The cost counts as reported only when the result carries total_cost_usd;
+// without it each model's cost is 0 too, as a cost not reported always is.
 func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 	res := ResultEvent{
 		NumTurns:                 re.NumTurns,
@@ -238,15 +239,20 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 		res.CacheCreationInputTokens += u.CacheCreationInputTokens
 		res.CacheReadInputTokens += u.CacheReadInputTokens
 		res.ReasoningTokens += u.ThinkingTokens
+		// Each model's costUSD comes in the same result as total_cost_usd,
+		// so it is reported when that is. Without it the iteration's cost is
+		// 0, and so is each model's, so the entries still sum to it.
+		cost := u.CostUSD
+		if !res.CostReported {
+			cost = 0
+		}
 		res.PerModelUsage[model] = ModelUsage{
 			InputTokens:              u.InputTokens,
 			OutputTokens:             u.OutputTokens,
 			CacheCreationInputTokens: u.CacheCreationInputTokens,
 			CacheReadInputTokens:     u.CacheReadInputTokens,
-			CostUSD:                  u.CostUSD,
-			// Each model's costUSD comes in the same result as
-			// total_cost_usd, so it is reported when that is.
-			CostReported: res.CostReported,
+			CostUSD:                  cost,
+			CostReported:             res.CostReported,
 		}
 	}
 	return res

@@ -65,7 +65,9 @@ func TestFoldPiSubagentUsage_CostReportedPerRecord(t *testing.T) {
 	assert.False(t, m.PerModelUsage[unpriced].CostReported, "a child whose model has no price: 0 for tokens it used")
 	assert.False(t, m.PerModelUsage[silent].CostReported, "a child whose messages carried no cost")
 	assert.True(t, m.PerModelUsage[parent].CostReported, "a same-model child that used nothing leaves the parent's entry reported")
+	assert.False(t, m.PerModelUsage[parent].CostMissing)
 	assert.True(t, m.CostReported)
+	assert.True(t, m.CostMissing, "the unpriced and silent children leave the iteration partial")
 	assert.InDelta(t, 1.52, m.TotalCostUSD, 1e-9)
 }
 
@@ -84,21 +86,24 @@ func TestFoldPiSubagentUsage_IterationCostReported(t *testing.T) {
 	priced := rec(child, `{"input":10,"output":2,"cost":0.02,"costReported":true}`)
 	unpriced := rec(child, `{"input":10,"output":2,"cost":0,"costReported":true}`)
 	const empty = `{"input":0,"output":0,"cost":0,"costReported":true}`
+	// partial: reported for some usage that used tokens, but not all.
 	for _, tc := range []struct {
 		name           string
 		parentReported bool
 		lines          string
 		want           bool
+		partial        bool
 	}{
-		{"the parent alone, reported", true, "", true},
-		{"the parent alone, not reported", false, "", false},
-		{"a parent that reported none, with a child that did", false, priced, true},
-		{"a reported parent, with a child that reported none", true, unpriced, true},
-		{"neither reported", false, unpriced, false},
-		{"an unpriced parent, with a child that used nothing on another model", false, rec(child, empty), false},
-		{"an unpriced parent, with a child that used nothing on the parent's model", false, rec(parent, empty), false},
+		{"the parent alone, reported", true, "", true, false},
+		{"the parent alone, not reported", false, "", false, false},
+		{"a reported parent, with a child that did", true, priced, true, false},
+		{"a parent that reported none, with a child that did", false, priced, true, true},
+		{"a reported parent, with a child that reported none", true, unpriced, true, true},
+		{"neither reported", false, unpriced, false, false},
+		{"an unpriced parent, with a child that used nothing on another model", false, rec(child, empty), false, false},
+		{"an unpriced parent, with a child that used nothing on the parent's model", false, rec(parent, empty), false, false},
 		{"a parent that reported none, with a child whose cost has no flag", false,
-			rec(child, `{"input":10,"output":2,"cost":0.02}`), true},
+			rec(child, `{"input":10,"output":2,"cost":0.02}`), true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -108,6 +113,7 @@ func TestFoldPiSubagentUsage_IterationCostReported(t *testing.T) {
 			}
 			foldPiSubagentUsage([]byte(tc.lines), parent, m)
 			assert.Equal(t, tc.want, m.CostReported)
+			assert.Equal(t, tc.partial, m.CostMissing, "partial")
 			if !m.CostReported {
 				assert.Zero(t, m.TotalCostUSD, "an iteration that is not reported has a total of 0")
 				assert.False(t, m.PerModelUsage[parent].CostReported, "the parent's entry")
@@ -118,31 +124,38 @@ func TestFoldPiSubagentUsage_IterationCostReported(t *testing.T) {
 
 // TestModelUsageAdd_CostReported: an entry's cost is reported when a record
 // added to it that used tokens or cost was; one that was not adds a cost of
-// 0. A record that used nothing counts only while no record has used any.
+// 0. A record that used nothing counts only while no record has used any. A
+// reported entry with a record that used tokens and reported no cost is
+// partial.
 func TestModelUsageAdd_CostReported(t *testing.T) {
 	t.Parallel()
 	reported := ModelUsage{Requests: 1, InputTokens: 10, CostUSD: 0.5, CostReported: true}
 	unreported := ModelUsage{Requests: 1, InputTokens: 10}
+	partial := ModelUsage{Requests: 1, InputTokens: 20, CostUSD: 0.5, CostReported: true, CostMissing: true}
 	emptyReported := ModelUsage{Requests: 1, CostReported: true}
 	emptyUnreported := ModelUsage{Requests: 1}
 	for _, tc := range []struct {
 		name    string
 		records []ModelUsage
 		want    bool
+		partial bool
 	}{
-		{"one reported record", []ModelUsage{reported}, true},
-		{"one unreported record", []ModelUsage{unreported}, false},
-		{"all reported", []ModelUsage{reported, reported}, true},
-		{"an unreported record first", []ModelUsage{unreported, reported}, true},
-		{"an unreported record last", []ModelUsage{reported, unreported}, true},
-		{"none reported", []ModelUsage{unreported, unreported}, false},
-		{"an empty reported record first, then an unreported one", []ModelUsage{emptyReported, unreported}, false},
-		{"an unreported record, then an empty reported one", []ModelUsage{unreported, emptyReported}, false},
-		{"an empty reported record, then a reported one", []ModelUsage{emptyReported, reported}, true},
-		{"a reported record, then an empty unreported one", []ModelUsage{reported, emptyUnreported}, true},
-		{"only an empty reported record", []ModelUsage{emptyReported}, true},
-		{"empty records, one reported", []ModelUsage{emptyUnreported, emptyReported}, true},
-		{"only an empty unreported record", []ModelUsage{emptyUnreported}, false},
+		{"one reported record", []ModelUsage{reported}, true, false},
+		{"one unreported record", []ModelUsage{unreported}, false, false},
+		{"all reported", []ModelUsage{reported, reported}, true, false},
+		{"an unreported record first", []ModelUsage{unreported, reported}, true, true},
+		{"an unreported record last", []ModelUsage{reported, unreported}, true, true},
+		{"none reported", []ModelUsage{unreported, unreported}, false, false},
+		{"an empty reported record first, then an unreported one", []ModelUsage{emptyReported, unreported}, false, false},
+		{"an unreported record, then an empty reported one", []ModelUsage{unreported, emptyReported}, false, false},
+		{"an empty reported record, then a reported one", []ModelUsage{emptyReported, reported}, true, false},
+		{"a reported record, then an empty unreported one", []ModelUsage{reported, emptyUnreported}, true, false},
+		{"only an empty reported record", []ModelUsage{emptyReported}, true, false},
+		{"empty records, one reported", []ModelUsage{emptyUnreported, emptyReported}, true, false},
+		{"only an empty unreported record", []ModelUsage{emptyUnreported}, false, false},
+		{"a partial record stays partial", []ModelUsage{partial}, true, true},
+		{"a reported record, then a partial one", []ModelUsage{reported, partial}, true, true},
+		{"a partial record, then a reported one", []ModelUsage{partial, reported}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -151,10 +164,36 @@ func TestModelUsageAdd_CostReported(t *testing.T) {
 				u.Add(r)
 			}
 			assert.Equal(t, tc.want, u.CostReported)
+			assert.Equal(t, tc.partial, u.CostMissing, "partial")
 			assert.Equal(t, len(tc.records), u.Requests)
 			if !u.CostReported {
 				assert.Zero(t, u.CostUSD, "an entry that is not reported has a cost of 0")
 			}
+		})
+	}
+}
+
+// TestModelUsageUsed pins what counts as usage: any token counter, reasoning
+// included, or a cost above 0.
+func TestModelUsageUsed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		u    ModelUsage
+		want bool
+	}{
+		{"nothing", ModelUsage{}, false},
+		{"requests only", ModelUsage{Requests: 1}, false},
+		{"input", ModelUsage{InputTokens: 1}, true},
+		{"output", ModelUsage{OutputTokens: 1}, true},
+		{"cache creation", ModelUsage{CacheCreationInputTokens: 1}, true},
+		{"cache read", ModelUsage{CacheReadInputTokens: 1}, true},
+		{"reasoning only", ModelUsage{ReasoningTokens: 1}, true},
+		{"cost only", ModelUsage{CostUSD: 0.01}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, tc.u.used())
 		})
 	}
 }

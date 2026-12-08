@@ -384,6 +384,8 @@ func TestPiRuntimeRun_NoSubagentUsageLeavesMetricsAlone(t *testing.T) {
 	}, ui.New(os.Stderr), time.Now(), &metrics)
 	require.NoError(t, err)
 	assert.InDelta(t, 0.015, metrics.TotalCostUSD, 0.001)
+	assert.True(t, metrics.CostReported, "Run keeps the parser's cost status")
+	assert.False(t, metrics.CostMissing)
 	// The parent's own entry is still recorded: iterations are summed, so
 	// an iteration missing from the breakdown makes the run's
 	// per_model_usage stop matching its totals.

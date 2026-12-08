@@ -109,13 +109,16 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		CacheReadInputTokens:     m.CacheReadInputTokens,
 		CostUSD:                  m.TotalCostUSD,
 		CostReported:             m.CostReported,
+		CostMissing:              m.CostMissing,
 	}
 	addUsage(parentSpec, parentUsage)
 	// The iteration's status merges the same way as an entry's: reported
 	// when the parent's or any child's cost was, leaving out a record that
-	// used nothing while another used tokens. One that was not reported has
-	// a cost of 0, so an iteration that is not reported still has a total of
-	// 0, and each usage <model> span shows which model's cost is missing.
+	// used nothing while another used tokens, and missing part of its cost
+	// when one that used tokens was not reported. One that was not reported
+	// has a cost of 0, so an iteration that is not reported still has a
+	// total of 0, and each usage <model> span shows which model's cost is
+	// missing.
 	iteration := parentUsage
 	for _, rec := range records {
 		key := strings.TrimSpace(rec.Model)
@@ -147,6 +150,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 	}
 	m.PerModelUsage = per
 	m.CostReported = iteration.CostReported
+	m.CostMissing = iteration.CostMissing
 	return len(records), skipped
 }
 

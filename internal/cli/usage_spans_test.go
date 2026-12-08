@@ -364,29 +364,42 @@ func TestEmitPerModelUsageSpans_CarryCostStatus(t *testing.T) {
 	_, parent := tp.Tracer("test").Start(context.Background(), "agent")
 
 	m := mixedVertexXAIGoogleMetrics()
-	m.CostReported = true
+	m.CostReported, m.CostMissing = true, true
 	want := map[string]CostStatus{
 		"anthropic-vertex/claude-sonnet-5": costStatusReported,
-		"xai-vertex/xai/grok-4.6":          costStatusReported,
+		"xai-vertex/xai/grok-4.6":          costStatusPartial,
 		"google-vertex/gemini-3.8-flash":   costStatusNotReported,
 	}
+	wantCost := map[string]float64{}
 	for spec, status := range want {
 		u := m.PerModelUsage[spec]
-		u.CostReported = status == costStatusReported
+		u.CostReported = status != costStatusNotReported
+		u.CostMissing = status == costStatusPartial
+		if !u.CostReported {
+			// A cost that was not reported is 0.
+			m.TotalCostUSD -= u.CostUSD
+			u.CostUSD = 0
+		}
 		m.PerModelUsage[spec] = u
+		wantCost[spec] = roundUSD(u.CostUSD)
 	}
 	emitPerModelUsageSpans(parent, "anthropic-vertex", "pi", m, nil)
 	parent.End()
 
 	got := map[string]CostStatus{}
+	gotCost := map[string]float64{}
 	for _, sp := range rec.Ended() {
 		if sp.Name() == "agent" {
 			continue
 		}
 		attrs := spanAttrMap(sp)
-		got[attrs[attrUsageModelSpec].AsString()] = CostStatus(attrs[attrCostStatus].AsString())
+		spec := attrs[attrUsageModelSpec].AsString()
+		got[spec] = CostStatus(attrs[attrCostStatus].AsString())
+		gotCost[spec] = attrs["fullsend.cost_usd"].AsFloat64()
 	}
 	assert.Equal(t, want, got)
+	assert.Equal(t, wantCost, gotCost, "each component's cost goes with its status")
+	assert.Zero(t, gotCost["google-vertex/gemini-3.8-flash"])
 }
 
 func TestUsageSpanName_BoundsModel(t *testing.T) {

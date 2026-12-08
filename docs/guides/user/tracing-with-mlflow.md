@@ -108,7 +108,7 @@ keep the cost they were given.
 The authoritative cost figure is the runtime-reported `fullsend.cost_usd`
 attribute on `agent` spans (also in `run-telemetry.jsonl`), read with
 `fullsend.cost_status` on the same span. When the status is
-`not_reported`, or `partial` on the `run` span, the value leaves cost out
+`not_reported` or `partial`, the value leaves cost out
 rather than recording it as free; a `reported` `0` is the runtime's own
 figure. In those cases, or when you need a list-price figure rather than the
 runtime's reported estimate, compute it from the persisted token fields

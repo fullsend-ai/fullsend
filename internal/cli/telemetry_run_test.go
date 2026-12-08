@@ -874,15 +874,20 @@ func TestAgentSpanEndAttrs_CostStatus(t *testing.T) {
 	a = agentSpanEndAttrs(1, 0, "anthropic", "claude", &m)
 	assert.Contains(t, a, costStatusReported.attr())
 	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0))
+
+	m.TotalCostUSD, m.CostMissing = 0.25, true
+	a = agentSpanEndAttrs(1, 0, "anthropic-vertex", "pi", &m)
+	assert.Contains(t, a, costStatusPartial.attr(), "some usage reported no cost")
 }
 
 // TestAggregateRunMetrics_CostStatus: whether the run's cost was reported is
-// kept apart from its value. A run where only some iterations reported is
-// partial, and its total still sums those (#10006).
+// kept apart from its value. A run where only some iterations reported, or
+// where an iteration reported only part of its cost, is partial, and its
+// total still sums what was reported (#10006).
 func TestAggregateRunMetrics_CostStatus(t *testing.T) {
 	type iteration struct {
-		cost     float64
-		reported bool
+		cost              float64
+		reported, missing bool
 	}
 	for _, tc := range []struct {
 		name       string
@@ -890,17 +895,19 @@ func TestAggregateRunMetrics_CostStatus(t *testing.T) {
 		status     CostStatus
 		cost       float64
 	}{
-		{"codex reports no cost", []iteration{{0, false}}, costStatusNotReported, 0},
-		{"claude reports a cost of 0", []iteration{{0, true}}, costStatusReported, 0},
-		{"every iteration reports", []iteration{{0.25, true}, {0.5, true}}, costStatusReported, 0.75},
-		{"one iteration ended before its result", []iteration{{0.42, true}, {0, false}}, costStatusPartial, 0.42},
-		{"the first iteration ended before its result", []iteration{{0, false}, {0.42, true}}, costStatusPartial, 0.42},
-		{"no iteration reports", []iteration{{0, false}, {0, false}}, costStatusNotReported, 0},
+		{"codex reports no cost", []iteration{{0, false, false}}, costStatusNotReported, 0},
+		{"claude reports a cost of 0", []iteration{{0, true, false}}, costStatusReported, 0},
+		{"every iteration reports", []iteration{{0.25, true, false}, {0.5, true, false}}, costStatusReported, 0.75},
+		{"one iteration ended before its result", []iteration{{0.42, true, false}, {0, false, false}}, costStatusPartial, 0.42},
+		{"the first iteration ended before its result", []iteration{{0, false, false}, {0.42, true, false}}, costStatusPartial, 0.42},
+		{"no iteration reports", []iteration{{0, false, false}, {0, false, false}}, costStatusNotReported, 0},
+		{"every iteration reports only part", []iteration{{0.25, true, true}, {0.5, true, true}}, costStatusPartial, 0.75},
+		{"one iteration reports only part", []iteration{{0.25, true, false}, {0.5, true, true}}, costStatusPartial, 0.75},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var agg aggregateMetrics
 			for i, it := range tc.iterations {
-				m := agentruntime.RunMetrics{TotalCostUSD: it.cost, CostReported: it.reported}
+				m := agentruntime.RunMetrics{TotalCostUSD: it.cost, CostReported: it.reported, CostMissing: it.missing}
 				aggregateRunMetrics(&agg, &m, i+1)
 			}
 			assert.Equal(t, tc.status, agg.CostStatus)

@@ -408,7 +408,7 @@ tokens, request count, and cost. See
 | `fullsend.work_item_id` | `run` | Work item identity (e.g. `owner/repo#123`); primary cross-run correlation key |
 | `fullsend.agent` | `run` | Agent name |
 | `fullsend.cost_usd` | `run` (aggregated), `agent`, mixed-model `usage <model>` | Cost in USD, rounded to cents (see [Cost data contract](#cost-data-contract)). On mixed-model iterations the `agent` value is the iteration rollup and each `usage <model>` value is that component's share; do not sum both. When `fullsend.cost_status` is `not_reported`, as it always is on Codex, the value is `0` because no cost was reported, not because the run was free (see [Per-model usage components](#per-model-usage-components)). |
-| `fullsend.cost_status` | `run`, `agent`, mixed-model `usage <model>` | Whether the runtime reported the cost in `fullsend.cost_usd`: `reported`, or `not_reported` when it reported none (Codex, a Claude iteration stopped before its result, or a pi or OpenCode model with no price). On `run`, `partial` means only some iterations reported, and `fullsend.cost_usd` sums those. A `usage <model>` component carries its own entry's status, so a pi sub-agent whose model has no price is `not_reported` under a `reported` `agent` span; on pi the `agent` span is `reported` when the parent's or any sub-agent's cost was. Absent on a `run` span with no iteration. See [Cost data contract](#cost-data-contract) |
+| `fullsend.cost_status` | `run`, `agent`, mixed-model `usage <model>` | Whether the runtime reported the cost in `fullsend.cost_usd`: `reported`, or `not_reported` when it reported none (Codex, a Claude iteration stopped before its result, or a pi or OpenCode model with no price). `partial` means the runtime reported the cost of only some of the usage, and `fullsend.cost_usd` sums that part: on `run`, some iterations; on `agent` or `usage <model>`, some models or sub-agents. A `usage <model>` component carries its own entry's status, so a pi sub-agent whose model has no price is `not_reported` under a `partial` `agent` span. Absent on a `run` span with no iteration. See [Cost data contract](#cost-data-contract) |
 | `fullsend.usage.rollup` | `agent` | Present (`true`) on mixed-model iterations: this span is the parent/root rollup, not a billable component. Absent on single-model runs. |
 | `fullsend.usage.component` | `usage <model>` | Present (`true`) on each per-model usage child. Query this flag (not span name) to sum billable tokens/cost without the parent rollup. |
 | `fullsend.usage.model_spec` | `usage <model>` | The `per_model_usage` key that produced this child (`anthropic-vertex/claude-sonnet-5`, `xai-vertex/xai/grok-4.6`, `unknown`). |
@@ -567,8 +567,8 @@ that reads single-model `agent` spans and mixed-model components together.
 show three cases as unknown, not as zero or as complete.
 
 - **Cost that was not reported.** `fullsend.cost_status` is `not_reported`
-  on a span whose runtime reported no cost, and `partial` on a `run` span
-  where only some iterations did. On a Codex run `fullsend.cost_usd` is `0`
+  on a span whose runtime reported no cost, and `partial` on one where it
+  reported only part of it. On a Codex run `fullsend.cost_usd` is `0`
   on the `run` span, every `agent` span and every component, and each is
   marked `not_reported`; so is a Claude iteration interrupted before its
   result, and a pi or OpenCode model with no price. Show such a cost as not reported rather than as free, and
@@ -639,14 +639,21 @@ result event. `reported` means the runtime sent a cost value; fullsend does
 not check how the runtime priced it, and on pi and OpenCode it can be a
 price-list estimate.
 Each per-model entry has its own status: a Claude entry's comes from the
-same result event as the iteration's, and a pi sub-agent's from its own
-process, so a `usage <model>` component can differ from its `agent` span.
-A pi iteration is `reported` when the parent's or any sub-agent's cost was.
+same result event as the iteration's (its cost is `0` when that event has
+no `total_cost_usd`), and a pi sub-agent's from its own process, so a
+`usage <model>` component can differ from its `agent` span.
+An iteration or entry is `partial` when the cost was reported for some of
+its usage but not for other usage that used tokens: a pi parent on a model
+with no price and a priced sub-agent, or a pi or OpenCode fallback between
+a priced model and one with no price. pi and OpenCode check each message or
+step for this. A pi sub-agent's record is one sum from its own process, so
+a fallback inside a sub-agent is not seen.
 A record that used no tokens, such as a sub-agent whose first request
 failed, does not count while another record in the iteration or entry used
 tokens.
 A cost that was not reported is `0`, so a `not_reported` span or entry
-always has a cost of `0`.
+always has a cost of `0`, and a `partial` one covers only the part that was
+reported.
 
 The runtime-reported value includes whatever the provider prices — input
 tokens, output tokens, cache-creation tokens, cache-read tokens, and
@@ -669,8 +676,9 @@ run_total_cost_usd = sum(iteration.total_cost_usd for each completed iteration)
 This sum is the single aggregate cost for the run, used by every
 downstream surface. Its status, `cost_status` in `metrics.json` and
 `fullsend.cost_status` on the root `run` span, is `reported` when every
-iteration reported its cost, `not_reported` when none did, and `partial`
-otherwise. A `partial` sum covers only the iterations that reported.
+iteration reported all of its cost, `not_reported` when none reported any,
+and `partial` otherwise. A `partial` sum covers only the part that was
+reported.
 
 ### Rounding and precision by surface
 

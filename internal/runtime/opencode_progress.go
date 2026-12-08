@@ -117,6 +117,7 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 		numTurns        int
 		totalCostUSD    float64
 		sawCost         bool
+		sawUnpriced     bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -197,9 +198,16 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 			}
 			numTurns++
 			lastReason = evt.Part.Reason
+			stepCost := 0.0
 			if evt.Part.Cost != nil {
-				totalCostUSD += *evt.Part.Cost
+				stepCost = *evt.Part.Cost
+				totalCostUSD += stepCost
 				sawCost = true
+			}
+			t := evt.Part.Tokens
+			if t.Input+t.Output+t.Reasoning+t.Cache.Read+t.Cache.Write > 0 && stepCost <= 0 {
+				// A model with no price, for example after a fallback.
+				sawUnpriced = true
 			}
 			totalInput += evt.Part.Tokens.Input
 			totalOutput += evt.Part.Tokens.Output
@@ -245,10 +253,12 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 	// exit code.
 	isError := sawError || numTurns == 0
 	allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite + totalReasoning
+	reported := priceListCostReported(sawCost, totalCostUSD, allTokens)
 	onEvent(ResultEvent{
 		NumTurns:                 numTurns,
 		TotalCostUSD:             totalCostUSD,
-		CostReported:             priceListCostReported(sawCost, totalCostUSD, allTokens),
+		CostReported:             reported,
+		CostMissing:              reported && sawUnpriced,
 		IsError:                  isError,
 		ErrorMessage:             lastErrorMsg,
 		Subtype:                  lastReason,

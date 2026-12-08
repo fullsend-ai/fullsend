@@ -1943,6 +1943,35 @@ const claudeModelUsageResult = `{"type":"result","num_turns":5,"total_cost_usd":
 	`"claude-opus-4-6":{"inputTokens":1000,"outputTokens":2000,"cacheReadInputTokens":3000,"cacheCreationInputTokens":4000,"thinkingTokens":10,"costUSD":0.5,"canonicalModel":"claude-opus-4-6","provider":"vertex","costBasis":"list"},` +
 	`"claude-haiku-4-5@20251001":{"inputTokens":15,"outputTokens":182,"cacheReadInputTokens":43982,"cacheCreationInputTokens":9023,"thinkingTokens":79,"costUSD":0.0166,"canonicalModel":"claude-haiku-4-5","provider":"vertex","costBasis":"list"}}}`
 
+// TestParseClaudeStreamResultModelUsageWithoutTotalCost: a result with
+// modelUsage but no total_cost_usd reports no cost, so each model's cost is
+// 0 like the iteration's, and its tokens still count (#10006).
+func TestParseClaudeStreamResultModelUsageWithoutTotalCost(t *testing.T) {
+	line := strings.Replace(claudeModelUsageResult, `"total_cost_usd":0.5166,`, "", 1)
+	events := collectEvents(t, line)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	res, ok := events[0].(ResultEvent)
+	if !ok {
+		t.Fatalf("expected ResultEvent, got %T", events[0])
+	}
+	if res.CostReported || res.TotalCostUSD != 0 {
+		t.Errorf("cost = %v, reported = %v; want 0, false", res.TotalCostUSD, res.CostReported)
+	}
+	if len(res.PerModelUsage) != 2 {
+		t.Fatalf("PerModelUsage has %d entries, want 2", len(res.PerModelUsage))
+	}
+	for model, u := range res.PerModelUsage {
+		if u.CostReported || u.CostUSD != 0 {
+			t.Errorf("%s: cost = %v, reported = %v; want 0, false", model, u.CostUSD, u.CostReported)
+		}
+		if u.InputTokens == 0 {
+			t.Errorf("%s: tokens must still be counted", model)
+		}
+	}
+}
+
 func TestParseClaudeStreamResultModelUsageSumsTotals(t *testing.T) {
 	events := collectEvents(t, claudeModelUsageResult)
 	if len(events) != 1 {

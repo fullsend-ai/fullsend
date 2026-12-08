@@ -50,6 +50,12 @@ type RunMetrics struct {
 	// PerModelUsage entry carries its own. metrics.json states it once, as
 	// the run's cost_status.
 	CostReported bool `json:"-"`
+	// CostMissing is true when the cost was reported for some of the
+	// iteration's usage but not for other usage that used tokens, so
+	// TotalCostUSD covers only part of it (see ResultEvent.CostMissing). On
+	// pi it also covers the sub-agents. Like CostReported, it is not written
+	// to metrics.json.
+	CostMissing bool `json:"-"`
 }
 
 // ModelUsage is one model's token and cost contribution to a run. Requests
@@ -76,6 +82,10 @@ type ModelUsage struct {
 	// the parent's. Like RunMetrics.CostReported, it is not written to
 	// metrics.json.
 	CostReported bool `json:"-"`
+	// CostMissing is true when the cost was reported for some records added
+	// to this entry but not for others that used tokens, so CostUSD covers
+	// only part of the usage. Not written to metrics.json.
+	CostMissing bool `json:"-"`
 }
 
 // used is whether u counts any tokens or cost.
@@ -85,12 +95,21 @@ func (u ModelUsage) used() bool {
 	return tokens > 0 || u.CostUSD > 0
 }
 
+// costMissing is whether u has usage that used tokens with no cost
+// reported.
+func (u ModelUsage) costMissing() bool {
+	return u.CostMissing || (u.used() && !u.CostReported)
+}
+
 // Add accumulates other into u. The sum's cost is reported when a record
 // added to it that used tokens or cost was: one that was not adds a cost of
 // 0. A record that used nothing, such as a pi sub-agent whose first request
 // failed, reported a real $0 for itself but says nothing about the tokens
-// of the others, so it counts only while no record added has used any.
+// of the others, so it counts only while no record added has used any. A
+// reported sum is missing part of its cost when either side had usage with
+// no cost reported.
 func (u *ModelUsage) Add(other ModelUsage) {
+	missing := u.costMissing() || other.costMissing()
 	switch {
 	case !other.used():
 		if !u.used() {
@@ -101,6 +120,7 @@ func (u *ModelUsage) Add(other ModelUsage) {
 	default:
 		u.CostReported = u.CostReported || other.CostReported
 	}
+	u.CostMissing = u.CostReported && missing
 	u.Requests += other.Requests
 	u.InputTokens += other.InputTokens
 	u.OutputTokens += other.OutputTokens

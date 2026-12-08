@@ -132,6 +132,11 @@ type ResultEvent struct {
 	// there is a real cost rather than a missing one (#10006). Codex never
 	// reports a cost.
 	CostReported bool
+	// CostMissing is true when the cost was reported for some usage but not
+	// for other usage that used tokens, such as a pi or OpenCode message
+	// from a model with no price after a fallback. The cost is then partial:
+	// TotalCostUSD covers only the usage that was priced (#10006).
+	CostMissing bool
 }
 
 func (ResultEvent) agentEvent() {}

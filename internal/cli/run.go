@@ -232,10 +232,11 @@ type aggregateMetrics struct {
 	NumTurns     int     `json:"num_turns"`
 	TotalCostUSD float64 `json:"total_cost_usd"`
 	// CostStatus says whether the runtime reported the cost of the
-	// iterations aggregated: "reported" for every one, "partial" for some
-	// (TotalCostUSD covers those), "not_reported" for none, when
-	// TotalCostUSD is 0 because no cost was reported, not because the run
-	// was free (#10006). Empty until an iteration is aggregated.
+	// iterations aggregated: "reported" when every one reported all of it,
+	// "partial" when only part was reported (TotalCostUSD covers that
+	// part), "not_reported" for none, when TotalCostUSD is 0 because no
+	// cost was reported, not because the run was free (#10006). Empty until
+	// an iteration is aggregated.
 	CostStatus CostStatus `json:"cost_status,omitempty"`
 	TokenUsage struct {
 		Input         int `json:"input"`
@@ -282,10 +283,11 @@ type aggregateMetrics struct {
 	// at the same index (see agentruntime.RunMetrics.FallbackReasons), from
 	// the same iteration. Absent when none fell back.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
-	// costIterations counts the iterations aggregated, and
-	// costReportedIterations those whose cost the runtime reported;
-	// CostStatus is derived from the two.
-	costIterations, costReportedIterations int
+	// costIterations counts the iterations aggregated,
+	// costReportedIterations those whose whole cost the runtime reported,
+	// and costNotReportedIterations those where it reported none;
+	// CostStatus is derived from the three.
+	costIterations, costReportedIterations, costNotReportedIterations int
 }
 
 func writeMetricsJSON(dir string, m aggregateMetrics) error {
@@ -5426,13 +5428,17 @@ func (s CostStatus) attr() attribute.KeyValue {
 }
 
 // costStatus is the fullsend.cost_status of one iteration or one per-model
-// usage entry: reported or not_reported. Only the run's aggregate can be
-// partial.
-func costStatus(reported bool) CostStatus {
-	if reported {
-		return costStatusReported
+// usage entry: not_reported when none of its cost was reported, partial when
+// it was for some usage but missing for other usage that used tokens, and
+// reported otherwise.
+func costStatus(reported, missing bool) CostStatus {
+	switch {
+	case !reported:
+		return costStatusNotReported
+	case missing:
+		return costStatusPartial
 	}
-	return costStatusNotReported
+	return costStatusReported
 }
 
 func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *agentruntime.RunMetrics) []attribute.KeyValue {
@@ -5455,7 +5461,7 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 		boundedStringAttr("gen_ai.request.model", m.Model),
 		stringAttr("fullsend.runtime", runtimeName),
 		attribute.Float64("fullsend.cost_usd", roundUSD(m.TotalCostUSD)),
-		costStatus(m.CostReported).attr(),
+		costStatus(m.CostReported, m.CostMissing).attr(),
 		attribute.Int("fullsend.tool_calls", int(m.ToolCalls.Load())),
 	}
 	// Mixed-model iterations emit gen_ai.usage.* on per-model usage
@@ -5504,13 +5510,16 @@ func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iter
 	agg.NumTurns += m.NumTurns
 	agg.TotalCostUSD += m.TotalCostUSD
 	agg.costIterations++
-	if m.CostReported {
+	switch costStatus(m.CostReported, m.CostMissing) {
+	case costStatusReported:
 		agg.costReportedIterations++
+	case costStatusNotReported:
+		agg.costNotReportedIterations++
 	}
-	switch agg.costReportedIterations {
-	case agg.costIterations:
+	switch agg.costIterations {
+	case agg.costReportedIterations:
 		agg.CostStatus = costStatusReported
-	case 0:
+	case agg.costNotReportedIterations:
 		agg.CostStatus = costStatusNotReported
 	default:
 		agg.CostStatus = costStatusPartial

@@ -313,6 +313,43 @@ func TestParseOpenCodeStream_CostReported(t *testing.T) {
 	}
 }
 
+// TestParseOpenCodeStream_CostMissing: a stream where one step was priced
+// and another used tokens for a cost of 0, such as after a fallback to a
+// model with no price, is partial (#10006).
+func TestParseOpenCodeStream_CostMissing(t *testing.T) {
+	t.Parallel()
+
+	step := func(cost, input string) string {
+		return `{"type":"step_finish","timestamp":2,"sessionID":"ses_c","part":{"reason":"stop","cost":` + cost +
+			`,"tokens":{"input":` + input + `,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}}` + "\n"
+	}
+	priced, unpriced, empty := step("0.25", "10"), step("0", "10"), step("0", "0")
+	for _, tc := range []struct {
+		name              string
+		input             string
+		reported, missing bool
+	}{
+		{"every step priced", priced + priced, true, false},
+		{"a priced and an unpriced step", priced + unpriced, true, true},
+		{"a priced step and one that used no tokens", priced + empty, true, false},
+		{"only unpriced steps", unpriced + unpriced, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var results []ResultEvent
+			_, _, err := parseOpenCodeStream(strings.NewReader(tc.input), func(evt AgentEvent) {
+				if r, ok := evt.(ResultEvent); ok {
+					results = append(results, r)
+				}
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, tc.reported, results[0].CostReported)
+			assert.Equal(t, tc.missing, results[0].CostMissing)
+		})
+	}
+}
+
 func TestParseOpenCodeStream_ReadError(t *testing.T) {
 	t.Parallel()
 

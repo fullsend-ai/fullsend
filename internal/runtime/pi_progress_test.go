@@ -290,6 +290,46 @@ func TestParsePiStream_SessionID(t *testing.T) {
 // TestParsePiStream_CostReported: pi reports a cost when an assistant
 // message's usage carries a cost object, even a total of 0, and none when no
 // message does (#10006).
+// TestParsePiStream_CostMissing: a stream where one message was priced and
+// another used tokens for a cost of 0, such as after a fallback to a model
+// with no price, is partial (#10006).
+func TestParsePiStream_CostMissing(t *testing.T) {
+	t.Parallel()
+
+	msg := func(usage string) string {
+		return `{"type":"message_end","message":{"role":"assistant","model":"m","usage":` + usage + `,"stopReason":"stop"}}` + "\n"
+	}
+	const agentEnd = `{"type":"agent_end","messages":[],"willRetry":false}` + "\n"
+	priced := msg(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.25}}`)
+	unpriced := msg(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`)
+	empty := msg(`{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`)
+	for _, tc := range []struct {
+		name              string
+		input             string
+		reported, missing bool
+	}{
+		{"every message priced", priced + priced + agentEnd, true, false},
+		{"a priced and an unpriced message", priced + unpriced + agentEnd, true, true},
+		{"an unpriced and a priced message", unpriced + priced + agentEnd, true, true},
+		{"a priced message and one that used no tokens", priced + empty + agentEnd, true, false},
+		{"only unpriced messages", unpriced + unpriced + agentEnd, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var results []ResultEvent
+			_, err := parsePiStream(strings.NewReader(tc.input), func(evt AgentEvent) {
+				if r, ok := evt.(ResultEvent); ok {
+					results = append(results, r)
+				}
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, tc.reported, results[0].CostReported)
+			assert.Equal(t, tc.missing, results[0].CostMissing)
+		})
+	}
+}
+
 func TestParsePiStream_CostReported(t *testing.T) {
 	t.Parallel()
 
