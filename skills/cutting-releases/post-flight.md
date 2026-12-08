@@ -108,6 +108,70 @@ Expect one line per harness that pins an image, each with an RC digest.
 Empty output or an error means the check did not run — treat it as a
 failure, not a pass.
 
+## B4. Redeploy the hosted mint
+
+Skip this step for RC tags, and when pre-flight step C2 found no mint
+code changes. Otherwise, the hosted mint still runs the previous code
+until someone redeploys it. Until maintainers confirm hosted mint deploy
+ownership, the person cutting the release performs this step (provisional).
+It is also an interim exception to
+[ADR 0068](../../docs/ADRs/0068-public-community-mint-architecture.md), which
+says production deploys go only through GitOps, not the tenant CLI
+provisioner. It stays until the GitOps deploy in
+[#1263](https://github.com/fullsend-ai/fullsend/issues/1263) lands.
+
+Redeploy with the binary from this release. SKILL.md step 12 comes after
+post-flight, so install the binary now, from the repository root:
+
+```
+bash skills/cutting-releases/scripts/install-binary.sh <tag> [install-dir]
+```
+
+The script prints `Installed: <path>`. Record that absolute path and use it
+as `<installed-binary>` below. The default install directory is
+`~/.local/bin`, but you can choose another. Take the project, region, and mode from
+[Hosted mint](../../docs/guides/infrastructure/mint-administration.md#hosted-mint).
+
+Run the version-qualified binary from a directory outside the repository
+checkout, so that `internal/mint` does not exist in the working directory.
+When that directory exists, `mint deploy` bundles it instead of the source
+embedded in the release binary, and the deploy can ship a stale checkout,
+newer `main`, or local edits while still reporting the release version:
+
+```
+cd "$(mktemp -d)"
+<installed-binary> mint deploy --project=<hosted-mint-project> --region=<hosted-mint-region> --public [<retained-flags>]
+```
+
+`mint deploy` does not inherit settings from the existing deployment: an
+omitted `--status-auth` resets to `oidc`, and omitted OTLP flags build the
+mint with no tracing endpoint. Replace `[<retained-flags>]` with the flags the
+existing hosted mint uses: `--status-auth` and `--status-github-group` when it
+uses GitHub status authentication, and `--otlp-traces-endpoint` or
+`--otlp-endpoint` plus `--otlp-headers-file` or `--otlp-no-headers` when it
+exports traces. Look them up before you deploy (see
+[When to redeploy](../../docs/guides/infrastructure/mint-administration.md#when-to-redeploy)).
+Leaving one out silently turns that feature off.
+
+The deploy output must not print `Using local mint source`. If it does,
+stop and rerun from a different directory.
+
+The hosted mint is a public mint, so `--public` is required (see
+[Public mint deployment](../../docs/guides/infrastructure/mint-administration.md#public-mint-deployment)).
+Running the deploy needs the GCP roles listed for `mint deploy` in that
+guide.
+
+Then verify that the mint serves the new code, using the checks in
+[Verifying a redeploy](../../docs/guides/infrastructure/mint-administration.md#verifying-a-redeploy).
+When the release changes a role's permissions, check the
+`Granted scope:` line in the next agent run for that role.
+
+If the person cutting the release has no access to the hosted mint
+project, they hand the redeploy to a maintainer who has access. Before
+step E, open an issue for the redeploy. Link this release and the mint
+commits from pre-flight step C2. Keep the issue open until the redeploy
+is verified.
+
 ## C. Skip fullsend-ai repos
 
 The `fullsend-ai/.fullsend` repo references reusable workflows via
@@ -169,6 +233,8 @@ Note: `fullsend-ai` repos are excluded from this table — they use
 
 Also report B2 (repin included, `v0` moved on both repos) and B3
 (harness pins match the RC digests). A failure in either is a blocker.
+Report B4 as one of: not needed, redeployed and verified, or handed off
+with the tracking issue link.
 
 Distinguish between:
 - **Release-related failures** — workflow resolution errors, missing

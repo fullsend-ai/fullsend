@@ -26,6 +26,11 @@ The fullsend team operates a public hosted community mint service. Install the s
 
 **Platform GCP project:** The hosted mint currently runs in GCP project `it-gcp-konflux-dev-fullsend` (region `us-central1`).
 
+**Updates:** The hosted mint changes only when an operator redeploys it.
+A merged mint fix is not live until then. See
+[When to redeploy](#when-to-redeploy) for the provisional owner and the
+release-time check.
+
 **Mint URL:**
 
 ```
@@ -115,6 +120,93 @@ fullsend mint deploy --project="$GCP_PROJECT"
 The binary includes an embedded copy of the mint Cloud Function source, so it works standalone without needing the repository checked out. If you are developing or testing changes to the mint source, run the CLI from a local clone — the `--source-dir` flag (default `internal/mint/`) uses your local copy when the path exists, falling back to the embedded source when it does not. The mint consists of two modules: `internal/mint/` (the entry point) and `internal/mintcore/` (shared verification and token exchange logic). The provisioner bundles `mintcore` automatically from the sibling directory.
 
 The deploy command automatically detects when the deployed function is up-to-date (same source hash) and skips code redeployment, only updating WIF infrastructure and configuration.
+
+### When to redeploy
+
+Merging a mint change does not update any deployed mint. A deployed mint runs
+the source it received from its last `fullsend mint deploy`. A fix reaches a
+mint only when an operator runs `mint deploy` again with a CLI that contains
+the fix. The issue that a mint fix closes can close long before the fix is
+live.
+
+Redeploy a mint after you upgrade the CLI to a release that changes mint code.
+These paths hold the code that `mint deploy` ships:
+
+| Path | Deployed to |
+|------|-------------|
+| `internal/mintcore/` | Cloud Function and Cloudflare Worker. Includes the role permission map in `github.go`. |
+| `internal/mint/`, `internal/dispatch/gcf/` | Cloud Function (entry point, embedded source, and provisioner) |
+| `cmd/mint-wasm/`, `internal/dispatch/cf/` | Cloudflare Worker (entry point and provisioner) |
+
+To list the mint changes between two releases, run this command from a clone
+of this repository:
+
+```bash
+git log --oneline <previous-tag>..<new-tag> -- \
+  internal/mintcore/ internal/mint/ internal/dispatch/gcf/ \
+  cmd/mint-wasm/ internal/dispatch/cf/
+```
+
+Empty output means the release has no mint changes. Otherwise, redeploy with
+the new CLI. Use the same `--project`, `--region`, and mode (`--public` or
+not) as the existing deployment.
+
+`mint deploy` does not inherit other settings from the existing deployment.
+When you omit `--status-auth` it resets to `oidc`, and when you omit the OTLP
+tracing flags the mint is built with no tracing endpoint. Before you redeploy,
+find the settings the existing mint uses and pass them again:
+
+- `--status-auth` and `--status-github-group`, when the mint uses GitHub
+  status authentication.
+- `--otlp-traces-endpoint` or `--otlp-endpoint`, plus `--otlp-headers-file` or
+  `--otlp-no-headers`, when the mint exports traces.
+
+Otherwise a routine redeploy can silently turn off GitHub status
+authentication or telemetry.
+
+#### Hosted mint redeploys
+
+**Provisional:** maintainers have not yet confirmed who owns hosted mint
+deploys. Until they do, the person who cuts a fullsend release performs the
+[hosted mint](#hosted-mint) redeploy for that release. The release checklist
+in the `cutting-releases` skill (`skills/cutting-releases/`) checks for mint
+changes during pre-flight and redeploys during post-flight. When the person
+cutting the release has no access to the hosted mint project, they hand the
+redeploy to a maintainer who has access. They track it in an issue until the
+redeploy is done and verified.
+
+This CLI redeploy is an interim exception to
+[ADR 0068](../../ADRs/0068-public-community-mint-architecture.md), which says
+production deploys go only through GitOps, not the tenant CLI provisioner.
+It stays in place until the GitOps deploy in
+[#1263](https://github.com/fullsend-ai/fullsend/issues/1263) lands.
+
+Every adopter that uses the default `FULLSEND_MINT_URL` runs on the hosted
+mint, so a missed redeploy affects all of them.
+
+Automated deploys are tracked in
+[#1263](https://github.com/fullsend-ai/fullsend/issues/1263) (Cloud Function
+under gitops control) and
+[#7203](https://github.com/fullsend-ai/fullsend/issues/7203) (Cloudflare
+Worker deploy workflow). Until they land, the release checklist is the only
+trigger.
+
+#### Verifying a redeploy
+
+Check that the mint serves the new code. Use at least one of these checks:
+
+- **Serving revision (GCP).** Run
+  `fullsend mint status --mint-url= --project="$GCP_PROJECT" --region=<region>`.
+  The traffic revision must be a revision this deploy created, and health must
+  be `healthy`. See [What status reports](#what-status-reports).
+- **Build version.** From a GitHub Actions workflow, run
+  `fullsend mint status --mint-url=<mint-url>`. The `version` and `commit`
+  fields must match the release you deployed. See
+  [API-based mode](#api-based-mode-recommended).
+- **Granted permissions.** When the release changes a role's permissions,
+  read the `Granted scope:` line that the `mint-token` action
+  (`.github/actions/mint-token/`) prints in the next agent run for that role.
+  The `permissions=` list must match the role map in the release.
 
 ### Public mint deployment
 
