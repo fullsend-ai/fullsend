@@ -1178,6 +1178,67 @@ func TestResolveFixedReviewThreads_ErrNotSupported(t *testing.T) {
 	assert.NotContains(t, buf.String(), "Failed to list review threads")
 }
 
+func TestResolveFixedReviewThreads_ListGenericError(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.Errors["ListPullRequestReviewThreads"] = errors.New("rate limit exceeded")
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+	assert.Contains(t, buf.String(), "Failed to list review threads for resolution check: rate limit exceeded")
+}
+
+func TestResolveFixedReviewThreads_EmptyComments(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-empty-comments",
+					IsResolved: false,
+					Comments:   []forge.ReviewThreadComment{},
+				},
+				{
+					ID:         "thread-fixed",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\nFixed finding",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	require.Len(t, fc.ResolvedPRReviewThreads, 1)
+	assert.Equal(t, "thread-fixed", fc.ResolvedPRReviewThreads[0].ThreadID)
+	assert.True(t, fc.PRReviewThreads["o/r/1"].Threads[1].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+}
+
 func TestResolveFixedReviewThreads_ErrorsLoggedWithoutFailing(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{

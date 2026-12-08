@@ -74,6 +74,8 @@ func TestFakeClient_ResolvePullRequestReviewThread(t *testing.T) {
 	err = f.ResolvePullRequestReviewThread(context.Background(), "o", "r", 7, "thread-2")
 	require.Error(t, err)
 	assert.Equal(t, "boom", err.Error())
+	assert.Len(t, f.ResolvedPRReviewThreads, 1, "failed resolution must not record a resolved thread")
+	assert.False(t, f.PRReviewThreads["o/r/7"].Threads[1].IsResolved, "failed thread must remain unresolved")
 }
 
 func TestFakeClient_ListOrgRepos(t *testing.T) {
