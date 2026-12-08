@@ -794,6 +794,50 @@ func TestJiraBodyNamesMovedFrom(t *testing.T) {
 	if jiraBodyNamesMovedFrom("no provenance", "PROJ-42") {
 		t.Fatal("matched missing footer")
 	}
+	// ADFToMarkdown escapes `_`, so GetIssue returns FOO\_BAR-42 for FOO_BAR-42.
+	if !jiraBodyNamesMovedFrom(`Moved from FOO\_BAR-42. Comments on the original were not copied.`, "FOO_BAR-42") {
+		t.Fatal("want match for ADF-escaped underscore project key")
+	}
+	if jiraBodyNamesMovedFrom(`Moved from FOO\_BAR-420. Comments on the original were not copied.`, "FOO_BAR-42") {
+		t.Fatal("escaped prefix overlap matched FOO_BAR-420")
+	}
+	if !jiraBodyNamesMovedFrom("Moved from FOO_BAR-42. Comments on the original were not copied.", "FOO_BAR-42") {
+		t.Fatal("want match for unescaped underscore key (pre-ADF body)")
+	}
+}
+
+func TestJiraClient_MoveIssue_ResumeFromPropertyAfterCommentFail_Underscore(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	seedOpenJiraIssue(t, f, "FOO_BAR-42", "Widget is broken", "steps to reproduce", "Bug")
+	f.CreateCommentError = errors.New("no comments")
+
+	_, err := c.MoveIssue(context.Background(), "FOO_BAR", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "no comments") {
+		t.Fatalf("error = %v, want dest named after comment failure", err)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+	}
+	if bodies := commentBodies(t, f, "FOO_BAR-42"); len(bodies) != 0 {
+		t.Fatalf("source comments = %v, want none after CreateCommentError", bodies)
+	}
+
+	// Property was recorded; comments were not. Retry must resume via
+	// property+footer even though GetIssue returns FOO\_BAR-42.
+	f.CreateCommentError = nil
+	f.CreateIssueError = errors.New("must not create again")
+	f.Issues["FOO_BAR-42"].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+
+	got, err := c.MoveIssue(context.Background(), "FOO_BAR", 42, "OPS")
+	if err != nil {
+		t.Fatalf("resume from property with underscore source key: %v", err)
+	}
+	if got.DestNumber != 1 || got.DestProject != "OPS" {
+		t.Fatalf("resume dest = %s-%d, want OPS-1", got.DestProject, got.DestNumber)
+	}
+	if len(f.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues after resume = %d, want 1", len(f.CreatedIssues))
+	}
 }
 
 func TestJiraClient_MoveIssue_SourceAlreadyInDestination(t *testing.T) {

@@ -255,9 +255,26 @@ func jiraRecordedDestInTarget(dest *Issue, recordedKey, targetProject string) (*
 // jiraBodyNamesMovedFrom reports whether body names sourceKey as the
 // move source. The match requires a boundary after the key so
 // "Moved from PROJ-42" does not match "Moved from PROJ-420".
+//
+// GetIssue returns descriptions through ADFToMarkdown, which escapes
+// Markdown-significant characters. Valid Jira project keys may contain
+// `_`, so a footer written for FOO_BAR-42 is read back as FOO\_BAR-42.
 func jiraBodyNamesMovedFrom(body Body, sourceKey string) bool {
-	needle := "Moved from " + sourceKey
 	s := string(body)
+	if jiraBodyHasMovedFromNeedle(s, sourceKey) {
+		return true
+	}
+	// Among mdEscaper characters, only `_` can appear in a Jira project key
+	// ([A-Z][A-Z0-9_]*). Match the escaped form GetIssue returns.
+	escaped := strings.ReplaceAll(sourceKey, `_`, `\_`)
+	if escaped == sourceKey {
+		return false
+	}
+	return jiraBodyHasMovedFromNeedle(s, escaped)
+}
+
+func jiraBodyHasMovedFromNeedle(s, sourceKey string) bool {
+	needle := "Moved from " + sourceKey
 	for {
 		i := strings.Index(s, needle)
 		if i < 0 {
