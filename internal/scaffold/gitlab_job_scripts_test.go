@@ -312,6 +312,25 @@ func TestPollJobResourceGroup(t *testing.T) {
 	assert.Equal(t, "fullsend-poll-$FULLSEND_POLL_MODE", job.ResourceGroup)
 }
 
+// Control-plane jobs never read git history, so they fetch one commit
+// instead of the project's shallow clone depth (#9726).
+func TestControlJobsFetchSingleCommit(t *testing.T) {
+	for _, tc := range []struct{ path, job string }{
+		{".gitlab/ci/fullsend-poll.yml", "$[[ inputs.schedule_name | expand_vars ]]"},
+		{".gitlab/ci/fullsend-dispatcher.yml", gitlabDispatcherJobName},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var jobs map[string]struct {
+				Variables map[string]any `yaml:"variables"`
+			}
+			gitlabLastYAMLDocument(t, tc.path, &jobs)
+			job, ok := jobs[tc.job]
+			require.True(t, ok, "job %q must exist", tc.job)
+			assert.Equal(t, "1", job.Variables["GIT_DEPTH"])
+		})
+	}
+}
+
 // The same operator-supplied GitHub token used by the installer must survive
 // both shipped scripts and reach the Jira poll command. No GitLab credential
 // may be substituted when the operator leaves the GitHub token unset.
