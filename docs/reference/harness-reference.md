@@ -118,8 +118,8 @@ overlays:
   env:
     runner:
       GH_TOKEN: "${GH_TOKEN}"
-      FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
-      FULLSEND_JIRA_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+      JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+      JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
 - when: 'runtime.forge == "github"'
   pre_script: scripts/pre-gh.sh
   post_script: scripts/post-gh.sh
@@ -228,7 +228,7 @@ process environment.) These names are **not** inherited from that environment:
 
 A script receives the Jira secrets, the reserved Jira names and the OTLP headers only when the
 harness declares them under `env.runner`, for example
-`FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The bot-role helper names are the exception: an
+`JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The bot-role helper names are the exception: an
 `env.runner` entry with a literal value for one is dropped, and `fullsend run` injects the names
 itself when it starts the helper, so declaring one delivers nothing. A `${...}` reference to
 `FULLSEND_BOT_ROLE_URL` or `FULLSEND_BOT_ROLE_TOKEN` also fails run validation (and

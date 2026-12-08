@@ -619,8 +619,9 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
   optional `FULLSEND_JIRA_EMAIL`, the same account the poller classifies as
   `actor.kind: bot`, so they do not dispatch agents again. See
   [How it works](#how-it-works).
-- **Credentials:** the triage and code harnesses map `FULLSEND_JIRA_TOKEN` and
-  `FULLSEND_JIRA_EMAIL` in `env.runner` for runner-side scripts only.
+- **Credentials:** the triage and code harnesses map `JIRA_TOKEN` and
+  `JIRA_USER_EMAIL` in `env.runner` for runner-side scripts only, expanding
+  from `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`.
   The `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` on the host, and the
   sandbox gets the provider's placeholder, not the real token.
 
@@ -703,9 +704,13 @@ entity source has `discovery` enabled).
 `fullsend run` uses the `FULLSEND_JIRA_*` credentials for Jira status updates.
 It does not pass them to host-side pre/post/validation scripts by default. A
 harness whose scripts call Jira must declare their credentials under
-`env.runner` (for example `FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`). The built-in triage
-and code harnesses do this in their Jira overlays, so their post-scripts can
-write results to the Jira issue. See
+`env.runner` under the names the scripts read: `JIRA_TOKEN`, which expands from
+`FULLSEND_JIRA_TOKEN`, and optionally `JIRA_USER_EMAIL`, which expands from
+`FULLSEND_JIRA_EMAIL` (for example `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`).
+Mapping the `FULLSEND_` name alone does not authenticate a script, because the
+host-side scripts pass only `JIRA_TOKEN` to their auth selector. The built-in
+triage and code harnesses map `JIRA_TOKEN` in their Jira overlays, so their
+post-scripts can write results to the Jira issue. See
 [Harness reference § `env.runner`](../../reference/harness-reference.md#field-details).
 
 ### Jira repository secrets in agent runs
@@ -735,42 +740,45 @@ Host-side scripts receive them only when the harness declares them in
   auth; a token with an email selects bot-user Basic auth. The client ID and
   secret select OAuth 2.0 client-credentials auth.
 - **Declaring them in a harness.** Host-side scripts do not inherit either
-  variable from the `fullsend run` environment. A harness whose scripts call
-  Jira declares both:
+  credential from the `fullsend run` environment. A harness whose scripts call
+  Jira declares both under the names the scripts read:
 
   ```yaml
   env:
     runner:
-      FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
-      FULLSEND_JIRA_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+      JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+      JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
   ```
 
   The email reference does not fail validation when the secret is absent.
-  The entry is dropped instead, so the script sees no `FULLSEND_JIRA_EMAIL`.
-  `FULLSEND_JIRA_TOKEN` is required on a Jira-originated run. It is optional
-  on a run that did not originate from Jira (GitHub, GitLab, Forgejo, or an
-  unknown source) whose harness does not opt in to Jira
-  filing, so a repository without the credential still runs the agent instead
-  of aborting validation (#9860); the reference resolves empty. A harness
-  that sets `FULLSEND_TRACKER: jira` asks to file results in Jira and makes
-  the token required again, so a missing credential fails validation before
-  the pre-script instead of starting a run that cannot post. A harness may
-  also declare
-  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. These are
-  optional in the same way, and with the complete client-credential pair set,
-  `FULLSEND_JIRA_TOKEN` is optional on every run; one half of the pair cannot
-  mint an access token and does not make the token optional. One harness can
-  therefore declare both credential types. A `FULLSEND_TRACKER: jira` opt-in
-  must carry a complete credential set the scripts can read — a non-empty
-  `JIRA_TOKEN` mapping, or both `FULLSEND_JIRA_CLIENT_ID` and
-  `FULLSEND_JIRA_CLIENT_SECRET` — so an OAuth-only overlay with neither
-  configured, or an overlay that relies on a credential present only in the
-  `fullsend run` process environment, fails before the pre-script instead of
-  starting and then exiting. A `FULLSEND_JIRA_TOKEN` entry on its own does not
-  satisfy it: the host-side scripts pass only `JIRA_TOKEN` to their auth
-  selector, so an overlay must map `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The
-  one exception is `RETRO_MODE: summary_only`, which files no issue and skips
-  every Jira requirement, so it needs no credential.
+  The entry is dropped instead, so the script sees no `JIRA_USER_EMAIL`.
+  `FULLSEND_JIRA_TOKEN`, and so the `JIRA_TOKEN` mapping that expands from it,
+  is required on a Jira-originated run. It is optional on a run that did not
+  originate from Jira (GitHub, GitLab, Forgejo, or an unknown source) whose
+  harness does not opt in to Jira filing, so a repository without the
+  credential still runs the agent instead of aborting validation (#9860); the
+  mapping then expands empty and is dropped. A harness that sets
+  `FULLSEND_TRACKER: jira` asks to file results in Jira and makes the token
+  required again, so a missing credential fails validation before the
+  pre-script instead of starting a run that cannot post. A harness may also
+  declare `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. These
+  are optional in the same way, and with the complete client-credential pair
+  mapped, `FULLSEND_JIRA_TOKEN` is optional on every run; one half of the pair
+  cannot mint an access token and does not make the token optional. One
+  harness can therefore declare both credential types. A
+  `FULLSEND_TRACKER: jira` opt-in must carry a complete credential set the
+  scripts can read — a non-empty `JIRA_TOKEN` mapping, or both
+  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` — so an
+  OAuth-only overlay with neither configured, or an overlay that relies on a
+  credential present only in the `fullsend run` process environment, fails
+  before the pre-script instead of starting and then exiting. The opt-in counts
+  whether it is declared in `env.runner` or inherited from the environment the
+  scripts receive, such as a GitLab project CI/CD variable. A
+  `FULLSEND_JIRA_TOKEN` entry on its own does not satisfy it: the host-side
+  scripts pass only `JIRA_TOKEN` to their auth selector, so an overlay must map
+  `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The one exception is
+  `RETRO_MODE: summary_only`, which files no issue and skips every Jira
+  requirement, so it needs no credential.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,

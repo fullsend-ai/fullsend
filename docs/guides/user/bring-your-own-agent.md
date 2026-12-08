@@ -1077,7 +1077,8 @@ Jira secrets `FULLSEND_JIRA_TOKEN` and optional `FULLSEND_JIRA_EMAIL`
 ([Jira integration](jira-integration.md)), the reusable workflow passes them
 to Jira-sourced runs and to the retro stage. Declare them in `env.runner` of
 an overlay guarded on `event.source.system == "jira"`
-(`FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`) and your `harness-run`
+(`JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`, plus the optional
+`JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"`) and your `harness-run`
 scripts receive them. A Jira-sourced run requires the token. On a GitHub- or
 GitLab-originated run the reference resolves empty and the entry is dropped,
 unless the overlay sets `FULLSEND_TRACKER: jira` to file results in Jira; that
