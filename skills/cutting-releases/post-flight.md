@@ -106,7 +106,7 @@ SKILL.md step 8, not a fresh `skopeo inspect` of `X.Y.Z` — the final's
 images are a separate, non-reproducible build with different digests:
 
 ```
-for f in $(gh api "repos/fullsend-ai/agents/contents/harness?ref=<tag>" --jq '.[].name'); do gh api "repos/fullsend-ai/agents/contents/harness/$f?ref=<tag>" --jq ".content|@base64d|split(\"\n\")[]|select(test(\"image:.*fullsend-(sandbox|code)\"))|\"$f: \"+."; done
+for f in $(gh api "repos/fullsend-ai/agents/contents/harness?ref=<tag>" --jq '.[] | select(.type == "file") | .name'); do gh api "repos/fullsend-ai/agents/contents/harness/$f?ref=<tag>" --jq ".content|@base64d|split(\"\n\")[]|select(test(\"image:.*fullsend-(sandbox|code)\"))|\"$f: \"+."; done
 ```
 
 Expect one line per harness that pins an image, each with an RC digest.

@@ -170,7 +170,7 @@ digests. The final tag waits until this repin PR is merged.
    harness files that pin these images on agents `main`:
 
    ```
-   for f in $(gh api "repos/fullsend-ai/agents/contents/harness?ref=main" --jq '.[].name'); do gh api "repos/fullsend-ai/agents/contents/harness/$f?ref=main" --jq ".content|@base64d|split(\"\n\")[]|select(test(\"image:.*fullsend-(sandbox|code)\"))|\"$f: \"+."; done
+   for f in $(gh api "repos/fullsend-ai/agents/contents/harness?ref=main" --jq '.[] | select(.type == "file") | .name'); do gh api "repos/fullsend-ai/agents/contents/harness/$f?ref=main" --jq ".content|@base64d|split(\"\n\")[]|select(test(\"image:.*fullsend-(sandbox|code)\"))|\"$f: \"+."; done
    ```
 
    Expect one line per harness that pins an image; empty output or an
