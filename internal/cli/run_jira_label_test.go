@@ -132,7 +132,7 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests++
 				if r.URL.Path == "/_edge/tenant_info" {
-					fmt.Fprint(w, `{"cloudId":"`+testCloudID+`"}`)
+					_, _ = fmt.Fprint(w, `{"cloudId":"`+testCloudID+`"}`)
 					return
 				}
 				assert.Equal(t, "/ex/jira/"+testCloudID+"/rest/api/3/issue/PROJ-7", r.URL.Path)
@@ -145,7 +145,7 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 						labels = append(labels, "ready-to-code")
 					}
 					data, _ := json.Marshal(labels)
-					fmt.Fprintf(w, `{"fields":{"labels":%s}}`, data)
+					_, _ = fmt.Fprintf(w, `{"fields":{"labels":%s}}`, data)
 					return
 				}
 				assert.Equal(t, http.MethodPut, r.Method)
@@ -199,38 +199,54 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 
 // TestRunAgent_RemovesJiraRequestLabel runs a Jira run that a label add
 // started, until the fake openshell stops it at the sandbox check. By then
-// the run label is on and the label that asked for the run is off.
+// the run label, if one is set, is on and the label that asked for the run
+// is off.
 func TestRunAgent_RemovesJiraRequestLabel(t *testing.T) {
-	useFakeOpenshell(t)
-	unsetWorkItemEnv(t)
-	t.Setenv("GITHUB_EVENT_PATH", "")
-	for _, key := range []string{jira.EmailEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar} {
-		t.Setenv(key, "")
-	}
-	t.Setenv(jira.TokenEnvVar, "test-token")
-	var updates []string
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/_edge/tenant_info" {
-			_, _ = fmt.Fprint(w, `{"cloudId":"`+testCloudID+`"}`)
-			return
-		}
-		assert.Equal(t, "/ex/jira/"+testCloudID+"/rest/api/3/issue/PROJ-1", r.URL.Path)
-		if r.Method == http.MethodGet {
-			_, _ = fmt.Fprint(w, `{"fields":{"labels":["ready-to-code"]}}`)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		updates = append(updates, string(body))
-		w.WriteHeader(204)
-	}))
-	defer server.Close()
-	useJiraScopedTestClient(t, server)
-	dir := writeCodeHarnessFixture(t)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/code.yaml\ntracker:\n  jira:\n    base_url: "+server.URL+"\n    api_url: "+server.URL+"\n    project: PROJ\n    run_label: fs-code-agent\n"), 0o644))
-	writeDispatchPayload(t, dir, `{"_normalized_event":{"repo":"org/repo","entity":{"kind":"work_item","id":10042,"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"},"transition":{"kind":"label_changed","label":{"name":"ready-to-code","action":"added"}},"actor":{"id":"u1","kind":"human","role":"write","is_entity_author":false},"state":{"labels":["ready-to-code"]},"source":{"system":"jira","raw_type":"changelog","raw_action":"updated"}}}`)
+	remove := `{"update":{"labels":[{"remove":"ready-to-code"}]}}`
+	for _, tc := range []struct {
+		name, runLabel string
+		want           []string
+	}{
+		{name: "run label", runLabel: "fs-code-agent", want: []string{`{"update":{"labels":[{"add":"fs-code-agent"}]}}`, remove}},
+		{name: "no run label", want: []string{remove}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeOpenshell(t)
+			unsetWorkItemEnv(t)
+			t.Setenv("GITHUB_EVENT_PATH", "")
+			for _, key := range []string{jira.EmailEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar} {
+				t.Setenv(key, "")
+			}
+			t.Setenv(jira.TokenEnvVar, "test-token")
+			var updates []string
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_edge/tenant_info" {
+					_, _ = fmt.Fprint(w, `{"cloudId":"`+testCloudID+`"}`)
+					return
+				}
+				assert.Equal(t, "/ex/jira/"+testCloudID+"/rest/api/3/issue/PROJ-1", r.URL.Path)
+				if r.Method == http.MethodGet {
+					_, _ = fmt.Fprint(w, `{"fields":{"labels":["ready-to-code"]}}`)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				updates = append(updates, string(body))
+				w.WriteHeader(204)
+			}))
+			defer server.Close()
+			useJiraScopedTestClient(t, server)
+			dir := writeCodeHarnessFixture(t)
+			config := "agents:\n  - harness/code.yaml\ntracker:\n  jira:\n    base_url: " + server.URL + "\n    api_url: " + server.URL + "\n    project: PROJ\n"
+			if tc.runLabel != "" {
+				config += "    run_label: " + tc.runLabel + "\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(config), 0o644))
+			writeDispatchPayload(t, dir, `{"_normalized_event":{"repo":"org/repo","entity":{"kind":"work_item","id":10042,"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"},"transition":{"kind":"label_changed","label":{"name":"ready-to-code","action":"added"}},"actor":{"id":"u1","kind":"human","role":"write","is_entity_author":false},"state":{"labels":["ready-to-code"]},"source":{"system":"jira","raw_type":"changelog","raw_action":"updated"}}}`)
 
-	require.ErrorContains(t, runCodeAgentForWorkItemTest(t, dir), "openshell")
-	require.Equal(t, []string{`{"update":{"labels":[{"add":"fs-code-agent"}]}}`, `{"update":{"labels":[{"remove":"ready-to-code"}]}}`}, updates)
+			require.ErrorContains(t, runCodeAgentForWorkItemTest(t, dir), "openshell")
+			require.Equal(t, tc.want, updates)
+		})
+	}
 }
 
 func TestInvalidJiraRunLabelDoesNotBlockDiscovery(t *testing.T) {
