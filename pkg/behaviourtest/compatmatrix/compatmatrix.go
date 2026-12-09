@@ -28,7 +28,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -88,6 +88,10 @@ const (
 	// per-repo install mode, so the scenario runs on no platform.
 	perRepoSkip = "per-repo"
 )
+
+// capabilityName is the grammar of a runner capability name. It keeps
+// names safe to print inside a Markdown code span on the page.
+var capabilityName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // Scenario is one row of the matrix.
 type Scenario struct {
@@ -328,8 +332,8 @@ func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []
 			skip[value] = true
 		case strings.HasPrefix(tag, capabilityTagPrefix):
 			capability := strings.TrimPrefix(tag, capabilityTagPrefix)
-			if capability == "" {
-				return Scenario{}, fmt.Errorf("%s:%d: malformed tag @%s: requires:capability: needs a name", file, sc.Location.Line, tag)
+			if !capabilityName.MatchString(capability) {
+				return Scenario{}, fmt.Errorf("%s:%d: malformed tag @%s: requires:capability: needs a name of letters, digits, dots, dashes or underscores", file, sc.Location.Line, tag)
 			}
 			if !ciCapabilities[capability] {
 				gatedOutOfCI = true
@@ -390,9 +394,4 @@ func appendUnique(list []string, v string) []string {
 		return list
 	}
 	return append(list, v)
-}
-
-// featureURL is the GitHub link to a scenario line.
-func featureURL(file string, line int64) string {
-	return fmt.Sprintf("%s/blob/main/%s#L%d", repoURL, path.Clean(file), line)
 }

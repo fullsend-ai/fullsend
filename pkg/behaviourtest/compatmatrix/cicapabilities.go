@@ -21,8 +21,10 @@ const (
 
 var (
 	makefileCapabilities = regexp.MustCompile(`^BEHAVIOUR_CAPABILITIES\s*\?=\s*(.*)$`)
-	// DEFAULT_CAPABILITIES is the env key behaviour-github-emulator.yml
-	// passes on to BEHAVIOUR_CAPABILITIES.
+	// workflowCapabilities matches a BEHAVIOUR_CAPABILITIES or
+	// DEFAULT_CAPABILITIES line in a workflow. DEFAULT_CAPABILITIES is the
+	// env key behaviour-github-emulator.yml passes on to
+	// BEHAVIOUR_CAPABILITIES.
 	workflowCapabilities = regexp.MustCompile(`^\s*(?:BEHAVIOUR_CAPABILITIES|DEFAULT_CAPABILITIES):\s*(.*)$`)
 	// defaultCapabilitiesRef is the one workflow expression the parser
 	// resolves: it reads the DEFAULT_CAPABILITIES value collected above.
@@ -102,9 +104,14 @@ func collect(file string, data []byte, re *regexp.Regexp, caps map[string]bool, 
 			return false, fmt.Errorf("%s:%d: cannot read capability value %q; use a literal comma-separated list or teach pkg/behaviourtest/compatmatrix to read it", file, line, value)
 		}
 		for _, c := range strings.Split(value, ",") {
-			if c = strings.TrimSpace(c); c != "" {
-				caps[c] = true
+			c = strings.TrimSpace(c)
+			if c == "" {
+				continue
 			}
+			if !capabilityName.MatchString(c) {
+				return false, fmt.Errorf("%s:%d: capability %q is not a name of letters, digits, dots, dashes or underscores", file, line, c)
+			}
+			caps[c] = true
 		}
 	}
 	return matched, sc.Err()

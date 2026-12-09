@@ -33,7 +33,7 @@ env:
   # each holds one long chain. Fewer scenarios per VM also need fewer
   # runners. A 4-vCPU VM is CPU-bound above about two scenarios at once.
   #
-  # base-dispatch, url-dispatch.feature:8 and skill-overrides fetch from
+  # base-dispatch, url-dispatch.feature:7 and skill-overrides fetch from
   # raw.githubusercontent.com, which run-job.sh points at a public address on
   # the VM's lo where the emulator answers, so they pass the same fetch guard
   # production runs.

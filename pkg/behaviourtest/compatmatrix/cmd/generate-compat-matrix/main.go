@@ -34,7 +34,7 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	if fsFlags.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments: %v", fsFlags.Args())
+		return fmt.Errorf("unexpected arguments: %q", fsFlags.Args())
 	}
 	if *out == "" {
 		*out = filepath.Join(*root, compatmatrix.DocPath)

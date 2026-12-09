@@ -74,6 +74,7 @@ func TestCICapabilities_UnreadableValues(t *testing.T) {
 		"empty":            `BEHAVIOUR_CAPABILITIES: ""`,
 		"block scalar":     "BEHAVIOUR_CAPABILITIES: >-",
 		"continuation":     `DEFAULT_CAPABILITIES: a,\`,
+		"markup":           "BEHAVIOUR_CAPABILITIES: a`<b>",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -82,7 +83,7 @@ func TestCICapabilities_UnreadableValues(t *testing.T) {
 				".github/workflows/w.yml": {Data: []byte("env:\n  " + line + "\n")},
 			}
 			_, err := CICapabilities(repo)
-			require.ErrorContains(t, err, ".github/workflows/w.yml:2: cannot read capability value")
+			require.ErrorContains(t, err, ".github/workflows/w.yml:2: ")
 		})
 	}
 }

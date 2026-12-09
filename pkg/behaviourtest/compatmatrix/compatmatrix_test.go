@@ -207,6 +207,11 @@ func TestBuild_FailsClosed(t *testing.T) {
 			wantErr: "f/code/a.feature:3: @only:jira names no platform of this scenario's layer",
 		},
 		{
+			name:    "capability name with markup",
+			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @requires:capability:x`<b>\n  Scenario: s\n    Given x\n")},
+			wantErr: "f/code/a.feature:3: malformed tag @requires:capability:x`<b>",
+		},
+		{
 			name:    "rule-level layer",
 			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @layer:tracker\n  Rule: r\n    Scenario: s\n      Given x\n")},
 			wantErr: "f/code/a.feature:3: @layer:tracker must be a feature-level tag",
@@ -294,4 +299,12 @@ func TestGenerate_Error(t *testing.T) {
 
 	_, err := Generate(fstest.MapFS{})
 	require.Error(t, err)
+}
+
+func TestFeatureURL_EscapesSegments(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t,
+		"https://github.com/fullsend-ai/fullsend/blob/main/f/code/a%20%28b%29%3C%3E.feature#L3",
+		featureURL("f/code/a (b)<>.feature", 3))
 }

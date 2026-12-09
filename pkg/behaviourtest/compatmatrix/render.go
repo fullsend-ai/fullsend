@@ -2,6 +2,8 @@ package compatmatrix
 
 import (
 	"fmt"
+	"net/url"
+	"path"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest"
@@ -281,4 +283,14 @@ func nameList(platforms []behaviourtest.Platform) string {
 		return strings.Join(names, "")
 	}
 	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+}
+
+// featureURL is the GitHub link to a scenario line. Each path segment is
+// escaped so a file name cannot break out of the link destination.
+func featureURL(file string, line int64) string {
+	segments := strings.Split(path.Clean(file), "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	return fmt.Sprintf("%s/blob/main/%s#L%d", repoURL, strings.Join(segments, "/"), line)
 }
