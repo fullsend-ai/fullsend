@@ -7,15 +7,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// registerTestRuntimeSecrets makes the package-level runtime secret registry
-// hold exactly values for the duration of the test. The registry is process
-// wide, so every test that touches it comes through here: the helper refuses to
-// start from a non-empty registry — a leftover value means an earlier test
-// registered one without cleaning up, which would silently change what this
-// test's scans mask — and it restores the empty registry when the test ends.
-// The start-empty check is what makes the no-Parallel rule below self-enforcing:
-// a leaked registration fails the next registry-touching test instead of
-// quietly altering its results.
+// registerTestRuntimeSecrets makes the process-wide runtime secret registry
+// hold exactly values for the test and empties it afterwards. It fails if the
+// registry is not empty at the start, which catches a leaked registration.
 func registerTestRuntimeSecrets(t *testing.T, values ...string) {
 	t.Helper()
 	require.Empty(t, runtimeSecretSnapshot(), "the runtime secret registry must be empty at the start of a test; an earlier test leaked a registration")

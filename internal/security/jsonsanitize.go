@@ -46,9 +46,8 @@ const (
 	// redacted without losing its structure.
 	RemovalReasonUnwritable = "it could not be redacted"
 	// RemovalReasonSplitPrivateKey is the reason for a JSON document whose
-	// private-key block was split across members, so no single value could be
-	// masked in place. It is its own reason so an operator alert names the real
-	// cause instead of a generic syntax failure (review finding on #10082).
+	// private-key block spans members, so no single value could be masked in
+	// place.
 	RemovalReasonSplitPrivateKey = "a private key spanned JSON fields"
 )
 
@@ -112,15 +111,8 @@ var outputRemovalMarkers = []struct {
 }
 
 // OutputRemovalDocument returns the whole-file removal marker that states
-// reason. It is the writing half of OutputRemoval: both sanitizers return nil
-// bytes with their error, so a caller that must still write a valid fail-closed
-// document (rather than leave the file empty or unscanned) writes what this
-// returns and OutputRemoval will report the same reason without hardcoding the
-// JSON literal. Sharing the RemovalReason* constants keeps the bytes a caller
-// emits inside the set the recognizer knows, so the operator alert cannot
-// silently stop firing on a one-byte drift (#10082).
-//
-// ok is false when reason names no marker.
+// reason, so a caller with no sanitized bytes can still write a marker that
+// OutputRemoval recognizes. ok is false when reason names no marker.
 func OutputRemovalDocument(reason string) ([]byte, bool) {
 	for _, marker := range outputRemovalMarkers {
 		if marker.reason == reason {
@@ -170,10 +162,7 @@ func OutputRecordRemovals(sanitized []byte) []string {
 }
 
 // sensitiveJSONKeyRe matches object keys whose values are masked even when the
-// value itself does not match a secret pattern. The word list is
-// sensitiveKeyAlternation in redactor.go, shared with the json_field pattern, so
-// the structural walk and the text scan cannot disagree about which keys count
-// as sensitive (review finding on #10082).
+// value matches no secret pattern. It shares its word list with json_field.
 var sensitiveJSONKeyRe = regexp.MustCompile(`(?i)(?:` + sensitiveKeyAlternation + `)`)
 
 // redactedJSONKey replaces an object key that sanitization removed entirely
@@ -231,25 +220,14 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 		}}, nil
 	}
 
-	// Scan the rebuilt form, not the bytes that happened to come in, for the
-	// whole-value secrets a leaf scan cannot see: a registered runtime value, or
-	// a private-key block that spans JSON framing and so cannot be mapped back to
-	// a single leaf. The rebuilt form is the document as the decoder sees it, so
-	// a marker written as an escape (\u002d for the leading dash of a PEM header)
-	// reads as the marker here even though the encoded bytes never match. That
-	// matters most when no leaf produced a finding — a block split across leaves
-	// has no complete marker in any one of them — so the scan cannot be skipped
-	// just because the walk found nothing. The original bytes are still what gets
-	// written when the scan is clean, because re-encoding alone must not rewrite
-	// a clean file (#5705).
+	// Scan the rebuilt form for whole-value secrets no leaf shows: a runtime
+	// value or a private-key block across JSON framing. It is decoded, so an
+	// escaped marker reads as the marker. A clean document is still returned
+	// as the original bytes (#5705).
 	sanitizedOut, outputFindings := redactJSONOutput(rebuilt, p)
 	if len(findings) == 0 && len(outputFindings) == 0 {
-		// The rebuilt form compacts whitespace, so it differs from the original
-		// bytes even when nothing was redacted — and the original is what a clean
-		// document returns. A registered runtime value that spans JSON framing plus
-		// whitespace exists only in the original, so the bytes that will actually be
-		// written need their own scan before the document can be called clean
-		// (#10082).
+		// The rebuilt form drops whitespace, so a runtime value that spans
+		// framing plus whitespace exists only in the original bytes.
 		sanitizedOut, outputFindings = redactJSONOutput(body, p)
 	}
 	findings = append(findings, outputFindings...)
@@ -268,34 +246,15 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 // invisible characters stripped and compatibility forms folded.
 var decodedViewNormalizer = NewUnicodeNormalizer()
 
-// splitPEMBlockRe finds a private-key block in decoded JSON text. It is the same
-// pattern the value scan uses, compiled once here so the pre-walk check and the
-// rebuilder cannot drift.
+// splitPEMBlockRe finds a private-key block in decoded JSON text.
 var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
 
-// decodedLeafView flattens every string in doc — object keys and scalar values,
-// in document order — into the decoded text a reader would see, joined by
-// newlines, and returns the byte bounds of each leaf in that view.
-//
-// Decoding matters: a PEM marker stored as the JSON escape \u002d----BEGIN RSA
-// PRIVATE KEY----- is a literal marker once unescaped but never appears as one
-// in the encoded bytes. Scanning the raw document, as the first version of
-// hasSplitPEMBlock did, therefore missed a split block whose marker was written
-// with a JSON escape (#10082).
-//
-// Normalizing matters too, and for the same reason: the leaf walk runs every
-// value through Pipeline.Scan, which strips invisible characters and folds
-// compatibility forms before matching. A BEGIN marker spelled with a zero-width
-// space or a fullwidth dash is a literal marker by the time the walk sees it, so
-// a check on the merely-decoded text missed the block: the walk then masked the
-// sensitive value that carried the marker, destroying it, and the body survived
-// the rebuilt-document backstop (review finding on #10082). Each leaf is
-// normalized here with the same normalizer, and its bounds track the normalized
-// text, so the pre-walk check and the walk agree on what a marker is.
-//
-// Leaves are separated by a newline (which a PEM block tolerates between its
-// markers) rather than glued together, so unrelated leaves cannot form a
-// spurious cross-leaf match.
+// decodedLeafView flattens every string in doc, keys and values in document
+// order, into one view joined by newlines, and returns each leaf's bounds.
+// Leaves are decoded, so a marker written as a JSON escape reads as the
+// marker, and normalized like the leaf scan, so a marker hidden with an
+// invisible or fullwidth character does too. The newline separator is one a
+// PEM block tolerates, and keeps unrelated leaves from gluing into a match.
 func decodedLeafView(doc []byte) (string, [][2]int) {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.UseNumber()
@@ -357,12 +316,8 @@ func matchLeafRange(match []int, bounds [][2]int) (int, int) {
 	return first, last
 }
 
-// preserveTrailingNewline drops the newline json.Encoder always appends and
-// restores the document's own trailing newlines, so a rewrite never changes the
-// file's line framing. Every trailing CR and LF byte is kept, not just one
-// ending: a rewritten document that ends in several newlines must come back
-// ending in the same number, or a rewrite would silently reformat a file the
-// clean path returns byte-for-byte (#10082).
+// preserveTrailingNewline drops the newline json.Encoder appends and restores
+// every trailing CR and LF byte of the original document.
 func preserveTrailingNewline(encoded, doc []byte) []byte {
 	encoded = bytes.TrimRight(encoded, "\r\n")
 	tail := doc[len(bytes.TrimRight(doc, "\r\n")):]
@@ -454,32 +409,13 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	}
 
 	rebuilt := out.Bytes()
-	// Rescan the rebuilt stream only for the secrets no single record can show.
-	// The per-record pass has already applied every value pattern to the decoded
-	// record, so running them again on the encoded stream re-matches a redaction
-	// placeholder followed by JSON escape characters: in encoded JSON a \n escape
-	// is two non-space bytes, which lets env_assignment run past the end of the
-	// decoded value and swallow the next word. Each such match replaced an
-	// already-correct record — and a record whose only secret was an escaped
-	// newline — with a cross-record marker, which is exactly the failure
-	// redactJSONOutput rules out for single documents (#5705). Only whole-value
-	// secrets (registered runtime values and private-key blocks) can still cross
-	// a record boundary, so only those are scanned here.
+	// Rescan the rebuilt stream only for whole-value secrets, the only kind
+	// that can cross a record boundary. Value patterns already ran per record;
+	// over encoded bytes they would match a placeholder plus escapes (#5705).
 	//
-	// The scan runs on the rebuilt stream as encoded, which is deliberate: a
-	// value pattern over decoded records already ran in the per-record pass. Two
-	// gaps follow from that, and both belong to #10084's decoded, pre-rewrite
-	// view of the whole stream, which also builds the cross-member case:
-	//
-	//   - a private-key marker written as a JSON escape (\u002d----BEGIN) in one
-	//     record and its END marker in another is not a literal -----BEGIN here,
-	//     so the block is not joined;
-	//   - a marker under a sensitive-named key is masked by its own record's
-	//     pass before this scan runs, so the stream never sees a BEGIN marker to
-	//     join to a later record's body.
-	//
-	// Closing either needs a decoded, normalized view of the original stream,
-	// built before any record is rewritten.
+	// The stream is scanned as encoded, so two cross-record cases are left to
+	// #10084's decoded view: a marker written as a JSON escape, and a marker
+	// under a sensitive key that its own record already masked.
 	stream := p.scanWholeValueSecrets(string(rebuilt))
 	if len(stream.Findings) == 0 {
 		return rebuilt, findings, nil
@@ -498,27 +434,10 @@ type recordSpan struct {
 }
 
 // failClosedRecordSpans replaces the records a whole-stream redaction changed
-// with a valid fail-closed marker. Records the redaction did not touch are
-// copied through unchanged, duplicates included.
-//
-// The per-record pass has already handled every match a single record could
-// account for, so a remaining match spans a record boundary. Localization aligns
-// the original records with the redacted stream and treats the records it cannot
-// pair up as affected, so two disjoint cross-record matches lose only the records
-// they actually cover — the clean records between them survive, duplicates
-// included.
-//
-// Alignment is anchored on the longest run of records that the redacted stream
-// still carries verbatim, not on the first one: a later untouched copy of a
-// record must not stand in for the copy a match covered, and the run that follows
-// the true break is the longer one. Among runs of the same length the anchor
-// must explain every redacted record on the side it carves away — a replacement
-// only merges records, so a surplus of redacted records on one side means the
-// pairing stole a copy a clean record needed — and the later original record
-// wins what remains, so a covered record is not paired with a clean duplicate
-// further down the stream (see nextAnchor). Records aligned by such a run are
-// proven untouched, because their bytes survive in order in the redacted
-// stream.
+// with a fail-closed marker and copies the rest through unchanged. Each
+// remaining match spans a record boundary; aligning the original records with
+// the redacted stream (see alignRecords) finds the records it covered, so
+// clean records between two matches survive, duplicates included.
 func failClosedRecordSpans(stream []byte, spans []recordSpan, scan ScanResult) []byte {
 	sanitized := []byte(scan.Sanitized)
 	if bytes.Equal(stream, sanitized) {
@@ -610,63 +529,26 @@ func alignRecords(original, redacted []string, positions map[string][]int, i0, i
 }
 
 // anchorSearchBudgetFactor scales the alignment's comparison budget with the
-// size of the streams: the budget covers the whole alignment, not one
-// resynchronization, so a fixed budget was spent by roughly the four-hundredth
-// distinct record and every clean record after it was replaced — the front
-// pairing and the first candidate of a resynchronization legitimately cost
-// about one comparison per record, and a factor of four leaves room for a few
-// resynchronizations each with an early best anchor. Running out is still
-// answered conservatively — the best anchor already measured is used, and a
-// resynchronization that has measured none treats the remaining records as
-// affected — because a replaced record only loses content while a kept one can
-// leak the bytes a match covered (review finding on #10082).
+// stream size, leaving room for a few resynchronizations. When the budget runs
+// out the alignment errs toward replacing records: a replaced record only
+// loses content, while a kept one can leak what a match covered.
 const anchorSearchBudgetFactor = 4
 
 // nextAnchor returns the longest run of consecutive records that survives
-// verbatim in both streams inside the given ranges. On a tie it prefers the
-// anchor that leaves no redacted record unexplained in the suffix, then the
-// one whose prefix absorbs the fewest originals, and only then the later
-// original record.
+// verbatim in both streams inside the given ranges.
 //
-// The surplus check comes first because a tied anchor can steal a copy that a
-// clean record between two breaks needs. When two disjoint cross-record
-// matches each collapse a pair of records and the clean record between them
-// has a duplicate after the second break — [a0,a1,A,b0,b1,A] redacted to
-// [X,A,Y,A] — the later duplicate also matches the early copy, and anchoring
-// it there carves a prefix whose redacted window holds only the first marker:
-// the clean record and both records of the second match are written off, and
-// the markers the suffix cannot explain are the tell. Anchoring on the
-// original whose suffix explains every redacted record keeps the clean record
-// and loses only the records the matches cover (review finding on #10082).
+// A replacement only merges records and keeps order, so a candidate is
+// skipped when its prefix holds more redacted records than originals, or when
+// originals remain after it with no redacted record left for them.
 //
-// Two window checks qualify the candidates themselves, because either failure
-// means the alignment could not have happened: a replacement only merges
-// records, and both sides keep their order. A prefix holding more redacted
-// records than originals has records no merge can account for; a suffix still
-// holding originals with no redacted record left has originals with neither a
-// copy nor a merge product to descend from — their product would land in the
-// suffix, not in the anchor the candidate consumed. The latter is what pairs a
-// clean duplicate with a later copy that a still later original needs, as in
-// [A,B,A,A,B] redacted to [X,A,X] (review finding on #10082).
+// Ties are broken, in order, by:
+//   - the smallest surplus of redacted records in the suffix, so an anchor
+//     cannot steal a copy a clean record before a break needs;
+//   - the fewest originals merged into the prefix;
+//   - the later original, because the copy a match left behind sits after
+//     the break.
 //
-// Among the candidates that pass, the merged-count tie-break prefers the
-// prefix that absorbed the fewest originals: when a clean duplicate and a
-// covered duplicate tie on run and surplus — the earlier pairs the clean
-// record with its copy and shrinks the second match's pair, the later merges
-// the clean record into the first match while the covered record's copy is
-// kept — the prefix that absorbed less is the alignment that wrote off nothing
-// it should not. Only after run, surplus and merged-count all tie does the
-// later original win, because when a cross-record match covers one of several
-// identical records, the copy the redacted stream still carries is the one
-// after the break: pairing it with an earlier copy would keep the record the
-// match covered and replace the clean later one (#10082).
-//
-// When the budget runs out mid-search, the best anchor already measured is
-// returned rather than discarded: a fully walked run is a valid anchor
-// whichever candidates were left unexamined, and dropping it made a
-// single-match stream of a few hundred distinct records lose every clean
-// record, because the remaining candidates could not have been examined
-// either (review finding on #10082).
+// When the budget runs out, the best anchor measured so far is returned.
 func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1, j0, j1 int, budget *int) (int, int, int, bool) {
 	bestK, bestL, bestRun, bestSurplus, bestMerged := 0, 0, 0, 0, 0
 	for k := i0; k < i1; k++ {
@@ -789,15 +671,9 @@ func (w *jsonRewrite) writeValue(dec *json.Decoder, buf *bytes.Buffer, memberKey
 	case json.Number:
 		literal := t.String()
 		res := w.pipeline.Scan(literal)
-		// A numeric member value under a sensitive key is a credential too,
-		// and no value pattern can match a bare number, so the key rule the
-		// string leaf follows applies here as well: `{"password": 123456789012}`
-		// otherwise passed through unchanged, where the quoted form is masked
-		// (review finding on #10082). The author exemption cannot apply — a
-		// number never matches an agent path — and the minimum-length gate is
-		// the same one the string leaf honors: a four-digit PIN is too short
-		// for a key name to say anything about, the same way a 7-byte string
-		// is.
+		// A number under a sensitive key is a credential too, and no value
+		// pattern matches a bare number, so the string leaf's key rule and
+		// minimum length apply here as well.
 		key := normalizedJSONKey(memberKey)
 		if len(res.Findings) == 0 &&
 			key != "" && sensitiveJSONKeyRe.MatchString(key) &&

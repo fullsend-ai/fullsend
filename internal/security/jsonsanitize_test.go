@@ -165,7 +165,7 @@ func TestSanitizeJSONDocument_BodyLineAsKeyBetweenMarkersFailsClosed(t *testing.
 // elements is still detected. No single leaf holds a complete block, so the leaf
 // walk reports nothing; the whole-value backstop has to scan the decoded form of
 // the document rather than the original escaped bytes, where the marker never
-// matches (#5705, #10082).
+// matches (#5705).
 func TestSanitizeJSONDocument_EscapedMarkersSplitAcrossLeavesFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	const body = "MIIEowIBAAKCAQEAx7Qz9restOfTheBodyWq1Ez"
@@ -229,7 +229,7 @@ func TestSanitizeJSONDocument_FramingSecretInCleanDocumentFailsClosed(t *testing
 // registered runtime value that spans JSON framing plus whitespace in the
 // original document is still removed. The rebuilt form compacts whitespace, so
 // the value exists only in the bytes a clean document writes back, and the
-// backstop has to scan those too (#10082).
+// backstop has to scan those too.
 func TestSanitizeJSONDocument_FramingSecretAcrossWhitespaceFailsClosed(t *testing.T) {
 	const secret = `foo", "b":"bar`
 	registerTestRuntimeSecrets(t, secret)
@@ -362,7 +362,7 @@ func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepCleanRecord(t *testing.
 // when the stream ends with a longer run of clean records. affectedRecords used
 // to anchor on the longest surviving run anywhere after the cursor and treat the
 // whole skipped prefix as affected, so the longer tail swallowed the clean middle
-// record (review finding on #10082).
+// record.
 func TestSanitizeJSONLines_DisjointCrossRecordMatchesKeepTrailingCleanRecords(t *testing.T) {
 	const first = `one"}` + "\n" + `{"b`
 	const second = `three"}` + "\n" + `{"d`
@@ -456,7 +456,7 @@ func TestSanitizeJSONLines_RepeatedRecordCoveredByMatchFailsClosed(t *testing.T)
 // alignment does not pair a covered record with an identical clean copy further
 // down the stream. nextAnchor used to prefer the earliest original record, so
 // the record a cross-record match covered was written back verbatim while the
-// clean later duplicate was replaced with a marker (review finding on #10082).
+// clean later duplicate was replaced with a marker.
 func TestSanitizeJSONLines_TiedDuplicateKeepsLaterCleanCopy(t *testing.T) {
 	const secret = `aaa"}` + "\n" + `{"v":"bbb`
 	registerTestRuntimeSecrets(t, secret)
@@ -599,7 +599,7 @@ func TestOutputRemoval(t *testing.T) {
 // TestOutputRemovalDocument pins that the writer and recognizer agree: every
 // reason a caller can write round-trips through OutputRemoval, including the
 // unwritable marker no sanitizer produces itself, and an unknown reason writes
-// nothing (#10082).
+// nothing.
 func TestOutputRemovalDocument(t *testing.T) {
 	for _, reason := range []string{RemovalReasonInvalidJSON, RemovalReasonCrossRecord, RemovalReasonUnwritable, RemovalReasonSplitPrivateKey} {
 		doc, ok := OutputRemovalDocument(reason)
@@ -726,8 +726,7 @@ func TestSanitizeJSONDocument_RewritePreservesNumberLiteralsAndMarkup(t *testing
 // TestSanitizeJSONDocument_SensitiveKeyMasksArrayElements pins that an array
 // under a sensitive member keeps that member's name for its elements. Passing an
 // empty key to each element meant a value that matched no pattern of its own was
-// written back in clear text: {"tokens": ["supersecretvalue"]} survived intact
-// (review finding on #10082).
+// written back in clear text: {"tokens": ["supersecretvalue"]} survived intact.
 func TestSanitizeJSONDocument_SensitiveKeyMasksArrayElements(t *testing.T) {
 	p := OutputPipeline()
 	for name, doc := range map[string]string{
@@ -765,7 +764,7 @@ func TestSanitizeJSONDocument_SensitiveKeyMasksArrayElements(t *testing.T) {
 // the sensitive-key rule reaches numeric member values. No value pattern
 // matches a bare number, so a numeric member under a sensitive key passed
 // through unchanged where the quoted form was masked, and numeric elements of
-// a sensitive member's array did too (review finding on #10082). The masked
+// a sensitive member's array did too. The masked
 // value is written as a JSON string, the same way a redacted number literal
 // from a pattern match is, so the document stays valid.
 func TestSanitizeJSONDocument_NumericValueUnderSensitiveKeyIsMasked(t *testing.T) {
@@ -849,8 +848,7 @@ func TestAffectedRecords_BudgetExhaustionFailsClosed(t *testing.T) {
 // distinct records — so a single-match stream of roughly four hundred records
 // exhausted it, the best anchor already found was discarded, and every clean
 // record after the break was replaced. The budget now scales with the stream
-// and an exhausted search returns the anchor it already measured (review
-// finding on #10082).
+// and an exhausted search returns the anchor it already measured.
 func TestAffectedRecords_LargeStreamKeepsCleanRecords(t *testing.T) {
 	const n = 5000
 	original := make([]string, n)
@@ -875,7 +873,7 @@ func TestAffectedRecords_LargeStreamKeepsCleanRecords(t *testing.T) {
 // match: the clean record was marked affected and replaced, and the markers
 // its suffix could not explain were the tell. nextAnchor now prefers the
 // anchor whose suffix explains every redacted record, so only the records the
-// matches cover are lost (review finding on #10082).
+// matches cover are lost.
 func TestAffectedRecords_TiedAnchorKeepsCleanRecordBetweenMatches(t *testing.T) {
 	original := []string{"a0", "a1", "A", "b0", "b1", "A"}
 	redacted := []string{"X", "A", "Y", "A"}
@@ -901,8 +899,8 @@ func TestAffectedRecords_TiedAnchorKeepsCleanRecordBetweenMatches(t *testing.T) 
 // (k=2) and (k=3) tie on run and on surplus. The later original used to win
 // the tie, and its prefix claimed the clean record merged into the first match
 // while the covered record's copy was kept: the clean record was replaced with
-// a marker and the covered one wrote its bytes back out (review finding on
-// #10082). The anchor whose prefix absorbed the smaller merge wins now, so the
+// a marker and the covered one wrote its bytes back out. The anchor whose
+// prefix absorbed the smaller merge wins now, so the
 // copy is paired with the clean record and only the covered pairs are lost.
 func TestAffectedRecords_TiePrefersTheSmallestMergedPrefix(t *testing.T) {
 	original := []string{`{"v":"aaa"}`, `{"v":"bbb"}`, `{"v":"aaa"}`, `{"v":"aaa"}`, `{"v":"bbb"}`}
@@ -1398,8 +1396,7 @@ type reviewResultSchema struct {
 // without the digest nothing tied the vendored bytes to it, so a schema edited
 // without re-vendoring — or a pin refreshed without the schema — kept passing
 // with a fixture nobody meant to change. The digest makes the pair consistent:
-// touching either file is now a deliberate two-file change (review finding on
-// #10082).
+// touching either file is now a deliberate two-file change.
 func TestReviewResultSchemaPinMatchesVendoredSchema(t *testing.T) {
 	raw, err := os.ReadFile(reviewResultSchemaPath)
 	require.NoError(t, err, "the vendored review-result schema must be readable")
@@ -1461,8 +1458,8 @@ func loadReviewResultSchema(t *testing.T) reviewResultSchema {
 	// The per-action requirements come from the schema's own allOf branches —
 	// the same reasoning as the patterns below: a re-vendor that changes which
 	// members an action needs, or adds an action, is followed here instead of
-	// leaving a restated list validating the stale shape (review finding on
-	// #10082). A branch keyed on something other than a single action const is
+	// leaving a restated list validating the stale shape. A branch keyed on
+	// something other than a single action const is
 	// not an action requirement and is skipped.
 	for _, branch := range doc.AllOf {
 		if len(branch.If.Properties) != 1 {
@@ -1535,7 +1532,7 @@ func assertReviewResultSchemaValid(t *testing.T, doc []byte) {
 	// Every member the schema's allOf branch requires for this action must be
 	// present and a string; findings is validated as a structure below. The
 	// requirements are loaded from the schema, so a re-vendor that adds or drops
-	// one is followed rather than silently missed (review finding on #10082).
+	// one is followed rather than silently missed.
 	requirements := schema.actionRequirements[action]
 	for _, member := range requirements {
 		if member == "findings" {
@@ -1891,8 +1888,8 @@ func TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed(t *test
 // split private-key block is caught even when one of its markers sits under a
 // sensitive-named key. The leaf walk masks that marker, so the rebuilt-document
 // backstop that runs after the walk saw only the body and the surviving marker
-// and returned the recoverable key material in clear text (review finding on
-// #10082). The pre-walk check on the raw bytes fails the document closed.
+// and returned the recoverable key material in clear text. The pre-walk
+// check on the raw bytes fails the document closed.
 func TestSanitizeJSONDocument_SplitPEMUnderSensitiveKeyFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	const body = "MIIEowIBAAKCAQEA"
@@ -1954,7 +1951,7 @@ func TestSanitizeJSONDocument_CompletePEMInOneLeafStaysLeafMasked(t *testing.T) 
 // A BEGIN marker written with a JSON escape (\u002d for its leading dash) is a
 // literal marker once decoded but never appears as one in the raw bytes, so a
 // check on the raw document missed it: the leaf walk then masked the sensitive
-// value, destroying the marker, and the body survived (review finding on #10082).
+// value, destroying the marker, and the body survived.
 func TestSanitizeJSONDocument_EscapedSplitPEMUnderSensitiveKeyFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	const body = "MIIEowIBAAKCAQEA"
@@ -1985,8 +1982,8 @@ func TestSanitizeJSONDocument_EscapedSplitPEMUnderSensitiveKeyFailsClosed(t *tes
 // forms before matching, so a BEGIN marker spelled with a zero-width space or a
 // fullwidth dash is a literal marker to it: the walk masked the sensitive-named
 // value carrying the marker, destroying it, and the body survived the
-// rebuilt-document backstop because no BEGIN marker remained to match (review
-// finding on #10082). The pre-walk check normalizes each leaf, so it sees the
+// rebuilt-document backstop because no BEGIN marker remained to match. The
+// pre-walk check normalizes each leaf, so it sees the
 // marker the walk would and fails the document closed.
 func TestSanitizeJSONDocument_ObfuscatedSplitPEMUnderSensitiveKeyFailsClosed(t *testing.T) {
 	p := OutputPipeline()
