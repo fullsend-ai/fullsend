@@ -533,6 +533,13 @@ func (n *Notifier) postCompletionReaction(ctx context.Context, status string, cl
 // nil and startIsLast is reported true, routing the caller to finalize
 // the start comment in place (no non-terminal marker of this run survives
 // for reconcile-status, and the other run's comments are left alone).
+//
+// Which comments count as the bot's own is an authorization decision:
+// when the client exposes a stable account ID (tracker.
+// CommentAuthorIdentity, Jira), only comments authored — and, when
+// edited, last edited — by that account count, and a comment with no
+// account ID never does; otherwise the start comment's Author (a stable
+// login on GitHub/GitLab) is compared as before.
 func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment, startIsLast bool, err error) {
 	comments, err := n.client.ListComments(ctx, n.project, n.number)
 	if err != nil {
@@ -554,13 +561,41 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 	startIsLast = startIdx == len(comments)-1
 
 	botUser := comments[startIdx].Author
-	if botUser == "" {
+	// Trackers whose Comment.Author is a display name (Jira) authorize
+	// the rewrite target by stable account ID instead: two accounts can
+	// share a display name, and with Edit-All-Comments a foreign
+	// same-display-name comment must never be selected as this run's
+	// result (#9335). A comment whose account ID is missing is not the
+	// bot's — there is no display-name fallback on this path.
+	var selfID string
+	if idc, ok := n.client.(tracker.CommentAuthorIdentity); ok {
+		var err error
+		selfID, err = idc.AuthenticatedAccountID(ctx)
+		if err != nil {
+			return nil, false, fmt.Errorf("resolving the authenticated account for timeline analysis: %w", err)
+		}
+		if selfID == "" {
+			// The tracker authenticates by stable account ID but
+			// resolved none without error. Falling back to
+			// display-name comparison here would reopen exactly the
+			// weakness this gate exists to close (two accounts
+			// sharing a display name), so fail closed: the caller
+			// finalizes the start comment — the bot's own — in
+			// place (#9335).
+			return nil, false, fmt.Errorf("the authenticated account resolved to an empty account ID for timeline analysis")
+		}
+	}
+	if selfID == "" && botUser == "" {
 		return nil, startIsLast, nil
 	}
 
 	statusClient, hasStatusProps := n.client.(tracker.StatusCommentClient)
 	for i, c := range comments[startIdx+1:] {
-		if c.Author != botUser {
+		if selfID != "" {
+			if c.AuthorID != selfID || (c.EditorID != "" && c.EditorID != selfID) {
+				continue
+			}
+		} else if c.Author != botUser {
 			continue
 		}
 		isStatus := strings.Contains(string(c.Body), statusMarkerOpener)
@@ -663,6 +698,19 @@ func (n *Notifier) buildMergedResultBody(resultBody, description, status, detail
 	if resultBody = strings.TrimSpace(resultBody); resultBody != "" {
 		b.WriteString("\n\n")
 		b.WriteString(resultBody)
+		if fence, open := openCodeFence(resultBody); open {
+			// The result ends inside an unclosed code fence (e.g. the
+			// posting command truncated a fenced block on a byte
+			// boundary): close it here so the runner-owned sections
+			// below render outside the fence instead of being swallowed
+			// into it (#9335). The closer carries the opening fence's
+			// indentation: a column-0 closer cannot close a fence
+			// inside a list item — it would end the list and open a
+			// new top-level fence that swallows these sections anyway.
+			b.WriteString("\n")
+			b.WriteString(strings.Repeat(" ", fence.indent))
+			b.WriteString(strings.Repeat(string(fence.char), fence.length))
+		}
 	}
 
 	if section := n.buildRunDetailsSection(); section != "" {
@@ -674,6 +722,188 @@ func (n *Notifier) buildMergedResultBody(resultBody, description, status, detail
 		b.WriteString(n.cancellationGuidance)
 	}
 	return b.String()
+}
+
+// codeFence describes the code fence a Markdown body ends inside of.
+type codeFence struct {
+	char   byte // '`' or '~'
+	length int  // delimiter length of the opening fence
+	indent int  // leading spaces of the opening fence's line
+}
+
+// openCodeFence reports whether body ends inside an unclosed fenced code
+// block, returning the opening fence so the caller can close it with a
+// delimiter of the same character, at least the same length and the same
+// indentation (CommonMark's closing-fence rules; an indent-matched closer
+// is what closes a fence inside a list item). Fences follow CommonMark:
+// up to three spaces of indentation beyond the container they sit in,
+// three or more backticks or tildes; a backtick fence's info string
+// cannot contain a backtick; a closing fence uses the same character, at
+// least the opening length, and nothing after it.
+//
+// The scan is container-aware for list items, the only containers these
+// result bodies use: a fence opened inside a list item ends when a later
+// non-blank line dedents below the item's content column (CommonMark has
+// no lazy continuation inside fenced code, so the line ends the item and
+// its fence), and the scan then continues with that line, so a delimiter
+// further down that opens a new top-level fence is still found and
+// closed. Known shortcuts: blockquotes (a line beginning with '>') are
+// not tracked, a list marker followed by a tab is not recognized, and a
+// dedented plain-text line is taken to end its list item unless it can
+// be a lazy paragraph continuation — these result bodies use none of
+// them.
+func openCodeFence(body string) (f codeFence, open bool) {
+	// Content columns of the open list items, outermost first; the
+	// innermost is the container a fence opened on this line sits in.
+	var containers []int
+	fenceCol := 0 // content column of the container the open fence sits in
+	inFence := false
+	afterBlank := false
+	canLazy := false // a dedented plain line may continue the item's paragraph
+	for _, line := range strings.Split(body, "\n") {
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' {
+			indent++
+		}
+		if strings.TrimSpace(line) == "" {
+			// A blank line leaves containers and fences open; the next
+			// non-blank line decides whether they ended.
+			afterBlank = true
+			continue
+		}
+		content := line[indent:]
+		char, n := fenceDelimiter(content)
+		opener := n >= 3 && !(char == '`' && strings.Contains(content[n:], "`"))
+		marker := listMarkerLen(content)
+		if inFence {
+			if indent < fenceCol {
+				// The line dedents below the list item the fence sits
+				// in: the item — and with it the fence — has ended, and
+				// fenced code has no lazy continuation to keep it
+				// alive. Continue the scan with this line so a fence
+				// it opens is still found.
+				inFence = false
+				canLazy = false
+			} else {
+				// A closing fence: the same delimiter character, at
+				// least the opening length, nothing after it, and at
+				// most three spaces of indentation beyond the
+				// container.
+				if indent-fenceCol <= 3 && char == f.char && n >= f.length &&
+					strings.TrimSpace(content[n:]) == "" {
+					inFence = false
+					canLazy = false
+				}
+				afterBlank = false
+				continue
+			}
+		}
+		// A list marker or a fence opener ends every item it dedents
+		// below, and so does any non-blank line after a blank one;
+		// plain text only ends them when it cannot be a lazy
+		// continuation of the item's paragraph.
+		if marker > 0 || opener || afterBlank || !canLazy {
+			for len(containers) > 0 && indent < containers[len(containers)-1] {
+				containers = containers[:len(containers)-1]
+			}
+		}
+		col := 0
+		if len(containers) > 0 {
+			col = containers[len(containers)-1]
+		}
+		if marker > 0 {
+			spaces := spacesAfterMarker(content[marker:])
+			contentCol := indent + marker + spaces
+			containers = append(containers, contentCol)
+			canLazy = true
+			afterBlank = false
+			// The item's own content can open a fence ("- ```go"):
+			// test it as a standalone line at the content column, so
+			// the fence it opens is tracked and closed by the item's
+			// closing delimiter instead of being read as one.
+			item := content[marker+spaces:]
+			c, n := fenceDelimiter(item)
+			if n >= 3 && !(c == '`' && strings.Contains(item[n:], "`")) {
+				inFence = true
+				fenceCol = contentCol
+				f = codeFence{char: c, length: n, indent: contentCol}
+				canLazy = false
+			}
+			continue
+		}
+		if opener && indent-col <= 3 {
+			inFence = true
+			fenceCol = col
+			f = codeFence{char: char, length: n, indent: indent}
+			canLazy = false
+			afterBlank = false
+			continue
+		}
+		canLazy = true
+		afterBlank = false
+	}
+	return f, inFence
+}
+
+// listMarkerLen reports the length of the list marker opening content —
+// '-', '+' or '*' followed by a space, or one to nine digits followed by
+// '.' or ')' and a space (CommonMark) — 0 when content does not open
+// with one.
+func listMarkerLen(content string) int {
+	if content == "" {
+		return 0
+	}
+	switch content[0] {
+	case '-', '+', '*':
+		if len(content) > 1 && content[1] == ' ' {
+			return 1
+		}
+		return 0
+	}
+	digits := 0
+	for digits < len(content) && digits < 9 && content[digits] >= '0' && content[digits] <= '9' {
+		digits++
+	}
+	if digits > 0 && digits+1 < len(content) &&
+		(content[digits] == '.' || content[digits] == ')') && content[digits+1] == ' ' {
+		return digits + 1
+	}
+	return 0
+}
+
+// spacesAfterMarker counts the spaces following a list marker, at least
+// one and at most four: the content column of the list item the marker
+// opens, where the item's content (and any fence inside it) begins.
+func spacesAfterMarker(rest string) int {
+	n := 0
+	for n < len(rest) && rest[n] == ' ' {
+		n++
+	}
+	if n < 1 {
+		return 1
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
+
+// fenceDelimiter reports the fenced-code delimiter opening content: the
+// character ('`' or '~') and its run length, 0 when content does not
+// open with one.
+func fenceDelimiter(content string) (byte, int) {
+	if content == "" {
+		return 0, 0
+	}
+	char := content[0]
+	if char != '`' && char != '~' {
+		return 0, 0
+	}
+	n := 0
+	for n < len(content) && content[n] == char {
+		n++
+	}
+	return char, n
 }
 
 // buildRunDetailsSection folds the run details the status comment reported

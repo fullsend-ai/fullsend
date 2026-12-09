@@ -2443,6 +2443,23 @@ func TestADFToMarkdown_RoundTripsThroughMarkdownToADF(t *testing.T) {
 	}
 }
 
+// A link title stored in the ADF link mark must survive the read
+// conversion: the Jira result merge (#9335) rewrites a comment body from
+// the listed ADF, and dropping the title there would lose what the
+// initial post preserved.
+func TestADFToMarkdown_LinkTitleRoundTrips(t *testing.T) {
+	for _, src := range []string{
+		`[the docs](https://example.com/docs "Full documentation")`,
+		`[a link](https://example.com/q "title with \"quotes\" inside")`,
+	} {
+		doc := mustADF(t, src)
+		got := ADFToMarkdown(doc)
+		if got != src {
+			t.Errorf("ADFToMarkdown(MarkdownToADF(%q)) = %q, want the original markdown back unchanged", src, got)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // MarkdownToADF — <details> → expand
 // ---------------------------------------------------------------------------
