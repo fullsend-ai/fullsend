@@ -1,3 +1,4 @@
+@skip:jira
 Feature: Human-like test actor identities
 
   Smoke coverage for the human-like test actors. Each actor acts through

@@ -8,7 +8,7 @@
 # agents repo's post-triage.sh, whose GitLab notes path still edits in
 # place until the companion change lands there; the GitHub door is the
 # one this repository owns.
-@skip:gitlab
+@skip:gitlab @skip:jira
 Feature: Re-running triage appends a new comment
 
   Scenario: A second triage run posts a new comment and leaves the first unchanged

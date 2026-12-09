@@ -468,6 +468,17 @@ BEHAVIOUR_CAPABILITIES=applier-branch-namespace make behaviour-test
 
 This keeps CI green until the dependency ships; flip the capability on (locally or in the CI env) once the pinned dependency includes the behavior.
 
+### Tags that the compatibility matrix reads
+
+`make generate-compat-matrix` generates the [platform compatibility page](../../reference/platform-compatibility.md) from the feature files and the driver table in `pkg/behaviourtest/platforms.go`. A unit test fails when the committed page is out of date, so regenerate it whenever you change a tag, add a scenario or change a driver. The generator reads these tags:
+
+- `@skip:<platform>` marks a known gap on one platform. Platform keys are `github`, `gitlab` and `forgejo` in the forge layer, and `github`, `gitlab` and `jira` in the work-item tracker layer. The suite itself honours only `@skip:gitlab` (and `@skip:per-repo`); the other keys affect the page only. Tracker scenarios that run against GitHub issues carry `@skip:jira`, because the Jira mock covers only the `jira-*` features.
+- `@only:<platform>` limits a scenario to one platform, such as `@only:jira` on the Jira poller features. Other platforms of the layer show "not applicable".
+- `@layer:forge` or `@layer:tracker` sets the layer of a whole feature. Features under `code/`, `review/`, `runtime/` and `platform/` default to the forge layer, and features under `triage/` and `actors/` default to the tracker layer. `dispatch/` mixes both layers, so every feature there needs a `@layer` tag. The generator fails on a feature in a new directory until you add the directory to `areaLayers` in `pkg/behaviourtest/compatmatrix`.
+- `@requires:capability:<name>` and `@playback` appear in the page's Gate column and do not change a status.
+
+The suite ignores `@only` and `@layer` tags at run time. When you add a driver to `newSCMDriver` or `newCIDriver`, add its entry to `pkg/behaviourtest/platforms.go`; `TestPlatformsCoverDriverSelection` fails until you do.
+
 ## Fixture authoring
 
 Every scenario that dispatches an agent stage must include a `write_fixture` row emitting `output/agent-result.json` with content that conforms to the stage's result schema. The harness post-script validates this file before performing any post-processing (labelling, commenting, PR creation). If the fixture is missing or invalid, the harness fails with `Validation failed: FAIL: output/agent-result.json not found`.

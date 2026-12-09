@@ -1,3 +1,4 @@
+@layer:forge
 Feature: A fetch-capable harness outside the config allowlist fails the run
 
   A harness whose runtime fetch service can start (an explicit
