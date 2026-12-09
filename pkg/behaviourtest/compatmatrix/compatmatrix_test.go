@@ -150,15 +150,16 @@ func TestBuild_LayerOverrideAndSkipValues(t *testing.T) {
 	t.Parallel()
 
 	fsys := fstest.MapFS{
-		// An explicit layer tag overrides the directory default; a skip
-		// value that names no platform is ignored.
-		"f/code/a.feature": {Data: []byte("@layer:tracker @layer:tracker\nFeature: a\n  @skip:per-repo @skip:jira\n  Scenario: s\n    Given x\n")},
+		// An explicit layer tag overrides the directory default. @skip:jira
+		// skips one platform; @skip:per-repo skips every platform.
+		"f/code/a.feature": {Data: []byte("@layer:tracker @layer:tracker\nFeature: a\n  @skip:jira\n  Scenario: s\n    Given x\n  @skip:per-repo\n  Scenario: t\n    Given x\n")},
 	}
 	m, err := Build(fsys, "f", fixturePlatforms(), nil)
 	require.NoError(t, err)
-	require.Len(t, m.Scenarios, 1)
+	require.Len(t, m.Scenarios, 2)
 	assert.Equal(t, behaviourtest.LayerTracker, m.Scenarios[0].Layer)
 	assert.Equal(t, []Status{StatusTested, StatusNoDriver, StatusKnownGap}, m.Scenarios[0].Statuses)
+	assert.Equal(t, []Status{StatusKnownGap, StatusKnownGap, StatusKnownGap}, m.Scenarios[1].Statuses)
 }
 
 func TestBuild_FailsClosed(t *testing.T) {
@@ -204,6 +205,16 @@ func TestBuild_FailsClosed(t *testing.T) {
 			name:    "only names a platform outside the layer",
 			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @only:jira\n  Scenario: s\n    Given x\n")},
 			wantErr: "f/code/a.feature:3: @only:jira names no platform of this scenario's layer",
+		},
+		{
+			name:    "skip names no platform",
+			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @skip:gitab\n  Scenario: s\n    Given x\n")},
+			wantErr: "f/code/a.feature:3: @skip:gitab names no platform and no install mode",
+		},
+		{
+			name:    "tags on an Examples block",
+			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  Scenario Outline: s <x>\n    Given <x>\n    @skip:gitlab\n    Examples:\n      | x |\n      | 1 |\n")},
+			wantErr: "f/code/a.feature:5: tags on an Examples block are not supported",
 		},
 		{
 			name:    "capability tag without a name",

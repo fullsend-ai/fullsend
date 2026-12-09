@@ -10,8 +10,10 @@
 // status is, in order:
 //
 //   - not applicable: an @only:<other platform> tag
-//   - known gap: an @skip:<platform> tag
-//   - no driver: the platform's driver is a stub or absent, or a mock
+//   - known gap: an @skip:<platform> tag, or @skip:per-repo on every
+//     platform
+//   - no driver: the platform's driver is a stub, absent or not wired
+//     into the suite, or a mock
 //     and the scenario has no @only:<platform> tag
 //   - not run in CI: no CI job runs the platform, or the scenario needs
 //     a capability no CI job declares
@@ -82,6 +84,9 @@ const (
 	skipTagPrefix       = "skip:"
 	capabilityTagPrefix = "requires:capability:"
 	playbackTag         = "playback"
+	// perRepoSkip is the install-mode skip value. v1 supports only the
+	// per-repo install mode, so the scenario runs on no platform.
+	perRepoSkip = "per-repo"
 )
 
 // Scenario is one row of the matrix.
@@ -220,17 +225,26 @@ func parseFeature(fsys fs.FS, dir, file string, platforms []behaviourtest.Platfo
 		return nil, err
 	}
 	layerPlatforms := platformsFor(platforms, layer)
+	skipValues := map[string]bool{perRepoSkip: true}
+	for _, p := range platforms {
+		skipValues[p.ID] = true
+	}
 
 	var out []Scenario
 	add := func(sc *messages.Scenario, inherited []string) error {
 		own := tagNames(sc.Tags)
+		for _, ex := range sc.Examples {
+			if len(ex.Tags) > 0 {
+				return fmt.Errorf("%s:%d: tags on an Examples block are not supported; tag the scenario or split it", file, ex.Location.Line)
+			}
+		}
 		for _, tag := range own {
 			if strings.HasPrefix(tag, layerTagPrefix) {
 				return fmt.Errorf("%s:%d: @%s must be a feature-level tag", file, sc.Location.Line, tag)
 			}
 		}
 		tags := append(append([]string{}, inherited...), own...)
-		row, err := scenarioRow(file, sc, tags, layerPlatforms, ciCapabilities)
+		row, err := scenarioRow(file, sc, tags, layerPlatforms, skipValues, ciCapabilities)
 		if err != nil {
 			return err
 		}
@@ -288,7 +302,7 @@ func featureLayer(file string, tags []string, defaultLayer behaviourtest.Layer) 
 	return defaultLayer, nil
 }
 
-func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []behaviourtest.Platform, ciCapabilities map[string]bool) (Scenario, error) {
+func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []behaviourtest.Platform, skipValues, ciCapabilities map[string]bool) (Scenario, error) {
 	row := Scenario{Name: sc.Name, Line: sc.Location.Line}
 	only := map[string]bool{}
 	skip := map[string]bool{}
@@ -302,9 +316,11 @@ func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []
 			}
 			only[id] = true
 		case strings.HasPrefix(tag, skipTagPrefix):
-			// Values that name no platform (such as skip:per-repo, an
-			// install mode) do not affect the matrix.
-			skip[strings.TrimPrefix(tag, skipTagPrefix)] = true
+			value := strings.TrimPrefix(tag, skipTagPrefix)
+			if !skipValues[value] {
+				return Scenario{}, fmt.Errorf("%s:%d: @%s names no platform and no install mode", file, sc.Location.Line, tag)
+			}
+			skip[value] = true
 		case strings.HasPrefix(tag, capabilityTagPrefix):
 			capability := strings.TrimPrefix(tag, capabilityTagPrefix)
 			if capability == "" {
@@ -328,7 +344,7 @@ func status(p behaviourtest.Platform, only, skip map[string]bool, gatedOutOfCI b
 	switch {
 	case len(only) > 0 && !only[p.ID]:
 		return StatusNotApplicable
-	case skip[p.ID]:
+	case skip[p.ID] || skip[perRepoSkip]:
 		return StatusKnownGap
 	case p.State == behaviourtest.DriverMock && !only[p.ID]:
 		return StatusNoDriver

@@ -30,6 +30,9 @@ const (
 	DriverMock DriverState = "mock"
 	// DriverAbsent means no driver exists for the platform.
 	DriverAbsent DriverState = "none"
+	// DriverUnwired is driver code the suite cannot select yet: the runner
+	// config or install environment rejects it.
+	DriverUnwired DriverState = "not wired"
 )
 
 // DriverKind names the role a driver plays in the behaviour suite.
@@ -81,8 +84,8 @@ type Platform struct {
 
 // githubCIJob is the CI coverage of the GitHub drivers. The Jira mock
 // runs inside the same jobs.
-const githubCIJob = "`behaviour-github-emulator.yml` on pull requests (GitHub emulator); " +
-	"`e2e.yml` `behaviour` job on live GitHub in the merge queue, on main and on `/ok-to-test <sha> live`"
+const githubCIJob = "`behaviour-github-emulator.yml` on every pull request, against a GitHub emulator (a local service that serves the GitHub API); " +
+	"`e2e.yml` `behaviour` job against live GitHub in the merge queue, on main and when a maintainer requests it"
 
 // Platforms returns the compatibility metadata for every behaviour-test
 // platform, forge layer first. Every name newSCMDriver and newCIDriver
@@ -104,10 +107,13 @@ func Platforms() []Platform {
 			ID:    "gitlab",
 			Name:  "GitLab",
 			Layer: LayerForge,
-			State: DriverReal,
+			// env.RunnerConfig.Validate rejects BEHAVIOUR_CI=gitlabci, no install
+			// environment serves GitLab, and newSCMDriver passes the GitLab driver a
+			// GitHub client.
+			State: DriverUnwired,
 			Drivers: []PlatformDriver{
-				{Kind: DriverKindSCM, Name: "gitlab", Package: "pkg/behaviourtest/drivers/scm/gitlab", State: DriverReal},
-				{Kind: DriverKindCI, Name: "gitlabci", Package: "pkg/behaviourtest/drivers/ci/gitlabci", State: DriverReal},
+				{Kind: DriverKindSCM, Name: "gitlab", Package: "pkg/behaviourtest/drivers/scm/gitlab", State: DriverUnwired},
+				{Kind: DriverKindCI, Name: "gitlabci", Package: "pkg/behaviourtest/drivers/ci/gitlabci", State: DriverUnwired},
 			},
 		},
 		{
@@ -120,7 +126,7 @@ func Platforms() []Platform {
 				{Kind: DriverKindSCM, Name: env.SCMForgejo, Package: "pkg/behaviourtest/drivers/scm/forgejo", State: DriverStub},
 				{Kind: DriverKindCI, Name: env.CIForgejoActions, Package: "pkg/behaviourtest/drivers/ci/forgejoactions", State: DriverReal},
 			},
-			CIJob: "`e2e.yml` `forgejo-behaviour` job (`@forgejo` scenarios only)",
+			CIJob: "`e2e.yml` `forgejo-behaviour` job, which runs only `@forgejo` scenarios (none yet)",
 		},
 		{
 			ID:    "github",
@@ -136,9 +142,9 @@ func Platforms() []Platform {
 			ID:    "gitlab",
 			Name:  "GitLab Issues",
 			Layer: LayerTracker,
-			State: DriverReal,
+			State: DriverUnwired,
 			Drivers: []PlatformDriver{
-				{Kind: DriverKindSCM, Name: "gitlab", Package: "pkg/behaviourtest/drivers/scm/gitlab", State: DriverReal},
+				{Kind: DriverKindSCM, Name: "gitlab", Package: "pkg/behaviourtest/drivers/scm/gitlab", State: DriverUnwired},
 			},
 		},
 		{

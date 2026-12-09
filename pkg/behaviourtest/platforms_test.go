@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/env"
 )
 
 // stringConsts parses the non-test Go files in dir and returns the
@@ -164,7 +165,7 @@ func TestPlatformsMetadata(t *testing.T) {
 		assert.False(t, seen[p.Layer][p.ID], "platform ID %q repeats in layer %s", p.ID, p.Layer)
 		seen[p.Layer][p.ID] = true
 
-		assert.Contains(t, []DriverState{DriverReal, DriverStub, DriverMock, DriverAbsent}, p.State, "platform %s", p.Name)
+		assert.Contains(t, []DriverState{DriverReal, DriverStub, DriverMock, DriverUnwired, DriverAbsent}, p.State, "platform %s", p.Name)
 		if p.State == DriverAbsent {
 			assert.Empty(t, p.Drivers, "platform %s has no driver but lists drivers", p.Name)
 		} else {
@@ -172,9 +173,32 @@ func TestPlatformsMetadata(t *testing.T) {
 		}
 		for _, d := range p.Drivers {
 			assert.DirExists(t, filepath.Join("..", "..", d.Package), "platform %s driver package", p.Name)
-			assert.Contains(t, []DriverState{DriverReal, DriverStub, DriverMock}, d.State, "platform %s driver %s", p.Name, d.Package)
+			assert.Contains(t, []DriverState{DriverReal, DriverStub, DriverMock, DriverUnwired}, d.State, "platform %s driver %s", p.Name, d.Package)
 		}
 	}
 	assert.Len(t, seen[LayerForge], 3)
 	assert.Len(t, seen[LayerTracker], 3)
+}
+
+// TestRealPlatformsPassRunnerValidation checks that a platform marked
+// DriverReal names drivers the runner config accepts, so a driver package
+// cannot count as runnable while the suite rejects it.
+func TestRealPlatformsPassRunnerValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, p := range Platforms() {
+		if p.State != DriverReal {
+			continue
+		}
+		cfg := env.RunnerConfig{InstallMode: "per-repo", SCM: "github", CI: "githubactions", Environment: "dev"}
+		for _, d := range p.Drivers {
+			switch d.Kind {
+			case DriverKindSCM:
+				cfg.SCM = d.Name
+			case DriverKindCI:
+				cfg.CI = d.Name
+			}
+		}
+		assert.NoError(t, cfg.Validate(), "platform %s is DriverReal", p.Name)
+	}
 }
