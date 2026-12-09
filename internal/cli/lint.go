@@ -355,6 +355,18 @@ func runLint(cmd *cobra.Command, fullsendDir, forgeFlag, only string, strict, of
 			wrapped := fmt.Errorf("loading harness for agent %q: %w", agentName, err)
 			errs = append(errs, wrapped)
 			emitter.failure(agentName, lintCodeHarnessFailed, wrapped)
+			// A failed load still reports the field-type violations
+			// captured at raw parse time (#8723): the harness-failed
+			// error names why composition failed, and these name every
+			// path-typed field that already violated its declared type —
+			// the same diagnostics Lint() emits on a successful load, so
+			// an unrelated load failure does not hide them.
+			var loadErr *harness.LoadError
+			if errors.As(err, &loadErr) {
+				for _, diag := range loadErr.Diags {
+					emitter.diagnostic(agentName, diag)
+				}
+			}
 			continue
 		}
 		// Same path resolution as fullsend run: relative paths resolve

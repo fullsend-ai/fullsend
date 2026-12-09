@@ -121,6 +121,9 @@ overlay once, at the position where it is declared (`forge[<name>].…`,
 `overlays[<n>].…`). This holds whether or not the variant or overlay matches
 the current platform or event. Content declared in a base harness gets one
 `base.` prefix per level (`base.env.runner`, `base.overlays[<n>].…`).
+Because the checks run before composition, their findings also survive a
+failed one: when a harness fails to load, the captured field-type rows are
+reported alongside the `harness-failed` error instead of being dropped.
 
 | Field | Severity | Message |
 |-------|----------|---------|
@@ -214,7 +217,7 @@ Codes appear only in `--format json`.
 | `config-invalid` | `config.yaml` semantic validation failed, including an invalid `forge:` |
 | `agents-siblings-invalid` | scoped lint: other agents' `agents[]` entries are invalid |
 | `agent-unavailable` | scoped lint: the named agent is missing, disabled, or invalid |
-| `harness-failed` | resolving, loading, or validating a harness failed |
+| `harness-failed` | resolving, loading, or validating a harness failed; any field-type violations captured before the failure are reported alongside it as `field-type-violation` rows |
 
 A missing `config.yaml`, an unreadable config file, an invalid `--forge`
 flag, or an invalid `--format` value still fails before a document is

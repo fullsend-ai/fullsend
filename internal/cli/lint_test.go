@@ -495,6 +495,69 @@ pre_script: "npm ci && npm test"
 	assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
 }
 
+// TestLintCommand_FieldTypeViolationsSurviveLoadFailure pins the #8723
+// contract on the load-failure path (PR #10153 review): when a harness
+// fails to compose for an unrelated reason — here an agent name a shell
+// cannot interpolate safely — the field-type violations captured at raw
+// parse time still surface, each invalid path-typed field exactly once,
+// alongside the single harness-failed diagnostic, instead of the load
+// error hiding them.
+func TestLintCommand_FieldTypeViolationsSurviveLoadFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	// `agent: "npm test"` fails harness validation (spaces are not safe
+	// for shell interpolation), so LoadWithBase fails — but only after the
+	// raw parse captured both the agent and the pre_script field-type
+	// violations. No file named after the pre_script command is needed:
+	// the load-failure path continues before lint stats any path.
+	writeLintAgentFixture(t, dir, "my-agent")
+	harnessYAML := `role: triage
+agent: "npm test"
+policy: policies/base.yaml
+pre_script: "npm ci && npm test"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	stdout, _, err := executeLintStreams(newLintCmd(), []string{
+		"--fullsend-dir", dir, "--format", "json",
+	})
+	require.Error(t, err, "a harness with two invalid path-typed fields and a load error must fail lint")
+	assert.Contains(t, err.Error(), "lint found 2 error-level diagnostic(s)")
+	report := parseLintJSON(t, stdout)
+	assert.False(t, report.Success)
+	// harness-failed plus one field-type violation each for agent and
+	// pre_script.
+	assert.Equal(t, 3, report.Summary.Errors)
+
+	// Count-based, not Contains-based: the field names also appear in the
+	// load error's text, so only code-filtered counts prove each violation
+	// is reported exactly once.
+	countFieldType := func(field string) int {
+		n := 0
+		for _, d := range report.Diagnostics {
+			if d.Code == harness.CodeFieldTypeViolation && d.Field == field {
+				n++
+			}
+		}
+		return n
+	}
+	assert.Equal(t, 1, countFieldType("agent"), "agent field-type violation reported exactly once")
+	assert.Equal(t, 1, countFieldType("pre_script"), "pre_script field-type violation reported exactly once")
+	harnessFailed := 0
+	for _, d := range report.Diagnostics {
+		if d.Code == lintCodeHarnessFailed {
+			harnessFailed++
+		}
+	}
+	assert.Equal(t, 1, harnessFailed, "harness-failed diagnostic reported exactly once")
+}
+
 func TestLintCommand_StrictFailsOnWarningLevelDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	cfg := `version: "1"
