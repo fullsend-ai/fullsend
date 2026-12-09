@@ -185,3 +185,20 @@ func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
 	assert.False(t, isExemptJSONKey(""))
 	assert.False(t, isExemptJSONKey(`"author`))
 }
+
+// TestSecretRedactor_JSONFieldCRLFAndKeywordValues checks the text-path
+// json_field rule masks CRLF values and a short value that spells the next key.
+func TestSecretRedactor_JSONFieldCRLFAndKeywordValues(t *testing.T) {
+	cases := map[string]struct{ in, secret string }{
+		"crlf value followed by quoted prose": {"\"password\": \"firstpart\r\nsecondpart\" said \"hi\"", "firstpart"},
+		"crlf unterminated value":             {"\"password\": \"hunter2hunter2\r\n\"name\": \"bob\"", "hunter2hunter2"},
+		"short value spelling the next key":   {`"credential_type": "token": "abcdefghijklmnop"`, "abcdefghijklmnop"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			res := NewSecretRedactor().Scan(c.in)
+			assert.False(t, res.Safe)
+			assert.NotContains(t, res.Sanitized, c.secret)
+		})
+	}
+}

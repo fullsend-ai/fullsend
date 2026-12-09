@@ -2226,3 +2226,49 @@ func TestSanitizeJSONLines_BodyChunksSplitAcrossObjectKeysCovered(t *testing.T) 
 // TestScanOutputFiles_SanitizerErrorContainsFileAndContinues; that test ships
 // with #10085 and injects the error through the sanitizer parameter rather than
 // depending on a natural trigger.
+
+// TestSanitizeJSONDocument_NonRSAKeyBodiesFailClosed checks that key types
+// whose bodies do not start with "MII" fail closed when split across leaves.
+func TestSanitizeJSONDocument_NonRSAKeyBodiesFailClosed(t *testing.T) {
+	cases := map[string]struct{ kind, body string }{
+		"ed25519 pkcs8": {"", "MC4CAQAwBQYDK2VwBCIEIGx9fQ3kLmT8vRw2pN5bH7cD4eF6gJ1kL0mN9oP8qR7s"},
+		"ec sec1":       {"EC ", "MHcCAQEEIGx9fQ3kLmT8vRw2pN5bH7cD4eF6gJ1kL0mN9oP8qR7soAoGCCqGSM49"},
+		"openssh":       {"OPENSSH ", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			begin := "-----BEGIN " + c.kind + "PRIVATE" + " KEY-----"
+			end := "-----END " + c.kind + "PRIVATE" + " KEY-----"
+			doc, err := json.Marshal(map[string][]string{"notes": {begin, "some prose here", c.body, end}})
+			require.NoError(t, err)
+
+			out, findings, err := SanitizeJSONDocument(doc, OutputPipeline())
+			require.NoError(t, err)
+			require.NotEmpty(t, findings)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			assert.NotContains(t, string(out), c.body[:16])
+			_, removed := OutputRemoval(out)
+			assert.True(t, removed, "a key split across leaves must fail closed: %s", out)
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_PaddedHexBodyFailsClosed checks that a hex-encoded
+// body padded with lowercase prose lines still fails closed.
+func TestSanitizeJSONDocument_PaddedHexBodyFailsClosed(t *testing.T) {
+	hex := "3082025c02010002818100c1a2b3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f607"
+	lines := []string{pemBegin, "some prose here", hex}
+	for i := 0; i < 40; i++ {
+		lines = append(lines, "this line is ordinary lowercase prose")
+	}
+	lines = append(lines, pemEnd)
+	doc, err := json.Marshal(map[string][]string{"notes": lines})
+	require.NoError(t, err)
+
+	out, _, err := SanitizeJSONDocument(doc, OutputPipeline())
+	require.NoError(t, err)
+	assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+	assert.NotContains(t, string(out), hex[:16])
+	_, removed := OutputRemoval(out)
+	assert.True(t, removed, "a hex body split across leaves must fail closed: %s", out)
+}
