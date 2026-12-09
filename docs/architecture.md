@@ -844,6 +844,16 @@ The existing design principle is that [the repo is the coordinator](problems/age
   each workload is to own its own discovery query (decided; the caller
   supplies it today)
   ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- Default-agent label naming convention (target state): default-agent-owned
+  labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
+  parameter, up to 50 characters, no whitespace, commas, or `::`) with one
+  semantic owner per label and consumer-owned queue triggers
+  (`fs:triage:ready`, `fs:code:ready`, `fs:review:ready`). Deterministic host
+  code enforces reserved-label filtering and preserves a finite control set
+  under transport limits without exempting arbitrary `fs:*` labels. Existing
+  control semantics stay unchanged, rollout is consumer-first with dual-read
+  compatibility, and platform-owned labels remain outside this convention
+  ([ADR 0103](ADRs/0103-default-agent-label-naming-convention.md)).
 
 **Open questions:**
 
