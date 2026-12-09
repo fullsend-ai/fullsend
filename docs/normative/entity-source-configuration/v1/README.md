@@ -47,6 +47,7 @@ entity_sources:
     connection: jira1
     projects: [PROJ1, PROJ2]
     query: ''  # No additional filter within these projects.
+    discovery: false  # Lookup-only: no event polling or broad enumeration.
 
 agents:
   - name: code
@@ -215,12 +216,27 @@ predicate cannot bypass membership. A prior discovery result does not prove
 membership at a later sandbox cycle.
 
 `discovery` is a boolean, defaulting to `true`, that permits broad enumeration
-and eventless rechecks when this scope is bound to the primary `source` slot.
-Binding it only to another slot adds no scheduled work. It does not authorize execution or
+and eventless rechecks for entity-driven discovery when this scope is bound to
+the primary `source` slot. For entity-driven discovery, binding it only to
+another slot adds no scheduled work. It does not authorize execution or
 set the clock frequency. `false` permits event-backed candidates subject to
 current membership and admission, but excludes this source from broad polling
 and eventless execution. Effective platform eligibility and operational polling
 coverage remain required even when it is `true`.
+
+The current Jira event poller (`fullsend jira-poll` and its managed poll
+resources) is not entity-driven discovery. It selects every supported Jira
+source whose `discovery` is enabled, whether translated from `tracker.jira` or
+declared under `entity_sources`, independently of `agents[].entities`
+bindings, and forwards each Jira event to the agents whose triggers accept it.
+Binding a source only to an auxiliary slot, or to no slot, therefore does not
+exclude it from event polling. A lookup-only source that must not take part in
+event polling MUST set `discovery: false`. The selected sources MUST share one
+connection endpoint and one query, with their projects unioned; a
+discovery-enabled source with a different endpoint or query, or a scope the
+poller or installer cannot support, is refused with a diagnostic rather than
+ignored. The binding rules for
+entity-driven discovery and execution are unchanged.
 
 ### Native sources and reserved names
 
@@ -429,8 +445,9 @@ for a work-item slot and a change-proposal slot. Missing native origin or
 provider/kind support MUST be diagnosed, not replaced by an external connection
 or treated as empty. External sources always require explicit bindings.
 
-Only the `source` slot drives automatic candidate discovery, event routing,
-and scheduling. Its list is a union of alternatives; one run binds one
+Only the `source` slot drives automatic entity-driven candidate discovery,
+event routing, and scheduling. (The current Jira event poller is selected by
+`discovery`, not by bindings; see `discovery` above.) Its list is a union of alternatives; one run binds one
 canonical source entity, exposed as `entity` to the existing CEL contract.
 `target` and additional slots provide typed scopes available to the run. They
 MUST NOT create automatic joins, Cartesian products, eager acquisition, or
@@ -697,6 +714,10 @@ Translate existing tracker configuration without guessing missing values:
 - Preserve `poll.enabled`: true permits discovery, while false or omission
   does not. A provider-only declaration creates no usable discovery scope;
   incomplete Jira declarations retain their existing use-time failure.
+  The defaults differ: an omitted legacy `tracker.jira.poll.enabled` means
+  polling is disabled, but an omitted canonical `discovery` defaults to
+  `true`. A migrated source that must keep legacy polling disabled MUST
+  therefore set `discovery: false`.
 - Copy `allowed_targets` to the connection policy, including Jira's implicit
   primary-project grant and the existing native-repository grant. Do not add
   fresh-install defaults to an existing installation's permissions.
@@ -709,6 +730,16 @@ Translate existing tracker configuration without guessing missing values:
   become typed slot bindings. Native defaults MUST NOT silently replace them.
   An unmappable route or destination prevents that binding's cutover and keeps
   its legacy path with a diagnostic.
+
+**Upgrade guidance for Jira event polling.** The Jira event poller selects
+sources by `discovery`, not by bindings. An existing lookup-only Jira source,
+such as one bound only to `related_work`, MUST set `discovery: false` if it
+should not participate in event polling; otherwise it is polled when its query
+and endpoint match the other selected sources, and the poller or installer
+refuses the configuration when they do not. When rewriting
+`tracker.jira.poll.enabled: false` (or an omitted `poll`) as
+`connections.jira` plus `entity_sources.jira`, set `discovery: false` on the
+migrated source, because omitting it enables polling.
 
 Runtime loading and managed installation MUST share normalization and
 validation. Warn once per loaded legacy definition per process, with its
@@ -737,8 +768,12 @@ trusted plan; event payloads MUST NOT supply connection endpoints, credentials,
 or self-asserted eligibility. The receiving run revalidates the plan and current
 admission before creating a sandbox. A discovery alias is not an execution lock.
 
-Installers reconcile recurring discovery only for enabled effective `source`
-bindings; target and auxiliary lists do not add scheduled work. For GitHub Actions
+Installers reconcile recurring entity-driven discovery only for enabled
+effective `source` bindings; target and auxiliary lists do not add scheduled
+work. The Jira event poller is the exception described under `discovery`:
+installers reconcile its managed poll resources from the Jira sources that have
+`discovery` enabled, independently of `agents[].entities` bindings, and remove
+them when no such source exists. For GitHub Actions
 execution this is a managed workflow; for GitLab CI execution it is a managed
 pipeline schedule/job. These are execution adapters, not native-provider
 selection rules. A standalone scheduler uses the same readiness and coverage

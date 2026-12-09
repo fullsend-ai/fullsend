@@ -944,9 +944,14 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"DispatchWorkflow": func(fc *FakeClient) []any {
 			return pack(fc.DispatchWorkflow(ctx, "o", "r", "ci.yml", "main", map[string]string{"k": "v"}))
 		},
-		"CreateIssue":       func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
-		"AddIssueLabels":    func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
-		"EnsureLabel":       func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
+		"CreateIssue":           func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
+		"AddIssueLabels":        func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
+		"AddMergeRequestLabels": func(fc *FakeClient) []any { return pack(fc.AddMergeRequestLabels(ctx, "o", "r", 1, "triaged")) },
+		"EnsureLabel":           func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
+		"LabelExists":           func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
+		"CreateLabel": func(fc *FakeClient) []any {
+			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
+		},
 		"GetIssue":          func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
 		"CloseIssue":        func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
 		"ListOpenIssues":    func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
@@ -1527,6 +1532,30 @@ func TestFakeClient_AddIssueLabels(t *testing.T) {
 	require.Error(t, fc.AddIssueLabels(context.Background(), "org", "repo", 999, "x"))
 }
 
+func TestFakeClient_AddMergeRequestLabels(t *testing.T) {
+	fc := NewFakeClient()
+	fc.PullRequests = map[string][]ChangeProposal{
+		"org/repo": {{Number: 7}},
+	}
+
+	require.NoError(t, fc.AddMergeRequestLabels(context.Background(), "org", "repo", 7, "fullsend-no-fix"))
+	assert.Equal(t, []string{"org/repo/7/fullsend-no-fix"}, fc.AddedMergeRequestLabels)
+
+	require.Error(t, fc.AddMergeRequestLabels(context.Background(), "org", "repo", 999, "x"))
+}
+
+func TestFakeClient_RemoveIssueLabel(t *testing.T) {
+	fc := NewFakeClient()
+	issue, err := fc.CreateIssue(context.Background(), "org", "repo", "t", "b", "keep", "drop")
+	require.NoError(t, err)
+
+	require.NoError(t, fc.RemoveIssueLabel(context.Background(), "org", "repo", issue.Number, "drop"))
+	got, err := fc.GetIssue(context.Background(), "org", "repo", issue.Number)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep"}, got.Labels)
+	assert.Equal(t, []string{"org/repo/1/drop"}, fc.RemovedIssueLabels)
+}
+
 func TestFakeClient_AddIssueReaction(t *testing.T) {
 	fc := NewFakeClient()
 
@@ -1858,6 +1887,26 @@ func TestFakeClient_EnsureLabel(t *testing.T) {
 	assert.Equal(t, []string{"do-it"}, fc.RepoLabels["org/repo"])
 	assert.Equal(t, []string{"do-it"}, fc.RepoLabels["org/other"])
 	assert.Empty(t, fc.CreatedIssues, "no issue is opened")
+}
+
+func TestFakeClient_LabelExistsAndCreateLabel(t *testing.T) {
+	fc := NewFakeClient()
+	ctx := context.Background()
+
+	exists, err := fc.LabelExists(ctx, "org", "repo", "do-it")
+	require.NoError(t, err)
+	assert.False(t, exists)
+
+	def := LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "Triggers dispatch"}
+	require.NoError(t, fc.CreateLabel(ctx, "org", "repo", def))
+	exists, err = fc.LabelExists(ctx, "org", "repo", "do-it")
+	require.NoError(t, err)
+	assert.True(t, exists)
+
+	err = fc.CreateLabel(ctx, "org", "repo", LabelDefinition{Name: "do-it", Color: "ffffff"})
+	require.ErrorIs(t, err, ErrAlreadyExists)
+	assert.Equal(t, []LabelDefinition{def}, fc.CreatedLabels["org/repo"], "an existing label is not changed")
+	assert.Equal(t, []string{"do-it"}, fc.RepoLabels["org/repo"])
 }
 
 func TestFakeClient_AddIssueLabels_Idempotent(t *testing.T) {

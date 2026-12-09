@@ -80,6 +80,10 @@ type Issue struct {
 	Body        Body
 	URL         string
 	Labels      []string
+	// Components holds the names of the issue's project components. Set
+	// by the Jira client (empty when the issue has none); nil for GitHub
+	// and GitLab, which have no components.
+	Components []string
 	// IssueType is the tracker's issue type name (e.g. "Bug", "Story").
 	// Set by the Jira client; empty for trackers that don't report one.
 	IssueType string
@@ -87,6 +91,13 @@ type Issue struct {
 	// "customfield_10875") to their raw JSON values. Set by the Jira
 	// client; nil for GitHub and GitLab.
 	CustomFields map[string]json.RawMessage
+
+	// ProjectKey is the key of the project the issue currently belongs to
+	// (e.g. "PROJ"), as the tracker reports it. It can differ from the
+	// project the issue was requested under after a cross-project move. It
+	// is set only by JiraClient.GetIssue and is empty when the tracker did
+	// not report one, and for other trackers.
+	ProjectKey string
 
 	// Key is the tracker-assigned issue key (e.g. "PROJ-43"). It is
 	// populated by JiraClient.GetIssue and JiraClient.CreateIssue (the
@@ -213,6 +224,107 @@ type Linker interface {
 	// direction semantics are tracker-specific (for Jira, link type
 	// names such as "Blocks" are instance-specific).
 	LinkIssues(ctx context.Context, fromProject string, fromNumber int, toProject string, toNumber int, linkType string) error
+}
+
+// Labeler is an optional capability for adding and removing a single label
+// on an issue. ForgeClient (GitHub and GitLab) and JiraClient implement it.
+// Consumers should type-assert their tracker.Client to Labeler and report
+// ErrNotSupported when the tracker does not implement it.
+//
+// Both operations are idempotent: adding a label the issue already has and
+// removing a label it does not have succeed without sending an update, so a
+// repeated call leaves the same final state. Implementations make sure a
+// missing label definition does not fail an add: GitHub and GitLab create
+// the label when it is applied by name, and Jira labels need no definition.
+//
+// Authorizing the issue's project against the caller's allowlist is the
+// caller's job, not the implementation's.
+type Labeler interface {
+	// AddIssueLabel adds label to the issue (project, number), keeping
+	// its other labels.
+	AddIssueLabel(ctx context.Context, project string, number int, label string) error
+	// RemoveIssueLabel removes label from the issue (project, number),
+	// keeping its other labels.
+	RemoveIssueLabel(ctx context.Context, project string, number int, label string) error
+}
+
+// Component is a component defined in a tracker project (Jira project
+// components).
+type Component struct {
+	ID          string
+	Name        string
+	Description string
+}
+
+// Componenter is an optional capability for reading a project's
+// components and adding or removing a single component on an issue.
+// JiraClient implements it; GitHub and GitLab have no components and do
+// not implement it. Consumers should type-assert their tracker.Client to
+// Componenter and report ErrNotSupported when the tracker does not
+// implement it, never a successful no-op. The issue's current components
+// are read through GetIssue (Issue.Components).
+//
+// Component names match exactly. Add and remove are idempotent: adding a
+// component the issue already has and removing one it does not have
+// succeed without sending an update. Both change only the named
+// component, keeping every other component association, including ones
+// made concurrently. Adding a component the issue's project does not
+// define fails with an error satisfying IsNotFound.
+//
+// Authorizing the issue's project against the caller's allowlist is the
+// caller's job, not the implementation's. Because the project an issue
+// belongs to can change between two reads, add and remove take a
+// ProjectAuthorizer that the implementation calls with the project
+// reported by the same read it resolves the change from, before any
+// update is sent.
+type Componenter interface {
+	// ListProjectComponents returns the components defined in project.
+	ListProjectComponents(ctx context.Context, project string) ([]Component, error)
+	// AddIssueComponent adds component to the issue (project, number),
+	// keeping its other components. A non-nil authorize is called first
+	// (see ProjectAuthorizer); its error is returned and nothing changes.
+	AddIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error
+	// RemoveIssueComponent removes component from the issue (project,
+	// number), keeping its other components. authorize is applied as in
+	// AddIssueComponent.
+	RemoveIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error
+}
+
+// ProjectAuthorizer decides whether a change may be made to an issue in
+// the project the tracker reports for it, which can differ from the
+// project the caller addressed after a move. It receives "" when the
+// tracker reports no project. A non-nil error refuses the change.
+type ProjectAuthorizer func(issueProject string) error
+
+// LabelSpec is the metadata a label definition is created with.
+type LabelSpec struct {
+	// Color is six hexadecimal digits without a leading "#" (e.g.
+	// "0e8a16"). Empty uses the tracker's default.
+	Color string
+	// Description is the label's description. Empty sets none.
+	Description string
+}
+
+// LabelCatalog is an optional capability for checking whether a tracker
+// knows a label and for creating a label definition before it is applied.
+// ForgeClient (GitHub and GitLab) and JiraClient implement it. Consumers
+// should type-assert their tracker.Client to LabelCatalog and report
+// ErrNotSupported when the tracker does not implement it.
+//
+// Authorizing the project against the caller's allowlist is the caller's
+// job, not the implementation's.
+type LabelCatalog interface {
+	// LabelExists reports whether the tracker knows label for project:
+	// a repository label on GitHub (matched without regard to case), a
+	// project or inherited group label on GitLab (matched exactly), or,
+	// on Jira, a label in the site's label catalog (labels already used
+	// in the site; matched exactly).
+	LabelExists(ctx context.Context, project, label string) (bool, error)
+	// EnsureLabel creates label for project with spec's metadata when the
+	// tracker does not know it yet. An existing label is left unchanged,
+	// including its metadata. Jira labels have no definition or metadata,
+	// so the Jira implementation does nothing.
+	EnsureLabel(ctx context.Context, project, label string, spec LabelSpec) error
 }
 
 // MoveMethod names the mechanism an implementation used to relocate an

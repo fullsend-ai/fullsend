@@ -325,6 +325,17 @@ lists. The poller's own
 account's events are classified as bot events and dropped before
 authorization.
 
+### `/fs-fix-stop` control command (GitLab)
+
+**Current behavior:** GitLab's `dispatch.HarnessRouter` accepts
+`/fs-fix-stop` on a merge request from the MR author at any `actor.role`,
+matching GitHub's stop-fix job and ADR 0054's author escape hatch. Everyone
+else requires `write`. The router refuses bot-authored comments, mirroring
+GitHub's `comment.user.type != 'Bot'` filter, and requires the comment body
+to be exactly the command. The command is MR-only and applies the
+`fullsend-no-fix` control label; the later bot-triggered fix gate reads that
+label at dispatch time (see [Fix agent](../../../agents/fix.md)).
+
 ### Bot-submitted reviews (GitHub)
 
 **Current compatibility behavior:** With `gha-event` input, `fullsend

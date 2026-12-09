@@ -12,9 +12,14 @@ import (
 // GitLab note posting, poller retention, and routing stay in lockstep.
 const changesRequestedMarker = forge.ChangesRequestedMarker
 
-// noFixLabel suppresses bot-triggered fix dispatch, matching GitHub's
+// NoFixLabel suppresses bot-triggered fix dispatch, matching GitHub's
 // check-fix-eligibility.sh. Applied by /fs-fix-stop; see docs/agents/fix.md.
-const noFixLabel = "fullsend-no-fix"
+const NoFixLabel = "fullsend-no-fix"
+
+// FixStopStage is the control stage /fs-fix-stop routes to. It is not an
+// agent: the GitLab poller applies NoFixLabel instead of launching a
+// pipeline for it, matching the GitHub shim's stop-fix job.
+const FixStopStage = "fix-stop"
 
 // fixOptInLabel enables bot-triggered fix dispatch on human-authored PRs
 // and PRs from bots other than the fullsend code agent; see
@@ -29,7 +34,7 @@ const fixOptInLabel = "fullsend-fix"
 // BoundTransportLabels; arbitrary fs: labels receive no exemption.
 func IsControlLabel(label string) bool {
 	switch label {
-	case noFixLabel, "fs:fix:no-fix", fixOptInLabel, "fs:fix:opt-in", "skip-triage", "fs:triage:skip":
+	case NoFixLabel, "fs:fix:no-fix", fixOptInLabel, "fs:fix:opt-in", "skip-triage", "fs:triage:skip":
 		return true
 	}
 	return false
@@ -124,7 +129,7 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 		// replicate that half of the gate for GitLab, so it is deferred
 		// (see docs/agents/fix.md Control labels section).
 		for _, label := range event.State.Labels {
-			if label == noFixLabel || label == "fs:fix:no-fix" {
+			if label == NoFixLabel || label == "fs:fix:no-fix" {
 				return nil, "changes-requested marker: " + label + " label is set"
 			}
 		}
@@ -142,6 +147,37 @@ func (r *HarnessRouter) routeSlashCommand(event *NormalizedEvent, cmd string) ([
 	stage := strings.ToLower(strings.TrimPrefix(cmd, "/fs-"))
 	if stage == "" {
 		return nil, "empty /fs- command"
+	}
+
+	// /fs-fix-stop is a control command, not an agent: the poller applies
+	// NoFixLabel instead of dispatching. It is MR-only (the GitHub stop-fix
+	// job is pull_request-only), and the MR author may always stop fix on
+	// their own MR, matching that job's author escape hatch (ADR 0054).
+	// Handle it before the fork/origin gate: stopping fix needs no
+	// change-proposal origin metadata, and a kill switch must not depend on
+	// that lookup succeeding or on the MR not being a fork.
+	if stage == FixStopStage {
+		if event.Entity.Kind != "change_proposal" {
+			return nil, fmt.Sprintf("%q applies only to merge requests", cmd)
+		}
+		// Match GitHub's stop-fix job, which requires the comment body to
+		// be exactly the command. The shared parser trims trailing
+		// punctuation and ignores text after the first token, so without
+		// this a question such as "/fs-fix-stop? should we?" would engage
+		// the kill switch.
+		if body := strings.TrimSpace(event.Transition.Comment.Body); body != cmd {
+			return nil, fmt.Sprintf("%q: fix-stop must be the only text in the comment", cmd)
+		}
+		// GitHub's stop-fix job requires comment.user.type != 'Bot'; mirror
+		// that so bot-authored notes (including prompt-injected MR content
+		// that a review bot echoes) cannot engage the kill switch.
+		if event.Actor.Kind == "bot" {
+			return nil, fmt.Sprintf("%q: bot-authored comments cannot stop fix", cmd)
+		}
+		if HasRole(event.Actor.Role, "write") || event.Actor.IsEntityAuthor {
+			return []string{FixStopStage}, ""
+		}
+		return nil, fmt.Sprintf("%q: actor role %q is below the required %q role", cmd, event.Actor.Role, "write")
 	}
 
 	// Fork and unknown-origin MRs: an unknown origin (nil state) fails

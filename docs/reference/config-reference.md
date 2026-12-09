@@ -80,7 +80,8 @@ tracker:                             # Issue tracker. At most one provider block
   #     projects: [OTHER]            # Jira project keys for cross-project issue creation or moves
   #   poll:
   #     enabled: true                # Managed poll workflow switch (see the tracker.jira section)
-  #     query: 'labels = "fullsend" ORDER BY updated DESC' # JQL; always scoped to project
+  #     query: 'labels = "fullsend"'  # JQL; always scoped to project
+  #     max_dispatches_per_cycle: 100 # Dispatch records at which a poll cycle stops reading issues (1-250)
 
 # ── Authorization ────────────────────────────────────────────
 authorization:                       # Extra sources of permission for triggering agents
@@ -538,7 +539,8 @@ tracker:
       projects: [OTHER]
     poll:
       enabled: true
-      query: 'labels = "fullsend" AND statusCategory != Done ORDER BY updated DESC'
+      query: 'labels = "fullsend" AND statusCategory != Done'
+      max_dispatches_per_cycle: 100
 ```
 
 - **`tracker.jira.base_url`** — The Jira site URL. It must be an `https` URL
@@ -594,11 +596,31 @@ tracker:
   `fullsend jira poll` pipeline schedule. See
   [Jira polling](../cli/repos.md#jira-polling).
 - **`tracker.jira.poll.query`** — The JQL the poller runs. It defaults to
-  `statusCategory != Done ORDER BY updated DESC`. The query is always scoped
-  to `project`: the poller runs `project = "<project>" AND (<query>)` and
-  keeps a trailing `ORDER BY` after the closing parenthesis. The parentheses
-  in the query must be balanced. For example, the query above runs as
-  `project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done) ORDER BY updated DESC`.
+  `statusCategory != Done`. The query is always scoped to `project` and to
+  the 24-hour backfill window: the poller runs
+  `(project = "<project>" AND (<query>)) AND updated >= "-24h"` and keeps a
+  trailing `ORDER BY` at the end. The parentheses in the query must be
+  balanced. For example, the query above runs as
+  `(project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`.
+  Without an `ORDER BY` the poller sorts oldest change first
+  (`ORDER BY updated ASC`), which is recommended. A query with its own
+  `ORDER BY` is searched in that order, and `ORDER BY updated DESC` logs a
+  WARNING every cycle: when more issues changed within the window than the
+  search reads, newest change first leaves the oldest requests out. See
+  [Custom JQL](../guides/user/jira-integration.md#custom-jql).
+- **`tracker.jira.poll.max_dispatches_per_cycle`** — The number of dispatch
+  records at which a poll cycle stops reading issues. A whole number from 1
+  to 250; it defaults to 100. The poller serves issues in the query's order
+  and takes all of an issue's records or none, so an issue that does not fit
+  in the room left waits for the next cycle, and an issue with more records
+  than the limit is dispatched alone. The limit sets how fast a backlog
+  drains: a request that waits longer than the 24-hour backfill window is
+  lost. 250 is GitHub's limit of 256 jobs in a matrix less a small margin.
+  New after fullsend v0.58.0: a CLI or reusable workflow of that release or
+  an older one rejects a config that sets it, and stops polling, so set it
+  after the upgrade. A config that declares `connections.jira` directly has
+  no `tracker.jira.poll` block, so it polls with the default. See
+  [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
 a nonempty `run_label`, or `poll` is set. A mapping that only selects Jira (`jira: {}`) or only sets
@@ -633,11 +655,14 @@ project set, and query only from the effective entity-source configuration.
 A `tracker.jira` block with `base_url` and `project` becomes a one-project
 scope, and its `poll.enabled` decides whether the poller runs. Alternatively,
 the poller polls each Jira [entity source](#entity_sources) with `discovery`
-enabled that an enabled agent binds in its `entities.source` list, and passes
-the source's whole `projects` list to the search. Sources bound only to other
-slots are not polled. The selected sources must share one Jira connection
-and one query, and their projects are combined. Sources with different
-connections or queries fail as unsupported. The poller uses the job's default
+enabled (the default), and passes the source's whole `projects` list to the
+search. The poller is an event poller: it forwards each Jira event to the
+enabled agents whose triggers accept it, so `agents[].entities` bindings
+neither select nor exclude a source. Set `discovery: false` on a Jira source
+the poller must not poll, such as a lookup-only scope. The selected sources
+must share one Jira connection and one query, and their projects are
+combined. Sources with different connections or queries fail as
+unsupported. The poller uses the job's default
 Jira credentials (`FULLSEND_JIRA_*`) only for the default connection,
 `connections.jira`, whether it is declared explicitly or translated from
 `tracker.jira`. A selected source on a Jira connection with any other name is
@@ -646,11 +671,7 @@ connection's `base_url` and `api_url` are https URLs without credentials. It
 then looks up the site's cloud ID through the site's public `tenant_info`
 endpoint, without credentials, and sends the credentials only to that
 tenant's path on the `api_url` gateway. If the lookup fails, no credential is
-sent. The translated source is named `jira`. Because the poller
-applies one merged scope and does not yet apply each agent's own
-`entities.source` binding, every enabled agent must bind the same
-`entities.source` list when explicit sources are selected. Agents whose lists
-differ, or that have no `entities.source` list, fail as unsupported. The removed `--jira-url`,
+sent. The translated source is named `jira`. The removed `--jira-url`,
 `--jira-project`, and `--jql` flags are rejected, and environment variables
 such as `JIRA_BASE_URL` are not read. The poller authenticates with the
 shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
@@ -658,13 +679,17 @@ shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
 `FULLSEND_JIRA_CLIENT_SECRET` replace both, as described above. The legacy
 `JIRA_TOKEN` and `JIRA_USER_EMAIL` variables are not used by the poller.
 
-The `fullsend issues` commands (`get`, `create`, `post-comment`, `link`, `transition`),
+The `fullsend issues` commands (`get`, `create`, `post-comment`, `link`, `transition`,
+`add-label`, `remove-label`, `list-components`, `add-component`,
+`remove-component`),
 `fullsend run` Jira status updates, and `fullsend reconcile-status` read the
 Jira connection only from these settings, with no flag or environment
 fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
-`fullsend issues create` and `fullsend issues transition` refuse any other Jira
-project unless it is listed
+`fullsend issues create`, `fullsend issues transition`,
+`fullsend issues add-label`, `fullsend issues remove-label`,
+`fullsend issues add-component`, and `fullsend issues remove-component` refuse
+any other Jira project unless it is listed
 in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
@@ -1248,7 +1273,13 @@ of the `vault_*` fields:
 - **`allowed_targets`** — The connection's work-item creation policy:
   `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
   `projects` for Jira. If you omit it, the connection grants no extra
-  destinations.
+  destinations. `fullsend issues create`, `fullsend issues add-label`, and
+  `fullsend issues remove-label` enforce it for the selected connection
+  (`--connection`, or the connection named after `--tracker`) before any
+  request is sent. `fullsend issues add-component` and
+  `fullsend issues remove-component` enforce the `jira` connection's
+  `projects` the same way. See
+  [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
   Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not
   contain whitespace or control characters. Jira-sourced runs add it to
@@ -1299,11 +1330,17 @@ rejected.
   (for example `is:open -label:blocked`), and `''` adds no filter. GitLab
   accepts `open`, `closed`, or `all`. Jira accepts JQL with balanced
   parentheses, which is always scoped to the source's projects.
-- **`discovery`** — Defaults to `true`. It permits polling only when an agent
-  binds the source in its primary `source` slot. For a Jira source it also
-  decides whether `fullsend repos install` provisions the Jira poll resources
-  and credentials, as `tracker.jira.poll.enabled` does for the legacy block.
-  Install rejects an enabled Jira source on any connection other than
+- **`discovery`** — Defaults to `true`. For entity dispatch it permits
+  polling only when an agent binds the source in its primary `source` slot.
+  For a Jira source it also decides, whether or not any agent binds the
+  source, whether the `jira-poll` event driver polls it and whether
+  `fullsend repos install` provisions the Jira poll resources and
+  credentials, as `tracker.jira.poll.enabled` does for the legacy block. Set
+  `discovery: false` on a Jira source that only provides a lookup scope.
+  The defaults differ: an omitted `tracker.jira.poll.enabled` means polling
+  is disabled, but an omitted `discovery` means `true`. When migrating a
+  `tracker.jira` block with polling disabled, set `discovery: false` on the
+  migrated source. Install rejects an enabled Jira source on any connection other than
   `connections.jira`, because install provisions, and the `jira-poll` driver
   uses, only the default Jira credentials.
 
@@ -1362,7 +1399,14 @@ in memory into provider-named entries. Nothing is rewritten on disk:
 - The effective configuration view (`EffectiveYAML`) shows the translated
   entries under `normalized_tracker`, with the layer that set the effective
   `tracker` block (`0` is the most specific layer) and the compatibility-only
-  command default.
+  command default. For explicit `connections` and `entity_sources` entries it
+  lists, under `provenance`, the layer that sets each entry, including
+  entries inherited from a base layer.
+- Harness overlays see the same canonical entries for both forms as
+  `config.connections` and `config.entity_sources` (see
+  [Harness Reference](harness-reference.md#overlay-config-fields)).
+  `config.tracker` is only the raw legacy block and is absent once `tracker`
+  is migrated.
 
 **Compatibility.** `entity_sources`, entity connection kinds, and
 `agents[].entities` need a Fullsend release that reads managed configuration

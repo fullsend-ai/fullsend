@@ -2787,9 +2787,9 @@ func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head
 // wrapForbidden marks a 403 APIError that is not a rate-limit response as
 // forge.ErrForbidden while keeping the underlying APIError in the chain. Other
 // errors are returned unchanged. CreateBranch, CreateBranchFromSHA,
-// CreateChangeProposal and the Git Data steps of commitFilesTo (blob, tree,
-// commit and ref update) use it so a throttled 403 is not reported as a
-// missing permission.
+// CreateChangeProposal, CreateIssue and the Git Data steps of commitFilesTo
+// (blob, tree, commit and ref update) use it so a throttled 403 is not
+// reported as a missing permission.
 func wrapForbidden(err error) error {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && !IsRateLimitError(err) {
@@ -3721,14 +3721,14 @@ func (c *LiveClient) CreateIssue(ctx context.Context, owner, repo, title, body s
 	if err != nil {
 		var apiErr *APIError
 		if len(labels) == 0 || !errors.As(err, &apiErr) || !isValidationErrorForField(apiErr, "labels") {
-			return nil, fmt.Errorf("create issue: %w", err)
+			return nil, fmt.Errorf("create issue: %w", wrapForbidden(err))
 		}
 		if err := checkMutationGuard(ctx, fmt.Sprintf("create issue without labels on %s/%s", owner, repo)); err != nil {
 			return nil, err
 		}
 		resp, err = c.post(ctx, path, map[string]any{"title": title, "body": body})
 		if err != nil {
-			return nil, fmt.Errorf("create issue without labels after label rejection: %w", err)
+			return nil, fmt.Errorf("create issue without labels after label rejection: %w", wrapForbidden(err))
 		}
 	}
 	var result struct {
@@ -3761,10 +3761,17 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	}
 	resp, err := c.post(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/labels", owner, repo, number), map[string][]string{"labels": labels})
 	if err != nil {
-		return fmt.Errorf("add issue labels: %w", err)
+		return fmt.Errorf("add issue labels: %w", wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// AddMergeRequestLabels adds labels to a pull request. GitHub addresses
+// pull request labels through the issues endpoint, so this delegates to
+// AddIssueLabels.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	return c.AddIssueLabels(ctx, owner, repo, number, labels...)
 }
 
 // newLabelColor is the color EnsureLabel gives a label it creates, the
@@ -3782,6 +3789,47 @@ func (c *LiveClient) EnsureLabel(ctx context.Context, owner, repo, name string) 
 			return nil
 		}
 		return fmt.Errorf("create label %q: %w", name, err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// LabelExists reports whether the repository has a label named name.
+// GitHub looks label names up without regard to case.
+func (c *LiveClient) LabelExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	path := fmt.Sprintf("/repos/%s/%s/labels/%s", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(name))
+	resp, err := c.get(ctx, path)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("get label %q: %w", name, wrapForbidden(err))
+	}
+	resp.Body.Close()
+	return true, nil
+}
+
+// CreateLabel creates a repository label with def's metadata. GitHub
+// answers 422 with an already_exists validation error when the label
+// exists; that is reported as forge.ErrAlreadyExists and changes nothing.
+func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def forge.LabelDefinition) error {
+	color := def.Color
+	if color == "" {
+		color = newLabelColor
+	}
+	body := map[string]string{"name": def.Name, "color": color}
+	if def.Description != "" {
+		body["description"] = def.Description
+	}
+	path := fmt.Sprintf("/repos/%s/%s/labels", url.PathEscape(owner), url.PathEscape(repo))
+	resp, err := c.post(ctx, path, body)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && isAlreadyExistsValidationError(apiErr) {
+			return fmt.Errorf("create label %q: %w: %w", def.Name, forge.ErrAlreadyExists, err)
+		}
+		return fmt.Errorf("create label %q: %w", def.Name, wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
@@ -3819,7 +3867,7 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 			return nil, forge.ErrNotFound
 		}
-		return nil, fmt.Errorf("get issue #%d: %w", number, err)
+		return nil, fmt.Errorf("get issue #%d: %w", number, wrapForbidden(err))
 	}
 	var result struct {
 		ID      int64  `json:"id"`
@@ -3980,7 +4028,7 @@ func (c *LiveClient) RemoveIssueLabel(ctx context.Context, owner, repo string, n
 	if resp.StatusCode == http.StatusNotFound {
 		return forge.ErrNotFound
 	}
-	return checkStatus(resp, http.StatusNoContent, http.StatusOK)
+	return wrapForbidden(checkStatus(resp, http.StatusNoContent, http.StatusOK))
 }
 
 // ListIssueComments returns all comments on an issue, paginating automatically.

@@ -214,6 +214,13 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	return nil
 }
 
+// AddMergeRequestLabels adds labels to a pull request. Forgejo addresses
+// pull request labels through the issue endpoint, so this delegates to
+// AddIssueLabels.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	return c.AddIssueLabels(ctx, owner, repo, number, labels...)
+}
+
 // EnsureLabel creates a repository label named name unless one exists.
 // Forgejo accepts duplicate label names, so the labels are listed first
 // rather than relying on the create being rejected.

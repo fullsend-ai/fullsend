@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -155,21 +159,51 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 
 // AddIssueLabels atomically appends labels to an existing issue using
 // GitLab's add_labels parameter, avoiding the read-modify-write race of
-// replacing the full label set.
+// replacing the full label set. The response body is not inspected, so an
+// unreadable 2xx body cannot turn an applied label into an error.
 func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	_, err := c.addLabels(ctx, path, fmt.Sprintf("issue #%d", number), newLabels, false)
+	return err
+}
+
+// addLabels sends GitLab's add_labels parameter to path and owns the
+// response body. When verify is false the body is closed unread. When it
+// is true, addLabels returns the object's labels from the response; a nil
+// result means the response carried no labels to verify against (204,
+// empty body, missing or null field). An empty non-nil result means the
+// response reported that no labels are on the object. A label that does
+// not already exist in the project is created automatically when the
+// caller may create labels.
+func (c *LiveClient) addLabels(ctx context.Context, path, object string, newLabels []string, verify bool) ([]string, error) {
 	if len(newLabels) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
 	resp, err := c.put(ctx, path, map[string]string{
 		"add_labels": strings.Join(newLabels, ","),
 	})
 	if err != nil {
-		return fmt.Errorf("add labels to issue #%d: %w", number, err)
+		return nil, fmt.Errorf("add labels to %s: %w", object, err)
 	}
-	resp.Body.Close()
-	return nil
+	if !verify || resp.StatusCode == http.StatusNoContent {
+		resp.Body.Close()
+		return nil, nil
+	}
+
+	var result struct {
+		Labels *gitlabLabels `json:"labels"`
+	}
+	if err := decodeJSON(resp, &result); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("decode labels for %s: %w", object, err)
+	}
+	if result.Labels == nil {
+		return nil, nil
+	}
+	return result.Labels.strings(), nil
 }
 
 // newLabelColor is the color EnsureLabel gives a label it creates. GitLab
@@ -186,6 +220,63 @@ func (c *LiveClient) EnsureLabel(ctx context.Context, owner, repo, name string) 
 			return nil
 		}
 		return fmt.Errorf("create label %q: %w", name, err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// maxLabelSearchPages bounds the label search in LabelExists.
+const maxLabelSearchPages = 20
+
+// LabelExists reports whether the project, or one of its ancestor groups,
+// has a label named exactly name. GitLab's search matches substrings, so
+// the results are compared exactly; the label-by-title endpoint is not
+// used because it reads an all-digit name as a label ID.
+func (c *LiveClient) LabelExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	proj := projectPath(owner, repo)
+	for page := 1; page <= maxLabelSearchPages; page++ {
+		q := url.Values{}
+		q.Set("search", name)
+		q.Set("include_ancestor_groups", "true")
+		q.Set("per_page", "100")
+		q.Set("page", strconv.Itoa(page))
+		resp, err := c.get(ctx, fmt.Sprintf("/projects/%s/labels?%s", proj, q.Encode()))
+		if err != nil {
+			return false, fmt.Errorf("search labels for %q: %w", name, err)
+		}
+		var labels []struct {
+			Name string `json:"name"`
+		}
+		if err := decodeJSON(resp, &labels); err != nil {
+			return false, fmt.Errorf("decode labels for %q: %w", name, err)
+		}
+		for _, l := range labels {
+			if l.Name == name {
+				return true, nil
+			}
+		}
+		if len(labels) < 100 {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("search labels for %q: %w", name, forge.ErrPaginationLimit)
+}
+
+// CreateLabel creates a project label with def's metadata. GitLab answers
+// 409 Conflict when the label exists; the returned error then wraps
+// forge.ErrAlreadyExists and the existing label is unchanged.
+func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def forge.LabelDefinition) error {
+	color := newLabelColor
+	if def.Color != "" {
+		color = "#" + def.Color
+	}
+	body := map[string]string{"name": def.Name, "color": color}
+	if def.Description != "" {
+		body["description"] = def.Description
+	}
+	resp, err := c.post(ctx, fmt.Sprintf("/projects/%s/labels", projectPath(owner, repo)), body)
+	if err != nil {
+		return fmt.Errorf("create label %q: %w", def.Name, err)
 	}
 	resp.Body.Close()
 	return nil
@@ -240,11 +331,21 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 
 // CreateIssueComment creates a new note on an issue or merge request.
 func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
-	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), c.noteTarget, number)
+	comment, err := c.createNote(ctx, owner, repo, c.noteTarget, number, body)
+	if err != nil {
+		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+	}
+	return comment, nil
+}
+
+// createNote posts body as a note on the issue or merge request segment
+// ("issues" or "merge_requests") and returns the created note.
+func (c *LiveClient) createNote(ctx context.Context, owner, repo, segment string, number int, body string) (*forge.IssueComment, error) {
+	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), segment, number)
 
 	resp, err := c.post(ctx, path, map[string]string{"body": body})
 	if err != nil {
-		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+		return nil, err
 	}
 
 	var result struct {
@@ -260,7 +361,7 @@ func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string,
 	}
 
 	htmlURL := fmt.Sprintf("%s/-/%s/%d#note_%d",
-		c.projectWebURL(owner, repo), c.noteTarget, number, result.ID)
+		c.projectWebURL(owner, repo), segment, number, result.ID)
 
 	return &forge.IssueComment{
 		ID:        result.ID,
@@ -541,9 +642,26 @@ func (c *LiveClient) ListIssueLabelEvents(_ context.Context, _, _ string, _ int)
 	return nil, forge.ErrNotSupported
 }
 
-// RemoveIssueLabel is not supported on GitLab (e2e gate is GitHub-only).
-func (c *LiveClient) RemoveIssueLabel(_ context.Context, _, _ string, _ int, _ string) error {
-	return forge.ErrNotSupported
+// RemoveIssueLabel removes a label from an issue using GitLab's
+// remove_labels parameter, keeping the other labels. GitLab accepts the
+// removal of an absent label silently, so the issue is read first and
+// forge.ErrNotFound is returned when the label is already absent (or the
+// issue does not exist), matching the forge.Client contract.
+func (c *LiveClient) RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	issue, err := c.GetIssue(ctx, owner, repo, number)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(issue.Labels, label) {
+		return fmt.Errorf("remove label %q from issue #%d: %w", label, number, forge.ErrNotFound)
+	}
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	resp, err := c.put(ctx, path, map[string]string{"remove_labels": label})
+	if err != nil {
+		return fmt.Errorf("remove label from issue #%d: %w", number, err)
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // AddIssueReaction is not yet implemented for GitLab. GitLab has an

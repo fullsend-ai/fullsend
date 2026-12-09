@@ -512,6 +512,38 @@ func TestCreateNoteAwardEmoji_InvalidType(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// CreateMergeRequestNote
+// ---------------------------------------------------------------------------
+
+func TestCreateMergeRequestNote(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/10/notes", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "fix disabled", body["body"])
+		writeJSON(t, w, http.StatusCreated, map[string]any{"id": 99, "body": body["body"]})
+	})
+
+	require.NoError(t, pc.CreateMergeRequestNote(ctx, "myorg", "myrepo", 10, "fix disabled"))
+}
+
+func TestCreateMergeRequestNote_APIError(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/10/notes", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"message": "403 Forbidden"})
+	})
+
+	err := pc.CreateMergeRequestNote(ctx, "myorg", "myrepo", 10, "fix disabled")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "create note on merge request !10")
+}
+
+// ---------------------------------------------------------------------------
 // GetIssue (poll version)
 // ---------------------------------------------------------------------------
 
