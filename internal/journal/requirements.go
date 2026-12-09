@@ -19,6 +19,9 @@ type Requirement struct {
 	DataDigest string
 }
 
+// dataDigest matches a lower-case hex SHA-256, the form Requirement.DataDigest takes.
+var dataDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 type requiredBackend struct {
 	Backend
 	requirement Requirement
@@ -27,7 +30,7 @@ type requiredBackend struct {
 // RequireRecord returns an engine whose mutations require the observed parent
 // admission. Reads remain available for recovery when the parent has changed.
 func (e *Engine) RequireRecord(r Requirement) (*Engine, error) {
-	if e == nil || e.backend == nil || !identity.MatchString(r.ID) || r.Binding == "" || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(r.DataDigest) {
+	if e == nil || e.backend == nil || !identity.MatchString(r.ID) || r.Binding == "" || !dataDigest.MatchString(r.DataDigest) {
 		return nil, ErrBinding
 	}
 	return New(&requiredBackend{Backend: e.backend, requirement: r}, e.clock), nil

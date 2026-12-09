@@ -4,7 +4,7 @@ package strictjson
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 )
 
@@ -32,7 +32,7 @@ func Decode(data []byte, out any) error {
 				}
 				name, ok := key.(string)
 				if !ok || seen[name] {
-					return fmt.Errorf("duplicate key")
+					return errors.New("duplicate key")
 				}
 				seen[name] = true
 				if err = value(); err != nil {
@@ -46,7 +46,7 @@ func Decode(data []byte, out any) error {
 				}
 			}
 		default:
-			return fmt.Errorf("unexpected delimiter")
+			return errors.New("unexpected delimiter")
 		}
 		_, err = dec.Token()
 		return err
@@ -55,7 +55,7 @@ func Decode(data []byte, out any) error {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return fmt.Errorf("trailing value")
+		return errors.New("trailing value")
 	}
 	typed := json.NewDecoder(bytes.NewReader(data))
 	typed.DisallowUnknownFields()

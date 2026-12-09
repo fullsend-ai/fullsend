@@ -414,7 +414,9 @@ func TestGetRepo_Visibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, mux := setupTest(t)
+			handlerCalled := false
 			mux.HandleFunc("/api/v4/projects/mygroup%2Fmyrepo", func(w http.ResponseWriter, r *http.Request) {
+				handlerCalled = true
 				json.NewEncoder(w).Encode(map[string]any{
 					"id":                  42,
 					"name":                "myrepo",
@@ -427,6 +429,7 @@ func TestGetRepo_Visibility(t *testing.T) {
 			repo, err := client.GetRepo(context.Background(), "mygroup", "myrepo")
 
 			require.NoError(t, err)
+			assert.True(t, handlerCalled, "expected the project handler to be invoked")
 			assert.Equal(t, tc.want, repo.Visibility)
 			assert.Equal(t, tc.private, repo.Private)
 		})

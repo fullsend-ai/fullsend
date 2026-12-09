@@ -30,10 +30,13 @@ func TestReadVersionedFilePinsBranchCommit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, mux := setupTest(t)
+			var branchCalls, fileCalls atomic.Int32
 			mux.HandleFunc("GET /api/v4/projects/o%2Fr/repository/branches/state", func(w http.ResponseWriter, _ *http.Request) {
+				branchCalls.Add(1)
 				fmt.Fprint(w, tc.branchBody)
 			})
 			mux.HandleFunc("GET /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
+				fileCalls.Add(1)
 				ref := r.URL.Query().Get("ref")
 				if ref == "state" {
 					fmt.Fprint(w, `{"encoding":"base64","content":"dGFn","last_commit_id":"tag-revision","commit_id":"tag-tip"}`)
@@ -50,6 +53,13 @@ func TestReadVersionedFilePinsBranchCommit(t *testing.T) {
 			} else {
 				require.Error(t, err)
 			}
+			// An error must come from the response under test, not from a route that never matched.
+			require.Equal(t, int32(1), branchCalls.Load())
+			wantFileCalls := int32(1)
+			if tc.name == "missing branch tip" || tc.name == "branch decode error" {
+				wantFileCalls = 0
+			}
+			require.Equal(t, wantFileCalls, fileCalls.Load())
 		})
 	}
 }
@@ -87,7 +97,9 @@ func TestVersionedWriteConflictAndNoRetry(t *testing.T) {
 }
 func TestVersionedCreateNeverUpserts(t *testing.T) {
 	c, mux := setupTest(t)
+	var calls atomic.Int32
 	mux.HandleFunc("POST /api/v4/projects/o%2Fr/repository/files/journal.json", func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		var payload map[string]string
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
 		assert.NotContains(t, payload, "last_commit_id")
@@ -95,6 +107,7 @@ func TestVersionedCreateNeverUpserts(t *testing.T) {
 		fmt.Fprint(w, `{"message":"A file with this name already exists"}`)
 	})
 	require.ErrorIs(t, c.WriteFileIfRevision(context.Background(), "o", "r", "state", "journal.json", "", "initialize", []byte("x")), forge.ErrConflict)
+	require.Equal(t, int32(1), calls.Load())
 }
 
 func TestVersionedWriteRecognizesOnlyExactReferenceRaceRejection(t *testing.T) {

@@ -23,7 +23,7 @@ func (c *LiveClient) ReadVersionedFile(ctx context.Context, owner, repo, branch,
 		return nil, "", err
 	}
 	if tip == "" {
-		return nil, "", fmt.Errorf("versioned file branch tip unavailable")
+		return nil, "", errors.New("versioned file branch tip unavailable")
 	}
 	apiPath := fmt.Sprintf("/projects/%s/repository/files/%s?ref=%s", projectPath(owner, repo), url.PathEscape(path), url.QueryEscape(tip))
 	resp, err := c.get(ctx, apiPath)
@@ -40,7 +40,7 @@ func (c *LiveClient) ReadVersionedFile(ctx context.Context, owner, repo, branch,
 		return nil, "", err
 	}
 	if f.CommitID != tip || f.Revision == "" || f.Encoding != "base64" {
-		return nil, "", fmt.Errorf("versioned file metadata unavailable")
+		return nil, "", errors.New("versioned file metadata unavailable")
 	}
 	data, err := base64.StdEncoding.DecodeString(f.Content)
 	if err != nil {

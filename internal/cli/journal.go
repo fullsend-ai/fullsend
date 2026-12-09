@@ -65,7 +65,7 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 		lease := journal.Lease{Owner: owner, Generation: generation}
 		ctx := cmd.Context()
 		var data json.RawMessage
-		if action == "admit" || action == "update" || action == "rebind" || (action == "effect" && status == "confirmed") {
+		if action == "admit" || action == "update" || action == "rebind" || (action == "effect" && status == journal.EffectConfirmed) {
 			data, err = readJournalJSON(cmd.InOrStdin())
 			if err != nil {
 				return sanitizeJournalError(err)
@@ -94,7 +94,7 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 			case "rebind":
 				return engine.Rebind(ctx, id, lease, binding, data)
 			case "intent":
-				return engine.Intent(ctx, id, lease, journal.Effect{ID: effectID, Kind: kind, Binding: binding, Status: "intended"})
+				return engine.Intent(ctx, id, lease, journal.Effect{ID: effectID, Kind: kind, Binding: binding, Status: journal.EffectIntended})
 			case "effect":
 				return engine.Effect(ctx, id, lease, effectID, status, data)
 			case "spend":

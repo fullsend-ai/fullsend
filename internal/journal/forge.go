@@ -12,7 +12,12 @@ import (
 )
 
 var (
-	ErrNotInitialized       = errors.New("journal not initialized; inspect control storage before initializing or recovering missing state")
+	// ErrNotInitialized means Load found no journal file at the location.
+	// Inspect the control storage before initializing, because the file may
+	// have been lost rather than never created.
+	ErrNotInitialized = errors.New("journal not initialized; inspect control storage before initializing or recovering missing state")
+	// ErrControlBranchMissing means Initialize found no branch to hold the
+	// journal. Provision the protected branch first.
 	ErrControlBranchMissing = errors.New("journal control branch missing; provision the protected branch before initialization")
 )
 

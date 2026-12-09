@@ -17,15 +17,29 @@ import (
 )
 
 var (
+	// ErrConflict means a conditional write was definitely refused, so nothing
+	// was written. The stored journal was not at the expected revision, a
+	// create found a journal already there, or no revision was given.
 	ErrConflict = errors.New("journal revision conflict")
 	// ErrUncertain means a checkpoint may have committed and must not be blindly retried.
-	ErrUncertain  = errors.New("journal checkpoint outcome uncertain")
-	ErrIntegrity  = errors.New("journal integrity failure")
-	ErrOwnership  = errors.New("journal ownership rejected")
-	ErrBinding    = errors.New("journal input binding changed")
-	ErrNotFound   = errors.New("journal operation not found")
+	ErrUncertain = errors.New("journal checkpoint outcome uncertain")
+	// ErrIntegrity means the document, a record, an argument or a storage read
+	// failed validation, for example a checksum mismatch or a read with no
+	// revision.
+	ErrIntegrity = errors.New("journal integrity failure")
+	// ErrOwnership means the caller does not hold the record's current lease,
+	// or asked for a lease that cannot be granted.
+	ErrOwnership = errors.New("journal ownership rejected")
+	// ErrBinding means a record, an effect or a required parent does not match
+	// the inputs it was bound to, or a binding argument is invalid.
+	ErrBinding = errors.New("journal input binding changed")
+	// ErrNotFound means the journal holds no such operation or effect.
+	ErrNotFound = errors.New("journal operation not found")
+	// ErrTransition means the change breaks a record or effect transition rule,
+	// or Update was called without an update function.
 	ErrTransition = errors.New("journal transition rejected")
-	ErrBudget     = errors.New("journal budget exhausted")
+	// ErrBudget means a counter has reached its limit, or an update would lower one.
+	ErrBudget = errors.New("journal budget exhausted")
 )
 
 // MaxDocumentBytes bounds the encoded journal size.
@@ -353,7 +367,7 @@ func (e *Engine) Intent(ctx context.Context, id string, l Lease, effect Effect) 
 			}
 			return nil
 		}
-		effect.Status = "intended"
+		effect.Status = EffectIntended
 		effect.Receipt = nil
 		r.Effects[effect.ID] = effect
 		return nil
@@ -388,16 +402,16 @@ func validateTransition(old, next Record) error {
 		if !ok || before.ID != after.ID || before.Kind != after.Kind || before.Binding != after.Binding {
 			return ErrTransition
 		}
-		allowed := map[string]map[string]bool{"intended": {"in_flight": true, "confirmed": true}, "in_flight": {"ambiguous": true, "confirmed": true}, "ambiguous": {"confirmed": true}, "confirmed": {}}
+		allowed := map[string]map[string]bool{EffectIntended: {EffectInFlight: true, EffectConfirmed: true}, EffectInFlight: {EffectAmbiguous: true, EffectConfirmed: true}, EffectAmbiguous: {EffectConfirmed: true}, EffectConfirmed: {}}
 		if before.Status != after.Status && !allowed[before.Status][after.Status] {
 			return ErrTransition
 		}
-		if before.Status == "confirmed" && !sameJSON(before.Receipt, after.Receipt) {
+		if before.Status == EffectConfirmed && !sameJSON(before.Receipt, after.Receipt) {
 			return ErrTransition
 		}
 	}
 	for key, after := range next.Effects {
-		if _, exists := old.Effects[key]; !exists && after.Status != "intended" {
+		if _, exists := old.Effects[key]; !exists && after.Status != EffectIntended {
 			return ErrTransition
 		}
 	}
@@ -424,11 +438,11 @@ func validateDocument(d Document) error {
 				return ErrIntegrity
 			}
 			switch effect.Status {
-			case "intended", "in_flight", "ambiguous":
+			case EffectIntended, EffectInFlight, EffectAmbiguous:
 				if len(effect.Receipt) > 0 {
 					return ErrIntegrity
 				}
-			case "confirmed":
+			case EffectConfirmed:
 				if strictjson.Decode(effect.Receipt, new(any)) != nil || bytes.Equal(bytes.TrimSpace(effect.Receipt), []byte("null")) {
 					return ErrIntegrity
 				}

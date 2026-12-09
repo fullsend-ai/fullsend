@@ -12,6 +12,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/gitlabroles"
 	"github.com/fullsend-ai/fullsend/internal/journal"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -406,10 +407,10 @@ func TestAuthorizerRejectsOtherRoleUserIdentities(t *testing.T) {
 
 func TestRoleUserIDUsesRoleCredentialAndHost(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/api/v4/user", r.URL.Path)
-		require.Equal(t, "other-role-token", r.Header.Get("PRIVATE-TOKEN"))
+		assert.Equal(t, "/api/v4/user", r.URL.Path)
+		assert.Equal(t, "other-role-token", r.Header.Get("PRIVATE-TOKEN"))
 		_, err := w.Write([]byte(`{"id":43}`))
-		require.NoError(t, err)
+		assert.NoError(t, err)
 	}))
 	defer server.Close()
 	p := Profile{BaseURL: server.URL}
