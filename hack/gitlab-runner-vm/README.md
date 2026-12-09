@@ -658,6 +658,9 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `os-update_test.sh` — unit tests for the update script and timer install, and setup.sh's restore of a leftover drain `shutdown_timeout`
 - `grow-root-fs.sh` — grows the root partition and Btrfs filesystem to fill the disk and verifies capacity; run by create-gcp-vm.sh and used to repair existing GCE runners (see [GCE boot disk size and repair](#gce-boot-disk-size-and-repair))
 - `grow-root-fs_test.sh` — unit tests for grow-root-fs.sh (unexpanded, already-expanded, failed growth, unsupported layouts)
+- `health-check.sh` — read-only health check for every runner VM: VM state, the on-VM probe and, with a GitLab token, runner status and recent runner system failures (see [Monitoring runner health](#monitoring-runner-health))
+- `health-probe.sh` — the read-only probe `health-check.sh` streams to each VM and runs with sudo
+- `health-check_test.sh` / `health-probe_test.sh` — unit tests for both against stubbed `oc`/`virtctl`/`gcloud`/GitLab API and stubbed system commands
 - `gitlab-runner-version.sh` — central pin for the gitlab-runner version
 - `vm.yaml` — KubeVirt VirtualMachine template (OpenShift only)
 - `vm_test.sh` — tests that vm.yaml's `bootcmd` leaves Fedora repo files usable (HTTPS `baseurl=`) before cloud-init installs packages
@@ -734,6 +737,80 @@ existing custom-executor config, `patch_config` then:
 the scripts under `~/gitlab-runner-executor/`. The configured scripts must
 be executable and the build/cache directories writable by the runner user,
 or setup exits non-zero.
+
+## Monitoring runner health
+
+`health-check.sh` checks every runner VM without changing anything, so you
+can run it on a schedule and fix a runner before users hit it. Run it from
+the repo root, with the same `oc` login (or `gcloud` project) you use for
+the other scripts:
+
+```bash
+NAMESPACE=my-ns hack/gitlab-runner-vm/health-check.sh
+
+# Add GitLab's view of the runner. RUNNER_IDS is the shared runner's ID; leave
+# it out when each VM has its own registration.
+GL_TOKEN=glpat-xxx GITLAB_URL=https://gitlab.example.com RUNNER_IDS=42 \
+  NAMESPACE=my-ns hack/gitlab-runner-vm/health-check.sh
+
+GCP_PROJECT=my-project GCP_ZONE=us-central1-a hack/gitlab-runner-vm/health-check.sh
+```
+
+It prints one tab-separated line per check (`<target> <check> <status>
+<detail>`), a summary on stderr, and exits `1` when any check is `FAIL`
+(`WARN` and `SKIP` do not fail; `2` means a usage error). Alert on the exit
+code; the `FAIL` lines say which VM and what to do.
+
+| Check | Fails or warns when | Fix |
+|---|---|---|
+| `vm` | the VM is not running | start or recreate the VM |
+| `probe` | the probe could not run over SSH | check `virtctl ssh` / `gcloud compute ssh` to the VM |
+| `gitlab_runner` | gitlab-runner is not active (FAIL), or is drained by an OS update that is no longer running or has held it longer than `FULLSEND_HEALTH_HOLD_MAX_SEC` (FAIL); a drain stalled because gitlab-runner restarted after it began, which an `os-update.sh` from before the restart fix allows, warns, as does an update in progress | [Daily Fedora package updates](#daily-fedora-package-updates) |
+| `os_update` | an update unit failed or the timer is inactive (FAIL); the timer is not installed (WARN) | [Daily Fedora package updates](#daily-fedora-package-updates) |
+| `podman_prune` | the prune timer is inactive or its last run failed (WARN) | [Disk / image prune](#disk--image-prune) |
+| `disk` | free space on `/` is below `FULLSEND_HEALTH_DISK_WARN_GIB` (12, WARN) or `FULLSEND_HEALTH_DISK_FAIL_GIB` (5, FAIL) | [Disk / image prune](#disk--image-prune) |
+| `podman` | rootless Podman does not work as the runner user | re-run `setup.sh` |
+| `secret_store` | `secrets.json` or `filedriver/secretsdata.json` is empty or not valid JSON | [Repairing the Podman secret store](#repairing-the-podman-secret-store) |
+| `executor_paths` | `config.toml` is missing, has more than one runner, is not a custom executor, or points at scripts the runner user cannot execute | [Repairing stale executor paths](#repairing-stale-executor-paths) |
+| `pull_tmp` | the runner user's abandoned Podman image pulls in `/var/tmp` (no file changed for an hour) use at least `FULLSEND_HEALTH_PULL_TMP_WARN_GIB` (2, WARN) | see [Abandoned image pulls](#abandoned-image-pulls) |
+| `leftovers` | `runner-*`, `openshell-*` or `fs-*` containers exist while no job runs, or are older than `FULLSEND_HEALTH_LEFTOVER_MAX_SEC` (a day) while one does (WARN) | `systemctl --user start fullsend-podman-prune.service` as the runner user |
+| `gitlab_verify` | `gitlab-runner verify` does not report the runner valid | check the registration in GitLab; recreate the VM if it was removed |
+| `gitlab_status` | GitLab reports the runner offline or stale (FAIL), or paused or never contacted (WARN) | unpause it after maintenance, or check the VMs |
+| `system_failures` | a job failed with `runner_system_failure` in the last `FULLSEND_HEALTH_JOB_WINDOW_MIN` minutes (60) | look at the linked job, then at that runner's `secret_store` and `executor_paths` |
+
+The probe never writes a Podman secret: it parses the two secret files
+instead of running the create/rm probe `prepare.sh` uses, so it is safe to
+run while jobs are running. It reads `config.toml` to find the executor
+paths but never prints the runner token. `GL_TOKEN` needs the
+`manage_runner` scope, which GitLab requires to read a runner (the
+`api` + `manage_runner` token the create and delete scripts use works), and
+access to the runner's projects: GitLab's runner jobs list does not include
+a job's failure reason, so `health-check.sh` reads it from each recent failed
+job (at most 20) and warns when it cannot. See the header of
+[`health-check.sh`](health-check.sh) for every variable.
+
+### Abandoned image pulls
+
+Podman stages each image pull in a `container_images*` directory under
+`/var/tmp`. When a pull is killed part-way, for example because the job
+was cancelled during prepare, the directory stays behind: about 2 GiB for
+the runner image. `podman-prune.sh` does not remove these directories, and
+Fedora's tmpfiles rule for them (`R! /var/tmp/container_images*`) runs only
+at boot, so they pile up on a VM that rarely reboots.
+
+`pull_tmp` counts a directory as abandoned when it belongs to the runner
+user, is a real directory (not a symlink), and no file in it changed for an
+hour. The newest file decides, not the directory's own timestamp, because a
+long download of one layer adds no new files but keeps writing the one it
+downloads. To reclaim the space, run this as the runner user on the VM; it
+applies the same test:
+
+```bash
+for d in /var/tmp/container_images*; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || continue
+  [ -z "$(find "$d" -mmin -60 -print -quit)" ] && rm -rf -- "$d"
+done
+```
 
 ## Disk / image prune
 

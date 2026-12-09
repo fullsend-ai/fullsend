@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# health-check_test.sh — Tests for health-check.sh against stubbed oc,
+# virtctl, gcloud and curl (the GitLab API).
+#
+# Run from the repo root:
+#   bash hack/gitlab-runner-vm/health-check_test.sh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK="${SCRIPT_DIR}/health-check.sh"
+FAILURES=0
+
+pass() { echo "ok       $*"; }
+fail() {
+  echo "FAIL     $*" >&2
+  FAILURES=$((FAILURES + 1))
+}
+
+WORK=$(mktemp -d)
+trap 'rm -rf "${WORK}"' EXIT
+SHIM="${WORK}/bin"
+STUB="${WORK}/stub"
+mkdir -p "${SHIM}"
+export STUB
+
+# --- stubs -------------------------------------------------------------------
+
+# oc get vm prints ${STUB}/vms ("<name> <status>" lines).
+cat >"${SHIM}/oc" <<'EOF'
+#!/usr/bin/env bash
+[ -f "${STUB}/oc-broken" ] && { echo "error: You must be logged in to the server" >&2; exit 1; }
+cat "${STUB}/vms"
+EOF
+
+# virtctl ssh records its arguments, checks the payload decodes to the probe,
+# and prints ${STUB}/probe-<vm> (or fails when ${STUB}/ssh-fail-<vm> exists).
+cat >"${SHIM}/virtctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB}/virtctl.log"
+target="" cmd=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -c) cmd="$2"; shift ;;
+    *@vm/*) target="${1#*@vm/}" ;;
+  esac
+  shift
+done
+printf '%s' "${cmd}" >"${STUB}/last-cmd"
+[ -f "${STUB}/ssh-fail-${target}" ] && { echo "dial tcp: i/o timeout" >&2; exit 255; }
+echo "Warning: Permanently added 'vm' to the list of known hosts."
+cat "${STUB}/probe-${target}"
+EOF
+
+cat >"${SHIM}/gcloud" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB}/gcloud.log"
+case "$1 $2" in
+  "compute instances") cat "${STUB}/vms" ;;
+  "compute ssh") cat "${STUB}/probe-$3" ;;
+esac
+EOF
+
+# curl (behind gl_curl) maps the request path to ${STUB}/api/<path with / as _>.
+cat >"${SHIM}/curl" <<'EOF'
+#!/usr/bin/env bash
+url="${*: -1}"
+path="${url#*/api/v4/}"
+path="${path%%\?*}"
+f="${STUB}/api/${path//\//_}"
+[ -f "${f}" ] || exit 22
+cat "${f}"
+EOF
+
+cat >"${SHIM}/timeout" <<'EOF'
+#!/usr/bin/env bash
+shift
+exec "$@"
+EOF
+
+chmod +x "${SHIM}"/*
+
+HEALTHY_PROBE=$'disk\tOK\t20 GiB free on /\nos_update\tOK\ttimer active\nrunner_user\tOK\tfedora (uid 1000)\ngitlab_runner\tOK\tactive\nsecret_store\tOK\tsecret files readable'
+
+reset_fixture() {
+  rm -rf "${STUB}"
+  mkdir -p "${STUB}/api"
+  printf 'fullsend-gitlab-runner-01 Running\nfullsend-gitlab-runner-02 Running\nsomething-else Running\n' >"${STUB}/vms"
+  printf '%s\n' "${HEALTHY_PROBE}" >"${STUB}/probe-fullsend-gitlab-runner-01"
+  printf '%s\n' "${HEALTHY_PROBE}" >"${STUB}/probe-fullsend-gitlab-runner-02"
+  echo '{"id": 42, "status": "online", "paused": false, "contacted_at": "now"}' >"${STUB}/api/runners_42"
+  echo '[]' >"${STUB}/api/runners_42_jobs"
+}
+
+OUT=""
+ERR=""
+RC=0
+# run_check [VAR=value ...] [args...] — env assignments first, then arguments.
+run_check() {
+  local envs=() args=()
+  for a in "$@"; do
+    if [[ "${a}" =~ ^[A-Z_]+= ]] && [ "${#args[@]}" -eq 0 ]; then envs+=("${a}"); else args+=("${a}"); fi
+  done
+  RC=0
+  OUT=$(env -u GL_TOKEN -u GITLAB_URL -u RUNNER_IDS -u GCP_PROJECT -u NAMESPACE \
+    PATH="${SHIM}:${PATH}" "${envs[@]+"${envs[@]}"}" \
+    bash "${CHECK}" "${args[@]+"${args[@]}"}" 2>"${WORK}/err") || RC=$?
+  ERR=$(cat "${WORK}/err")
+}
+
+# expect <target> <check> <status> [detail-substring] <name>
+expect() {
+  local target="$1" check="$2" want="$3" substr="" name got detail
+  if [ "$#" -eq 5 ]; then substr="$4"; name="$5"; else name="$4"; fi
+  got=$(printf '%s\n' "${OUT}" | awk -F'\t' -v t="${target}" -v c="${check}" '$1 == t && $2 == c {print $3; exit}')
+  detail=$(printf '%s\n' "${OUT}" | awk -F'\t' -v t="${target}" -v c="${check}" '$1 == t && $2 == c {print $4; exit}')
+  if [ "${got}" != "${want}" ]; then
+    fail "${name}: ${target} ${check} is '${got}', want '${want}' (${detail}) [stderr: ${ERR}]"
+  elif [ -n "${substr}" ] && [[ "${detail}" != *"${substr}"* ]]; then
+    fail "${name}: ${target} ${check} detail '${detail}' lacks '${substr}'"
+  else
+    pass "${name}"
+  fi
+}
+
+expect_rc() {
+  if [ "${RC}" -eq "$1" ]; then pass "$2"; else fail "$2: exit ${RC}, want $1 (stderr: ${ERR})"; fi
+}
+
+# --- tests -------------------------------------------------------------------
+
+reset_fixture
+run_check NAMESPACE=ns
+expect_rc 0 "healthy fleet exits 0"
+expect fullsend-gitlab-runner-01 vm OK "running VM reports OK"
+expect fullsend-gitlab-runner-02 secret_store OK "probe lines are relayed per VM"
+if grep -q 'something-else\|Permanently added' <<<"${OUT}"; then
+  fail "non-runner VMs or SSH banners leak into the output"
+else
+  pass "non-runner VMs and SSH banners are dropped"
+fi
+if grep -q 'gitlab_status' <<<"${OUT}"; then
+  fail "GitLab checks run without GL_TOKEN"
+else
+  pass "GitLab checks are skipped without GL_TOKEN"
+fi
+if grep -q '2 VM(s), 0 failed' <<<"${ERR}"; then pass "summary goes to stderr"; else fail "summary missing: ${ERR}"; fi
+
+# The payload must be the probe itself, decoded on the VM and run with sudo.
+payload=$(sed -n "s/^printf '%s' '\([A-Za-z0-9+\/=]*\)' | base64 -d | sudo env bash -s$/\1/p" "${STUB}/last-cmd")
+if [ -n "${payload}" ] && [ "$(printf '%s' "${payload}" | base64 -d 2>/dev/null || printf '%s' "${payload}" | base64 -D)" = "$(cat "${SCRIPT_DIR}/health-probe.sh")" ]; then
+  pass "the probe is streamed base64-encoded and run with sudo"
+else
+  fail "unexpected remote command: $(head -c 200 "${STUB}/last-cmd")"
+fi
+if grep -q 'fedora@vm/fullsend-gitlab-runner-01' "${STUB}/virtctl.log"; then pass "virtctl connects as VM_USER"; else fail "virtctl target: $(cat "${STUB}/virtctl.log")"; fi
+
+reset_fixture
+run_check NAMESPACE=ns FULLSEND_HEALTH_DISK_WARN_GIB=20 fullsend-gitlab-runner-01
+if grep -q 'sudo env FULLSEND_HEALTH_DISK_WARN_GIB=20 bash -s$' "${STUB}/last-cmd"; then pass "probe thresholds are passed to the VM"; else fail "threshold not passed: $(tail -c 80 "${STUB}/last-cmd")"; fi
+if grep -q 'fullsend-gitlab-runner-02' <<<"${OUT}"; then fail "unnamed VM was checked"; else pass "only the named VM is checked"; fi
+
+reset_fixture
+printf 'disk\tFAIL\t2 GiB free\n' >"${STUB}/probe-fullsend-gitlab-runner-02"
+run_check NAMESPACE=ns
+expect_rc 1 "a failing probe check exits 1"
+expect fullsend-gitlab-runner-02 disk FAIL "2 GiB" "probe FAIL is relayed"
+
+reset_fixture
+printf 'disk\tWARN\t8 GiB free\n' >"${STUB}/probe-fullsend-gitlab-runner-01"
+run_check NAMESPACE=ns
+expect_rc 0 "warnings alone exit 0"
+
+reset_fixture
+printf 'fullsend-gitlab-runner-01 Running\nfullsend-gitlab-runner-02 Stopped\n' >"${STUB}/vms"
+run_check NAMESPACE=ns
+expect_rc 1 "a stopped VM exits 1"
+expect fullsend-gitlab-runner-02 vm FAIL "Stopped" "stopped VM fails"
+if grep -q $'^fullsend-gitlab-runner-02\tsecret_store' <<<"${OUT}"; then fail "stopped VM was probed"; else pass "stopped VM is not probed"; fi
+
+reset_fixture
+run_check NAMESPACE=ns fullsend-gitlab-runner-09
+expect fullsend-gitlab-runner-09 vm FAIL "not found" "named VM that does not exist fails"
+
+reset_fixture
+: >"${STUB}/ssh-fail-fullsend-gitlab-runner-01"
+run_check NAMESPACE=ns
+expect fullsend-gitlab-runner-01 probe FAIL "i/o timeout" "SSH failure fails the probe"
+
+reset_fixture
+echo "garbage" >"${STUB}/probe-fullsend-gitlab-runner-01"
+run_check NAMESPACE=ns
+expect fullsend-gitlab-runner-01 probe FAIL "probe that prints no check lines fails"
+
+reset_fixture
+: >"${STUB}/vms"
+run_check NAMESPACE=ns
+expect_rc 1 "no runner VMs exits 1"
+expect ns vms FAIL "no fullsend-gitlab-runner-NN VMs" "empty namespace fails"
+
+reset_fixture
+: >"${STUB}/oc-broken"
+run_check NAMESPACE=ns
+expect_rc 1 "oc failure exits 1"
+if grep -q 'could not list VMs' <<<"${ERR}"; then pass "oc failure is explained"; else fail "oc failure message: ${ERR}"; fi
+
+# --- GitLab checks ---
+
+GL=(GL_TOKEN=glpat-test GITLAB_URL=https://gitlab.example.com)
+
+reset_fixture
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect_rc 0 "online shared runner exits 0"
+expect runner/42 gitlab_status OK "online" "online runner is OK"
+expect runner/42 system_failures OK "no recent system failures is OK"
+
+reset_fixture
+echo '{"id": 42, "status": "offline", "paused": false, "contacted_at": "2026-01-01T00:00:00Z"}' >"${STUB}/api/runners_42"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect_rc 1 "offline runner exits 1"
+expect runner/42 gitlab_status FAIL "offline" "offline runner fails"
+
+reset_fixture
+echo '{"id": 42, "status": "online", "paused": true}' >"${STUB}/api/runners_42"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 gitlab_status WARN "paused" "paused runner warns"
+
+reset_fixture
+recent=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z"))')
+# The runner jobs list carries no failure_reason (as GitLab documents it);
+# the reason comes from the project jobs API.
+cat >"${STUB}/api/runners_42_jobs" <<EOF
+[{"id": 9, "finished_at": "${recent}", "web_url": "https://gitlab.example.com/g/p/-/jobs/9", "project": {"id": 5}},
+ {"id": 8, "finished_at": "${recent}", "project": {"id": 5}},
+ {"id": 7, "finished_at": "2020-01-01T00:00:00Z", "project": {"id": 5}}]
+EOF
+echo '{"id": 9, "failure_reason": "runner_system_failure"}' >"${STUB}/api/projects_5_jobs_9"
+echo '{"id": 8, "failure_reason": "script_failure"}' >"${STUB}/api/projects_5_jobs_8"
+echo '{"id": 7, "failure_reason": "runner_system_failure"}' >"${STUB}/api/projects_5_jobs_7"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect_rc 1 "recent system failure exits 1"
+expect runner/42 system_failures FAIL "1 job(s)" "only recent runner system failures count"
+expect runner/42 system_failures FAIL "jobs/9" "the latest failing job is linked"
+
+rm "${STUB}/api/projects_5_jobs_9"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect_rc 0 "an unreadable failure reason alone exits 0"
+expect runner/42 system_failures WARN "1 of 2" "an unreadable failure reason warns instead of passing"
+
+rm "${STUB}/api/projects_5_jobs_8"
+cat >"${STUB}/api/runners_42_jobs" <<EOF
+[{"id": 9, "failure_reason": "runner_system_failure", "finished_at": "${recent}", "project": {"id": 5}}]
+EOF
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 system_failures FAIL "job 9" "a failure_reason in the runner jobs list is used without a lookup"
+
+echo '[{"id": 8, "finished_at": "'"${recent}"'", "project": {"id": 5}}]' >"${STUB}/api/runners_42_jobs"
+echo '{"id": 8, "failure_reason": "script_failure"}' >"${STUB}/api/projects_5_jobs_8"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 system_failures OK "none a runner system failure" "script failures alone are OK"
+
+reset_fixture
+rm "${STUB}/api/runners_42"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 gitlab_status FAIL "could not fetch" "unreachable GitLab fails"
+
+reset_fixture
+echo '[{"id": 7, "description": "ns/fullsend-gitlab-runner-01"}]' >"${STUB}/api/runners"
+cp "${STUB}/api/runners_42" "${STUB}/api/runners_7"
+echo '[]' >"${STUB}/api/runners_7_jobs"
+run_check NAMESPACE=ns "${GL[@]}"
+expect fullsend-gitlab-runner-01 gitlab_status OK "per-VM runner is found by description"
+expect fullsend-gitlab-runner-02 gitlab_status SKIP "RUNNER_IDS" "VM without its own runner points at RUNNER_IDS"
+
+# --- GCE ---
+
+reset_fixture
+printf 'fullsend-gitlab-runner-01\tRUNNING\n' >"${STUB}/vms"
+run_check GCP_PROJECT=proj GCP_ZONE=us-central1-a
+expect_rc 0 "healthy GCE VM exits 0"
+expect fullsend-gitlab-runner-01 gitlab_runner OK "GCE probe lines are relayed"
+if grep -q -- '--tunnel-through-iap' "${STUB}/gcloud.log"; then pass "GCE SSH uses IAP by default"; else fail "gcloud args: $(cat "${STUB}/gcloud.log")"; fi
+
+reset_fixture
+printf 'fullsend-gitlab-runner-01\tRUNNING\n' >"${STUB}/vms"
+run_check GCP_PROJECT=proj GCP_ZONE=us-central1-a GCP_USE_IAP=false
+if grep -q 'StrictHostKeyChecking=accept-new' "${STUB}/gcloud.log" &&
+  grep -q 'UserKnownHostsFile=/' "${STUB}/gcloud.log" &&
+  ! grep -q 'tunnel-through-iap' "${STUB}/gcloud.log"; then
+  pass "direct GCE SSH trusts on first use in a per-run known-hosts file"
+else
+  fail "direct GCE ssh args: $(cat "${STUB}/gcloud.log")"
+fi
+
+# --- configuration errors ---
+
+reset_fixture
+run_check
+expect_rc 2 "no platform exits 2"
+run_check NAMESPACE=ns GCP_PROJECT=proj
+expect_rc 2 "both platforms exit 2"
+run_check GCP_PROJECT=proj
+expect_rc 2 "GCE without a zone exits 2"
+run_check NAMESPACE=ns GL_TOKEN=glpat-test
+expect_rc 2 "GL_TOKEN without GITLAB_URL exits 2"
+run_check NAMESPACE=ns GL_TOKEN=glpat-test GITLAB_URL=http://gitlab.example.com
+expect_rc 2 "plain-http GITLAB_URL exits 2"
+run_check NAMESPACE=ns RUNNER_IDS=42
+expect_rc 2 "RUNNER_IDS without GitLab credentials exits 2"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=abc
+expect_rc 2 "non-numeric RUNNER_IDS exits 2"
+run_check NAMESPACE=ns not-a-runner
+expect_rc 2 "invalid VM name exits 2"
+run_check NAMESPACE=ns FULLSEND_HEALTH_DISK_FAIL_GIB='5; rm -rf /'
+expect_rc 2 "non-numeric probe threshold exits 2 before anything is sent"
+run_check NAMESPACE=ns --help
+expect_rc 0 "--help exits 0"
+if grep -q 'Read-only health check' <<<"${OUT}"; then pass "--help prints the header"; else fail "--help output: ${OUT}"; fi
+
+echo ""
+if [ "${FAILURES}" -gt 0 ]; then
+  echo "${FAILURES} test(s) failed" >&2
+  exit 1
+fi
+echo "all health-check tests passed"
