@@ -1719,6 +1719,32 @@ func TestSanitizeJSONDocument_ProsePaddedChunksFailsClosed(t *testing.T) {
 	}
 }
 
+// TestSanitizeJSONDocument_ThreeCharPaddedChunksFailsClosed pins that the
+// padded dicing cannot shrink its chunks out of the fragment pool: the pool's
+// gate used to admit fragments of four through seven characters, so a body
+// diced into three-character chunks never reached the pool however much of it
+// there was — beyond the sub-bound residue the exemption declares, which is
+// about pooled material staying under sixteen characters, not about material
+// the pool never sees (review finding on #10082). The gate now carries the
+// chunk shape alone — two non-lowercase characters — so the chunks pool past
+// the bound and the document fails closed.
+func TestSanitizeJSONDocument_ThreeCharPaddedChunksFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `","note":"this is fine here",` +
+		`"p1":"part: MII","p2":"part: Eow","p3":"part: IBA","p4":"part: AAK",` +
+		`"p5":"part: CAQ","p6":"part: AwJ","p7":"part: DAQ","p8":"part: ABE","z":"` + pemEnd + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a three-character padded dicing must fail the document closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	for _, chunk := range []string{"MII", "Eow", "IBA", "AAK", "CAQ", "AwJ", "DAQ", "ABE"} {
+		assert.NotContains(t, string(out), chunk, "a three-character chunk must not survive: %s", out)
+	}
+}
+
 // TestSanitizeJSONDocument_BodyChunksSplitAcrossObjectKeysFailsClosed pins the
 // regression a reviewer found: a PEM body split into short chunks stored in
 // separate object members lost its markers but kept every chunk, because each

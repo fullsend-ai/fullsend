@@ -527,16 +527,20 @@ func pemBodyHasKeyMaterial(body string) bool {
 			// raw text and belongs to the single-run test, which is also what
 			// keeps serialized framing from gluing chunks into one giant
 			// fragment — gated on the shape that tells a chunk from a prose
-			// word: at least four characters, at least two of them not
-			// lowercase — a capitalized word carries one and an all-lowercase
-			// word none, while base64 draws more than half its alphabet from
-			// non-lowercase — and not hexadecimal, so a hash quoted in the
-			// sentence stays out. The pool keeps its conservative majority
-			// shape, so prose words that do pool cannot turn a span into key
-			// material on their own.
+			// word: at least two of its characters not lowercase, whatever
+			// the fragment's length — a capitalized word carries one and an
+			// all-lowercase word none, while base64 draws more than half its
+			// alphabet from non-lowercase. The length minimum the gate once
+			// carried excluded a body diced into two- and three-character
+			// chunks from the pool entirely, however much of it there was,
+			// which went beyond the sub-bound residue the exemption declares
+			// (review finding on #10082). Fragments are also skipped when
+			// hexadecimal, so a hash quoted in the sentence stays out. The
+			// pool keeps its conservative majority shape, so prose words that
+			// do pool cannot turn a span into key material on their own.
 			for _, field := range strings.Fields(trimmed) {
 				fragment := pemBodyMaterial(field)
-				if len(fragment) < 4 || len(fragment) >= 8 || isHexToken(fragment) {
+				if len(fragment) >= 8 || isHexToken(fragment) {
 					continue
 				}
 				fragmentNonLower := 0

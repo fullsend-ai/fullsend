@@ -340,6 +340,32 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
+	t.Run("private key diced into three-character padded chunks is redacted", func(t *testing.T) {
+		// The fragment pool's gate used to carry a length minimum — fragments
+		// of four through seven characters — so a body diced into
+		// three-character chunks never reached the pool however much of it
+		// there was. That went beyond the residue the exemption declares,
+		// which is about pooled material staying under sixteen characters,
+		// not about material the pool never sees (review finding on #10082).
+		// The gate now carries the chunk shape alone — two non-lowercase
+		// characters — with no length minimum, so the chunks pool past the
+		// bound and the block is redacted. The markers are spelled by
+		// concatenation so a secret scanner does not read the fixture as a
+		// real key.
+		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
+		end := "-----END RSA" + " PRIVATE KEY-----"
+		const chunks = "part: MII\npart: Eow\npart: IBA\npart: AAK\n" +
+			"part: CAQ\npart: AwJ\npart: DAQ\npart: ABE"
+		input := begin + "\nnote this is fine\n" + chunks + "\n" + end
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "private_key"))
+		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
+		for _, chunk := range []string{"MII", "Eow", "IBA", "AAK", "CAQ", "AwJ", "DAQ", "ABE"} {
+			assert.NotContains(t, result.Sanitized, chunk, "a three-character chunk must not survive")
+		}
+	})
+
 	t.Run("db connection password redacted", func(t *testing.T) {
 		result := r.Scan("postgres://admin:hunter2secret@db:5432/app")
 		assert.False(t, result.Safe)
@@ -965,6 +991,30 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "innerstuff")
 		assert.NotContains(t, result.Sanitized, "restoutside",
 			"the nested capture's suffix must be masked: %s", result.Sanitized)
+	})
+
+	t.Run("json_field trimmed suffix shorter than the minimum is still masked", func(t *testing.T) {
+		// The minimum-length gate counts runes on the span it masks, and the
+		// trim shortens the nested capture to its uncovered suffix: run on
+		// the trimmed span, the gate skipped a suffix that belonged to a
+		// capture eligible whole, and the tail of the secret went out in
+		// clear text (review finding on #10082). Eligibility is now decided
+		// on the original capture, so every uncovered suffix of an eligible
+		// capture is masked whatever its remaining length — while a capture
+		// that was below the minimum before the trim is still skipped, as the
+		// pre-chain code skipped it.
+		input := `'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff' xyz12"`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "aaaaaaaa")
+		assert.NotContains(t, result.Sanitized, "innerstuff")
+		assert.NotContains(t, result.Sanitized, "xyz12",
+			"a short suffix of an eligible capture must be masked: %s", result.Sanitized)
+
+		short := r.Scan(`'password': 'aaaaaaaa 'token': 'ab "x_secret": "ab' xy"`)
+		assert.False(t, short.Safe)
+		assert.Contains(t, short.Sanitized, `' xy"`,
+			"a suffix trimmed from a below-minimum capture keeps the gate: %s", short.Sanitized)
 	})
 
 	t.Run("json_field keeps a field whose key a chained value spells out", func(t *testing.T) {

@@ -196,11 +196,12 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 		// Other structural patterns: process matches in reverse order so
 		// byte offsets remain valid as we replace substrings.
 		locs := p.regex.FindAllStringSubmatchIndex(current, -1)
+		var trimmedEligible map[int]bool
 		if p.name == "json_field" {
 			// A json_field value branch can close on the next field's opening
 			// quote, and FindAll cannot then report that field; the chain
 			// re-finds it (review finding on #10082).
-			locs = chainJSONFieldMatches(current, p.regex, locs)
+			locs, trimmedEligible = chainJSONFieldMatches(current, p.regex, locs)
 		}
 		for i := len(locs) - 1; i >= 0; i-- {
 			loc := locs[i]
@@ -259,9 +260,12 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 			// Only json_field needs the length gate here: its value pattern
 			// matches any length, while env_assignment, auth_header and
 			// db_connection_password enforce their own minimum in the pattern.
-			// The gate counts runes and runs on the trimmed span, so the bytes
-			// actually masked are never shorter than the documented minimum.
-			if p.name == "json_field" && utf8.RuneCountInString(secret) < minJSONFieldLen {
+			// The gate counts runes, and for a capture trimmed to the uncovered
+			// suffix of a chained capture it is skipped when the capture was
+			// eligible whole: the trim shortens the span, and re-running the
+			// gate on the suffix left the tail of an eligible secret in clear
+			// text (review finding on #10082).
+			if p.name == "json_field" && !trimmedEligible[i] && utf8.RuneCountInString(secret) < minJSONFieldLen {
 				continue
 			}
 			masked := mask(secret)
@@ -465,12 +469,21 @@ func lastCapture(loc []int) (int, int, bool) {
 // follows — so no key can start at that quote — while stepping past a kept
 // match could append one whose capture overlaps it, and scan replaces
 // captures back to front at offsets an earlier splice has already shifted.
-func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) [][]int {
+//
+// The second return value records, by index in the returned slice, the kept
+// matches whose capture was trimmed to the uncovered suffix of an appended
+// match's capture and was eligible for scan's minimum-length gate before the
+// trim. The trim shortens the span, so scan must not re-run the gate on the
+// suffix: a short tail of an eligible capture is still part of a secret
+// the pattern captured, and gating the suffix left it in clear text (review
+// finding on #10082). It is nil when no match was trimmed.
+func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]int, map[int]bool) {
 	var (
 		expanded [][]int
 		i        int
 		changed  bool
 	)
+	trimmedEligible := make(map[int]bool)
 	for i < len(locs) {
 		loc := locs[i]
 		i++
@@ -491,19 +504,27 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) [][]int
 			chained := shiftSubmatch(follow, quote)
 			expanded = append(expanded, chained)
 			changed = true
-			if dropSupersededLocs(locs, &i, chained) {
+			kept, eligible := dropSupersededLocs(text, locs, &i, chained)
+			if eligible {
+				// The kept match the trim shortened is appended by the outer
+				// loop next, at the index the expanded slice has now.
+				trimmedEligible[len(expanded)] = true
+			}
+			if kept {
 				break
 			}
 		}
 	}
 	if !changed {
-		return locs
+		return locs, nil
 	}
-	return expanded
+	return expanded, trimmedEligible
 }
 
 // dropSupersededLocs advances *index past the locs entries that chained
-// supersedes and reports whether it stopped on a match that is kept.
+// supersedes, reports whether it stopped on a match that is kept, and when
+// that kept match had its capture trimmed, reports whether the capture was
+// eligible for scan's minimum-length gate before the trim.
 //
 // A match is superseded when it starts at chained's last byte — the chain's
 // next search begins there, so it re-finds that match and processing both
@@ -519,7 +540,13 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) [][]int
 // keeps the two captures disjoint — scan replaces captures back to front, and
 // overlapping captures would splice at stale offsets — and stopping at a kept
 // match is what keeps expanded sorted and the chain from stepping past it.
-func dropSupersededLocs(locs [][]int, index *int, chained []int) bool {
+//
+// The eligibility report exists because the trim shortens the capture: scan's
+// gate counts runes on the span it masks, and a suffix below the minimum
+// would be skipped unmasked even though the capture it came from was eligible
+// whole. The gate must therefore be decided here, on the original capture,
+// and handed to scan with the trimmed match (review finding on #10082).
+func dropSupersededLocs(text string, locs [][]int, index *int, chained []int) (kept, trimmedEligible bool) {
 	ccs, cce, cok := lastCapture(chained)
 	for *index < len(locs) && locs[*index][0] < chained[1] {
 		o := locs[*index]
@@ -531,7 +558,7 @@ func dropSupersededLocs(locs [][]int, index *int, chained []int) bool {
 		if !ok || !cok {
 			// A match with no capture to mask splices nothing, so it cannot
 			// conflict; keep it and stop.
-			return true
+			return true, false
 		}
 		if os >= ccs && oe <= cce {
 			// Wholly inside the chained capture: its mask already covers it.
@@ -540,14 +567,17 @@ func dropSupersededLocs(locs [][]int, index *int, chained []int) bool {
 		}
 		if os < cce && oe > cce {
 			// Starts inside and reaches past: keep it trimmed to the suffix
-			// the chained mask does not cover.
+			// the chained mask does not cover. Whether the minimum-length
+			// gate applies is decided on the capture before the trim, so a
+			// short suffix of an eligible capture is still masked.
+			trimmedEligible = utf8.RuneCountInString(text[os:oe]) >= minJSONFieldLen
 			if g := lastCaptureIndex(o); g >= 0 {
 				o[g*2] = cce
 			}
 		}
-		return true
+		return true, trimmedEligible
 	}
-	return false
+	return false, false
 }
 
 // shiftSubmatch moves a FindStringSubmatchIndex result computed on a tail of
