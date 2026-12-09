@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -83,6 +84,21 @@ func dropCachedContent(t *testing.T, workspaceRoot, hash string) {
 	cachePath, err := fetch.CachePath(workspaceRoot, hash)
 	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(cachePath))
+}
+
+// TestResolvePrepareImage_PinMismatchAdviceNamesHarness checks that prepare,
+// which composes through composeRunHarness like run, advises the same named
+// re-lock command on a pin mismatch.
+func TestResolvePrepareImage_PinMismatchAdviceNamesHarness(t *testing.T) {
+	agentV1 := []byte("agent v1")
+	s := newLockAdviceSetup(t, agentV1)
+	require.NoError(t, s.runLock(t, false))
+	s.files["/agents/triage.md"] = []byte("agent v2, changed upstream")
+	dropCachedContent(t, s.dir, fetch.ComputeSHA256(agentV1))
+
+	_, _, _, _, err := resolvePrepareImage(context.Background(), prepareOptions{agentName: "code", fullsendDir: s.dir}, ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fullsend lock code --update --fullsend-dir")
 }
 
 // TestRunAgent_PinMismatchAdviceNamesHarness checks that a pin-mismatch
