@@ -891,8 +891,16 @@ selector. A repository without the credential that keeps the overlay can set
 on a forge-originated run in that mode, both the credential mapping and the
 `${JIRA_BASE_URL}` reference resolve empty instead of failing validation.
 
-Dispatch forwards the Jira credential set to the retro role on
-GitHub-originated events, so the overlay's `env.runner` mapping resolves:
+**GitHub Actions upgrade note:** The reusable dispatch workflow previously
+forwarded Jira secrets to matrix jobs only for Jira-originated events. It
+now also forwards the four optional `FULLSEND_JIRA_*` secrets below as
+action inputs to every `role: retro` matrix run, regardless of event source
+or Jira filing opt-in. Other matrix roles still receive them only for
+Jira-originated events. Review which custom harnesses use `role: retro`.
+To keep the credentials out of a harness's scripts, omit its `env.runner`
+credential mappings. To prevent the caller from forwarding credentials at
+all, leave the corresponding secrets unset or do not pass them to the
+reusable workflow.
 
 | Name | Where | Required for retro Jira filing |
 |---|---|---|
@@ -905,14 +913,16 @@ GitHub-originated events, so the overlay's `env.runner` mapping resolves:
 | `tracker.jira.base_url`, `tracker.jira.project` | `.fullsend/config.yaml` | Yes, even when polling is disabled; the CLI reads the site, project, allowed targets and API gateway from this block |
 | `connections.jira` (alternative) | `.fullsend/config.yaml` | The explicit-connection equivalent when you declare `connections.jira` instead of `tracker.jira` |
 
-Dispatch resolves the site URL once per job: a `Resolve Jira site URL` step
-in the retro stage and a `Resolve matrix Jira site URL` step for every
-harness-matrix role — not only Jira-filing ones — trim the value, reject one
-containing a newline, and export `JIRA_BASE_URL` only when the result is
-non-empty (emitting a notice when it is not configured). A repository that
-sets neither the `jira_base_url` input nor the variable therefore exports
-nothing, and a run whose harness references `${JIRA_BASE_URL}` fails
-validation naming the variable.
+Dispatch now exports `JIRA_BASE_URL` to the job environment for every
+matrix role, including non-retro roles, when a site URL is configured.
+The `jira_base_url` dispatch input takes precedence over the repository
+variable `JIRA_BASE_URL`, so repositories with the variable already set
+need no caller change. The matrix and dedicated retro steps reject line
+feeds and carriage returns, trim whitespace, and skip the export with a
+notice if the result is empty. If a matrix harness references
+`${JIRA_BASE_URL}`, configure the input or variable: an empty value no
+longer satisfies that reference, except for the forge-originated
+`summary_only` retro case above.
 
 `JIRA_BASE_URL` and the `tracker.jira` block serve different consumers. The
 variable is the REST base the retro harness scripts use; the CLI creates Jira
@@ -924,9 +934,7 @@ creation.
 `fullsend repos install` writes the Jira secret set when the repository has
 Jira discovery enabled (see [Jira polling](../../cli/repos.md#jira-polling)).
 A repository that only files retro proposals in Jira without polling must
-provision the same secrets, variables and `tracker.jira` config itself. The
-credential set reaches only the retro action input; other forge-originated
-stages still receive no Jira credential.
+provision the same secrets, variables and `tracker.jira` config itself.
 
 On a GitLab-originated run the project's CI/CD variables already reach the
 agent job, so the same overlay works without a dispatch change. GitLab has
