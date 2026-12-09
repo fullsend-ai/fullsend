@@ -165,3 +165,127 @@ func TestCreateWithRetryContext_CancelStopsDefaultBackoff(t *testing.T) {
 	require.NoError(t, readErr)
 	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no attempt after cancellation")
 }
+
+// setCreateDeadlines shortens the create-command and readiness-context
+// deadlines for one test.
+func setCreateDeadlines(t *testing.T, createCmd, buffer time.Duration) {
+	t.Helper()
+	origCreate, origBuffer := createCommandTimeout, readyCtxBuffer
+	createCommandTimeout, readyCtxBuffer = createCmd, buffer
+	t.Cleanup(func() { createCommandTimeout, readyCtxBuffer = origCreate, origBuffer })
+}
+
+// writeSlowCreateOpenshell installs a fake openshell whose create runs
+// createScript, whose get reports Ready, and which logs create, get and
+// delete calls.
+func writeSlowCreateOpenshell(t *testing.T, createScript string) string {
+	t.Helper()
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls.log")
+	script := `#!/bin/sh
+case "$2" in
+  create) echo create >> ` + callsFile + `; ` + createScript + ` ;;
+  get) echo get >> ` + callsFile + `; echo "Phase: Ready" ;;
+  delete) echo delete >> ` + callsFile + ` ;;
+esac
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	orig := RetrySleepFn
+	RetrySleepFn = func(time.Duration) {}
+	t.Cleanup(func() { RetrySleepFn = orig })
+	return callsFile
+}
+
+// A create call that outlasts timeout+readyCtxBuffer is not killed by the
+// ready timeout, and the sandbox reaches Ready without a retry (#10208).
+func TestCreateWithRetryContext_SlowCreateReachesReadyWithoutRetry(t *testing.T) {
+	callsFile := writeSlowCreateOpenshell(t, "sleep 2")
+	setCreateDeadlines(t, time.Minute, 100*time.Millisecond)
+
+	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, 500*time.Millisecond, false)
+
+	require.NoError(t, err)
+	data, readErr := os.ReadFile(callsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no retry")
+	assert.NotContains(t, string(data), "delete")
+}
+
+// When the create call is killed at its own deadline but the sandbox
+// exists, the existence check and the readiness polling run on a fresh
+// context and reach Ready.
+func TestCreateWithRetryContext_KilledCreatePollsOnFreshContext(t *testing.T) {
+	callsFile := writeSlowCreateOpenshell(t, "exec sleep 30")
+	setCreateDeadlines(t, 300*time.Millisecond, readyCtxBuffer)
+
+	start := time.Now()
+	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, 5*time.Second, false)
+
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 20*time.Second, "the create call is bounded by its own deadline")
+	data, readErr := os.ReadFile(callsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no retry")
+	assert.NotContains(t, string(data), "delete")
+}
+
+// When the failed sandbox cannot be deleted because a driver operation is
+// still pending, the next attempt waits for the existing sandbox instead of
+// creating it again under the same name ("already exists").
+func TestCreateWithRetryContext_BlockedDeleteWaitsForExistingSandbox(t *testing.T) {
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls.log")
+	countFile := filepath.Join(dir, "get.count")
+	// get reports Provisioning for the first attempt's poll and the
+	// existence check, then Ready.
+	script := `#!/bin/sh
+case "$2" in
+  create)
+    echo create >> ` + callsFile + `
+    if [ -f ` + countFile + ` ]; then echo "Error: sandbox 'test-sandbox' already exists" >&2; exit 1; fi
+    ;;
+  get)
+    echo get >> ` + callsFile + `
+    n=$(cat ` + countFile + ` 2>/dev/null || echo 0); n=$((n+1)); echo $n > ` + countFile + `
+    if [ "$n" -le 2 ]; then echo "Phase: Provisioning"; else echo "Phase: Ready"; fi
+    ;;
+  delete)
+    echo delete >> ` + callsFile + `
+    echo "previous driver operation is still pending; retry and deletion are blocked" >&2
+    exit 1
+    ;;
+esac
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	orig := RetrySleepFn
+	RetrySleepFn = func(time.Duration) {}
+	t.Cleanup(func() { RetrySleepFn = orig })
+
+	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, 500*time.Millisecond, false)
+
+	require.NoError(t, err)
+	data, readErr := os.ReadFile(callsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no second create under the same name")
+	assert.Equal(t, 1, strings.Count(string(data), "delete\n"))
+}
+
+// A failed delete of a sandbox that no longer exists does not block the
+// retry: the next attempt creates the sandbox again.
+func TestCreateWithRetryContext_FailedDeleteOfMissingSandboxRetriesCreate(t *testing.T) {
+	callsFile := writeCreateContextOpenshell(t, "", true)
+
+	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 2, 5*time.Second, false)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrCleanupFailed)
+	assert.Contains(t, err.Error(), "sandbox creation failed after 2 attempts")
+	data, readErr := os.ReadFile(callsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, 2, strings.Count(string(data), "create\n"), "the retry still creates the sandbox")
+}
