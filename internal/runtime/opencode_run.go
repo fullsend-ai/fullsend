@@ -183,8 +183,9 @@ func openCodeEffortFor(effort string) (string, bool) {
 // buildOpenCodeRunCommand renders the in-sandbox command for one iteration.
 // Every interpolated value is shell-quoted because the sandbox receives a
 // single `sh -c` string, not an argv array. With hooks enabled
-// (params.HooksSettingsPath != ""), the command verifies the adapter's
-// SHA-256 before reading .env and fails closed.
+// (params.HooksSettingsPath set or a hook policy recorded during bootstrap),
+// the command verifies the adapter's SHA-256 before reading .env and fails
+// closed.
 func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv openCodeTrustedEnv) (string, error) {
 	r := OpenCodeRuntime{}
 	envFile := sandbox.SandboxWorkspace + "/.env"
@@ -607,7 +608,7 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 	if exitCode == openCodeAgentModifiedExit {
 		return exitCode, fmt.Errorf("opencode agent file %s changed after .env was read; refusing to run", trustedEnv.AgentPath)
 	}
-	if exitCode == openCodeHooksMissingExit && params.HooksSettingsPath != "" {
+	if exitCode == openCodeHooksMissingExit {
 		return exitCode, fmt.Errorf("opencode hook adapter missing or modified in %s; refusing to run unhooked (was Bootstrap run, or did the agent change it?)", r.ConfigDir())
 	}
 	if exitCode == openCodeHookActivationMissingExit {
