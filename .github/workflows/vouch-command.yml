@@ -55,8 +55,13 @@ jobs:
                   }
                 }`;
                 await github.graphql(mutation, { discussionId, body });
+                return true;
               } catch (e) {
-                console.log(`Warning: Could not post discussion comment: ${e.message}`);
+                const details = e.errors ? ` (${JSON.stringify(e.errors)})` : '';
+                core.warning(
+                  `Could not post comment on vouch request discussion #${discussionNumber}: ${e.message}${details}`
+                );
+                return false;
               }
             }
 
@@ -70,7 +75,10 @@ jobs:
                 }`;
                 await github.graphql(mutation, { discussionId });
               } catch (e) {
-                console.log(`Warning: Could not close discussion: ${e.message}`);
+                const details = e.errors ? ` (${JSON.stringify(e.errors)})` : '';
+                core.warning(
+                  `Could not close vouch request discussion #${discussionNumber}: ${e.message}${details}`
+                );
               }
             }
 
@@ -174,10 +182,13 @@ jobs:
 
             if (isVouched(currentContent, discussionAuthor)) {
               console.log(`${discussionAuthor} is already vouched.`);
-              await postDiscussionComment(
+              const posted = await postDiscussionComment(
                 `@${discussionAuthor} is already vouched. They can submit pull requests.`
               );
-              await closeDiscussion();
+              // Only close when the requester got a reply.
+              if (posted) {
+                await closeDiscussion();
+              }
               return;
             }
 
@@ -222,7 +233,7 @@ jobs:
 
             // --- Confirm ---
 
-            await postDiscussionComment([
+            const posted = await postDiscussionComment([
               `@${discussionAuthor} has been vouched by @${commenter}.`,
               '',
               'You can now submit pull requests to fullsend. Welcome aboard.',
@@ -233,8 +244,12 @@ jobs:
             // --- Close the request discussion ---
 
             // The vouch is already recorded in VOUCHED.td, so a close
-            // failure must not fail the run — log it like the comment
-            // helper does.
-            await closeDiscussion();
+            // failure must not fail the run; it surfaces as a run warning
+            // annotation so a maintainer can close by hand. Only close
+            // when the confirmation comment was posted, so the requester
+            // is never left without a reply.
+            if (posted) {
+              await closeDiscussion();
+            }
 
             console.log(`Vouched ${discussionAuthor} (approved by ${commenter}).`);
