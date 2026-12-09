@@ -106,19 +106,10 @@ const (
 	providerRetryBackoff = 500 * time.Millisecond
 )
 
-// Deadlines for the two phases of a create attempt. They are variables only
-// so tests can shorten them.
-var (
-	// readyCtxBuffer is added to the ready timeout to bound the context of
-	// the readiness wait, so the last `sandbox get` can finish.
-	readyCtxBuffer = 10 * time.Second
-	// createCommandTimeout bounds the `openshell sandbox create --detach`
-	// call on its own, separate from the ready timeout: on a slow host the
-	// create call alone can outlast the ready timeout (#10208). It is never
-	// shorter than the longest bound the create call had when it shared
-	// the readiness context.
-	createCommandTimeout = maxReadyTimeout + readyCtxBuffer
-)
+// readyCtxBuffer is added to the ready timeout to bound both the create
+// command and the context of the readiness wait, so the last `sandbox get`
+// can finish. It is a variable only so tests can shorten it.
+var readyCtxBuffer = 10 * time.Second
 
 // RetrySleepFn is the function called between retry attempts in
 // CreateWithRetry. When nil (the default) the backoff is a cancellable
@@ -1293,10 +1284,11 @@ func createOnce(name string, providers []string, image, policy string, timeout t
 
 // createOnceContext is createOnce bounded by parent: cancelling parent stops
 // the create command and the readiness polling. The create command and the
-// readiness wait have separate deadlines, so a create call that runs long
-// does not leave the readiness wait with an expired context (#10208).
+// readiness wait have separate deadlines, each timeout+readyCtxBuffer, so a
+// create call that runs long does not leave the readiness wait with an
+// expired context (#10208).
 func createOnceContext(parent context.Context, name string, providers []string, image, policy string, timeout time.Duration) error {
-	createOutput, createErr := runSandboxCreate(parent, name, providers, image, policy)
+	createOutput, createErr := runSandboxCreate(parent, name, providers, image, policy, timeout)
 	return awaitSandboxReady(parent, name, policy, timeout, createOutput, createErr)
 }
 
@@ -1305,10 +1297,12 @@ func createOnceContext(parent context.Context, name string, providers []string, 
 const adoptedCreateOutput = "(create not re-run: waiting for the sandbox left by the previous attempt)"
 
 // runSandboxCreate runs `openshell sandbox create --detach` under its own
-// deadline (createCommandTimeout), independent of the ready timeout, and
-// returns the trimmed combined output.
-func runSandboxCreate(parent context.Context, name string, providers []string, image, policy string) (string, error) {
-	ctx, cancel := context.WithTimeout(parent, createCommandTimeout)
+// deadline of timeout+readyCtxBuffer, derived from the effective ready
+// timeout, and returns the trimmed combined output. `sandbox create` streams
+// status until the sandbox is Ready, so the ready timeout bounds this call
+// as well as the wait that follows it (#10208).
+func runSandboxCreate(parent context.Context, name string, providers []string, image, policy string, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout+readyCtxBuffer)
 	defer cancel()
 
 	args := []string{

@@ -166,13 +166,13 @@ func TestCreateWithRetryContext_CancelStopsDefaultBackoff(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no attempt after cancellation")
 }
 
-// setCreateDeadlines shortens the create-command and readiness-context
-// deadlines for one test.
-func setCreateDeadlines(t *testing.T, createCmd, buffer time.Duration) {
+// setReadyCtxBuffer shortens the buffer added to the ready timeout for the
+// create-command and readiness-context deadlines, for one test.
+func setReadyCtxBuffer(t *testing.T, buffer time.Duration) {
 	t.Helper()
-	origCreate, origBuffer := createCommandTimeout, readyCtxBuffer
-	createCommandTimeout, readyCtxBuffer = createCmd, buffer
-	t.Cleanup(func() { createCommandTimeout, readyCtxBuffer = origCreate, origBuffer })
+	orig := readyCtxBuffer
+	readyCtxBuffer = buffer
+	t.Cleanup(func() { readyCtxBuffer = orig })
 }
 
 // writeSlowCreateOpenshell installs a fake openshell whose create runs
@@ -199,37 +199,51 @@ exit 0
 	return callsFile
 }
 
-// A create call that outlasts timeout+readyCtxBuffer is not killed by the
-// ready timeout, and the sandbox reaches Ready without a retry (#10208).
-func TestCreateWithRetryContext_SlowCreateReachesReadyWithoutRetry(t *testing.T) {
-	callsFile := writeSlowCreateOpenshell(t, "sleep 2")
-	setCreateDeadlines(t, time.Minute, 100*time.Millisecond)
+// A create call slower than the ready timeout is killed at
+// timeout+readyCtxBuffer, not at a fixed deadline. The existence check and
+// the readiness polling then run on a fresh context and reach Ready without a
+// second create (#10208).
+func TestCreateWithRetryContext_SlowCreateKilledAtReadyDeadlineThenReachesReady(t *testing.T) {
+	callsFile := writeSlowCreateOpenshell(t, "exec sleep 30")
+	const (
+		timeout = 400 * time.Millisecond
+		buffer  = 100 * time.Millisecond
+	)
+	setReadyCtxBuffer(t, buffer)
 
-	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, 500*time.Millisecond, false)
+	start := time.Now()
+	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, timeout, false)
+	elapsed := time.Since(start)
 
 	require.NoError(t, err)
+	assert.GreaterOrEqual(t, elapsed, timeout+buffer, "the create call runs until timeout+readyCtxBuffer")
+	assert.Less(t, elapsed, 10*time.Second, "the create call is killed at its deadline, not left to finish")
 	data, readErr := os.ReadFile(callsFile)
 	require.NoError(t, readErr)
-	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no retry")
+	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no second create")
+	assert.Contains(t, string(data), "get\n", "polling on the fresh context reaches Ready")
 	assert.NotContains(t, string(data), "delete")
 }
 
-// When the create call is killed at its own deadline but the sandbox
-// exists, the existence check and the readiness polling run on a fresh
-// context and reach Ready.
-func TestCreateWithRetryContext_KilledCreatePollsOnFreshContext(t *testing.T) {
-	callsFile := writeSlowCreateOpenshell(t, "exec sleep 30")
-	setCreateDeadlines(t, 300*time.Millisecond, readyCtxBuffer)
+// The create deadline follows the effective ready timeout: a smaller
+// override shortens it.
+func TestCreateWithRetryContext_SmallerReadyTimeoutShortensCreateDeadline(t *testing.T) {
+	writeSlowCreateOpenshell(t, "exec sleep 30")
+	const buffer = 100 * time.Millisecond
+	setReadyCtxBuffer(t, buffer)
 
-	start := time.Now()
-	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, 5*time.Second, false)
+	createDuration := func(timeout time.Duration) time.Duration {
+		start := time.Now()
+		require.NoError(t, CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 1, timeout, false))
+		return time.Since(start)
+	}
 
-	require.NoError(t, err)
-	assert.Less(t, time.Since(start), 20*time.Second, "the create call is bounded by its own deadline")
-	data, readErr := os.ReadFile(callsFile)
-	require.NoError(t, readErr)
-	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no retry")
-	assert.NotContains(t, string(data), "delete")
+	short := createDuration(200 * time.Millisecond)
+	long := createDuration(2 * time.Second)
+
+	assert.GreaterOrEqual(t, short, 200*time.Millisecond+buffer)
+	assert.GreaterOrEqual(t, long, 2*time.Second+buffer)
+	assert.Less(t, short, long, "a smaller ready timeout shortens the create deadline")
 }
 
 // When the failed sandbox cannot be deleted because a driver operation is
