@@ -763,6 +763,44 @@ func TestSanitizeJSONDocument_SensitiveKeyMasksArrayElements(t *testing.T) {
 	assert.Equal(t, `{"credentials":{"expires_at":"2026-01-01T00:00:00Z"}}`, string(out))
 }
 
+// TestSanitizeJSONDocument_NumericValueUnderSensitiveKeyIsMasked pins that
+// the sensitive-key rule reaches numeric member values. No value pattern
+// matches a bare number, so a numeric member under a sensitive key passed
+// through unchanged where the quoted form was masked, and numeric elements of
+// a sensitive member's array did too (review finding on #10082). The masked
+// value is written as a JSON string, the same way a redacted number literal
+// from a pattern match is, so the document stays valid.
+func TestSanitizeJSONDocument_NumericValueUnderSensitiveKeyIsMasked(t *testing.T) {
+	p := OutputPipeline()
+
+	// A numeric password is masked like the quoted form.
+	out, findings, err := SanitizeJSONDocument([]byte(`{"password":123456789012}`), p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.Equal(t, `{"password":"1234..."}`, string(out))
+	assert.True(t, json.Valid(out), "masking a number must keep the document valid")
+	assert.Equal(t, "json_field", findings[0].Name)
+
+	// Numeric elements of a sensitive member's array obey the member's name.
+	out, findings, err = SanitizeJSONDocument([]byte(`{"tokens":[123456789012,987654321012]}`), p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.Equal(t, `{"tokens":["1234...","9876..."]}`, string(out))
+
+	// A numeric value under an ordinary member stays a number.
+	out, findings, err = SanitizeJSONDocument([]byte(`{"note":123456789012}`), p)
+	require.NoError(t, err)
+	assert.Empty(t, findings)
+	assert.Equal(t, `{"note":123456789012}`, string(out))
+
+	// The minimum-length gate the string leaf honors bounds this too: a
+	// four-digit PIN under "password" is left alone, like a 7-byte string.
+	out, findings, err = SanitizeJSONDocument([]byte(`{"password":1234}`), p)
+	require.NoError(t, err)
+	assert.Empty(t, findings)
+	assert.Equal(t, `{"password":1234}`, string(out))
+}
+
 // TestSanitizeJSONDocument_CleanKeyWinsSanitizedCollision pins that a secret key
 // whose mask collides with an existing clean member never steals that member's
 // name or value.

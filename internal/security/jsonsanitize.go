@@ -1299,6 +1299,31 @@ func (w *jsonRewrite) writeValue(dec *json.Decoder, buf *bytes.Buffer, memberKey
 	case json.Number:
 		literal := t.String()
 		res := w.pipeline.Scan(literal)
+		// A numeric member value under a sensitive key is a credential too,
+		// and no value pattern can match a bare number, so the key rule the
+		// string leaf follows applies here as well: `{"password": 123456789012}`
+		// otherwise passed through unchanged, where the quoted form is masked
+		// (review finding on #10082). The author exemption cannot apply — a
+		// number never matches an agent path — and the minimum-length gate is
+		// the same one the string leaf honors: a four-digit PIN is too short
+		// for a key name to say anything about, the same way a 7-byte string
+		// is.
+		key := normalizedJSONKey(memberKey)
+		if len(res.Findings) == 0 &&
+			key != "" && sensitiveJSONKeyRe.MatchString(key) &&
+			utf8.RuneCountInString(literal) >= minJSONFieldLen {
+			masked := mask(literal)
+			w.findings = append(w.findings, Finding{
+				Scanner:  "secret_redactor",
+				Name:     "json_field",
+				Severity: "high",
+				Detail: fmt.Sprintf("Redacted json_field (%d chars) -> %s",
+					utf8.RuneCountInString(literal), masked),
+			})
+			// A redacted number is no longer a number literal, so the
+			// replacement is a JSON string.
+			return writeJSONString(buf, masked)
+		}
 		if len(res.Findings) == 0 {
 			buf.WriteString(literal)
 			return nil
