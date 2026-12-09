@@ -303,7 +303,7 @@ func TestFindDuplicates_CompleteWithoutMatch(t *testing.T) {
 			assert.False(t, res.Found)
 			assert.True(t, res.Complete)
 			assert.Equal(t, 100, res.CandidatesExamined)
-			assert.Equal(t, []issueDuplicateMatchRes{}, res.Matches)
+			assert.Equal(t, []issueDuplicateMatchResult{}, res.Matches)
 		})
 	}
 }

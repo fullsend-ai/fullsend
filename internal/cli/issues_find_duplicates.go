@@ -62,12 +62,12 @@ type issueFindDuplicatesResult struct {
 	Complete bool `json:"complete"`
 	// CandidatesExamined is the number of candidate issues the tracker
 	// returned and that were compared.
-	CandidatesExamined int                      `json:"candidates_examined"`
-	Matches            []issueDuplicateMatchRes `json:"matches"`
+	CandidatesExamined int                         `json:"candidates_examined"`
+	Matches            []issueDuplicateMatchResult `json:"matches"`
 }
 
-// issueDuplicateMatchRes is one matching issue.
-type issueDuplicateMatchRes struct {
+// issueDuplicateMatchResult is one matching issue.
+type issueDuplicateMatchResult struct {
 	Number int    `json:"number"`
 	Key    string `json:"key,omitempty"` // Jira only: PROJ-<number>
 	Title  string `json:"title"`
@@ -247,10 +247,10 @@ func runIssuesFindDuplicates(ctx context.Context, cfg *issuesFindDuplicatesConfi
 		Found:              len(found.Matches) > 0,
 		Complete:           found.Complete,
 		CandidatesExamined: found.Examined,
-		Matches:            make([]issueDuplicateMatchRes, len(found.Matches)),
+		Matches:            make([]issueDuplicateMatchResult, len(found.Matches)),
 	}
 	for i, m := range found.Matches {
-		result.Matches[i] = issueDuplicateMatchRes{
+		result.Matches[i] = issueDuplicateMatchResult{
 			Number: m.Number,
 			Key:    m.Key,
 			Title:  m.Title,

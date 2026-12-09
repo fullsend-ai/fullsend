@@ -4002,6 +4002,29 @@ const githubSearchPageSize = 100
 // for one query, however many match.
 const githubSearchResultCap = 1000
 
+// validSearchOwner reports whether owner is a non-empty run of the
+// characters GitHub allows in a user or organization name (ASCII letters,
+// digits, and hyphens), so it cannot add a search qualifier or operator.
+func validSearchOwner(owner string) bool {
+	return owner != "" && !strings.ContainsFunc(owner, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-'
+	})
+}
+
+// validSearchRepo reports whether repo is a non-empty run of the
+// characters GitHub allows in a repository name (ASCII letters, digits,
+// hyphens, underscores, and dots), so it cannot add a search qualifier or
+// operator.
+func validSearchRepo(repo string) bool {
+	return repo != "" && !strings.ContainsFunc(repo, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-' && r != '_' && r != '.'
+	})
+}
+
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
 // SearchIssuesByTitle implements forge.Client with the issue search API
 // (GET /search/issues), qualified to the repository, to issues (not pull
 // requests), to title text, and to q.State. Each term is a whole word, so
@@ -4013,6 +4036,9 @@ const githubSearchResultCap = 1000
 func (c *LiveClient) SearchIssuesByTitle(ctx context.Context, owner, repo string, q forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
 	if q.MaxResults <= 0 {
 		return nil, fmt.Errorf("search issues: MaxResults must be positive, got %d", q.MaxResults)
+	}
+	if !validSearchOwner(owner) || !validSearchRepo(repo) {
+		return nil, fmt.Errorf("search issues: invalid repository %q", owner+"/"+repo)
 	}
 	parts := []string{"repo:" + owner + "/" + repo, "is:issue", "in:title"}
 	switch q.State {

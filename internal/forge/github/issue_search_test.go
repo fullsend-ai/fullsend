@@ -120,6 +120,26 @@ func TestSearchIssuesByTitle_PaginatesToTotalAndSkipsPullRequests(t *testing.T) 
 	assert.Equal(t, 2, res.Issues[0].Number)
 }
 
+func TestSearchIssuesByTitle_RejectsInvalidRepository(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s", r.URL)
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct{ name, owner, repo string }{
+		{"qualifier in repo", "acme", "widgets -label:bug"},
+		{"qualifier in owner", "acme repo:other/x", "widgets"},
+		{"quote", "acme", `wid"gets`},
+		{"empty owner", "", "widgets"},
+		{"empty repo", "acme", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newTestClient(t, srv).SearchIssuesByTitle(context.Background(), tc.owner, tc.repo, forge.IssueTitleQuery{State: forge.IssueStateAll, MaxResults: 10})
+			require.ErrorContains(t, err, "invalid repository")
+		})
+	}
+}
+
 func TestSearchIssuesByTitle_Incomplete(t *testing.T) {
 	full := func(start int) []map[string]any {
 		items := make([]map[string]any, 100)

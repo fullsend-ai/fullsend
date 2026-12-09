@@ -386,7 +386,9 @@ func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def fo
 
 // ListIssueComments returns all notes on an issue or merge request, sorted
 // ascending. GitLab calls comments "notes". The target type (issue vs MR) is
-// controlled by WithNoteTarget.
+// controlled by WithNoteTarget. It returns an error wrapping
+// forge.ErrPaginationLimit rather than a partial listing when the page cap
+// is reached.
 func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, number int) ([]forge.IssueComment, error) {
 	var result []forge.IssueComment
 
@@ -424,14 +426,14 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 		}
 
 		if len(raw) < 100 {
-			break
+			return result, nil
 		}
 	}
 
-	return result, nil
+	return nil, fmt.Errorf("list issue comments: %w", forge.ErrPaginationLimit)
 }
 
-// CreateIssueComment creates a new note on an issue or merge request.
+// CreateIssueCommentcreates a new note on an issue or merge request.
 func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
 	comment, err := c.createNote(ctx, owner, repo, c.noteTarget, number, body)
 	if err != nil {

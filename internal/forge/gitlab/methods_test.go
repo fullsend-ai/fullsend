@@ -684,6 +684,30 @@ func TestListIssueComments(t *testing.T) {
 	assert.Equal(t, "bob", comments[1].Author)
 }
 
+func TestListIssueComments_PaginationLimit(t *testing.T) {
+	client, mux := setupTest(t)
+	pages := 0
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/3/notes", func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		notes := make([]map[string]any, 100)
+		for i := range notes {
+			notes[i] = map[string]any{
+				"id":         pages*100 + i,
+				"body":       "note",
+				"created_at": "2024-01-01T00:00:00Z",
+				"author":     map[string]string{"username": "alice"},
+			}
+		}
+		writeJSON(t, w, http.StatusOK, notes)
+	})
+
+	comments, err := client.ListIssueComments(context.Background(), "myorg", "myrepo", 3)
+	require.ErrorIs(t, err, forge.ErrPaginationLimit)
+	assert.Nil(t, comments)
+	assert.Equal(t, 100, pages)
+}
+
 func TestCreateIssueComment(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()
