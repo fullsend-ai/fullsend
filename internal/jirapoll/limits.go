@@ -14,6 +14,9 @@ import (
 const (
 	// maxRecordsPerIssue is GitHub's 256-job matrix limit less a small
 	// margin. It applies on both targets, so that there is one rule.
+	// config.MaxJiraPollMaxDispatchesPerCycle, the largest per-cycle limit
+	// a config may set, is the same number for the same reason;
+	// TestRecordLimitsAgree keeps the two equal.
 	maxRecordsPerIssue = 250
 	// maxMatrixOutputBytes is three quarters of GitHub's 1 MB limit on a
 	// job's outputs, measured as matrixOutputSize measures it. It applies on
@@ -53,12 +56,18 @@ func recordOutputSize(record DispatchRecord) int {
 // matrixOutputSize returns the size GitHub counts for the poll job's matrix
 // output when it holds records.
 func matrixOutputSize(records []DispatchRecord) int {
-	size := matrixEnvelopeSize
-	for i, record := range records {
-		if i > 0 {
+	return addedOutputSize(matrixEnvelopeSize, 0, records)
+}
+
+// addedOutputSize returns the size of a matrix output that measures size and
+// holds held records, after records are added to it.
+func addedOutputSize(size, held int, records []DispatchRecord) int {
+	for _, record := range records {
+		if held > 0 {
 			size += 2 // the comma between two records
 		}
 		size += recordOutputSize(record)
+		held++
 	}
 	return size
 }

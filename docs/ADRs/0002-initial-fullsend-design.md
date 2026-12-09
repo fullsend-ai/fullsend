@@ -70,6 +70,11 @@ Commands should be validated (e.g. authorized commenters, org members only) in i
 
 Repos may extend this set; names below are **semantic**, not prescriptive strings.
 
+> **Note:** The bare label names below are illustrative historical examples.
+> Default-agent-owned labels adopt the `fs:<agent>:<purpose>` naming
+> convention in
+> [ADR 0103](0103-default-agent-label-naming-convention.md).
+
 | Label | Meaning |
 |-------|---------|
 | `duplicate` | **Triage**: same work is already tracked elsewhere; this issue should be **closed** and discussion continues on the canonical issue. A **new** triage run **removes** this label first (see **When a triage run starts**), so **`/triage`** or a fresh run after edits can **re-open** the question from scratch |
