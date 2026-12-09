@@ -15,7 +15,7 @@ import (
 // naming its arguments (run's copy is guarded by
 // TestRunAgent_LockReplayCacheMissAdviceNamesHarness, lock's by the lock
 // advice family): lint builds agentOpts.LockUpdateCommand with
-// lockUpdateHint(agentName, fullsendDir, harnessPath, forgePlatform, true)
+// lockUpdateHint(agentName, fullsendDir, "", true)
 // at lint.go, so its harness-failure advice names the full command. A
 // stale fullsendDir or a swapped value in lint's wiring would ship
 // silently everywhere else and fail here.
@@ -28,9 +28,8 @@ import (
 // --fullsend-dir '<dir>'` exactly as the shared hint builds it.
 func TestLintCommand_OfflineMissAdviceNamesHarness(t *testing.T) {
 	// detectForgePlatform falls back to CI env vars; clear them so the
-	// forge-less fixture child really composes without a platform (and so
-	// lockForgeArg adds no --forge), even when the tests themselves run
-	// in CI.
+	// forge-less fixture child really composes without a platform, even
+	// when the tests themselves run in CI.
 	t.Setenv("GITHUB_ACTIONS", "")
 	t.Setenv("GITLAB_CI", "")
 	stubLintGitHubToken(t, "test-token")
