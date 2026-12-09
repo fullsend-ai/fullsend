@@ -161,10 +161,26 @@ several times slower than the VM size suggests.
 `create-openshift-vm.sh` therefore always sets CPU requests and limits on the
 VM, from `VM_CPU_CORES` (default 4), `VM_CPU_REQUEST` (default: half of `VM_CPU_CORES`, rounded up) and
 `VM_CPU_LIMIT` (default: `VM_CPU_CORES`). It refuses a limit below the vCPU
-count. Guest memory comes from `VM_MEMORY_GIB` (default 14). On one busy
-runner hub, guests used 1.1–4.2 GiB, with the rest going to page cache, so
-about 8 GiB is likely enough. A lower value frees requests for CPU or more
-VMs. A soft topology spread (`ScheduleAnyway`) prefers placing runner VMs on
+count.
+
+Guest memory comes from `VM_MEMORY_GIB` (default 14). 14 GiB is the tested
+size. Do not lower it much: going below about 12 GiB risks swapping or OOM
+kills during agent runs. A point-in-time snapshot on the hub showed guests
+using only 1.1–4.2 GiB, but that understates the peak:
+
+- Each OpenShell sandbox runs with a hard 4 GiB memory cap
+  (`memory.max=4294967296`).
+- The runner job container peaks around 2 GiB.
+- The OS, Podman and the gateway need about 1 GiB.
+- Extracting the 2.3 GB sandbox image needs page cache.
+
+Several VMs used zram swap even at 14 GiB.
+
+KubeVirt also adds overhead above the VM's memory limit on the `virt-launcher`
+pod (a 15Gi VM limit became about 15.3 GiB). On a namespace whose LimitRange
+caps pods at 16Gi, a `VM_MEMORY_GIB` of 15 or more is rejected.
+
+A soft topology spread (`ScheduleAnyway`) prefers placing runner VMs on
 different nodes. It still schedules them when there are fewer nodes than VMs.
 
 Check what a running VM's pod actually got:
