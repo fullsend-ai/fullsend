@@ -355,8 +355,16 @@ const (
 var privateKeyPartsRe = regexp.MustCompile(`(` + pemBeginMarker + `)([\s\S]*?)(` + pemEndMarker + `)`)
 
 // minKeyBodyLine is the shortest body line maskSurvivingKeyBodies masks on its
-// own; a shorter line is too likely to occur in unrelated text.
-const minKeyBodyLine = 8
+// own; a shorter line is too likely to occur in unrelated text. Only lines of
+// base64 or hex characters are masked line by line, so JSON or other
+// structure around them is never replaced, and at most maxKeyBodyLines lines
+// per block, which is more than a real key body has.
+const (
+	minKeyBodyLine  = 8
+	maxKeyBodyLines = 256
+)
+
+var keyBodyLineRe = regexp.MustCompile(`\A[A-Za-z0-9+/=]+\z`)
 
 // maskSurvivingKeyBodies masks the body of any block in blocks (matches of
 // privateKeyPartsRe on the text before the value patterns ran) that is still
@@ -395,11 +403,18 @@ func maskSurvivingKeyBodies(text string, blocks [][]string) string {
 			text = b.String()
 			continue
 		}
+		var pairs []string
 		for _, line := range strings.Split(body, "\n") {
 			line = strings.TrimSpace(line)
-			if len(line) >= minKeyBodyLine && strings.Contains(text, line) {
-				text = strings.ReplaceAll(text, line, masked)
+			if len(line) >= minKeyBodyLine && keyBodyLineRe.MatchString(line) {
+				pairs = append(pairs, line, masked)
 			}
+			if len(pairs) >= 2*maxKeyBodyLines {
+				break
+			}
+		}
+		if len(pairs) > 0 {
+			text = strings.NewReplacer(pairs...).Replace(text)
 		}
 	}
 	return text

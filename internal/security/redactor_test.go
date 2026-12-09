@@ -226,4 +226,13 @@ func TestSecretRedactor_KeyBodySurvivesBrokenMarker(t *testing.T) {
 		assert.NotContains(t, out, line3)
 		assert.NotContains(t, out, "abcdefghijklmnop")
 	})
+
+	t.Run("a line carrying structure is left to the other patterns", func(t *testing.T) {
+		line1 := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+		structural := `notes","keep":"value-one`
+		in := "PRIVATE_KEY=" + begin + "\n" + line1 + "\nTOKEN=abcdefghijklmnop\n" + structural + "\n" + end
+		out := NewSecretRedactor().Scan(in).Sanitized
+		assert.NotContains(t, out, line1)
+		assert.Contains(t, out, structural)
+	})
 }
