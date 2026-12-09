@@ -261,6 +261,11 @@ func parseFeature(fsys fs.FS, dir, file string, platforms []behaviourtest.Platfo
 				return nil, err
 			}
 		case child.Rule != nil:
+			for _, tag := range tagNames(child.Rule.Tags) {
+				if strings.HasPrefix(tag, layerTagPrefix) {
+					return nil, fmt.Errorf("%s:%d: @%s must be a feature-level tag", file, child.Rule.Location.Line, tag)
+				}
+			}
 			ruleTags := append(append([]string{}, featureTags...), tagNames(child.Rule.Tags)...)
 			for _, rc := range child.Rule.Children {
 				if rc.Scenario == nil {

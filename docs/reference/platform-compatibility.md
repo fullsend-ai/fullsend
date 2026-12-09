@@ -194,7 +194,7 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 
 ## How this page is built
 
-`make generate-compat-matrix` reads every `.feature` file under [`e2e/behaviour/features`](https://github.com/fullsend-ai/fullsend/tree/main/e2e/behaviour/features) and the driver table in [`pkg/behaviourtest/platforms.go`](https://github.com/fullsend-ai/fullsend/blob/main/pkg/behaviourtest/platforms.go). It also reads the runner capabilities CI turns on, from the `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in `.github/workflows`. Today they are: `applier-branch-namespace`, `fetch-allowlist-gate`, `inference-gateway`, `inference-gateway-api-key`, `runner-secret-overlay-guard`, `runtime-pi`.
+`make generate-compat-matrix` reads every `.feature` file under [`e2e/behaviour/features`](https://github.com/fullsend-ai/fullsend/tree/main/e2e/behaviour/features) and the driver table in [`pkg/behaviourtest/platforms.go`](https://github.com/fullsend-ai/fullsend/blob/main/pkg/behaviourtest/platforms.go). It also reads the runner capabilities that any CI job turns on, from the `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in `.github/workflows`. Today they are: `applier-branch-namespace`, `fetch-allowlist-gate`, `inference-gateway`, `inference-gateway-api-key`, `runner-secret-overlay-guard`, `runtime-pi`.
 
 The statuses come from static analysis of tags, drivers and CI settings, not from live pass or fail results. Two limits follow:
 

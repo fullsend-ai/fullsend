@@ -167,7 +167,7 @@ func Render(m *Matrix) []byte {
 
 	w("## How this page is built\n\n")
 	w("`make generate-compat-matrix` reads every `.feature` file under [`e2e/behaviour/features`](%s/tree/main/e2e/behaviour/features) and the driver table in [`pkg/behaviourtest/platforms.go`](%s/blob/main/pkg/behaviourtest/platforms.go). ", repoURL, repoURL)
-	w("It also reads the runner capabilities CI turns on, from the `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in `.github/workflows`. Today they are: %s.\n\n", capabilityList(m.CICapabilities))
+	w("It also reads the runner capabilities that any CI job turns on, from the `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in `.github/workflows`. Today they are: %s.\n\n", capabilityList(m.CICapabilities))
 	w("The statuses come from static analysis of tags, drivers and CI settings, not from live pass or fail results. Two limits follow:\n\n")
 	w("- Some GitHub scenarios run only in the live GitHub job (merge queue, main and on request), not on every pull request.\n")
 	w("- Some scenarios skip themselves at run time when a service they need, such as OpenBao, is not available.\n\n")

@@ -207,6 +207,11 @@ func TestBuild_FailsClosed(t *testing.T) {
 			wantErr: "f/code/a.feature:3: @only:jira names no platform of this scenario's layer",
 		},
 		{
+			name:    "rule-level layer",
+			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @layer:tracker\n  Rule: r\n    Scenario: s\n      Given x\n")},
+			wantErr: "f/code/a.feature:3: @layer:tracker must be a feature-level tag",
+		},
+		{
 			name:    "skip names no platform",
 			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @skip:gitab\n  Scenario: s\n    Given x\n")},
 			wantErr: "f/code/a.feature:3: @skip:gitab names no platform and no install mode",

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -27,6 +28,9 @@ func run(args []string, stdout io.Writer) error {
 	root := fsFlags.String("root", ".", "repository root")
 	out := fsFlags.String("out", "", "output file (default <root>/"+compatmatrix.DocPath+")")
 	if err := fsFlags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if fsFlags.NArg() > 0 {

@@ -52,6 +52,7 @@ func TestRun_Errors(t *testing.T) {
 
 	var stdout bytes.Buffer
 	require.Error(t, run([]string{"-bogus"}, &stdout))
+	require.NoError(t, run([]string{"-h"}, &stdout))
 	require.ErrorContains(t, run([]string{"extra"}, &stdout), "unexpected arguments")
 	require.ErrorContains(t, run([]string{"-root", t.TempDir()}, &stdout), "reading Makefile")
 
