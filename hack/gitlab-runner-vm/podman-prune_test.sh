@@ -81,6 +81,9 @@ case "$cmd" in
     if [ -n "${DF_FREED_KIB:-}" ]; then
       echo "${DF_FREED_KIB}" > "${DF_FREE_FILE}"
     fi
+    # A removed ref no longer maps to an image ID (`image exists` then fails).
+    awk -v r="$last" '$1 != r' "${IMAGE_IDS_FILE}" > "${IMAGE_IDS_FILE}.new" 2>/dev/null \
+      && mv "${IMAGE_IDS_FILE}.new" "${IMAGE_IDS_FILE}"
     exit 0
     ;;
   image)
@@ -782,6 +785,10 @@ elif [ "${order}" != "0.56.1 0.57.1 0.58.0 " ]; then
 elif logged 'rmi -f' || logged 'rmi -- ghcr.io/fullsend-ai/fullsend-runner:v1' \
   || logged 'rmi -- ghcr.io/nvidia/openshell/supervisor:0.1.1'; then
   fail "low-disk eviction forced removal or touched a keep-file image: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif [ ! -e "${LAST_USED_DIR}/${ID_MID}" ]; then
+  fail "an image that survived rmi (in use) lost its last-use marker"
+elif [ -e "${LAST_USED_DIR}/${ID_OLD}" ] || [ -e "${LAST_USED_DIR}/${ID_NEW}" ]; then
+  fail "the marker of an evicted image was not dropped"
 else
   pass "persistent low disk evicts retained images oldest first, never keep-file images, never with -f"
 fi

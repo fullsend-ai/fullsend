@@ -275,7 +275,7 @@ prune_unused_digest_only_images() {
 # While free space on / is still low after the other passes, remove retained
 # images least recently used first, re-checking after each, so retention
 # never holds disk space the runner needs (#7663). Without -f, an image in
-# use stays. An evicted image's marker is dropped.
+# use stays. The marker of an image that is gone is dropped.
 evict_retained_images_if_low_disk() {
   local i id entry evicted
   [ "${#RETAINED_REFS[@]}" -gt 0 ] || return 0
@@ -289,7 +289,9 @@ evict_retained_images_if_low_disk() {
       podman rmi -- "${entry#*|}" 2>/dev/null || true
       evicted=1
     done
-    if [ "${evicted}" -eq 1 ]; then
+    # Drop the marker only once the image is really gone: an image pinned by
+    # a container survives rmi (no -f) and keeps its retention eligibility.
+    if [ "${evicted}" -eq 1 ] && ! podman image exists -- "${id}" >/dev/null 2>&1; then
       rm -f -- "${LAST_USED_DIR:?}/${id}"
     fi
   done
