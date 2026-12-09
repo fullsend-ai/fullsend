@@ -360,8 +360,9 @@ const minKeyBodyLine = 8
 
 // maskSurvivingKeyBodies masks the body of any block in blocks (matches of
 // privateKeyPartsRe on the text before the value patterns ran) that is still
-// in text. A body that survives whole is masked with the markers beside it;
-// otherwise each surviving body line of minKeyBodyLine or more bytes is.
+// in text. Every copy of a body that survives whole is masked, with the
+// markers beside it; otherwise each surviving body line of minKeyBodyLine or
+// more bytes is.
 // It only adds masks, so the result never shows more than text.
 func maskSurvivingKeyBodies(text string, blocks [][]string) string {
 	const masked = "[REDACTED PRIVATE KEY]"
@@ -370,15 +371,28 @@ func maskSurvivingKeyBodies(text string, blocks [][]string) string {
 		if strings.TrimSpace(body) == "" {
 			continue
 		}
-		if i := strings.Index(text, body); i >= 0 {
-			start, stop := i, i+len(body)
-			if strings.HasSuffix(text[:start], begin) {
-				start -= len(begin)
+		if strings.Contains(text, body) {
+			// Mask every copy: the first may be a bare dump, not the block.
+			var b strings.Builder
+			rest := text
+			for {
+				i := strings.Index(rest, body)
+				if i < 0 {
+					b.WriteString(rest)
+					break
+				}
+				start, stop := i, i+len(body)
+				if strings.HasSuffix(rest[:start], begin) {
+					start -= len(begin)
+				}
+				if strings.HasPrefix(rest[stop:], end) {
+					stop += len(end)
+				}
+				b.WriteString(rest[:start])
+				b.WriteString(masked)
+				rest = rest[stop:]
 			}
-			if strings.HasPrefix(text[stop:], end) {
-				stop += len(end)
-			}
-			text = text[:start] + masked + text[stop:]
+			text = b.String()
 			continue
 		}
 		for _, line := range strings.Split(body, "\n") {

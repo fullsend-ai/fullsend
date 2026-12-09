@@ -202,3 +202,28 @@ func TestSecretRedactor_JSONFieldCRLFAndKeywordValues(t *testing.T) {
 		})
 	}
 }
+
+// TestSecretRedactor_KeyBodySurvivesBrokenMarker checks the key body is masked
+// when a value mask eats a marker before the private_key pattern runs.
+func TestSecretRedactor_KeyBodySurvivesBrokenMarker(t *testing.T) {
+	begin := "-----BEGIN" + " PRIVATE KEY-----"
+	end := "-----END" + " PRIVATE KEY-----"
+	body := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+
+	t.Run("every copy of a whole body", func(t *testing.T) {
+		in := "dump:\n" + body + "\nPRIVATE_KEY=" + begin + "\n" + body + "\n" + end
+		out := NewSecretRedactor().Scan(in).Sanitized
+		assert.NotContains(t, out, body[:16])
+		assert.NotContains(t, out, end, "the END marker beside the body is masked with it")
+	})
+
+	t.Run("each body line once a value mask changed the body", func(t *testing.T) {
+		line1 := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+		line3 := "BKcwggSjAgEAAoIBAQC7x9QkLmT8vRw2"
+		in := "PRIVATE_KEY=" + begin + "\n" + line1 + "\nTOKEN=abcdefghijklmnop\n" + line3 + "\n" + end
+		out := NewSecretRedactor().Scan(in).Sanitized
+		assert.NotContains(t, out, line1)
+		assert.NotContains(t, out, line3)
+		assert.NotContains(t, out, "abcdefghijklmnop")
+	})
+}
