@@ -556,14 +556,17 @@ reap_openshell_sandboxes() {
   return "${rc}"
 }
 
-# Stop the gateway, reap its sandboxes and wipe its store. Returns non-zero
-# when any of that may not have happened (a sandbox listing or removal
+# Reap its sandboxes, stop the gateway, reap again and wipe its store. The
+# first reap clears sandboxes before the stop; the running gateway can create
+# another after that listing, so the final reap runs only once the unit is
+# stopped and its status alone decides the result. Returns non-zero when any
+# of that may not have happened (the post-stop sandbox listing or removal
 # failed, the unit is not confirmed inactive, or the wipe failed), so only a
 # complete teardown is recorded as a clean state. Callers that must always
 # succeed ignore the status.
 teardown_openshell_gateway() {
   local rc=0 state
-  reap_openshell_sandboxes || rc=1
+  reap_openshell_sandboxes || true
   stop_openshell_gateway
   state="$(openshell_gateway_state)"
   case "${state}" in
@@ -573,6 +576,7 @@ teardown_openshell_gateway() {
       rc=1
       ;;
   esac
+  reap_openshell_sandboxes || rc=1
   wipe_openshell_gateway_store || rc=1
   openshell gateway remove openshell >/dev/null 2>&1 || true
   return "${rc}"
@@ -585,26 +589,26 @@ teardown_openshell_gateway() {
 # start), so it is only present while no gateway, sandbox or store exists. A
 # job that crashed or was killed before cleanup leaves it missing, and the
 # next prepare.sh does the full reap.
-openshell_clean_marker() {
+openshell_gateway_clean_marker() {
   printf '%s' "${HOME}/.local/state/fullsend-gitlab-runner/openshell-gateway-clean"
 }
 
-mark_openshell_gateway_clean() {
+mark_openshell_gateway_clean_marker() {
   local marker
-  marker="$(openshell_clean_marker)"
+  marker="$(openshell_gateway_clean_marker)"
   mkdir -p "$(dirname "${marker}")" && : > "${marker}"
 }
 
-clear_openshell_clean_marker() {
-  rm -f -- "$(openshell_clean_marker)"
+clear_openshell_gateway_clean_marker() {
+  rm -f -- "$(openshell_gateway_clean_marker)"
 }
 
 # Succeed (and remove the marker) only when the marker was present and could
 # be removed: a marker that cannot be removed would outlive the gateway this
 # job is about to start.
-consume_openshell_clean_marker() {
+consume_openshell_gateway_clean_marker() {
   local marker
-  marker="$(openshell_clean_marker)"
+  marker="$(openshell_gateway_clean_marker)"
   [ -f "${marker}" ] || return 1
   rm -f -- "${marker}"
 }
@@ -620,13 +624,13 @@ OPENSHELL_GATEWAY_KNOWN_CLEAN=0
 # skipped. The marker is removed either way, before any gateway can start.
 reap_orphaned_openshell() {
   OPENSHELL_GATEWAY_KNOWN_CLEAN=0
-  if consume_openshell_clean_marker; then
+  if consume_openshell_gateway_clean_marker; then
     echo "Previous job's cleanup tore the OpenShell gateway down; skipping the leftover reap"
     OPENSHELL_GATEWAY_KNOWN_CLEAN=1
     return 0
   fi
-  if ! clear_openshell_clean_marker; then
-    echo "WARN: could not remove $(openshell_clean_marker)" >&2
+  if ! clear_openshell_gateway_clean_marker; then
+    echo "WARN: could not remove $(openshell_gateway_clean_marker)" >&2
   fi
   echo "Reaping leftover OpenShell gateway/sandboxes from a previous job"
   if teardown_openshell_gateway; then
@@ -699,8 +703,8 @@ register_openshell_gateway() {
 # process that the host is clean and nothing has started a gateway since.
 start_fresh_openshell_gateway() {
   # A gateway is about to run, so the clean marker must not outlive it.
-  if ! clear_openshell_clean_marker; then
-    echo "ERROR: could not remove $(openshell_clean_marker) before starting the gateway" >&2
+  if ! clear_openshell_gateway_clean_marker; then
+    echo "ERROR: could not remove $(openshell_gateway_clean_marker) before starting the gateway" >&2
     return 1
   fi
   if [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN:-0}" = 1 ]; then
@@ -776,7 +780,7 @@ pin_supervisor_image() {
 # start_fresh_openshell_gateway does its full stop/reap/wipe.
 prepare_openshell_upgrade() {
   OPENSHELL_GATEWAY_KNOWN_CLEAN=0
-  clear_openshell_clean_marker || true
+  clear_openshell_gateway_clean_marker || true
   teardown_openshell_gateway || true
   pin_supervisor_image "$1"
 }
