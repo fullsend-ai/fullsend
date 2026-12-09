@@ -694,16 +694,62 @@ type Issue struct {
 	Body   string
 	URL    string
 	Labels []string
-	// State is "open" or "closed". It is only populated by GetIssue;
-	// other issue reads leave it empty.
+	// State is "open" or "closed". It is only populated by GetIssue and
+	// SearchIssuesByTitle; other issue reads leave it empty.
 	State string
 	// StateReason is GitHub's state_reason: "completed", "not_planned"
 	// or "duplicate" for a closed issue, "reopened" or empty otherwise.
 	// GitLab does not report one. Only populated by GetIssue.
 	StateReason string
 	// CreatedAt is the issue's creation time as the forge reports it
-	// (RFC 3339). Only populated by GitHub's GetIssue.
+	// (RFC 3339). Only populated by GetIssue.
 	CreatedAt string
+	// UpdatedAt is the issue's last update time as the forge reports it
+	// (RFC 3339). Only populated by GetIssue.
+	UpdatedAt string
+	// Author is the login (GitHub) or username (GitLab) of the account
+	// that opened the issue; empty when the forge did not report one.
+	// Only populated by GetIssue.
+	Author string
+	// Assignees are the logins (GitHub) or usernames (GitLab) of the
+	// issue's assignees. Only populated by GetIssue.
+	Assignees []string
+}
+
+// Issue states accepted by IssueTitleQuery.State.
+const (
+	IssueStateOpen   = "open"
+	IssueStateClosed = "closed"
+	IssueStateAll    = "all"
+)
+
+// IssueTitleQuery describes a bounded issue search by title words (see
+// Client.SearchIssuesByTitle). It carries plain words, never provider
+// query syntax: implementations build, quote, and escape the provider
+// query themselves.
+type IssueTitleQuery struct {
+	// Terms are words every candidate's title must contain. Callers pass
+	// lowercase words made only of letters and digits, so no provider
+	// tokenizes them differently from the title it indexed. An empty
+	// Terms lists every issue in State.
+	Terms []string
+	// State is IssueStateOpen, IssueStateClosed, or IssueStateAll.
+	State string
+	// MaxResults bounds the candidates read. It must be positive.
+	MaxResults int
+}
+
+// IssueSearchResult is the outcome of Client.SearchIssuesByTitle.
+type IssueSearchResult struct {
+	// Issues are the candidates read, excluding pull and merge requests,
+	// with Number, ID, Title, URL, and State populated. They are
+	// candidates, not matches: callers compare titles themselves.
+	Issues []Issue
+	// Complete is true only when the forge reported that no candidate
+	// exists beyond Issues. A search stopped by MaxResults, by a
+	// provider result cap, or reported incomplete by the provider is not
+	// complete, and its Issues cannot prove that a title is absent.
+	Complete bool
 }
 
 // LabelDefinition describes a repository (GitHub) or project (GitLab) label
@@ -1427,6 +1473,13 @@ type Client interface {
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)
+	// SearchIssuesByTitle returns the issues (never pull or merge
+	// requests) in owner/repo whose titles contain every word in q.Terms
+	// and whose state matches q.State, reading at most q.MaxResults
+	// candidates. The forge's search index can lag recent writes, so a
+	// just-created issue may be missing. Returns an error wrapping
+	// ErrNotSupported when the forge has no issue search.
+	SearchIssuesByTitle(ctx context.Context, owner, repo string, q IssueTitleQuery) (*IssueSearchResult, error)
 	// ListIssueComments returns all comments, or an error wrapping
 	// ErrPaginationLimit if the implementation reaches its pagination safety
 	// cap before the listing is complete. Callers that require a complete

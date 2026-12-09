@@ -67,6 +67,8 @@ type jiraClient interface {
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
+	ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.Comment, bool, error)
+	SearchIssuesBounded(ctx context.Context, jql string, fields []string, maxResults int) ([]jira.Issue, bool, error)
 	CreateComment(ctx context.Context, issueIDOrKey, body string) (*jira.Comment, error)
 	CreateCommentWithProperties(ctx context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error)
 	UpdateComment(ctx context.Context, issueIDOrKey, commentID, body string) error
@@ -141,6 +143,30 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 	if canonicalKey == "" {
 		canonicalKey = key
 	}
+	assignees := []Person{}
+	if a := jiraPerson(issue.Fields.Assignee); a != nil {
+		assignees = append(assignees, *a)
+	}
+	var parent *IssueRef
+	if p := issue.Fields.Parent; p != nil && p.Key != "" {
+		parent = &IssueRef{Key: p.Key, Title: p.Fields.Summary, URL: c.baseURL + "/browse/" + p.Key}
+	}
+	links := []IssueLink{}
+	for _, l := range issue.Fields.IssueLinks {
+		link := IssueLink{Type: l.Type.Name}
+		other := l.OutwardIssue
+		if other != nil {
+			link.Direction, link.Relation = "outward", l.Type.Outward
+		} else {
+			other = l.InwardIssue
+			link.Direction, link.Relation = "inward", l.Type.Inward
+		}
+		if other == nil || other.Key == "" {
+			continue
+		}
+		link.Issue = IssueRef{Key: other.Key, Title: other.Fields.Summary, URL: c.baseURL + "/browse/" + other.Key}
+		links = append(links, link)
+	}
 	return &Issue{
 		ID:           parseJiraID(issue.ID),
 		ContainerID:  containerID,
@@ -154,7 +180,91 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 		IssueType:    issueType,
 		CustomFields: issue.Fields.CustomFields,
 		Key:          canonicalKey,
+		State:        jiraIssueState(issue.Fields.Status),
+		Status:       issue.Fields.Status.Name,
+		CreatedAt:    issue.Fields.Created,
+		UpdatedAt:    issue.Fields.Updated,
+		Reporter:     jiraPerson(issue.Fields.Reporter),
+		Assignees:    assignees,
+		Parent:       parent,
+		Links:        links,
 	}, nil
+}
+
+// jiraPerson converts a Jira user to a Person, or nil when Jira reported
+// none (an unassigned issue's null assignee decodes to the zero User).
+func jiraPerson(u jira.User) *Person {
+	if u.AccountID == "" && u.DisplayName == "" {
+		return nil
+	}
+	return &Person{Name: u.DisplayName, AccountID: u.AccountID}
+}
+
+// jiraIssueState derives Issue.State from a Jira status: closed when its
+// category is "done", open for any other category, and empty when Jira
+// reported no category.
+func jiraIssueState(status jira.Status) string {
+	switch status.StatusCategory.Key {
+	case "":
+		return ""
+	case "done":
+		return IssueStateClosed
+	default:
+		return IssueStateOpen
+	}
+}
+
+// titleSearchFields are the issue fields SearchIssuesByTitle requests.
+var titleSearchFields = []string{"summary", "status"}
+
+// jqlString quotes s as a JQL string literal, escaping backslashes and
+// double quotes.
+func jqlString(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// SearchIssuesByTitle implements TitleSearcher with a JQL search of
+// project: one "summary ~" text clause per term, so Jira's text search
+// requires every term, and a status category clause for an open (not
+// Done) or closed (Done) state. The JQL is built here from plain words;
+// callers never supply it. Results are ordered by creation so the cursor
+// does not shift as issues are updated. The search index lags writes.
+func (c *JiraClient) SearchIssuesByTitle(ctx context.Context, project string, q TitleQuery) (*TitleSearchResult, error) {
+	clauses := []string{"project = " + jqlString(project)}
+	for _, term := range q.Terms {
+		clauses = append(clauses, "summary ~ "+jqlString(term))
+	}
+	switch q.State {
+	case IssueStateOpen:
+		clauses = append(clauses, "statusCategory != Done")
+	case IssueStateClosed:
+		clauses = append(clauses, "statusCategory = Done")
+	case IssueStateAll:
+	default:
+		return nil, fmt.Errorf("tracker: unsupported issue state %q", q.State)
+	}
+	jql := strings.Join(clauses, " AND ") + " ORDER BY created ASC"
+	issues, complete, err := c.jira.SearchIssuesBounded(ctx, jql, titleSearchFields, q.MaxResults)
+	if err != nil {
+		return nil, wrapNotFound(err)
+	}
+	out := &TitleSearchResult{Issues: make([]Issue, len(issues)), Complete: complete}
+	for i, issue := range issues {
+		number, err := issueNumberFromKey(issue.Key)
+		if err != nil {
+			return nil, err
+		}
+		out.Issues[i] = Issue{
+			ID:     parseJiraID(issue.ID),
+			Number: number,
+			Key:    issue.Key,
+			Title:  issue.Fields.Summary,
+			URL:    c.baseURL + "/browse/" + issue.Key,
+			State:  jiraIssueState(issue.Fields.Status),
+			Status: issue.Fields.Status.Name,
+		}
+	}
+	return out, nil
 }
 
 // CreateIssue implements Client. opts.IssueType is required (Jira rejects
@@ -231,6 +341,22 @@ func (c *JiraClient) ListComments(ctx context.Context, project string, number in
 		result[i] = fromJiraComment(comment)
 	}
 	return result, nil
+}
+
+// ListCommentsWithCompleteness implements CompletenessCommentLister:
+// complete is false when the Jira client's pagination cap stopped the
+// listing with comments remaining.
+func (c *JiraClient) ListCommentsWithCompleteness(ctx context.Context, project string, number int) ([]Comment, bool, error) {
+	key := issueKey(project, number)
+	comments, complete, err := c.jira.ListCommentsWithCompleteness(ctx, key)
+	if err != nil {
+		return nil, false, wrapNotFound(err)
+	}
+	result := make([]Comment, len(comments))
+	for i, comment := range comments {
+		result[i] = fromJiraComment(comment)
+	}
+	return result, complete, nil
 }
 
 // ListJiraComments returns the raw jira.Comment objects (including

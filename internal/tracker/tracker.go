@@ -100,10 +100,77 @@ type Issue struct {
 	ProjectKey string
 
 	// Key is the tracker-assigned issue key (e.g. "PROJ-43"). It is
-	// populated by JiraClient.GetIssue and JiraClient.CreateIssue (the
-	// latter carries the key exactly as Jira returned it); it is empty
-	// for other trackers.
+	// populated by JiraClient.GetIssue, JiraClient.CreateIssue (the
+	// latter carries the key exactly as Jira returned it), and
+	// JiraClient.SearchIssuesByTitle; it is empty for other trackers.
 	Key string
+
+	// State is IssueStateOpen or IssueStateClosed: GitHub and GitLab
+	// report it directly, Jira derives it from the status category
+	// (closed for "done"). Empty when the tracker did not report it. Set
+	// by GetIssue and SearchIssuesByTitle.
+	State string
+	// Status is the tracker's workflow status name (e.g. "In Review").
+	// Set by the Jira client; empty for GitHub and GitLab, which have no
+	// workflow statuses.
+	Status string
+	// CreatedAt and UpdatedAt are the issue's creation and last update
+	// times exactly as the tracker reports them (RFC 3339 for GitHub and
+	// GitLab, Jira's own timestamp layout for Jira). Set by GetIssue.
+	CreatedAt string
+	UpdatedAt string
+	// Reporter is the account that opened the issue; nil when the
+	// tracker did not report one. Set by GetIssue.
+	Reporter *Person
+	// Assignees are the issue's assignees (at most one on Jira). Set by
+	// GetIssue.
+	Assignees []Person
+	// Parent is the issue's parent (a Jira epic or sub-task parent); nil
+	// when it has none. Only the Jira client reports parents.
+	Parent *IssueRef
+	// Links are the issue's typed links to other issues. Only the Jira
+	// client reports links.
+	Links []IssueLink
+}
+
+// Issue states reported in Issue.State and accepted by TitleQuery.State.
+const (
+	IssueStateOpen   = "open"
+	IssueStateClosed = "closed"
+	// IssueStateAll selects issues in any state (TitleQuery only).
+	IssueStateAll = "all"
+)
+
+// Person identifies an account as the tracker reports it.
+type Person struct {
+	// Name is the login (GitHub), username (GitLab), or display name
+	// (Jira). A Jira display name is not an identity.
+	Name string
+	// AccountID is the stable Jira account ID; empty for GitHub and
+	// GitLab, whose login is already stable.
+	AccountID string
+}
+
+// IssueRef identifies another issue, such as a parent or link target.
+type IssueRef struct {
+	Key   string
+	Title string
+	URL   string
+}
+
+// IssueLink is a typed link from the issue to another issue.
+type IssueLink struct {
+	// Type is the link type name (e.g. "Blocks").
+	Type string
+	// Direction is "outward" when the issue relates to Issue with the
+	// type's outward description (it "blocks" Issue), or "inward" when
+	// Issue relates to it that way (it "is blocked by" Issue).
+	Direction string
+	// Relation is the description of the link from this issue's side
+	// (e.g. "blocks" or "is blocked by").
+	Relation string
+	// Issue is the other end of the link.
+	Issue IssueRef
 }
 
 // Comment represents a comment on an issue.
@@ -157,6 +224,50 @@ type Client interface {
 	// DeleteComment removes the comment identified by commentID from the issue.
 	// number is included because Jira requires the issue key to delete a comment.
 	DeleteComment(ctx context.Context, project string, number int, commentID string) error
+}
+
+// CompletenessCommentLister is an optional capability for trackers whose
+// comment listing can stop at a pagination cap without failing. JiraClient
+// implements it. Trackers without it either list every comment or return
+// an error, so a successful ListComments from them is complete.
+type CompletenessCommentLister interface {
+	// ListCommentsWithCompleteness returns the issue's comments, oldest
+	// first, and whether the listing is complete. An incomplete listing
+	// still returns the comments it read.
+	ListCommentsWithCompleteness(ctx context.Context, project string, number int) (comments []Comment, complete bool, err error)
+}
+
+// TitleQuery describes a bounded candidate search by title words. It
+// carries plain words, never provider query syntax: implementations
+// build, quote, and escape the provider query. Use FindIssuesByTitle
+// rather than calling TitleSearcher directly; it chooses the terms and
+// compares titles exactly.
+type TitleQuery struct {
+	// Terms are lowercase words of letters and digits that every
+	// candidate's title must contain. Empty lists every issue in State.
+	Terms []string
+	// State is IssueStateOpen, IssueStateClosed, or IssueStateAll.
+	State string
+	// MaxResults bounds the candidates read. It must be positive.
+	MaxResults int
+}
+
+// TitleSearchResult holds the candidates a TitleSearcher read.
+type TitleSearchResult struct {
+	// Issues are the candidates, with Number, Title, URL, State, and (on
+	// Jira) Key populated. They are not yet compared with the title.
+	Issues []Issue
+	// Complete is true only when the tracker reported that no candidate
+	// exists beyond Issues.
+	Complete bool
+}
+
+// TitleSearcher is an optional capability for searching a project's
+// issues by title words. ForgeClient (GitHub and GitLab) and JiraClient
+// implement it. Search indexes lag writes, so a just-created issue can be
+// missing from the results.
+type TitleSearcher interface {
+	SearchIssuesByTitle(ctx context.Context, project string, q TitleQuery) (*TitleSearchResult, error)
 }
 
 // StatusCommentClient is an optional capability for trackers that can store
