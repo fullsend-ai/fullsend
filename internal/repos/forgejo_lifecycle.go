@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
@@ -221,6 +222,16 @@ type ForgejoLifecycle struct {
 	DryRun      bool
 	// Bundle overrides the workflow bundle embedded in this build.
 	Bundle *ForgejoBundle
+	// ManifestPath names repos.yaml in the missing-admin advisory.
+	ManifestPath string
+	// Warn receives the missing-admin advisory Install reports before its
+	// first write; nil discards it.
+	Warn func(string)
+	// Confirm asks the operator whether to continue after the advisory. It
+	// is called only for an interactive install that is not a dry run, and
+	// returning false stops the install before any write. nil continues
+	// without asking.
+	Confirm func(question string) (bool, error)
 }
 
 // bundle returns the workflow bundle to publish.
@@ -232,17 +243,101 @@ func (l *ForgejoLifecycle) bundle() (ForgejoBundle, error) {
 }
 
 // desiredForgejoConfig renders the managed .fullsend/config.yaml for a
-// Forgejo repository: the ownership marker and defaults.config.
-func (l *ForgejoLifecycle) desiredForgejoConfig() ([]byte, error) {
+// Forgejo repository: the ownership marker, defaults.config, and the
+// repository entry's own config, which only its instance and path render.
+func (l *ForgejoLifecycle) desiredForgejoConfig(t ForgejoTarget) ([]byte, error) {
+	var entryCfg config.ManagedConfig
+	if e, ok := l.Manifest.forgejoEntry(t); ok {
+		entryCfg = e.Config.managed()
+	}
 	data, _, err := desiredManagedConfig(ResolvedConfig{
 		ConfigManaged:  true,
-		Managed:        l.Manifest.mergeManagedConfig(nil, RepoEntry{}),
+		Managed:        l.Manifest.mergeManagedConfig(nil, RepoEntry{Config: entryCfg}),
 		ManifestSource: l.Manifest.sourceURL,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("rendering managed config: %w", err)
+		return nil, fmt.Errorf("%s: rendering managed config: %w", t.Selector(), err)
 	}
 	return data, nil
+}
+
+// desiredForgejoConfigs renders the managed config of every non-host
+// target, keyed by lowercased selector, before any credential lookup.
+func (l *ForgejoLifecycle) desiredForgejoConfigs(targets []ForgejoTarget) (map[string][]byte, error) {
+	out := make(map[string][]byte, len(targets))
+	for _, t := range targets {
+		if l.Manifest.forgejoRoleOf(t) == forgejoRoleHost {
+			continue
+		}
+		data, err := l.desiredForgejoConfig(t)
+		if err != nil {
+			return nil, err
+		}
+		out[strings.ToLower(t.Selector())] = data
+	}
+	return out, nil
+}
+
+// forgejoMissingAdmins returns the selected consumer and vendored
+// repositories whose entry grants no Fullsend admin. Workflow hosts only
+// publish the bundle and need no grant.
+func (l *ForgejoLifecycle) forgejoMissingAdmins(targets []ForgejoTarget) []ForgejoTarget {
+	var out []ForgejoTarget
+	for _, t := range targets {
+		if l.Manifest.forgejoRoleOf(t) == forgejoRoleHost {
+			continue
+		}
+		e, _ := l.Manifest.forgejoEntry(t)
+		if len(e.Config.adminUsers()) == 0 {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ForgejoAdminAdvisory returns the advisory install reports for Forgejo
+// repositories with no configured Fullsend admin: where to declare one in
+// manifestPath, with an admin.users example.
+func ForgejoAdminAdvisory(manifestPath string, missing []ForgejoTarget) string {
+	if manifestPath == "" {
+		manifestPath = "repos.yaml"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d Forgejo repo(s) have no Fullsend admin configured: %s. ", len(missing), joinSelectors(missing))
+	fmt.Fprintf(&b, "Until one is, no Forgejo user holds the Fullsend admin role there. "+
+		"Add your own Forgejo username or a designated maintainer to admin.users in %s, under each repository's entry in forgejo.instances[].repos, then rerun repos install:\n", manifestPath)
+	name := "owner/repo"
+	if len(missing) > 0 {
+		name = missing[0].Path()
+	}
+	fmt.Fprintf(&b, "      - name: %s\n        config:\n          authorization:\n            - provider: %s\n              admin:\n                users: [<forgejo-username>]\n",
+		name, config.AuthProviderForgejo)
+	b.WriteString("repos install never grants a role to anyone automatically.")
+	return b.String()
+}
+
+// adviseMissingAdmins reports the missing-admin advisory before the first
+// write and, for an interactive install that is not a dry run, asks
+// whether to continue. It never changes the manifest or grants a role.
+func (l *ForgejoLifecycle) adviseMissingAdmins(targets []ForgejoTarget) error {
+	missing := l.forgejoMissingAdmins(targets)
+	if len(missing) == 0 {
+		return nil
+	}
+	if l.Warn != nil {
+		l.Warn(ForgejoAdminAdvisory(l.ManifestPath, missing))
+	}
+	if !l.Interactive || l.DryRun || l.Confirm == nil {
+		return nil
+	}
+	ok, err := l.Confirm("Continue installing without a Fullsend admin? [Y/n]")
+	if err != nil {
+		return fmt.Errorf("reading confirmation: %w; nothing was changed", err)
+	}
+	if !ok {
+		return fmt.Errorf("install stopped before any Forgejo write; add admin.users for %s and rerun repos install", joinSelectors(missing))
+	}
+	return nil
 }
 
 // clients resolves credentials for the targets' instances, then builds one
@@ -347,7 +442,7 @@ func (p *pinCache) set(host ForgejoTarget, pin forgejoPin) {
 
 // Status reports drift for each target without writing to Forgejo.
 func (l *ForgejoLifecycle) Status(ctx context.Context, targets []ForgejoTarget) ([]ForgejoRepoResult, error) {
-	desired, err := l.desiredForgejoConfig()
+	desired, err := l.desiredForgejoConfigs(targets)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +461,7 @@ func (l *ForgejoLifecycle) Status(ctx context.Context, targets []ForgejoTarget) 
 		if l.Manifest.forgejoRoleOf(t) == forgejoRoleHost {
 			l.hostStatus(ctx, clients[t.Alias], t, bundle, pins, &r)
 		} else {
-			l.repoStatus(ctx, clients[t.Alias], t, desired, bundle, pins, &r)
+			l.repoStatus(ctx, clients[t.Alias], t, desired[strings.ToLower(t.Selector())], bundle, pins, &r)
 		}
 		results = append(results, r)
 	}
@@ -493,7 +588,7 @@ func forgejoStatusDetail(s ForgejoState) string {
 // twice makes no change the second time. A non-vendored repository whose
 // instance has no workflow host fails the whole install before any write.
 func (l *ForgejoLifecycle) Install(ctx context.Context, targets []ForgejoTarget) ([]ForgejoRepoResult, error) {
-	desired, err := l.desiredForgejoConfig()
+	desired, err := l.desiredForgejoConfigs(targets)
 	if err != nil {
 		return nil, err
 	}
@@ -508,6 +603,9 @@ func (l *ForgejoLifecycle) Install(ctx context.Context, targets []ForgejoTarget)
 	if err != nil {
 		return nil, err
 	}
+	if err := l.adviseMissingAdmins(targets); err != nil {
+		return nil, err
+	}
 	pins := &pinCache{clients: clients, bundle: bundle, pins: map[string]forgejoPin{}}
 	results := make([]ForgejoRepoResult, len(targets))
 	// Hosts publish first so consumers in the same run pin the new bundle.
@@ -518,7 +616,7 @@ func (l *ForgejoLifecycle) Install(ctx context.Context, targets []ForgejoTarget)
 	}
 	for i, t := range targets {
 		if l.Manifest.forgejoRoleOf(t) != forgejoRoleHost {
-			results[i] = l.installRepo(ctx, clients[t.Alias], t, desired, bundle, pins)
+			results[i] = l.installRepo(ctx, clients[t.Alias], t, desired[strings.ToLower(t.Selector())], bundle, pins)
 		}
 	}
 	return results, joinForgejoErrors(results)

@@ -949,6 +949,9 @@ func loadPerRepoLayers(overlayData []byte, haveOverlay bool, baseData []byte, ha
 		if err := unmarshalPerRepo(baseData, &base); err != nil {
 			return nil, fmt.Errorf("parsing base config: %w", err)
 		}
+		if err := rejectBaseForgejoGrants(&base); err != nil {
+			return nil, err
+		}
 		base.parent = &perRepoDefaults{}
 		baseReader = &base
 	}
@@ -962,6 +965,18 @@ func loadPerRepoLayers(overlayData []byte, haveOverlay bool, baseData []byte, ha
 	}
 	overlay.parent = baseReader
 	return &overlay, nil
+}
+
+// rejectBaseForgejoGrants refuses a config.base.yaml layer that declares
+// the forgejo authorization provider. Forgejo grants belong to one
+// repository's own config.yaml; a shared base must not supply them, even
+// though authorization providers are never inherited.
+func rejectBaseForgejoGrants(base *perRepoConfig) error {
+	if slices.ContainsFunc(base.Authorization, func(p AuthorizationProvider) bool { return p.Provider == AuthProviderForgejo }) {
+		return fmt.Errorf("%s: authorization provider %q grants Fullsend roles for one repository and cannot be inherited; declare it in %s",
+			BaseConfigFile, AuthProviderForgejo, OverlayConfigFile)
+	}
+	return nil
 }
 
 // IsPerRepoYAML reports whether raw YAML parses and is free of the
