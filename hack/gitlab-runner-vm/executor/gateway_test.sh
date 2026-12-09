@@ -632,10 +632,13 @@ add_release_tag() {
 # Runs ensure_job_openshell_gateway in that world; leaves its stderr in JOB_ERR.
 # The pulled image carries the digests of the image Fullsend published for its
 # revision (index digest plus an unrelated one) unless IMAGE_DIGESTS_OVERRIDE
-# is set (use "-" for an image podman records no digests for).
+# is set (use "-" for an image podman records no digests for). Each run starts
+# with an empty image-pin cache, so it exercises the full registry check,
+# unless KEEP_IMAGE_PIN_CACHE=1 keeps what earlier runs cached.
 run_job() {
   local image="$1" rev="$2" job="$3" host="$4"
   reset_logs
+  [ "${KEEP_IMAGE_PIN_CACHE:-}" = "1" ] || rm -rf "$(fullsend_pin_cache_dir)"
   : > "${INSTALL_ENV_LOG}"
   printf '%s\n' "${rev}" > "${IMAGE_REVISION_FILE}"
   if [ "${IMAGE_DIGESTS_OVERRIDE:-}" = "-" ]; then
@@ -1076,6 +1079,114 @@ if [ ! -e "${HOME}/.local/state/fullsend/verified-revisions/${REV_FORK}" ]; then
   pass "rejected commits are never cached"
 else
   fail "a rejected commit was cached"
+fi
+
+echo "== provenance results are cached by the pulled image's digest =="
+PIN_CACHE="$(fullsend_pin_cache_dir)"
+NEW_DIGEST="$(digest_of "${REV_NEW}")"
+NEW_ENTRY="${PIN_CACHE}/${NEW_DIGEST#sha256:}"
+# no_provenance_calls: the last run made no GHCR or pin-file request.
+no_provenance_calls() {
+  ! grep -q 'ghcr.io/token' "${CURL_LOG}" \
+    && ! grep -q 'ghcr.io/v2/' "${CURL_LOG}" \
+    && ! grep -q 'raw.githubusercontent.com/fullsend-ai/' "${CURL_LOG}"
+}
+# full_provenance_calls: the last run asked GHCR and fetched the pin file.
+full_provenance_calls() {
+  grep -q 'ghcr.io/token' "${CURL_LOG}" \
+    && grep -q 'ghcr.io/v2/fullsend-ai/fullsend-runner/manifests/' "${CURL_LOG}" \
+    && grep -q 'raw.githubusercontent.com/fullsend-ai/fullsend/' "${CURL_LOG}"
+}
+rm -rf "${HOME}/.local/state/fullsend"
+run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+  && [ "$(cat "${NEW_ENTRY}" 2>/dev/null)" = "${REV_NEW} 7.0.2 ${SHA_NEW}" ] \
+  && [ "$(find "${PIN_CACHE}" -type f | wc -l | tr -d ' ')" = "1" ]; then
+  pass "a verified image is cached under the digest the registry confirmed only"
+else
+  fail "first verification: rc=${JOB_RC} err=${JOB_ERR} entry=$(cat "${NEW_ENTRY}" 2>&1) files=$(find "${PIN_CACHE}" -type f 2>&1 | tr '\n' ' ')"
+fi
+# Hit: take the registry and pin file away so only the cache can answer.
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}" "${NET_DIR}/ghcr-${NEW_DIGEST}.off"
+mv "${NET_DIR}/pin-${REV_NEW}" "${NET_DIR}/pin-${REV_NEW}.off"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && no_provenance_calls \
+  && grep -q 'start openshell-gateway.service' "${SYSTEMCTL_LOG}" \
+  && grep -qx 'supervisor_image = "ghcr.io/nvidia/openshell/supervisor:7.0.2"' "${HOME}/.config/openshell/gateway.toml"; then
+  pass "a second job with the same digest makes no GHCR or pin-file request"
+else
+  fail "cache hit: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+# A cache hit still installs the cached pin's commit on a host that differs.
+KEEP_IMAGE_PIN_CACHE=1 assert_switch "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.1 "${SHA_NEW}" "cache hit on a differing host"
+# Guard: a cached pin never bypasses the image-version comparison.
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.1 7.0.1
+refused "cache hit for an image reporting a version other than its pin"
+if [[ "${JOB_ERR}" == *"reports OpenShell 7.0.1"*"pins 7.0.2"* ]] && no_provenance_calls; then
+  pass "cache hit still compares the image's version with the cached pin"
+else
+  fail "cache hit version guard: err=${JOB_ERR}"
+fi
+# The commit checks still run before the cache is read.
+mv "${NET_DIR}/compare-${REV_NEW}" "${NET_DIR}/compare-${REV_NEW}.off"
+rm -rf "${HOME}/.local/state/fullsend/verified-revisions"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+mv "${NET_DIR}/compare-${REV_NEW}.off" "${NET_DIR}/compare-${REV_NEW}"
+refused "cache hit whose commit can no longer be shown to be on main"
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}.off" "${NET_DIR}/ghcr-${NEW_DIGEST}"
+mv "${NET_DIR}/pin-${REV_NEW}.off" "${NET_DIR}/pin-${REV_NEW}"
+
+# Miss: another digest of the same commit runs the full verification.
+OTHER_DIGEST="$(digest_of "other-build-${REV_NEW}")"
+publish_image "${REV_NEW}" "${OTHER_DIGEST}"
+IMAGE_DIGESTS_OVERRIDE="${OTHER_DIGEST}" KEEP_IMAGE_PIN_CACHE=1 \
+  run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+  && grep -q "manifests/${OTHER_DIGEST}" "${CURL_LOG}" \
+  && [ -f "${PIN_CACHE}/${OTHER_DIGEST#sha256:}" ]; then
+  pass "a different digest misses the cache and runs the full verification"
+else
+  fail "cache miss: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+rm -f "${NET_DIR}/ghcr-${OTHER_DIGEST}"
+# An entry naming another commit, or one that does not parse, is not trusted.
+OLD_DIGEST="$(digest_of "${REV_OLD}")"
+for _entry in "${REV_NEW} 7.0.2 ${SHA_NEW}" "${REV_OLD} 7.0.2" "${REV_OLD} not-a-version ${SHA_NEW}"; do
+  printf '%s\n' "${_entry}" > "${PIN_CACHE}/${OLD_DIGEST#sha256:}"
+  KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_OLD}" 7.0.1 7.0.1
+  if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+    && [ "$(cat "${PIN_CACHE}/${OLD_DIGEST#sha256:}")" = "${REV_OLD} 7.0.1 ${SHA_OLD}" ]; then
+    pass "cache entry '${_entry}' is ignored and replaced after a full verification"
+  else
+    fail "untrusted cache entry '${_entry}': rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+  fi
+done
+
+# Failures are never cached, and a later success still verifies in full.
+rm -rf "${PIN_CACHE}"
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}" "${NET_DIR}/ghcr-${NEW_DIGEST}.off"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+refused "unpublished digest (registry 404)"
+touch "${NET_DIR}/ghcr-net-error"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/ghcr-net-error"
+refused "registry lookup error"
+mv "${NET_DIR}/ghcr-${NEW_DIGEST}.off" "${NET_DIR}/ghcr-${NEW_DIGEST}"
+mv "${NET_DIR}/pin-${REV_NEW}" "${NET_DIR}/pin-${REV_NEW}.off"
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+mv "${NET_DIR}/pin-${REV_NEW}.off" "${NET_DIR}/pin-${REV_NEW}"
+refused "published image whose pin file cannot be fetched"
+if [ ! -e "${PIN_CACHE}" ] || [ -z "$(find "${PIN_CACHE}" -type f)" ]; then
+  pass "a registry 404, a lookup error, and a failed pin fetch leave no cache entry"
+else
+  fail "a failed verification was cached: $(find "${PIN_CACHE}" -type f | tr '\n' ' ')"
+fi
+KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
+  && [ "$(cat "${NEW_ENTRY}" 2>/dev/null)" = "${REV_NEW} 7.0.2 ${SHA_NEW}" ]; then
+  pass "a success after earlier failures runs the full verification, then caches"
+else
+  fail "success after failures: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
 fi
 
 OPENSHELL_VERSION="${_saved_version}"

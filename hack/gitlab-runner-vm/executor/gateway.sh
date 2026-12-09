@@ -378,6 +378,9 @@ fullsend_registry_has_digest() {
 
 # Succeed only when the already-pulled image $1 is byte-for-byte an image
 # Fullsend's workflow published, which names commit $2 in its revision label.
+# $3 is the image's digests from job_image_digests, one per line. On success,
+# print the digest the repository confirmed (resolve_fullsend_openshell_pin
+# caches the result under it).
 # The label and `openshell --version` are written by whoever built the image,
 # so on their own they prove nothing about where it came from. Only Fullsend
 # can push to its runner image repository, so an image whose content digest
@@ -392,8 +395,7 @@ fullsend_registry_has_digest() {
 # (rather than answering "not found") is reported as unverifiable, not as an
 # unpublished image, so the operator retries instead of replacing the image.
 verify_image_published_by_fullsend() {
-  local image="$1" rev="$2" local_digests digest token rc lookup_failed=0
-  local_digests="$(job_image_digests "${image}")" || return 1
+  local image="$1" rev="$2" local_digests="$3" digest token rc lookup_failed=0
   if [ -n "${local_digests}" ]; then
     token="$(fullsend_ghcr_pull_token)" || return 1
     while IFS= read -r digest; do
@@ -401,7 +403,10 @@ verify_image_published_by_fullsend() {
       rc=0
       fullsend_registry_has_digest "${token}" "${digest}" || rc=$?
       case "${rc}" in
-        0) return 0 ;;
+        0)
+          printf '%s' "${digest}"
+          return 0
+          ;;
         1) ;;
         *) lookup_failed=1 ;;
       esac
@@ -434,6 +439,54 @@ fetch_fullsend_openshell_pin() {
   printf '%s %s' "${ver}" "${sha}"
 }
 
+# Successful provenance results (registry publish check plus the pin fetched
+# at the image's commit), keyed by the content digest Fullsend's registry
+# confirmed. A digest names exact image content, and so its revision label,
+# and the pin at a commit never changes, so a cached success for a digest
+# stays true. Only successes are written, so a failure or a lookup error is
+# retried in full on the next job. Spares the GHCR token, manifest HEAD and
+# raw.githubusercontent requests on every job that reuses an image.
+fullsend_pin_cache_dir() {
+  printf '%s' "${HOME}/.local/state/fullsend/verified-image-pins"
+}
+
+# Print the cached "VERSION SHA" for any digest in $2 (one per line) whose
+# entry names revision $1, and fail when there is none. Entries that do not
+# parse are ignored, never trusted.
+cached_fullsend_openshell_pin() {
+  local rev="$1" digests="$2" cache_dir digest entry c_rev c_ver c_sha
+  cache_dir="$(fullsend_pin_cache_dir)"
+  while IFS= read -r digest; do
+    printf '%s' "${digest}" | grep -Eq '^sha256:[0-9a-f]{64}$' || continue
+    [ -f "${cache_dir}/${digest#sha256:}" ] || continue
+    entry="$(head -n 1 -- "${cache_dir}/${digest#sha256:}" 2>/dev/null)" || continue
+    read -r c_rev c_ver c_sha <<< "${entry}"
+    [ "${c_rev}" = "${rev}" ] || continue
+    printf '%s' "${c_ver}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || continue
+    printf '%s' "${c_sha}" | grep -Eq '^[0-9a-f]{40}$' || continue
+    printf '%s %s' "${c_ver}" "${c_sha}"
+    return 0
+  done <<< "${digests}"
+  return 1
+}
+
+# Record that digest $1 (confirmed by Fullsend's registry) has revision $2
+# and pin $3 ("VERSION SHA"). Best effort: a cache that cannot be written
+# only costs the next job a full verification.
+cache_fullsend_openshell_pin() {
+  local digest="$1" rev="$2" pin="$3" cache_dir tmp
+  printf '%s' "${digest}" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 0
+  cache_dir="$(fullsend_pin_cache_dir)"
+  mkdir -p "${cache_dir}" 2>/dev/null || return 0
+  tmp="$(mktemp "${cache_dir}/.tmp.XXXXXX" 2>/dev/null)" || return 0
+  if printf '%s %s\n' "${rev}" "${pin}" > "${tmp}" 2>/dev/null \
+    && mv -f -- "${tmp}" "${cache_dir}/${digest#sha256:}" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "${tmp}" 2>/dev/null || true
+  return 0
+}
+
 # Resolve the OpenShell "VERSION SHA" a job image requires from its Fullsend
 # build provenance: the image's OCI revision label, verified against the
 # Fullsend repository (release images: the version's Git tag must resolve to
@@ -443,16 +496,27 @@ fetch_fullsend_openshell_pin() {
 # the pin at that commit. Fails closed for images without verifiable
 # provenance, so a job cannot authorize a host install, including a downgrade
 # to an older pin, by merely printing a version or copying a label.
+# The publish check and pin fetch are skipped when one of the image's digests
+# already has a cached success for the same commit (see fullsend_pin_cache_dir).
+# The commit checks above them still run first, and the caller still compares
+# the pin with the image's version.
 resolve_fullsend_openshell_pin() {
-  local image="$1" rev release
+  local image="$1" rev release digests digest pin
   rev="$(job_image_revision "${image}")" || return 1
   if release="$(job_image_release_version "${image}")"; then
     verify_fullsend_release_tag "${release}" "${rev}" || return 1
   else
     verify_fullsend_commit_on_default_branch "${rev}" || return 1
   fi
-  verify_image_published_by_fullsend "${image}" "${rev}" || return 1
-  fetch_fullsend_openshell_pin "${rev}"
+  digests="$(job_image_digests "${image}")" || return 1
+  if pin="$(cached_fullsend_openshell_pin "${rev}" "${digests}")"; then
+    printf '%s' "${pin}"
+    return 0
+  fi
+  digest="$(verify_image_published_by_fullsend "${image}" "${rev}" "${digests}")" || return 1
+  pin="$(fetch_fullsend_openshell_pin "${rev}")" || return 1
+  cache_fullsend_openshell_pin "${digest}" "${rev}" "${pin}"
+  printf '%s' "${pin}"
 }
 
 stop_openshell_gateway() {
