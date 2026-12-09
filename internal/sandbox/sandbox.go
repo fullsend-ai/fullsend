@@ -1191,7 +1191,7 @@ func CreateWithRetryContext(ctx context.Context, name string, providers []string
 	adopt := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if adopt {
-			fmt.Fprintf(os.Stderr, "  Sandbox %s could not be deleted and still exists; waiting for it to become ready instead of creating it again\n", name)
+			fmt.Fprintf(os.Stderr, "  Sandbox %s could not be deleted and may still exist; waiting for it to become ready instead of creating it again\n", name)
 			lastErr = awaitSandboxReady(ctx, name, policy, timeout, adoptedCreateOutput, nil)
 		} else {
 			lastErr = createOnceContext(ctx, name, providers, image, policy, timeout)
@@ -1221,7 +1221,9 @@ func CreateWithRetryContext(ctx context.Context, name string, providers []string
 		}
 
 		if attempt < maxAttempts {
-			adopt = errors.Is(lastErr, ErrCleanupFailed) && sandboxExists(ctx, name)
+			// Recreate only when the sandbox is confirmed missing; when
+			// the existence check itself fails, keep waiting for it.
+			adopt = errors.Is(lastErr, ErrCleanupFailed) && !sandboxMissing(ctx, name)
 			shift := uint(attempt - 1)
 			if shift > 30 {
 				shift = 30
@@ -1347,6 +1349,23 @@ func sandboxExists(ctx context.Context, name string) bool {
 	ctx, cancel := context.WithTimeout(ctx, existsTimeout)
 	defer cancel()
 	return exec.CommandContext(ctx, "openshell", "sandbox", "get", name).Run() == nil
+}
+
+// sandboxMissing reports whether the gateway positively says the sandbox does
+// not exist: `openshell sandbox get` ran, exited non-zero and its output says
+// "not found" or "does not exist". Any other failure (a gateway connection
+// error, the check's own deadline, openshell not starting) leaves existence
+// unknown, so it returns false rather than treating it as proof of absence.
+func sandboxMissing(ctx context.Context, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, existsTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "openshell", "sandbox", "get", name).CombinedOutput()
+	var exitErr *exec.ExitError
+	if err == nil || !errors.As(err, &exitErr) || ctx.Err() != nil {
+		return false
+	}
+	lower := strings.ToLower(string(out))
+	return strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist")
 }
 
 // awaitSandboxReady waits for the sandbox to become Ready and verifies its

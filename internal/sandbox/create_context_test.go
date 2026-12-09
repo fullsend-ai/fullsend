@@ -24,7 +24,7 @@ func writeCreateContextOpenshell(t *testing.T, getScript string, deleteFails boo
 		deleteExit = "1"
 	}
 	if getScript == "" {
-		getScript = "exit 1"
+		getScript = `echo "Error: sandbox not found" >&2; exit 1`
 	}
 	script := `#!/bin/sh
 echo "$2" >> ` + callsFile + `
@@ -273,6 +273,51 @@ exit 0
 	require.NoError(t, readErr)
 	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no second create under the same name")
 	assert.Equal(t, 1, strings.Count(string(data), "delete\n"))
+}
+
+// When the failed sandbox cannot be deleted and the existence check after the
+// cleanup fails transiently, existence is unknown: the next attempt keeps
+// waiting for the sandbox instead of creating it again.
+func TestCreateWithRetryContext_UnknownExistenceAfterBlockedDeleteDoesNotRecreate(t *testing.T) {
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls.log")
+	countFile := filepath.Join(dir, "get.count")
+	// get: calls 1-2 (first attempt's existence check and poll) report
+	// Provisioning, call 3 (the check after the failed cleanup) fails with a
+	// gateway connection error, later calls report Ready.
+	script := `#!/bin/sh
+case "$2" in
+  create)
+    echo create >> ` + callsFile + `
+    if [ -f ` + countFile + ` ]; then echo "Error: sandbox 'test-sandbox' already exists" >&2; exit 1; fi
+    ;;
+  get)
+    echo get >> ` + callsFile + `
+    n=$(cat ` + countFile + ` 2>/dev/null || echo 0); n=$((n+1)); echo $n > ` + countFile + `
+    if [ "$n" -le 2 ]; then echo "Phase: Provisioning"
+    elif [ "$n" -eq 3 ]; then echo "Error: transport error: connection refused" >&2; exit 1
+    else echo "Phase: Ready"; fi
+    ;;
+  delete)
+    echo delete >> ` + callsFile + `
+    echo "previous driver operation is still pending; retry and deletion are blocked" >&2
+    exit 1
+    ;;
+esac
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	orig := RetrySleepFn
+	RetrySleepFn = func(time.Duration) {}
+	t.Cleanup(func() { RetrySleepFn = orig })
+
+	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, 500*time.Millisecond, false)
+
+	require.NoError(t, err)
+	data, readErr := os.ReadFile(callsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no second create when existence is unknown")
 }
 
 // A failed delete of a sandbox that no longer exists does not block the
