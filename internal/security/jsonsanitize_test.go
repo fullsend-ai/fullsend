@@ -1823,6 +1823,121 @@ func TestSanitizeJSONDocument_MarkersMentionedInSeparateFindingsStayIntact(t *te
 	assert.False(t, removed, "prose mentioning the markers must not fail the document closed: %s", out)
 }
 
+// TestSanitizeJSONDocument_ProseMentionUnderSensitiveKeyStaysIntact pins that
+// a review quoting both PEM markers around a sensitive-named member keeps its
+// markers and raises no private_key finding. The pre-walk view classifies the
+// span as prose, but the leaf walk masks the prose under the sensitive key, so
+// the rebuilt-document backstop saw a marker-to-marker span with no prose left
+// and failed the whole document closed — while the same document with the
+// middle member named "note" came back byte for byte, because nothing masked
+// its prose (review finding on #10082). The prose decision from the pre-walk
+// view is now carried to the backstop: a rebuilt match covering the same
+// leaves as a prose-classified view match is the mention reshaped by masking,
+// so its markers are held out of the whole-value scan instead.
+func TestSanitizeJSONDocument_ProseMentionUnderSensitiveKeyStaysIntact(t *testing.T) {
+	p := OutputPipeline()
+	for name, tc := range map[string]struct{ doc, want string }{
+		"marker leaves": {
+			doc:  `{"a":"` + pemBegin + `","password":"some prose here","z":"` + pemEnd + `"}`,
+			want: `{"a":"` + pemBegin + `","password":"some...","z":"` + pemEnd + `"}`,
+		},
+		"markers quoted in prose": {
+			doc:  `{"a":"quote ` + pemBegin + ` here","password":"some prose here","c":"quote ` + pemEnd + ` there"}`,
+			want: `{"a":"quote ` + pemBegin + ` here","password":"some...","c":"quote ` + pemEnd + ` there"}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(tc.doc), p)
+			require.NoError(t, err)
+			assert.True(t, json.Valid(out), "sanitized JSON must stay valid: %s", out)
+			assert.Equal(t, tc.want, string(out), "the mention must survive with only the sensitive value masked")
+			require.Len(t, findings, 1, "only the sensitive value is a finding")
+			assert.Equal(t, "json_field", findings[0].Name, "a prose mention is not key material")
+			_, removed := OutputRemoval(out)
+			assert.False(t, removed, "a prose mention must not fail the document closed: %s", out)
+		})
+	}
+	// The same document with a non-sensitive middle member always came back
+	// byte for byte, because nothing masked the prose: the contrast that made
+	// the fail-closed path a false positive.
+	doc := `{"a":"` + pemBegin + `","note":"some prose here","z":"` + pemEnd + `"}`
+	out, findings, err := SanitizeJSONDocument([]byte(doc), p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "prose that names the markers is not key material")
+	assert.Equal(t, doc, string(out), "a clean document must come back byte for byte")
+}
+
+// TestSanitizeJSONDocument_EscapedProseSeparatorsStayIntact pins that a
+// mention whose prose separators are JSON escapes is not read as a key by the
+// rebuilt-document backstop. The leaf value decodes to tab- and
+// newline-separated words, which the pre-walk view and the leaf scan both read
+// as prose; the rebuilt document re-encodes them as \t and \n escapes, where
+// they no longer match the word rule, so the backstop used to fail the
+// document closed for a mention that holds no key (review finding on #10082).
+// The carried prose decision — the view classified the span, a single leaf
+// here, as prose — exempts the rebuilt match too, and the document comes back
+// byte for byte.
+func TestSanitizeJSONDocument_EscapedProseSeparatorsStayIntact(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `\nsome\tprose\there\n` + pemEnd + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "escaped prose separators are not key material")
+	assert.Equal(t, string(doc), string(out), "a clean document must come back byte for byte")
+	_, removed := OutputRemoval(out)
+	assert.False(t, removed, "a mention with escaped separators must not fail the document closed: %s", out)
+}
+
+// TestSanitizeJSONDocument_RebuiltPEMSpanPastMaskedMarkerFailsClosed pins the
+// other face of the carried prose decision, and the reason the post-walk
+// private-key branch reports. The first mention's END marker sits under a
+// sensitive-named key, so the walk masks it and the rebuilt scan pairs the
+// mention's BEGIN with a later END, spanning a body chunk the pre-walk view
+// never classified — its own match ended at the masked marker. Exempting that
+// rebuilt match would return the chunk in clear text, so the leaf-range
+// mismatch leaves it to the scan, and the document fails closed naming the
+// split key rather than the generic invalid-JSON marker the branch used to
+// return (review finding on #10082).
+func TestSanitizeJSONDocument_RebuiltPEMSpanPastMaskedMarkerFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `","password":"some prose here","token":"` + pemEnd +
+		`","body":"MIIEowIBAAKCAQEA","z":"` + pemEnd + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	assert.True(t, json.Valid(out), "a removal marker must stay valid JSON: %s", out)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a rebuilt pairing the view never judged must fail closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	assert.NotContains(t, string(out), "MIIEowIBAAKCAQEA", "a body chunk between mentions must not survive")
+	assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers must not survive a fail-closed document")
+}
+
+// TestSanitizeJSONDocument_RedactedNumberDisablesProseExemption pins that the
+// carried prose decision only exempts a rebuilt match while the rebuilt
+// document's string tokens still correspond to the pre-walk view's leaves one
+// for one. A redacted number is rewritten as a string, which adds a leaf and
+// shifts every later index, so the exemption is disabled and the mention
+// fails closed rather than exempting a span a shifted range could misidentify
+// (review finding on #10082). The document is a false positive either way;
+// failing it closed is the price of not exempting key material that a shift
+// could land on a prose-classified range.
+func TestSanitizeJSONDocument_RedactedNumberDisablesProseExemption(t *testing.T) {
+	registerTestRuntimeSecrets(t, "12345678")
+	p := OutputPipeline()
+	doc := []byte(`{"n":12345678,"a":"` + pemBegin + `","password":"some prose here","z":"` + pemEnd + `"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a mention whose leaf correspondence is broken must fail closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	assert.NotContains(t, string(out), "PRIVATE KEY-----", "the markers must not survive a fail-closed document")
+}
+
 // TestSanitizeJSONDocument_ShortBodyChunksUnderMultiwordKeysFailsClosed pins
 // that a two-word object key or leaf between the markers does not make a span of
 // real body chunks read as prose. The prose exemption requires three alphabetic

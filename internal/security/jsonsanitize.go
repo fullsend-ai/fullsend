@@ -211,8 +211,12 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// finding on #10082). The decoded, normalized leaves are the form that still
 	// carries both markers once a sensitive value would be masked and once an
 	// escape or invisible character is undone, so the check runs on them and
-	// fails the document closed.
-	if hasSplitPEMBlock(body) {
+	// fails the document closed. The prose mentions it exempts are recorded by
+	// leaf range and carried to the backstop through pre: the walk can mask the
+	// prose that earned an exemption, and the backstop must not read the
+	// reshaped mention as a key (review finding on #10082).
+	pre := precheckSplitPEM(body)
+	if pre.split {
 		return restoreBOM(doc, []byte(failClosedSplitPEMJSON)), []Finding{{
 			Scanner:  "secret_redactor",
 			Name:     "private_key",
@@ -239,7 +243,7 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// just because the walk found nothing. The original bytes are still what gets
 	// written when the scan is clean, because re-encoding alone must not rewrite
 	// a clean file (#5705).
-	sanitizedOut, outputFindings := redactJSONOutput(rebuilt, p)
+	sanitizedOut, outputFindings := redactJSONOutput(rebuilt, pre, p)
 	if len(findings) == 0 && len(outputFindings) == 0 {
 		// The rebuilt form compacts whitespace, so it differs from the original
 		// bytes even when nothing was redacted — and the original is what a clean
@@ -247,7 +251,7 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 		// whitespace exists only in the original, so the bytes that will actually be
 		// written need their own scan before the document can be called clean
 		// (#10082).
-		sanitizedOut, outputFindings = redactJSONOutput(body, p)
+		sanitizedOut, outputFindings = redactJSONOutput(body, pre, p)
 	}
 	findings = append(findings, outputFindings...)
 	if len(findings) == 0 {
@@ -269,6 +273,12 @@ var decodedViewNormalizer = NewUnicodeNormalizer()
 // pattern the value scan uses, compiled once here so the pre-walk check and the
 // rebuilder cannot drift.
 var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
+
+// pemBeginLiteral is the literal every private-key block starts with. The
+// prose-mention guard replaces it with a sentinel to hold a mentioned block out
+// of a whole-value scan, so the literal is named once here rather than repeated
+// at each use.
+const pemBeginLiteral = "-----BEGIN"
 
 // splitPEMProseRe matches three or more alphabetic words separated by spaces or
 // tabs on one line: a phrase a person wrote, not a PEM body or a two-word field
@@ -696,7 +706,52 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 	return view.String(), bounds
 }
 
-// hasSplitPEMBlock reports whether the document carries a private-key block that
+// encodedLeafSpans returns the byte range of each string token in doc's
+// encoded form, in document order — the same token sequence decodedLeafView
+// flattens, so index i here is index i of that view's bounds. A range starts
+// where the previous token ended, which for the compact rebuilt document is
+// the token's own first byte; leading whitespace in a pretty-printed original
+// only widens a range leftward, and a match still maps to the leaf whose
+// bytes carry it.
+func encodedLeafSpans(doc []byte) [][2]int {
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.UseNumber()
+	var spans [][2]int
+	for {
+		start := dec.InputOffset()
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		if _, ok := tok.(string); ok {
+			spans = append(spans, [2]int{int(start), int(dec.InputOffset())})
+		}
+	}
+	return spans
+}
+
+// splitPEMPrecheck is what the decoded-leaf-view pass over a document decides
+// before the token walk rewrites anything: whether the document must fail
+// closed for a private-key block the walk cannot mask in place, and which leaf
+// ranges that pass classified as prose mentions.
+type splitPEMPrecheck struct {
+	// split reports that the document carries a block the leaf walk cannot
+	// mask in place, so the document fails closed before the walk runs.
+	split bool
+	// proseSpans holds the first and last leaf index of every view match that
+	// reads as prose, keyed as a range for lookup against a rebuilt match's
+	// own leaf range (guardPEMProseMentions).
+	proseSpans map[[2]int]bool
+	// leaves is the number of string tokens the view flattened. The rebuilt
+	// document's string tokens correspond to them one for one — the walk
+	// rewrites values but never adds, removes or reorders a member — unless a
+	// redacted number was rewritten as a string, so a leaf-count mismatch
+	// disables the prose exemption instead of letting a shifted range exempt
+	// the wrong span.
+	leaves int
+}
+
+// precheckSplitPEM reports whether the document carries a private-key block that
 // crosses a leaf boundary. A JSON string literal cannot contain a raw quote, so a
 // match that spans one necessarily runs from a marker in one leaf to a marker in
 // another, and the walk cannot mask it leaf by leaf. The check runs on the decoded
@@ -712,34 +767,50 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 // ordinary review prose, not a key: failing the whole document closed for them
 // would drop a legitimate review once the sanitizer is wired in (review finding
 // on #10082). Prose between the markers means a mention, unless it also carries
-// a base64 run long enough to be a body line.
-func hasSplitPEMBlock(doc []byte) bool {
+// a base64 run long enough to be a body line. Each prose match's leaf range is
+// recorded for the rebuilt-document backstop: the walk can mask the prose that
+// earned the exemption, and the backstop compares the reshaped mention's own
+// leaf range against the range the view judged (review finding on #10082).
+func precheckSplitPEM(doc []byte) splitPEMPrecheck {
 	view, bounds := decodedLeafView(doc)
 	if view == "" {
-		return false
+		return splitPEMPrecheck{}
 	}
+	pre := splitPEMPrecheck{leaves: len(bounds)}
 	for _, match := range splitPEMBlockRe.FindAllStringIndex(view, -1) {
+		first, last := matchLeafRange(match, bounds)
 		if pemBlockIsProse(view[match[0]:match[1]]) {
+			if pre.proseSpans == nil {
+				pre.proseSpans = map[[2]int]bool{}
+			}
+			pre.proseSpans[[2]int{first, last}] = true
 			continue
 		}
-		leaf := -1
-		split := false
-		for i, b := range bounds {
-			if match[0] < b[1] && match[1] > b[0] {
-				if leaf != -1 && leaf != i {
-					split = true
-					break
-				}
-				leaf = i
-			}
-		}
-		if leaf == -1 || split {
+		if first < 0 || first != last {
 			// A match that touches no leaf, or more than one, is not a block
 			// the walk can mask in place.
-			return true
+			pre.split = true
+			return pre
 		}
 	}
-	return false
+	return pre
+}
+
+// matchLeafRange returns the first and last leaf whose bounds overlap the
+// match, or (-1, -1) when the match touches no leaf. A match runs from a
+// marker in its first leaf to a marker in its last and covers every leaf
+// between them, so the pair identifies the span the match was judged on.
+func matchLeafRange(match []int, bounds [][2]int) (int, int) {
+	first, last := -1, -1
+	for i, b := range bounds {
+		if match[0] < b[1] && match[1] > b[0] {
+			if first == -1 {
+				first = i
+			}
+			last = i
+		}
+	}
+	return first, last
 }
 
 // preserveTrailingNewline drops the newline json.Encoder always appends and
@@ -770,25 +841,104 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 // and a non-secret backslash (#5705).
 //
 // A private-key run that only brackets prose mentions of the markers never
-// reaches this scan as a finding: the redactor skips a prose-only block, so it
-// cannot be masked, and a document that merely talks about PEM headers is
-// returned unchanged instead of failing closed (review finding on #10082).
-func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
-	res := p.scanWholeValueSecrets(string(clean))
+// reaches this scan as a finding while the prose is still readable: the
+// redactor skips a prose-only block, so it cannot be masked, and a document
+// that merely talks about PEM headers is returned unchanged instead of failing
+// closed (review finding on #10082). The walk can destroy that prose before
+// this scan sees it — a mention under a sensitive-named key is masked to a
+// placeholder — so the prose decision the pre-walk view made is carried in
+// through pre and a rebuilt match covering the same leaves as a
+// prose-classified view match is held out of the scan
+// (guardPEMProseMentions). A private-key finding that survives that guard is
+// a block spanning JSON framing the walk could not mask in place, and the
+// document fails closed naming the split key rather than a generic syntax
+// failure, so an operator alert states the real cause (review finding on
+// #10082).
+func redactJSONOutput(clean []byte, pre splitPEMPrecheck, p *Pipeline) ([]byte, []Finding) {
+	text, restore := guardPEMProseMentions(clean, pre)
+	res := p.scanWholeValueSecrets(text)
 	if len(res.Findings) == 0 {
 		return clean, nil
+	}
+	if restore != nil {
+		// The guarded markers are written back before the sanitized text is
+		// validated or returned, so no sentinel reaches the output.
+		res.Sanitized = restore(res.Sanitized)
 	}
 	for _, finding := range res.Findings {
 		// A private-key block that survives the leaf walk spans JSON framing,
 		// so it cannot be masked in place without breaking the document.
 		if finding.Name == "private_key" {
-			return []byte(failClosedInvalidJSON), res.Findings
+			return []byte(failClosedSplitPEMJSON), res.Findings
 		}
 	}
 	if res.Sanitized == "" || !json.Valid([]byte(res.Sanitized)) {
 		return []byte(failClosedInvalidJSON), res.Findings
 	}
 	return []byte(res.Sanitized), res.Findings
+}
+
+// guardPEMProseMentions holds the markers of a prose-mentioned private-key
+// block out of the whole-value scan run over clean — the rebuilt form of the
+// document pre was computed from, or that document's original bytes — and
+// returns the function that writes the markers back into the scan's output.
+// The walk can mask the prose that earned a mention its exemption (a mention
+// under a sensitive-named key becomes a placeholder), so the scan over the
+// rebuilt bytes would otherwise match the mention's markers and fail the
+// document closed for content that holds no key (review finding on #10082).
+//
+// A mention is identified by the leaf range its match covers. The walk
+// rewrites leaf values but never adds, removes or reorders a member, so the
+// rebuilt document's string tokens correspond to the pre-walk view's leaves
+// one for one, and a match covering the same leaves as a prose-classified
+// view match is that mention reshaped by masking. A match covering any other
+// range — the walk masked an END marker, so the rebuilt match pairs a
+// mention's BEGIN with a later END and spans leaves no view match was judged
+// on — is left in for the scan to fail closed, which is what keeps key
+// material sitting between two mentions from riding an exemption. The leaf
+// count guards the correspondence itself (splitPEMPrecheck.leaves).
+//
+// Guarding replaces only the match's leading -----BEGIN with a sentinel the
+// private-key pattern cannot match, so every other byte of the mention stays
+// available to the scan: a registered runtime value that spans framing inside
+// the mention is still masked, and the marker is written back afterwards.
+// clean is returned unchanged with a nil restore when there is nothing to
+// guard.
+func guardPEMProseMentions(clean []byte, pre splitPEMPrecheck) (string, func(string) string) {
+	text := string(clean)
+	if len(pre.proseSpans) == 0 || !strings.Contains(text, pemBeginLiteral) {
+		return text, nil
+	}
+	spans := encodedLeafSpans(clean)
+	if len(spans) != pre.leaves {
+		return text, nil
+	}
+	var (
+		guarded  strings.Builder
+		restores []string
+		cursor   int
+	)
+	for _, match := range splitPEMBlockRe.FindAllStringIndex(text, -1) {
+		first, last := matchLeafRange(match, spans)
+		if !pre.proseSpans[[2]int{first, last}] {
+			continue
+		}
+		sentinel := fmt.Sprintf("\x00pem mention %d\x00", len(restores)/2)
+		guarded.WriteString(text[cursor:match[0]])
+		guarded.WriteString(sentinel)
+		restores = append(restores, sentinel, text[match[0]:match[0]+len(pemBeginLiteral)])
+		cursor = match[0] + len(pemBeginLiteral)
+	}
+	if len(restores) == 0 {
+		return text, nil
+	}
+	guarded.WriteString(text[cursor:])
+	return guarded.String(), func(s string) string {
+		for i := 0; i < len(restores); i += 2 {
+			s = strings.ReplaceAll(s, restores[i], restores[i+1])
+		}
+		return s
+	}
 }
 
 // SanitizeJSONLines sanitizes newline-delimited JSON one record at a time,
