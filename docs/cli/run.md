@@ -794,9 +794,10 @@ and the delivery rules in the [harness field reference](../reference/harness-ref
 unset, and the entry is omitted rather than passed empty. The OAuth client credentials
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are optional the same way, and
 `FULLSEND_JIRA_TOKEN` is optional while the complete pair is set, or when the run originated from
-a forge rather than Jira and the harness does not opt in to Jira filing. A Jira-originated run,
-or a harness that opts in to Jira filing, still requires the token unless the complete
-client-credential pair is set. The filing opt-in is either a `FULLSEND_TRACKER: jira` declared
+a forge rather than Jira, the harness does not opt in to Jira filing, and the run's
+`ORIGINATING_URL` is not a Jira issue URL. A Jira-originated run, a run whose `ORIGINATING_URL`
+is a Jira issue URL, or a harness that opts in to Jira filing, still requires the token unless
+the complete client-credential pair is set. The filing opt-in is either a `FULLSEND_TRACKER: jira` declared
 in `env.runner` (or the deprecated top-level `runner_env`), which always counts, or one
 inherited from the environment the scripts receive, such as a GitLab project CI/CD variable. An
 inherited opt-in counts only when the harness also maps a Jira credential under `env.runner`: an
@@ -813,7 +814,15 @@ issue on a run that originates from the forge and is not treated as a filing opt
 no credential there and its `${JIRA_BASE_URL}` reference resolves empty as well; a run that
 started from a Jira issue (a Jira-originated run, or one whose
 `ORIGINATING_URL` is a Jira issue URL) still posts its summary back to that issue and keeps the
-credential required. See
+credential required, in `summary_only` and every other mode alike. These retro rules — the
+`summary_only` exemption, the `JIRA_TOKEN` script name and the Jira-issue `ORIGINATING_URL`
+shape — mirror the host-side retro scripts in the
+[fullsend-ai/agents](https://github.com/fullsend-ai/agents) repository, verified at
+`fullsend-ai/agents@a2fd74b89d9965bd6b20471f7cc8c81015e64486` (`forge_parse_originating_url`,
+`forge_require_token`, `jira_auth_select` and `scripts/pre-retro.src.sh`, 2026-12-09). The
+agents repo releases on its own schedule, so a later change there to the URL shape, the auth
+names or the guards `summary_only` skips must be mirrored in this validation; #10258 tracks a
+contract test that runs the real scripts against the gate. See
 [Jira repository secrets in agent runs](../guides/user/jira-integration.md#jira-repository-secrets-in-agent-runs).
 
 Repo-level setup (provider, profile, `~/.npmrc`, code/fix overlays):

@@ -1161,6 +1161,26 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		assert.FileExists(t, marker, "an inherited opt-in with a mapped credential still runs")
 	})
 
+	// The gate's origin message distinguishes the inherited opt-in too: an
+	// OAuth-only overlay whose FULLSEND_TRACKER arrives from the workflow or
+	// GitLab project (not declared in env.runner) passes validation — the
+	// client keys are optional references — and is refused at the gate with
+	// the inherited origin named (#9860 review).
+	t.Run("OAuth-only inherited opt-in without credentials names the inherited tracker", func(t *testing.T) {
+		t.Setenv("FULLSEND_TRACKER", "jira")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t,
+			"env:\n  runner:\n"+
+				"    FULLSEND_JIRA_CLIENT_ID: \"${FULLSEND_JIRA_CLIENT_ID}\"\n"+
+				"    FULLSEND_JIRA_CLIENT_SECRET: \"${FULLSEND_JIRA_CLIENT_SECRET}\"\n",
+			"touch "+marker+"\n")
+		err := run(t, "code", dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "the inherited FULLSEND_TRACKER=jira")
+		assert.Contains(t, err.Error(), "no Jira credential")
+		assert.NoFileExists(t, marker, "an inherited OAuth-only opt-in must be refused before the pre-script")
+	})
+
 	// An agent that maps no Jira credential must not be gated by a
 	// workflow- or GitLab-project-level FULLSEND_TRACKER=jira: only a harness
 	// that also maps a credential opts in through the inherited value, so an
@@ -1284,6 +1304,64 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 			"touch "+marker+"\n")
 		require.NoError(t, run(t, "retro", dir, "github"))
 		assert.FileExists(t, marker, "a forge ORIGINATING_URL keeps the summary_only exemption")
+	})
+
+	// The Jira-issue ORIGINATING_URL carries the credential requirement on
+	// its own, not only through FULLSEND_TRACKER: an event-less or manual
+	// retro run whose URL names a Jira issue still posts its summary back to
+	// that issue, so the absent token must fail validation before the
+	// pre-script instead of resolving empty, being dropped and exiting at
+	// the scripts' own token check with no summary (#9860 review).
+	t.Run("Jira ORIGINATING_URL without a tracker opt-in fails before the pre-script", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t,
+			overlay+"    ORIGINATING_URL: https://example.atlassian.net/browse/ABC-123\n",
+			"touch "+marker+"\n")
+		err := run(t, "retro", dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+		assert.NoFileExists(t, marker, "a run that started from a Jira issue needs its credential before the pre-script")
+	})
+
+	// The event-less shape of the same requirement: the URL arrives from the
+	// process environment the scripts inherit — the retro job's step env —
+	// and no normalized event supplies a source, so only the URL identifies
+	// the Jira origin (#9860 review).
+	t.Run("inherited Jira ORIGINATING_URL without a tracker opt-in fails before the pre-script", func(t *testing.T) {
+		t.Setenv("ORIGINATING_URL", "https://example.atlassian.net/browse/ABC-123")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t, overlay, "touch "+marker+"\n")
+		err := run(t, "retro", dir, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
+		assert.NoFileExists(t, marker, "an event-less run that started from a Jira issue must refuse before the pre-script")
+	})
+
+	// The requirement is satisfiable: a run with the URL and a mapped token
+	// proceeds, because the credential the overlay reads reaches the scripts.
+	t.Run("Jira ORIGINATING_URL with a mapped token reaches the pre-script", func(t *testing.T) {
+		t.Setenv("FULLSEND_JIRA_TOKEN", "origin-token")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t,
+			overlay+"    ORIGINATING_URL: https://example.atlassian.net/browse/ABC-123\n",
+			"touch "+marker+"\n")
+		require.NoError(t, run(t, "retro", dir, "github"))
+		assert.FileExists(t, marker, "a mapped token satisfies the Jira-issue origin requirement")
+	})
+
+	// With no credential mapping at all, the Jira-issue URL makes the gate
+	// refuse the run before the pre-script and name the URL as the origin —
+	// not a tracker opt-in the harness never set (#9860 review).
+	t.Run("Jira ORIGINATING_URL with no credential mapping names the URL in the gate error", func(t *testing.T) {
+		t.Setenv("ORIGINATING_URL", "https://example.atlassian.net/browse/ABC-123")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := retroDir(t, "", "touch "+marker+"\n")
+		err := run(t, "retro", dir, "github")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "originates from a Jira issue")
+		assert.Contains(t, err.Error(), "no Jira credential")
+		assert.NotContains(t, err.Error(), "FULLSEND_TRACKER=jira", "the harness sets no tracker; the URL alone carries the requirement")
+		assert.NoFileExists(t, marker, "the gate must refuse before the pre-script runs")
 	})
 
 	// A Jira validation source keeps the gate in summary_only, not just the
