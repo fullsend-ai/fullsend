@@ -192,6 +192,10 @@ const redactedJSONKey = "redacted"
 // a map and re-encoded: that keeps member order and duplicate keys, so a
 // secret that spans JSON framing is still visible in the rewritten bytes.
 //
+// The error is always nil: a document that cannot be rewritten fails closed
+// with a removal marker. It stays in the signature so callers can treat both
+// sanitizers as one function type.
+//
 // This and SanitizeJSONLines are library primitives: neither is wired into the
 // CLI output scan yet, so landing the changes here does not by itself close the
 // artifact-corruption path. The wiring that routes run output through them ships
@@ -217,11 +221,16 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	trimmed := bytes.TrimSpace(body)
 	rebuilt, findings, err := rewriteJSONTokens(trimmed, p)
 	if err != nil {
-		// json.Valid accepted the text and the walk uses the same scanner, so
-		// this is a decoder limit rather than a syntax error. Return the error
-		// so the caller fails closed instead of writing unscanned bytes.
-		return nil, nil, fmt.Errorf("could not sanitize JSON document: %w", err)
+		// json.Valid accepted the text, so the walk cannot fail on syntax. Fail
+		// closed rather than write unscanned bytes if it ever does.
+		return restoreBOM(doc, []byte(failClosedUnwritableJSON)), []Finding{{
+			Scanner:  "secret_redactor",
+			Name:     "json_rewrite",
+			Severity: "critical",
+			Detail:   "JSON document could not be rewritten; output removed",
+		}}, nil
 	}
+
 	// Scan the rebuilt form, not the bytes that happened to come in, for the
 	// whole-value secrets a leaf scan cannot see: a registered runtime value, or
 	// a private-key block that spans JSON framing and so cannot be mapped back to
@@ -388,7 +397,8 @@ func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
 // preserving the record framing so every line stays independently parseable.
 // A secret that spans a record boundary cannot be redacted without rewriting
 // that framing, so the records it covers are replaced with valid fail-closed
-// markers and every other record is left as sanitized.
+// markers and every other record is left as sanitized. The error is always nil,
+// as for SanitizeJSONDocument.
 func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	var (
 		out      bytes.Buffer
@@ -416,10 +426,8 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 		case len(trimmed) == 0:
 			out.Write(line)
 		case IsJSONDocument(trimmed):
-			record, recordFindings, err := SanitizeJSONDocument(trimmed, p)
-			if err != nil {
-				return nil, findings, fmt.Errorf("could not sanitize JSONL record: %w", err)
-			}
+			// SanitizeJSONDocument fails closed instead of returning an error.
+			record, recordFindings, _ := SanitizeJSONDocument(trimmed, p)
 			findings = append(findings, recordFindings...)
 			if len(recordFindings) > 0 {
 				out.Write(record)
