@@ -36,7 +36,7 @@ RC/alpha/beta tags sort above their final, so exclude anything with a
 `-` suffix:
 
 ```
-git tag --sort=-v:refname | grep -v -- -
+git tag --sort=-v:refname | grep -v -e '-'
 ```
 
 Decide the next **target final version** following semver. Every release is
