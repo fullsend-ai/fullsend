@@ -62,6 +62,34 @@ func TestUnicodeNormalizer(t *testing.T) {
 	})
 }
 
+func TestSecretRedactorSingleQuotedJSONFraming(t *testing.T) {
+	r := NewSecretRedactor()
+	t.Run("keeps neighboring array entries", func(t *testing.T) {
+		input := `[{"body":"Sample 'password': 'placeholder value"},{"body":"That's a second entry"}]`
+		result := r.Scan(input)
+		require.True(t, hasFinding(result, "json_field"))
+		var entries []map[string]string
+		require.NoError(t, json.Unmarshal([]byte(result.Sanitized), &entries))
+		assert.Equal(t, []map[string]string{
+			{"body": "Sample 'password': 'plac..."},
+			{"body": "That's a second entry"},
+		}, entries)
+	})
+	t.Run("escaped quotes within a closed value", func(t *testing.T) {
+		input := `{"body":"Sample 'password': 'placeholder \"value\"' done","note":"keep"}`
+		result := r.Scan(input)
+		require.True(t, hasFinding(result, "json_field"))
+		var fields map[string]string
+		require.NoError(t, json.Unmarshal([]byte(result.Sanitized), &fields))
+		assert.Equal(t, map[string]string{"body": "Sample 'password': 'plac...' done", "note": "keep"}, fields)
+	})
+	t.Run("plain YAML still accepts double quotes in the value", func(t *testing.T) {
+		result := r.Scan(`'password': 'placeholder "value"'`)
+		require.True(t, hasFinding(result, "json_field"))
+		assert.Equal(t, `'password': 'plac...'`, result.Sanitized)
+	})
+}
+
 func TestContextInjectionScanner(t *testing.T) {
 	s := NewContextInjectionScanner()
 
@@ -301,18 +329,16 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
-	t.Run("prose between the markers keeps interior spaces and stays intact", func(t *testing.T) {
-		// The other face of the space-separated judgment: a sentence whose
-		// whitespace-stripped material is majority lowercase still reads as
-		// prose, so text that merely mentions both markers in sentences is not
-		// masked. This is the declared fail-open residue of the exemption;
-		// #10084 closes it from a decoded view.
+	t.Run("text PEM masking does not depend on the body classifier", func(t *testing.T) {
 		input := "-----BEGIN RSA" + " PRIVATE KEY-----" +
 			"\nnote this is fine and not a key\n" +
 			"-----END RSA" + " PRIVATE KEY-----"
 		result := r.Scan(input)
-		assert.True(t, result.Safe, "prose that names the markers is not key material: %+v", result.Findings)
-		assert.Empty(t, result.Sanitized)
+		assert.False(t, result.Safe)
+		assert.Equal(t, "[REDACTED PRIVATE KEY]", result.Sanitized)
+		require.Len(t, result.Findings, 1)
+		assert.Equal(t, "private_key", result.Findings[0].Name)
+		assert.Equal(t, "critical", result.Findings[0].Severity)
 	})
 
 	t.Run("private key diced into prose-padded chunks is redacted", func(t *testing.T) {
@@ -416,7 +442,7 @@ func TestSecretRedactor(t *testing.T) {
 		// hex tokens, with nothing chunk-shaped pooling beside them, stays
 		// prose — and lowercase hex never counts at all.
 		mention := begin + "\nnote the ids CA FE BE EF cafe babe are quoted here\n" + end
-		kept := r.Scan(mention)
+		kept := r.scanJSONLeaf(mention)
 		assert.True(t, kept.Safe, "a mention quoting hex words must stay intact: %v", kept.Findings)
 		assert.Empty(t, kept.Sanitized)
 	})
@@ -428,10 +454,12 @@ func TestSecretRedactor(t *testing.T) {
 		// sentence arming the prose exemption, the whole recoverable key came
 		// back unchanged — where the base redacted every PEM block
 		// unconditionally (review finding on #10082, regression vs main). The
-		// whole-hex rule now re-weighs a hex mass at a body's scale as
-		// material, on this text path and in the split-PEM pre-check alike.
-		// The markers are spelled by concatenation so a secret scanner does
-		// not read the fixture as a real key.
+		// text path masks any matched block again, classifier-independent, and
+		// the whole-hex rule re-weighs a hex mass at a body's scale as key
+		// material in the structural modes where the prose exemption still
+		// applies — the JSON leaf scan and the split-PEM pre-check. The
+		// markers are spelled by concatenation so a secret scanner does not
+		// read the fixture as a real key.
 		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
 		end := "-----END RSA" + " PRIVATE KEY-----"
 		const hexline = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
@@ -440,16 +468,18 @@ func TestSecretRedactor(t *testing.T) {
 		result := r.Scan(input)
 		assert.False(t, result.Safe)
 		assert.True(t, hasFinding(result, "private_key"))
-		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
+		assert.Equal(t, "[REDACTED PRIVATE KEY]", result.Sanitized)
 		assert.NotContains(t, result.Sanitized, hexline, "the encoded body must not survive")
 
-		// The quoted-hash face of the exemption holds: a prose line quoting a
-		// commit SHA between two marker mentions stays intact, because one
-		// hash is far below a body's hex mass and sits as a minority of the
-		// span's material.
+		// In the JSON leaf mode, where the prose exemption still governs, the
+		// quoted-hash face of it holds: a prose line quoting a commit SHA
+		// between two marker mentions stays intact, because one hash is far
+		// below a body's hex mass and sits as a minority of the span's
+		// material (the structural fail-closed face is pinned in the
+		// jsonsanitize tests).
 		sha := "abc123def456abc123def456abc123def456abc12"
 		mention := begin + "\nthe commit abc123 is " + sha + " in this line\n" + end
-		kept := r.Scan(mention)
+		kept := r.scanJSONLeaf(mention)
 		assert.True(t, kept.Safe, "a mention quoting one SHA must stay intact: %v", kept.Findings)
 		assert.Empty(t, kept.Sanitized)
 	})
@@ -459,11 +489,12 @@ func TestSecretRedactor(t *testing.T) {
 		// used to run on through the framing to an apostrophe in a later
 		// string — a prose "don't" — and the mask then swallowed the members
 		// in between: whole array elements and members silently merged
-		// (review finding on #10082, pre-existing on the merge base). The
-		// single-quoted branches now exclude the double quote, and the
-		// string-close branch masks the fragment by ending at the string's
-		// own close, so the framing survives and the next member keeps its
-		// own match.
+		// (review finding on #10082, pre-existing on the merge base). Over
+		// serialized JSON the in-JSON pattern variant keeps every
+		// apostrophe-delimited key and value inside one JSON string — an
+		// unescaped double quote ends the value even with no closing
+		// apostrophe — so the framing survives and the next member keeps its
+		// own match; the reviewer's exact repros pin both faces.
 		inputs := []struct {
 			in           string
 			keep1, keep2 string
@@ -1088,20 +1119,20 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "cccccccccc")
 	})
 
-	t.Run("json_field nested field inside a chained value keeps its value masked", func(t *testing.T) {
+	t.Run("json_field nested field inside a chained value is covered by its mask", func(t *testing.T) {
 		// A single-quoted value can carry a nested double-quoted field. The
-		// single-quote branches exclude the double quote, so the outer value
-		// cannot swallow the nested field's text whole any more — the framing
-		// damage that exclusion exists to prevent — and the nested field is
-		// kept as its own match, its value masked by itself: the fail-closed
-		// reading survives with a different division of labor (review finding
-		// on #10082).
+		// chained match for the outer value and the FindAll match for the nested
+		// one overlap, and processing both would splice at stale offsets, so the
+		// nested match is dropped: the outer value is masked whole, which
+		// covers it. That is the fail-closed direction (review finding on
+		// #10082).
 		input := `'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff" cd'`
 		result := r.Scan(input)
 		assert.False(t, result.Safe)
 		assert.NotContains(t, result.Sanitized, "aaaaaaaa")
-		assert.NotContains(t, result.Sanitized, "innerstuff",
-			"the nested field's value must be masked by its own match: %s", result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "innerstuff")
+		assert.NotContains(t, result.Sanitized, "x_secret",
+			"the nested field must be covered by the outer value's mask: %s", result.Sanitized)
 	})
 
 	t.Run("json_field nested capture reaching past the chained value keeps its suffix", func(t *testing.T) {
