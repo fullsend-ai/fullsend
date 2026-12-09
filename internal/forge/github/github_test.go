@@ -2917,6 +2917,10 @@ func TestWithoutAmbiguousRetry_DoesNotRetryTimeout(t *testing.T) {
 	var nre *NotRetriedError
 	require.ErrorAs(t, err, &nre, "the not-retried write timeout is typed so failclass can classify it")
 	assert.Contains(t, nre.Err.Error(), "not retried", "the give-up message is the typed error's message, unchanged")
+	// The handler sleeps past the client's timeout, so it may still be
+	// in flight when DeleteRepo returns: join its start before reading
+	// the count, so the assertion does not race the scheduler.
+	require.Eventually(t, func() bool { return attempts.Load() >= 1 }, 5*time.Second, 5*time.Millisecond, "the timed-out write reached the server")
 	assert.Equal(t, int32(1), attempts.Load())
 }
 
@@ -2952,6 +2956,10 @@ func TestWithoutAmbiguousRetry_RetriesReplaySafeReads(t *testing.T) {
 			assert.Equal(t, int32(maxRetries), attempts.Load(), "a replayed read is safe, so it keeps its retries")
 		})
 		t.Run(tt.name+" timeout", func(t *testing.T) {
+			// The handler sleeps past the client's timeout, so the last
+			// one may still be in flight when do returns: join the
+			// starts before reading the count, so the assertion does
+			// not race the scheduler.
 			var attempts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				attempts.Add(1)
@@ -2970,6 +2978,7 @@ func TestWithoutAmbiguousRetry_RetriesReplaySafeReads(t *testing.T) {
 
 			_, err := client.do(forge.WithoutAmbiguousRetry(context.Background()), tt.method, "/repos/org/repo", nil)
 			require.Error(t, err)
+			require.Eventually(t, func() bool { return attempts.Load() >= maxRetries }, 5*time.Second, 5*time.Millisecond, "a replayed read is safe, so it keeps its retries")
 			assert.Equal(t, int32(maxRetries), attempts.Load(), "a replayed read is safe, so it keeps its retries")
 		})
 	}
@@ -3009,6 +3018,9 @@ func TestWithoutAmbiguousRetry_DoesNotRetryMutatingRequests(t *testing.T) {
 			assert.Equal(t, int32(1), attempts.Load())
 		})
 		t.Run(tt.name+" timeout", func(t *testing.T) {
+			// Same join as the read-timeout subtests above: the single
+			// handler goroutine may still be in flight when do returns,
+			// and the count must stay exact so a resend still fails.
 			var attempts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				attempts.Add(1)
@@ -3030,6 +3042,7 @@ func TestWithoutAmbiguousRetry_DoesNotRetryMutatingRequests(t *testing.T) {
 			assert.Contains(t, err.Error(), "not retried")
 			var nre *NotRetriedError
 			require.ErrorAs(t, err, &nre, "the not-retried write timeout is typed so failclass can classify it")
+			require.Eventually(t, func() bool { return attempts.Load() >= 1 }, 5*time.Second, 5*time.Millisecond, "the timed-out write reached the server")
 			assert.Equal(t, int32(1), attempts.Load())
 		})
 	}
