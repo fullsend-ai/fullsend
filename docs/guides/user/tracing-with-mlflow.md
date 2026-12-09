@@ -109,8 +109,9 @@ The authoritative cost figure is the runtime-reported `fullsend.cost_usd`
 attribute on `agent` spans (also in `run-telemetry.jsonl`), read with
 `fullsend.cost_status` on the same span. When the status is
 `not_reported` or `partial`, the value leaves cost out
-rather than recording it as free; a `reported` `0` is the runtime's own
-figure. In those cases, or when you need a list-price figure rather than the
+rather than recording it as free (a Claude model with no price carries
+Claude Code's guess at the default model's rate instead); a `reported` `0`
+is the runtime's own figure. In those cases, or when you need a list-price figure rather than the
 runtime's reported estimate, compute it from the persisted token fields
 — see [Computing dollar cost from token telemetry](../infrastructure/distributed-tracing.md#computing-dollar-cost-from-token-telemetry).
 On mixed-model traces, MLflow's native estimate should follow the

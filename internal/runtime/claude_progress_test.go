@@ -1974,9 +1974,10 @@ func TestParseClaudeStreamResultModelUsageWithoutTotalCost(t *testing.T) {
 
 // TestParseClaudeStreamResultCostBasis: a model whose costBasis is unknown
 // had no price, so its cost is not reported for the tokens it used. The
-// iteration is partial next to a priced model and not reported alone. With
-// no tokens, or no costBasis (Claude Code before 2.1.246), the cost is
-// reported (#10006).
+// iteration is partial next to a priced model and not reported alone. Its
+// costUSD, Claude Code's guess at the default model's rate, is kept, so the
+// models' costs still sum to the total. With no tokens, or no costBasis
+// (Claude Code before 2.1.246), the cost is reported (#10006).
 func TestParseClaudeStreamResultCostBasis(t *testing.T) {
 	entry := func(tokens int, cost float64, basis string) string {
 		s := fmt.Sprintf(`{"inputTokens":%d,"outputTokens":%d,"costUSD":%v`, tokens, tokens, cost)
@@ -1993,7 +1994,7 @@ func TestParseClaudeStreamResultCostBasis(t *testing.T) {
 		reported, missing bool
 		gatewayReported   bool
 	}{
-		{"a model with no price next to a priced one", 0.5, entry(100, 0, "unknown"), true, true, false},
+		{"a model with no price next to a priced one", 0.8, entry(100, 0.3, "unknown"), true, true, false},
 		{"a model with no price that used no tokens", 0.5, entry(0, 0, "unknown"), true, false, true},
 		{"a model priced by a modelPricing table", 0.75, entry(100, 0.25, "managed"), true, false, true},
 		{"no costBasis", 0.75, entry(100, 0.25, ""), true, false, true},
@@ -2013,20 +2014,29 @@ func TestParseClaudeStreamResultCostBasis(t *testing.T) {
 			if u := res.PerModelUsage["opus"]; !u.CostReported || u.CostUSD != 0.5 {
 				t.Errorf("opus: cost = %v, reported = %v; want 0.5, true", u.CostUSD, u.CostReported)
 			}
-			if u := res.PerModelUsage["gateway"]; u.CostReported != tc.gatewayReported || (!u.CostReported && u.CostUSD != 0) {
-				t.Errorf("gateway: cost = %v, reported = %v; want reported = %v, and a cost of 0 when not",
-					u.CostUSD, u.CostReported, tc.gatewayReported)
+			if u := res.PerModelUsage["gateway"]; u.CostReported != tc.gatewayReported {
+				t.Errorf("gateway: reported = %v, want %v", u.CostReported, tc.gatewayReported)
+			}
+			var sum float64
+			for _, u := range res.PerModelUsage {
+				sum += u.CostUSD
+			}
+			if math.Abs(sum-res.TotalCostUSD) > 1e-9 {
+				t.Errorf("models' costs sum to %v, total is %v: Claude Code's values must be kept", sum, res.TotalCostUSD)
 			}
 		})
 	}
 
 	t.Run("every model with no price", func(t *testing.T) {
-		line := `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0,"modelUsage":{"gateway":` +
-			entry(100, 0, "unknown") + `}}`
+		line := `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.3,"modelUsage":{"gateway":` +
+			entry(100, 0.3, "unknown") + `}}`
 		res := collectEvents(t, line)[0].(ResultEvent)
-		if res.CostReported || res.CostMissing || res.TotalCostUSD != 0 {
-			t.Errorf("cost = %v, reported = %v, missing = %v; want 0, false, false",
+		if res.CostReported || res.CostMissing || res.TotalCostUSD != 0.3 {
+			t.Errorf("cost = %v, reported = %v, missing = %v; want 0.3 (Claude Code's guess, kept), false, false",
 				res.TotalCostUSD, res.CostReported, res.CostMissing)
+		}
+		if u := res.PerModelUsage["gateway"]; u.CostReported || u.CostUSD != 0.3 {
+			t.Errorf("gateway: cost = %v, reported = %v; want 0.3, false", u.CostUSD, u.CostReported)
 		}
 		if res.InputTokens != 100 {
 			t.Errorf("input tokens = %d, want 100: the tokens still count", res.InputTokens)

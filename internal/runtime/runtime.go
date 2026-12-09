@@ -77,10 +77,10 @@ type ModelUsage struct {
 	CostUSD         float64 `json:"cost_usd"`
 	// CostReported is true when a record added to this entry carried a cost
 	// from its runtime (#10006). A record that carried none has a cost of 0,
-	// so an entry that is not reported always has a CostUSD of 0. A pi
-	// sub-agent's record says so for its own process, so it can differ from
-	// the parent's. Like RunMetrics.CostReported, it is not written to
-	// metrics.json.
+	// except a Claude model with no price, which keeps Claude Code's guess
+	// at the default model's rate. A pi sub-agent's record says so for its
+	// own process, so it can differ from the parent's. Like
+	// RunMetrics.CostReported, it is not written to metrics.json.
 	CostReported bool `json:"-"`
 	// CostMissing is true when the cost was reported for some records added
 	// to this entry but not for others that used tokens, so CostUSD covers

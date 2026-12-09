@@ -135,7 +135,8 @@ type ResultEvent struct {
 	// CostMissing is true when the cost was reported for some usage but not
 	// for other usage that used tokens, such as a pi or OpenCode message
 	// from a model with no price after a fallback. The cost is then partial:
-	// TotalCostUSD covers only the usage that was priced (#10006).
+	// TotalCostUSD covers only the usage that was priced, plus on Claude its
+	// guess at the default model's rate for a model with no price (#10006).
 	CostMissing bool
 }
 

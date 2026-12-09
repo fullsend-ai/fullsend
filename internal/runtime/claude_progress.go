@@ -198,7 +198,8 @@ type resultEvent struct {
 const claudeCrashSubtype = "error_during_execution"
 
 // claudeCostBasisUnknown is the costBasis of a modelUsage entry whose model
-// matched no price table, so its costUSD is not a price.
+// matched no price table, so its costUSD is Claude Code's guess at the
+// default model's rate, not a price for the model.
 const claudeCostBasisUnknown = "unknown"
 
 // claudeModelUsage is one model's entry in the result event's modelUsage
@@ -224,11 +225,12 @@ type claudeModelUsage struct {
 // Otherwise the parent-only usage block and the parser's reasoningTokens are
 // used as before. Requests is left zero: the result event has no counterpart for it.
 // The cost counts as reported only when the result carries total_cost_usd;
-// without it each model's cost is 0 too, as a cost not reported always is.
-// A crash result's total of 0 is not a cost: it may be zeroed. A model whose
-// costBasis is unknown had no price, so its cost is not reported for the
-// tokens it used, and the iteration's status merges the models' the way
-// ModelUsage.Add does.
+// without it each model's cost is 0 too. A crash result's total of 0 is
+// not a cost: it may be zeroed. A model whose costBasis is unknown had no
+// price, so its cost is not reported for the tokens it used. Its costUSD, a
+// guess at the default model's rate, is kept, so the values are Claude
+// Code's. The iteration's status merges the models' the way ModelUsage.Add
+// does.
 func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 	res := ResultEvent{
 		NumTurns:                 re.NumTurns,
@@ -260,7 +262,10 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 		res.ReasoningTokens += u.ThinkingTokens
 		// Each model's costUSD comes in the same result as total_cost_usd,
 		// so it is reported when that is, unless the model had no price
-		// for the tokens it used. A cost that is not reported is 0.
+		// for the tokens it used. Its costUSD is then Claude Code's guess
+		// at the default model's rate. It is kept, so the entries still sum
+		// to the total, and only the status says it is not a price. Without
+		// total_cost_usd each model's cost is 0, like the iteration's.
 		entry := ModelUsage{
 			InputTokens:              u.InputTokens,
 			OutputTokens:             u.OutputTokens,
@@ -270,7 +275,7 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 		}
 		entry.CostReported = res.CostReported &&
 			(u.CostBasis != claudeCostBasisUnknown || !entry.used())
-		if !entry.CostReported {
+		if !res.CostReported {
 			entry.CostUSD = 0
 		}
 		res.PerModelUsage[model] = entry
@@ -278,9 +283,6 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 	}
 	if res.CostReported {
 		res.CostReported, res.CostMissing = all.CostReported, all.CostMissing
-		if !res.CostReported {
-			res.TotalCostUSD = 0
-		}
 	}
 	return res
 }
