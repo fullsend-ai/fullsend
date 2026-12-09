@@ -495,12 +495,14 @@ func checkTrustedCAPaths(repoRoot string, entries []configEntry) error {
 // checkCADirEntries inspects the lookup entries of a CA directory: a
 // certificate symlink that resolves into the target repository would let the
 // downloaded checkout supply a trusted certificate even though the directory
-// itself is outside it. A directory that does not exist or cannot be read
-// holds no certificates for Git to use and is left alone.
+// itself is outside it. A directory that does not exist holds no certificates
+// for Git to use and is left alone. A directory that cannot be listed fails
+// closed: a searchable but unreadable directory still lets OpenSSL open
+// hash-named entries, so its contents cannot be ruled out.
 func (r *caRepoRoot) checkCADirEntries(key, dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return nil
 		}
 		return fmt.Errorf("trusted git config %q: reading CA directory %q: %w", key, dir, err)
@@ -509,7 +511,10 @@ func (r *caRepoRoot) checkCADirEntries(key, dir string) error {
 		if entry.Type()&os.ModeSymlink == 0 {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
+		// Append the name without cleaning: filepath.Join would fold ".." in
+		// dir lexically and check a different location from the one ReadDir
+		// and OpenSSL use when a symlink precedes the "..".
+		path := dir + string(filepath.Separator) + entry.Name()
 		enters, err := r.pathEnters(path)
 		if err != nil {
 			return fmt.Errorf("trusted git config %q: CA directory entry %q has a destination that cannot be established outside the target repository: %w", key, path, err)

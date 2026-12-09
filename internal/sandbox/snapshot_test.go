@@ -559,6 +559,23 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 			want: "resolves inside the target repository",
 		},
 		{
+			name: "directory entry symlinked into the repository behind a symlink and dotdot",
+			key:  caPath,
+			value: func(r *gitRepo) string {
+				ca := writeFile(t, r.dir, "certs/ca.pem", "ca")
+				base := t.TempDir()
+				// base/link/../certs names other/certs, not base/certs, which
+				// does not exist; a lexically cleaned path would miss the entry.
+				other := filepath.Join(t.TempDir(), "other")
+				require.NoError(t, os.MkdirAll(filepath.Join(other, "sub"), 0o755))
+				require.NoError(t, os.MkdirAll(filepath.Join(other, "certs"), 0o755))
+				require.NoError(t, os.Symlink(ca, filepath.Join(other, "certs", "5d30f3c5.0")))
+				require.NoError(t, os.Symlink(filepath.Join(other, "sub"), filepath.Join(base, "link")))
+				return base + "/link/../certs"
+			},
+			want: "resolves inside the target repository",
+		},
+		{
 			name: "symlink loop",
 			key:  caInfo,
 			value: func(r *gitRepo) string {
@@ -610,6 +627,24 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		_, err := CaptureRepositorySnapshot(r.dir)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "inside the target repository")
+	})
+
+	t.Run("unlistable CA directory fails closed", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root bypasses permission checks")
+		}
+		r := newGitRepo(t)
+		r.commitFile("file.txt", "x")
+		// Searchable but not readable: OpenSSL can still open hash-named
+		// entries even though the directory cannot be listed.
+		dir := filepath.Join(t.TempDir(), "certs")
+		require.NoError(t, os.Mkdir(dir, 0o755))
+		require.NoError(t, os.Chmod(dir, 0o111))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		r.git("config", caPath, dir)
+		_, err := CaptureRepositorySnapshot(r.dir)
+		require.ErrorIs(t, err, os.ErrPermission)
+		assert.Contains(t, err.Error(), "reading CA directory")
 	})
 
 	t.Run("outside the repository and empty are kept", func(t *testing.T) {
