@@ -149,6 +149,15 @@ type artifactResolution struct {
 // unknown.
 const unknownSourceRule = "using the strictest of artifacts.content and every artifacts.by_source entry"
 
+// artifactSettingError marks an invalid artifacts.content or
+// artifacts.by_source setting, as distinct from an unreadable config file or
+// event. The runner records the strictest level for it and keeps going;
+// prepare-artifacts still fails closed on it.
+type artifactSettingError struct{ err error }
+
+func (e *artifactSettingError) Error() string { return e.err.Error() }
+func (e *artifactSettingError) Unwrap() error { return e.err }
+
 // resolveArtifactLevel loads config.yaml the way fullsend run does for
 // runtime selection and resolves the level for the run's source. The
 // source comes from a valid normalized event or a native GitHub event
@@ -175,12 +184,12 @@ func resolveArtifactLevel(fullsendDir, eventFile string, jiraAccess ...bool) (ar
 	}
 	res.level, err = config.ResolveArtifactContent(rc.perRepo, source)
 	if err != nil {
-		return artifactResolution{}, err
+		return artifactResolution{}, &artifactSettingError{err: err}
 	}
 	if len(jiraAccess) > 0 && jiraAccess[0] {
 		jiraLevel, err := config.ResolveArtifactContent(rc.perRepo, "jira")
 		if err != nil {
-			return artifactResolution{}, err
+			return artifactResolution{}, &artifactSettingError{err: err}
 		}
 		res.level = config.StricterArtifactContent(res.level, jiraLevel)
 		res.jiraAccess = true

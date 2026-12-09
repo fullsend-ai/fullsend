@@ -1329,11 +1329,25 @@ fullsend eval-measure "${MEASURE_ARGS[@]}" || true
 # removed, and GitLab finds no artifact files (a warning, not a job
 # failure).
 _FS_ARTIFACT_DIR="${CI_PROJECT_DIR}/fullsend-artifact"
-if _FS_ARTIFACT_LEVEL=$(fullsend prepare-artifacts \
+# The runner-recorded policy carries the Jira restrictions of a Jira-enabled
+# fix. Only a CLI that ships --run-policy-file can honor it. An older CLI never
+# records one (it also predates Jira-enabled fixes), so it keeps the original
+# invocation. A policy recorded for a CLI that cannot read it is never ignored:
+# the upload is withheld.
+_FS_PREPARE_POLICY_ARGS=()
+_FS_PREPARE_POLICY_SUPPORTED=false
+_FS_PREPARE_POLICY_UNREADABLE=false
+if fullsend prepare-artifacts --help 2>/dev/null | grep -F -- '--run-policy-file' >/dev/null; then
+  _FS_PREPARE_POLICY_SUPPORTED=true
+  _FS_PREPARE_POLICY_ARGS+=(--run-policy-file "${_FS_ARTIFACT_POLICY_FILE}")
+elif [ -s "${_FS_ARTIFACT_POLICY_FILE}" ]; then
+  _FS_PREPARE_POLICY_UNREADABLE=true
+fi
+if [ "${_FS_PREPARE_POLICY_UNREADABLE}" != "true" ] && _FS_ARTIFACT_LEVEL=$(fullsend prepare-artifacts \
   --output-dir "${CI_PROJECT_DIR}/output" \
   --artifact-dir "${_FS_ARTIFACT_DIR}" \
   --fullsend-dir .fullsend \
-  --run-policy-file "${_FS_ARTIFACT_POLICY_FILE}" \
+  ${_FS_PREPARE_POLICY_ARGS[@]+"${_FS_PREPARE_POLICY_ARGS[@]}"} \
   ${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}); then
   echo "Run artifact content level: ${_FS_ARTIFACT_LEVEL}"
   # GitLab archives an empty directory that matches artifacts: paths, so
@@ -1345,11 +1359,17 @@ else
   rm -rf -- "${_FS_ARTIFACT_DIR}"
   # Tell apart a missing binary (a failed install), a CLI that predates
   # the command (cobra exits non-zero for an unknown subcommand even with
-  # --help) and a failed resolution.
+  # --help), a CLI whose run and prepare-artifacts disagree about the policy
+  # file, a run that stopped before recording its policy, and a failed
+  # resolution.
   if ! command -v fullsend >/dev/null 2>&1; then
     echo "WARNING: the fullsend CLI is not installed (did install-fullsend-cli.sh fail?), so no run artifact is uploaded" >&2
+  elif [ "${_FS_PREPARE_POLICY_UNREADABLE}" = "true" ]; then
+    echo "WARNING: fullsend version mismatch: the run recorded an artifact policy, but the installed fullsend CLI has a prepare-artifacts command without --run-policy-file, so the policy cannot be applied and no run artifact is uploaded; install-fullsend-cli.sh must pin a fullsend release at least as new as this script (re-sync the .fullsend scaffold)" >&2
   elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then
     echo "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded; install-fullsend-cli.sh must pin a fullsend release at least as new as this script (re-sync the .fullsend scaffold)" >&2
+  elif [ "${_FS_PREPARE_POLICY_SUPPORTED}" = "true" ] && [ ! -s "${_FS_ARTIFACT_POLICY_FILE}" ]; then
+    echo "WARNING: fullsend run stopped before it recorded its artifact policy, so it is unknown whether Jira access was enabled; the run artifact is withheld on purpose to protect private data (see the fullsend run log for the startup failure)" >&2
   else
     echo "WARNING: run artifact level could not be resolved; no run artifact is uploaded" >&2
   fi

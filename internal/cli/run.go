@@ -1218,7 +1218,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	jiraAccess := fixOrigin != nil && fixOrigin.Status == "available"
 	progressVerbosity, progressRule := resolveRunProgressVerbosity(runCfg, absFullsendDir, eventFile, jiraAccess)
 	if oFlags.artifactPolicyFile != "" {
-		if err := writeRunArtifactPolicy(oFlags.artifactPolicyFile, absFullsendDir, eventFile, jiraAccess); err != nil {
+		if err := writeRunArtifactPolicy(oFlags.artifactPolicyFile, absFullsendDir, eventFile, jiraAccess, printer); err != nil {
 			return err
 		}
 	}

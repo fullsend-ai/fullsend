@@ -33,7 +33,7 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--model` | Override the harness/agent model for this run (alias, model id, or `provider/id` on pi, codex, and opencode — codex takes OpenAI ids and `gateway/<model>` only); also `FULLSEND_MODEL` |
 | `--effort` | Override the harness effort level for this run (`low`…`max`); also `FULLSEND_EFFORT` |
 | `--output-dir` | Base directory for run output (default: `/tmp/fullsend`) |
-| `--artifact-policy-file` | Write the resolved artifact policy before sandbox startup. CI uses a fresh host-only file outside the target repository and output directory, then passes it to `prepare-artifacts --run-policy-file`. Missing, empty or invalid policy files withhold uploads, including when the run fails before it records the policy. |
+| `--artifact-policy-file` | Write the resolved artifact policy before sandbox startup. CI uses a fresh host-only file outside the target repository and output directory, then passes it to `prepare-artifacts --run-policy-file`. Missing, empty or invalid policy files withhold uploads, including when the run fails before it records the policy. An invalid `artifacts.content` or `artifacts.by_source` setting prints a warning and records content `none` instead of stopping the run; failing to write the file still stops it. |
 | `--target-repo` | Path to the target repository; see the layout and setting restrictions below |
 | `--fullsend-binary` | Path to a Linux fullsend binary to copy into the sandbox |
 | `--env-file` | Load environment variables from a dotenv file (repeatable) |
