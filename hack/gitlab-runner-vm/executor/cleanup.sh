@@ -21,8 +21,11 @@ if [ -n "${JOB_ID}" ]; then
     CONTAINER_NAME=$(cat "${STATE_FILE}")
     if [[ "${CONTAINER_NAME}" =~ ^runner-[0-9]+$ ]]; then
       echo "Cleaning up container: ${CONTAINER_NAME}"
-      podman stop --time 10 "${CONTAINER_NAME}" 2>/dev/null || true
-      podman rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+      # The job script has already finished, so nothing needs a graceful
+      # stop. PID 1 is `sleep infinity`, which ignores SIGTERM, so any
+      # nonzero stop timeout is always waited out in full (#10209). -t 0
+      # kills it immediately.
+      podman rm -f -t 0 -- "${CONTAINER_NAME}" 2>/dev/null || true
     else
       # Skip only the podman calls — the staging copy of the gateway mTLS
       # material below must still be removed.
