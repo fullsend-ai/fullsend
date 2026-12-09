@@ -213,7 +213,7 @@ split. The output says what was left out:
 | `comments[].truncated` | `--max-comment-chars` clipped this comment |
 | `comments_total` | Comments read from the tracker |
 | `comments_omitted` | Oldest comments that `--max-comments` dropped |
-| `comments_complete` | `false` when the tracker's pagination cap stopped the listing before the last comment (Jira reads up to 10,000 comments; GitHub and GitLab fail instead of returning a partial list) |
+| `comments_complete` | `false` when the tracker's pagination cap stopped the listing before the last comment and `--max-comments` did not retrieve every comment (Jira reads up to 10,000 comments; GitHub and GitLab fail instead of returning a partial list) |
 | `comments_truncated` | `true` when any comment on the issue is missing from `comments`: `comments_omitted` is above 0 or `comments_complete` is `false` |
 
 ```bash

@@ -186,6 +186,20 @@ func TestRunIssuesGet_IncompleteJiraCommentsBounded(t *testing.T) {
 	assert.True(t, result.CommentsTruncated)
 }
 
+func TestRunIssuesGet_IncompleteJiraCommentsBoundedRetrievesAll(t *testing.T) {
+	tc, fake := newJiraContextTracker(t, 6)
+	// The listing is incomplete, but --max-comments exceeds the total, so
+	// the newest-comments fallback returns every comment.
+	fake.IncompleteComments = map[string]bool{"PROJ-5": true}
+	fake.IncompleteCommentsRead = map[string]int{"PROJ-5": 3}
+	result, _ := runGetJSON(t, issuesGetConfig{project: "PROJ", number: 5, testClient: tc, maxComments: 10})
+	assert.Len(t, result.Comments, 6)
+	assert.Equal(t, 6, result.CommentsTotal)
+	assert.Equal(t, 0, result.CommentsOmitted)
+	assert.True(t, result.CommentsComplete)
+	assert.False(t, result.CommentsTruncated)
+}
+
 func TestRunIssuesGet_BodyClipping(t *testing.T) {
 	fc := forge.NewFakeClient()
 	_, err := fc.CreateIssue(context.Background(), "acme", "widgets", "T", "héllo wörld")

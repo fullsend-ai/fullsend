@@ -130,7 +130,8 @@ type issueGetResult struct {
 	// left out of Comments.
 	CommentsOmitted int `json:"comments_omitted"`
 	// CommentsComplete reports that the tracker listing was read to the
-	// end; false when the tracker's pagination cap stopped it (Jira).
+	// end; false when the tracker's pagination cap stopped it (Jira) and
+	// the newest-comments fallback did not retrieve every comment.
 	CommentsComplete bool `json:"comments_complete"`
 	// CommentsTruncated is true when Comments lacks any comment on the
 	// issue: CommentsOmitted > 0 or !CommentsComplete.
@@ -328,6 +329,9 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 			if err != nil {
 				return fmt.Errorf("listing newest comments: %w", err)
 			}
+			// The fallback knows the issue's real total, so completeness
+			// now means every comment was retrieved.
+			commentsComplete = len(comments) >= total
 		}
 	}
 
