@@ -13,10 +13,19 @@ NAMESPACE="${NAMESPACE:-}"
 VM_USER="${VM_USER:-fedora}"
 KNOWN_HOSTS_FILE="${XDG_CACHE_HOME:-${HOME}/.cache}/fullsend/virtctl-runner-vm/known_hosts"
 
+usage() {
+  awk 'NR == 1 { next } /^[^#]/ { exit } { sub(/^# ?/, ""); print }' "$0"
+}
+
 die() {
   echo "ERROR: $*" >&2
   exit 1
 }
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  usage
+  exit 0
+fi
 
 [[ -n "${NAMESPACE}" ]] || die "NAMESPACE is required"
 [[ "${VM_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "VM_USER must be a plain Unix user name"

@@ -170,9 +170,14 @@ if [[ "${graph_root_rc}" -ne 0 || "${graph_root}" != /* ]]; then
 fi
 
 check_capacity() {
-  local path="$1" label="$2" output percent inode_output inode_percent
+  local path="$1" label="$2" use_runner_user="${3:-false}"
+  local output percent inode_output inode_percent
 
-  output="$(df -P "${path}" 2>&1)"
+  if [[ "${use_runner_user}" == "true" ]]; then
+    output="$(sudo -n -u "${runner_user}" df -P "${path}" 2>&1)"
+  else
+    output="$(df -P "${path}" 2>&1)"
+  fi
   if [[ "$?" -ne 0 ]]; then
     abort "Could not inspect disk usage for ${label}: ${output}"
   fi
@@ -181,7 +186,11 @@ check_capacity() {
     abort "The filesystem for ${label} is full (${percent}% used); free space before repair"
   fi
 
-  inode_output="$(df -Pi "${path}" 2>&1)"
+  if [[ "${use_runner_user}" == "true" ]]; then
+    inode_output="$(sudo -n -u "${runner_user}" df -Pi "${path}" 2>&1)"
+  else
+    inode_output="$(df -Pi "${path}" 2>&1)"
+  fi
   if [[ "$?" -ne 0 ]]; then
     abort "Could not inspect inode usage for ${label}: ${inode_output}"
   fi
@@ -194,7 +203,7 @@ check_capacity() {
 }
 
 check_capacity / ROOT
-check_capacity "${graph_root}" PODMAN_STORAGE
+check_capacity "${graph_root}" PODMAN_STORAGE true
 
 secret_dir="${graph_root%/}/secrets"
 index_file="${secret_dir}/secrets.json"
@@ -339,9 +348,48 @@ fi
 
 stamp="$(date +%Y%m%d%H%M%S)-$$"
 backup_file() {
-  local path="$1" backup="${1}.broken-${stamp}"
-  if [[ -e "${path}" ]]; then
-    [[ ! -e "${backup}" ]] || abort "Backup path already exists: ${backup}"
+  local path="$1" backup="${1}.broken-${stamp}" source_state backup_state
+
+  if ! source_state="$(sudo -n -u "${runner_user}" python3 -c '
+import os, sys
+try:
+    os.stat(sys.argv[1])
+except FileNotFoundError:
+    print("absent")
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(5)
+else:
+    print("present")
+' "${path}" 2>&1)"; then
+    abort "Could not inspect ${path} as ${runner_user}: ${source_state}"
+  fi
+  if [[ "${source_state}" != "present" && "${source_state}" != "absent" ]]; then
+    abort "Could not inspect ${path} as ${runner_user}: unexpected result ${source_state}"
+  fi
+
+  if ! backup_state="$(sudo -n -u "${runner_user}" python3 -c '
+import os, sys
+try:
+    os.stat(sys.argv[1])
+except FileNotFoundError:
+    print("absent")
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(5)
+else:
+    print("present")
+' "${backup}" 2>&1)"; then
+    abort "Could not inspect ${backup} as ${runner_user}: ${backup_state}"
+  fi
+  if [[ "${backup_state}" != "present" && "${backup_state}" != "absent" ]]; then
+    abort "Could not inspect ${backup} as ${runner_user}: unexpected result ${backup_state}"
+  fi
+
+  if [[ "${backup_state}" == "present" ]]; then
+    abort "Backup path already exists: ${backup}"
+  fi
+  if [[ "${source_state}" == "present" ]]; then
     if ! sudo -n -u "${runner_user}" mv -- "${path}" "${backup}"; then
       abort "Could not move ${path} to ${backup}; runner remains stopped"
     fi

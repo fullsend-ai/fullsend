@@ -621,8 +621,9 @@ NAMESPACE=my-namespace ./virtctl-check-runner-vms-drained.sh
 
 `✓` means the VM has no executor process or `runner-*` / `openshell-*`
 container. `x` means it is busy or the remote check could not confirm it is
-drained. `? (SSH failed)` means the SSH command failed before returning a
-drain result.
+drained. `? (unexpected SSH response)` means SSH returned output without a
+recognized drain marker. `? (SSH failed)` means the SSH command failed before
+returning a drain result.
 
 For an agent-review bundle, stop the target VM's runner service, then run:
 

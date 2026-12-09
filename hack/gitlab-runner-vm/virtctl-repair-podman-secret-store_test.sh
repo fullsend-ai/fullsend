@@ -43,13 +43,24 @@ STUB
 
 cat > "${SHIM_DIR}/sudo" <<'STUB'
 #!/usr/bin/env bash
+effective_user="${TEST_SSH_USER:-fedora}"
 while (($#)); do
   case "$1" in
     -n) shift ;;
-    -u) shift 2 ;;
+    -u) effective_user="$2"; shift 2 ;;
     *) break ;;
   esac
 done
+if [[ "$*" == *"${TEST_STATE}/graphroot"* && "${effective_user}" != "${TEST_RUNNER_USER:-runner}" ]]; then
+  echo "permission denied: private GraphRoot belongs to ${TEST_RUNNER_USER:-runner}" >&2
+  exit 1
+fi
+if [[ "${1:-}" == "python3" && "$*" == *"os.stat"* ]]; then
+  printf '%s|path-state|%s\n' "${effective_user}" "${!#}" >> "${TEST_STATE}/sudo.log"
+else
+  printf '%s|%s\n' "${effective_user}" "$*" >> "${TEST_STATE}/sudo.log"
+fi
+export EFFECTIVE_USER="${effective_user}"
 exec "$@"
 STUB
 
@@ -75,6 +86,18 @@ STUB
 cat > "${SHIM_DIR}/pgrep" <<'STUB'
 #!/usr/bin/env bash
 exit 1
+STUB
+
+cat > "${SHIM_DIR}/df" <<'STUB'
+#!/usr/bin/env bash
+[[ "$#" -eq 2 ]] || exit 2
+case "${1}" in -P|-Pi) ;; *) exit 2 ;; esac
+if [[ "${2}" == "${TEST_STATE}/graphroot" && "${EFFECTIVE_USER:-}" != "${TEST_RUNNER_USER:-runner}" ]]; then
+  echo "permission denied: private GraphRoot belongs to ${TEST_RUNNER_USER:-runner}" >&2
+  exit 1
+fi
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/test 100 1 99 1%% %s\n' "${2}"
 STUB
 
 cat > "${SHIM_DIR}/podman" <<'STUB'
@@ -128,6 +151,8 @@ setup_case() {
   local json_state="$1"
   CASE_STATE="${TEST_ROOT}/${json_state}-$(date +%s%N)"
   mkdir -p "${CASE_STATE}/home" "${CASE_STATE}/graphroot/secrets/filedriver"
+  chmod 700 "${CASE_STATE}/graphroot" "${CASE_STATE}/graphroot/secrets" \
+    "${CASE_STATE}/graphroot/secrets/filedriver"
   echo active > "${CASE_STATE}/service-state"
   case "${json_state}" in
     malformed)
@@ -138,12 +163,15 @@ setup_case() {
       ;;
   esac
   printf '{"data":{}}\n' > "${CASE_STATE}/graphroot/secrets/filedriver/secretsdata.json"
+  chmod 600 "${CASE_STATE}/graphroot/secrets/secrets.json" \
+    "${CASE_STATE}/graphroot/secrets/filedriver/secretsdata.json"
 }
 
 run_repair() {
   local podman_mode="$1"
   RUN_RC=0
   RUN_OUT="$(TEST_STATE="${CASE_STATE}" PODMAN_LS_MODE="${podman_mode}" \
+    TEST_SSH_USER=fedora TEST_RUNNER_USER=runner \
     HOME="${CASE_STATE}/home" XDG_CACHE_HOME="${CASE_STATE}/cache" \
     PATH="${SHIM_DIR}:${PATH}" NAMESPACE=test VM_NAME=fullsend-gitlab-runner-01 \
     CONFIRM_RUNNER_PAUSED=yes bash "${REPAIR}" 2>&1)" || RUN_RC=$?
@@ -158,10 +186,18 @@ has_backups() {
   [[ "${#index_backups[@]}" -eq 1 && "${#data_backups[@]}" -eq 1 ]]
 }
 
+has_runner_storage_checks() {
+  grep -Fq -- "runner|df -P ${CASE_STATE}/graphroot" "${CASE_STATE}/sudo.log" \
+    && grep -Fq -- "runner|df -Pi ${CASE_STATE}/graphroot" "${CASE_STATE}/sudo.log" \
+    && grep -Fq -- "runner|path-state|${CASE_STATE}/graphroot/secrets/secrets.json" "${CASE_STATE}/sudo.log" \
+    && grep -Fq -- "runner|path-state|${CASE_STATE}/graphroot/secrets/filedriver/secretsdata.json" "${CASE_STATE}/sudo.log"
+}
+
 setup_case malformed
 run_repair invalid-character
 if [[ "${RUN_RC}" -eq 0 ]] && grep -Fq 'RESULT=REPAIRED' <<< "${RUN_OUT}" \
   && has_backups \
+  && has_runner_storage_checks \
   && python3 -c 'import json,sys; json.load(open(sys.argv[1]))' \
     "${CASE_STATE}/graphroot/secrets/secrets.json"; then
   pass "repairs malformed nonempty JSON when Podman reports an invalid character"
