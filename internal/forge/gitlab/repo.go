@@ -192,6 +192,7 @@ func (c *LiveClient) ListOrgRepos(ctx context.Context, org string, includePrivat
 				FullName:      p.PathWithNamespace,
 				DefaultBranch: p.DefaultBranch,
 				Private:       private,
+				Visibility:    p.Visibility,
 				Archived:      false,
 				Fork:          false,
 			})
@@ -232,6 +233,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		FullName:      p.PathWithNamespace,
 		DefaultBranch: p.DefaultBranch,
 		Private:       p.Visibility != "public",
+		Visibility:    p.Visibility,
 		Archived:      p.Archived,
 		Fork:          p.ForkedFromProject != nil,
 		CIConfigPath:  p.CIConfigPath,
@@ -285,6 +287,7 @@ func (c *LiveClient) CreateRepo(ctx context.Context, org, name, description stri
 		FullName:      p.PathWithNamespace,
 		DefaultBranch: p.DefaultBranch,
 		Private:       p.Visibility != "public",
+		Visibility:    p.Visibility,
 	}, nil
 }
 

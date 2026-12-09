@@ -212,6 +212,9 @@ const ForceCommitFixedBaseSHA = "0000000000000000000000000000000000000001"
 // Pre-populate its fields to control return values, and inspect
 // recorder slices after the test to verify which calls were made.
 type FakeClient struct {
+	versionedFileRevisions map[string]string
+	versionedFileSequence  uint64
+
 	mu sync.Mutex
 
 	// Pre-populated data
@@ -620,17 +623,31 @@ func (f *FakeClient) UpdateRepoVisibility(_ context.Context, owner, repo string,
 	fullName := owner + "/" + repo
 	for i := range f.Repos {
 		if f.Repos[i].FullName == fullName {
-			f.Repos[i].Private = private
+			setFakeRepoPrivate(&f.Repos[i], private)
 			return nil
 		}
 	}
 	for i := range f.CreatedRepos {
 		if f.CreatedRepos[i].FullName == fullName {
-			f.CreatedRepos[i].Private = private
+			setFakeRepoPrivate(&f.CreatedRepos[i], private)
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: %s/%s", ErrNotFound, owner, repo)
+}
+
+// setFakeRepoPrivate keeps a seeded Visibility in step with Private, the way
+// GitLab's own update does, so a stale "private" cannot outlive a change to
+// public. A repository seeded without a Visibility keeps none.
+func setFakeRepoPrivate(r *Repository, private bool) {
+	r.Private = private
+	if r.Visibility == "" {
+		return
+	}
+	r.Visibility = "public"
+	if private {
+		r.Visibility = "private"
+	}
 }
 
 func (f *FakeClient) DeleteRepo(_ context.Context, owner, repo string) error {
@@ -2821,6 +2838,9 @@ func cloneProtectedBranchRule(rule *ProtectedBranchRule) *ProtectedBranchRule {
 	}
 	if rule.MergeAccessLevels != nil {
 		out.MergeAccessLevels = append([]ProtectedBranchAccess(nil), rule.MergeAccessLevels...)
+	}
+	if rule.UnprotectAccessLevels != nil {
+		out.UnprotectAccessLevels = append([]ProtectedBranchAccess(nil), rule.UnprotectAccessLevels...)
 	}
 	return &out
 }

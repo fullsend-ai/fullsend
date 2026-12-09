@@ -879,6 +879,10 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 			return pack(fc.ListDirectoryContents(ctx, "o", "r", "p", "main", false))
 		},
 		"ListRepositoryFiles": func(fc *FakeClient) []any { return pack(fc.ListRepositoryFiles(ctx, "o", "r")) },
+		"ReadVersionedFile":   func(fc *FakeClient) []any { return pack(fc.ReadVersionedFile(ctx, "o", "r", "b", "p")) },
+		"WriteFileIfRevision": func(fc *FakeClient) []any {
+			return pack(fc.WriteFileIfRevision(ctx, "o", "r", "b", "p", "", "m", []byte("c")))
+		},
 		"GetFileContentAtRef": func(fc *FakeClient) []any { return pack(fc.GetFileContentAtRef(ctx, "o", "r", "p", "main")) },
 		"CommitFiles": func(fc *FakeClient) []any {
 			return pack(fc.CommitFiles(ctx, "o", "r", "m", []TreeFile{{Path: "p", Content: []byte("c"), Mode: "100644"}}))
@@ -2715,6 +2719,23 @@ func TestFakeClient_UpdateRepoVisibility(t *testing.T) {
 		err = fc.UpdateRepoVisibility(ctx, "org", "new-repo", false)
 		require.NoError(t, err)
 		assert.False(t, fc.CreatedRepos[0].Private)
+	})
+
+	t.Run("keeps a seeded visibility level in step", func(t *testing.T) {
+		fc := &FakeClient{
+			Repos: []Repository{
+				{Name: "repo", FullName: "org/repo", Private: true, Visibility: "internal"},
+				{Name: "plain", FullName: "org/plain", Private: true},
+			},
+		}
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "repo", false))
+		assert.Equal(t, "public", fc.Repos[0].Visibility)
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "repo", true))
+		assert.Equal(t, "private", fc.Repos[0].Visibility)
+
+		// A repository seeded without a level keeps none.
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "plain", false))
+		assert.Empty(t, fc.Repos[1].Visibility)
 	})
 
 	t.Run("returns ErrNotFound for missing repo", func(t *testing.T) {
