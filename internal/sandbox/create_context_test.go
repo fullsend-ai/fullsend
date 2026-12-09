@@ -282,9 +282,10 @@ func TestCreateWithRetryContext_UnknownExistenceAfterBlockedDeleteDoesNotRecreat
 	dir := t.TempDir()
 	callsFile := filepath.Join(dir, "calls.log")
 	countFile := filepath.Join(dir, "get.count")
-	// get: calls 1-2 (first attempt's existence check and poll) report
-	// Provisioning, call 3 (the check after the failed cleanup) fails with a
-	// gateway connection error, later calls report Ready.
+	// The fake create succeeds, so there is no initial existence check. get:
+	// call 1 (the only readiness poll of the first attempt) reports
+	// Provisioning, call 2 (the check after the failed cleanup) fails with a
+	// gateway connection error, later calls (the adopted wait) report Ready.
 	script := `#!/bin/sh
 case "$2" in
   create)
@@ -294,8 +295,8 @@ case "$2" in
   get)
     echo get >> ` + callsFile + `
     n=$(cat ` + countFile + ` 2>/dev/null || echo 0); n=$((n+1)); echo $n > ` + countFile + `
-    if [ "$n" -le 2 ]; then echo "Phase: Provisioning"
-    elif [ "$n" -eq 3 ]; then echo "Error: transport error: connection refused" >&2; exit 1
+    if [ "$n" -eq 1 ]; then echo "Phase: Provisioning"
+    elif [ "$n" -eq 2 ]; then echo "Error: transport error: connection refused" >&2; exit 1
     else echo "Phase: Ready"; fi
     ;;
   delete)
@@ -312,12 +313,13 @@ exit 0
 	RetrySleepFn = func(time.Duration) {}
 	t.Cleanup(func() { RetrySleepFn = orig })
 
-	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 3, 500*time.Millisecond, false)
+	err := CreateWithRetryContext(context.Background(), "test-sandbox", nil, "", "", 2, 500*time.Millisecond, false)
 
 	require.NoError(t, err)
 	data, readErr := os.ReadFile(callsFile)
 	require.NoError(t, readErr)
-	assert.Equal(t, 1, strings.Count(string(data), "create\n"), "no second create when existence is unknown")
+	assert.Equal(t, "create\nget\ndelete\nget\nget\n", string(data),
+		"no second create when existence is unknown; the adopted wait polls until Ready")
 }
 
 // A failed delete of a sandbox that no longer exists does not block the
