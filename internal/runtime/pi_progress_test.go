@@ -287,9 +287,6 @@ func TestParsePiStream_SessionID(t *testing.T) {
 	assert.Len(t, events, 4) // InitEvent + TextEvent + TokensEvent + ResultEvent
 }
 
-// TestParsePiStream_CostReported: pi reports a cost when an assistant
-// message's usage carries a cost object, even a total of 0, and none when no
-// message does (#10006).
 // TestParsePiStream_CostMissing: a stream where one message was priced and
 // another used tokens for a cost of 0, such as after a fallback to a model
 // with no price, is partial (#10006).
@@ -330,6 +327,10 @@ func TestParsePiStream_CostMissing(t *testing.T) {
 	}
 }
 
+// TestParsePiStream_CostReported: pi reports a cost when an assistant
+// message's cost is above 0, or carries a cost object for no tokens. A cost
+// of 0 for tokens the model used, as for a model with no price, no cost
+// object, and no assistant message report none (#10006).
 func TestParsePiStream_CostReported(t *testing.T) {
 	t.Parallel()
 

@@ -192,6 +192,15 @@ type resultEvent struct {
 	ModelUsage map[string]claudeModelUsage `json:"modelUsage"`
 }
 
+// claudeCrashSubtype is the subtype of the result a crashed Claude Code
+// process writes before it exits. Its usage, total_cost_usd and modelUsage
+// may be zeroed, so the totals are those of what arrived before it.
+const claudeCrashSubtype = "error_during_execution"
+
+// claudeCostBasisUnknown is the costBasis of a modelUsage entry whose model
+// matched no price table, so its costUSD is not a price.
+const claudeCostBasisUnknown = "unknown"
+
 // claudeModelUsage is one model's entry in the result event's modelUsage
 // map. Fields fullsend does not record (provider, ...) are not decoded.
 type claudeModelUsage struct {
@@ -201,6 +210,11 @@ type claudeModelUsage struct {
 	CacheCreationInputTokens int     `json:"cacheCreationInputTokens"`
 	ThinkingTokens           int     `json:"thinkingTokens"`
 	CostUSD                  float64 `json:"costUSD"`
+	// CostBasis says which price table priced the model's latest request:
+	// "list", "managed" (a modelPricing table), or "unknown" when none
+	// matched the model id. Claude Code sends it from 2.1.246; without it
+	// the cost counts as priced.
+	CostBasis string `json:"costBasis"`
 }
 
 // newClaudeResultEvent converts a decoded result event into a ResultEvent.
@@ -211,6 +225,10 @@ type claudeModelUsage struct {
 // used as before. Requests is left zero: the result event has no counterpart for it.
 // The cost counts as reported only when the result carries total_cost_usd;
 // without it each model's cost is 0 too, as a cost not reported always is.
+// A crash result's total of 0 is not a cost: it may be zeroed. A model whose
+// costBasis is unknown had no price, so its cost is not reported for the
+// tokens it used, and the iteration's status merges the models' the way
+// ModelUsage.Add does.
 func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 	res := ResultEvent{
 		NumTurns:                 re.NumTurns,
@@ -223,7 +241,7 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 		CacheCreationInputTokens: re.Usage.CacheCreationInputTokens,
 		CacheReadInputTokens:     re.Usage.CacheReadInputTokens,
 	}
-	if re.TotalCostUSD != nil {
+	if re.TotalCostUSD != nil && (re.Subtype != claudeCrashSubtype || *re.TotalCostUSD != 0) {
 		res.TotalCostUSD, res.CostReported = *re.TotalCostUSD, true
 	}
 	if len(re.ModelUsage) == 0 {
@@ -233,6 +251,7 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 	res.CacheCreationInputTokens, res.CacheReadInputTokens = 0, 0
 	res.ReasoningTokens = 0
 	res.PerModelUsage = make(map[string]ModelUsage, len(re.ModelUsage))
+	var all ModelUsage
 	for model, u := range re.ModelUsage {
 		res.InputTokens += u.InputTokens
 		res.OutputTokens += u.OutputTokens
@@ -240,19 +259,27 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 		res.CacheReadInputTokens += u.CacheReadInputTokens
 		res.ReasoningTokens += u.ThinkingTokens
 		// Each model's costUSD comes in the same result as total_cost_usd,
-		// so it is reported when that is. Without it the iteration's cost is
-		// 0, and so is each model's, so the entries still sum to it.
-		cost := u.CostUSD
-		if !res.CostReported {
-			cost = 0
-		}
-		res.PerModelUsage[model] = ModelUsage{
+		// so it is reported when that is, unless the model had no price
+		// for the tokens it used. A cost that is not reported is 0.
+		entry := ModelUsage{
 			InputTokens:              u.InputTokens,
 			OutputTokens:             u.OutputTokens,
 			CacheCreationInputTokens: u.CacheCreationInputTokens,
 			CacheReadInputTokens:     u.CacheReadInputTokens,
-			CostUSD:                  cost,
-			CostReported:             res.CostReported,
+			CostUSD:                  u.CostUSD,
+		}
+		entry.CostReported = res.CostReported &&
+			(u.CostBasis != claudeCostBasisUnknown || !entry.used())
+		if !entry.CostReported {
+			entry.CostUSD = 0
+		}
+		res.PerModelUsage[model] = entry
+		all.Add(entry)
+	}
+	if res.CostReported {
+		res.CostReported, res.CostMissing = all.CostReported, all.CostMissing
+		if !res.CostReported {
+			res.TotalCostUSD = 0
 		}
 	}
 	return res
@@ -714,6 +741,15 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 		metrics.CacheReadInputTokens = e.CacheRead
 		metrics.CacheCreationInputTokens = e.CacheWrite
 	case ResultEvent:
+		if e.Subtype == claudeCrashSubtype && !e.CostReported {
+			// A crash's result may carry zeroed usage and cost, so the
+			// totals stay those of what arrived before it. The crashed
+			// segment's cost is missing: partial after a result that
+			// reported a cost, not reported without one.
+			metrics.NumTurns = e.NumTurns
+			metrics.CostMissing = metrics.CostReported
+			return
+		}
 		// Authoritative totals from the result event overwrite the
 		// incremental snapshot. They are session running totals (NumTurns
 		// is made one by parseClaudeStream; the token counts are when the
@@ -725,6 +761,7 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 		metrics.NumTurns = e.NumTurns
 		metrics.TotalCostUSD = e.TotalCostUSD
 		metrics.CostReported = e.CostReported
+		metrics.CostMissing = e.CostMissing
 		metrics.InputTokens = e.InputTokens
 		metrics.OutputTokens = e.OutputTokens
 		metrics.ReasoningTokens = e.ReasoningTokens

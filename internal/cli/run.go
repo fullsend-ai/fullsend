@@ -283,11 +283,14 @@ type aggregateMetrics struct {
 	// at the same index (see agentruntime.RunMetrics.FallbackReasons), from
 	// the same iteration. Absent when none fell back.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
-	// costIterations counts the iterations aggregated,
-	// costReportedIterations those whose whole cost the runtime reported,
-	// and costNotReportedIterations those where it reported none;
-	// CostStatus is derived from the three.
+	// costIterations counts the iterations aggregated that used tokens or
+	// cost, costReportedIterations those whose whole cost the runtime
+	// reported, and costNotReportedIterations those where it reported none;
+	// CostStatus is derived from the three. emptyCostReported is whether an
+	// iteration that used nothing reported a cost, which sets CostStatus
+	// only while no iteration has used anything.
 	costIterations, costReportedIterations, costNotReportedIterations int
+	emptyCostReported                                                 bool
 }
 
 func writeMetricsJSON(dir string, m aggregateMetrics) error {
@@ -5502,21 +5505,38 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 	return attrs
 }
 
+// runMetricsUsed is whether m counts any tokens or cost. An iteration that
+// used nothing, such as one that failed before the agent started, has no
+// cost to miss, so it leaves the run's cost status alone, like a record that
+// used nothing in agentruntime.ModelUsage.Add.
+func runMetricsUsed(m *agentruntime.RunMetrics) bool {
+	tokens := m.InputTokens + m.OutputTokens + m.ReasoningTokens +
+		m.CacheCreationInputTokens + m.CacheReadInputTokens
+	return tokens > 0 || m.TotalCostUSD > 0
+}
+
 // aggregateRunMetrics folds one iteration's metrics into the cross-iteration
 // aggregate: tokens/cost/turns/tool calls are summed; the last non-empty model
 // wins. iteration records the highest iteration reached. CostStatus is
-// recomputed from the iterations whose cost the runtime reported.
+// recomputed from the cost status of the iterations that used tokens or
+// cost (see runMetricsUsed), or of all of them while none has.
 func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iteration int) {
 	agg.NumTurns += m.NumTurns
 	agg.TotalCostUSD += m.TotalCostUSD
-	agg.costIterations++
-	switch costStatus(m.CostReported, m.CostMissing) {
-	case costStatusReported:
-		agg.costReportedIterations++
-	case costStatusNotReported:
-		agg.costNotReportedIterations++
+	if runMetricsUsed(m) {
+		agg.costIterations++
+		switch costStatus(m.CostReported, m.CostMissing) {
+		case costStatusReported:
+			agg.costReportedIterations++
+		case costStatusNotReported:
+			agg.costNotReportedIterations++
+		}
+	} else {
+		agg.emptyCostReported = agg.emptyCostReported || m.CostReported
 	}
 	switch agg.costIterations {
+	case 0:
+		agg.CostStatus = costStatus(agg.emptyCostReported, false)
 	case agg.costReportedIterations:
 		agg.CostStatus = costStatusReported
 	case agg.costNotReportedIterations:

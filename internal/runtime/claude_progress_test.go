@@ -1972,6 +1972,108 @@ func TestParseClaudeStreamResultModelUsageWithoutTotalCost(t *testing.T) {
 	}
 }
 
+// TestParseClaudeStreamResultCostBasis: a model whose costBasis is unknown
+// had no price, so its cost is not reported for the tokens it used. The
+// iteration is partial next to a priced model and not reported alone. With
+// no tokens, or no costBasis (Claude Code before 2.1.246), the cost is
+// reported (#10006).
+func TestParseClaudeStreamResultCostBasis(t *testing.T) {
+	entry := func(tokens int, cost float64, basis string) string {
+		s := fmt.Sprintf(`{"inputTokens":%d,"outputTokens":%d,"costUSD":%v`, tokens, tokens, cost)
+		if basis != "" {
+			s += `,"costBasis":"` + basis + `"`
+		}
+		return s + "}"
+	}
+	priced := entry(100, 0.5, "list")
+	for _, tc := range []struct {
+		name              string
+		total             float64
+		gateway           string
+		reported, missing bool
+		gatewayReported   bool
+	}{
+		{"a model with no price next to a priced one", 0.5, entry(100, 0, "unknown"), true, true, false},
+		{"a model with no price that used no tokens", 0.5, entry(0, 0, "unknown"), true, false, true},
+		{"a model priced by a modelPricing table", 0.75, entry(100, 0.25, "managed"), true, false, true},
+		{"no costBasis", 0.75, entry(100, 0.25, ""), true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := fmt.Sprintf(`{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":%v,"modelUsage":{"opus":%s,"gateway":%s}}`,
+				tc.total, priced, tc.gateway)
+			events := collectEvents(t, line)
+			if len(events) != 1 {
+				t.Fatalf("expected 1 event, got %d", len(events))
+			}
+			res := events[0].(ResultEvent)
+			if res.CostReported != tc.reported || res.CostMissing != tc.missing || res.TotalCostUSD != tc.total {
+				t.Errorf("cost = %v, reported = %v, missing = %v; want %v, %v, %v",
+					res.TotalCostUSD, res.CostReported, res.CostMissing, tc.total, tc.reported, tc.missing)
+			}
+			if u := res.PerModelUsage["opus"]; !u.CostReported || u.CostUSD != 0.5 {
+				t.Errorf("opus: cost = %v, reported = %v; want 0.5, true", u.CostUSD, u.CostReported)
+			}
+			if u := res.PerModelUsage["gateway"]; u.CostReported != tc.gatewayReported || (!u.CostReported && u.CostUSD != 0) {
+				t.Errorf("gateway: cost = %v, reported = %v; want reported = %v, and a cost of 0 when not",
+					u.CostUSD, u.CostReported, tc.gatewayReported)
+			}
+		})
+	}
+
+	t.Run("every model with no price", func(t *testing.T) {
+		line := `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0,"modelUsage":{"gateway":` +
+			entry(100, 0, "unknown") + `}}`
+		res := collectEvents(t, line)[0].(ResultEvent)
+		if res.CostReported || res.CostMissing || res.TotalCostUSD != 0 {
+			t.Errorf("cost = %v, reported = %v, missing = %v; want 0, false, false",
+				res.TotalCostUSD, res.CostReported, res.CostMissing)
+		}
+		if res.InputTokens != 100 {
+			t.Errorf("input tokens = %d, want 100: the tokens still count", res.InputTokens)
+		}
+	})
+}
+
+// TestProgressParserCrashResult: a crashed Claude Code process ends with an
+// error_during_execution result whose usage and cost may be zeroed. The
+// totals of an earlier result are kept and the iteration is partial; with no
+// earlier result the cost is not reported. A crash result with a cost is
+// read as usual (#10006).
+func TestProgressParserCrashResult(t *testing.T) {
+	const (
+		earlier = `{"type":"result","subtype":"success","num_turns":3,"total_cost_usd":0.42,"usage":{"input_tokens":10,"output_tokens":5}}`
+		zeroed  = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}}`
+		priced  = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0.5,"usage":{"input_tokens":12,"output_tokens":6}}`
+	)
+	for _, tc := range []struct {
+		name              string
+		stream            string
+		cost              float64
+		reported, missing bool
+		turns, output     int
+	}{
+		{"a zeroed crash after a result with a cost", earlier + "\n" + zeroed, 0.42, true, true, 4, 5},
+		{"a zeroed crash with no earlier result", zeroed, 0, false, false, 1, 0},
+		{"a crash with a cost", earlier + "\n" + priced, 0.5, true, false, 4, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			metrics := &RunMetrics{}
+			if err := progressParser(strings.NewReader(tc.stream), ui.New(&buf), metrics); err != nil {
+				t.Fatalf("progressParser returned error: %v", err)
+			}
+			if metrics.TotalCostUSD != tc.cost || metrics.CostReported != tc.reported || metrics.CostMissing != tc.missing {
+				t.Errorf("cost = %v, reported = %v, missing = %v; want %v, %v, %v",
+					metrics.TotalCostUSD, metrics.CostReported, metrics.CostMissing, tc.cost, tc.reported, tc.missing)
+			}
+			if metrics.NumTurns != tc.turns || metrics.OutputTokens != tc.output {
+				t.Errorf("turns = %d, output = %d; want %d, %d",
+					metrics.NumTurns, metrics.OutputTokens, tc.turns, tc.output)
+			}
+		})
+	}
+}
+
 func TestParseClaudeStreamResultModelUsageSumsTotals(t *testing.T) {
 	events := collectEvents(t, claudeModelUsageResult)
 	if len(events) != 1 {
