@@ -68,6 +68,7 @@ type jiraClient interface {
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
 	ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.Comment, bool, error)
+	ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]jira.Comment, int, error)
 	SearchIssuesBounded(ctx context.Context, jql string, fields []string, maxResults int) ([]jira.Issue, bool, error)
 	CreateComment(ctx context.Context, issueIDOrKey, body string) (*jira.Comment, error)
 	CreateCommentWithProperties(ctx context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error)
@@ -357,6 +358,22 @@ func (c *JiraClient) ListCommentsWithCompleteness(ctx context.Context, project s
 		result[i] = fromJiraComment(comment)
 	}
 	return result, complete, nil
+}
+
+// ListNewestComments implements NewestCommentLister: it reads the
+// issue's comments newest-first, so the newest n are returned even when
+// the issue has more comments than ListCommentsWithCompleteness can page.
+func (c *JiraClient) ListNewestComments(ctx context.Context, project string, number int, n int) ([]Comment, int, error) {
+	key := issueKey(project, number)
+	comments, total, err := c.jira.ListNewestComments(ctx, key, n)
+	if err != nil {
+		return nil, 0, wrapNotFound(err)
+	}
+	result := make([]Comment, len(comments))
+	for i, comment := range comments {
+		result[i] = fromJiraComment(comment)
+	}
+	return result, total, nil
 }
 
 // ListJiraComments returns the raw jira.Comment objects (including

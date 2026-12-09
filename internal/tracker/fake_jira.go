@@ -90,6 +90,9 @@ type FakeJiraClient struct {
 	// ListCommentsWithCompleteness reports as incomplete, as when the
 	// live client's page cap stops it.
 	IncompleteComments map[string]bool
+	// IncompleteCommentsRead, for an issue in IncompleteComments, is how
+	// many of its oldest comments the incomplete listing returns (0: all).
+	IncompleteCommentsRead map[string]int
 
 	// SearchResults are the issues SearchIssuesBounded returns, whatever
 	// the JQL, up to its maxResults. SearchIncomplete makes it report an
@@ -213,7 +216,21 @@ func (f *FakeJiraClient) ListComments(_ context.Context, issueIDOrKey string) ([
 // IncompleteComments lists the issue.
 func (f *FakeJiraClient) ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.Comment, bool, error) {
 	comments, err := f.ListComments(ctx, issueIDOrKey)
+	if n := f.IncompleteCommentsRead[issueIDOrKey]; f.IncompleteComments[issueIDOrKey] && n > 0 && n < len(comments) {
+		comments = comments[:n]
+	}
 	return comments, !f.IncompleteComments[issueIDOrKey], err
+}
+
+// ListNewestComments returns the newest n comments of the issue, oldest
+// first, and the issue's total comment count.
+func (f *FakeJiraClient) ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]jira.Comment, int, error) {
+	comments, err := f.ListComments(ctx, issueIDOrKey)
+	total := len(comments)
+	if n < total {
+		comments = comments[total-n:]
+	}
+	return comments, total, err
 }
 
 // SearchIssuesBounded records the search and returns SearchResults (see

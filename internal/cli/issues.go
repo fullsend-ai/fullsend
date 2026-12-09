@@ -122,7 +122,9 @@ type issueGetResult struct {
 	UnavailableFields []string `json:"unavailable_fields"`
 	// BodyTruncated reports that --max-body-chars clipped Body.
 	BodyTruncated bool `json:"body_truncated"`
-	// CommentsTotal is the number of comments read from the tracker.
+	// CommentsTotal is the number of comments read from the tracker, or
+	// the issue's comment count when --max-comments read the newest ones
+	// of an over-long listing directly.
 	CommentsTotal int `json:"comments_total"`
 	// CommentsOmitted is the number of oldest comments --max-comments
 	// left out of Comments.
@@ -317,17 +319,29 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 	if err != nil {
 		return fmt.Errorf("listing comments: %w", err)
 	}
+	total := len(comments)
+	// An incomplete listing holds the oldest comments, so slicing it would
+	// not keep the issue's newest ones. Read those directly when bounded.
+	if !commentsComplete && cfg.maxComments > 0 {
+		if nl, ok := tc.(tracker.NewestCommentLister); ok {
+			comments, total, err = nl.ListNewestComments(ctx, project, cfg.number, cfg.maxComments)
+			if err != nil {
+				return fmt.Errorf("listing newest comments: %w", err)
+			}
+		}
+	}
 
 	labels := issue.Labels
 	if labels == nil {
 		labels = []string{}
 	}
 	_, isJira := tc.(*tracker.JiraClient)
-	total := len(comments)
 	omitted := 0
-	if cfg.maxComments > 0 && total > cfg.maxComments {
-		omitted = total - cfg.maxComments
-		comments = comments[omitted:]
+	if cfg.maxComments > 0 && len(comments) > cfg.maxComments {
+		comments = comments[len(comments)-cfg.maxComments:]
+	}
+	if cfg.maxComments > 0 {
+		omitted = max(total-len(comments), 0)
 	}
 	body, bodyTruncated := clipChars(string(issue.Body), cfg.maxBodyChars)
 	result := issueGetResult{

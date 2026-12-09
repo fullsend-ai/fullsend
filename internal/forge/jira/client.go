@@ -880,6 +880,38 @@ func (c *LiveClient) ListCommentsWithCompleteness(ctx context.Context, issueIDOr
 	return all, false, nil
 }
 
+// ListNewestComments fetches the newest n comments of an issue, oldest
+// first, and the issue's total comment count as Jira reports it. It reads
+// newest-first (orderBy=-created), so unlike ListCommentsWithCompleteness
+// it reaches the latest comments however many the issue has.
+func (c *LiveClient) ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]Comment, int, error) {
+	if n <= 0 {
+		return nil, 0, fmt.Errorf("list newest comments for %s: n must be positive, got %d", issueIDOrKey, n)
+	}
+	var newest []Comment
+	total := 0
+	for startAt := 0; len(newest) < n; {
+		pageSize := min(n-len(newest), 100)
+		path := fmt.Sprintf("/issue/%s/comment?orderBy=-created&maxResults=%d&startAt=%d&expand=properties",
+			url.PathEscape(issueIDOrKey), pageSize, startAt)
+		var result CommentPage
+		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+			return nil, 0, fmt.Errorf("list newest comments for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
+		}
+		total = result.Total
+		newest = append(newest, result.Comments...)
+		if len(result.Comments) == 0 || startAt+len(result.Comments) >= result.Total {
+			break
+		}
+		startAt += len(result.Comments)
+	}
+	if len(newest) > n {
+		newest = newest[:n]
+	}
+	slices.Reverse(newest)
+	return newest, total, nil
+}
+
 // commentRequest is the request body shape for creating or updating a
 // comment: Jira Cloud only accepts a comment body in ADF, not markdown.
 type commentRequest struct {

@@ -433,7 +433,7 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 	return nil, fmt.Errorf("list issue comments: %w", forge.ErrPaginationLimit)
 }
 
-// CreateIssueCommentcreates a new note on an issue or merge request.
+// CreateIssueComment creates a new note on an issue or merge request.
 func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
 	comment, err := c.createNote(ctx, owner, repo, c.noteTarget, number, body)
 	if err != nil {

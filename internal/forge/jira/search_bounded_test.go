@@ -196,6 +196,53 @@ func TestListCommentsWithCompleteness(t *testing.T) {
 	})
 }
 
+func TestListNewestComments(t *testing.T) {
+	t.Parallel()
+	t.Run("reads newest first and returns oldest first", func(t *testing.T) {
+		t.Parallel()
+		client, mux := setupTest(t)
+		mux.HandleFunc("/rest/api/3/issue/PROJ-1/comment", func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "-created", r.URL.Query().Get("orderBy"))
+			assert.Equal(t, "0", r.URL.Query().Get("startAt"))
+			assert.Equal(t, "2", r.URL.Query().Get("maxResults"))
+			writeJSON(t, w, http.StatusOK, CommentPage{Comments: []Comment{{ID: "10"}, {ID: "9"}}, Total: 10})
+		})
+		comments, total, err := client.ListNewestComments(context.Background(), "PROJ-1", 2)
+		require.NoError(t, err)
+		assert.Equal(t, 10, total)
+		require.Len(t, comments, 2)
+		assert.Equal(t, "9", comments[0].ID)
+		assert.Equal(t, "10", comments[1].ID)
+	})
+	t.Run("fewer comments than requested", func(t *testing.T) {
+		t.Parallel()
+		client, mux := setupTest(t)
+		mux.HandleFunc("/rest/api/3/issue/PROJ-1/comment", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(t, w, http.StatusOK, CommentPage{Comments: []Comment{{ID: "2"}, {ID: "1"}}, Total: 2})
+		})
+		comments, total, err := client.ListNewestComments(context.Background(), "PROJ-1", 50)
+		require.NoError(t, err)
+		assert.Equal(t, 2, total)
+		require.Len(t, comments, 2)
+		assert.Equal(t, "1", comments[0].ID)
+	})
+	t.Run("rejects a non-positive count", func(t *testing.T) {
+		t.Parallel()
+		client, _ := setupTest(t)
+		_, _, err := client.ListNewestComments(context.Background(), "PROJ-1", 0)
+		require.ErrorContains(t, err, "n must be positive")
+	})
+	t.Run("failure", func(t *testing.T) {
+		t.Parallel()
+		client, mux := setupTest(t)
+		mux.HandleFunc("/rest/api/3/issue/PROJ-1/comment", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(t, w, http.StatusBadRequest, map[string]any{})
+		})
+		_, _, err := client.ListNewestComments(context.Background(), "PROJ-1", 2)
+		require.Error(t, err)
+	})
+}
+
 func TestIssueFields_DecodesParentAndLinks(t *testing.T) {
 	t.Parallel()
 	var issue Issue

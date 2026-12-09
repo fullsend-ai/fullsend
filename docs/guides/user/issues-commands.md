@@ -199,7 +199,8 @@ Comments are listed oldest first. By default every comment is printed in
 full. To bound the output, for example before handing it to an agent:
 
 - `--max-comments N` keeps only the newest N comments, still oldest
-  first.
+  first. On Jira, this holds even for an issue with more comments than
+  the listing can page through: the newest N are read directly.
 - `--max-body-chars N` clips the issue body to N characters.
 - `--max-comment-chars N` clips each comment body to N characters.
 

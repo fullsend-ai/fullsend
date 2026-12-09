@@ -237,6 +237,16 @@ type CompletenessCommentLister interface {
 	ListCommentsWithCompleteness(ctx context.Context, project string, number int) (comments []Comment, complete bool, err error)
 }
 
+// NewestCommentLister is an optional capability for trackers that can read
+// the newest comments directly. A CompletenessCommentLister's incomplete
+// listing holds the oldest comments, so a caller that needs the most recent
+// ones uses this instead.
+type NewestCommentLister interface {
+	// ListNewestComments returns the issue's newest n comments, oldest
+	// first, and the issue's total comment count.
+	ListNewestComments(ctx context.Context, project string, number int, n int) (comments []Comment, total int, err error)
+}
+
 // TitleQuery describes a bounded candidate search by title words. It
 // carries plain words, never provider query syntax: implementations
 // build, quote, and escape the provider query. Use FindIssuesByTitle

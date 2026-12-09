@@ -171,6 +171,21 @@ func TestRunIssuesGet_IncompleteJiraComments(t *testing.T) {
 	assert.Equal(t, 0, result.CommentsOmitted)
 }
 
+func TestRunIssuesGet_IncompleteJiraCommentsBounded(t *testing.T) {
+	tc, fake := newJiraContextTracker(t, 6)
+	// The incomplete listing holds only the oldest 3 of the 6 comments.
+	fake.IncompleteComments = map[string]bool{"PROJ-5": true}
+	fake.IncompleteCommentsRead = map[string]int{"PROJ-5": 3}
+	result, _ := runGetJSON(t, issuesGetConfig{project: "PROJ", number: 5, testClient: tc, maxComments: 2})
+	require.Len(t, result.Comments, 2)
+	assert.Equal(t, "5", result.Comments[0].ID, "the issue's newest comments are kept, oldest first")
+	assert.Equal(t, "6", result.Comments[1].ID)
+	assert.Equal(t, 6, result.CommentsTotal)
+	assert.Equal(t, 4, result.CommentsOmitted)
+	assert.False(t, result.CommentsComplete)
+	assert.True(t, result.CommentsTruncated)
+}
+
 func TestRunIssuesGet_BodyClipping(t *testing.T) {
 	fc := forge.NewFakeClient()
 	_, err := fc.CreateIssue(context.Background(), "acme", "widgets", "T", "héllo wörld")

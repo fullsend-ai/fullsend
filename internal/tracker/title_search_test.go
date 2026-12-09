@@ -287,6 +287,19 @@ func TestJiraClient_GetIssueContext(t *testing.T) {
 	assert.Empty(t, issue.State, "no status category reported")
 }
 
+func TestJiraClient_ListNewestComments(t *testing.T) {
+	c, fake, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	require.NoError(t, err)
+	fake.Comments = map[string][]jira.Comment{"PROJ-1": {{ID: "1"}, {ID: "2"}, {ID: "3"}}}
+
+	comments, total, err := c.ListNewestComments(context.Background(), "PROJ", 1, 2)
+	require.NoError(t, err)
+	assert.Equal(t, 3, total)
+	require.Len(t, comments, 2)
+	assert.Equal(t, "2", comments[0].ID)
+	assert.Equal(t, "3", comments[1].ID)
+}
+
 func TestJiraClient_ListCommentsWithCompleteness(t *testing.T) {
 	c, fake, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
@@ -304,6 +317,7 @@ func TestJiraClient_ListCommentsWithCompleteness(t *testing.T) {
 	assert.False(t, complete)
 
 	var _ CompletenessCommentLister = c
+	var _ NewestCommentLister = c
 	var _ TitleSearcher = c
 	var _ TitleSearcher = NewForgeClient(forge.NewFakeClient())
 }
