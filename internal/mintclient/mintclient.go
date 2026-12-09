@@ -331,10 +331,18 @@ const callMintMaxAttempts = 5
 // allows, as a backstop for when retryBaseDelay is zero (tests). A
 // variable so tests can shorten the window. BaseDelay is left zero here;
 // withBaseDelay fills it in from retryBaseDelay when the policy is used.
+// The delays are jittered into [d/2, d] (retry.HalfJitter, shared with the
+// CLI's OIDC refresh, which GETs the same endpoint) so concurrent runs do
+// not retry the same outage in lockstep (#10189). Jitter only shortens a
+// delay, so attempts start earlier, never later, and the window still
+// bounds the total; the schedule above is the unjittered one, and a run of
+// very low jitter draws can use MaxAttempts before the window ends. Tests
+// that need a deterministic schedule clear Jitter on a copy of the policy.
 var oidcRetry = retry.Policy{
 	MaxAttempts: 15,
 	MaxDelay:    8 * time.Second,
 	Window:      60 * time.Second,
+	Jitter:      retry.HalfJitter,
 }
 
 // withBaseDelay returns p with its backoff starting at retryBaseDelay, a

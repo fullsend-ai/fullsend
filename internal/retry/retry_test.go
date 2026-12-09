@@ -341,3 +341,22 @@ func TestDo_RecoversAtWindowEnd(t *testing.T) {
 			err, attempts, recoverAt, p.Window)
 	}
 }
+
+func TestHalfJitter(t *testing.T) {
+	for _, d := range []time.Duration{0, 1, 2, 3, time.Second, 7 * time.Second, time.Duration(math.MaxInt64)} {
+		for range 50 {
+			got := HalfJitter(d)
+			if got < d/2 || got > d {
+				t.Fatalf("HalfJitter(%s) = %s, want within [%s, %s]", d, got, d/2, d)
+			}
+		}
+	}
+	// The jitter actually spreads: 200 draws over [1s, 2s] are not all equal.
+	seen := map[time.Duration]bool{}
+	for range 200 {
+		seen[HalfJitter(2*time.Second)] = true
+	}
+	if len(seen) < 2 {
+		t.Error("HalfJitter returned the same delay every time")
+	}
+}

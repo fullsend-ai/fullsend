@@ -1320,6 +1320,12 @@ func TestOIDCRetryFitsMaxMintDuration(t *testing.T) {
 	retryBaseDelay = time.Second
 	defer func() { retryBaseDelay = origDelay }()
 	schedule := withBaseDelay(oidcRetry)
+	// The production policy is jittered; walk the unjittered schedule so
+	// the check is deterministic. The jitter only shortens delays.
+	if schedule.Jitter == nil {
+		t.Error("oidcRetry.Jitter is nil, want jittered OIDC retries (#10189)")
+	}
+	schedule.Jitter = nil
 	var lastStart time.Duration
 	attempts := 1
 	for ; attempts < oidcRetry.MaxAttempts; attempts++ {

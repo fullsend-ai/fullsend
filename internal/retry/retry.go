@@ -1,7 +1,9 @@
 // Package retry runs an operation with exponential backoff, retrying only
 // failures the operation marks as retryable. It depends on the standard
-// library alone: jitter and logging are supplied by the caller through
-// Policy, so any package can use it without pulling in other dependencies.
+// library and internal/randutil (itself standard-library only): logging is
+// supplied by the caller through Policy, and so is any jitter other than
+// HalfJitter, so any package can use it without pulling in other
+// dependencies.
 package retry
 
 import (
@@ -10,6 +12,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 )
 
 // Policy bounds how long Do keeps retrying. Backoff doubles from BaseDelay
@@ -34,6 +38,19 @@ type Policy struct {
 	// Notify, when non-nil, is called before each backoff wait with the
 	// error that failed the attempt and the delay about to be waited.
 	Notify func(err error, delay time.Duration)
+}
+
+// HalfJitter spreads a backoff delay d into a random duration in [d/2, d], so
+// concurrent callers retrying the same outage do not retry in lockstep. It
+// is meant for Policy.Jitter; tests that need a deterministic schedule set
+// Policy.Jitter to their own function instead. A delay of zero or one
+// nanosecond is returned unchanged.
+func HalfJitter(d time.Duration) time.Duration {
+	if d <= 1 {
+		return d
+	}
+	half := d / 2
+	return half + time.Duration(randutil.Int64N(int64(d-half)+1))
 }
 
 // retryable marks an error as worth retrying.

@@ -3239,14 +3239,14 @@ func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {
 	assert.GreaterOrEqual(t, calls.Load(), int32(2))
 }
 
-// setOIDCRefreshRetryForTest swaps in a fast retry policy and a fixed
-// jitter (always the maximum) for the duration of the test.
+// setOIDCRefreshRetryForTest swaps in a fast retry policy for the duration
+// of the test. The policies tests pass have no Jitter, so the schedule is
+// the unjittered (maximum) one and stays deterministic.
 func setOIDCRefreshRetryForTest(t *testing.T, p retry.Policy) {
 	t.Helper()
-	origPolicy, origJitter := oidcRefreshRetry, oidcJitterFn
+	origPolicy := oidcRefreshRetry
 	oidcRefreshRetry = p
-	oidcJitterFn = func(max time.Duration) time.Duration { return max }
-	t.Cleanup(func() { oidcRefreshRetry, oidcJitterFn = origPolicy, origJitter })
+	t.Cleanup(func() { oidcRefreshRetry = origPolicy })
 }
 
 // statusThenOK serves the given statuses in order, then a valid token.
@@ -3432,12 +3432,10 @@ func TestRunOIDCRefresh_RetriesWithinTick(t *testing.T) {
 }
 
 func TestOIDCRefreshRetry_NextDelay(t *testing.T) {
-	p := retry.Policy{MaxAttempts: 6, BaseDelay: 2 * time.Second, MaxDelay: 32 * time.Second, Window: 60 * time.Second, Jitter: jitterOIDCRetryDelay}
-	orig := oidcJitterFn
-	t.Cleanup(func() { oidcJitterFn = orig })
+	p := retry.Policy{MaxAttempts: 6, BaseDelay: 2 * time.Second, MaxDelay: 32 * time.Second, Window: 60 * time.Second}
 
 	// Maximum jitter: the full exponential schedule.
-	oidcJitterFn = func(max time.Duration) time.Duration { return max }
+	p.Jitter = func(d time.Duration) time.Duration { return d }
 	for attempts, want := range map[int]time.Duration{1: 2 * time.Second, 2: 4 * time.Second, 3: 8 * time.Second, 4: 16 * time.Second, 5: 32 * time.Second, 9: 32 * time.Second} {
 		got, ok := p.NextDelay(attempts, 0)
 		require.True(t, ok)
@@ -3445,13 +3443,13 @@ func TestOIDCRefreshRetry_NextDelay(t *testing.T) {
 	}
 
 	// Minimum jitter: half the delay.
-	oidcJitterFn = func(time.Duration) time.Duration { return 0 }
+	p.Jitter = func(d time.Duration) time.Duration { return d / 2 }
 	got, ok := p.NextDelay(3, 0)
 	require.True(t, ok)
 	assert.Equal(t, 4*time.Second, got)
 
 	// Shortened to end at the window, then exhausted.
-	oidcJitterFn = func(max time.Duration) time.Duration { return max }
+	p.Jitter = func(d time.Duration) time.Duration { return d }
 	got, ok = p.NextDelay(5, 50*time.Second)
 	require.True(t, ok)
 	assert.Equal(t, 10*time.Second, got)
@@ -3464,21 +3462,18 @@ func TestOIDCRefreshRetry_NextDelay(t *testing.T) {
 // (#9274). This steps the production policy through its backoffs on a
 // virtual clock with instant failures, at minimum, mid and maximum jitter.
 func TestOIDCRefreshRetry_WindowEndsRetriesAtAnyJitter(t *testing.T) {
-	orig := oidcJitterFn
-	t.Cleanup(func() { oidcJitterFn = orig })
-
 	p := oidcRefreshRetry
-	p.Jitter = jitterOIDCRetryDelay
+	require.NotNil(t, p.Jitter, "the production refresh policy must jitter its retries (#10189)")
 	// Recovery just before the window closes.
 	const recoversAt = 55 * time.Second
 
 	for name, jitter := range map[string]func(time.Duration) time.Duration{
-		"min": func(time.Duration) time.Duration { return 0 },
-		"mid": func(max time.Duration) time.Duration { return max / 2 },
-		"max": func(max time.Duration) time.Duration { return max },
+		"min": func(d time.Duration) time.Duration { return d / 2 },
+		"mid": func(d time.Duration) time.Duration { return d * 3 / 4 },
+		"max": func(d time.Duration) time.Duration { return d },
 	} {
 		t.Run(name, func(t *testing.T) {
-			oidcJitterFn = jitter
+			p.Jitter = jitter
 			var elapsed time.Duration
 			attempts := 1 // the first attempt, at 0s
 			for attempts < max(p.MaxAttempts, 1) {

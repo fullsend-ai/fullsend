@@ -6835,8 +6835,10 @@ func acquireSandboxLock(ctx context.Context, notify func(waited time.Duration)) 
 // expires is never reduced.
 var oidcRefreshJitter = 30 * time.Second
 
-// oidcJitterFn returns a random duration in [0, limit]. Override in tests to
-// make the schedule deterministic.
+// oidcJitterFn returns a random duration in [0, limit]. It spreads the
+// background refresh timing (nextOIDCRefreshWait); the retry backoff is
+// jittered by retry.HalfJitter through oidcRefreshRetry.Jitter. Override in
+// tests to make the schedule deterministic.
 var oidcJitterFn = func(limit time.Duration) time.Duration {
 	if limit <= 0 {
 		return 0
@@ -6863,19 +6865,16 @@ func nextOIDCRefreshWait() time.Duration {
 // so attempts start at about 0, 1, 3, 7, 15, 31, 47 and 60s. MaxAttempts is
 // only a backstop above that eight-attempt worst case, so the window, not
 // the cap, ends retries at every jitter. Each attempt is bounded by
-// oidcHTTPClient's timeout. Jitter and Notify are supplied per call by
-// refreshOIDCTokenWithRetry. A variable so tests can shorten it.
+// oidcHTTPClient's timeout. Jitter is retry.HalfJitter, shared with
+// mintclient's OIDC retry; Notify is supplied per call by
+// refreshOIDCTokenWithRetry. A variable so tests can shorten it and swap
+// the jitter for a deterministic one.
 var oidcRefreshRetry = retry.Policy{
 	MaxAttempts: 10,
 	BaseDelay:   2 * time.Second,
 	MaxDelay:    32 * time.Second,
 	Window:      60 * time.Second,
-}
-
-// jitterOIDCRetryDelay spreads a backoff delay d into [d/2, d] so concurrent
-// runs retrying the same outage do not retry in lockstep.
-func jitterOIDCRetryDelay(d time.Duration) time.Duration {
-	return d/2 + oidcJitterFn(d-d/2)
+	Jitter:      retry.HalfJitter,
 }
 
 // refreshOIDCTokenWithRetry calls refreshOIDCToken, retrying retryable
@@ -6884,7 +6883,6 @@ func jitterOIDCRetryDelay(d time.Duration) time.Duration {
 // returns promptly, including during a backoff.
 func refreshOIDCTokenWithRetry(ctx context.Context, sandboxName, oidcURL, oidcAuth string, printer *ui.Printer) (int, error) {
 	p := oidcRefreshRetry
-	p.Jitter = jitterOIDCRetryDelay
 	failed := 0
 	p.Notify = func(err error, delay time.Duration) {
 		failed++
