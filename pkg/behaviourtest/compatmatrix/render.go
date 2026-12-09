@@ -86,7 +86,7 @@ func Render(m *Matrix) []byte {
 	w("::: info\nThis page is generated from the behaviour tests. Do not edit it by hand: run `make generate-compat-matrix` to update it.\n:::\n\n")
 
 	w("## Status legend\n\n")
-	w("Each cell gives the status of one scenario on one platform. The **Gate** column lists tags that limit when a scenario runs at all: `@requires:capability:<name>` runs it only when the test runner turns on that runner capability in `BEHAVIOUR_CAPABILITIES`, and `@playback` runs it only in the playback suite, which replays recorded agent output.\n\n")
+	w("Each cell gives the status of one scenario on one platform. The **Gate** column lists what a scenario needs before it runs at all: a runner capability name, from its `@requires:capability:<name>` tag, means it runs only when the test runner turns that capability on in `BEHAVIOUR_CAPABILITIES`; `playback` means it runs only in the playback suite, which replays recorded agent output.\n\n")
 	w("| Icon | Meaning | What to do |\n")
 	w("| --- | --- | --- |\n")
 	for _, s := range Statuses {
@@ -97,10 +97,10 @@ func Render(m *Matrix) []byte {
 
 	w("## Platforms\n\n")
 	w("A driver is the test code that talks to a platform. Driver states: **real** talks to the platform, **mock** talks to a local stand-in, **stub** returns \"not implemented\", **not wired** exists but the suite cannot select it yet, and **none** has no driver. GitHub Issues and GitLab Issues use the same SCM driver as their forge, because one API serves both pull requests and issues.\n\n")
-	w("| Platform | Layer | Driver state | Drivers | CI job |\n")
-	w("| --- | --- | --- | --- | --- |\n")
 	for _, p := range m.Platforms {
-		w("| %s | %s | %s | %s | %s |\n", p.Name, layerTitles[p.Layer], p.State, driverCell(p), ciJobCell(p))
+		w("- **%s** (%s, driver state: %s)\n", p.Name, strings.ToLower(layerTitles[p.Layer]), p.State)
+		w("  - Drivers: %s\n", driverList(p))
+		w("  - CI job: %s\n", ciJobText(p))
 	}
 	w("\n")
 
@@ -210,7 +210,7 @@ func countsCell(counts map[Status]int) string {
 	return strings.Join(parts, " · ")
 }
 
-func driverCell(p behaviourtest.Platform) string {
+func driverList(p behaviourtest.Platform) string {
 	if len(p.Drivers) == 0 {
 		return "None"
 	}
@@ -218,27 +218,25 @@ func driverCell(p behaviourtest.Platform) string {
 	for _, d := range p.Drivers {
 		parts = append(parts, fmt.Sprintf("%s: [`%s`](%s/tree/main/%s) (%s)", driverKindLabels[d.Kind], d.Package, repoURL, d.Package, d.State))
 	}
-	return strings.Join(parts, "<br>")
+	return strings.Join(parts, "; ")
 }
 
-func ciJobCell(p behaviourtest.Platform) string {
+func ciJobText(p behaviourtest.Platform) string {
 	if p.CIJob == "" {
 		return "None"
 	}
-	return escapeTable(p.CIJob)
+	return p.CIJob
 }
 
+// gatesCell lists each gate by its short name: the capability of a
+// @requires:capability:<name> tag, or "playback".
 func gatesCell(gates []string) string {
 	parts := make([]string, 0, len(gates))
 	for _, g := range gates {
-		parts = append(parts, "`"+g+"`")
+		name := strings.TrimPrefix(strings.TrimPrefix(g, "@"), capabilityTagPrefix)
+		parts = append(parts, "`"+name+"`")
 	}
 	return strings.Join(parts, " ")
-}
-
-// escapeTable escapes the pipe so text stays in one table cell.
-func escapeTable(s string) string {
-	return strings.ReplaceAll(s, "|", `\|`)
 }
 
 // textEscaper escapes characters that Markdown or VitePress would
