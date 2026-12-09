@@ -914,13 +914,16 @@ reusable workflow.
 Dispatch now exports `JIRA_BASE_URL` to the job environment for every
 matrix role, including non-retro roles, when a site URL is configured.
 The `jira_base_url` dispatch input takes precedence over the repository
-variable `JIRA_BASE_URL`, so repositories with the variable already set
-need no caller change. The matrix and dedicated retro steps reject line
-feeds and carriage returns, trim whitespace, and skip the export with a
-notice if the result is empty. If a matrix harness references
+variable `JIRA_BASE_URL`. Use a single-line site URL and remove any carriage
+return or line feed, including a trailing newline from a pasted value.
+Either character fails the matrix job or dedicated retro job before the
+agent starts, even if the harness does not use Jira. The steps trim other
+surrounding whitespace and skip the export with a notice if the result is
+empty. If a matrix harness references
 `${JIRA_BASE_URL}`, configure the input or variable: an empty value no
 longer satisfies that reference, except for the forge-originated
-`summary_only` retro case above.
+`summary_only` retro case above. That exception allows an absent URL, not
+a value containing a carriage return or line feed.
 
 `JIRA_BASE_URL` and the `tracker.jira` block serve different consumers. The
 variable is the REST base the retro harness scripts use; the CLI creates Jira
