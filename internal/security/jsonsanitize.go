@@ -1235,8 +1235,9 @@ const anchorSearchBudgetFactor = 4
 
 // nextAnchor returns the longest run of consecutive records that survives
 // verbatim in both streams inside the given ranges. On a tie it prefers the
-// anchor that leaves no redacted record unexplained in the suffix, and only
-// then the later original record.
+// anchor that leaves no redacted record unexplained in the suffix, then the
+// one whose prefix absorbs the fewest originals, and only then the later
+// original record.
 //
 // The surplus check comes first because a tied anchor can steal a copy that a
 // clean record between two breaks needs. When two disjoint cross-record
@@ -1249,10 +1250,27 @@ const anchorSearchBudgetFactor = 4
 // original whose suffix explains every redacted record keeps the clean record
 // and loses only the records the matches cover (review finding on #10082).
 //
-// The later-wins tie-break stays last: when a cross-record match covers one
-// of several identical records, the copy the redacted stream still carries is
-// the one after the break, so pairing it with an earlier copy would keep the
-// record the match covered and replace the clean later one (#10082).
+// Two window checks qualify the candidates themselves, because either failure
+// means the alignment could not have happened: a replacement only merges
+// records, and both sides keep their order. A prefix holding more redacted
+// records than originals has records no merge can account for; a suffix still
+// holding originals with no redacted record left has originals with neither a
+// copy nor a merge product to descend from — their product would land in the
+// suffix, not in the anchor the candidate consumed. The latter is what pairs a
+// clean duplicate with a later copy that a still later original needs, as in
+// [A,B,A,A,B] redacted to [X,A,X] (review finding on #10082).
+//
+// Among the candidates that pass, the merged-count tie-break prefers the
+// prefix that absorbed the fewest originals: when a clean duplicate and a
+// covered duplicate tie on run and surplus — the earlier pairs the clean
+// record with its copy and shrinks the second match's pair, the later merges
+// the clean record into the first match while the covered record's copy is
+// kept — the prefix that absorbed less is the alignment that wrote off nothing
+// it should not. Only after run, surplus and merged-count all tie does the
+// later original win, because when a cross-record match covers one of several
+// identical records, the copy the redacted stream still carries is the one
+// after the break: pairing it with an earlier copy would keep the record the
+// match covered and replace the clean later one (#10082).
 //
 // When the budget runs out mid-search, the best anchor already measured is
 // returned rather than discarded: a fully walked run is a valid anchor
@@ -1261,10 +1279,17 @@ const anchorSearchBudgetFactor = 4
 // record, because the remaining candidates could not have been examined
 // either (review finding on #10082).
 func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1, j0, j1 int, budget *int) (int, int, int, bool) {
-	bestK, bestL, bestRun, bestSurplus := 0, 0, 0, 0
+	bestK, bestL, bestRun, bestSurplus, bestMerged := 0, 0, 0, 0, 0
 	for k := i0; k < i1; k++ {
 		for _, l := range positions[original[k]] {
 			if l < j0 || l >= j1 {
+				continue
+			}
+			// A replacement only merges and both sides keep their order, so a
+			// prefix holding more redacted records than originals cannot be
+			// explained at all: anchoring on it would write off originals the
+			// redacted window cannot account for.
+			if l-j0 > k-i0 {
 				continue
 			}
 			*budget--
@@ -1279,6 +1304,13 @@ func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1,
 				}
 				run++
 			}
+			// Originals remaining after the anchor need a copy or a merge
+			// product in the redacted suffix: their product sorts after the
+			// anchored run, and no record there means the anchor consumed a
+			// redacted copy they needed.
+			if i1-(k+run) > 0 && j1-(l+run) == 0 {
+				continue
+			}
 			// Redacted records the suffix [l+run, j1) would carry beyond the
 			// originals [k+run, i1) that could consume them. A replacement
 			// only ever merges records, so a correct alignment leaves no
@@ -1289,10 +1321,17 @@ func nextAnchor(original, redacted []string, positions map[string][]int, i0, i1,
 			if surplus < 0 {
 				surplus = 0
 			}
+			// merged is the number of originals the prefix window absorbed
+			// beyond its own redacted records — (k-i0)-(l-j0), whose k-l is
+			// this window's equivalent. Preferring the smallest merged count
+			// keeps an anchor from absorbing a duplicate whose copy the
+			// suffix still needs.
+			merged := k - l
 			if run > bestRun ||
 				(run == bestRun && run > 0 && (surplus < bestSurplus ||
-					(surplus == bestSurplus && k > bestK))) {
-				bestK, bestL, bestRun, bestSurplus = k, l, run, surplus
+					(surplus == bestSurplus && (merged < bestMerged ||
+						(merged == bestMerged && k > bestK))))) {
+				bestK, bestL, bestRun, bestSurplus, bestMerged = k, l, run, surplus, merged
 			}
 		}
 	}

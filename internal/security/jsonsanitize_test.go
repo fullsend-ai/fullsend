@@ -897,6 +897,27 @@ func TestAffectedRecords_TiedAnchorKeepsCleanRecordBetweenMatches(t *testing.T) 
 		affectedRecords(original, redacted))
 }
 
+// TestAffectedRecords_TiePrefersTheSmallestMergedPrefix pins the duplicate
+// tie the A,B,A,A,B shape creates: two spanning matches each collapse an A,B
+// pair and the middle clean record pairs with a later copy, so candidates
+// (k=2) and (k=3) tie on run and on surplus. The later original used to win
+// the tie, and its prefix claimed the clean record merged into the first match
+// while the covered record's copy was kept: the clean record was replaced with
+// a marker and the covered one wrote its bytes back out (review finding on
+// #10082). The anchor whose prefix absorbed the smaller merge wins now, so the
+// copy is paired with the clean record and only the covered pairs are lost.
+func TestAffectedRecords_TiePrefersTheSmallestMergedPrefix(t *testing.T) {
+	original := []string{`{"v":"aaa"}`, `{"v":"bbb"}`, `{"v":"aaa"}`, `{"v":"aaa"}`, `{"v":"bbb"}`}
+	redacted := []string{`{"v":"***"}`, `{"v":"aaa"}`, `{"v":"***"}`}
+	assert.Equal(t, []bool{true, true, false, true, true}, affectedRecords(original, redacted))
+
+	// The same shape without duplicates has nothing to mispair, and every
+	// covered record is still lost.
+	original = []string{`{"v":"aaa"}`, `{"v":"bbb"}`, `{"v":"ccc"}`, `{"v":"aaa"}`, `{"v":"bbb"}`}
+	redacted = []string{`{"v":"***"}`, `{"v":"ccc"}`, `{"v":"***"}`}
+	assert.Equal(t, []bool{true, true, false, true, true}, affectedRecords(original, redacted))
+}
+
 // match is not localized by a substring search a repeated record can fool. A
 // later untouched copy must never stand in for a covered record: keeping the
 // original bytes would write the spanning secret back out. Duplicates outside
