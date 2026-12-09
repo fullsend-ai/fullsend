@@ -1599,7 +1599,7 @@ func writeJSONString(buf *bytes.Buffer, s string) error {
 // empty was removed entirely, so it is replaced with a placeholder rather than
 // kept as-is.
 func sanitizeJSONKey(key string, p *Pipeline) (string, []Finding) {
-	res := p.Scan(key)
+	res := p.scanJSONLeaf(key)
 	if len(res.Findings) == 0 {
 		return key, nil
 	}
@@ -1614,7 +1614,7 @@ func sanitizeJSONKey(key string, p *Pipeline) (string, []Finding) {
 // object key, used to mask values whose key name marks them as sensitive even
 // when the value itself matches no secret pattern.
 func sanitizeJSONString(value, memberKey string, p *Pipeline) (string, []Finding) {
-	res := p.Scan(value)
+	res := p.scanJSONLeaf(value)
 	out := value
 	var findings []Finding
 	rewritten := len(res.Findings) > 0

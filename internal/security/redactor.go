@@ -2,6 +2,7 @@ package security
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -99,7 +100,11 @@ func NewSecretRedactor() *SecretRedactor {
 func (s *SecretRedactor) Name() string { return "secret_redactor" }
 
 func (s *SecretRedactor) Scan(text string) ScanResult {
-	return s.scan(text, false)
+	return s.scan(text, textScan)
+}
+
+func (s *SecretRedactor) scanJSONLeaf(text string) ScanResult {
+	return s.scan(text, jsonLeafScan)
 }
 
 // maskRuntimeSecrets replaces every registered runtime value in text with the
@@ -140,13 +145,23 @@ func (s *SecretRedactor) maskRuntimeSecrets(text string) (string, []Finding) {
 // scan has already redacted, where a pattern match can be a redaction
 // placeholder plus JSON escape characters rather than a new secret (#5705).
 func (s *SecretRedactor) scanWholeValueSecrets(text string) ScanResult {
-	return s.scan(text, true)
+	return s.scan(text, jsonWholeValueScan)
 }
 
-// scan runs the pattern set. wholeValueOnly restricts it to the patterns whose
-// match is the whole secret, which are the only ones that can still be present
-// in bytes an earlier pass already redacted.
-func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
+type redactorScanMode uint8
+
+const (
+	textScan redactorScanMode = iota
+	jsonLeafScan
+	jsonWholeValueScan
+)
+
+// scan runs the pattern set. Only structured sanitization applies the PEM
+// prose exemption; ordinary text scans mask any matched private-key block.
+func (s *SecretRedactor) scan(text string, mode redactorScanMode) ScanResult {
+	wholeValueOnly := mode == jsonWholeValueScan
+	// Choose on the incoming bytes, not on bytes rewritten by earlier masks.
+	boundSingleQuotes := !wholeValueOnly && strings.ContainsRune(text, '\'') && json.Valid([]byte(text))
 	result := ScanResult{Safe: true, Sanitized: text}
 	// Exact runtime values first: they are the highest-confidence match and
 	// must not be partially consumed by a looser pattern. The pass is
@@ -201,7 +216,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 				// "[REDACTED PRIVATE KEY]", and in the JSON walk it fails a
 				// document closed for content that holds no secret, so a prose
 				// mention is left alone (review finding on #10082).
-				if pemBlockIsProse(match) {
+				if mode != textScan && pemBlockIsProse(match) {
 					continue
 				}
 				result.Findings = append(result.Findings, Finding{
@@ -218,13 +233,17 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 
 		// Other structural patterns: process matches in reverse order so
 		// byte offsets remain valid as we replace substrings.
-		locs := p.regex.FindAllStringSubmatchIndex(current, -1)
+		pattern := p.regex
+		if p.name == "json_field" && boundSingleQuotes {
+			pattern = jsonFieldInJSONRe
+		}
+		locs := pattern.FindAllStringSubmatchIndex(current, -1)
 		var trimmedEligible map[int]bool
 		if p.name == "json_field" {
 			// A json_field value branch can close on the next field's opening
 			// quote, and FindAll cannot then report that field; the chain
 			// re-finds it (review finding on #10082).
-			locs, trimmedEligible = chainJSONFieldMatches(current, p.regex, locs)
+			locs, trimmedEligible = chainJSONFieldMatches(current, pattern, locs)
 		}
 		for i := len(locs) - 1; i >= 0; i-- {
 			loc := locs[i]
@@ -338,7 +357,8 @@ const sensitiveKeyAlternation = `key|token|secret|password|credential|auth`
 // only be compared with the full pattern if both start at the same byte. The
 // alternation is interpolated non-capturing: the pattern's capture groups index
 // the secret value, so a capturing group here would shift them.
-const jsonFieldKeyPrefix = `(?:"[^"]*(?:` + sensitiveKeyAlternation + `)[^"]*"|'[^']*(?:` + sensitiveKeyAlternation + `)[^']*')\s*:\s*`
+const jsonFieldDoubleQuotedKey = `"[^"]*(?:` + sensitiveKeyAlternation + `)[^"]*"`
+const jsonFieldKeyPrefix = `(?:` + jsonFieldDoubleQuotedKey + `|'[^']*(?:` + sensitiveKeyAlternation + `)[^']*')\s*:\s*`
 
 // jsonFieldEscapeReadingValue is the double-quoted value branch that reads
 // backslash escapes, capturing the value between the quotes. The full pattern
@@ -346,10 +366,8 @@ const jsonFieldKeyPrefix = `(?:"[^"]*(?:` + sensitiveKeyAlternation + `)[^"]*"|'
 // resolveJSONFieldDoubleQuote compares like with like.
 const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
 
-// jsonFieldPattern is the full json_field pattern: the shared key prefix followed
-// by the value branches in match-priority order. The comment on the json_field
-// entry in defaultStructuralPatterns explains why each branch exists and why the
-// bounded branches come first.
+// The json_field value branches are listed in match-priority order. The comment
+// in defaultStructuralPatterns explains why the bounded branches come first.
 //
 // The bounded branches below end in `\r?$` and depend on the (?m) flag that
 // defaultStructuralPatterns prepends when it compiles every structural pattern:
@@ -370,18 +388,32 @@ const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
 // next field's opening quote on an unbalanced line, which the pattern cannot
 // express without a lookahead; scan closes that gap by chaining a re-run of the
 // pattern from the closing quote (chainJSONFieldMatches).
-var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
-	`"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|` +
-	jsonFieldEscapeReadingValue + `[ \t]*(?:,|\}|\]|\r?$)|` +
-	`'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|` +
+const jsonFieldFirstBranches = `"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|` +
+	jsonFieldEscapeReadingValue + `[ \t]*(?:,|\}|\]|\r?$)|`
+
+const jsonFieldSingleQuotedBranches = `'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|` +
 	`'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'[ \t]*(?:,|\}|\]|\r?$)|` +
-	`'([^']{8,})'|` +
-	`"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|` +
+	`'([^']{8,})'|`
+
+const jsonFieldLastBranches = `"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|` +
 	`"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|` +
 	`"([^"\r\n]*\\)"|` +
 	`"((?:\\[\s\S]|[^"\\\r\n])*[\r\n](?:\\[\s\S]|[^\\\r\n])*)"[^\r\n]*$|` +
-	`"((?:\\[\s\S]|[^"\\\r\n])*)"` +
-	`)`
+	`"((?:\\[\s\S]|[^"\\\r\n])*)"`
+
+const jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` + jsonFieldFirstBranches +
+	jsonFieldSingleQuotedBranches + jsonFieldLastBranches + `)`
+
+// In serialized JSON, both apostrophe-delimited keys and values must stay
+// within one JSON string. Read escaped quotes as units; an unescaped double
+// quote ends the string, even when the embedded value has no closing apostrophe.
+const jsonFieldInJSONStringChar = `(?:\\.|[^'"\\\r\n])`
+const jsonFieldInJSONKeyPrefix = `(?:` + jsonFieldDoubleQuotedKey + `|'` + jsonFieldInJSONStringChar +
+	`*(?:` + sensitiveKeyAlternation + `)` + jsonFieldInJSONStringChar + `*')\s*:\s*`
+const jsonFieldInJSONSingleQuotedBranch = `'((?:''|` + jsonFieldInJSONStringChar + `)*)(?:'|")|`
+
+var jsonFieldInJSONRe = regexp.MustCompile(`(?im)` + jsonFieldInJSONKeyPrefix + `(?:` + jsonFieldFirstBranches +
+	jsonFieldInJSONSingleQuotedBranch + jsonFieldLastBranches + `)`)
 
 // jsonFieldEscapeReadingRe is the json_field pattern restricted to the
 // escape-reading double-quoted value branch. scan runs it against the same

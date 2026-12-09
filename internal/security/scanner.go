@@ -56,11 +56,23 @@ func NewPipeline(scanners ...Scanner) *Pipeline {
 // the text) but fail-closed for safety (any scanner marking unsafe
 // makes the whole result unsafe).
 func (p *Pipeline) Scan(text string) ScanResult {
+	return p.scan(text, false)
+}
+
+func (p *Pipeline) scanJSONLeaf(text string) ScanResult {
+	return p.scan(text, true)
+}
+
+func (p *Pipeline) scan(text string, jsonLeaf bool) ScanResult {
 	aggregate := ScanResult{Safe: true, Sanitized: text}
 	current := text
 
 	for _, s := range p.scanners {
-		result := s.Scan(current)
+		scan := s.Scan
+		if leafScanner, ok := s.(interface{ scanJSONLeaf(string) ScanResult }); jsonLeaf && ok {
+			scan = leafScanner.scanJSONLeaf
+		}
+		result := scan(current)
 
 		aggregate.Findings = append(aggregate.Findings, result.Findings...)
 		if !result.Safe {

@@ -62,6 +62,34 @@ func TestUnicodeNormalizer(t *testing.T) {
 	})
 }
 
+func TestSecretRedactorSingleQuotedJSONFraming(t *testing.T) {
+	r := NewSecretRedactor()
+	t.Run("keeps neighboring array entries", func(t *testing.T) {
+		input := `[{"body":"Sample 'password': 'placeholder value"},{"body":"That's a second entry"}]`
+		result := r.Scan(input)
+		require.True(t, hasFinding(result, "json_field"))
+		var entries []map[string]string
+		require.NoError(t, json.Unmarshal([]byte(result.Sanitized), &entries))
+		assert.Equal(t, []map[string]string{
+			{"body": "Sample 'password': 'plac..."},
+			{"body": "That's a second entry"},
+		}, entries)
+	})
+	t.Run("escaped quotes within a closed value", func(t *testing.T) {
+		input := `{"body":"Sample 'password': 'placeholder \"value\"' done","note":"keep"}`
+		result := r.Scan(input)
+		require.True(t, hasFinding(result, "json_field"))
+		var fields map[string]string
+		require.NoError(t, json.Unmarshal([]byte(result.Sanitized), &fields))
+		assert.Equal(t, map[string]string{"body": "Sample 'password': 'plac...' done", "note": "keep"}, fields)
+	})
+	t.Run("plain YAML still accepts double quotes in the value", func(t *testing.T) {
+		result := r.Scan(`'password': 'placeholder "value"'`)
+		require.True(t, hasFinding(result, "json_field"))
+		assert.Equal(t, `'password': 'plac...'`, result.Sanitized)
+	})
+}
+
 func TestContextInjectionScanner(t *testing.T) {
 	s := NewContextInjectionScanner()
 
@@ -301,18 +329,16 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
-	t.Run("prose between the markers keeps interior spaces and stays intact", func(t *testing.T) {
-		// The other face of the space-separated judgment: a sentence whose
-		// whitespace-stripped material is majority lowercase still reads as
-		// prose, so text that merely mentions both markers in sentences is not
-		// masked. This is the declared fail-open residue of the exemption;
-		// #10084 closes it from a decoded view.
+	t.Run("text PEM masking does not depend on the body classifier", func(t *testing.T) {
 		input := "-----BEGIN RSA" + " PRIVATE KEY-----" +
 			"\nnote this is fine and not a key\n" +
 			"-----END RSA" + " PRIVATE KEY-----"
 		result := r.Scan(input)
-		assert.True(t, result.Safe, "prose that names the markers is not key material: %+v", result.Findings)
-		assert.Empty(t, result.Sanitized)
+		assert.False(t, result.Safe)
+		assert.Equal(t, "[REDACTED PRIVATE KEY]", result.Sanitized)
+		require.Len(t, result.Findings, 1)
+		assert.Equal(t, "private_key", result.Findings[0].Name)
+		assert.Equal(t, "critical", result.Findings[0].Severity)
 	})
 
 	t.Run("private key diced into prose-padded chunks is redacted", func(t *testing.T) {
@@ -416,7 +442,7 @@ func TestSecretRedactor(t *testing.T) {
 		// hex tokens, with nothing chunk-shaped pooling beside them, stays
 		// prose — and lowercase hex never counts at all.
 		mention := begin + "\nnote the ids CA FE BE EF cafe babe are quoted here\n" + end
-		kept := r.Scan(mention)
+		kept := r.scanJSONLeaf(mention)
 		assert.True(t, kept.Safe, "a mention quoting hex words must stay intact: %v", kept.Findings)
 		assert.Empty(t, kept.Sanitized)
 	})
