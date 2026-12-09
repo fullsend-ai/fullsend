@@ -441,6 +441,39 @@ func lastCapture(loc []int) (int, int, bool) {
 	return 0, 0, false
 }
 
+// chainEntry is one json_field match in the masked set chainJSONFieldMatches
+// builds: the loc scan splices, and whether the minimum-length gate is already
+// decided for that span (a span trimmed or emitted from an eligible capture is
+// masked whatever its remaining length).
+type chainEntry struct {
+	loc      []int
+	skipGate bool
+}
+
+// chainOutcome says what dropSupersededLocs did with the locs entries that
+// overlap the appended match, and what the chain loop does next: whether it
+// keeps stepping from the appended match's closing quote, stops on a match the
+// caller must still append, or stops having resolved everything that
+// overlapped.
+type chainOutcome int
+
+const (
+	// chainContinue reports that every overlapping original was superseded or
+	// absorbed and none of the absorbed captures reached past the chained
+	// capture's end, so the chain may keep stepping from the chained match's
+	// closing quote.
+	chainContinue chainOutcome = iota
+	// chainKeep reports that the loop stopped on an original the caller must
+	// append, its capture held disjoint from the chained capture — possibly
+	// trimmed to the uncovered suffix of one.
+	chainKeep
+	// chainSettled reports that every overlapping original was resolved, but
+	// an absorbed capture reached past the chained capture's end, so the chain
+	// must not step from the chained value's closing quote again: a match
+	// found there could overlap a span the absorbed capture emitted.
+	chainSettled
+)
+
 // chainJSONFieldMatches returns locs plus the json_field matches that
 // FindAllStringSubmatchIndex cannot report on an unbalanced line. The
 // last-resort value branches close on the next quote whatever that quote
@@ -461,37 +494,64 @@ func lastCapture(loc []int) (int, int, bool) {
 // each appended match's own closing quote, and every appended match ends past
 // the one before it, so the chain always terminates.
 //
+// The chain also stops — or declines to start — at an entry whose closing
+// quote sits before the end of a span already appended: a match found from
+// there could overlap that span, and scan replaces spans back to front at
+// offsets an earlier splice has already shifted. The maxEnd check keeps that
+// rule: for an entry appended in order the check cannot fire, but an original
+// kept behind an appended match — a nested capture lying wholly before the
+// appended capture (review finding on #10082) — is appended after it and
+// chains nowhere, which loses nothing: any field the kept match's closing
+// quote opened lies inside the appended match's key span, and its value is
+// covered by the appended capture's own mask.
+//
 // An original match can begin inside an appended match's span: a nested
 // quoted field a value carries, or a later field whose key the value's text
-// spells out. dropSupersededLocs drops the ones the appended match supersedes
-// and stops at one that is kept, and the chain stops with it, because a kept
-// match's key closes at the appended match's closing quote and its colon
-// follows — so no key can start at that quote — while stepping past a kept
-// match could append one whose capture overlaps it, and scan replaces
-// captures back to front at offsets an earlier splice has already shifted.
+// spells out. dropSupersededLocs drops the ones the appended match supersedes,
+// absorbs the ones whose capture crosses the appended capture from the left by
+// emitting their uncovered spans, and stops at one that is kept.
 //
-// The second return value records, by index in the returned slice, the kept
-// matches whose capture was trimmed to the uncovered suffix of an appended
-// match's capture and was eligible for scan's minimum-length gate before the
-// trim. The trim shortens the span, so scan must not re-run the gate on the
-// suffix: a short tail of an eligible capture is still part of a secret
-// the pattern captured, and gating the suffix left it in clear text (review
-// finding on #10082). It is nil when no match was trimmed.
+// The result is normalized before it is returned: scan splices back to front,
+// so the entries are sorted by the span each one will mask, and no two spans
+// may overlap — an original kept after the match that superseded part of it,
+// or a span emitted from a capture crossing the appended capture's start,
+// arrives out of order otherwise, and the back-to-front replacement then
+// splices at stale offsets: a panic on one shape, a wrong-range mask on
+// another (review finding on #10082). Keying the gate flags by index happens
+// after the sort, so the flags cannot drift from their entries.
+//
+// The second return value records, by index in the returned slice, the entries
+// whose span was trimmed or emitted from the uncovered portion of a capture
+// that was eligible for scan's minimum-length gate whole, so scan does not
+// re-run the gate on the fragment: a short tail of an eligible capture is
+// still part of a secret the pattern captured, and gating the tail left it in
+// clear text (review finding on #10082). It is nil when nothing was trimmed.
 func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]int, map[int]bool) {
 	var (
-		expanded [][]int
-		i        int
-		changed  bool
+		expanded        []chainEntry
+		spans           []chainEntry
+		i               int
+		changed         bool
+		maxEnd          int
+		pendingEligible bool
 	)
+	// appendEntry tracks maxEnd, the end of the furthest span appended so far.
+	appendEntry := func(e chainEntry) {
+		if end := maskSpanEnd(e.loc); end > maxEnd {
+			maxEnd = end
+		}
+		expanded = append(expanded, e)
+	}
 	trimmedEligible := make(map[int]bool)
 	for i < len(locs) {
 		loc := locs[i]
 		i++
-		expanded = append(expanded, loc)
+		appendEntry(chainEntry{loc: loc, skipGate: pendingEligible})
+		pendingEligible = false
 		for {
-			last := expanded[len(expanded)-1]
+			last := expanded[len(expanded)-1].loc
 			quote := last[1] - 1
-			if quote < 0 || quote >= len(text) || (text[quote] != '"' && text[quote] != '\'') {
+			if quote < 0 || quote >= len(text) || quote < maxEnd || (text[quote] != '"' && text[quote] != '\'') {
 				break
 			}
 			// The pattern carries no ^, and its $ anchors match at the end of
@@ -502,15 +562,18 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]in
 				break
 			}
 			chained := shiftSubmatch(follow, quote)
-			expanded = append(expanded, chained)
+			appendEntry(chainEntry{loc: chained})
 			changed = true
-			kept, eligible := dropSupersededLocs(text, locs, &i, chained)
-			if eligible {
-				// The kept match the trim shortened is appended by the outer
-				// loop next, at the index the expanded slice has now.
-				trimmedEligible[len(expanded)] = true
-			}
-			if kept {
+			outcome, eligibleForKept := dropSupersededLocs(text, locs, &i, chained, &spans)
+			if outcome != chainContinue {
+				// Stepping past an absorbed capture could re-overlap one of
+				// the spans it emitted, and stepping past a kept one could
+				// append a match overlapping it, so the chain stops either
+				// way. The entry the outer loop appends next inherits the
+				// gate decision a trim made on the original capture.
+				if outcome == chainKeep {
+					pendingEligible = eligibleForKept
+				}
 				break
 			}
 		}
@@ -518,36 +581,115 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]in
 	if !changed {
 		return locs, nil
 	}
-	return expanded, trimmedEligible
+	// The spans absorbed captures contributed are merged now that the chain
+	// has stopped re-examining them; the sort below puts every entry in the
+	// order scan splices.
+	expanded = append(expanded, spans...)
+	// scan splices back to front at the span's offsets, so the entries must
+	// ascend by that span. Stable keeps relative order between entries whose
+	// spans start together.
+	slices.SortStableFunc(expanded, func(a, b chainEntry) int {
+		return cmp.Compare(maskSpanStart(a.loc), maskSpanStart(b.loc))
+	})
+	ordered := make([][]int, len(expanded))
+	for idx, e := range expanded {
+		ordered[idx] = e.loc
+		if e.skipGate {
+			trimmedEligible[idx] = true
+		}
+	}
+	return ordered, trimmedEligible
+}
+
+// maskSpanStart returns the offset scan splices at first for loc: the start of
+// its capture group when one participated, else the start of the match. It is
+// the sort key chainJSONFieldMatches orders the replacement sequence by.
+func maskSpanStart(loc []int) int {
+	if g := lastCaptureIndex(loc); g >= 0 {
+		return loc[g*2]
+	}
+	return loc[0]
+}
+
+// maskSpanEnd returns the end of the span scan masks for loc: the end of its
+// capture group when one participated, else the match's last byte. For every
+// json_field branch that ends on a quote the two are the same byte, so
+// chainJSONFieldMatches compares a closing quote against the furthest span end
+// with either reading.
+func maskSpanEnd(loc []int) int {
+	if g := lastCaptureIndex(loc); g >= 0 {
+		return loc[g*2+1]
+	}
+	return loc[1] - 1
+}
+
+// appendChainSpan adds a bare mask span [start, end) to the chain's result.
+// The span is the uncovered portion of a capture dropSupersededLocs absorbed,
+// so it is emitted as its own entry rather than as part of the original match:
+// keeping the original would splice overlapping ranges, and dropping it would
+// leave the portion it covers in clear text.
+//
+// A bare span is safe to mask as-is. resolveJSONFieldDoubleQuote runs the
+// key-anchored pattern at the span's first byte, and every value the json_field
+// branches capture starts with a non-quote, so the anchored pattern cannot
+// match there and the span cannot be re-extended past its keep. The author
+// exemption cannot apply to a span either: isExemptJSONField reads the key from
+// the match text, and a bare span holds only the value, so masking errs toward
+// the fail-closed direction.
+func appendChainSpan(expanded *[]chainEntry, start, end int, eligible bool) {
+	if end <= start {
+		return
+	}
+	loc := []int{start, end, start, end}
+	*expanded = append(*expanded, chainEntry{loc: loc, skipGate: eligible})
 }
 
 // dropSupersededLocs advances *index past the locs entries that chained
-// supersedes, reports whether it stopped on a match that is kept, and when
-// that kept match had its capture trimmed, reports whether the capture was
-// eligible for scan's minimum-length gate before the trim.
+// supersedes or absorbs, records the uncovered spans the absorbed captures
+// still need to have masked (with their gate decision), and reports what the
+// caller should do: chainKeep stops it on a match the caller must append
+// as-is — with the gate flag when that match's capture was trimmed to the
+// uncovered suffix of the chained capture — chainSettled stops it once an
+// absorbed capture has reached past the chained capture's end, and
+// chainContinue lets it step to the field the chained value's closing quote
+// opened.
 //
 // A match is superseded when it starts at chained's last byte — the chain's
 // next search begins there, so it re-finds that match and processing both
 // would mask the same value twice at stale offsets — or when its captured
 // value lies wholly inside chained's capture, which chained's mask already
-// covers: dropping it is the fail-closed direction. A match whose capture
-// starts past chained's capture is kept — `"token": "my secret tag": "…"`
-// holds both a token value and a field whose key is that value — and a match
-// that starts inside but reaches past is trimmed to the uncovered suffix
-// before it is kept: a single-quoted value can carry a double-quoted field
-// whose value runs past the outer closing quote, and dropping the inner match
-// whole left that suffix in clear text (review finding on #10082). The trim
-// keeps the two captures disjoint — scan replaces captures back to front, and
-// overlapping captures would splice at stale offsets — and stopping at a kept
-// match is what keeps expanded sorted and the chain from stepping past it.
+// covers: dropping it is the fail-closed direction. A match whose capture lies
+// wholly before the chained capture, or starts at or past its end, is kept
+// as-is — `"token": "my secret tag": "…"` holds both a token value and a field
+// whose key is that value — and a match that starts inside but reaches past is
+// trimmed to the uncovered suffix before it is kept: a single-quoted value can
+// carry a double-quoted field whose value runs past the outer closing quote,
+// and dropping the inner match whole left that suffix in clear text (review
+// finding on #10082). The trims and the sort in chainJSONFieldMatches keep the
+// kept captures disjoint and ordered — scan replaces them back to front, and
+// overlapping or out-of-order captures would splice at stale offsets.
 //
-// The eligibility report exists because the trim shortens the capture: scan's
-// gate counts runes on the span it masks, and a suffix below the minimum
-// would be skipped unmasked even though the capture it came from was eligible
-// whole. The gate must therefore be decided here, on the original capture,
-// and handed to scan with the trimmed match (review finding on #10082).
-func dropSupersededLocs(text string, locs [][]int, index *int, chained []int) (kept, trimmedEligible bool) {
+// A match whose capture also crosses chained's capture's start cannot be kept:
+// its capture either encloses chained's or ends inside it, so keeping it whole
+// appends an overlapping span out of order — a panic at stale offsets on one
+// shape and an unmasked prefix on the enclosing one, both review findings on
+// #10082 — while dropping it would leave both uncovered ends in clear text.
+// It is absorbed instead: the portions the chained mask will not cover are
+// recorded as bare spans, and the match is consumed. The examination keeps
+// running after an absorption, because later originals can still overlap the
+// chained capture, and only an absorption that reached past the chained
+// capture's end settles the chain: a match found from the chained value's
+// closing quote could sit inside such a capture and overlap an emitted span,
+// while everything an ends-inside capture emitted lies left of that quote.
+//
+// The eligibility report exists because a trim or an emitted span shortens the
+// capture: scan's gate counts runes on the span it masks, and a span below the
+// minimum would be skipped unmasked even though the capture it came from was
+// eligible whole. The gate is therefore decided here, on the original capture,
+// and handed to scan with the shortened entry (review finding on #10082).
+func dropSupersededLocs(text string, locs [][]int, index *int, chained []int, spans *[]chainEntry) (chainOutcome, bool) {
 	ccs, cce, cok := lastCapture(chained)
+	crossedEnd := false
 	for *index < len(locs) && locs[*index][0] < chained[1] {
 		o := locs[*index]
 		if o[0] == chained[1]-1 {
@@ -558,26 +700,54 @@ func dropSupersededLocs(text string, locs [][]int, index *int, chained []int) (k
 		if !ok || !cok {
 			// A match with no capture to mask splices nothing, so it cannot
 			// conflict; keep it and stop.
-			return true, false
+			return chainKeep, false
 		}
 		if os >= ccs && oe <= cce {
 			// Wholly inside the chained capture: its mask already covers it.
 			*index++
 			continue
 		}
-		if os < cce && oe > cce {
-			// Starts inside and reaches past: keep it trimmed to the suffix
-			// the chained mask does not cover. Whether the minimum-length
-			// gate applies is decided on the capture before the trim, so a
-			// short suffix of an eligible capture is still masked.
-			trimmedEligible = utf8.RuneCountInString(text[os:oe]) >= minJSONFieldLen
-			if g := lastCaptureIndex(o); g >= 0 {
-				o[g*2] = cce
+		if os < ccs && oe > ccs {
+			// The capture crosses the chained capture's start: absorb the
+			// match and emit the portions the chained mask will not cover as
+			// bare spans. Keep scanning the remaining originals against the
+			// same chained capture, because they can still overlap it.
+			eligible := utf8.RuneCountInString(text[os:oe]) >= minJSONFieldLen
+			if oe > cce {
+				appendChainSpan(spans, cce, oe, eligible)
+				crossedEnd = true
 			}
+			appendChainSpan(spans, os, ccs, eligible)
+			*index++
+			continue
 		}
-		return true, trimmedEligible
+		if oe <= ccs || os >= cce {
+			// The capture is disjoint from the chained capture although the
+			// match began inside the chained match: keep it as-is. The sort
+			// in chainJSONFieldMatches restores its splice order, and its
+			// own key, value and exemptions stay exactly as the pattern
+			// reported them.
+			return chainKeep, false
+		}
+		// The capture starts inside the chained capture and reaches past its
+		// end: keep the match, trimmed to the uncovered suffix. Whether the
+		// minimum-length gate applies is decided on the capture before the
+		// trim, so a short suffix of an eligible capture is still masked.
+		eligible := utf8.RuneCountInString(text[os:oe]) >= minJSONFieldLen
+		if g := lastCaptureIndex(o); g >= 0 {
+			o[g*2] = cce
+			return chainKeep, eligible
+		}
+		return chainKeep, false
 	}
-	return false, false
+	if crossedEnd {
+		// Everything overlapping was resolved, but an absorbed capture
+		// reached past the chained capture's end: the match the chain would
+		// find from the chained value's closing quote can sit inside it and
+		// overlap an emitted span, so the chain stops.
+		return chainSettled, false
+	}
+	return chainContinue, false
 }
 
 // shiftSubmatch moves a FindStringSubmatchIndex result computed on a tail of

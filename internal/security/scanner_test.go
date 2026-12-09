@@ -1033,6 +1033,77 @@ func TestSecretRedactor(t *testing.T) {
 			"the field whose key the value spells out must be masked: %s", result.Sanitized)
 	})
 
+	t.Run("json_field original capture before the chained value is masked in order", func(t *testing.T) {
+		// A nested double-quoted field can lie wholly before the capture of
+		// the match the chain appends: its key sits inside the appended
+		// match's key span, so FindAll still reports it, but its value ends
+		// before the appended value begins. Keeping the original appended its
+		// entry after the match its capture predates, and the back-to-front
+		// replacement spliced at stale offsets — a panic on this input, from
+		// untrusted output (review finding on #10082). The entries are now
+		// ordered before scan splices, and the chain declines to restart from
+		// the kept match's closing quote: that quote sits inside the appended
+		// match's key span, where a new match could overlap an appended span.
+		input := `'password': 'AAAAAAAA'token "x_secret": "innerstuff"': 'bodysecret1'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "AAAAAAAA")
+		assert.NotContains(t, result.Sanitized, "innerstuff",
+			"the capture lying before the chained value must be masked: %s", result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "bodysecret1",
+			"the chained value must be masked: %s", result.Sanitized)
+	})
+
+	t.Run("json_field capture ending inside the chained value keeps its prefix", func(t *testing.T) {
+		// A capture that starts before the chained value but ends inside it
+		// can neither be kept — its span overlaps the chained one, and the
+		// back-to-front replacement spliced at stale offsets, a panic on this
+		// input — nor dropped, which left its uncovered prefix in clear text.
+		// It is absorbed: the prefix is emitted as a bare span and the
+		// chained mask covers the rest (review finding on #10082).
+		input := `'password': 'AAAAAAAA'token "x_secret": "innerstuff': 'innercred" tail'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "AAAAAAAA")
+		assert.NotContains(t, result.Sanitized, "innerstuff",
+			"the absorbed capture's prefix must be masked: %s", result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "innercred",
+			"the chained value must be masked: %s", result.Sanitized)
+	})
+
+	t.Run("json_field capture enclosing the chained value masks both ends", func(t *testing.T) {
+		// When an original capture surrounds the chained value entirely, both
+		// ends it leaves uncovered must be masked. The trim kept only the
+		// suffix, so the prefix — innerstuff here — went out in clear text
+		// (review finding on #10082); it is now emitted alongside the suffix
+		// as a bare span.
+		input := `'password': 'AAAAAAAA'token "x_secret": "innerstuff': 'innercret1234' restoutside" tail'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "AAAAAAAA")
+		assert.NotContains(t, result.Sanitized, "innerstuff",
+			"the absorbed capture's prefix must be masked: %s", result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "innercret1234",
+			"the chained value must be masked: %s", result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "restoutside",
+			"the absorbed capture's suffix must be masked: %s", result.Sanitized)
+	})
+
+	t.Run("json_field keeps an author path nested before a chained value", func(t *testing.T) {
+		// The author exemption is decided on the match text, so a nested
+		// author field kept as an original keeps its exempt value even when
+		// the chain appended a match after it. A bare span has no key, which
+		// is why the entirely-before capture is kept as the pattern reported
+		// it rather than absorbed (#9944, review finding on #10082).
+		input := `'password': 'aaaaaaaa ' "author": "/root/morpheus"y': 'bodysecret1q'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "aaaaaaaa")
+		assert.NotContains(t, result.Sanitized, "bodysecret1q")
+		assert.Contains(t, result.Sanitized, "/root/morpheus",
+			"the exempt author path must survive: %s", result.Sanitized)
+	})
+
 	t.Run("json_field redacts a double-quoted value ending in a literal backslash on a CRLF line", func(t *testing.T) {
 		// A CRLF line ends with \r\n, and (?m)$ only matches before \n, so the
 		// bounded branch used to reject the CRLF field and the escape-reading
