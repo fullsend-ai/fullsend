@@ -3274,7 +3274,13 @@ class TestCanonicalLabels(unittest.TestCase):
                     )
 
     def test_canonical_stop_preserves_manual_fix_suggestion(self):
-        threads = [{"author": "fullsend-ai-review[bot]", "body": "Please fix", "created_at": "2024-01-09T00:00:00Z"}]
+        threads = [
+            {
+                "author": "fullsend-ai-review[bot]",
+                "body": "Please fix",
+                "created_at": "2024-01-09T00:00:00Z",
+            }
+        ]
         old = make_pr(labels=["fullsend-no-fix"], unresolved_threads=threads)
         new = make_pr(labels=["fs:fix:no-fix", "fullsend-fix"], unresolved_threads=threads)
         self.assertEqual(classify_pr(new, "alice", 6, NOW), classify_pr(old, "alice", 6, NOW))
@@ -3285,10 +3291,19 @@ class TestCanonicalLabels(unittest.TestCase):
         result = classify_item(item, "alice", 6, NOW)
         self.assertIn("remove-label:fs:triage:blocked", result.suggested_actions)
         self.assertNotIn(REMOVE_BLOCKED_LABEL, result.suggested_actions)
-        item.update(status=result.status, eliminated=result.eliminated, suggested_actions=result.suggested_actions)
+        item.update(
+            status=result.status,
+            eliminated=result.eliminated,
+            suggested_actions=result.suggested_actions,
+        )
         with patch("nextwork.run_gh_soft", return_value="") as run:
             applied = apply_trivial_actions([item], "alice", quiet=True)
-        self.assertTrue(any(call.args[0][-2:] == ["--remove-label", "fs:triage:blocked"] for call in run.call_args_list))
+        self.assertTrue(
+            any(
+                call.args[0][-2:] == ["--remove-label", "fs:triage:blocked"]
+                for call in run.call_args_list
+            )
+        )
         self.assertTrue(any(row["action"] == "remove-label:fs:triage:blocked" for row in applied))
 
     def test_repository_label_prefixes_are_not_implicitly_owned(self):
