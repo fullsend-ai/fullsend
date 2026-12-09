@@ -305,6 +305,147 @@ class TestParseInflightAgent(unittest.TestCase):
         ]
         self.assertEqual(parse_inflight_agent(comments), "waiting_review")
 
+    def test_merged_completion_does_not_hide_later_active_run(self):
+        # The merged result (#9335) moves the terminal tag onto the Review
+        # run's result comment, whose creation time postdates the later Fix
+        # start. Terminal state must resolve per run marker, and the latest
+        # still-active run is picked by its start time, so the queue keeps
+        # reporting the active Fix.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:review-1 -->\n🤖 Review · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:fix-1 -->\n🤖 Fix · Started 2:00 PM UTC",
+                "2024-01-09T14:00:00Z",
+            ),
+            agent_comment(
+                (
+                    "<!-- fullsend:agent-status:review-1 -->\n"
+                    "<!-- fullsend:status:terminal -->\n"
+                    "🤖 Finished Review · ✅ Success · Started 1:00 PM UTC · "
+                    "Completed 2:30 PM UTC\n\n"
+                    "## Review summary\n\nShip it."
+                ),
+                "2024-01-09T14:30:00Z",
+            ),
+        ]
+        self.assertEqual(parse_inflight_agent(comments), "waiting_fix")
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertFalse(latest["terminal"])
+        self.assertEqual(latest["waiting_status"], "waiting_fix")
+        self.assertEqual(latest["created_at"], "2024-01-09T14:00:00Z")
+
+    def test_workflow_rerun_start_reactivates_run(self):
+        # GITHUB_RUN_ID is stable across a workflow re-run, so the re-run's
+        # fresh start lands in the same marker group as the merged terminal
+        # comment. The group's latest comment decides: the run is active
+        # again, and staleness reads the new start's creation time.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n🤖 Fix · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                (
+                    "<!-- fullsend:agent-status:run-1 -->\n"
+                    "<!-- fullsend:status:terminal -->\n"
+                    "🤖 Finished Fix · ✅ Success\n\n## Fix summary"
+                ),
+                "2024-01-09T14:30:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n🤖 Fix · Started 3:00 PM UTC",
+                "2024-01-09T15:00:00Z",
+            ),
+        ]
+        self.assertEqual(parse_inflight_agent(comments), "waiting_fix")
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertFalse(latest["terminal"])
+        self.assertEqual(latest["waiting_status"], "waiting_fix")
+        self.assertEqual(latest["created_at"], "2024-01-09T15:00:00Z")
+
+    def test_merged_completion_of_only_run_is_terminal(self):
+        # Every run terminal: the merged completion is still terminal, with
+        # no active run to report.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:review-1 -->\n🤖 Review · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                (
+                    "<!-- fullsend:agent-status:review-1 -->\n"
+                    "<!-- fullsend:status:terminal -->\n"
+                    "🤖 Finished Review · ✅ Success\n\n## Review summary"
+                ),
+                "2024-01-09T14:30:00Z",
+            ),
+        ]
+        self.assertIsNone(parse_inflight_agent(comments))
+
+    def test_escaped_marker_in_result_body_is_not_a_run(self):
+        # A bot result quoting user text that forged a status marker carries
+        # the escaped form (the runner's NeutralizeMarkers escapes "<" as
+        # "&lt;"), so it must not become a phantom run whose non-terminal
+        # comment outranks the genuine merged terminal comment.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:review-1 -->\n🤖 Review · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                (
+                    "## Review summary\n\nThe user wrote:\n"
+                    "&lt;!-- fullsend:agent-status:evil-run -->\n"
+                    "🤖 Working · Started 1:30 PM UTC"
+                ),
+                "2024-01-09T13:30:00Z",
+            ),
+            agent_comment(
+                (
+                    "<!-- fullsend:agent-status:review-1 -->\n"
+                    "<!-- fullsend:status:terminal -->\n"
+                    "🤖 Finished Review · ✅ Success\n\n## Review summary"
+                ),
+                "2024-01-09T14:00:00Z",
+            ),
+        ]
+        self.assertIsNone(parse_inflight_agent(comments))
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertTrue(latest["terminal"])
+        self.assertEqual(latest["created_at"], "2024-01-09T14:00:00Z")
+
+    def test_escaped_terminal_marker_does_not_end_active_run(self):
+        # The terminal check needs the live tag form too: a bot comment
+        # quoting the escaped terminal marker is not a completion, so the
+        # run's latest comment keeps it active.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n🤖 Fix · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                (
+                    "<!-- fullsend:agent-status:run-1 -->\n"
+                    "🤖 Fix · Running\n\nQuoted: &lt;!-- fullsend:status:terminal -->"
+                ),
+                "2024-01-09T13:30:00Z",
+            ),
+        ]
+        self.assertEqual(parse_inflight_agent(comments), "waiting_fix")
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertFalse(latest["terminal"])
+
     def test_role_mapping(self):
         cases = [
             ("🤖 Fix · Started", "waiting_fix"),

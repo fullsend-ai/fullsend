@@ -85,3 +85,37 @@ func TestPostCompletion_JiraMergesStatusAndResultIntoOneComment(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, isStatus, "analyzeTimeline classifies the merged comment as a status comment")
 }
+
+// A Markdown link title in the agent's result survives the Jira merge:
+// the rewrite reads the result comment back as Markdown from its stored
+// ADF and writes the merged body through ADF again, so the read
+// conversion must keep the title the initial post stored in the link
+// mark (#9335).
+func TestPostCompletion_JiraMergeKeepsLinkTitles(t *testing.T) {
+	jiraFake, err := tracker.NewFakeJiraClient("https://jira.example.com")
+	require.NoError(t, err)
+
+	cfg := config.StatusNotificationConfig{
+		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n := New(jiraFake, cfg, "PROJ", 42, "https://ci/run/42", "a1b2c3d4e5f6789", "run-42")
+	n.now = fixedTime
+
+	ctx := context.Background()
+	require.NoError(t, n.PostStart(ctx, "Triaging issue"))
+
+	const agentMarker = "<!-- fullsend:triage-agent -->"
+	const resultBody = "Triage complete — see [the docs](https://example.com/docs \"Full documentation\")."
+	_, err = jiraFake.CreateCommentWithMarker(ctx, "PROJ", 42, tracker.Body(resultBody), agentMarker)
+	require.NoError(t, err)
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(ctx, "Triaging issue", "success"))
+
+	comments, err := jiraFake.ListComments(ctx, "PROJ", 42)
+	require.NoError(t, err)
+	require.Len(t, comments, 1, "one comment per run")
+	body := string(comments[0].Body)
+	assert.Contains(t, body, `[the docs](https://example.com/docs "Full documentation")`,
+		"the merged result must keep the link's title through the ADF round-trip")
+}

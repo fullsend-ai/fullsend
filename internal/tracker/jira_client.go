@@ -105,6 +105,16 @@ func (c *JiraClient) AuthenticatedUser(ctx context.Context) (string, error) {
 	return me.AccountID, nil
 }
 
+// AuthenticatedAccountID implements tracker.CommentAuthorIdentity: the
+// stable account ID behind Comment.AuthorID/EditorID, for callers that
+// must decide whether a Jira comment is this account's before rewriting
+// it. It is a separate method from AuthenticatedUser so a type assertion
+// on the interface cannot accidentally match ForgeClient, whose
+// AuthenticatedUser returns a login in a different identity namespace.
+func (c *JiraClient) AuthenticatedAccountID(ctx context.Context) (string, error) {
+	return c.AuthenticatedUser(ctx)
+}
+
 // issueKey builds a Jira issue key from a project key and issue number,
 // e.g. issueKey("PROJ", 123) = "PROJ-123".
 func issueKey(project string, number int) string {
@@ -464,18 +474,39 @@ func (c *JiraClient) MoveIssue(_ context.Context, sourceProject string, number i
 // this is adapted from jirapoll/discover.go's attribute-to-the-editor
 // logic (ADR 0054) so edited content isn't misattributed to the original
 // author. Note that tracker.Comment.Author is a display name only —
-// unlike jirapoll, which authorizes on the stable AccountID, nothing here
-// makes Author a trustworthy identifier for authorization decisions; a
-// future consumer needing that would have to add one.
+// unlike jirapoll, which authorizes on the stable AccountID — so
+// AuthorID and EditorID carry the stable account identifiers (original
+// author, and last editor) for callers that must make authorization
+// decisions; a caller comparing display names instead is trusting a
+// value any account can pick.
+//
+// EditorID is filled more broadly than the Author attribution, because
+// authorization must fail closed where attribution may stay with the
+// heuristic: a different account named as UpdateAuthor is proof of a
+// foreign edit even when commentEdited's timestamp gate cannot confirm
+// it, and an edit the timestamps do confirm whose UpdateAuthor resolved
+// to no account ID (an anonymized or deleted editor) is "edited, editor
+// unknown" — EditorIdentityMissing — not "unedited" (#9335).
 func fromJiraComment(c jira.Comment) Comment {
 	author := c.Author.DisplayName
 	if commentEdited(c) {
 		author = c.UpdateAuthor.DisplayName
 	}
+	editorID := ""
+	switch {
+	case c.UpdateAuthor.AccountID != "":
+		if c.UpdateAuthor.AccountID != c.Author.AccountID || commentEdited(c) {
+			editorID = c.UpdateAuthor.AccountID
+		}
+	case timestampsConfirmEdit(c):
+		editorID = EditorIdentityMissing
+	}
 	return Comment{
 		ID:        c.ID,
 		Body:      Body(jira.ADFToMarkdown(c.Body)),
 		Author:    author,
+		AuthorID:  c.Author.AccountID,
+		EditorID:  editorID,
 		CreatedAt: c.Created,
 	}
 }
@@ -491,6 +522,14 @@ func commentEdited(c jira.Comment) bool {
 	if c.UpdateAuthor.AccountID == "" {
 		return false
 	}
+	return timestampsConfirmEdit(c)
+}
+
+// timestampsConfirmEdit reports whether c's timestamps alone prove an
+// edit: Updated parses and is strictly after Created. It is the
+// editor-identity half of the edit evidence, usable even when
+// UpdateAuthor resolved to no account ID.
+func timestampsConfirmEdit(c jira.Comment) bool {
 	created, err := parseJiraTimestamp(c.Created)
 	if err != nil {
 		return false

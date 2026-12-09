@@ -212,11 +212,19 @@ like production dispatch: first whitespace token of the first comment line.
 
 - In-flight agent detection uses HTML markers from status comments
   (`<!-- fullsend:agent-status:<runID> -->` without
-  `<!-- fullsend:status:terminal -->`), not `gh run list` / GHA polling. The
-  chronologically latest agent-status comment wins. A non-terminal start
-  younger than `--stale-hours` stays `waiting_*` (no `/fs-*` suggestion); once
-  that start is older than `--stale-hours`, nextwork suggests the matching
-  re-trigger. This is checked **before** trusting `ready-for-merge`.
+  `<!-- fullsend:status:terminal -->`), not `gh run list` / GHA polling.
+  Only the live, unescaped marker forms count: a marker quoted inside an
+  agent result body was escaped by the runner and never identifies a run.
+  Status comments are grouped by run marker; a run is terminal when its
+  latest comment carries the terminal tag (a merged completion is a run's
+  last comment, and a workflow re-run keeps the run id and posts a fresh
+  start after it), and the latest still-active run (by its latest start
+  comment's creation time) wins. When every run is terminal,
+  the chronologically latest terminal comment is returned. A non-terminal
+  start younger than `--stale-hours` stays `waiting_*` (no `/fs-*`
+  suggestion); once that start is older than `--stale-hours`, nextwork
+  suggests the matching re-trigger. This is checked **before** trusting
+  `ready-for-merge`.
 - Merge readiness does **not** trust the `ready-for-merge` label alone. The
   script also requires `mergeable` / `mergeStateStatus` (requesting `mergeable`
   so GitHub computes conflict state) and zero unresolved `reviewThreads`.
