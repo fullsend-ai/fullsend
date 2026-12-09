@@ -265,7 +265,7 @@ trigger: >
 > as `!("hold" in event.state.labels)` is unsafe on these transports: any
 > label the forge returns before the guarded one can push it past the bound
 > and make the guard match. The finite exact control set is never dropped,
-> so guards keyed on those controls stay safe. See the
+> so guards keyed on those controls stay safe. Reservation keeps exact names from truncation, so custom negative guards must check both spellings during migration (for example, `fullsend-no-fix` and `fs:fix:no-fix`). See the
 > [GitLab dispatch payload](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)
 > section of the normalized-event spec for the bounds and their rationale.
 
