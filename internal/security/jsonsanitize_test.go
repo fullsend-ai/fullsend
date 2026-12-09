@@ -1848,6 +1848,41 @@ func TestSanitizeJSONDocument_HexDicedBesideRealChunksFailsClosed(t *testing.T) 
 // the pool never sees (review finding on #10082). The gate now carries the
 // chunk shape alone — two non-lowercase characters — so the chunks pool past
 // the bound and the document fails closed.
+// TestSanitizeJSONDocument_HexEncodedBodyFailsClosed pins the whole-hex half of
+// the split-PEM pre-check: hex characters are valid base64, so a body
+// hex-encoded across leaves reads as nothing but hashes to the line tests, each
+// long hex line skipped as an ID — and with one prose sentence arming the
+// exemption, the document held a complete recoverable key and came back intact
+// (review finding on #10082, regression vs main on the text path). The
+// whole-hex rule re-weighs a hex mass at a body's scale as encoded material, so
+// the document fails closed; the quoted-hash face of the exemption keeps a
+// prose SHA mention intact, because one hash is far below a body's mass and
+// sits as a minority of the span's material.
+func TestSanitizeJSONDocument_HexEncodedBodyFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const hexline = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	doc := []byte(`{"a":"` + pemBegin + `","note":"this is the key we found",` +
+		`"h1":"` + hexline + `","h2":"` + hexline + `","z":"` + pemEnd + `"}`)
+
+	out, _, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a hex-encoded body across leaves must fail the document closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	assert.NotContains(t, string(out), hexline, "the encoded body must not survive: %s", out)
+
+	// A prose mention quoting one commit SHA stays byte for byte: the hash is
+	// below a body's whole-hex mass and sits among the sentence's words.
+	sha := "abc123def456abc123def456abc123def456abc12"
+	clean := []byte(`{"a":"` + pemBegin + `",` +
+		`"note":"the commit abc123 is ` + sha + ` in this line","z":"` + pemEnd + `"}`)
+	out, findings, err := SanitizeJSONDocument(clean, p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "a mention quoting one SHA is not key material")
+	assert.Equal(t, string(clean), string(out), "the mention must come back byte for byte")
+}
+
 func TestSanitizeJSONDocument_ThreeCharPaddedChunksFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	doc := []byte(`{"a":"` + pemBegin + `","note":"this is fine here",` +

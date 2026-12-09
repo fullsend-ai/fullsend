@@ -314,8 +314,11 @@ var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+=]{8,}`)
 // characters and hex from 22 of them, so sixteen or more characters of real key
 // material spelling nothing outside [0-9A-Fa-f] has odds around one in a
 // billion, while a commit SHA, a Git object ID or any other hash a review
-// quotes is hexadecimal by construction. A hex run is a hash or an ID, never a
-// body chunk (review finding on #10082).
+// quotes is hexadecimal by construction. A hex run is therefore read as a hash
+// or an ID by the line tests, never as a body chunk — with one exception: hex
+// characters are valid base64, so a whole-hex span at a body's scale is
+// re-weighed as an encoded body by pooledShape in pemBodyHasKeyMaterial
+// (review findings on #10082).
 func isHexToken(s string) bool {
 	if s == "" {
 		return false
@@ -435,7 +438,10 @@ func majorityNonLowercase(material string) bool {
 // with its spaces and tabs removed:
 //
 //   - a line whose material is entirely hexadecimal is a hash, an ID or a
-//     commit SHA, not body material, and is skipped (isHexToken explains why);
+//     commit SHA, not body material, and is skipped by the line tests
+//     (isHexToken explains why). Its mass still counts toward the whole-hex
+//     rule in pooledShape, because hex characters are valid base64 and a body
+//     hex-encoded between the markers is only "hashes" line by line;
 //   - a line whose material is at least eight characters is shape-tested on its
 //     own: it is key material when more than half of the material is not a
 //     lowercase letter. Base64 draws 26 of its 64 characters from lowercase, so
@@ -473,12 +479,22 @@ func majorityNonLowercase(material string) bool {
 //     short non-lowercase leaves, a run of ALL-CAPS field names for example,
 //     fails closed, which errs the way the rest of the sanitizer does.
 //
-// The residue is narrower than the single-run test's but real: material
-// re-encoded so it stops reading as base64 — a body hex-encoded between the
-// markers, with no chunk-shaped material beside it, is skipped as a hash — and
-// dicings whose pooled material never reaches sixteen characters. #10084 masks
-// a split body member by member from a decoded view instead of trusting this
-// classification to catch every dicing.
+// The residue is narrower than the single-run test's but real: short hex
+// quoted as words or diced below the whole-hex rule's bounds — a review's
+// hashes and ids, and dicings whose pooled material never reaches sixteen
+// characters — plus shapes small enough to stay under them. A whole body
+// hex-encoded between the markers no longer rides the exemption once its hex
+// mass reaches a body's scale (minHexBodyChars) and dominates the span's
+// material, so what remains outside is the prose and sub-body-scale side the
+// exemption exists for. #10084 masks a split body member by member from a
+// decoded view instead of trusting this classification to catch every dicing.
+// minHexBodyChars is the smallest whole-hex mass a marker span's material must
+// carry before the hex can be read as an encoded body rather than as hashes a
+// review quotes: a DER-encoded RSA body runs to hundreds of hex characters,
+// while a quoted SHA-1 is forty and a SHA-256 sixty-four. See pooledShape in
+// pemBodyHasKeyMaterial (review finding on #10082).
+const minHexBodyChars = 128
+
 func pemBodyHasKeyMaterial(body string) bool {
 	var (
 		joined       strings.Builder
@@ -494,6 +510,13 @@ func pemBodyHasKeyMaterial(body string) bool {
 		// characters are valid base64, so that material is body-shaped when
 		// anything else pools beside it (see pooledShape).
 		hexChars int
+		// hexBody and bodyTotal track the span's hex mass against its whole
+		// material mass: hex characters are valid base64, so a body that was
+		// hex-encoded between the markers reads as nothing but "hashes" to
+		// the line tests while holding a whole recoverable key (see
+		// pooledShape).
+		hexBody   int
+		bodyTotal int
 	)
 	// shape judges one run of consecutive short chunks: both shapes are
 	// available to it, because everything in it sits on adjacent lines the way
@@ -521,12 +544,28 @@ func pemBodyHasKeyMaterial(body string) bool {
 	// clear while non-hex prefix chunks pooled under the bound (review finding
 	// on #10082). The mixed rule fails that span closed; a sentence quoting
 	// short hex words has no chunk-shaped material pooling beside them.
+	//
+	// hexBody is the same reasoning at the scale of a whole body. An encoded
+	// key spells its entire body as hex — hundreds of characters on long
+	// solid lines — and the hash exemption read every such line as an ID, so
+	// a hex-encoded key between two markers came back with a single prose
+	// sentence as its only other content and was exempted whole, where the
+	// base redacted every PEM block unconditionally (review finding on
+	// #10082). Two bounds hold the quoted-hash side of the exemption: the hex
+	// mass must reach a body's smallest real scale — an RSA body is hundreds
+	// of hex characters, a quoted SHA forty to sixty-four (minHexBodyChars) —
+	// and it must dominate the span's material, so prose quoting one or two
+	// hashes among its words keeps a minority-hex span and stays intact.
 	pooledShape := func() bool {
 		s := pooled.String()
 		if poolChars >= 16 && !isHexToken(s) && 2*poolNonLower > poolChars {
 			return true
 		}
-		return poolChars > 0 && poolChars+hexChars >= 16
+		if poolChars > 0 && poolChars+hexChars >= 16 {
+			return true
+		}
+		return minHexBodyChars <= hexBody &&
+			3*hexBody >= 2*bodyTotal
 	}
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -572,6 +611,13 @@ func pemBodyHasKeyMaterial(body string) bool {
 			for _, field := range strings.Fields(trimmed) {
 				fragment := pemBodyMaterial(field)
 				if len(fragment) >= 8 {
+					// An unbroken eight-character run belongs to the
+					// single-run test; when it is hex it is also an encoded
+					// body's natural line width, so its mass counts toward
+					// the whole-hex rule in pooledShape.
+					if isHexToken(fragment) {
+						hexBody += len(fragment)
+					}
 					continue
 				}
 				fragmentNonLower := 0
@@ -603,6 +649,10 @@ func pemBodyHasKeyMaterial(body string) bool {
 				poolChars += len(fragment)
 				poolNonLower += fragmentNonLower
 			}
+			// The line's whole material counts toward the span's mass whether
+			// or not it is chunk-shaped: the whole-hex rule in pooledShape
+			// compares hex against everything the markers bracket.
+			bodyTotal += len(pemBodyMaterial(trimmed))
 			// A prose line ends the run of short chunks around it.
 			if shape() {
 				return true
@@ -612,11 +662,16 @@ func pemBodyHasKeyMaterial(body string) bool {
 			continue
 		}
 		material := pemBodyMaterial(trimmed)
+		bodyTotal += len(material)
 		switch {
 		case material == "":
 			continue
 		case len(material) >= 8 && isHexToken(material):
-			// A hash, an ID or a commit SHA: not body material.
+			// A hash, an ID or a commit SHA: not body material — but hex
+			// characters are valid base64, so the mass still counts toward
+			// the whole-hex rule in pooledShape, where only a body's scale
+			// of hex weighs against the exemption.
+			hexBody += len(material)
 			continue
 		case len(material) >= 8:
 			// Majority non-lowercase is the shape of base64, not of a path

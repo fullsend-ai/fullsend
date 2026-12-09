@@ -370,12 +370,36 @@ const jsonFieldEscapeReadingValue = `"((?:\\[\s\S]|[^"\\\r\n])*)"`
 // next field's opening quote on an unbalanced line, which the pattern cannot
 // express without a lookahead; scan closes that gap by chaining a re-run of the
 // pattern from the closing quote (chainJSONFieldMatches).
+// Every single-quoted value branch excludes the double quote from its value
+// class, and the string-close branch after the plain one closes a value that
+// never found its `'` at the JSON string's own closing `"` instead. The reason
+// is framing: a JSON string cannot contain an unescaped `"` or a raw `'`, so an
+// unbalanced `'password': '...` pasted inside a JSON string value used to run
+// on through the framing to an apostrophe in a later string — a prose "don't",
+// for example — and the mask then swallowed the members in between: the second
+// finding object in a two-element array, or a whole `note` member, silently
+// merged into the first value's mask (review finding on #10082, pre-existing
+// on the merge base). Excluding `"` keeps every branch inside the string it
+// started in; the string-close branch keeps the fragment masked by ending the
+// match at the string's close, with the same member boundary the bounded
+// branches require, so the framing after it survives for the next member's own
+// match. The plain branch keeps a raw newline matchable as before: only the
+// double quote was added to its exclusion set.
+//
+// The residue the exclusion buys: a single-quoted value containing a literal
+// double quote that is not a JSON string close — standalone YAML such as
+// `password: 'my "quoted" secret'` — no longer matches whole, because RE2 has
+// no lookahead to tell the embedded quote from a string close, and masking
+// through it is the framing damage the exclusion exists to prevent. #10085's
+// structural path masks JSON without pattern-matching framing at all, and a
+// follow-up tied to it can widen this again.
 var jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` +
 	`"([^"\r\n]*\\)"[ \t]*(?:,|\}|\]|\r?$)|` +
 	jsonFieldEscapeReadingValue + `[ \t]*(?:,|\}|\]|\r?$)|` +
-	`'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r?$)|` +
-	`'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'[ \t]*(?:,|\}|\]|\r?$)|` +
-	`'([^']{8,})'|` +
+	`'((?:''|[^'\r\n"])*\\)'[ \t]*(?:,|\}|\]|\r?$)|` +
+	`'((?:''|\\\r?\n|\\.|[^'\r\n\\"])*[^'\r\n\\"])'[ \t]*(?:,|\}|\]|\r?$)|` +
+	`'([^'"]{8,})'|` +
+	`'((?:\\[\s\S]|''|[^'\r\n"\\])*)[ \t]*"[ \t]*(?:,|\}|\]|\r?$)|` +
 	`"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|` +
 	`"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|` +
 	`"([^"\r\n]*\\)"|` +
@@ -946,9 +970,9 @@ func defaultStructuralPatterns() []secretPattern {
 		// "password": "Abc123xyzQ\" (rotated) — is matched by the
 		// trailing-backslash branch, which takes any such value so it can never
 		// fall through unmasked. A folded value whose closing quote is followed by
-		// prose that carries a quote of its own matched no branch above; the ninth
+		// prose that carries a quote of its own matched no branch above; the tenth
 		// branch masks the rest of that physical line, which can hide trailing
-		// prose but is the fail-closed direction. The tenth branch is the
+		// prose but is the fail-closed direction. The eleventh branch is the
 		// single-line equivalent, and it deliberately ends at the value's own
 		// closing quote instead of consuming the line suffix: consuming it would
 		// make the match non-overlapping over any later sensitive field on the
@@ -966,7 +990,15 @@ func defaultStructuralPatterns() []secretPattern {
 		// returned it in clear text (review finding on #10082). A value at or
 		// above the minimum has the same swallowed-quote shape; the chain in
 		// scan recovers the field it hid, for both quote styles and both
-		// lengths. The other
+		// lengths. Every single-quoted branch also excludes the double quote
+		// from its value class, and the sixth branch — the string-close
+		// single-quoted branch — masks an unbalanced value that ends at its
+		// JSON string's close instead of running on through the framing to a
+		// later string's apostrophe: that run silently merged whole members
+		// across the framing (pre-existing finding on #10082, confirmed on the
+		// merge base), and the exclusion plus the string-close branch keep
+		// each single-quoted value, masked or not, inside the string it
+		// started in. The other
 		// branches still rely on the length gate in scan. The pattern itself lives
 		// in jsonFieldPattern so the key prefix and the escape-reading branch are
 		// shared with jsonFieldEscapeReadingRe.

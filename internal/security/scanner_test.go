@@ -421,6 +421,80 @@ func TestSecretRedactor(t *testing.T) {
 		assert.Empty(t, kept.Sanitized)
 	})
 
+	t.Run("private key hex-encoded between the markers is redacted", func(t *testing.T) {
+		// Hex characters are valid base64, so a body that was hex-encoded
+		// between the markers reads as nothing but hashes to the line tests,
+		// each long hex line skipped as an ID or a commit SHA. With one prose
+		// sentence arming the prose exemption, the whole recoverable key came
+		// back unchanged — where the base redacted every PEM block
+		// unconditionally (review finding on #10082, regression vs main). The
+		// whole-hex rule now re-weighs a hex mass at a body's scale as
+		// material, on this text path and in the split-PEM pre-check alike.
+		// The markers are spelled by concatenation so a secret scanner does
+		// not read the fixture as a real key.
+		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
+		end := "-----END RSA" + " PRIVATE KEY-----"
+		const hexline = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
+			"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		input := begin + "\nthis is the key we found\n" + hexline + "\n" + hexline + "\n" + end
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "private_key"))
+		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
+		assert.NotContains(t, result.Sanitized, hexline, "the encoded body must not survive")
+
+		// The quoted-hash face of the exemption holds: a prose line quoting a
+		// commit SHA between two marker mentions stays intact, because one
+		// hash is far below a body's hex mass and sits as a minority of the
+		// span's material.
+		sha := "abc123def456abc123def456abc123def456abc12"
+		mention := begin + "\nthe commit abc123 is " + sha + " in this line\n" + end
+		kept := r.Scan(mention)
+		assert.True(t, kept.Safe, "a mention quoting one SHA must stay intact: %v", kept.Findings)
+		assert.Empty(t, kept.Sanitized)
+	})
+
+	t.Run("json_field single-quoted value does not cross a JSON string close", func(t *testing.T) {
+		// An unbalanced `'password': '...` pasted inside a JSON string value
+		// used to run on through the framing to an apostrophe in a later
+		// string — a prose "don't" — and the mask then swallowed the members
+		// in between: whole array elements and members silently merged
+		// (review finding on #10082, pre-existing on the merge base). The
+		// single-quoted branches now exclude the double quote, and the
+		// string-close branch masks the fragment by ending at the string's
+		// own close, so the framing survives and the next member keeps its
+		// own match.
+		inputs := []struct {
+			in           string
+			keep1, keep2 string
+			masked       string
+		}{
+			{
+				in:     `{"findings":[{"body":"The YAML sets 'password': 'hunter2 abc"},{"body":"It's fine otherwise"}]}`,
+				keep1:  `"body"`,
+				keep2:  `It's fine otherwise`,
+				masked: "hunter2 abc",
+			},
+			{
+				in:     `{"summary":"config has 'api_key': 'abcdefghij","note":"don't log it"}`,
+				keep1:  `"note"`,
+				keep2:  `don't log it`,
+				masked: "abcdefghij",
+			},
+		}
+		for _, tc := range inputs {
+			result := r.Scan(tc.in)
+			assert.True(t, json.Valid([]byte(result.Sanitized)),
+				"the sanitized output must stay valid JSON: %s", result.Sanitized)
+			assert.NotContains(t, result.Sanitized, tc.masked,
+				"the unbalanced value must be masked at its string close: %s", result.Sanitized)
+			assert.Contains(t, result.Sanitized, tc.keep1,
+				"the member the old match swallowed must survive: %s", result.Sanitized)
+			assert.Contains(t, result.Sanitized, tc.keep2,
+				"the content after the swallowed member must survive: %s", result.Sanitized)
+		}
+	})
+
 	t.Run("db connection password redacted", func(t *testing.T) {
 		result := r.Scan("postgres://admin:hunter2secret@db:5432/app")
 		assert.False(t, result.Safe)
@@ -1014,20 +1088,20 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "cccccccccc")
 	})
 
-	t.Run("json_field nested field inside a chained value is covered by its mask", func(t *testing.T) {
+	t.Run("json_field nested field inside a chained value keeps its value masked", func(t *testing.T) {
 		// A single-quoted value can carry a nested double-quoted field. The
-		// chained match for the outer value and the FindAll match for the nested
-		// one overlap, and processing both would splice at stale offsets, so the
-		// nested match is dropped: the outer value is masked whole, which
-		// covers it. That is the fail-closed direction (review finding on
-		// #10082).
+		// single-quote branches exclude the double quote, so the outer value
+		// cannot swallow the nested field's text whole any more — the framing
+		// damage that exclusion exists to prevent — and the nested field is
+		// kept as its own match, its value masked by itself: the fail-closed
+		// reading survives with a different division of labor (review finding
+		// on #10082).
 		input := `'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff" cd'`
 		result := r.Scan(input)
 		assert.False(t, result.Safe)
 		assert.NotContains(t, result.Sanitized, "aaaaaaaa")
-		assert.NotContains(t, result.Sanitized, "innerstuff")
-		assert.NotContains(t, result.Sanitized, "x_secret",
-			"the nested field must be covered by the outer value's mask: %s", result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "innerstuff",
+			"the nested field's value must be masked by its own match: %s", result.Sanitized)
 	})
 
 	t.Run("json_field nested capture reaching past the chained value keeps its suffix", func(t *testing.T) {
