@@ -23,7 +23,8 @@ Each runner VM runs:
   cannot fill with superseded job layers (#7663). In-flight `runner-*` /
   `openshell-*` containers are never stopped; the warm-cache runner and
   supervisor images listed in `~/.config/fullsend-gitlab-runner/keep-images`
-  are never removed.
+  are never removed, and recently used runner images are kept for the next
+  job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
 - **OpenShell gateway** — started per job in `prepare.sh`, torn down in
   `cleanup.sh`. The VM does **not** keep a long-lived `systemd --user`
   gateway: that accumulated a stale profile registry, a baked-in OpenShell
@@ -584,8 +585,9 @@ with the same `GITLAB_URL` / `RUNNER_IMAGE` used at provision time. Do not
 edit the TOML by hand or switch the executor back to `shell`. On an
 existing custom-executor config, `patch_config` then:
 
-- rewrites only those five managed keys when their values differ, after
-  saving the previous file as `config.toml.bak`. Registration (`name`,
+- rewrites only those five managed keys when their values differ, and raises
+  a `prepare_exec_timeout` below 1200 to 1200, after saving the previous
+  file as `config.toml.bak`. Registration (`name`,
   `url`, `id`, `token`) and every other setting are left unchanged;
 - leaves an already-correct config untouched (no write, no backup);
 - fails without modifying anything if `config.toml` has more than one
@@ -611,7 +613,60 @@ accumulate until `podman pull` fails with `no space left on device`.
    container (`fs-*`) is in-flight.
 3. Invokes the same helper from `prepare.sh` (before the job image pull)
    and `cleanup.sh` (after the job container is gone) so a busy runner
-   still reclaims space between jobs.
+   still reclaims space between jobs. Both calls protect the job's own
+   image (`CUSTOM_ENV_CI_JOB_IMAGE`) for that run.
+
+### Recently used runner images
+
+Each runner image is about 2 GB. Projects usually pin a release image
+(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), which is not in the
+keep-file. If the prune removed it after every job, the next job on the
+VM would pull it again (#10202). So the prune keeps recently used runner
+images:
+
+- After the job image is pulled and its provenance is verified,
+  `prepare.sh` records its last use in
+  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`. Only
+  images named `ghcr.io/fullsend-ai/fullsend-runner:<tag>` or
+  `ghcr.io/fullsend-ai/fullsend-runner@<digest>` are recorded and kept.
+- The prune keeps the `FULLSEND_PODMAN_RETAIN_MAX` most recently used of
+  these images, as long as their last use is within
+  `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use records are deleted.
+- If free space on `/` is still below `FULLSEND_PODMAN_LOW_DISK_KIB` after
+  the other images are removed, the prune removes kept images least
+  recently used first. It checks free space again after each removal and
+  stops once enough space is free. Keep-file images, and images a container
+  is still using, are never removed.
+
+A hub serving many projects on different releases can still pull often,
+for example when more releases are in use than `FULLSEND_PODMAN_RETAIN_MAX`.
+For such hubs, either pre-pull the releases in use and add them to the
+keep-file, or put a pull-through registry mirror in front of `ghcr.io`.
+Images pulled through a mirror under another name are not kept by the
+retention rule. List them in the keep-file instead.
+
+`prepare.sh` also bounds the job image pull with
+`FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, 900 (15 minutes) by default. A pull
+that does not finish in time fails the prepare stage with GitLab's
+system-failure code and logs `ERROR: image pull did not finish in <N>
+seconds (FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS); retry the job`. Without the
+bound, a stalled pull would hold the VM's only job slot until the job timed
+out. A job with `retry: when: runner_system_failure` is retried, possibly
+on another VM.
+
+GitLab Runner kills `prepare.sh` when it runs past `prepare_exec_timeout`,
+which would pre-empt the pull timeout and restart the pull from zero on the
+next attempt. `setup.sh` therefore writes `prepare_exec_timeout = 1200`
+(20 minutes) into the custom executor config, above the 900 s pull timeout
+with headroom for the gateway work around the pull. If you raise
+`FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, keep `prepare_exec_timeout` above it.
+
+Existing VMs pick up the new value when you re-run `setup.sh`. On a config
+that already uses the custom executor, `setup.sh` raises a
+`prepare_exec_timeout` below 1200 to 1200, after saving the previous file as
+`config.toml.bak`. It keeps a larger value you set, and it leaves an unset or
+non-integer value alone. Restart the `gitlab-runner` service afterwards so
+the runner reads the new value.
 
 ### Configuration environment variables
 
@@ -623,6 +678,21 @@ accumulate until `podman pull` fails with `no space left on device`.
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
+
+The pull timeout applies to `prepare.sh` only:
+
+| Variable | Default | Description |
+|---|---|---|
+| `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` | `900` (15 minutes) | Time limit for the job image pull. `0` disables the limit. A non-numeric value falls back to `900`. |
+
+The hourly timer reads these variables from the environment of
+`fullsend-podman-prune.service`. The prune calls from `prepare.sh` and
+`cleanup.sh`, and the pull timeout, read them from the `gitlab-runner`
+service environment, for example a systemd drop-in for that service.
+CI/CD variables a job sets do not reach them.
 
 To apply this to an already-provisioned VM, copy the updated
 `hack/gitlab-runner-vm/` files onto the VM and re-run `setup.sh` with

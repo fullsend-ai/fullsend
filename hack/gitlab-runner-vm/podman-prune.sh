@@ -21,6 +21,15 @@
 #   tagged nor dangling) are removed too (issue #9681). A keep-file or
 #   extra-keep entry pinned to the same digest (repo@sha256:... or
 #   repo:tag@sha256:...) protects them.
+# - Official runner images (ghcr.io/fullsend-ai/fullsend-runner) that a job
+#   used recently are kept too (issue #10202): prepare.sh records each job
+#   image's last use (record_image_last_used in gateway.sh), and this script
+#   keeps the FULLSEND_PODMAN_RETAIN_MAX most recently used images that were
+#   used within FULLSEND_PODMAN_RETAIN_HOURS. Without this, every job's
+#   release image was removed when the job ended and re-pulled (~2 GB) by
+#   the next job. While free space on / stays below LOW_DISK_THRESHOLD_KIB
+#   after the other passes, retained images are removed least recently used
+#   first, so the disk-exhaustion protection of #7663 still holds.
 # - Serializes against prepare.sh's own reclaim-then-pull-then-create window
 #   via a well-known flock (see acquire_podman_prune_lock in gateway.sh):
 #   this timer-driven run skips entirely, the same as the in-flight skip
@@ -39,8 +48,76 @@ CONTAINER_UNTIL="${FULLSEND_PODMAN_PRUNE_UNTIL:-30m}"
 # When free space on / falls below this threshold, bypass the CONTAINER_UNTIL
 # grace window to reclaim stopped containers and unreferenced images immediately.
 LOW_DISK_THRESHOLD_KIB="${FULLSEND_PODMAN_LOW_DISK_KIB-10485760}" # 10 GiB
+# Last-use markers, one file per image ID, touched by prepare.sh after a
+# verified pull. Must match gateway.sh's IMAGE_LAST_USED_DIR default.
+LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
+# Keep official runner images used within this many hours, at most
+# RETAIN_MAX of them (the most recently used). 0 in either disables retention.
+RETAIN_HOURS="${FULLSEND_PODMAN_RETAIN_HOURS-24}"
+RETAIN_MAX="${FULLSEND_PODMAN_RETAIN_MAX-4}"
+# Only images from Fullsend's own runner repository are retained, so a job
+# image from anywhere else cannot hold disk space between jobs.
+RETAIN_REPO="ghcr.io/fullsend-ai/fullsend-runner"
+
+# Image IDs to retain, most recently used first, and the same IDs as a set.
+RETAINED_IDS=()
+declare -A RETAINED=()
+# "id|ref" for each image name this run kept only because of retention: the
+# names removed if low disk space forces an eviction.
+RETAINED_REFS=()
+# Set by is_retained_ref to the image ID of the ref it matched.
+RETAINED_REF_ID=""
 
 log() { echo "==> $*"; }
+
+# True when free space on / is below LOW_DISK_THRESHOLD_KIB. Sets FREE_KIB.
+# A threshold of 0, empty or non-numeric disables the check.
+FREE_KIB=""
+low_disk() {
+  [ -n "${LOW_DISK_THRESHOLD_KIB}" ] && [ "${LOW_DISK_THRESHOLD_KIB}" -gt 0 ] 2>/dev/null || return 1
+  FREE_KIB=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}' || true)
+  [ -n "${FREE_KIB}" ] && [ "${FREE_KIB}" -lt "${LOW_DISK_THRESHOLD_KIB}" ] 2>/dev/null
+}
+
+# Fill RETAINED_IDS/RETAINED from the last-use markers: the RETAIN_MAX most
+# recently used image IDs whose marker is newer than RETAIN_HOURS and whose
+# image is still present locally. A marker for a missing image (removed
+# externally, or a moving tag re-pulled and the old image pruned) is skipped
+# so it cannot take a retention slot from a cached image; it is not in
+# RETAINED, so forget_unretained_markers drops it.
+load_retained_images() {
+  local mtime name
+  if ! [[ "${RETAIN_HOURS}" =~ ^[0-9]+$ && "${RETAIN_MAX}" =~ ^[0-9]+$ ]] \
+    || [ "$((10#${RETAIN_HOURS}))" -eq 0 ] || [ "$((10#${RETAIN_MAX}))" -eq 0 ]; then
+    log "recently used image retention disabled (FULLSEND_PODMAN_RETAIN_HOURS=${RETAIN_HOURS}, FULLSEND_PODMAN_RETAIN_MAX=${RETAIN_MAX})"
+    return 0
+  fi
+  [ -d "${LAST_USED_DIR}" ] || return 0
+  while read -r mtime name; do
+    [ -n "${mtime}" ] || continue
+    [[ "${name}" =~ ^[0-9a-f]{64}$ ]] || continue
+    podman image exists -- "${name}" >/dev/null 2>&1 || continue
+    [ "${#RETAINED_IDS[@]}" -lt "$((10#${RETAIN_MAX}))" ] || break
+    RETAINED_IDS+=("${name}")
+    RETAINED["${name}"]=1
+  done < <(find "${LAST_USED_DIR}" -maxdepth 1 -type f \
+    -mmin "-$((10#${RETAIN_HOURS} * 60))" -printf '%T@ %f\n' 2>/dev/null | sort -rn)
+}
+
+# True when ref names an official runner image whose ID is retained.
+is_retained_ref() {
+  local ref="$1" id
+  [ "${#RETAINED_IDS[@]}" -gt 0 ] || return 1
+  case "${ref}" in
+    "${RETAIN_REPO}:"*|"${RETAIN_REPO}@"*) ;;
+    *) return 1 ;;
+  esac
+  id=$(podman image inspect --format '{{.Id}}' -- "${ref}" 2>/dev/null) || return 1
+  id="${id#sha256:}"
+  [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [ -n "${RETAINED[${id}]:-}" ] || return 1
+  RETAINED_REF_ID="${id}"
+}
 
 # True when a runner-* / openshell-* / fs-* container is not already stopped.
 # Created-but-not-started counts as in-flight: prepare.sh writes the
@@ -109,6 +186,11 @@ prune_unused_tagged_images() {
       log "keeping ${ref}"
       continue
     fi
+    if is_retained_ref "${ref}"; then
+      log "keeping recently used ${ref}"
+      RETAINED_REFS+=("${RETAINED_REF_ID}|${ref}")
+      continue
+    fi
     log "removing unused image ${ref}"
     podman rmi -- "${ref}" 2>/dev/null || true
   done < <(podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
@@ -168,10 +250,62 @@ prune_unused_digest_only_images() {
     fi
     for ref in "${refs[@]}"; do
       [ -n "${ref}" ] || continue
+      if is_retained_ref "${ref}"; then
+        kept="${ref}"
+        break
+      fi
+    done
+    if [ -n "${kept}" ]; then
+      log "keeping recently used ${kept}"
+      # Record every name: the image goes only with its last name.
+      for ref in "${refs[@]}"; do
+        [ -n "${ref}" ] || continue
+        RETAINED_REFS+=("${RETAINED_REF_ID}|${ref}")
+      done
+      continue
+    fi
+    for ref in "${refs[@]}"; do
+      [ -n "${ref}" ] || continue
       log "removing unused digest-only image ${ref}"
       podman rmi -- "${ref}" 2>/dev/null || true
     done
   done < <(podman images --format '{{.Tag}}|{{range .RepoDigests}}{{.}},{{end}}' 2>/dev/null || true)
+}
+
+# While free space on / is still low after the other passes, remove retained
+# images least recently used first, re-checking after each, so retention
+# never holds disk space the runner needs (#7663). Without -f, an image in
+# use stays. An evicted image's marker is dropped.
+evict_retained_images_if_low_disk() {
+  local i id entry evicted
+  [ "${#RETAINED_REFS[@]}" -gt 0 ] || return 0
+  for ((i = ${#RETAINED_IDS[@]} - 1; i >= 0; i--)); do
+    low_disk || return 0
+    id="${RETAINED_IDS[i]}"
+    evicted=0
+    for entry in "${RETAINED_REFS[@]}"; do
+      [ "${entry%%|*}" = "${id}" ] || continue
+      log "low disk space on / (${FREE_KIB} KiB < ${LOW_DISK_THRESHOLD_KIB} KiB) — removing least recently used image ${entry#*|}"
+      podman rmi -- "${entry#*|}" 2>/dev/null || true
+      evicted=1
+    done
+    if [ "${evicted}" -eq 1 ]; then
+      rm -f -- "${LAST_USED_DIR:?}/${id}"
+    fi
+  done
+}
+
+# Drop last-use markers that no longer retain anything (older than the
+# window, beyond RETAIN_MAX, or retention disabled) so they cannot pile up.
+forget_unretained_markers() {
+  local f name
+  [ -d "${LAST_USED_DIR}" ] || return 0
+  for f in "${LAST_USED_DIR}"/*; do
+    [ -f "${f}" ] || continue
+    name="${f##*/}"
+    [[ "${name}" =~ ^[0-9a-f]{64}$ ]] || continue
+    [ -n "${RETAINED[${name}]:-}" ] || rm -f -- "${f}"
+  done
 }
 
 if ! command -v podman >/dev/null 2>&1; then
@@ -200,12 +334,9 @@ if job_in_flight; then
   exit 0
 fi
 
-if [ -n "${LOW_DISK_THRESHOLD_KIB}" ] && [ "${LOW_DISK_THRESHOLD_KIB}" -gt 0 ] 2>/dev/null; then
-  free_kib=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}' || true)
-  if [ -n "${free_kib}" ] && [ "${free_kib}" -lt "${LOW_DISK_THRESHOLD_KIB}" ] 2>/dev/null; then
-    log "low disk space on / (${free_kib} KiB < ${LOW_DISK_THRESHOLD_KIB} KiB) — bypassing ${CONTAINER_UNTIL} grace window for aggressive reclamation"
-    CONTAINER_UNTIL="0s"
-  fi
+if low_disk; then
+  log "low disk space on / (${FREE_KIB} KiB < ${LOW_DISK_THRESHOLD_KIB} KiB) — bypassing ${CONTAINER_UNTIL} grace window for aggressive reclamation"
+  CONTAINER_UNTIL="0s"
 fi
 
 log "pruning stopped containers older than ${CONTAINER_UNTIL}"
@@ -214,10 +345,17 @@ podman container prune -f --filter "until=${CONTAINER_UNTIL}" || true
 log "pruning dangling images"
 podman image prune -f || true
 
-log "pruning unused tagged images (preserving keep-file)"
+# After the dangling prune, so a marker whose image was just removed (an old
+# image whose moving tag was re-pulled) no longer counts as present.
+load_retained_images
+
+log "pruning unused tagged images (preserving keep-file and recently used runner images)"
 prune_unused_tagged_images
 
-log "pruning unused digest-only images (preserving keep-file)"
+log "pruning unused digest-only images (preserving keep-file and recently used runner images)"
 prune_unused_digest_only_images
+
+evict_retained_images_if_low_disk
+forget_unretained_markers
 
 log "podman prune complete"
