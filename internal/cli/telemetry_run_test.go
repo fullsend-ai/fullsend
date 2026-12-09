@@ -1080,6 +1080,14 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		assert.FileExists(t, marker, "an absent Jira token must not abort a forge-originated run")
 	})
 
+	t.Run("non-retro GitLab run with inherited Jira ORIGINATING_URL reaches the pre-script", func(t *testing.T) {
+		t.Setenv("ORIGINATING_URL", "https://example.atlassian.net/browse/ABC-123")
+		marker := filepath.Join(t.TempDir(), "ran")
+		dir := newRunnerSecretHarnessDir(t, "env:\n  runner:\n    FOO: bar\n", "touch "+marker+"\n")
+		require.NoError(t, run(t, "code", dir, "gitlab"))
+		assert.FileExists(t, marker, "the Jira URL alone must not require credentials for a non-retro agent")
+	})
+
 	t.Run("filing opt-in fails before the pre-script", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "ran")
 		dir := newRunnerSecretHarnessDir(t, overlay+"    FULLSEND_TRACKER: jira\n", "touch "+marker+"\n")

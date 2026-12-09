@@ -306,16 +306,16 @@ reaches the pre-script and does not count. A harness can
 therefore declare both credential types. On a run that did not originate from
 Jira (GitHub, GitLab, Forgejo, or an unknown source), `FULLSEND_JIRA_TOKEN`
 is optional even without client credentials unless the harness opts in to filing results in Jira
-or the run's `ORIGINATING_URL` is a Jira issue URL, either of which makes the token required. The opt-in is either a `FULLSEND_TRACKER: jira` declared in
+or the run is a retro run with a Jira issue `ORIGINATING_URL`. A Jira issue URL alone does not
+require credentials for other roles. The opt-in is either a `FULLSEND_TRACKER: jira` declared in
 `env.runner` (or the deprecated top-level `runner_env`), which always counts, or one inherited
 from the environment the scripts receive, such as a GitLab project CI/CD variable. An inherited
 opt-in counts only when the harness also maps a Jira credential under `env.runner`: an entry for
 `JIRA_TOKEN`, `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness that maps no
 Jira credential is not gated by an inherited `FULLSEND_TRACKER=jira`, so a workflow- or
-GitLab-project-level variable does not make the token required for an unrelated agent. Without
-the opt-in an absent reference resolves empty and the entry is dropped instead of aborting the
-run; a Jira-originated run still requires the token, and so does a run whose `ORIGINATING_URL`
-is a Jira issue URL (#9860). The opt-in is checked against the
+GitLab-project-level variable does not make the token required for an unrelated agent. Where
+the token is optional, an absent reference resolves empty and the entry is dropped instead of
+aborting the run (#9860). The opt-in is checked against the
 script environment, so the credential must be mapped under `env.runner` — a `JIRA_TOKEN` entry,
 or both `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`; a `FULLSEND_JIRA_TOKEN` entry
 on its own does not satisfy it (the scripts pass only `JIRA_TOKEN` to their auth selector), and a

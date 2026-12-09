@@ -795,12 +795,11 @@ unset, and the entry is omitted rather than passed empty. The OAuth client crede
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are optional the same way, and
 `FULLSEND_JIRA_TOKEN` is optional while the complete pair is mapped under `env.runner` — a pair
 present only in the `fullsend run` process environment reaches no script and does not count —
-or when the run originated from
-a forge rather than Jira, the harness does not opt in to Jira filing, and the run's
-`ORIGINATING_URL` is not a Jira issue URL. A Jira-originated run, a run whose `ORIGINATING_URL`
-is a Jira issue URL, or a harness that opts in to Jira filing, still requires the token unless
-the complete client-credential pair is mapped under `env.runner`. The filing opt-in is either a `FULLSEND_TRACKER: jira` declared
-in `env.runner` (or the deprecated top-level `runner_env`), which always counts, or one
+or when all three conditions hold: the run's source is not Jira, the harness does not opt in
+to Jira filing, and the run is not a retro run with a Jira issue `ORIGINATING_URL`. A Jira issue
+URL alone does not require credentials for other roles. The filing opt-in is either a
+`FULLSEND_TRACKER: jira` declared in `env.runner` (or the deprecated top-level `runner_env`),
+which always counts, or one
 inherited from the environment the scripts receive, such as a GitLab project CI/CD variable. An
 inherited opt-in counts only when the harness also maps a Jira credential under `env.runner`: an
 entry for `JIRA_TOKEN`, `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness
