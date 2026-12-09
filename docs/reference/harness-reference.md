@@ -300,8 +300,9 @@ own Jira client and trace export. Earlier releases passed them to every script. 
 when the variable is unset, and an `env.runner` entry for it that resolves empty is omitted, so
 the script sees no variable rather than an empty one. `FULLSEND_JIRA_CLIENT_ID` and
 `FULLSEND_JIRA_CLIENT_SECRET` (a service account's OAuth 2.0 credential) are optional the same
-way, and `FULLSEND_JIRA_TOKEN` is optional too while the complete client-credential pair is set.
-A harness can
+way, and `FULLSEND_JIRA_TOKEN` is optional too while the complete client-credential pair is
+mapped under `env.runner`: a pair present only in the `fullsend run` process environment never
+reaches the pre-script and does not count. A harness can
 therefore declare both credential types. On a run that did not originate from
 Jira (GitHub, GitLab, Forgejo, or an unknown source), `FULLSEND_JIRA_TOKEN`
 is optional even without client credentials unless the harness opts in to filing results in Jira
