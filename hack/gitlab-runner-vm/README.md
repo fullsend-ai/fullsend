@@ -650,8 +650,8 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `setup_test.sh` — unit tests for setup.sh idempotency hygiene (backup, executor path and timeout reconciliation and verification, executor version marker, gateway seed skip, Fedora repo repair)
 - `create-openshift-vm_test.sh` — end-to-end tests for create-openshift-vm.sh against stubbed `oc`/`virtctl`/GitLab API (shared-token path, cloud-init package repair, `--resume`)
 - `create-gcp-vm_test.sh` — end-to-end tests for create-gcp-vm.sh against stubbed `gcloud`/GitLab API (fresh create, `--resume` disk growth, service-user detection, both registration modes)
-- `podman-prune.sh` — reclaims unused rootless Podman containers and images; installed as a user systemd timer by setup.sh and invoked from prepare/cleanup
-- `podman-prune_test.sh` — unit tests for the prune script and timer install
+- `podman-prune.sh` — reclaims unused rootless Podman containers and images, and abandoned image-pull staging directories; installed as a user systemd timer by setup.sh and invoked from prepare/cleanup
+- `podman-prune_test.sh` — unit tests for the prune script (including abandoned-pull removal) and timer install
 - `os-update.sh` — applies Fedora package updates within the installed
   release without interrupting jobs; installed as a daily system timer by
   setup.sh (see [Daily Fedora package updates](#daily-fedora-package-updates))
@@ -804,6 +804,17 @@ that already uses the custom executor, `setup.sh` raises a
 non-integer value alone. Restart the `gitlab-runner` service afterwards so
 the runner reads the new value.
 
+Each run also removes abandoned image-pull staging directories,
+`container_images*` under Podman's image copy tmp dir (`/var/tmp` by
+default). A pull killed part-way, for example when a job is cancelled
+during prepare, leaves its directory behind: about 2 GiB for the runner
+image. Fedora's tmpfiles rule for them (`R! /var/tmp/container_images*`)
+runs only at boot, so on a VM that rarely reboots they fill the disk. The
+prune removes only the runner user's directories in which no file changed
+for `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` minutes, so a pull still
+downloading is kept. This step runs even when a job is in flight, since the
+age test, not the container state, is what keeps it safe.
+
 ### Configuration environment variables
 
 `podman-prune.sh` supports the following configuration environment variables:
@@ -813,6 +824,8 @@ the runner reads the new value.
 | `FULLSEND_PODMAN_LOW_DISK_KIB` | `10485760` (10 GiB) | Available disk space threshold on `/` in KiB. When free space drops below this threshold, the script bypasses the grace window and prunes stopped containers immediately with `until=0s`. Setting this to `0` or empty (`""`) disables low-disk checking; non-numeric values fall back cleanly to disabled. |
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
+| `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` | `60` | Minutes without a change to any file in a `container_images*` pull staging directory before the prune removes it as abandoned. Must be a positive integer; any other value skips abandoned-pull removal for that run. |
+| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
 | `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
 | `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |

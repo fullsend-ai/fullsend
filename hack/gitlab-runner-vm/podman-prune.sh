@@ -34,6 +34,16 @@
 #   via a well-known flock (see acquire_podman_prune_lock in gateway.sh):
 #   this timer-driven run skips entirely, the same as the in-flight skip
 #   below, when prepare.sh already holds the lock (review on #7669).
+# - Removes abandoned image-pull staging directories
+#   (<image copy tmp dir>/container_images*, ~2 GiB for the runner image).
+#   A pull killed part-way, for example when a job is cancelled during
+#   prepare, leaves its directory behind, and Fedora's tmpfiles rule for
+#   them (R! /var/tmp/container_images*) runs only at boot. Only this
+#   user's directories in which no file changed for
+#   FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN minutes are removed, so a pull
+#   still downloading is left alone. This runs before the in-flight skip:
+#   the age test, not the container state, keeps it safe, and a busy runner
+#   almost always has a job in flight.
 #
 # Idempotent: safe to re-run; a clean host is a no-op.
 set -euo pipefail
@@ -67,6 +77,9 @@ declare -A RETAINED=()
 RETAINED_REFS=()
 # Set by is_retained_ref to the image ID of the ref it matched.
 RETAINED_REF_ID=""
+# A pull staging directory in which no file changed for this many minutes
+# is abandoned. A pull in progress keeps writing the layer it downloads.
+PULL_TMP_MAX_AGE_MIN="${FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN:-60}"
 
 log() { echo "==> $*"; }
 
@@ -310,6 +323,33 @@ forget_unretained_markers() {
   done
 }
 
+# Remove this user's abandoned pull staging directories under Podman's image
+# copy tmp dir (podman info's ImageCopyTmpDir, /var/tmp by default;
+# FULLSEND_PODMAN_PULL_TMP_DIR overrides it). A directory counts as
+# abandoned only when no file anywhere in it changed in the last
+# PULL_TMP_MAX_AGE_MIN minutes.
+prune_abandoned_pulls() {
+  local tmp_dir dir
+  if ! [[ "${PULL_TMP_MAX_AGE_MIN}" =~ ^[1-9][0-9]*$ ]]; then
+    log "FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN must be a positive integer (got: ${PULL_TMP_MAX_AGE_MIN}) — skipping abandoned-pull removal"
+    return 0
+  fi
+  tmp_dir="${FULLSEND_PODMAN_PULL_TMP_DIR:-}"
+  if [ -z "${tmp_dir}" ]; then
+    tmp_dir=$(podman info --format '{{.Store.ImageCopyTmpDir}}' 2>/dev/null || true)
+  fi
+  tmp_dir="${tmp_dir:-/var/tmp}"
+  [ -d "${tmp_dir}" ] || return 0
+  while IFS= read -r -d '' dir; do
+    if [ -n "$(find "${dir}" -mmin "-${PULL_TMP_MAX_AGE_MIN}" -print -quit 2>/dev/null)" ]; then
+      log "keeping ${dir}: changed in the last ${PULL_TMP_MAX_AGE_MIN}m (pull in progress?)"
+      continue
+    fi
+    log "removing abandoned image pull ${dir}"
+    rm -rf -- "${dir}" || log "could not fully remove ${dir}"
+  done < <(find "${tmp_dir}" -mindepth 1 -maxdepth 1 -type d -name 'container_images*' -user "$(id -u)" -print0 2>/dev/null)
+}
+
 if ! command -v podman >/dev/null 2>&1; then
   echo "ERROR: podman not found in PATH" >&2
   exit 1
@@ -331,6 +371,9 @@ if [ -z "${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}" ]; then
     exit 0
   fi
 fi
+
+log "removing abandoned image pulls (no change in ${PULL_TMP_MAX_AGE_MIN}m)"
+prune_abandoned_pulls
 
 if job_in_flight; then
   exit 0
