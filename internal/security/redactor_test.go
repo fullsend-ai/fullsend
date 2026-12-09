@@ -252,3 +252,32 @@ func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
 	assert.False(t, isExemptJSONKey(""))
 	assert.False(t, isExemptJSONKey(`"author`))
 }
+
+// TestChainSpanHelpers covers the span helpers' fallback branches: the chain
+// sorts and bounds-checks entries by the span scan masks, and a loc with no
+// participating capture falls back to the match's own bounds; a span that is
+// empty or backwards is dropped rather than spliced. Both contracts are
+// defensive — the json_field branches always capture — but the normalization
+// scan relies on must hold for every entry shape (review finding on #10082).
+func TestChainSpanHelpers(t *testing.T) {
+	assert.Equal(t, 30, maskSpanStart([]int{30, 45}))
+	assert.Equal(t, 44, maskSpanEnd([]int{30, 45}))
+	assert.Equal(t, 12, maskSpanStart([]int{12, 40, -1, -1}),
+		"a loc whose groups did not participate masks its match's bounds")
+	assert.Equal(t, 39, maskSpanEnd([]int{12, 40, -1, -1}))
+
+	var spans []chainEntry
+	appendChainSpan(&spans, 10, 10, true)
+	assert.Empty(t, spans, "an empty span must not become an entry")
+	appendChainSpan(&spans, 12, 10, true)
+	assert.Empty(t, spans, "a backwards span must not become an entry")
+	appendChainSpan(&spans, 10, 20, true)
+	if !assert.Len(t, spans, 1) {
+		return
+	}
+	start, end, ok := lastCapture(spans[0].loc)
+	assert.True(t, ok)
+	assert.Equal(t, 10, start)
+	assert.Equal(t, 20, end)
+	assert.True(t, spans[0].skipGate, "the gate decision travels with the span")
+}
