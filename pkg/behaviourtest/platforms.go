@@ -82,10 +82,13 @@ type Platform struct {
 	CIJob string
 }
 
-// githubCIJob is the CI coverage of the GitHub drivers. The Jira mock
-// runs inside the same jobs.
+// githubCIJob is the CI coverage of the GitHub drivers.
 const githubCIJob = "`behaviour-github-emulator.yml` on every pull request, against a GitHub emulator (a local service that serves the GitHub API); " +
 	"`e2e.yml` `behaviour` job against live GitHub in the merge queue, on main and when a maintainer requests it"
+
+// jiraCIJob is the CI coverage of the Jira mock, which runs inside the
+// GitHub jobs.
+const jiraCIJob = "The same CI jobs as GitHub, against a local mock Jira server (not a real Jira instance)"
 
 // Platforms returns the compatibility metadata for every behaviour-test
 // platform, forge layer first. Every name newSCMDriver and newCIDriver
@@ -126,7 +129,7 @@ func Platforms() []Platform {
 				{Kind: DriverKindSCM, Name: env.SCMForgejo, Package: "pkg/behaviourtest/drivers/scm/forgejo", State: DriverStub},
 				{Kind: DriverKindCI, Name: env.CIForgejoActions, Package: "pkg/behaviourtest/drivers/ci/forgejoactions", State: DriverReal},
 			},
-			CIJob: "`e2e.yml` `forgejo-behaviour` job, which runs only `@forgejo` scenarios (none yet)",
+			CIJob: "`e2e.yml` `forgejo-behaviour` job, which runs only `@forgejo` scenarios",
 		},
 		{
 			ID:    "github",
@@ -155,7 +158,7 @@ func Platforms() []Platform {
 			Drivers: []PlatformDriver{
 				{Kind: DriverKindTracker, Package: "pkg/behaviourtest/drivers/jiramock", State: DriverMock},
 			},
-			CIJob: githubCIJob,
+			CIJob: jiraCIJob,
 		},
 	}
 }

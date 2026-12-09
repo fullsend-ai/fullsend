@@ -29,7 +29,7 @@ var statusInfos = map[Status]statusInfo{
 		icon:    "🟡",
 		label:   "Not run in CI",
 		meaning: "The suite can run the scenario on this platform, but no CI job does: either no CI job runs the platform, or the scenario needs a runner capability (Gate column) that no CI job turns on.",
-		action:  "Run the scenario yourself before you rely on it. Contributors: turn the capability on in a CI job.",
+		action:  "Run the scenario yourself before you rely on it. Contributors: add a CI job for the platform, or turn the capability on in a CI job.",
 	},
 	StatusKnownGap: {
 		icon:    "⏭",
