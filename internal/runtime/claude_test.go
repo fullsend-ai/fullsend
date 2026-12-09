@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -826,9 +827,10 @@ func TestClaudeRuntime_Bootstrap_SkillSymlink(t *testing.T) {
 	require.NoError(t, err)
 
 	// The real SKILL.md content must have made it into the archive that
-	// was uploaded — not a zero-byte dangling symlink entry.
+	// was uploaded — not a zero-byte dangling symlink entry — under the
+	// skill's name, not the cache-internal "tree".
 	extracted := extractTarball(t, sentinelPath)
-	got, readErr := os.ReadFile(filepath.Join(extracted, "SKILL.md"))
+	got, readErr := os.ReadFile(filepath.Join(extracted, "pr-review", "SKILL.md"))
 	require.NoError(t, readErr)
 	assert.Contains(t, string(got), "# PR Review")
 
@@ -867,7 +869,7 @@ func TestClaudeRuntime_Bootstrap_SkillRegularDir(t *testing.T) {
 	require.NoError(t, err)
 
 	extracted := extractTarball(t, sentinelPath)
-	got, readErr := os.ReadFile(filepath.Join(extracted, "SKILL.md"))
+	got, readErr := os.ReadFile(filepath.Join(extracted, "my-skill", "SKILL.md"))
 	require.NoError(t, readErr)
 	assert.Contains(t, string(got), "# My Skill")
 
@@ -915,6 +917,130 @@ func TestClaudeRuntime_Bootstrap_NestedForgeSkillsShareBasename(t *testing.T) {
 	// The operator is told where a skill landed when the name differs.
 	assert.Contains(t, stderr, `Skill "github": uploaded to sandbox as "issue-labels", its declared SKILL.md name`)
 	assert.Contains(t, stderr, `Skill "github": uploaded to sandbox as "pr-review-github", its declared SKILL.md name`)
+}
+
+// TestClaudeRuntime_Bootstrap_SkillsShareOneArchive is #10219: every skill
+// goes up in one archive, so the number of openshell uploads and extract
+// execs does not grow with the skill count.
+func TestClaudeRuntime_Bootstrap_SkillsShareOneArchive(t *testing.T) {
+	root := t.TempDir()
+	names := []string{"alpha", "beta", "gamma", "delta"}
+	skillDirs := make([]string, 0, len(names))
+	for _, name := range names {
+		dir := filepath.Join(root, name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "SKILL.md"),
+			[]byte("---\nname: "+name+"\n---\n# "+name), 0o644))
+		skillDirs = append(skillDirs, dir)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	sentinelPath := filepath.Join(t.TempDir(), "uploaded.tar.gz")
+	fakeOpenshellBootstrap(t, logPath, sentinelPath)
+
+	agentFile := filepath.Join(t.TempDir(), "agent.md")
+	require.NoError(t, os.WriteFile(agentFile, []byte("# agent"), 0o644))
+
+	require.NoError(t, ClaudeRuntime{}.Bootstrap(bootstrapInput{
+		sandboxName: "test-sandbox",
+		agentPath:   agentFile,
+		agentName:   "review",
+		skillDirs:   skillDirs,
+	}))
+
+	log, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	var tarUploads, extracts int
+	for line := range strings.SplitSeq(string(log), "\n") {
+		if strings.HasPrefix(line, "sandbox upload ") && strings.Contains(line, ".tar.gz") {
+			tarUploads++
+		}
+		if strings.HasPrefix(line, "sandbox exec ") && strings.Contains(line, "tar -xzf") {
+			extracts++
+		}
+	}
+	assert.Equal(t, 1, tarUploads, "all skills must share one archive upload")
+	assert.Equal(t, 1, extracts, "all skills must share one extraction")
+
+	extracted := extractTarball(t, sentinelPath)
+	for _, name := range names {
+		got, readErr := os.ReadFile(filepath.Join(extracted, name, "SKILL.md"))
+		require.NoError(t, readErr)
+		assert.Contains(t, string(got), "# "+name)
+	}
+}
+
+func TestUploadHarnessSkillsWith(t *testing.T) {
+	t.Parallel()
+
+	newSkill := func(t *testing.T, parent, dir, declared string) string {
+		t.Helper()
+		p := filepath.Join(parent, dir)
+		require.NoError(t, os.MkdirAll(p, 0o755))
+		if declared != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(p, "SKILL.md"),
+				[]byte("---\nname: "+declared+"\n---\n"), 0o644))
+		}
+		return p
+	}
+
+	t.Run("one call for every skill", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		a := newSkill(t, root, "a", "")
+		b := newSkill(t, filepath.Join(root, "nested"), "github", "issue-labels")
+		var calls [][]sandbox.NamedDir
+		err := uploadHarnessSkillsWith(func(sb, remoteRoot string, dirs []sandbox.NamedDir) error {
+			assert.Equal(t, "sb", sb)
+			assert.Equal(t, "/cfg/skills", remoteRoot)
+			calls = append(calls, dirs)
+			return nil
+		}, "sb", "/cfg/skills", []string{"", a, b, a})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		assert.Equal(t, []sandbox.NamedDir{
+			{LocalPath: a, Name: "a"},
+			{LocalPath: b, Name: "issue-labels"},
+		}, calls[0], "empty entries are skipped and a repeated path uploads once")
+	})
+
+	t.Run("no skills makes no call", func(t *testing.T) {
+		t.Parallel()
+		err := uploadHarnessSkillsWith(func(string, string, []sandbox.NamedDir) error {
+			t.Fatal("no upload expected")
+			return nil
+		}, "sb", "/cfg/skills", []string{"", ""})
+		require.NoError(t, err)
+	})
+
+	t.Run("invalid or duplicate names fail before upload", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		one := newSkill(t, filepath.Join(root, "one"), "github", "issue-labels")
+		two := newSkill(t, filepath.Join(root, "two"), "github", "issue-labels")
+		noUpload := func(string, string, []sandbox.NamedDir) error {
+			t.Fatal("no upload expected")
+			return nil
+		}
+		err := uploadHarnessSkillsWith(noUpload, "sb", "/cfg/skills", []string{one, two})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "sandbox name \"issue-labels\"")
+
+		err = uploadHarnessSkillsWith(noUpload, "sb", "/cfg/skills", []string{filepath.Join(root, ".hidden")})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid sandbox name")
+	})
+
+	t.Run("upload error is wrapped", func(t *testing.T) {
+		t.Parallel()
+		a := newSkill(t, t.TempDir(), "a", "")
+		err := uploadHarnessSkillsWith(func(string, string, []sandbox.NamedDir) error {
+			return errors.New("boom")
+		}, "sb", "/cfg/skills", []string{a})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "copying skills")
+		assert.Contains(t, err.Error(), "boom")
+	})
 }
 
 func TestClaudeRuntime_Bootstrap_DuplicateDeclaredSkillName(t *testing.T) {
