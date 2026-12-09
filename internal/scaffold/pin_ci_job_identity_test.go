@@ -515,6 +515,9 @@ func TestPinCIJobIdentity_JobTokenLookupsDoNotRetry404(t *testing.T) {
 		assert.NotContains(t, line, "--fs-retry-transient-only", "the wrapper option must not reach curl: %s", line)
 		if !strings.Contains(line, "--retry-all-errors") {
 			transientOnly = append(transientOnly, line)
+			assert.Contains(t, line, "--retry-connrefused", "transient-only calls must still retry a refused connection: %s", line)
+		} else {
+			assert.NotContains(t, line, "--retry-connrefused", "only the transient-only calls carry --retry-connrefused: %s", line)
 		}
 	}
 	assert.Greater(t, calls, 2, "expected the /job, PAT fallback, and pipeline calls too")

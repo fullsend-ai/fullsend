@@ -121,11 +121,14 @@ fullsend_gate_curl() {
   # caller may pass --fs-retry-transient-only as the first argument to
   # drop --retry-all-errors, so curl retries only its transient errors
   # (timeouts, HTTP 408/429/500/502/503/504) and returns any other
-  # failure, such as an HTTP 404, at once. The JOB-TOKEN project-detail
-  # and branch lookups below use this: on some GitLab versions (#7965)
-  # they 404 by design before the Poller-role PAT fallback, and
-  # retrying an expected 404 only adds delay to every job. A failure
-  # there goes to that fallback, which keeps --retry-all-errors.
+  # failure, such as an HTTP 404, at once. Dropping --retry-all-errors
+  # also stops retries on a refused connection (curl exit 7), so that
+  # mode adds --retry-connrefused to keep retrying those. The JOB-TOKEN
+  # project-detail and branch lookups below use this: on some GitLab
+  # versions (#7965) they 404 by design before the Poller-role PAT
+  # fallback, and retrying an expected 404 only adds delay to every
+  # job. A failure there goes to that fallback, which keeps
+  # --retry-all-errors.
   local _fs_retry_all_errors=1
   if [ "${1:-}" = "--fs-retry-transient-only" ]; then
     _fs_retry_all_errors=0
@@ -138,6 +141,8 @@ fullsend_gate_curl() {
   )
   if [ "${_fs_retry_all_errors}" -eq 1 ]; then
     _fs_curl_args+=(--retry-all-errors)
+  else
+    _fs_curl_args+=(--retry-connrefused)
   fi
   _fs_curl_args+=(
     --noproxy '*' --proto '=https' --max-redirs 0 --globoff
