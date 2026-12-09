@@ -138,7 +138,13 @@ implementation and operational acceptance remain open.
   permission-equivalent read-only mint tokens decided in
   [ADR 0071](../ADRs/0071-share-github-api-cache-with-read-only-mint-tokens.md);
   deployment ownership and cache storage remain implementation work.)
-- What is the right level of isolation per agent (process, container, microVM, separate cluster)?
+- What is the right level of isolation per agent (process, container, microVM,
+  separate cluster)? (Repository boundaries for Kubernetes execution are decided
+  in [ADR 0037](../ADRs/0037-kubernetes-repository-security-boundaries.md): one
+  namespace per repository, with the mint deriving its expected name from the
+  requested repository URL and checking it against the verified service account
+  token using a full SHA-256 digest, without per-repository mint enrollment;
+  per-agent containment remains a separate requirement.)
 - How do we provide agents with “resources to do their work” (clone, tools,
   APIs) without over-privileging them or creating a single high-value target?
   Credential access is decided in [ADR 0017](../ADRs/0017-credential-isolation-for-sandboxed-agents.md),
