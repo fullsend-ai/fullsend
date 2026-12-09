@@ -340,19 +340,26 @@ func isHexToken(s string) bool {
 // eight base64 characters with no '/', '.', '_' or space; that is not enough on
 // its own, so one of two shapes must also hold (review findings on #10082):
 //
-//   - majority uppercase. Every DER-encoded key body begins with the base64 of
-//     0x30 0x82, which spells "MII…", so real key material carries a run of
-//     capitals that an English word, a lowercase path segment or a camelCase
-//     identifier (mostly lowercase letters) does not;
+//   - majority non-lowercase. Base64 of random bytes — which key bodies are,
+//     DER-encoded or not — draws about 59% of its characters from the
+//     non-lowercase part of the alphabet, so real body material sits well
+//     above half whatever the key type: RSA-sized DER additionally begins
+//     with the base64 of 0x30 0x82, which spells the all-capitals "MII…",
+//     but EC SEC1 keys start "MHcC", Ed25519 PKCS#8 keys "MC4C", and OpenSSH
+//     bodies start "b3Bl", which is not DER at all — the majority is the
+//     property the test depends on, not the RSA prefix. An English word, a
+//     lowercase path segment or a camelCase identifier (mostly lowercase
+//     letters) does not sit above half;
 //   - or at least sixteen characters holding both a letter and a digit, '+'
 //     or '=': the shape of a whole base64 chunk. Below that bound a run is no
 //     more telling than an eight-character abbreviated commit SHA, and an
 //     all-digit run is a timestamp or an ID rather than body material.
 //
 // A run that is entirely hexadecimal is never key material, whatever its length
-// or case: isHexToken explains why. A full commit SHA between two prose marker
-// mentions is therefore ordinary review content, not a split key, and the
-// document that quotes it stays intact (review finding on #10082).
+// or case: isHexToken explains why — with the whole-hex exception weighed
+// separately by pooledShape, at a body's scale. A full commit SHA between two
+// prose marker mentions is therefore ordinary review content, not a split key,
+// and the document that quotes it stays intact (review finding on #10082).
 //
 // A run that holds neither shape is treated as prose even when the span around
 // it matches the word rule, because the alternative drops a legitimate review
@@ -405,11 +412,13 @@ func pemBodyMaterial(line string) string {
 }
 
 // majorityNonLowercase reports whether more than half of material is not a
-// lowercase letter. Base64 draws 26 of its 64 characters from lowercase, so
-// real body material sits well above half non-lowercase — the "MII…" prefix
-// alone is all capitals — while a path, a camelCase identifier or a lowercase
-// word list sits far below it. Callers pass the material pemBodyMaterial
-// extracted, so separators are already gone.
+// lowercase letter. Base64 of random bytes — which key bodies are, DER-encoded
+// or not — is about 59% non-lowercase, so real body material sits above half
+// whatever the key type: RSA-sized DER bodies open with the all-capitals "MII…"
+// prefix, but EC SEC1 bodies start "MHcC" and Ed25519 PKCS#8 bodies "MC4C",
+// and it is the majority that is the property, not the RSA prefix. A path, a
+// camelCase identifier or a lowercase word list sits far below it. Callers
+// pass the material pemBodyMaterial extracted, so separators are already gone.
 func majorityNonLowercase(material string) bool {
 	nonLower := 0
 	for i := 0; i < len(material); i++ {
@@ -444,10 +453,12 @@ func majorityNonLowercase(material string) bool {
 //     hex-encoded between the markers is only "hashes" line by line;
 //   - a line whose material is at least eight characters is shape-tested on its
 //     own: it is key material when more than half of the material is not a
-//     lowercase letter. Base64 draws 26 of its 64 characters from lowercase, so
-//     real body material sits well above half — the "MII…" prefix alone is all
-//     capitals — while a path, a camelCase identifier or a lowercase word list
-//     sits far below it. There is deliberately no letters-and-digits branch
+//     lowercase letter. Base64 of random bytes is about 59% non-lowercase, so
+//     real body material sits above half whatever the key type — RSA-sized
+//     DER bodies open all-capitals ("MII…"), EC SEC1 bodies and Ed25519
+//     PKCS#8 bodies open "MHcC"/"MC4C", and OpenSSH bodies are not DER at all
+//     — while a path, a camelCase identifier or a lowercase word list sits
+//     far below it. There is deliberately no letters-and-digits branch
 //     here: a versioned path such as go/pkg/mod/golang.org/x/tool@v0.28.0 has
 //     letters and digits in its material and is not key material, and its runs
 //     are too short for the single-run test to catch it either;

@@ -1022,6 +1022,32 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
+	t.Run("json_field masks a CRLF multiline value followed by quoted prose", func(t *testing.T) {
+		// The two newline-bearing branches let in exactly one line-end byte,
+		// and the byte class after it cannot take the \n of a CRLF pair, so
+		// CRLF text — Windows-style files and logs — fell through every
+		// multiline branch and the value went out in clear text, where the
+		// merge base masked it (review finding on #10082, regression vs the
+		// merge base). jsonFieldNewline now accepts the CR and the LF of a
+		// CRLF pair as one line end, in both branches.
+		for _, input := range []string{
+			"\"password\": \"firstpart\r\nsecondpart\" said \"hi\"\n",
+			"\"password\": \"hunter2hunter2\r\n\"name\": \"bob\"\n",
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %q", input)
+			assert.True(t, hasFinding(result, "json_field"), "input: %q", input)
+			assert.NotContains(t, result.Sanitized, "firstpart", "input: %q", input)
+			assert.NotContains(t, result.Sanitized, "hunter2hunter2", "input: %q", input)
+			assert.NotContains(t, result.Sanitized, "secondpart", "input: %q the folded tail must not leak", input)
+		}
+
+		// The fold branch — quote-free tail — takes a CRLF body too.
+		result := r.Scan("\"password\": \"abcdefghijklm\r\nmore\" plain tail\r\n")
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "abcdefghij")
+	})
+
 	t.Run("json_field masks a single-line value followed by quoted prose", func(t *testing.T) {
 		// Same gap as the multiline case on one line: no branch accepted a value
 		// whose closing quote is followed by prose carrying a quote. The
@@ -1175,6 +1201,35 @@ func TestSecretRedactor(t *testing.T) {
 		assert.False(t, short.Safe)
 		assert.Contains(t, short.Sanitized, `' xy"`,
 			"a suffix trimmed from a below-minimum capture keeps the gate: %s", short.Sanitized)
+	})
+	t.Run("json_field finds the field a below-minimum value spells out", func(t *testing.T) {
+		// The {8,} minimum moved from the pattern into scan's gate, so a short
+		// first value now consumes the next field's opening quote from
+		// FindAll's view, and the chain from the closing quote finds no key
+		// there: the field a short value that is itself a key word opens went
+		// out in clear text, where the in-pattern {8,} used to hold the match
+		// for it (review finding on #10082, regression vs the merge base).
+		// The chain now also re-runs the pattern from a below-minimum match's
+		// value-opening quote, so the swallowed field is found whatever the
+		// first value's length.
+		for _, input := range []string{
+			`"auth": "token": "ghp_` + `realsecret123"`,
+			`"credential_type": "token": "abcdefgh` + `ijkl1234"`,
+		} {
+			result := r.Scan(input)
+			assert.False(t, result.Safe, "input: %q", input)
+			assert.True(t, hasFinding(result, "json_field"), "input: %q", input)
+			assert.NotContains(t, result.Sanitized, `ghp_`+`realsecret123`, "input: %q: %s", input, result.Sanitized)
+			assert.NotContains(t, result.Sanitized, "ijkl1234", "input: %q: %s", input, result.Sanitized)
+		}
+
+		// A below-minimum value that opens no field keeps scanning as before:
+		// the re-run from its value's quote finds nothing, the value itself
+		// stays gated out, and nothing else is masked around it.
+		control := r.Scan(`{"auth": "ok" is the note here}`)
+		assert.True(t, control.Safe,
+			"a short value that opens no field masks nothing: %v", control.Findings)
+		assert.Empty(t, control.Sanitized)
 	})
 
 	t.Run("json_field keeps a field whose key a chained value spells out", func(t *testing.T) {

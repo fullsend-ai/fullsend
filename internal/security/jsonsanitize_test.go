@@ -2229,6 +2229,56 @@ func TestSanitizeJSONDocument_ShortDicedChunksBesideProseFailsClosed(t *testing.
 	}
 }
 
+// TestSanitizeJSONDocument_NonRSABodiesAreNotProse pins the prose exemption
+// against key types whose bodies do not begin with the RSA-shaped "MII…"
+// prefix: the comments on the shape tests once justified the majority
+// non-lowercase test with "every DER-encoded key body begins with MII", which
+// holds only for RSA-sized DER — EC SEC1 keys open "MHcC", Ed25519 PKCS#8 keys
+// "MC4C", and OpenSSH bodies are not DER at all. The load-bearing property is
+// that base64 of random bytes is about 59% non-lowercase for every key type,
+// and these bodies must read as key material through it: solid full bodies
+// fail the document closed when split across leaves beside a prose arm, and a
+// body diced into prose-padded chunks pools past the bound the way RSA chunks
+// do (review finding on #10082).
+func TestSanitizeJSONDocument_NonRSABodiesAreNotProse(t *testing.T) {
+	p := OutputPipeline()
+	ed25519 := "MC4CAQAwBQYDK2VwBCIEIK" + "x2Z0hVwkpXu1Sbwko5mLIihFpCMD"
+	ecSec1 := "MHcCAQEEI" + "Gf7gk8mLpXq1Sbwko5mLIihFpYz9n4R3VTEST"
+	openssh := "b3BlbnNzaC1rZXktdjEAAAAI" + "b3BlbnNzaC1rZXktdjEtAbCdEf9n4R3V"
+	for name, body := range map[string]string{
+		"ed25519 pkcs8": ed25519,
+		"ec sec1":       ecSec1,
+		"openssh":       openssh,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := []byte(`{"a":"` + pemBegin + `","note":"this is fine here",` +
+				`"k":"` + body + `","z":"` + pemEnd + `"}`)
+			out, _, err := SanitizeJSONDocument(doc, p)
+			require.NoError(t, err)
+			reason, removed := OutputRemoval(out)
+			assert.True(t, removed, "a non-RSA body beside prose must fail closed: %s", out)
+			assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+			assert.NotContains(t, string(out), body, "the body must not survive: %s", out)
+		})
+	}
+
+	// A diced Ed25519 body, each chunk prose-padded, pools past the bound: the
+	// chunks carry the majority-non-lowercase shape whatever the prefix.
+	t.Run("ed25519 diced into padded chunks", func(t *testing.T) {
+		doc := []byte(`{"a":"` + pemBegin + `","note":"this is fine here",` +
+			`"p1":"part: MC4C","p2":"part: AQAw","p3":"part: BQYD","p4":"part: K2Vw",` +
+			`"p5":"part: BCIE","z":"` + pemEnd + `"}`)
+		out, _, err := SanitizeJSONDocument(doc, p)
+		require.NoError(t, err)
+		reason, removed := OutputRemoval(out)
+		assert.True(t, removed, "a diced non-RSA body must fail closed: %s", out)
+		assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+		for _, chunk := range []string{"MC4C", "AQAw", "BQYD", "K2Vw", "BCIE"} {
+			assert.NotContains(t, string(out), chunk, "a chunk must not survive: %s", out)
+		}
+	})
+}
+
 // TestSanitizeJSONDocument_DicedChunkJoinBoundary pins where the joined-chunk
 // test stops: sixteen joined characters of diced material beside three-word
 // prose fail the document closed, fifteen do not. The bound is the same

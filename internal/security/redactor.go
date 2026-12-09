@@ -395,10 +395,19 @@ const jsonFieldSingleQuotedBranches = `'((?:''|[^'\r\n])*\\)'[ \t]*(?:,|\}|\]|\r
 	`'((?:''|\\\r?\n|\\.|[^'\r\n\\])*[^'\r\n\\])'[ \t]*(?:,|\}|\]|\r?$)|` +
 	`'([^']{8,})'|`
 
+// jsonFieldNewline accepts one line end in the two multiline branches, as an
+// LF, a CR or a CRLF pair: their value classes exclude both line-end bytes, so
+// a single [\r\n] cannot take a CRLF pair and CRLF text — Windows-style files
+// and logs — fell through every multiline branch on values the base masked
+// (review finding on #10082, regression vs the merge base). The two branches'
+// line-end tails take the same optional CR the bounded branches do, so a CRLF
+// line end ends a fold too.
+const jsonFieldNewline = `(?:\r\n|[\r\n])`
+
 const jsonFieldLastBranches = `"((?:\\[\s\S]|[^"\\])*)"[ \t]*(?:,|\}|\]|\r?$)|` +
-	`"((?:\\[\s\S]|[^"\\])*[\r\n](?:\\[\s\S]|[^"\\])*)"[^\r\n"]*$|` +
+	`"((?:\\[\s\S]|[^"\\])*` + jsonFieldNewline + `(?:\\[\s\S]|[^"\\])*)"[^\r\n"]*\r?$|` +
 	`"([^"\r\n]*\\)"|` +
-	`"((?:\\[\s\S]|[^"\\\r\n])*[\r\n](?:\\[\s\S]|[^\\\r\n])*)"[^\r\n]*$|` +
+	`"((?:\\[\s\S]|[^"\\\r\n])*` + jsonFieldNewline + `(?:\\[\s\S]|[^\\\r\n])*)"[^\r\n]*\r?$|` +
 	`"((?:\\[\s\S]|[^"\\\r\n])*)"`
 
 const jsonFieldPattern = `(?i)` + jsonFieldKeyPrefix + `(?:` + jsonFieldFirstBranches +
@@ -603,9 +612,9 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]in
 		i++
 		appendEntry(chainEntry{loc: loc, skipGate: pendingEligible})
 		pendingEligible = false
+		chainFrom := loc
 		for {
-			last := expanded[len(expanded)-1].loc
-			quote := last[1] - 1
+			quote := chainFrom[1] - 1
 			if quote < 0 || quote >= len(text) || quote < maxEnd || (text[quote] != '"' && text[quote] != '\'') {
 				break
 			}
@@ -630,6 +639,56 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]in
 					pendingEligible = eligibleForKept
 				}
 				break
+			}
+			chainFrom = chained
+		}
+		// A below-minimum json_field match is skipped unmasked by scan's gate,
+		// but its closing quote still consumed the next field's opening quote
+		// from FindAll's view. The chain above restarts from the closing quote
+		// and finds no key there for the shape a short value that is itself a
+		// key word produces — `"auth": "token": "…"`: the field the short
+		// value spells out begins at the value's own opening quote, and with
+		// the {8,} minimum still carried in the pattern the engine used to
+		// reserve that match. Re-run the pattern from that quote too, so the
+		// swallowed field is found whatever the first value's length (review
+		// finding on #10082, regression vs the merge base). The re-found
+		// capture always begins past the original match's end — it is the
+		// next field's value — and appends only when it clears every span
+		// already taken, so the splices stay disjoint.
+		if start, end, ok := lastCapture(loc); ok &&
+			utf8.RuneCountInString(text[start:end]) < minJSONFieldLen &&
+			start > 0 && (text[start-1] == '"' || text[start-1] == '\'') {
+			// The pattern carries no ^ (see above), so the slice matches
+			// exactly what the full text would from this quote.
+			if follow := re.FindStringSubmatchIndex(text[start-1:]); follow != nil && follow[0] == 0 {
+				chained := shiftSubmatch(follow, start-1)
+				if ccs, _, cok := lastCapture(chained); cok && ccs >= maxEnd {
+					appendEntry(chainEntry{loc: chained})
+					changed = true
+					chainFrom = chained
+					for {
+						quote := chainFrom[1] - 1
+						if quote < 0 || quote >= len(text) || quote < maxEnd ||
+							(text[quote] != '"' && text[quote] != '\'') {
+							break
+						}
+						follow2 := re.FindStringSubmatchIndex(text[quote:])
+						if follow2 == nil || follow2[0] != 0 {
+							break
+						}
+						chained2 := shiftSubmatch(follow2, quote)
+						appendEntry(chainEntry{loc: chained2})
+						changed = true
+						outcome, eligibleForKept := dropSupersededLocs(text, locs, &i, chained2, &spans)
+						if outcome != chainContinue {
+							if outcome == chainKeep {
+								pendingEligible = eligibleForKept
+							}
+							break
+						}
+						chainFrom = chained2
+					}
+				}
 			}
 		}
 	}
