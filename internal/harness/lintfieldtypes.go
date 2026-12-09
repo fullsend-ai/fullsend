@@ -7,30 +7,45 @@ import (
 )
 
 // fieldTypePathUnshaped reports whether value cannot be a path: after
-// trimming surrounding whitespace, it still contains interior whitespace
-// (space, tab, carriage return, line feed), a single or double quote, a
-// backtick, a shell control character (;, &, |, <, >), or command
-// substitution ($() — any of which makes it impossible for the value to be
-// a usable single-token path and overwhelmingly likely to be an inlined
-// command or interpreter invocation. It is the dual of preflightPathLike,
-// which states the repo's path-shape discipline positively (path
-// characters only — no spaces, quotes, or shell operators) for command
-// fields: inverting that discipline avoids enumerating valid shapes per
-// field, where path fields take arbitrary extensions, directories, URLs,
-// and ${VAR} forms and one small deny-set of impossible-in-a-path
-// characters is stable. Conforming values pass by construction: ${VAR}
-// references, #sha256=-pinned URLs, and bare provider identifiers contain
-// none of the flag characters, so the predicate needs no IsURL branch and
-// no field-specific carve-outs. Empty and whitespace-only values return
-// false: unset ≈ inherit, and they are not violations.
-func fieldTypePathUnshaped(value string) bool {
+// trimming surrounding whitespace, it still contains a single or double
+// quote, a backtick, command substitution ($(), interior whitespace (space,
+// tab, carriage return, line feed) unless allowSpaces is set, or — for
+// anything but a URL — a shell control character (;, &, |, <, >). Any of
+// these makes the value overwhelmingly likely to be an inlined command or
+// interpreter invocation. It is the dual of preflightPathLike, which states
+// the repo's path-shape discipline positively for command fields: one
+// small deny-set of impossible-in-a-path characters is stable where
+// enumerating valid shapes per field is not.
+//
+// Two declared field types admit characters the deny-set would otherwise
+// reject (#10177):
+//
+//   - URLs (IsURL): resource references may be pinned URLs, whose query
+//     strings legally carry & and ;, so the shell-operator check is skipped
+//     for them. Whitespace, quotes, backticks and $( still flag: none
+//     belongs in a well-formed URL.
+//   - Host and sandbox file paths (host_files[].src and .dest): spaces are
+//     legal in file names, so allowSpaces skips the whitespace check for
+//     those fields. Shell operators, quotes, backticks and $( still flag.
+//
+// ${VAR} references and bare provider identifiers contain no flag
+// characters. Empty and whitespace-only values return false: unset ≈
+// inherit, and they are not violations.
+func fieldTypePathUnshaped(value string, allowSpaces bool) bool {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
 		return false
 	}
-	return strings.ContainsAny(trimmed, " \t\r\n'\"`") ||
-		strings.ContainsAny(trimmed, ";&|<>") ||
-		strings.Contains(trimmed, "$(")
+	if strings.ContainsAny(trimmed, "'\"`") || strings.Contains(trimmed, "$(") {
+		return true
+	}
+	if !allowSpaces && strings.ContainsAny(trimmed, " \t\r\n") {
+		return true
+	}
+	if IsURL(trimmed) {
+		return false
+	}
+	return strings.ContainsAny(trimmed, ";&|<>")
 }
 
 // lintFieldTypes returns the field-type diagnostics for the harness (ADR
@@ -65,6 +80,21 @@ func (h *Harness) captureFieldTypeViolations() {
 	h.fieldTypeDiagsCaptured = true
 }
 
+// markFieldTypeDiagsUpstream downgrades the captured field-type diagnostics
+// to warning severity and says where the fix belongs. Call it right after
+// captureFieldTypeViolations on a base harness fetched from a URL (#10191):
+// that content is published upstream, so the repo that pins it can neither
+// fix nor suppress the finding, and an error would fail its `fullsend lint`
+// even when it overrides the value. The finding still appears at its
+// declared base. position. Findings from local bases and from the linted
+// harness itself stay at error severity.
+func (h *Harness) markFieldTypeDiagsUpstream() {
+	for i := range h.fieldTypeDiags {
+		h.fieldTypeDiags[i].Severity = SeverityWarning
+		h.fieldTypeDiags[i].Message += " (declared in a URL base harness: fix it upstream, then update the base: pin)"
+	}
+}
+
 // scanFieldTypeViolations walks the top-level path-typed fields and whatever
 // forge: blocks and overlays[] entries are still present, reporting one
 // error-level diagnostic per value that is not path-shaped. The walk is
@@ -80,8 +110,8 @@ func (h *Harness) scanFieldTypeViolations() []Diagnostic {
 	// %q-quoted and the field label interpolated into the message so
 	// harness-controlled text cannot inject control characters into
 	// diagnostic output (the lintDeprecatedIssueURL discipline).
-	check := func(field, value string) {
-		if !fieldTypePathUnshaped(value) {
+	checkValue := func(field, value string, allowSpaces bool) {
+		if !fieldTypePathUnshaped(value, allowSpaces) {
 			return
 		}
 		diags = append(diags, Diagnostic{
@@ -91,6 +121,11 @@ func (h *Harness) scanFieldTypeViolations() []Diagnostic {
 			Message:  fmt.Sprintf("value %q is not a path: %s is a path-typed field (ADR 0127) whose value is resolved as a local file or fetched resource, never executed as a command — a path is a single token with no whitespace, quotes, or shell operators; put the commands in a script file and reference it by path", value, field),
 		})
 	}
+
+	check := func(field, value string) { checkValue(field, value, false) }
+	// checkHostPath is check for host_files[].src and .dest: host and
+	// sandbox file names may legally contain spaces (#10177).
+	checkHostPath := func(field, value string) { checkValue(field, value, true) }
 
 	// checkForgeConfigFieldTypes checks the path-typed subset of a
 	// ForgeConfig — the payload every forge: block and overlays[] entry
@@ -132,8 +167,8 @@ func (h *Harness) scanFieldTypeViolations() []Diagnostic {
 			}
 		}
 		for i, hf := range fc.HostFiles {
-			check(fmt.Sprintf("%s.host_files[%d].src", prefix, i), hf.Src)
-			check(fmt.Sprintf("%s.host_files[%d].dest", prefix, i), hf.Dest)
+			checkHostPath(fmt.Sprintf("%s.host_files[%d].src", prefix, i), hf.Src)
+			checkHostPath(fmt.Sprintf("%s.host_files[%d].dest", prefix, i), hf.Dest)
 		}
 		if fc.ValidationLoop != nil {
 			check(prefix+".validation_loop.script", fc.ValidationLoop.Script)
@@ -191,8 +226,8 @@ func (h *Harness) scanFieldTypeViolations() []Diagnostic {
 		check(fmt.Sprintf("providers[%d]", i), provider)
 	}
 	for i, hf := range h.HostFiles {
-		check(fmt.Sprintf("host_files[%d].src", i), hf.Src)
-		check(fmt.Sprintf("host_files[%d].dest", i), hf.Dest)
+		checkHostPath(fmt.Sprintf("host_files[%d].src", i), hf.Src)
+		checkHostPath(fmt.Sprintf("host_files[%d].dest", i), hf.Dest)
 	}
 	for i, srv := range h.APIServers {
 		check(fmt.Sprintf("api_servers[%d].script", i), srv.Script)

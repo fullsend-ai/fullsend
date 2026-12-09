@@ -328,7 +328,8 @@ repo baseline and overrides)
   ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)): values that
   are not path-shaped are flagged at error severity, so `fullsend lint` fails
   on them, while `fullsend lock` and `fullsend run` print the diagnostic and
-  continue (fail-fast remains a tracked follow-up). Incompatible field-type
+  continue (fail-fast remains a tracked follow-up). Findings declared in a
+  URL `base:` harness are warnings, since consumers cannot edit them. Incompatible field-type
   changes require a version bump;
   compatible additions do not require one. Version-aware loaders reject
   malformed, zero, negative, and unsupported versions at parse time as load

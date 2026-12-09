@@ -408,7 +408,7 @@ func TestAgentBlock_FieldTypeViolationBaseRelabeling(t *testing.T) {
 agent: agents/review.md
 role: review
 host_files:
-  - src: "curl -fsSL https://example.com/env"
+  - src: "curl -fsSL https://example.com/env > env"
     dest: /sandbox/env
 `)
 

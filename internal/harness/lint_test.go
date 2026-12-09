@@ -304,9 +304,10 @@ func TestLint_PreflightCheckPathLikeMatching(t *testing.T) {
 // cases. Empty and whitespace-only values are skipped (unset ≈ inherit).
 func TestFieldTypePathUnshaped(t *testing.T) {
 	cases := []struct {
-		name  string
-		value string
-		want  bool
+		name        string
+		value       string
+		allowSpaces bool
+		want        bool
 	}{
 		{name: "command with shell operator", value: "npm ci && npm test", want: true},
 		{name: "interpreter invocation", value: "sh scripts/push.sh", want: true},
@@ -332,10 +333,24 @@ func TestFieldTypePathUnshaped(t *testing.T) {
 		{name: "home-relative path", value: "~/.config/gcloud/creds.json", want: false},
 		{name: "empty", value: "", want: false},
 		{name: "whitespace only", value: "   ", want: false},
+		{name: "padded command", value: "  npm ci && npm test  ", want: true},
+		{name: "padded single token", value: " script.sh ", want: false},
+		// #10177: pinned URLs may carry query strings with & and ;.
+		{name: "pinned URL with query string", value: "https://example.com/p.yaml?ref=main&raw=1#sha256=abc", want: false},
+		{name: "URL with semicolon param", value: "https://example.com/p.yaml;v=1", want: false},
+		{name: "URL followed by a command", value: "https://example.com/p.sh && rm -rf /", want: true},
+		{name: "URL with command substitution", value: "https://example.com/$(id)", want: true},
+		{name: "non-https URL keeps operator check", value: "http://example.com/p?a=1&b=2", want: true},
+		// #10177: host_files paths may contain spaces.
+		{name: "spaced host path", value: "host files/notes.txt", allowSpaces: true, want: false},
+		{name: "spaced host path, strict field", value: "host files/notes.txt", want: true},
+		{name: "host path with shell operator", value: "a.txt && cat b", allowSpaces: true, want: true},
+		{name: "host path with quote", value: "it's.txt", allowSpaces: true, want: true},
+		{name: "host path with substitution", value: "$(id)/x", allowSpaces: true, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, fieldTypePathUnshaped(tc.value), "value %q", tc.value)
+			assert.Equal(t, tc.want, fieldTypePathUnshaped(tc.value, tc.allowSpaces), "value %q", tc.value)
 		})
 	}
 }
@@ -391,7 +406,7 @@ func TestLint_FieldTypeViolation_EveryTopLevelField(t *testing.T) {
 		OpenShell: &OpenShellConfig{Profiles: []string{"echo profile"}},
 		Providers: []string{"echo provider"},
 		HostFiles: []HostFile{
-			{Src: "cp secrets.env", Dest: "mv secrets.env /sandbox"},
+			{Src: "cat secrets.env | tee out.env", Dest: "/sandbox/x; rm -rf /"},
 		},
 		APIServers: []APIServer{
 			{Name: "api", Script: "node server.js &"},
@@ -435,12 +450,12 @@ func TestLint_FieldTypeViolation_EveryTopLevelField(t *testing.T) {
 // TestLint_FieldTypeConformingHarnessNoFindings is the dual of
 // TestLint_FieldTypeViolation_EveryTopLevelField: every covered top-level
 // path-typed field carries a conforming value — single-token paths, a
-// ${VAR} host_files src, a #sha256-pinned URL skill source, and a bare
-// provider identifier — and the harness produces no findings at all (the
-// design's conforming-harness goal). The shapes pass by construction with
-// no IsURL branch and no field-specific carve-outs, so this test is the
-// rule's false-positive budget: anything it reports is a predicate bug,
-// not an authoring mistake.
+// ${VAR} host_files src, a spaced host_files path, a #sha256-pinned URL
+// skill source, a pinned policy URL with a query string, and a bare
+// provider identifier — and the harness produces no findings at all
+// (#8723's conforming-harness criterion; #10177 for the spaced path and
+// query-string URL). This test is the rule's false-positive budget:
+// anything it reports is a predicate bug, not an authoring mistake.
 func TestLint_FieldTypeConformingHarnessNoFindings(t *testing.T) {
 	h := &Harness{
 		Agent:      "agents/test.md",
@@ -449,7 +464,7 @@ func TestLint_FieldTypeConformingHarnessNoFindings(t *testing.T) {
 		PostScript: "scripts/teardown.sh",
 		AgentInput: "inputs/context.md",
 		Doc:        "docs/runbook.md",
-		Policy:     "policies/default.yaml",
+		Policy:     "https://example.com/policy.yaml?ref=main&raw=1#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		Skills: []SkillEntry{{
 			Source: "https://github.com/org/skills/tree/abc/rust#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			Overrides: map[string]*string{
@@ -459,10 +474,10 @@ func TestLint_FieldTypeConformingHarnessNoFindings(t *testing.T) {
 		Plugins:   []PluginSpec{{Path: "plugins/pi"}},
 		OpenShell: &OpenShellConfig{Profiles: []string{"profiles/default.sh"}},
 		Providers: []string{"gcp-vertex"},
-		HostFiles: []HostFile{{
-			Src:  "${FULLSEND_DIR}/env/review.env",
-			Dest: "/sandbox/workspace/.env.d/review.env",
-		}},
+		HostFiles: []HostFile{
+			{Src: "${FULLSEND_DIR}/env/review.env", Dest: "/sandbox/workspace/.env.d/review.env"},
+			{Src: "host files/notes.txt", Dest: "/sandbox/workspace/my notes.txt"},
+		},
 		APIServers:     []APIServer{{Name: "api", Script: "scripts/server.js"}},
 		ValidationLoop: &ValidationLoop{Script: "scripts/validate.sh", Schema: "schemas/result.json"},
 	}

@@ -165,12 +165,18 @@ new version is published to them.
 `Harness.Lint()` flags path-unshaped values in path-typed fields at
 `SeverityError`, per
 [ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md)
-Decision 3. A value is path-unshaped when it contains whitespace, quotes, or
-shell control characters: it cannot name a single-token file and is almost
-certainly an inlined command (`pre_script: "npm ci && npm test"`). The
-diagnostic is non-fatal at load and run — `fullsend lock` and `fullsend run`
-print it and continue; `fullsend lint` fails on it with no `--strict`
-required. `base:` is exempt: composition clears it before `Lint()` runs, and
+Decision 3. A value is path-unshaped when it contains whitespace, quotes,
+backticks, `$(`, or shell control characters (`;`, `&`, `|`, `<`, `>`): it
+cannot name a single-token file and is almost certainly an inlined command
+(`pre_script: "npm ci && npm test"`). Two declared types admit some of those
+characters. An `https://` URL may carry shell control characters in its query
+string (`?ref=main&raw=1`), and `host_files[].src` and `.dest` may contain
+spaces, as host and sandbox file names can. The diagnostic is non-fatal at
+load: `fullsend lock` and `fullsend run` print it and continue, and when
+`run` stops because the named file does not exist, it prints the diagnostic
+before the file-validation error. `fullsend lint` fails on it with no
+`--strict` required. A finding declared in a URL `base:` harness is a
+warning, because the consumer cannot edit upstream content. `base:` is exempt: composition clears it before `Lint()` runs, and
 its URL/pin shape is load-checked. See the [`fullsend lint` diagnostics
 table](../cli/lint.md#diagnostics) for the covered fields and the message.
 

@@ -797,7 +797,7 @@ func TestLoadWithBase_LocalBase_FieldTypeViolationThreading(t *testing.T) {
 agent: agents/test.md
 role: test
 host_files:
-  - src: "curl -fsSL https://example.com/env"
+  - src: "curl -fsSL https://example.com/env > env"
     dest: /sandbox/env
 `)
 		path := writeTestHarness(t, dir, "child.yaml", `
@@ -810,8 +810,15 @@ base: base.yaml
 		// snapshot replaces the post-merge scan — never duplicated on the
 		// merged host_files[0].src.
 		require.Len(t, h.HostFiles, 1, "base host_file inherited by the child")
-		assert.Equal(t, "curl -fsSL https://example.com/env", h.HostFiles[0].Src)
+		assert.Equal(t, "curl -fsSL https://example.com/env > env", h.HostFiles[0].Src)
 		assert.Equal(t, []string{"base.host_files[0].src"}, fieldTypeViolationFields(h.Lint()))
+		// A local base lives in the linted repo, so its finding stays an
+		// error; only URL bases are downgraded (#10191).
+		for _, d := range h.Lint() {
+			if d.Code == CodeFieldTypeViolation {
+				assert.Equal(t, SeverityError, d.Severity, "local-base finding stays an error")
+			}
+		}
 	})
 
 	t.Run("child override with a clean value still reports the base declaration", func(t *testing.T) {
@@ -820,7 +827,7 @@ base: base.yaml
 agent: agents/test.md
 role: test
 host_files:
-  - src: "curl -fsSL https://example.com/env"
+  - src: "curl -fsSL https://example.com/env > env"
     dest: /sandbox/env
 `)
 		path := writeTestHarness(t, dir, "child.yaml", `
@@ -966,6 +973,15 @@ base: `+baseURL+`
 		// the declared value is still reported under the base's label.
 		assert.Empty(t, h.AgentInput)
 		assert.Equal(t, []string{"base.agent_input"}, fieldTypeViolationFields(h.Lint()))
+		// A URL base is upstream content the consumer cannot edit, so its
+		// finding is a warning and does not fail the consumer's lint
+		// (#10191).
+		for _, d := range h.Lint() {
+			if d.Code == CodeFieldTypeViolation {
+				assert.Equal(t, SeverityWarning, d.Severity, "URL-base finding is a warning")
+				assert.Contains(t, d.Message, "URL base harness")
+			}
+		}
 	})
 }
 

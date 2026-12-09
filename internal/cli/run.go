@@ -1362,6 +1362,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	}
 
 	if err := h.ValidateFilesExist(); err != nil {
+		// A command inlined in a path field (pre_script: "npm ci && npm
+		// test") fails the stat check below before the lint diagnostics
+		// are emitted further down. Print the field-type findings first so
+		// the user sees the remedy (move the command into a script file)
+		// rather than only "no such file" (#10184).
+		for _, diag := range lintDiags {
+			if diag.Code == harness.CodeFieldTypeViolation {
+				emitDiagnostic(printer, diag)
+			}
+		}
 		printer.StepFail("File validation failed")
 		return fmt.Errorf("validating files: %w", err)
 	}

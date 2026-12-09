@@ -643,6 +643,10 @@ func loadBaseChain(
 		// below rewrite them to cache paths or clear agent_input: Lint()
 		// must judge the declared values, not the resolved ones (#8723).
 		base.captureFieldTypeViolations()
+		// A URL base is upstream content the linted repo cannot edit, so its
+		// findings are warnings: they must not fail every consumer's lint
+		// (#10191). A local base stays at error severity.
+		base.markFieldTypeDiagsUpstream()
 
 		// Resolve script fields in the base by fetching them from the base's
 		// source URL. Must run before resolveBaseForgeAndOverlays, which nils
