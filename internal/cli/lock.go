@@ -23,6 +23,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/lock"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
+	"github.com/fullsend-ai/fullsend/internal/skill"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -1257,6 +1258,16 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		}
 	}
 
+	// Transitive skills are recorded as skills[<parentURL>:dep<N>] and keyed
+	// by URL alone, so a lock taken across forge variants holds the
+	// transitive skills of every variant, and a dependency two variants
+	// share sits under the first variant's parent only. Only the ones
+	// reachable from the skills this run composes are replayed (#10163).
+	runSkillURLs, err := lockReachableSkillURLs(h, deps)
+	if err != nil {
+		return resolve.ResolveResult{}, err
+	}
+
 	overrideReplay, err := planSkillOverrideReplay(h, deps)
 	if err != nil {
 		return resolve.ResolveResult{}, err
@@ -1423,8 +1434,9 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				if lockFieldHolds(h.Skills[idx].Source, m.url) {
 					h.Skills[idx].Source = m.localPath
 				}
-			} else if isTransitiveSkillLockField(m.field) {
-				// Transitive skill dependency — append as additional skill.
+			} else if isTransitiveSkillLockField(m.field) && runSkillURLs[lockCleanURL(m.url)] {
+				// Transitive dependency of a skill this run composes —
+				// append as additional skill.
 				h.Skills = append(h.Skills, harness.SkillEntry{Source: m.localPath})
 			}
 			// Any other field has no harness slot to update: its cache
@@ -1594,6 +1606,69 @@ func lockFieldHolds(value, lockURL string) bool {
 		value = value[:i]
 	}
 	return value == lockURL
+}
+
+// lockReachableSkillURLs returns the URLs of the skills a lock replay of h
+// composes: the URL skills h lists and, transitively, the dependencies their
+// cached SKILL.md files declare, resolved against the parent URL the way
+// resolveSkillTransitiveDeps in internal/resolve resolves them. The walk
+// follows reachability, not the parent a lock field records, because the
+// lock keeps a dependency shared by several skills under one parent only.
+// A dependency is followed only through a directory entry the lock records
+// for its URL, and a skill tree without SKILL.md declares no dependencies.
+func lockReachableSkillURLs(h *harness.Harness, deps []resolve.Dependency) (map[string]bool, error) {
+	trees := make(map[string]string, len(deps))
+	for _, d := range deps {
+		if d.Type == "directory" {
+			trees[lockCleanURL(d.URL)] = d.LocalPath
+		}
+	}
+
+	reachable := make(map[string]bool)
+	var queue []string
+	add := func(u string) {
+		u = lockCleanURL(u)
+		if !reachable[u] {
+			reachable[u] = true
+			queue = append(queue, u)
+		}
+	}
+	for _, s := range h.Skills {
+		if harness.IsURL(s.Source) {
+			add(s.Source)
+		}
+	}
+
+	for len(queue) > 0 {
+		parent := queue[0]
+		queue = queue[1:]
+		tree, ok := trees[parent]
+		if !ok {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(tree, "SKILL.md"))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("reading cached SKILL.md of %s: %w", parent, err)
+		}
+		meta, err := skill.ParseFrontmatter(content)
+		if err != nil {
+			return nil, fmt.Errorf("cached SKILL.md of %s: %w", parent, err)
+		}
+		if meta == nil {
+			continue
+		}
+		for _, ref := range meta.Dependencies {
+			u, err := resolve.ResolveRelativeURL(parent, ref)
+			if err != nil {
+				return nil, fmt.Errorf("resolving dependency ref %q from %s: %w", ref, parent, err)
+			}
+			add(u)
+		}
+	}
+	return reachable, nil
 }
 
 // isTransitiveSkillLockField reports whether a lock dependency field names a

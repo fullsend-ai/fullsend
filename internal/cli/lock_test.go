@@ -674,32 +674,39 @@ func TestResolveFromLock_SkillSlots(t *testing.T) {
 }
 
 func TestResolveFromLock_TransitiveDeps(t *testing.T) {
+	const mainURL = "https://github.com/org/repo/tree/main/skills/main"
 	skillContent := []byte("transitive skill")
 	skillHash := fetch.ComputeSHA256(skillContent)
+	mainFiles := map[string][]byte{"SKILL.md": []byte("---\ndependencies:\n  - https://example.com/skills/transitive#sha256=" + skillHash + "\n---\n# Main")}
+	mainHash := fetch.ComputeTreeHash(mainFiles)
 
 	root := t.TempDir()
 	require.NoError(t, fetch.CachePut(root, "https://example.com/skills/transitive", skillContent))
+	_, err := fetch.CachePutDir(root, mainURL, mainFiles)
+	require.NoError(t, err)
 
 	entry := &lock.HarnessLock{
 		Dependencies: []lock.DependencyEntry{
-			{Field: "skills[https://example.com/main:dep0]", URL: "https://example.com/skills/transitive", SHA256: skillHash},
+			{Field: "skills[" + mainURL + ":dep0]", URL: "https://example.com/skills/transitive", SHA256: skillHash},
+			{Field: "skills[0]", URL: mainURL, SHA256: mainHash, Type: "directory"},
 		},
 	}
 
 	h := &harness.Harness{
 		Agent:                  "agents/code.md",
-		Skills:                 []harness.SkillEntry{},
+		Skills:                 []harness.SkillEntry{{Source: mainURL + "#sha256=" + mainHash}},
 		AllowedRemoteResources: []string{"https://example.com/", "https://github.com/"},
 	}
 
 	printer := ui.New(os.Stdout)
 	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
 	require.NoError(t, err)
-	require.Len(t, lockResult.Deps, 1)
+	require.Len(t, lockResult.Deps, 2)
 
 	// Transitive deps are appended as new skill entries.
-	require.Len(t, h.Skills, 1)
-	assert.True(t, strings.HasSuffix(h.Skills[0].Source, "/content"))
+	require.Len(t, h.Skills, 2)
+	assert.Equal(t, "main", filepath.Base(h.Skills[0].Source))
+	assert.True(t, strings.HasSuffix(h.Skills[1].Source, "/content"))
 }
 
 func TestResolveFromLock_DiamondDependency(t *testing.T) {
