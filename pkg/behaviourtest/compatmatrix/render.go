@@ -22,14 +22,14 @@ var statusInfos = map[Status]statusInfo{
 	StatusTested: {
 		icon:    "✅",
 		label:   "Tested in CI",
-		meaning: "A CI job runs this platform's real or mock driver, and no tag skips the scenario.",
+		meaning: "A CI job runs this platform's driver with every capability the scenario needs, and no tag skips the scenario.",
 		action:  "Nothing.",
 	},
 	StatusNotRunInCI: {
 		icon:    "🟡",
 		label:   "Not run in CI",
-		meaning: "The driver is real and no tag skips the scenario, but no CI job runs this platform.",
-		action:  "Add a CI job for the platform, or run the scenario locally before you rely on it.",
+		meaning: "The driver is real and no tag skips the scenario, but no CI job runs this platform, or no CI job declares a capability in the scenario's Gate column.",
+		action:  "Run the scenario locally before you rely on it. To test it in CI, add a CI job for the platform or declare the capability in CI.",
 	},
 	StatusKnownGap: {
 		icon:    "⏭",
@@ -40,8 +40,8 @@ var statusInfos = map[Status]statusInfo{
 	StatusNoDriver: {
 		icon:    "❌",
 		label:   "No driver",
-		meaning: "The platform's driver is a stub or does not exist, so the scenario cannot run.",
-		action:  "Implement the driver and register it in the behaviour suite.",
+		meaning: "The platform has no driver that can run the scenario: the driver is a stub or does not exist, or it is a mock that only runs scenarios tagged `@only:<platform>`.",
+		action:  "Implement a real driver and register it in the behaviour suite, or write a scenario for the mock.",
 	},
 	StatusNotApplicable: {
 		icon:    "—",
@@ -151,12 +151,12 @@ func Render(m *Matrix) []byte {
 
 	w("## How this page is built\n\n")
 	w("`make generate-compat-matrix` reads every `.feature` file under [`e2e/behaviour/features`](%s/tree/main/e2e/behaviour/features) and the driver table in [`pkg/behaviourtest/platforms.go`](%s/blob/main/pkg/behaviourtest/platforms.go). ", repoURL, repoURL)
-	w("\"Tested in CI\" is static analysis of tags and drivers: it means a CI job runs the platform and no tag skips the scenario. It does not report live pass or fail results.\n\n")
-	w("A unit test fails when this page is out of date, so a change to a feature file or the driver table also needs a regenerated page.\n\n")
+	w("\"Tested in CI\" is static analysis of tags, drivers and CI settings, not live pass or fail results. It means a CI job runs the platform, no tag skips the scenario, and CI declares every capability the scenario needs. CI declares these capabilities, read from the `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in `.github/workflows`: %s.\n\n", capabilityList(m.CICapabilities))
+	w("A unit test fails when this page is out of date, so a change to a feature file, the driver table or a CI capability list also needs a regenerated page.\n\n")
 	w("To change a status:\n\n")
 	w("- Add an `@skip:<platform>` tag to record a known gap, and remove it once the platform passes the scenario.\n")
 	w("- Implement and register a driver, and update its entry in `pkg/behaviourtest/platforms.go`, to move a platform from \"No driver\".\n")
-	w("- Add a CI job for a platform, and set its `CIJob` entry, to move it from \"Not run in CI\".\n\n")
+	w("- Add a CI job for a platform, and set its `CIJob` entry, to move it from \"Not run in CI\". To test a gated scenario in CI, add its capability to a CI capability list.\n\n")
 	w("The feature directory sets each scenario's layer, and an `@layer:forge` or `@layer:tracker` tag overrides it. See [Behaviour Testing](../guides/dev/behaviour-testing.md#tags-that-the-compatibility-matrix-reads) for the tags this page reads and [Behaviour Drivers](../guides/dev/behaviour-drivers.md) for the drivers.\n")
 	return []byte(b.String())
 }
@@ -239,4 +239,15 @@ var textEscaper = strings.NewReplacer(
 
 func escapeText(s string) string {
 	return textEscaper.Replace(s)
+}
+
+func capabilityList(caps []string) string {
+	if len(caps) == 0 {
+		return "none"
+	}
+	quoted := make([]string, len(caps))
+	for i, c := range caps {
+		quoted[i] = "`" + c + "`"
+	}
+	return strings.Join(quoted, ", ")
 }

@@ -12,10 +12,10 @@ This page is generated from the behaviour tests. Do not edit it by hand: run `ma
 
 | Icon | Meaning | What to do |
 | --- | --- | --- |
-| ✅ Tested in CI | A CI job runs this platform's real or mock driver, and no tag skips the scenario. | Nothing. |
-| 🟡 Not run in CI | The driver is real and no tag skips the scenario, but no CI job runs this platform. | Add a CI job for the platform, or run the scenario locally before you rely on it. |
+| ✅ Tested in CI | A CI job runs this platform's driver with every capability the scenario needs, and no tag skips the scenario. | Nothing. |
+| 🟡 Not run in CI | The driver is real and no tag skips the scenario, but no CI job runs this platform, or no CI job declares a capability in the scenario's Gate column. | Run the scenario locally before you rely on it. To test it in CI, add a CI job for the platform or declare the capability in CI. |
 | ⏭ Known gap | An `@skip:<platform>` tag skips the scenario on this platform. | Close the gap in fullsend or the driver, then remove the tag. |
-| ❌ No driver | The platform's driver is a stub or does not exist, so the scenario cannot run. | Implement the driver and register it in the behaviour suite. |
+| ❌ No driver | The platform has no driver that can run the scenario: the driver is a stub or does not exist, or it is a mock that only runs scenarios tagged `@only:<platform>`. | Implement a real driver and register it in the behaviour suite, or write a scenario for the mock. |
 | — Not applicable | An `@only:<platform>` tag limits the scenario to another platform. | Nothing. |
 
 The **Gate** column lists tags that run a scenario only in some suite runs: `@requires:capability:<name>` runs it only when the runner declares that capability in `BEHAVIOUR_CAPABILITIES`, and `@playback` runs it only in the playback suite.
@@ -28,7 +28,7 @@ The **Gate** column lists tags that run a scenario only in some suite runs: `@re
 | GitLab | Forge layer | real | SCM: [`pkg/behaviourtest/drivers/scm/gitlab`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/behaviourtest/drivers/scm/gitlab) (real)<br>CI: [`pkg/behaviourtest/drivers/ci/gitlabci`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/behaviourtest/drivers/ci/gitlabci) (real) | None |
 | Forgejo | Forge layer | stub | SCM: [`pkg/behaviourtest/drivers/scm/forgejo`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/behaviourtest/drivers/scm/forgejo) (stub)<br>CI: [`pkg/behaviourtest/drivers/ci/forgejoactions`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/behaviourtest/drivers/ci/forgejoactions) (real) | `e2e.yml` `forgejo-behaviour` job (`@forgejo` scenarios only) |
 | GitHub Issues | Work-item tracker layer | real | SCM: [`pkg/behaviourtest/drivers/scm/github`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/behaviourtest/drivers/scm/github) (real) | `behaviour-github-emulator.yml` on pull requests (GitHub emulator); `e2e.yml` `behaviour` job on live GitHub in the merge queue, on main and on `/ok-to-test <sha> live` |
-| GitLab Issues | Work-item tracker layer | none | None | None |
+| GitLab Issues | Work-item tracker layer | real | SCM: [`pkg/behaviourtest/drivers/scm/gitlab`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/behaviourtest/drivers/scm/gitlab) (real) | None |
 | Jira | Work-item tracker layer | mock | Tracker: [`pkg/behaviourtest/drivers/jiramock`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/behaviourtest/drivers/jiramock) (mock) | `behaviour-github-emulator.yml` on pull requests (GitHub emulator); `e2e.yml` `behaviour` job on live GitHub in the merge queue, on main and on `/ok-to-test <sha> live` |
 
 ## Summary
@@ -42,10 +42,10 @@ Git change tracking: pull and merge requests, CI execution and code review.
 | Capability area | GitHub | GitLab | Forgejo |
 | --- | --- | --- | --- |
 | code | 2 ✅ | 2 🟡 | 2 ❌ |
-| dispatch | 26 ✅ | 16 🟡 · 10 ⏭ | 26 ❌ |
+| dispatch | 25 ✅ · 1 🟡 | 16 🟡 · 10 ⏭ | 26 ❌ |
 | platform | 18 ✅ | 2 🟡 · 16 ⏭ | 18 ❌ |
 | review | 1 ✅ | 1 ⏭ | 1 ❌ |
-| runtime | 14 ✅ | 14 🟡 | 14 ❌ |
+| runtime | 7 ✅ · 7 🟡 | 14 🟡 | 14 ❌ |
 
 ### Work-item tracker layer
 
@@ -53,9 +53,9 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 
 | Capability area | GitHub Issues | GitLab Issues | Jira |
 | --- | --- | --- | --- |
-| actors | 1 ✅ | 1 ❌ | 1 ⏭ |
-| dispatch | 9 ✅ · 7 — | 9 ❌ · 7 — | 7 ✅ · 9 ⏭ |
-| triage | 2 ✅ | 1 ⏭ · 1 ❌ | 2 ⏭ |
+| actors | 1 ✅ | 1 🟡 | 1 ❌ |
+| dispatch | 9 ✅ · 7 — | 9 🟡 · 7 — | 7 ✅ · 9 ❌ |
+| triage | 2 ✅ | 1 🟡 · 1 ⏭ | 2 ❌ |
 
 ## Forge layer scenarios
 
@@ -80,7 +80,7 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [/fs-fix starts fix for the write actor but not the triage actor](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fix-authorization.feature#L16) | ✅ | ⏭ | ❌ |  |
 | [only the registered review bot's changes-requested review starts fix](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fix-authorization.feature#L47) | ✅ | ⏭ | ❌ |  |
 | [Fork PR is reviewed only after a maintainer comments /fs-review](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-bash-routing.feature#L16) | ✅ | ⏭ | ❌ |  |
-| [Fork PR from an authorized author is reviewed without a comment](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-bash-routing.feature#L35) | ✅ | ⏭ | ❌ | `@requires:capability:fork-pr-workflow-run` |
+| [Fork PR from an authorized author is reviewed without a comment](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-bash-routing.feature#L35) | 🟡 | ⏭ | ❌ | `@requires:capability:fork-pr-workflow-run` |
 | [Fork PR dispatches a harness only from a maintainer comment](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-dispatch.feature#L17) | ✅ | ⏭ | ❌ |  |
 | [Fork PR kill switch blocks all harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-dispatch.feature#L94) | ✅ | ⏭ | ❌ |  |
 | [Fork PR kill switch in config.base.yaml blocks all harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-dispatch.feature#L114) | ✅ | ⏭ | ❌ |  |
@@ -132,15 +132,15 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | --- | --- | --- | --- | --- |
 | [an agents: entry selects the runtime for one agent over the repo-wide key](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/agent-settings.feature#L13) | ✅ | 🟡 | ❌ |  |
 | [an agents: entry puts one custom agent on pi with its own model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/agent-settings.feature#L57) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-pi` |
-| [gateway run selects Claude Code and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/claude-gateway.feature#L24) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-claude-gateway` |
-| [gateway run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-gateway.feature#L27) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-codex-gateway` |
-| [OpenAI WIF run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-openai.feature#L26) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-codex-openai` |
+| [gateway run selects Claude Code and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/claude-gateway.feature#L24) | 🟡 | 🟡 | ❌ | `@requires:capability:runtime-claude-gateway` |
+| [gateway run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-gateway.feature#L27) | 🟡 | 🟡 | ❌ | `@requires:capability:runtime-codex-gateway` |
+| [OpenAI WIF run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-openai.feature#L26) | 🟡 | 🟡 | ❌ | `@requires:capability:runtime-codex-openai` |
 | [the proxy injects the gateway key and the gateway authorises only its model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway-api-key.feature#L28) | ✅ | 🟡 | ❌ | `@requires:capability:inference-gateway` `@requires:capability:inference-gateway-api-key` |
 | [the gateway route keeps the credential out of the sandbox and scoped to its model path](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway.feature#L62) | ✅ | 🟡 | ❌ | `@requires:capability:inference-gateway` |
-| [the credential still resolves after the token rotates](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway.feature#L100) | ✅ | 🟡 | ❌ | `@requires:capability:inference-gateway` `@requires:capability:inference-gateway-reseed` |
-| [opencode run selects the runtime, calls a pattern-allowed tool, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/opencode.feature#L19) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-opencode` |
-| [gateway run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-gateway.feature#L23) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-pi-gateway` |
-| [OpenAI WIF run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-openai.feature#L19) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-pi-openai` |
+| [the credential still resolves after the token rotates](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway.feature#L100) | 🟡 | 🟡 | ❌ | `@requires:capability:inference-gateway` `@requires:capability:inference-gateway-reseed` |
+| [opencode run selects the runtime, calls a pattern-allowed tool, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/opencode.feature#L19) | 🟡 | 🟡 | ❌ | `@requires:capability:runtime-opencode` |
+| [gateway run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-gateway.feature#L23) | 🟡 | 🟡 | ❌ | `@requires:capability:runtime-pi-gateway` |
+| [OpenAI WIF run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-openai.feature#L19) | 🟡 | 🟡 | ❌ | `@requires:capability:runtime-pi-openai` |
 | [pi run selects the runtime, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi.feature#L17) | ✅ | 🟡 | ❌ | `@requires:capability:runtime-pi` |
 | [Playback pipeline](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/playback.feature#L29) | ✅ | 🟡 | ❌ | `@playback` |
 | [a base-composed URL skill with removed, replaced and added sub-agents records all three in the persona manifest](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/skill-overrides.feature#L34) | ✅ | 🟡 | ❌ |  |
@@ -151,7 +151,7 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 
 | Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
 | --- | --- | --- | --- | --- |
-| [Write, triage, and outsider PAT identities are usable](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/actors/actor-identities.feature#L16) | ✅ | ❌ | ⏭ |  |
+| [Write, triage, and outsider PAT identities are usable](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/actors/actor-identities.feature#L15) | ✅ | 🟡 | ❌ |  |
 
 ### dispatch
 
@@ -164,33 +164,33 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [fullsend poll refuses a target repo whose path contains ..](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L52) | — | — | ✅ |  |
 | [A trigger keyed on a label past the transport bound does not fire](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L35) | — | — | ✅ |  |
 | [An oversized /fs-\* command produces no run](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L49) | — | — | ✅ |  |
-| [Triage dispatches via OWNERS approver path when enabled](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L19) | ✅ | ❌ | ⏭ |  |
-| [OWNERS alias resolves to grant access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L31) | ✅ | ❌ | ⏭ |  |
-| [OWNERS reviewer can triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L44) | ✅ | ❌ | ⏭ |  |
-| [OWNERS reviewer is denied write-level access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L56) | ✅ | ❌ | ⏭ |  |
-| [Unlisted collaborator falls through to API authorization](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L63) | ✅ | ❌ | ⏭ |  |
-| [OWNERS approver is not authorized when not opted in](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L74) | ✅ | ❌ | ⏭ |  |
-| [Triage with reactions enabled posts completion reaction](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/reaction-notifications.feature#L11) | ✅ | ❌ | ⏭ |  |
-| [an on-demand triage trigger skips the ready-for-triage label and keeps /fs-triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L14) | ✅ | ❌ | ⏭ |  |
-| [a prioritize trigger that never matches turns /fs-prioritize off](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L37) | ✅ | ❌ | ⏭ |  |
+| [Triage dispatches via OWNERS approver path when enabled](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L19) | ✅ | 🟡 | ❌ |  |
+| [OWNERS alias resolves to grant access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L31) | ✅ | 🟡 | ❌ |  |
+| [OWNERS reviewer can triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L44) | ✅ | 🟡 | ❌ |  |
+| [OWNERS reviewer is denied write-level access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L56) | ✅ | 🟡 | ❌ |  |
+| [Unlisted collaborator falls through to API authorization](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L63) | ✅ | 🟡 | ❌ |  |
+| [OWNERS approver is not authorized when not opted in](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L74) | ✅ | 🟡 | ❌ |  |
+| [Triage with reactions enabled posts completion reaction](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/reaction-notifications.feature#L11) | ✅ | 🟡 | ❌ |  |
+| [an on-demand triage trigger skips the ready-for-triage label and keeps /fs-triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L14) | ✅ | 🟡 | ❌ |  |
+| [a prioritize trigger that never matches turns /fs-prioritize off](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L37) | ✅ | 🟡 | ❌ |  |
 
 ### triage
 
 | Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
 | --- | --- | --- | --- | --- |
-| [A second triage run posts a new comment and leaves the first unchanged](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage-re-run-append.feature#L14) | ✅ | ⏭ | ⏭ |  |
-| [Triage applies ready-to-code and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage.feature#L7) | ✅ | ❌ | ⏭ |  |
+| [A second triage run posts a new comment and leaves the first unchanged](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage-re-run-append.feature#L14) | ✅ | ⏭ | ❌ |  |
+| [Triage applies ready-to-code and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage.feature#L6) | ✅ | 🟡 | ❌ |  |
 
 ## How this page is built
 
-`make generate-compat-matrix` reads every `.feature` file under [`e2e/behaviour/features`](https://github.com/fullsend-ai/fullsend/tree/main/e2e/behaviour/features) and the driver table in [`pkg/behaviourtest/platforms.go`](https://github.com/fullsend-ai/fullsend/blob/main/pkg/behaviourtest/platforms.go). "Tested in CI" is static analysis of tags and drivers: it means a CI job runs the platform and no tag skips the scenario. It does not report live pass or fail results.
+`make generate-compat-matrix` reads every `.feature` file under [`e2e/behaviour/features`](https://github.com/fullsend-ai/fullsend/tree/main/e2e/behaviour/features) and the driver table in [`pkg/behaviourtest/platforms.go`](https://github.com/fullsend-ai/fullsend/blob/main/pkg/behaviourtest/platforms.go). "Tested in CI" is static analysis of tags, drivers and CI settings, not live pass or fail results. It means a CI job runs the platform, no tag skips the scenario, and CI declares every capability the scenario needs. CI declares these capabilities, read from the `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in `.github/workflows`: `applier-branch-namespace`, `fetch-allowlist-gate`, `inference-gateway`, `inference-gateway-api-key`, `runner-secret-overlay-guard`, `runtime-pi`.
 
-A unit test fails when this page is out of date, so a change to a feature file or the driver table also needs a regenerated page.
+A unit test fails when this page is out of date, so a change to a feature file, the driver table or a CI capability list also needs a regenerated page.
 
 To change a status:
 
 - Add an `@skip:<platform>` tag to record a known gap, and remove it once the platform passes the scenario.
 - Implement and register a driver, and update its entry in `pkg/behaviourtest/platforms.go`, to move a platform from "No driver".
-- Add a CI job for a platform, and set its `CIJob` entry, to move it from "Not run in CI".
+- Add a CI job for a platform, and set its `CIJob` entry, to move it from "Not run in CI". To test a gated scenario in CI, add its capability to a CI capability list.
 
 The feature directory sets each scenario's layer, and an `@layer:forge` or `@layer:tracker` tag overrides it. See [Behaviour Testing](../guides/dev/behaviour-testing.md#tags-that-the-compatibility-matrix-reads) for the tags this page reads and [Behaviour Drivers](../guides/dev/behaviour-drivers.md) for the drivers.

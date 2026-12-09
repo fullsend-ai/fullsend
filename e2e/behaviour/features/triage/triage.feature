@@ -1,7 +1,6 @@
 # Behaviour tests request triage via the ready-for-triage label (issues event).
 # The per-repo shim ignores /fs-triage issue_comment events from bot users; CI
 # uses minted e2e installation tokens, so label dispatch is the supported path.
-@skip:jira
 Feature: Manual triage via ready-for-triage label
 
   Scenario: Triage applies ready-to-code and sandbox blocks disallowed URL

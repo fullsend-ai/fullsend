@@ -32,7 +32,7 @@ func fixturePlatforms() []behaviourtest.Platform {
 func TestBuild_FixtureDirectory(t *testing.T) {
 	t.Parallel()
 
-	m, err := Build(os.DirFS("testdata"), "features", fixturePlatforms())
+	m, err := Build(os.DirFS("testdata"), "features", fixturePlatforms(), []string{"x"})
 	require.NoError(t, err)
 
 	type row struct {
@@ -69,7 +69,7 @@ func TestBuild_FixtureDirectory(t *testing.T) {
 		{
 			Name: "outline for <actor>", Path: "features/triage/b.feature", Line: 6, Area: "triage", Layer: behaviourtest.LayerTracker,
 			Gates:    []string{"@playback"},
-			Statuses: []Status{StatusTested, StatusNoDriver, StatusTested},
+			Statuses: []Status{StatusTested, StatusNoDriver, StatusNoDriver},
 		},
 	}
 	assert.Equal(t, want, got)
@@ -92,12 +92,12 @@ func TestRender_FixtureDirectory(t *testing.T) {
 	t.Parallel()
 
 	fsys := os.DirFS("testdata")
-	m, err := Build(fsys, "features", fixturePlatforms())
+	m, err := Build(fsys, "features", fixturePlatforms(), []string{"x"})
 	require.NoError(t, err)
 	page := string(Render(m))
 
 	// Output is stable across runs.
-	again, err := Build(fsys, "features", fixturePlatforms())
+	again, err := Build(fsys, "features", fixturePlatforms(), []string{"x"})
 	require.NoError(t, err)
 	assert.Equal(t, page, string(Render(again)))
 
@@ -108,13 +108,13 @@ func TestRender_FixtureDirectory(t *testing.T) {
 		"| GitHub | Forge layer | real | SCM: [`pkg/drivers/github`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/drivers/github) (real) | ci \\| job |",
 		"| GitLab Issues | Work-item tracker layer | none | None | None |",
 		"| Capability area | GitHub | GitLab | Forgejo |\n| --- | --- | --- | --- |\n| code | 3 ✅ | 2 🟡 · 1 ⏭ | 3 ❌ |\n",
-		"| dispatch | 1 — | 1 — | 1 ✅ |\n| triage | 1 ✅ | 1 ❌ | 1 ✅ |\n",
+		"| dispatch | 1 — | 1 — | 1 ✅ |\n| triage | 1 ✅ | 1 ❌ | 1 ❌ |\n",
 		"## Forge layer scenarios\n\n### code\n\n| Scenario | GitHub | GitLab | Forgejo | Gate |\n",
 		"| [untagged scenario](https://github.com/fullsend-ai/fullsend/blob/main/features/code/a.feature#L3) | ✅ | 🟡 | ❌ |  |\n",
 		"| [scenario skipped on GitLab](https://github.com/fullsend-ai/fullsend/blob/main/features/code/a.feature#L7) | ✅ | ⏭ | ❌ |  |\n",
 		"| [scenario gated on capability x](https://github.com/fullsend-ai/fullsend/blob/main/features/code/a.feature#L11) | ✅ | 🟡 | ❌ | `@requires:capability:x` |\n",
 		"| [Jira-only scenario](https://github.com/fullsend-ai/fullsend/blob/main/features/dispatch/jira.feature#L5) | — | — | ✅ |  |\n",
-		"| [outline for &lt;actor&gt;](https://github.com/fullsend-ai/fullsend/blob/main/features/triage/b.feature#L6) | ✅ | ❌ | ✅ | `@playback` |\n",
+		"| [outline for &lt;actor&gt;](https://github.com/fullsend-ai/fullsend/blob/main/features/triage/b.feature#L6) | ✅ | ❌ | ❌ | `@playback` |\n",
 		"## How this page is built\n",
 	} {
 		assert.Contains(t, page, want)
@@ -131,7 +131,7 @@ func TestRender_EmptyLayer(t *testing.T) {
 	t.Parallel()
 
 	fsys := fstest.MapFS{"f/code/a.feature": {Data: []byte("Feature: a\n  Scenario: s\n    Given x\n")}}
-	m, err := Build(fsys, "f", fixturePlatforms())
+	m, err := Build(fsys, "f", fixturePlatforms(), nil)
 	require.NoError(t, err)
 	page := string(Render(m))
 	assert.Contains(t, page, "## Work-item tracker layer scenarios\n\nNo scenarios.\n")
@@ -154,7 +154,7 @@ func TestBuild_LayerOverrideAndSkipValues(t *testing.T) {
 		// value that names no platform is ignored.
 		"f/code/a.feature": {Data: []byte("@layer:tracker @layer:tracker\nFeature: a\n  @skip:per-repo @skip:jira\n  Scenario: s\n    Given x\n")},
 	}
-	m, err := Build(fsys, "f", fixturePlatforms())
+	m, err := Build(fsys, "f", fixturePlatforms(), nil)
 	require.NoError(t, err)
 	require.Len(t, m.Scenarios, 1)
 	assert.Equal(t, behaviourtest.LayerTracker, m.Scenarios[0].Layer)
@@ -238,7 +238,7 @@ func TestBuild_FailsClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := Build(tc.files, "f", fixturePlatforms())
+			_, err := Build(tc.files, "f", fixturePlatforms(), nil)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
@@ -249,7 +249,10 @@ func TestBuild_RepositoryFeaturesHaveLayers(t *testing.T) {
 	t.Parallel()
 
 	// Every real feature resolves to a layer and every directory is known.
-	m, err := Build(os.DirFS(filepath.Join("..", "..", "..")), FeaturesDir, behaviourtest.Platforms())
+	repo := os.DirFS(filepath.Join("..", "..", ".."))
+	caps, err := CICapabilities(repo)
+	require.NoError(t, err)
+	m, err := Build(repo, FeaturesDir, behaviourtest.Platforms(), caps)
 	require.NoError(t, err)
 	require.NotEmpty(t, m.ScenariosFor(behaviourtest.LayerForge))
 	require.NotEmpty(t, m.ScenariosFor(behaviourtest.LayerTracker))

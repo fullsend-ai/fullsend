@@ -11,18 +11,21 @@
 //
 //   - not applicable: an @only:<other platform> tag
 //   - known gap: an @skip:<platform> tag
-//   - no driver: the platform's driver is a stub or absent
-//   - not run in CI: no CI job runs the platform
+//   - no driver: the platform's driver is a stub or absent, or a mock
+//     and the scenario has no @only:<platform> tag
+//   - not run in CI: no CI job runs the platform, or the scenario needs
+//     a capability no CI job declares
 //   - tested in CI: otherwise
 //
-// @requires:capability:<name> and @playback tags are gates, reported
-// separately from the status.
+// @requires:capability:<name> and @playback tags are also listed as
+// gates next to the status.
 package compatmatrix
 
 import (
 	"bytes"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -106,6 +109,9 @@ type Matrix struct {
 	Platforms []behaviourtest.Platform
 	// Scenarios is sorted by layer, area, feature path and line.
 	Scenarios []Scenario
+	// CICapabilities lists, sorted, the capabilities some CI job declares
+	// in BEHAVIOUR_CAPABILITIES.
+	CICapabilities []string
 }
 
 // PlatformsFor returns the platforms of one layer, in metadata order.
@@ -134,7 +140,7 @@ func (m *Matrix) ScenariosFor(layer behaviourtest.Layer) []Scenario {
 // matrix for platforms. It fails on a feature outside a known area
 // directory, a feature without a layer, and a malformed layer, only or
 // gate tag.
-func Build(fsys fs.FS, dir string, platforms []behaviourtest.Platform) (*Matrix, error) {
+func Build(fsys fs.FS, dir string, platforms []behaviourtest.Platform, ciCapabilities []string) (*Matrix, error) {
 	var files []string
 	err := fs.WalkDir(fsys, dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -152,9 +158,13 @@ func Build(fsys fs.FS, dir string, platforms []behaviourtest.Platform) (*Matrix,
 		return nil, fmt.Errorf("no feature files under %s", dir)
 	}
 
-	m := &Matrix{Platforms: platforms}
+	caps := map[string]bool{}
+	for _, c := range ciCapabilities {
+		caps[c] = true
+	}
+	m := &Matrix{Platforms: platforms, CICapabilities: slices.Sorted(maps.Keys(caps))}
 	for _, file := range files {
-		scenarios, err := parseFeature(fsys, dir, file, platforms)
+		scenarios, err := parseFeature(fsys, dir, file, platforms, caps)
 		if err != nil {
 			return nil, err
 		}
@@ -181,7 +191,7 @@ func Build(fsys fs.FS, dir string, platforms []behaviourtest.Platform) (*Matrix,
 	return m, nil
 }
 
-func parseFeature(fsys fs.FS, dir, file string, platforms []behaviourtest.Platform) ([]Scenario, error) {
+func parseFeature(fsys fs.FS, dir, file string, platforms []behaviourtest.Platform, ciCapabilities map[string]bool) ([]Scenario, error) {
 	rel := strings.TrimPrefix(file, strings.TrimSuffix(dir, "/")+"/")
 	area, _, nested := strings.Cut(rel, "/")
 	if !nested {
@@ -220,7 +230,7 @@ func parseFeature(fsys fs.FS, dir, file string, platforms []behaviourtest.Platfo
 			}
 		}
 		tags := append(append([]string{}, inherited...), own...)
-		row, err := scenarioRow(file, sc, tags, layerPlatforms)
+		row, err := scenarioRow(file, sc, tags, layerPlatforms, ciCapabilities)
 		if err != nil {
 			return err
 		}
@@ -278,10 +288,11 @@ func featureLayer(file string, tags []string, defaultLayer behaviourtest.Layer) 
 	return defaultLayer, nil
 }
 
-func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []behaviourtest.Platform) (Scenario, error) {
+func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []behaviourtest.Platform, ciCapabilities map[string]bool) (Scenario, error) {
 	row := Scenario{Name: sc.Name, Line: sc.Location.Line}
 	only := map[string]bool{}
 	skip := map[string]bool{}
+	gatedOutOfCI := false
 	for _, tag := range tags {
 		switch {
 		case strings.HasPrefix(tag, onlyTagPrefix):
@@ -295,8 +306,12 @@ func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []
 			// install mode) do not affect the matrix.
 			skip[strings.TrimPrefix(tag, skipTagPrefix)] = true
 		case strings.HasPrefix(tag, capabilityTagPrefix):
-			if strings.TrimPrefix(tag, capabilityTagPrefix) == "" {
+			capability := strings.TrimPrefix(tag, capabilityTagPrefix)
+			if capability == "" {
 				return Scenario{}, fmt.Errorf("%s:%d: malformed tag @%s: requires:capability: needs a name", file, sc.Location.Line, tag)
+			}
+			if !ciCapabilities[capability] {
+				gatedOutOfCI = true
 			}
 			row.Gates = appendUnique(row.Gates, "@"+tag)
 		case tag == playbackTag:
@@ -304,20 +319,22 @@ func scenarioRow(file string, sc *messages.Scenario, tags []string, platforms []
 		}
 	}
 	for _, p := range platforms {
-		row.Statuses = append(row.Statuses, status(p, only, skip))
+		row.Statuses = append(row.Statuses, status(p, only, skip, gatedOutOfCI))
 	}
 	return row, nil
 }
 
-func status(p behaviourtest.Platform, only, skip map[string]bool) Status {
+func status(p behaviourtest.Platform, only, skip map[string]bool, gatedOutOfCI bool) Status {
 	switch {
 	case len(only) > 0 && !only[p.ID]:
 		return StatusNotApplicable
 	case skip[p.ID]:
 		return StatusKnownGap
+	case p.State == behaviourtest.DriverMock && !only[p.ID]:
+		return StatusNoDriver
 	case p.State != behaviourtest.DriverReal && p.State != behaviourtest.DriverMock:
 		return StatusNoDriver
-	case p.CIJob == "":
+	case p.CIJob == "" || gatedOutOfCI:
 		return StatusNotRunInCI
 	default:
 		return StatusTested

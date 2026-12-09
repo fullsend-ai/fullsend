@@ -32,13 +32,14 @@ func TestRun_WritesPage(t *testing.T) {
 func TestRun_DefaultOutputUnderRoot(t *testing.T) {
 	t.Parallel()
 
-	// A root with one feature file and the docs directory: the page goes
+	// A root with one feature file, a Makefile and the docs directory: the page goes
 	// to <root>/docs/reference/platform-compatibility.md.
 	root := t.TempDir()
 	features := filepath.Join(root, filepath.FromSlash(compatmatrix.FeaturesDir), "code")
 	require.NoError(t, os.MkdirAll(features, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(features, "a.feature"), []byte("Feature: a\n  Scenario: s\n    Given x\n"), 0o644))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "docs", "reference"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "Makefile"), []byte("BEHAVIOUR_CAPABILITIES ?=\n"), 0o644))
 
 	require.NoError(t, run([]string{"-root", root}, &bytes.Buffer{}))
 	page, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(compatmatrix.DocPath)))
@@ -52,7 +53,7 @@ func TestRun_Errors(t *testing.T) {
 	var stdout bytes.Buffer
 	require.Error(t, run([]string{"-bogus"}, &stdout))
 	require.ErrorContains(t, run([]string{"extra"}, &stdout), "unexpected arguments")
-	require.ErrorContains(t, run([]string{"-root", t.TempDir()}, &stdout), "listing feature files")
+	require.ErrorContains(t, run([]string{"-root", t.TempDir()}, &stdout), "reading Makefile")
 
 	missingDir := filepath.Join(t.TempDir(), "missing", "page.md")
 	require.ErrorContains(t, run([]string{"-root", repoRoot, "-out", missingDir}, &stdout), "writing "+missingDir)

@@ -25,7 +25,8 @@ const (
 	// DriverStub is a driver whose operations return
 	// drivers.ErrNotImplemented.
 	DriverStub DriverState = "stub"
-	// DriverMock is a driver backed by a local mock of the platform.
+	// DriverMock is a driver backed by a local mock of the platform. It
+	// serves only the scenarios written for it (tagged @only:<id>).
 	DriverMock DriverState = "mock"
 	// DriverAbsent means no driver exists for the platform.
 	DriverAbsent DriverState = "none"
@@ -135,7 +136,10 @@ func Platforms() []Platform {
 			ID:    "gitlab",
 			Name:  "GitLab Issues",
 			Layer: LayerTracker,
-			State: DriverAbsent,
+			State: DriverReal,
+			Drivers: []PlatformDriver{
+				{Kind: DriverKindSCM, Name: "gitlab", Package: "pkg/behaviourtest/drivers/scm/gitlab", State: DriverReal},
+			},
 		},
 		{
 			ID:    "jira",
