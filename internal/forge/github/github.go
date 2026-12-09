@@ -539,6 +539,16 @@ func replaySafeMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead
 }
 
+// stopRetries reports whether an ambiguous failure of this request must
+// not be retried: the caller disabled ambiguous retries for the
+// operation and the method is not safe to replay, so a resend could
+// land on a name-based target that was replaced in the meantime. Both
+// ambiguous-failure branches (transport timeout and 5xx) consult it,
+// keeping the two in lockstep.
+func stopRetries(ctx context.Context, method string) bool {
+	return ambiguousRetryDisabled(ctx) && !replaySafeMethod(method)
+}
+
 // checkRetryGuard runs the forge.WithRetryGuard guard on ctx, if any.
 func checkRetryGuard(ctx context.Context, method, path string) error {
 	guard := forge.RetryGuard(ctx)
@@ -657,7 +667,7 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 			// HTTP client timeout (Client.Timeout exceeded): retry
 			// with exponential backoff, same as transient server errors.
 			if isTimeoutError(ctx, err) {
-				if ambiguousRetryDisabled(ctx) && !replaySafeMethod(method) {
+				if stopRetries(ctx, method) {
 					return nil, &NotRetriedError{Err: fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)}
 				}
 				if attempt == maxRetries-1 {
@@ -690,7 +700,7 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		// Body already read or drained by isRetryable.
 		resp.Body.Close()
 
-		if resp.StatusCode >= 500 && ambiguousRetryDisabled(ctx) && !replaySafeMethod(method) {
+		if resp.StatusCode >= 500 && stopRetries(ctx, method) {
 			return nil, &APIError{
 				StatusCode: resp.StatusCode,
 				Message:    fmt.Sprintf(ServerErrorNotRetriedPrefix+"%s %s (not retried: the request may have been applied)", method, path),
