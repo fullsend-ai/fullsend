@@ -38,9 +38,14 @@ else
 fi
 
 # Always tear the per-job gateway down (killing any sandboxes it still holds),
-# even when the job id is missing. A leftover is also reaped by the next
-# job's prepare.sh.
-teardown_openshell_gateway || true
+# even when the job id is missing. Only a complete teardown writes the clean
+# marker; without it the next job's prepare.sh reaps leftovers itself.
+clear_openshell_clean_marker 2>/dev/null || true
+if teardown_openshell_gateway; then
+  mark_openshell_gateway_clean 2>/dev/null || true
+else
+  echo "WARN: OpenShell gateway teardown was incomplete — the next job's prepare.sh will reap leftovers"
+fi
 
 # Reclaim unused images now that this job's container is gone. Bounded and
 # best-effort so cleanup still succeeds if prune is slow (#7663).
