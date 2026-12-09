@@ -194,3 +194,90 @@ func TestPrepareArtifactsStepCLICompatibility(t *testing.T) {
 		})
 	}
 }
+
+// runGitLabPrepareArtifactsBlock runs the job script's prepare-artifacts block
+// against a fake fullsend CLI. It returns the block's stdout, stderr, the
+// prepare-artifacts invocations the fake saw, and whether the artifact
+// directory still exists afterwards.
+func runGitLabPrepareArtifactsBlock(t *testing.T, help, policy string, prepareFails bool) (stdout, stderr, calls string, dirKept bool) {
+	t.Helper()
+	script := gitlabPerRepoText(t, gitlabRunAgentJobScriptPath)
+	start := strings.Index(script, "_FS_PREPARE_POLICY_ARGS=()")
+	end := strings.Index(script, "# The EXIT trap removes the event files")
+	require.Greater(t, start, 0)
+	require.Greater(t, end, start)
+	block := script[start:end]
+
+	dir := t.TempDir()
+	callLog := filepath.Join(dir, "calls")
+	fake := `#!/bin/sh
+if [ "$1" = prepare-artifacts ] && [ "$2" = --help ]; then
+  case "$HELP" in
+    new) echo "      --output-dir string"; echo "      --run-policy-file string"; exit 0 ;;
+    old) echo "      --output-dir string"; exit 0 ;;
+    *) exit 1 ;;
+  esac
+fi
+if [ "$1" = prepare-artifacts ]; then
+  echo "$*" >> "$CALL_LOG"
+  [ "$PREPARE_FAILS" = 1 ] && exit 1
+  mkdir -p "$CI_PROJECT_DIR/fullsend-artifact"
+  echo all
+  exit 0
+fi
+exit 1
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(fake), 0o700))
+	policyFile := filepath.Join(dir, "policy")
+	require.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
+	failFlag := "0"
+	if prepareFails {
+		failFlag = "1"
+	}
+	// The job script runs under set -euo pipefail with these variables set.
+	prelude := "set -euo pipefail\n_FS_RUN_EVENT_ARGS=()\n_FS_ARTIFACT_DIR=\"${CI_PROJECT_DIR}/fullsend-artifact\"\n"
+	cmd := exec.Command("bash", "-c", prelude+block)
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"CI_PROJECT_DIR="+dir, "_FS_ARTIFACT_POLICY_FILE="+policyFile,
+		"HELP="+help, "CALL_LOG="+callLog, "PREPARE_FAILS="+failFlag)
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	require.NoError(t, cmd.Run(), errOut.String())
+	called, _ := os.ReadFile(callLog)
+	_, statErr := os.Stat(filepath.Join(dir, "fullsend-artifact"))
+	return out.String(), errOut.String(), string(called), statErr == nil
+}
+
+func TestGitLabPrepareArtifactsCLICompatibility(t *testing.T) {
+	const policy = `{"version":1,"content":"metadata","jira_access":true}`
+	for _, tc := range []struct {
+		name, help, policy string
+		prepareFails       bool
+		wantFlag           bool
+		wantCalled         bool
+		wantArtifact       bool
+		warning            string
+	}{
+		{"current CLI with recorded policy", "new", policy, false, true, true, true, ""},
+		{"older CLI records no policy", "old", "", false, false, true, true, ""},
+		{"policy recorded but CLI cannot read it", "old", policy, false, false, false, false, "fullsend version mismatch"},
+		{"current CLI, startup failed before policy", "new", "", true, true, true, false, "stopped before it recorded its artifact policy"},
+		{"current CLI, invalid policy", "new", policy, true, true, true, false, "could not be resolved"},
+		{"CLI predates prepare-artifacts", "", "", true, false, true, false, "predates prepare-artifacts"},
+		{"CLI predates prepare-artifacts with a recorded policy", "", policy, false, false, false, false, "fullsend version mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, calls, kept := runGitLabPrepareArtifactsBlock(t, tc.help, tc.policy, tc.prepareFails)
+			assert.Equal(t, tc.wantFlag, strings.Contains(calls, "--run-policy-file"), calls)
+			assert.Equal(t, tc.wantCalled, calls != "", "prepare-artifacts invocation: %q", calls)
+			assert.Equal(t, tc.wantArtifact, kept, "artifact directory presence")
+			if tc.warning == "" {
+				assert.NotContains(t, stderr, "WARNING")
+				assert.Contains(t, stdout, "Run artifact content level: all")
+			} else {
+				assert.Contains(t, stderr, "WARNING")
+				assert.Contains(t, stderr, tc.warning)
+			}
+		})
+	}
+}

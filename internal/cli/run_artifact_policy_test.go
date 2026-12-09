@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 func TestJiraFixPrivacyPolicy(t *testing.T) {
@@ -30,7 +32,7 @@ func TestJiraFixPrivacyPolicy(t *testing.T) {
 				level, _ = resolveRunProgressVerbosity(rc, dir, event, false)
 				assert.Equal(t, "tools", level, "ordinary fixes use only their forge policy")
 				policyFile := filepath.Join(t.TempDir(), "policy.json")
-				require.NoError(t, writeRunArtifactPolicy(policyFile, dir, event, true))
+				require.NoError(t, writeRunArtifactPolicy(policyFile, dir, event, true, nil))
 				info, err := os.Stat(policyFile)
 				require.NoError(t, err)
 				assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
@@ -67,15 +69,45 @@ func TestRunArtifactPolicyFailsClosed(t *testing.T) {
 	_, err := runPrepareArtifacts(output, artifact, dir, "", &bytes.Buffer{}, path)
 	require.Error(t, err)
 	assert.Empty(t, preparedFiles(t, artifact))
-	require.Error(t, writeRunArtifactPolicy(filepath.Join(t.TempDir(), "missing", "policy"), dir, "", true))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("artifacts:\n  content: unsafe\n"), 0o600))
-	require.Error(t, writeRunArtifactPolicy(path, dir, "", true))
+	require.Error(t, writeRunArtifactPolicy(filepath.Join(t.TempDir(), "missing", "policy"), dir, "", true, nil))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("artifacts:\n  content: all\n  by_source:\n    github: all\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "event.json"), []byte("{"), 0o600))
+	require.Error(t, writeRunArtifactPolicy(path, dir, filepath.Join(dir, "event.json"), true, nil), "an unreadable event is not an artifact setting")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("artifacts: ["), 0o600))
+	require.Error(t, writeRunArtifactPolicy(path, dir, "", true, nil), "an unparsable config is not an artifact setting")
+}
+
+func TestWriteRunArtifactPolicyInvalidSettings(t *testing.T) {
+	for _, cfg := range []string{
+		"artifacts:\n  content: unsafe\n",
+		"artifacts:\n  by_source:\n    jira: unsafe\n",
+		"artifacts:\n  by_source:\n    Jira: all\n",
+	} {
+		for _, jira := range []bool{false, true} {
+			dir, output, artifact := prepareFixture(t, cfg)
+			path := filepath.Join(t.TempDir(), "policy.json")
+			var out bytes.Buffer
+			require.NoError(t, writeRunArtifactPolicy(path, dir, "", jira, ui.New(&out)))
+			assert.Contains(t, out.String(), "recording artifact content")
+			policy, err := readRunArtifactPolicy(path)
+			require.NoError(t, err)
+			assert.Equal(t, "none", policy.Content)
+			assert.Equal(t, jira, policy.JiraAccess, "the Jira-access decision is preserved")
+			// The config is still invalid, so preparation also fails closed.
+			_, err = runPrepareArtifacts(output, artifact, dir, "", &bytes.Buffer{}, path)
+			require.Error(t, err)
+			assert.Empty(t, preparedFiles(t, artifact))
+		}
+	}
+	// A policy-file write failure stays fatal even for invalid settings.
+	dir, _, _ := prepareFixture(t, "artifacts:\n  content: unsafe\n")
+	require.Error(t, writeRunArtifactPolicy(filepath.Join(t.TempDir(), "missing", "policy"), dir, "", false, nil))
 }
 
 func TestPrepareArtifactsRunnerPolicyFlag(t *testing.T) {
 	dir, output, artifact := prepareFixture(t, "artifacts:\n  by_source:\n    jira: metadata\n")
 	path := filepath.Join(t.TempDir(), "policy.json")
-	require.NoError(t, writeRunArtifactPolicy(path, dir, "", true))
+	require.NoError(t, writeRunArtifactPolicy(path, dir, "", true, nil))
 	level, err := runPrepareCmd(t, "--output-dir", output, "--artifact-dir", artifact, "--fullsend-dir", dir, "--run-policy-file", path)
 	require.NoError(t, err)
 	assert.Equal(t, "metadata", level)

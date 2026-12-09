@@ -3,10 +3,13 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 // This file is a host-to-host handoff, outside output/, the target repository,
@@ -18,12 +21,27 @@ type runArtifactPolicy struct {
 	JiraAccess bool   `json:"jira_access"`
 }
 
-func writeRunArtifactPolicy(path, directory, eventFile string, jiraAccess bool) error {
+// An invalid artifacts.content or artifacts.by_source setting does not stop
+// the run: it warns and records content "none", so artifacts stay withheld and
+// the real Jira-access decision is kept. Any other resolution failure, and a
+// failed write, still returns an error.
+func writeRunArtifactPolicy(path, directory, eventFile string, jiraAccess bool, printer *ui.Printer) error {
+	level := ""
 	res, err := resolveArtifactLevel(directory, eventFile, jiraAccess)
-	if err != nil {
+	var settingErr *artifactSettingError
+	switch {
+	case err == nil:
+		level = res.level
+	case errors.As(err, &settingErr):
+		if printer != nil {
+			printer.StepWarn("Artifact settings are invalid; recording artifact content \"none\" so run artifacts are withheld: " +
+				agentruntime.SanitizeOutput(err.Error()))
+		}
+		level = config.ArtifactContentNone
+	default:
 		return fmt.Errorf("resolving run artifact policy: %w", err)
 	}
-	data, _ := json.Marshal(runArtifactPolicy{Version: 1, Content: res.level, JiraAccess: jiraAccess})
+	data, _ := json.Marshal(runArtifactPolicy{Version: 1, Content: level, JiraAccess: jiraAccess})
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return fmt.Errorf("writing run artifact policy: %w", err)
 	}

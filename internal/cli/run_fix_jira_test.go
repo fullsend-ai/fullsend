@@ -61,6 +61,31 @@ func TestReadFixJiraOrigin(t *testing.T) {
 		{"quoted footer", "> ### Post-script verification\n\n" + fixOriginMarker, "invalid_origin"},
 		{"hidden footer", "<!--\n### Post-script verification\n-->\n" + fixOriginMarker, "invalid_origin"},
 		{"unclosed HTML", fixOriginBody + "\n\n<pre>\n", "invalid_origin"},
+		{"single-line pre after marker", fixOriginBody + "\n\n<pre>x</pre>\n", "available"},
+		{"single-line pre before footer", "<pre>x</pre>\n\n" + fixOriginBody, "available"},
+		{"single-line script after marker", fixOriginBody + "\n\n<script>x</script>\n", "available"},
+		{"single-line script before footer", "<script>x</script>\n\n" + fixOriginBody, "available"},
+		{"single-line XML after marker", fixOriginBody + "\n\n<?xml version=\"1.0\"?>\n", "available"},
+		{"single-line XML before footer", "<?xml version=\"1.0\"?>\n\n" + fixOriginBody, "available"},
+		{"single-line declaration after marker", fixOriginBody + "\n\n<!DOCTYPE html>\n", "available"},
+		{"single-line declaration before footer", "<!DOCTYPE html>\n\n" + fixOriginBody, "available"},
+		{"single-line CDATA after marker", fixOriginBody + "\n\n<![CDATA[x]]>\n", "available"},
+		{"single-line CDATA before footer", "<![CDATA[x]]>\n\n" + fixOriginBody, "available"},
+		{"single-line comment after marker", fixOriginBody + "\n\n<!-- note -->\n", "available"},
+		{"single-line comment before footer", "<!-- note -->\n\n" + fixOriginBody, "available"},
+		{"unclosed single-line pre", fixOriginBody + "\n\n<pre>x\n", "invalid_origin"},
+		{"unclosed single-line XML", fixOriginBody + "\n\n<?xml version=\"1.0\"\n", "invalid_origin"},
+		{"unclosed single-line declaration", fixOriginBody + "\n\n<!DOCTYPE html\n", "invalid_origin"},
+		{"unclosed single-line CDATA", fixOriginBody + "\n\n<![CDATA[x\n", "invalid_origin"},
+		{"unclosed single-line script", fixOriginBody + "\n\n<script>x\n", "invalid_origin"},
+		{"multi-line pre", fixOriginBody + "\n\n<pre>\nx\n</pre>\n", "available"},
+		{"multi-line comment", fixOriginBody + "\n\n<!--\nnote\n-->\n", "available"},
+		{"multi-line XML", fixOriginBody + "\n\n<?xml\nversion=\"1.0\"?>\n", "available"},
+		{"multi-line declaration", fixOriginBody + "\n\n<!DOCTYPE\nhtml>\n", "available"},
+		{"multi-line CDATA", fixOriginBody + "\n\n<![CDATA[\nx\n]]>\n", "available"},
+		{"unclosed multi-line pre", fixOriginBody + "\n\n<pre>\nx\ny\n", "invalid_origin"},
+		{"unclosed multi-line CDATA", fixOriginBody + "\n\n<![CDATA[\nx\ny\n", "invalid_origin"},
+		{"unclosed HTML before footer", "<pre>\n\n" + fixOriginBody, "invalid_origin"},
 		{"invalid fence closer", "```\nexample\n``` trailing\n" + fixOriginBody, "no_origin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -448,5 +473,57 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 				assert.NotContains(t, output.String(), body)
 			})
 		}
+	}
+}
+
+// Invalid artifact settings must not stop startup: the runner records content
+// "none" and the real Jira-access decision, and the agent still starts.
+func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		jira       bool
+	}{{"ordinary", "No Jira origin", false}, {"jira-enabled", fixOriginBody, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			unsetJiraToken(t)
+			t.Setenv("GITHUB_ACTIONS", "false")
+			t.Setenv("GITHUB_EVENT_PATH", "")
+			t.Setenv("REPO_FULL_NAME", "org/repo")
+			t.Setenv("PR_NUMBER", "42")
+			t.Setenv("FULLSEND_JIRA_CLIENT_ID", testJiraClientID)
+			t.Setenv("FULLSEND_JIRA_CLIENT_SECRET", testJiraClientSecret)
+			t.Setenv("GH_TOKEN", "fixture-forge-token")
+			stubJiraProvider(t, time.Hour, func(int32) error { return nil })
+			dir := writeJiraFullsendDir(t, "jira", nil)
+			harnessPath := filepath.Join(dir, "harness", "code.yaml")
+			harnessData, err := os.ReadFile(harnessPath)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(harnessPath, bytes.ReplaceAll(harnessData, []byte("role: test"), []byte("role: coder")), 0o600))
+			require.NoError(t, os.Rename(harnessPath, filepath.Join(dir, "harness", "fix.yaml")))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"),
+				[]byte("agents:\n  - harness/fix.yaml\n"+testJiraTrackerConfig+"artifacts:\n  content: unsafe\n"), 0o600))
+			log := recordingProvidersStub(t)
+			policyFile := filepath.Join(t.TempDir(), "policy.json")
+			var output bytes.Buffer
+			err = runAgent(context.Background(), "fix", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "github", "",
+				resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&output), false, runOverrideFlags{artifactPolicyFile: policyFile}, fixJiraDependencies{
+					newClient: func() (forge.Client, error) { return fixOriginClient(tc.body), nil },
+					discover: func(context.Context, jira.ScopedConfig) (string, error) {
+						return "https://api.atlassian.com/ex/jira/" + testJiraCloudID, nil
+					},
+				})
+			require.Error(t, err, "the fake sandbox stops execution after creation")
+			assert.NotContains(t, err.Error(), "artifacts.content", "invalid artifact settings must not stop startup")
+			_, statErr := os.Stat(log)
+			require.NoError(t, statErr, "startup must reach sandbox creation: "+output.String()+err.Error())
+			assert.Contains(t, output.String(), "recording artifact content")
+			policy, policyErr := readRunArtifactPolicy(policyFile)
+			require.NoError(t, policyErr)
+			assert.Equal(t, "none", policy.Content)
+			assert.Equal(t, tc.jira, policy.JiraAccess)
+			_, outDir, artifact := prepareFixture(t, "artifacts:\n  content: unsafe\n")
+			_, err = runPrepareArtifacts(outDir, artifact, dir, "", &bytes.Buffer{}, policyFile)
+			require.Error(t, err)
+			assert.Empty(t, preparedFiles(t, artifact), "artifacts stay withheld")
+		})
 	}
 }

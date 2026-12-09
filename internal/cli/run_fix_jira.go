@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -45,6 +46,35 @@ type fixJiraDependencies struct {
 var workItemMarkerStart = regexp.MustCompile(`(?i)<!--\s*fullsend:work-item\b`)
 var workItemMarker = regexp.MustCompile(`^<!-- fullsend:work-item (\{[^\r\n]*\}) -->$`)
 
+var htmlBlockType1Close = regexp.MustCompile(`(?i)</(?:script|pre|style|textarea)>`)
+
+// htmlBlockClosed reports whether a CommonMark type 1-5 HTML block reached its
+// terminator. Goldmark records ClosureLine only when a later line closes the
+// block; a block closed by its own first line has no ClosureLine, so test that
+// line's text against the same terminator Goldmark uses for the block type.
+func htmlBlockClosed(node *ast.HTMLBlock, source []byte) bool {
+	if node.HasClosure() {
+		return true
+	}
+	if node.Lines().Len() != 1 {
+		return false
+	}
+	seg := node.Lines().At(0)
+	first := seg.Value(source)
+	switch node.HTMLBlockType {
+	case ast.HTMLBlockType1:
+		return htmlBlockType1Close.Match(first)
+	case ast.HTMLBlockType2:
+		return bytes.Contains(first, []byte("-->"))
+	case ast.HTMLBlockType3:
+		return bytes.Contains(first, []byte("?>"))
+	case ast.HTMLBlockType4:
+		return bytes.Contains(first, []byte(">"))
+	default: // type 5, the only other block type with a terminator
+		return bytes.Contains(first, []byte("]]>"))
+	}
+}
+
 // readFixJiraOrigin consumes the record written by agents' post-code script.
 // Parse Markdown so fenced/indented code and code spans remain examples.
 // The marker must be the only live record and follow the last exposed
@@ -76,7 +106,7 @@ func readFixJiraOrigin(body string) fixJiraOrigin {
 			if node.HTMLBlockType == ast.HTMLBlockType2 {
 				pos = node.Lines().At(0).Start
 			}
-			if node.HTMLBlockType != ast.HTMLBlockType2 && node.HTMLBlockType <= ast.HTMLBlockType5 && !node.HasClosure() {
+			if node.HTMLBlockType != ast.HTMLBlockType2 && node.HTMLBlockType <= ast.HTMLBlockType5 && !htmlBlockClosed(node, source) {
 				unclosedHTML = true
 			}
 		case *ast.RawHTML:
