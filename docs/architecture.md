@@ -817,7 +817,7 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [#8418](https://github.com/fullsend-ai/fullsend/issues/8418) and
   [#8421](https://github.com/fullsend-ai/fullsend/issues/8421).
 
-- Decided, not yet implemented: a saga journal stores versioned JSON in the
+- Decided, partly implemented: a saga journal stores versioned JSON in the
   control repository, initially on GitLab, independently of the source forge
   and tracker. Workflow-supplied trusted host adapters claim work and reconcile
   it on subsequent invocations. They retain separate dispatch, execution and
@@ -826,6 +826,11 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+  Implemented so far: the storage and host-operation primitives, as the
+  experimental [`fullsend journal`](cli/journal.md) command. No existing agent
+  run, poller or dispatch uses them yet; workflow integration and hosted
+  conformance are tracked in
+  [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
 - Repository resolution for implementation epics: a two-phase resolution
   skill (optional component-mapping hints, then LLM-verified resolution
   against architecture context with cited evidence) resolves the set of

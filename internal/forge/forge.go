@@ -567,6 +567,12 @@ type Repository struct {
 	Private       bool
 	Archived      bool
 	Fork          bool
+	// Visibility is the forge's own visibility level. GitLab reports
+	// "private", "internal" or "public", and its adapter sets Private for
+	// internal projects too, so a caller that needs members-only access must
+	// check Visibility. Populated by the GitLab adapter; other forges leave
+	// it empty.
+	Visibility string
 	// Description is the repository description. Populated by CreateRepo
 	// and GetRepo; list operations may leave it empty.
 	Description string
@@ -1212,6 +1218,26 @@ type Client interface {
 	// Returns forge.ErrNotFound if the file or ref does not exist.
 	GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
 
+	// ReadVersionedFile reads a file and the revision of its last modification.
+	// The revision binds the complete file, not the repository's current head.
+	// GitLab supports this contract; other backends may return ErrNotSupported.
+	ReadVersionedFile(ctx context.Context, owner, repo, branch, path string) (content []byte, revision string, err error)
+
+	// WriteFileIfRevision replaces the whole file once, guarded by the
+	// supplied revision. An empty revision creates only if absent; otherwise
+	// the revision must match the file's last modification. Conflicts wrap
+	// ErrConflict. The request is never retried after an ambiguous result.
+	// Callers authorize the control repository and path before invoking this
+	// operation.
+	//
+	// The guard is only as strong as the backend's own check: this method
+	// does not promise an atomic compare-and-swap. GitLab compares the
+	// revision before, and separately from, the branch update, so a
+	// concurrent write that lands between the two can be overwritten
+	// without a conflict. Callers must serialize every writer of a file
+	// outside the forge, under one lock per file.
+	WriteFileIfRevision(ctx context.Context, owner, repo, branch, path, revision, message string, content []byte) error
+
 	// CommitFiles atomically commits multiple files to the repository's
 	// default branch in a single commit. It is idempotent: if all files
 	// already have the expected content and mode, no commit is created
@@ -1825,19 +1851,21 @@ func (v PipelineInputValue) MarshalJSON() ([]byte, error) {
 // GitLab access levels: 0 (No one), 30 (Developer), 40 (Maintainer),
 // 60 (Admin). A role-based grant of N allows identities at N or above.
 type ProtectedBranchAccess struct {
-	ID          int
-	AccessLevel int
-	UserID      int
-	GroupID     int
-	DeployKeyID int
+	ID           int
+	AccessLevel  int
+	UserID       int
+	GroupID      int
+	DeployKeyID  int
+	MemberRoleID int
 }
 
 // ProtectedBranchRule is the protection configuration for a branch.
 // A nil value from GetProtectedBranch means the branch is not protected.
 type ProtectedBranchRule struct {
-	Name              string
-	PushAccessLevels  []ProtectedBranchAccess
-	MergeAccessLevels []ProtectedBranchAccess
+	Name                  string
+	PushAccessLevels      []ProtectedBranchAccess
+	MergeAccessLevels     []ProtectedBranchAccess
+	UnprotectAccessLevels []ProtectedBranchAccess
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.
