@@ -172,6 +172,15 @@ repository to other repositories.
   holds. The workflow must not discard the changed file when the pull request
   fails. It keeps the file as a run artifact, so that a person can open the
   pull request by hand.
+- **The write-back pull request shows each changed value.** When install
+  changes `repos.yaml`, it writes the full file again. It removes the comments,
+  changes the indentation and adds a generated header. Thus the diff shows each
+  line as changed, and a reviewer cannot easily find the values that install
+  added. The workflow must list in the pull request description each key that
+  install added, changed or removed, with the old value and the new value. It
+  compares the two files as data, not as text. `repos install` should edit the
+  file in place and keep the comments and the format. Until it does, the
+  description is the record of the change.
 - **Secrets are not in git.** The workflow writes only secret values that it
   can calculate or that it already has. It does not make credentials. The dry
   run and `repos status` show missing secrets. An admin supplies each missing
@@ -227,3 +236,10 @@ then shows each difference from `repos.yaml`.
   refused the repository until a person restored `trace_context` in
   `repos.yaml`. A person can restore it from the `.fullsend/config.yaml` of
   the scaffold pull request.
+- The write-back pull request does not start a loop. Experiment 0033 merged a
+  write-back pull request, and the next apply did not change `repos.yaml`.
+  Install writes the file only when it changes an entry. Thus the date in the
+  generated header does not cause a change on each apply.
+- Until `repos install` keeps comments and format, each write-back pull
+  request removes the comments that a team wrote in `repos.yaml`. A team must
+  put such notes in the pull request, not in the file.
