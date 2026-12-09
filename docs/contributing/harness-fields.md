@@ -86,7 +86,7 @@ them under `forge:` or `overlays:` is ignored, not an error:
 | `allow_forge_write` | Opt-in for an `external` run to attach a forge-write provider (type `fullsend-github`, `fullsend-gitlab-rw` or `fullsend-gitlab-forge`) or a provider with no definition (#9509) |
 | `privilege_levels` | Mint privilege per run-stage (ADR-0073)            |
 | `schema_version`   | Schema contract version (ADR-0127); absent = `1`; malformed, zero, negative or unsupported values fail load |
-| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Planned, not yet implemented** ([#8722](https://github.com/fullsend-ai/fullsend/issues/8722)) |
+| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Top level only** |
 
 The config-level `allowed_remote_resources` (the `config.yaml` layer over
 `config.base.yaml`) bounds the harness-level field, and every command
@@ -115,7 +115,7 @@ references are scalar values, not shell commands.
 
 | Semantic type | Meaning | Fields |
 |---|---|---|
-| inline command | Executed via `sh -c` on the host against the allowlisted preflight environment (credential-safe), not resource-resolved | `validation_loop.preflight_check`; top-level `preflight_check` (planned) |
+| inline command | Executed via `sh -c` on the host against the allowlisted preflight environment (credential-safe), not resource-resolved | `validation_loop.preflight_check`; top-level `preflight_check` |
 | runtime local path | Path to a file or directory in the local configuration, not a command | `pre_script`, `post_script`, `validation_loop.script`, `validation_loop.schema`, `agent_input` (directory), `host_files[].src` (host path, optional `${VAR}` expansion), `api_servers[].script` (path resolved, server startup planned) |
 | resource reference | Local path or pinned URL resolved/fetched as applicable | `agent`, `base`, `policy`, `skills[].source`, `plugins[].path`, `openshell.profiles[]`; `providers[]` has additional identifier semantics below |
 | skill override | Key is a path within the skill; value is a local file, pinned URL, or `null` to remove the file | `skills[].overrides[<path>]` |
@@ -192,6 +192,7 @@ Two independent precedence axes govern field resolution
 | `input_source`   | Child wins if set. Top level only (not in `ForgeConfig`, so a key under `overlays:`/`forge:` is silently ignored) | Absent = inherit `external` from base (a base `maintainer` is not inherited); absent at every layer = `fullsend run` reads `FULLSEND_INPUT_SOURCE`, else `maintainer` |
 | `allow_forge_write` | Not inherited, like `allow_runtime_fetch`: a base cannot grant a child a forge-write provider. Top level only (a key under `overlays:`/`forge:` is silently ignored) | Absent = `false` |
 | `privilege_levels` | Top-level/base map merged with child map; child keys win (not in `ForgeConfig`, so no forge/overlay override) | Absent (nil) = inherit from base; omitted entirely at every layer defaults every run-stage to `write` |
+| `preflight_check` | Scalar merge: child's non-blank value replaces the base's; never appends or combines (ADR-0129). Not in `ForgeConfig`, so no forge/overlay override (a `preflight_check:` key under `forge:`/`overlays:` is ignored) | Absent, empty, or whitespace-only = inherit from base; there is no way to disable an inherited check |
 | `validation_loop`| Field-level merge; forge/child non-zero values win, base/top-level fills gaps | Absent (nil) = inherit from top level / base; `validation_loop: {}` inherits all fields (zero-value-as-unset). Post-merge `Validate()` still requires `script`. There is no way to disable an inherited validation loop. |
 | `providers`      | Concatenated (top-level/base + forge/child)           | Absent (nil) = inherit; `providers: []` = no forge-specific additions (top-level providers still apply) |
 | `openshell`      | `profiles` concatenated (top-level/base + forge/child) | Absent (nil) = inherit; empty `profiles: []` = no forge-specific additions |

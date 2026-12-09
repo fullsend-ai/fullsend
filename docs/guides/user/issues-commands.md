@@ -3,7 +3,10 @@
 Read and write issue content across GitHub, GitLab, and Jira from
 custom agent scripts using `fullsend issues get`,
 `fullsend issues create`, `fullsend issues post-comment`,
-`fullsend issues link`, and `fullsend issues transition`.
+`fullsend issues link`, `fullsend issues transition`,
+`fullsend issues add-label`, `fullsend issues remove-label`, and, for Jira
+project components, `fullsend issues list-components`,
+`fullsend issues add-component`, and `fullsend issues remove-component`.
 
 ## When to use
 
@@ -22,6 +25,10 @@ commands when:
   bug that blocks a task).
 - A planning or decomposition script needs to **create** issues,
   including Jira sub-tasks under a parent issue.
+- A triage or retro script needs to **add or remove a label** on an issue
+  the same way on every tracker.
+- A script needs to **list a Jira project's components**, or **add or
+  remove one component** on an issue without overwriting the others.
 
 ## Jira connection settings
 
@@ -46,9 +53,11 @@ tracker:
   `https://api.atlassian.com`. Issue links in the output use `base_url`.
 - `project` is the repository's primary project and the default
   `--project`.
-- `issues create` and `issues transition` may target only `project` or a project listed in
-  `allowed_targets.projects`. Any other project is refused before Jira is
-  called.
+- `issues create`, `issues transition`, `issues add-label`,
+  `issues remove-label`, `issues add-component`, and
+  `issues remove-component` may target only `project` or a project listed
+  in `allowed_targets.projects`. Any other project is refused before Jira
+  is called.
 
 The same settings can be declared as a
 [`connections.jira`](../../reference/config-reference.md#connections) entry
@@ -57,8 +66,9 @@ way. With `connections.jira`, the Jira entity sources on that connection
 supply the default `--project`. If they scope exactly one project, that
 project is the default. If they scope several projects, the default is
 ambiguous and `--project` is required. Only the connection's
-`allowed_targets.projects` lists the projects that `issues create` and
-`issues transition` may target. The default project only fills in an omitted
+`allowed_targets.projects` lists the projects that `issues create`,
+`issues transition`, `issues add-label`, `issues remove-label`,
+`issues add-component`, and `issues remove-component` may target. The default project only fills in an omitted
 `--project` and grants no destination, so list it in
 `allowed_targets.projects` too if it must be targetable:
 
@@ -118,7 +128,8 @@ fullsend issues get \
 
 The output JSON has `number`, `title`, `body`, `url`, `labels`, and
 `comments`. For Jira, it also always includes `issue_type` (for example
-`"Bug"`, `"Story"`, or `"Task"`).
+`"Bug"`, `"Story"`, or `"Task"`) and `components`, the names of the
+issue's project components (`[]` when it has none).
 
 To read Jira custom fields, pass their field IDs with `--fields`. The
 raw value of each requested field appears under `custom_fields`. A
@@ -141,6 +152,7 @@ fullsend issues get \
   "url": "https://myteam.atlassian.net/browse/PROJ-101",
   "labels": [],
   "issue_type": "Bug",
+  "components": ["Backend"],
   "custom_fields": {
     "customfield_10875": "https://github.com/acme/widgets/pull/7",
     "customfield_12345": null
@@ -150,8 +162,8 @@ fullsend issues get \
 ```
 
 Values keep the shape Jira returns, so select-list or user fields are
-objects, not strings. GitHub and GitLab output has no `issue_type` or
-`custom_fields`. For those trackers, `--fields` prints a warning and is
+objects, not strings. GitHub and GitLab output has no `issue_type`,
+`components`, or `custom_fields`. For those trackers, `--fields` prints a warning and is
 otherwise ignored.
 
 ### Flags
@@ -176,9 +188,10 @@ the token with `--token` or the relevant
 [Jira connection settings](#jira-connection-settings), set
 `FULLSEND_JIRA_TOKEN` (or the OAuth client credentials), and pass
 `--fullsend-dir`. `--project` defaults to
-`tracker.jira.project`. Another project must be listed in
-`tracker.jira.allowed_targets.projects`. Jira also requires an issue type;
+`tracker.jira.project`. Jira also requires an issue type;
 use the issue type's name or ID with `--type`.
+Every destination must be allowed by the selected connection's
+[`allowed_targets`](#allowed-destinations).
 
 Creates a new issue and prints its number, URL, and (for Jira) key as
 JSON:
@@ -230,18 +243,110 @@ sub-issues, GitLab `issue_type`), but they are not wired up yet.
 Passing either flag with `--tracker github` or `--tracker gitlab` is
 an error rather than being silently ignored.
 
+### Allowed destinations
+
+`issues create` checks the destination against the selected connection's
+`allowed_targets` before it builds a tracker client or sends any request.
+A denied create makes no call to the tracker. The settings are read from
+the `config.yaml` under `--fullsend-dir` and the `config.base.yaml` it
+layers over. A connection declared under
+[`connections`](../../reference/config-reference.md#connections), a legacy
+[`tracker.<provider>`](../../reference/config-reference.md#tracker) block,
+and a value inherited from the base layer all behave the same.
+
+- **Connection selection.** `--connection <name>` selects a named
+  connection. Its kind must match `--tracker`. Without the flag, the
+  connection named after the tracker is used (`connections.github`,
+  `connections.gitlab`, or `connections.jira`, or the matching legacy
+  `tracker` block). An unknown name or a kind mismatch is an ordinary
+  error. Only `connections.jira` carries the Jira credentials, so Jira
+  accepts no other connection name.
+- **GitHub.** A repository listed in `allowed_targets.repos` or owned by
+  an organization in `allowed_targets.orgs` is allowed.
+- **GitLab.** A project listed in `allowed_targets.repos` is allowed, and
+  so is any project in a group in `allowed_targets.groups` or one of its
+  subgroups. Groups match whole path segments, so `grp` admits
+  `grp/sub/project` but not `grp-other/project`.
+- **Jira.** A project key listed in `allowed_targets.projects` is
+  allowed, in any letter case.
+- **Source repository.** For GitHub and GitLab, the repository the command
+  runs for is always allowed without an entry. It is read from
+  `GITHUB_REPOSITORY` (GitHub) or `CI_PROJECT_PATH` (GitLab). When the
+  instance the client talks to is not the runner's (`GITHUB_SERVER_URL`,
+  or `CI_SERVER_URL`), no source repository applies. That instance is the
+  connection's `base_url`, or, when it is omitted, the one named by the
+  `GITHUB_API_URL` or GitLab URL environment fallbacks. An unset
+  `CI_SERVER_URL` on GitLab leaves the runner's instance unknown, so no
+  source repository applies.
+- **No connection.** Without `--fullsend-dir` or a connection for the
+  tracker, GitHub and GitLab allow only the source repository.
+
+GitHub and GitLab paths are compared without regard to letter case. The
+selected connection's `base_url` also selects the GitHub or GitLab
+instance the client talks to. Without it, the `GITHUB_API_URL` or
+GitLab URL environment fallbacks apply.
+
+```yaml
+connections:
+  github:
+    kind: github
+    allowed_targets:
+      orgs: [acme]
+      repos: [fullsend-ai/fullsend]
+  upstream:
+    kind: github
+    base_url: https://github.example.com
+    allowed_targets:
+      orgs: [corp]
+```
+
+```bash
+fullsend issues create \
+  --fullsend-dir .fullsend \
+  --tracker github \
+  --connection upstream \
+  --project corp/app \
+  --title "Follow-up"
+```
+
+#### Denied destinations
+
+A denied destination fails with exit code `12`, whether `allowed_targets`
+refused it before any request or the tracker refused the create with
+HTTP 403 (for example, because the token has no access). The message
+explains which of the two happened. Every other failure exits with
+code `1`. This includes a malformed `--project`, missing credentials, a
+repository the tracker reports as not found, and API and network errors.
+Scripts can branch on the exit code instead of parsing the message:
+
+```bash
+if fullsend issues create --fullsend-dir .fullsend --tracker github \
+    --project acme/widgets --title "Follow-up" > issue.json; then
+  echo "created"
+elif [ $? -eq 12 ]; then
+  echo "destination not allowed"
+fi
+```
+
+`fullsend issues transition` uses the same Jira project check, so a Jira
+project outside `allowed_targets.projects` also exits with code `12` there.
+[`fullsend issues add-label` and `remove-label`](#fullsend-issues-add-label-and-remove-label)
+apply the full allowed-destinations check and exit code to the issue's
+project.
+
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`; any other key must be in `tracker.jira.allowed_targets.projects`) |
+| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub), the full project path (GitLab), or project key (Jira, default: `tracker.jira.project`). Must be an [allowed destination](#allowed-destinations) |
+| `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
 | `--title` | Yes | Issue title |
 | `--body` | No | Issue description as Markdown, or `-` to read from stdin (default: empty) |
 | `--type` | Jira only (required) | Jira issue type: an all-digit value is an issue type ID (e.g. `10003`), anything else an issue type name (e.g. `Sub-task`) |
 | `--parent` | Jira only | Parent issue key (e.g. `PROJ-42`) for sub-task creation |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
-| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+| `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
 
 ## `fullsend issues post-comment`
 
@@ -332,6 +437,233 @@ created in the type's outward direction: the example above records that
 | `--type` | Yes | Link type name (e.g. `Blocks`), passed through verbatim |
 | `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues add-label` and `remove-label`
+
+Adds a label to an issue or removes one from it, keeping the issue's
+other labels. The same command works for GitHub, GitLab, and Jira.
+
+```bash
+fullsend issues add-label \
+  --fullsend-dir .fullsend \
+  --tracker gitlab \
+  --project grp/sub/proj \
+  --number 42 \
+  --label needs-info
+
+fullsend issues remove-label \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 42 \
+  --label needs-info
+```
+
+Both commands are idempotent. The issue is read first. Adding a label it
+already has, or removing a label it does not have, succeeds without
+sending an update, so repeating a command leaves the same final state
+and fires no new label event. A missing issue is an error.
+
+- **Label definitions.** By default `add-label` creates a missing
+  label: GitHub and GitLab create the label definition when the label is
+  applied to an issue. With `--color` or `--description`, a missing
+  GitHub or GitLab label definition is created with that metadata first.
+  The metadata applies only when the label is created; an existing
+  label's color and description are never changed. Jira labels are free
+  text with no definition, color, or description, so Jira accepts
+  `--color` and `--description` and ignores them.
+- **Only existing labels.** With `--only-if-exists`, `add-label` adds
+  the label only when the tracker already knows it: a GitHub repository
+  label (matched without regard to letter case), a GitLab project label
+  or a label inherited from one of its groups (matched exactly), or a
+  label in the Jira site's label catalog, which lists labels already
+  used on the site (matched exactly). When the tracker does not know the
+  label, the issue is left unchanged and the command exits with code
+  `13`, so a script can tell a skipped add apart from success (`0`), a
+  denial (`12`), and a failure (`1`). `--only-if-exists` cannot be
+  combined with `--color` or `--description`.
+- **Letter case.** GitHub label names are case-insensitive, so both
+  commands match GitHub labels without regard to letter case.
+  `remove-label` removes the label under the name the issue carries, and
+  an exact match is preferred. GitLab and Jira labels match exactly:
+  GitLab treats `Bug` and `bug` as different labels, so `add-label bug`
+  on an issue that has `Bug` adds `bug`, and `remove-label bug` leaves
+  `Bug` alone.
+- **GitLab.** `--label` must not contain a comma, because GitLab takes
+  label lists as comma-separated strings.
+
+The issue's project must be an
+[allowed destination](#allowed-destinations), checked against the
+selected connection's `allowed_targets` before any request is sent,
+exactly as for `issues create`. This includes `--connection`, nested
+GitLab groups, and the implicitly allowed source repository. A denied
+project exits with code `12`, whether `allowed_targets` refused it or
+the tracker refused the change, the label lookup, or the label creation
+with HTTP 403. Every other failure exits with code `1`.
+
+```bash
+rc=0
+fullsend issues add-label --fullsend-dir .fullsend --tracker github \
+  --project acme/widgets --number 42 --label duplicate --only-if-exists || rc=$?
+case ${rc} in
+  0) echo "label is on the issue" ;;
+  13) echo "label does not exist; issue unchanged" ;;
+  12) echo "destination not allowed" ;;
+  *) echo "failed" ;;
+esac
+```
+
+Jira keeps an issue's old keys after the issue moves to another project,
+so a key in an allowed project can lead to an issue that now lives in a
+project that is not allowed. For Jira, both commands also read the issue
+(one read-only request, made with the key built from `--project`, before
+the project check) and check the project it currently belongs to against
+`allowed_targets` before changing any label. If that project is not
+allowed, Jira does not report one, or Jira refuses the read with HTTP 403,
+the command exits with code `12` and sends no update.
+
+GitHub and GitLab keep a renamed or transferred repository reachable under
+its old name. For these trackers, both commands also read the issue first
+(one read-only request, made with the name from `--project`) and check the
+repository or project it now lives in against `allowed_targets` before
+changing any label. An allowed new location is changed under its new name
+and the issue number the tracker reports there (a transferred issue can be
+renumbered, so the number from `--number` is not reused).
+If the new location is not allowed, the tracker does not report one, or the
+tracker refuses the read with HTTP 403, the command exits with code `12`
+and sends no update.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
+| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub), the full project path (GitLab), or project key (Jira, default: `tracker.jira.project`). Must be an [allowed destination](#allowed-destinations) |
+| `--number` | Yes | Issue number (Jira: the issue is `PROJECT-<number>`) |
+| `--label` | Yes | Label name |
+| `--only-if-exists` | No | `add-label` only. Add the label only if the tracker already knows it; otherwise change nothing and exit with code `13`. Cannot be combined with `--color` or `--description` |
+| `--color` | No | `add-label` only. Color for a label definition the command creates: six hexadecimal digits, with or without a leading `#` (e.g. `0e8a16`). Ignored for Jira |
+| `--description` | No | `add-label` only. Description for a label definition the command creates. Ignored for Jira |
+| `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
+| `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
+| `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues list-components`
+
+Prints the components defined in a Jira project as a JSON array. Each
+element has `id` and `name`, and `description` when the component has
+one. A project with no components prints `[]`.
+
+```bash
+fullsend issues list-components \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --project PROJ
+```
+
+```json
+[
+  {
+    "id": "10000",
+    "name": "Backend",
+    "description": "Server-side services"
+  },
+  {
+    "id": "10001",
+    "name": "Frontend"
+  }
+]
+```
+
+To read the components an issue has now, use
+[`fullsend issues get`](#fullsend-issues-get). Its Jira output includes
+`components`.
+
+Only Jira has project components. With `--tracker github` or
+`--tracker gitlab`, the command sends no request and exits with code `14`,
+so a script can tell a tracker without components apart from a failure.
+Exit code `14` is distinct from `13`, which `add-label --only-if-exists`
+uses for a skipped add.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `14` |
+| `--project` | No | Jira project key (default: `tracker.jira.project`) |
+| `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues add-component` and `remove-component`
+
+Adds a Jira project component to an issue or removes one from it. The
+issue keeps its other components.
+
+```bash
+fullsend issues add-component \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 42 \
+  --component Backend
+
+fullsend issues remove-component \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 42 \
+  --component Backend
+```
+
+Both commands are idempotent. The issue is read first. Adding a component
+it already has, or removing a component it does not have, succeeds without
+sending an update. Repeating a command leaves the same final state. A
+missing issue is an error.
+
+- **Defined components only.** `add-component` looks the name up among
+  the components of the project the issue belongs to. If that project
+  does not define the component, the command fails with exit code `1` and
+  changes nothing. Use
+  [`list-components`](#fullsend-issues-list-components) to see the defined
+  names.
+- **Exact names.** Component names match exactly, including letter case.
+- **Concurrent changes.** Each command sends one incremental Jira update
+  for the named component. A component that someone else adds or removes
+  at the same time keeps that change.
+
+The issue's project must be listed in the Jira connection's
+`allowed_targets.projects`. The command checks it before it sends any
+request. Jira keeps an issue's old keys after the issue moves to another
+project. So both commands check the project the issue belongs to now,
+using the same read of the issue that the component change is resolved
+from, before they send any update. The command exits with code `12` and
+sends no update when:
+
+- `allowed_targets` does not list `--project`, or does not list the
+  project the issue belongs to now.
+- Jira does not report the issue's project.
+- Jira refuses the read or the change with HTTP 403.
+
+A move that happens after that read, before Jira applies the update,
+cannot be guarded. Restrict the Jira credential's writable projects to the
+ones in `allowed_targets` as well.
+
+Only Jira has project components. With `--tracker github` or
+`--tracker gitlab`, both commands send no request and exit with code `14`
+(not `13`, which `add-label --only-if-exists` uses for a skipped add).
+They never report success for a change they cannot make. Every other
+failure exits with code `1`.
+
+The Jira account needs **Browse Projects** and **Edit Issues** on the
+project.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` has components; `github` and `gitlab` exit with code `14` |
+| `--project` | No | Jira project key (default: `tracker.jira.project`). Must be listed in `allowed_targets.projects`. The issue is `PROJECT-<number>` |
+| `--number` | Yes | Issue number |
+| `--component` | Yes | Component name, matched exactly |
+| `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the [Jira connection settings](#jira-connection-settings) |
 
 ## `fullsend issues transition`
 
@@ -489,6 +821,8 @@ is posted. To recover:
 | `FULLSEND_JIRA_TOKEN` | Jira | Scoped Jira API token (required unless the OAuth client credentials are set) |
 | `FULLSEND_JIRA_EMAIL` | Jira | Bot user account email. When it is set, the token is sent with Basic auth. When it is unset, the token is a service-account token sent as a Bearer token |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Jira | A service account's OAuth 2.0 client credentials, used instead of `FULLSEND_JIRA_TOKEN` |
+| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create`, `add-label`, and `remove-label` always allow, and its instance (default `https://github.com`) |
+| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create`, `add-label`, and `remove-label` always allow, and its instance |
 
 Jira site and project settings are never read from the environment; see
 [Jira connection settings](#jira-connection-settings).

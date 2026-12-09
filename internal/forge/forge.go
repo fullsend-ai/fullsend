@@ -162,7 +162,9 @@ const (
 
 	// Jira credentials (#9076). `fullsend repos install` writes them on
 	// GitHub and GitLab from --jira-token and --jira-email for
-	// repositories whose effective tracker.jira.poll.enabled is true. An
+	// repositories whose effective Jira discovery is enabled (a Jira
+	// entity source with discovery enabled, including
+	// tracker.jira.poll.enabled: true normalized in memory). An
 	// omitted flag preserves the existing secret. Disabling polling does
 	// not delete them, since other Jira consumers may still need them.
 	// The token is a bearer credential and is never stored unmasked; the
@@ -702,6 +704,17 @@ type Issue struct {
 	// CreatedAt is the issue's creation time as the forge reports it
 	// (RFC 3339). Only populated by GitHub's GetIssue.
 	CreatedAt string
+}
+
+// LabelDefinition describes a repository (GitHub) or project (GitLab) label
+// for CreateLabel.
+type LabelDefinition struct {
+	Name string
+	// Color is six hexadecimal digits without a leading "#" (e.g.
+	// "0e8a16"). Empty uses the forge's default label color.
+	Color string
+	// Description is the label's description. Empty sets none.
+	Description string
 }
 
 // PullRequestAuthorizationContext carries PR fields used by the e2e CI
@@ -1392,10 +1405,25 @@ type Client interface {
 	// Issue operations
 	CreateIssue(ctx context.Context, owner, repo, title, body string, labels ...string) (*Issue, error)
 	AddIssueLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
+	// AddMergeRequestLabels appends labels to a change proposal (PR/MR).
+	// It exists separately from AddIssueLabels because a forge's issue
+	// label endpoint may not address change proposals: on GitLab, MR
+	// labels are a different API resource from issue labels.
+	AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
 	// EnsureLabel creates a repository label with the given name. It
 	// returns nil when a label with that name already exists. Unlike
 	// creating an issue that carries the label, it fires no issue event.
 	EnsureLabel(ctx context.Context, owner, repo, name string) error
+	// LabelExists reports whether the repository (GitHub) or project
+	// (GitLab, including labels inherited from its groups) has a label
+	// named name. GitHub matches the name without regard to case; GitLab
+	// matches it exactly.
+	LabelExists(ctx context.Context, owner, repo, name string) (bool, error)
+	// CreateLabel creates a repository (GitHub) or project (GitLab) label
+	// with def's name, color, and description. When a label with that
+	// name already exists it returns an error wrapping ErrAlreadyExists
+	// and leaves the existing label unchanged.
+	CreateLabel(ctx context.Context, owner, repo string, def LabelDefinition) error
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)

@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/statuscomment"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
@@ -62,6 +63,11 @@ FULLSEND_JIRA_CLIENT_SECRET.`,
 	cmd.AddCommand(newIssuesPostCommentCmd())
 	cmd.AddCommand(newIssuesLinkCmd())
 	cmd.AddCommand(newIssuesTransitionCmd())
+	cmd.AddCommand(newIssuesAddLabelCmd())
+	cmd.AddCommand(newIssuesRemoveLabelCmd())
+	cmd.AddCommand(newIssuesListComponentsCmd())
+	cmd.AddCommand(newIssuesAddComponentCmd())
+	cmd.AddCommand(newIssuesRemoveComponentCmd())
 	return cmd
 }
 
@@ -73,6 +79,10 @@ type issueGetResult struct {
 	URL       string   `json:"url"`
 	Labels    []string `json:"labels"`
 	IssueType string   `json:"issue_type,omitempty"`
+	// Components holds the names of the issue's project components (Jira
+	// only). It is a pointer so a Jira issue without components still
+	// emits [], while GitHub and GitLab output omits the field.
+	Components *[]string `json:"components,omitempty"`
 	// CustomFields holds the --fields requested by the caller (Jira only).
 	// Every requested ID is present; a field the issue doesn't have, or
 	// whose value is unset, is emitted as null.
@@ -119,7 +129,8 @@ the Jira project key (e.g. "PROJ") and the issue number maps to
 PROJ-<number>; it defaults to tracker.jira.project.
 
 For Jira, the output always includes "issue_type" (e.g. "Bug",
-"Story"). Pass --fields with comma-separated Jira custom field IDs
+"Story") and "components", the names of the issue's project components
+([] when it has none). Pass --fields with comma-separated Jira custom field IDs
 (e.g. "customfield_10875") to include those fields' raw values under
 "custom_fields"; a requested field the issue does not have is emitted
 as null. --fields is ignored, with a warning, for GitHub and GitLab.`,
@@ -190,6 +201,10 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		IssueType: issue.IssueType,
 		Comments:  make([]issueCommentGetResult, len(comments)),
 	}
+	if issue.Components != nil {
+		components := issue.Components
+		result.Components = &components
+	}
 	if len(fields) > 0 {
 		if _, isJira := tc.(*tracker.JiraClient); isJira {
 			result.CustomFields = make(map[string]json.RawMessage, len(fields))
@@ -243,6 +258,7 @@ type issuesCreateConfig struct {
 	body        string
 	token       string
 	fullsendDir string
+	connection  string
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client, reading os.Stdin, or writing os.Stdout. Not set by
@@ -251,6 +267,9 @@ type issuesCreateConfig struct {
 	testStdin        io.Reader
 	testWriter       io.Writer
 	testConfigReader config.PerRepoConfigReader
+	// testForgeClient, when non-nil, replaces newForgeTrackerClient for
+	// GitHub and GitLab, so tests can observe the connection's base URL.
+	testForgeClient func(trackerName, token, baseURL string) (tracker.Client, error)
 }
 
 func newIssuesCreateCmd() *cobra.Command {
@@ -262,10 +281,25 @@ func newIssuesCreateCmd() *cobra.Command {
 		Long: `Creates a new issue in the specified tracker (GitHub, GitLab, or
 Jira) and prints its number, URL, and (for Jira) key as JSON.
 
-For GitHub/GitLab, --project is "owner/repo". For Jira, --project is
-the Jira project key (e.g. "PROJ") and defaults to tracker.jira.project.
-A different Jira project is allowed only when it is listed in
-tracker.jira.allowed_targets.projects.
+For GitHub/GitLab, --project is "owner/repo" (GitLab: the full project
+path, including subgroups). For Jira, --project is the Jira project key
+(e.g. "PROJ") and defaults to tracker.jira.project.
+
+The destination must be allowed by the selected connection's
+allowed_targets, read from the config.yaml under --fullsend-dir (and the
+config.base.yaml it layers over). --connection selects a named
+connection of the --tracker kind; without it, the connection named after
+the tracker is used (connections.<tracker>, or the legacy
+tracker.<tracker> block). GitHub allows listed repos and every repo of a
+listed org; GitLab allows listed projects and every project in a listed
+group or its subgroups; Jira allows listed projects. For GitHub and
+GitLab the source repository ($GITHUB_REPOSITORY or $CI_PROJECT_PATH) is
+always allowed. The connection's base_url selects the GitHub or GitLab
+instance.
+
+A denied destination, whether refused by allowed_targets before any
+request is sent or refused by the tracker with HTTP 403, exits with
+status 12. Other failures exit with status 1.
 
 --type and --parent are Jira only. --type is required for Jira: an
 all-digit value is an issue type ID (e.g. "10003"), anything else an
@@ -288,6 +322,7 @@ stdin. For Jira it is converted to Atlassian Document Format.`,
 	cmd.Flags().StringVar(&cfg.body, "body", "", "issue description as Markdown, or '-' to read from stdin")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
+	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
 	_ = cmd.MarkFlagRequired("title")
 
 	return cmd
@@ -331,13 +366,27 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 		return fmt.Errorf("Jira issue body exceeds maximum size of %d bytes", jira.MaxMarkdownBytes)
 	}
 
+	// The connection comes from the layered effective config: --connection
+	// when set, otherwise the connection named after the tracker (declared
+	// in connections or translated from the legacy tracker block).
+	ec, err := loadEntityConfig(cfg.fullsendDir, cfg.testConfigReader)
+	if err != nil {
+		return err
+	}
+	conn, err := selectIssueConnection(ec, trackerName, cfg.connection)
+	if err != nil {
+		return err
+	}
+
+	// The destination is checked against the connection's allowed_targets
+	// before any client is built, so a denied create has no remote side
+	// effect.
 	project := cfg.project
 	if trackerName == trackerJira {
 		// An omitted --project defaults to tracker.jira.project (or the one
 		// project of the Jira sources on connections.jira). Jira issues are
 		// created only in a project listed in the Jira connection's
-		// allowed_targets.projects; anything else is refused before a client
-		// is built.
+		// allowed_targets.projects.
 		project, err = resolveIssueProject(trackerName, project, cfg.fullsendDir, cfg.testConfigReader)
 		if err != nil {
 			return err
@@ -345,11 +394,21 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
 		}
+	} else if err := checkForgeIssueTarget(trackerName, conn, project); err != nil {
+		return err
 	}
 
 	tc := cfg.testClient
 	if tc == nil {
-		tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		if trackerName == trackerJira {
+			tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		} else {
+			newClient := newForgeTrackerClient
+			if cfg.testForgeClient != nil {
+				newClient = cfg.testForgeClient
+			}
+			tc, err = newClient(trackerName, cfg.token, conn.BaseURL)
+		}
 		if err != nil {
 			return err
 		}
@@ -360,6 +419,9 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 		Parent:    cfg.parent,
 	})
 	if err != nil {
+		if forge.IsForbidden(err) {
+			return issueCreateRefused(trackerName, project, err)
+		}
 		return fmt.Errorf("creating issue: %w", err)
 	}
 

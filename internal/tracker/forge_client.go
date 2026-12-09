@@ -2,7 +2,9 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,11 +21,34 @@ import (
 // ID to the string form tracker.Comment uses.
 type ForgeClient struct {
 	forge forge.Client
+	// exactLabels makes label matching case-sensitive. GitHub label names
+	// are case-insensitive, but GitLab allows labels that differ only by
+	// case, so a GitLab client must compare names exactly.
+	exactLabels bool
 }
 
 // NewForgeClient returns a tracker.Client backed by fc.
 func NewForgeClient(fc forge.Client) *ForgeClient {
 	return &ForgeClient{forge: fc}
+}
+
+// WithExactLabels returns a copy of c that matches label names exactly
+// (case-sensitively) in AddIssueLabel and RemoveIssueLabel, as GitLab
+// requires. Without it, label names are matched without regard to case, as
+// GitHub does.
+func (c *ForgeClient) WithExactLabels() *ForgeClient {
+	cp := *c
+	cp.exactLabels = true
+	return &cp
+}
+
+// sameLabel reports whether a and b name the same label for this client's
+// provider.
+func (c *ForgeClient) sameLabel(a, b string) bool {
+	if c.exactLabels {
+		return a == b
+	}
+	return strings.EqualFold(a, b)
 }
 
 // AuthenticatedUser returns the login the underlying forge client is
@@ -149,6 +174,99 @@ func (c *ForgeClient) DeleteComment(ctx context.Context, project string, number 
 		return fmt.Errorf("tracker: comment ID %q is not numeric: %w", commentID, err)
 	}
 	return wrapNotFound(c.forge.DeleteIssueComment(ctx, owner, repo, id))
+}
+
+// AddIssueLabel implements Labeler. It reads the issue first and sends no
+// update when the label is already applied, so a repeated add changes
+// nothing and fires no label event. GitHub and GitLab create a missing
+// label definition when a label is applied to an issue by name, so no
+// separate ensure step is needed. GitHub label names are matched without
+// regard to case; a client built with WithExactLabels (GitLab) compares
+// them exactly.
+func (c *ForgeClient) AddIssueLabel(ctx context.Context, project string, number int, label string) error {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return err
+	}
+	issue, err := c.forge.GetIssue(ctx, owner, repo, number)
+	if err != nil {
+		return wrapNotFound(err)
+	}
+	if slices.ContainsFunc(issue.Labels, func(l string) bool { return c.sameLabel(l, label) }) {
+		return nil
+	}
+	return wrapNotFound(c.forge.AddIssueLabels(ctx, owner, repo, number, label))
+}
+
+// RemoveIssueLabel implements Labeler. It reads the issue first, so a
+// missing issue is reported as not found, and sends no update when the
+// label is absent. GitHub label names are case-insensitive, so the label
+// is matched without regard to case and removed under the name the issue
+// carries (an exact match is preferred). A client built with
+// WithExactLabels (GitLab) removes only an exact match, so a label that
+// differs only by case is left alone. A label that disappears between the
+// read and the removal counts as removed.
+func (c *ForgeClient) RemoveIssueLabel(ctx context.Context, project string, number int, label string) error {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return err
+	}
+	issue, err := c.forge.GetIssue(ctx, owner, repo, number)
+	if err != nil {
+		return wrapNotFound(err)
+	}
+	applied := ""
+	for _, l := range issue.Labels {
+		if l == label {
+			applied = l
+			break
+		}
+		if applied == "" && c.sameLabel(l, label) {
+			applied = l
+		}
+	}
+	if applied == "" {
+		return nil
+	}
+	err = c.forge.RemoveIssueLabel(ctx, owner, repo, number, applied)
+	if forge.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// LabelExists implements LabelCatalog by asking the forge whether the
+// repository or project has the label definition.
+func (c *ForgeClient) LabelExists(ctx context.Context, project, label string) (bool, error) {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return false, err
+	}
+	return c.forge.LabelExists(ctx, owner, repo, label)
+}
+
+// EnsureLabel implements LabelCatalog. It creates the label definition
+// with spec's metadata only when the forge does not have it; an existing
+// label, including one created concurrently between the check and the
+// create, is left unchanged.
+func (c *ForgeClient) EnsureLabel(ctx context.Context, project, label string, spec LabelSpec) error {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return err
+	}
+	exists, err := c.forge.LabelExists(ctx, owner, repo, label)
+	if err != nil || exists {
+		return err
+	}
+	err = c.forge.CreateLabel(ctx, owner, repo, forge.LabelDefinition{
+		Name:        label,
+		Color:       spec.Color,
+		Description: spec.Description,
+	})
+	if errors.Is(err, forge.ErrAlreadyExists) {
+		return nil
+	}
+	return err
 }
 
 // AddIssueReaction implements Reactor by splitting project into owner/repo

@@ -177,7 +177,8 @@ fullsend
 │   │   ├── --body <string>                  #     Issue description (Markdown), or '-' for stdin
 │   │   ├── --type <id-or-name>              #     Jira issue type ID or name (required for Jira; Jira only)
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml)
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
 │   ├── post-comment                         #   Post a marked comment on an issue
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
@@ -191,6 +192,44 @@ fullsend
 │   │   ├── --to <key>                       #     Target issue key (e.g. PROJ-456)
 │   │   ├── --type <name>                    #     Link type name (e.g. Blocks), passed through verbatim
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (resolves default --tracker)
+│   ├── add-label                            #   Add a label, keeping the others (idempotent)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --label <name>                   #     Label to add
+│   │   ├── --only-if-exists                 #     Add only a label the tracker already knows; otherwise exit 13 unchanged
+│   │   ├── --color <hex>                    #     Color for a label definition this command creates (GitHub/GitLab)
+│   │   ├── --description <text>             #     Description for a label definition this command creates (GitHub/GitLab)
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── remove-label                         #   Remove a label, keeping the others (idempotent); add-label's flags without --only-if-exists, --color, --description
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --label <name>                   #     Label to remove
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── list-components                      #   Print a Jira project's components as JSON (github/gitlab exit 14)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components
+│   │   ├── --project <key>                  #     Jira project key
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
+│   ├── add-component                        #   Add a defined Jira project component, keeping the others (idempotent)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components (github/gitlab exit 14)
+│   │   ├── --project <key>                  #     An allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --component <name>               #     Component to add, matched exactly
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── remove-component                     #   Remove a Jira component, keeping the others (idempotent); same flags as add-component
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components (github/gitlab exit 14)
+│   │   ├── --project <key>                  #     An allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --component <name>               #     Component to remove, matched exactly
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
@@ -1058,6 +1097,9 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
+| `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
+| `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
 | `internal/mint/main.go` | ~95 | GCF token mint entry point (wiring only) |

@@ -551,10 +551,14 @@ func BuildConfigMap(cfg config.ConfigReader) map[string]any {
 		m["allowed_remote_resources"] = anyArr
 	}
 
-	// Tracker config: the provider-discriminated tracker mapping. The
-	// selected provider's key is always present (so overlays can select on
-	// it, e.g. has(config.tracker) && has(config.tracker.jira)); its
-	// allowed_targets is present only when non-empty.
+	// Tracker config: the raw legacy provider-discriminated tracker
+	// mapping, present only while the configuration declares tracker. The
+	// selected provider's key is always present (so legacy overlays can
+	// select on it, e.g. has(config.tracker) && has(config.tracker.jira));
+	// its allowed_targets is present only when non-empty. It is not
+	// synthesized from connections, so a condition on it is false after
+	// tracker is migrated: condition on the event (event.source.system) or
+	// on config.connections instead.
 	if t := pr.IssueTracking(); t != nil && t.Provider() != "" {
 		targets := map[string]any{}
 		addList := func(key string, values []string) {
@@ -584,6 +588,19 @@ func BuildConfigMap(cfg config.ConfigReader) map[string]any {
 		m["tracker"] = map[string]any{t.Provider(): provider}
 	}
 
+	// Canonical entity-source configuration: the effective connections and
+	// entity sources, including the entries normalized in memory from a
+	// legacy tracker block, so an overlay sees the same entries whichever
+	// configuration shape declares them. config.tracker above is the raw
+	// legacy block only, and is absent once tracker is migrated.
+	conns, sources := entityConfigMaps(pr)
+	if len(conns) > 0 {
+		m["connections"] = conns
+	}
+	if len(sources) > 0 {
+		m["entity_sources"] = sources
+	}
+
 	// Status notifications config
 	if sn := pr.StatusNotifications(); sn != nil {
 		snMap := map[string]any{}
@@ -603,4 +620,54 @@ func BuildConfigMap(cfg config.ConfigReader) map[string]any {
 	// be exposed to harness CEL expressions).
 
 	return m
+}
+
+// entityConfigMaps returns the overlay view of the effective entity-source
+// configuration (config.ResolveEntityConfig): connections by name and entity
+// sources by name. Only an explicit set of fields is copied, and none of
+// them is a credential, a secret reference, or an endpoint:
+//
+//   - connections.<name>: kind and origin (explicit, translated from
+//     tracker, or synthesized).
+//   - entity_sources.<name>: connection, projects (Jira), repositories
+//     (forge, when declared), discovery, and origin.
+//
+// No trusted configuration origin is available here, so the native source
+// synthesized from the clone is not included. A configuration that does not
+// resolve yields neither map; configuration loading reports the error.
+func entityConfigMaps(pr config.PerRepoConfigReader) (map[string]any, map[string]any) {
+	ec, err := config.ResolveEntityConfig(pr, nil)
+	if err != nil {
+		return nil, nil
+	}
+	toList := func(values []string) []any {
+		out := make([]any, len(values))
+		for i, v := range values {
+			out[i] = v
+		}
+		return out
+	}
+	conns := make(map[string]any, len(ec.Connections))
+	for name, c := range ec.Connections {
+		conns[name] = map[string]any{
+			"kind":   c.Kind,
+			"origin": string(c.Origin),
+		}
+	}
+	sources := make(map[string]any, len(ec.Sources))
+	for name, s := range ec.Sources {
+		src := map[string]any{
+			"connection": s.Connection.Name,
+			"discovery":  s.Discovery,
+			"origin":     string(s.Origin),
+		}
+		if len(s.Projects) > 0 {
+			src["projects"] = toList(s.Projects)
+		}
+		if len(s.Repositories) > 0 {
+			src["repositories"] = toList(s.Repositories)
+		}
+		sources[name] = src
+	}
+	return conns, sources
 }

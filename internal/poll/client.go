@@ -74,6 +74,9 @@ type GitLabClient interface {
 	// CreateNoteAwardEmoji adds an emoji reaction. noteableType must be
 	// "Issue" or "MergeRequest" to select the correct API endpoint.
 	CreateNoteAwardEmoji(ctx context.Context, owner, repo string, noteableType string, noteableIID, noteID int, emoji string) error
+	// CreateMergeRequestNote posts a note on a merge request. The
+	// /fs-fix-stop control action uses it to confirm the label was applied.
+	CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error
 	GetIssue(ctx context.Context, owner, repo string, issueIID int) (*Issue, error)
 	GetMergeRequest(ctx context.Context, owner, repo string, mrIID int) (*MergeRequest, error)
 	// GetMemberAccessLevel returns the access level for a project member.
@@ -81,6 +84,11 @@ type GitLabClient interface {
 	// include inherited (group-level) membership, not /members/:user_id
 	// which only returns direct members.
 	GetMemberAccessLevel(ctx context.Context, owner, repo string, userID int) (int, error)
+	// AddMergeRequestLabels atomically appends labels to a merge request,
+	// using GitLab's add_labels parameter. Applying a label the MR already
+	// carries is a no-op; a missing label is created when the credential
+	// may create labels, and is reported as an error otherwise.
+	AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error
 	GetProjectPath(ctx context.Context, projectID int) (string, error)
 	// CreatePipelineWithInputs creates a new pipeline on the given ref
 	// using typed GitLab CI/CD pipeline inputs (spec:inputs) instead of
