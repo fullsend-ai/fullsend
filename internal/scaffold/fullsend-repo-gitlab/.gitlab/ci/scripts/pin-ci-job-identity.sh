@@ -116,10 +116,30 @@ fullsend_gate_curl() {
   # CI_API_V4_URL such as https://{attacker.example,gitlab.example}/api/v4
   # cannot make a single call fan out to an attacker-chosen host with
   # the JOB-TOKEN/PRIVATE-TOKEN header attached.
+  #
+  # By default every failed call is retried (--retry-all-errors). A
+  # caller may pass --fs-retry-transient-only as the first argument to
+  # drop --retry-all-errors, so curl retries only its transient errors
+  # (timeouts, HTTP 408/429/500/502/503/504) and returns any other
+  # failure, such as an HTTP 404, at once. The JOB-TOKEN project-detail
+  # and branch lookups below use this: on some GitLab versions (#7965)
+  # they 404 by design before the Poller-role PAT fallback, and
+  # retrying an expected 404 only adds delay to every job. A failure
+  # there goes to that fallback, which keeps --retry-all-errors.
+  local _fs_retry_all_errors=1
+  if [ "${1:-}" = "--fs-retry-transient-only" ]; then
+    _fs_retry_all_errors=0
+    shift
+  fi
   _fs_curl_args=(
     -q
     --silent --show-error --fail
-    --retry 3 --retry-delay 2 --retry-all-errors
+    --retry 3 --retry-delay 2
+  )
+  if [ "${_fs_retry_all_errors}" -eq 1 ]; then
+    _fs_curl_args+=(--retry-all-errors)
+  fi
+  _fs_curl_args+=(
     --noproxy '*' --proto '=https' --max-redirs 0 --globoff
   )
   if [ -n "${CURL_CA_BUNDLE:-}" ] && [ -f "${CURL_CA_BUNDLE}" ]; then
@@ -281,7 +301,7 @@ fullsend_pin_ci_job_identity() {
   FULLSEND_PINNED_REF="${FULLSEND_PINNED_REF#refs/heads/}"
 
   _fs_project_json=""
-  if ! _fs_project_json=$(fullsend_gate_curl \
+  if ! _fs_project_json=$(fullsend_gate_curl --fs-retry-transient-only \
     -H "JOB-TOKEN: ${CI_JOB_TOKEN}" \
     "${_fs_api}/projects/${FULLSEND_PINNED_PROJECT_ID}"); then
     # Some GitLab versions (observed: self-hosted EE 19.2.7, #7965) 404 on
@@ -344,7 +364,7 @@ fullsend_pin_ci_job_identity() {
   # same Poller-role PAT fallback applies here.
   _fs_ref_enc=$(printf '%s' "${FULLSEND_PINNED_REF}" | jq -sRr @uri)
   _fs_branch_json=""
-  if ! _fs_branch_json=$(fullsend_gate_curl \
+  if ! _fs_branch_json=$(fullsend_gate_curl --fs-retry-transient-only \
     -H "JOB-TOKEN: ${CI_JOB_TOKEN}" \
     "${_fs_api}/projects/${FULLSEND_PINNED_PROJECT_ID}/repository/branches/${_fs_ref_enc}"); then
     _fs_branch_json=""
