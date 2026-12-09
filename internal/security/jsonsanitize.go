@@ -203,20 +203,10 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// A BOM is framing rather than content: the token walk cannot parse it, and
 	// every return below puts it back, so it is stripped once here.
 	body := bytes.TrimPrefix(doc, utf8BOM)
-	// A private-key block whose markers sit in different leaves must be caught
-	// before the walk rewrites any of them: a marker stored under a
-	// sensitive-named key is masked by the leaf walk, and the rebuilt-document
-	// backstop that runs after the walk then sees only the body and the other
-	// marker, so the key material would be returned in clear text (review
-	// finding on #10082). The decoded, normalized leaves are the form that still
-	// carries both markers once a sensitive value would be masked and once an
-	// escape or invisible character is undone, so the check runs on them and
-	// fails the document closed. The prose mentions it exempts are recorded by
-	// leaf range and carried to the backstop through pre: the walk can mask the
-	// prose that earned an exemption, and the backstop must not read the
-	// reshaped mention as a key (review finding on #10082).
-	pre := precheckSplitPEM(body)
-	if pre.split {
+	// A private-key block whose markers sit in different leaves fails the
+	// document closed before the walk rewrites anything: the walk would mask a
+	// marker under a sensitive key and leave the body for the backstop to miss.
+	if precheckSplitPEM(body) {
 		return restoreBOM(doc, []byte(failClosedSplitPEMJSON)), []Finding{{
 			Scanner:  "secret_redactor",
 			Name:     "private_key",
@@ -243,7 +233,7 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// just because the walk found nothing. The original bytes are still what gets
 	// written when the scan is clean, because re-encoding alone must not rewrite
 	// a clean file (#5705).
-	sanitizedOut, outputFindings := redactJSONOutput(rebuilt, pre, p)
+	sanitizedOut, outputFindings := redactJSONOutput(rebuilt, p)
 	if len(findings) == 0 && len(outputFindings) == 0 {
 		// The rebuilt form compacts whitespace, so it differs from the original
 		// bytes even when nothing was redacted — and the original is what a clean
@@ -251,7 +241,7 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 		// whitespace exists only in the original, so the bytes that will actually be
 		// written need their own scan before the document can be called clean
 		// (#10082).
-		sanitizedOut, outputFindings = redactJSONOutput(body, pre, p)
+		sanitizedOut, outputFindings = redactJSONOutput(body, p)
 	}
 	findings = append(findings, outputFindings...)
 	if len(findings) == 0 {
@@ -273,514 +263,6 @@ var decodedViewNormalizer = NewUnicodeNormalizer()
 // pattern the value scan uses, compiled once here so the pre-walk check and the
 // rebuilder cannot drift.
 var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
-
-// pemBeginLiteral is the literal every private-key block starts with. The
-// prose-mention guard replaces it with a sentinel to hold a mentioned block out
-// of a whole-value scan, so the literal is named once here rather than repeated
-// at each use.
-const pemBeginLiteral = "-----BEGIN"
-
-// splitPEMProseRe matches three or more alphabetic words separated by spaces or
-// tabs on one line: a phrase a person wrote, not a PEM body or a two-word field
-// name. A PEM body holds base64 runs with no interior whitespace, and a body
-// split across JSON leaves is separated by newlines, so three words is the shape
-// that tells a review quoting the two markers from a key split across members
-// (review findings on #10082). Two words are not enough: an object key such as
-// "part one" must not make a span of real body chunks read as prose.
-var splitPEMProseRe = regexp.MustCompile(`[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}`)
-
-// splitPEMBodyRunRe matches a maximal run of characters a private-key body is
-// made of. '/' is deliberately not in the class, whatever the base64 alphabet
-// says: a PEM body line is a contiguous run with no interior '/', while a file
-// path is segments joined by '/', so excluding it shatters a path into its
-// segments however long the path is, while a real body line stays one long run
-// (review finding on #10082 — the class used to include '/', so a long path
-// between two prose marker mentions read as a body line). '.' and '_' are not
-// base64 either, so a dotted path or an underscored identifier breaks the same
-// way. The 8-run minimum is where a run stops being word-sized; the shape test
-// in pemBodyRunIsKeyMaterial then decides whether it is key material, because
-// length alone cannot tell a commit SHA, a hex ID or a long identifier from key
-// material.
-//
-// A run is only one of the shapes a chunk of body can take, which is why
-// pemBodyHasKeyMaterial also reads the span line by line: a slash-bearing body
-// line whose '/'-separated segments are each shorter than eight characters
-// yields no qualifying run, and a body diced across leaves into chunks shorter
-// than eight characters yields no run at all, yet both are key material once
-// their material is judged as one piece (review findings on #10082).
-var splitPEMBodyRunRe = regexp.MustCompile(`[A-Za-z0-9+=]{8,}`)
-
-// isHexToken reports whether s is entirely hexadecimal. Base64 draws from 64
-// characters and hex from 22 of them, so sixteen or more characters of real key
-// material spelling nothing outside [0-9A-Fa-f] has odds around one in a
-// billion, while a commit SHA, a Git object ID or any other hash a review
-// quotes is hexadecimal by construction. A hex run is therefore read as a hash
-// or an ID by the line tests, never as a body chunk — with one exception: hex
-// characters are valid base64, so a whole-hex span at a body's scale is
-// re-weighed as an encoded body by pooledShape in pemBodyHasKeyMaterial
-// (review findings on #10082).
-func isHexToken(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case '0' <= c && c <= '9', 'a' <= c && c <= 'f', 'A' <= c && c <= 'F':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// pemBodyRunIsKeyMaterial reports whether a base64 run reads as private-key body
-// rather than as the paths, identifiers and hex tokens review output carries
-// between findings. A run that matched splitPEMBodyRunRe is already at least
-// eight base64 characters with no '/', '.', '_' or space; that is not enough on
-// its own, so one of two shapes must also hold (review findings on #10082):
-//
-//   - majority non-lowercase. Base64 of random bytes — which key bodies are,
-//     DER-encoded or not — draws about 59% of its characters from the
-//     non-lowercase part of the alphabet, so real body material sits well
-//     above half whatever the key type: RSA-sized DER additionally begins
-//     with the base64 of 0x30 0x82, which spells the all-capitals "MII…",
-//     but EC SEC1 keys start "MHcC", Ed25519 PKCS#8 keys "MC4C", and OpenSSH
-//     bodies start "b3Bl", which is not DER at all — the majority is the
-//     property the test depends on, not the RSA prefix. An English word, a
-//     lowercase path segment or a camelCase identifier (mostly lowercase
-//     letters) does not sit above half;
-//   - or at least sixteen characters holding both a letter and a digit, '+'
-//     or '=': the shape of a whole base64 chunk. Below that bound a run is no
-//     more telling than an eight-character abbreviated commit SHA, and an
-//     all-digit run is a timestamp or an ID rather than body material.
-//
-// A run that is entirely hexadecimal is never key material, whatever its length
-// or case: isHexToken explains why — with the whole-hex exception weighed
-// separately by pooledShape, at a body's scale. A full commit SHA between two
-// prose marker mentions is therefore ordinary review content, not a split key,
-// and the document that quotes it stays intact (review finding on #10082).
-//
-// A run that holds neither shape is treated as prose even when the span around
-// it matches the word rule, because the alternative drops a legitimate review
-// that quotes an identifier between two marker mentions. The cost runs the other
-// way too: key material diced into runs shorter than eight characters, or into
-// lowercase digit-free runs of eight to fifteen, can still be read as prose.
-// That residue is why #10084 masks a split body member by member from a decoded
-// view instead of trusting this classification to catch every dicing.
-func pemBodyRunIsKeyMaterial(run string) bool {
-	if isHexToken(run) {
-		return false
-	}
-	var upper, letters, digits int
-	for i := 0; i < len(run); i++ {
-		switch c := run[i]; {
-		case 'A' <= c && c <= 'Z':
-			upper++
-			letters++
-		case 'a' <= c && c <= 'z':
-			letters++
-		default: // '0'-'9', '+' and '='
-			digits++
-		}
-	}
-	if 2*upper > len(run) {
-		return true
-	}
-	return len(run) >= 16 && letters > 0 && digits > 0
-}
-
-// pemBodyMaterial extracts the base64 material of one line of a marker span:
-// the characters a private-key body is made of, with everything that carries
-// none of it dropped. '/' is the one that matters: it is a valid base64
-// character, so a real body line can hold it, but it is also what joins the
-// segments of a file path, which is why splitPEMBodyRunRe excludes it. Dropping
-// it here instead lets a slash-bearing body line be judged as one piece while a
-// path is still judged by its letters and digits — lowercase words either way —
-// so the path false positive the '/' exclusion fixed does not come back (review
-// finding on #10082).
-func pemBodyMaterial(line string) string {
-	out := make([]byte, 0, len(line))
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		switch {
-		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9', c == '+', c == '=':
-			out = append(out, c)
-		}
-	}
-	return string(out)
-}
-
-// majorityNonLowercase reports whether more than half of material is not a
-// lowercase letter. Base64 of random bytes — which key bodies are, DER-encoded
-// or not — is about 59% non-lowercase, so real body material sits above half
-// whatever the key type: RSA-sized DER bodies open with the all-capitals "MII…"
-// prefix, but EC SEC1 bodies start "MHcC" and Ed25519 PKCS#8 bodies "MC4C",
-// and it is the majority that is the property, not the RSA prefix. A path, a
-// camelCase identifier or a lowercase word list sits far below it. Callers
-// pass the material pemBodyMaterial extracted, so separators are already gone.
-func majorityNonLowercase(material string) bool {
-	nonLower := 0
-	for i := 0; i < len(material); i++ {
-		if !('a' <= material[i] && material[i] <= 'z') {
-			nonLower++
-		}
-	}
-	return 2*nonLower > len(material)
-}
-
-// pemBodyHasKeyMaterial reports whether the span between the markers carries
-// material that reads as private-key body rather than as the prose, paths,
-// identifiers and hex tokens review output carries between findings. It reads
-// the span line by line, the way the span is laid out: a chunk of body split
-// across JSON leaves sits on a line of its own with no interior whitespace,
-// while the sentence a review writes between two marker mentions carries
-// spaces. Interior whitespace alone does not make a line prose, though: a
-// dicing can lay its groups out space-separated on one line, or pad each chunk
-// with a prose word, so such a line is first judged by the material its
-// whitespace hides — whole, and as short per-word fragments that pool — and
-// only then treated as the prose that ends a run of short chunks (review
-// findings on #10082).
-//
-// A solid line — no interior whitespace — is judged by the base64 material
-// pemBodyMaterial extracts from it, and a whitespace line by the same material
-// with its spaces and tabs removed:
-//
-//   - a line whose material is entirely hexadecimal is a hash, an ID or a
-//     commit SHA, not body material, and is skipped by the line tests
-//     (isHexToken explains why). Its mass still counts toward the whole-hex
-//     rule in pooledShape, because hex characters are valid base64 and a body
-//     hex-encoded between the markers is only "hashes" line by line;
-//   - a line whose material is at least eight characters is shape-tested on its
-//     own: it is key material when more than half of the material is not a
-//     lowercase letter. Base64 of random bytes is about 59% non-lowercase, so
-//     real body material sits above half whatever the key type — RSA-sized
-//     DER bodies open all-capitals ("MII…"), EC SEC1 bodies and Ed25519
-//     PKCS#8 bodies open "MHcC"/"MC4C", and OpenSSH bodies are not DER at all
-//     — while a path, a camelCase identifier or a lowercase word list sits
-//     far below it. There is deliberately no letters-and-digits branch
-//     here: a versioned path such as go/pkg/mod/golang.org/x/tool@v0.28.0 has
-//     letters and digits in its material and is not key material, and its runs
-//     are too short for the single-run test to catch it either;
-//   - a line whose material is shorter than eight characters — below the
-//     single-run minimum — is held with its neighbours: consecutive short
-//     materials are joined, and once the join reaches sixteen characters it is
-//     shape-tested like a run (majority non-lowercase, or letters and digits
-//     and not hex). A body diced across leaves into short chunks reassembles
-//     through the join — four four-character chunks spell "MIIEowIBAAKCAQEA" —
-//     while a list of object keys does not, because lowercase words fail the
-//     shape test however many of them join. A prose line ends the join, so
-//     chunks on either side of a sentence are not pooled;
-//   - because a prose member can be interleaved between chunk groups — an
-//     output that dices a body and pads every group with a three-word note
-//     keeps each join under the bound — the short materials are also pooled
-//     across the whole span, and the pool is tested with the conservative
-//     shape alone: majority non-lowercase and not hex, with no
-//     letters-and-digits branch, so a short digit-bearing field name cannot
-//     tip a pooled word list over the line. Only chunk-shaped material enters
-//     the pool — at least two non-lowercase characters and not a hexadecimal
-//     token, the same gate a padded line's fragments pass — so padding a body
-//     with a list of short lowercase words cannot dilute the pool's majority
-//     (review finding on #10082). An unmodified key body cannot be
-//     partitioned entirely into pieces that read majority lowercase — base64
-//     draws 26 of its 64 characters from lowercase, so a real body holds well
-//     over half non-lowercase characters and some piece or some pool of them
-//     carries that majority — so dicing and interleaving do not evade the
-//     check. The price is that a span holding sixteen or more characters of
-//     short non-lowercase leaves, a run of ALL-CAPS field names for example,
-//     fails closed, which errs the way the rest of the sanitizer does.
-//
-// The residue is narrower than the single-run test's but real: short hex
-// quoted as words or diced below the whole-hex rule's bounds — a review's
-// hashes and ids, and dicings whose pooled material never reaches sixteen
-// characters — plus shapes small enough to stay under them. A whole body
-// hex-encoded between the markers no longer rides the exemption once its hex
-// mass reaches a body's scale (minHexBodyChars) and dominates the span's
-// material, so what remains outside is the prose and sub-body-scale side the
-// exemption exists for. #10084 masks a split body member by member from a
-// decoded view instead of trusting this classification to catch every dicing.
-// minHexBodyChars is the smallest whole-hex mass a marker span's material must
-// carry before the hex can be read as an encoded body rather than as hashes a
-// review quotes: a DER-encoded RSA body runs to hundreds of hex characters,
-// while a quoted SHA-1 is forty and a SHA-256 sixty-four. See pooledShape in
-// pemBodyHasKeyMaterial (review finding on #10082).
-const minHexBodyChars = 128
-
-func pemBodyHasKeyMaterial(body string) bool {
-	var (
-		joined       strings.Builder
-		nonLower     int
-		letters      int
-		digits       int
-		joinedChars  int
-		pooled       strings.Builder
-		poolNonLower int
-		poolChars    int
-		// hexChars counts the chunk-shaped material that a padded line's
-		// fragments carry but the hex gate keeps out of the pool: hex
-		// characters are valid base64, so that material is body-shaped when
-		// anything else pools beside it (see pooledShape).
-		hexChars int
-		// hexBody tracks the span's hex mass from the long solid hex lines: hex
-		// characters are valid base64, so a body that was hex-encoded between
-		// the markers reads as nothing but "hashes" to the line tests while
-		// holding a whole recoverable key (see pooledShape).
-		hexBody int
-	)
-	// shape judges one run of consecutive short chunks: both shapes are
-	// available to it, because everything in it sits on adjacent lines the way
-	// a dicing lays out its chunks.
-	shape := func() bool {
-		s := joined.String()
-		if joinedChars < 16 || isHexToken(s) {
-			return false
-		}
-		if 2*nonLower > joinedChars {
-			return true
-		}
-		return letters > 0 && digits > 0
-	}
-	// pooledShape judges the whole span's short material at once. Only the
-	// conservative shape is available to it: pooling crosses prose lines, so a
-	// letters-and-digits branch would let one short digit-bearing field name
-	// turn a pooled list of ordinary keys into key material.
-	//
-	// Hexadecimal material joins the balance through hexChars rather than the
-	// majority count, because hex alone is the declared hash residue — a
-	// review quoting a SHA between the markers must stay intact. But hex
-	// beside chunk-shaped material is a dicing whose bulk stops reading as
-	// base64 only where it spells hex, and it kept the recoverable material
-	// clear while non-hex prefix chunks pooled under the bound (review finding
-	// on #10082). The mixed rule fails that span closed; a sentence quoting
-	// short hex words has no chunk-shaped material pooling beside them.
-	//
-	// hexBody is the same reasoning at the scale of a whole body. An encoded
-	// key spells its entire body as hex — hundreds of characters on long
-	// solid lines — and the hash exemption read every such line as an ID, so
-	// a hex-encoded key between two markers came back with a single prose
-	// sentence as its only other content and was exempted whole, where the
-	// base redacted every PEM block unconditionally (review finding on
-	// #10082). Two bounds hold the quoted-hash side of the exemption: the hex
-	// mass must reach a body's smallest real scale — an RSA body is hundreds
-	// of hex characters, a quoted SHA forty to sixty-four (minHexBodyChars) —
-	// and it must dominate the span's material. Material is what the chunk
-	// gates admitted — the pool and the counted hex — never the prose around
-	// it: lowercase padding is what the pool gate exists to ignore, and
-	// letting it dilute the share re-opened the bypass for a body padded
-	// with half as much prose (review finding on #10082).
-	pooledShape := func() bool {
-		s := pooled.String()
-		if poolChars >= 16 && !isHexToken(s) && 2*poolNonLower > poolChars {
-			return true
-		}
-		if poolChars > 0 && poolChars+hexChars >= 16 {
-			return true
-		}
-		if hexBody < minHexBodyChars {
-			return false
-		}
-		material := hexBody + poolChars + hexChars
-		return 3*hexBody >= 2*material
-	}
-	for _, line := range strings.Split(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.ContainsAny(trimmed, " \t") {
-			// A line with interior whitespace is usually the sentence a review
-			// writes between two marker mentions, but a dicing can also lay
-			// its groups out space-separated on one line: the groups never
-			// form a qualifying run and the line used to be skipped whole, so
-			// a body diced that way read as prose and its recoverable
-			// material came back in clear text (review finding on #10082).
-			// The line is therefore judged by the material its whitespace
-			// hides, with the same majority test a solid line gets. A
-			// sentence stays exempt because its stripped material is majority
-			// lowercase, and a hash quoted inside one stays exempt because
-			// isHexToken still sees the material whole.
-			if material := pemBodyMaterial(trimmed); len(material) >= 8 && !isHexToken(material) &&
-				majorityNonLowercase(material) {
-				return true
-			}
-			// A dicing can also pad each chunk with a prose word on the same
-			// line — "part: MIIE" — so the stripped material is half prose,
-			// fails the majority test, and no group reaches the run minimum
-			// (review finding on #10082). The line's fragments below the run
-			// minimum are pooled like the short material of a solid line — a
-			// fragment of eight or more characters is an unbroken run in the
-			// raw text and belongs to the single-run test, which is also what
-			// keeps serialized framing from gluing chunks into one giant
-			// fragment — gated on the shape that tells a chunk from a prose
-			// word: at least two of its characters not lowercase, whatever
-			// the fragment's length — a capitalized word carries one and an
-			// all-lowercase word none, while base64 draws more than half its
-			// alphabet from non-lowercase. The length minimum the gate once
-			// carried excluded a body diced into two- and three-character
-			// chunks from the pool entirely, however much of it there was,
-			// which went beyond the sub-bound residue the exemption declares
-			// (review finding on #10082). Fragments are also skipped when
-			// hexadecimal, so a hash quoted in the sentence stays out. The
-			// pool keeps its conservative majority shape, so prose words that
-			// do pool cannot turn a span into key material on their own.
-			for _, field := range strings.Fields(trimmed) {
-				fragment := pemBodyMaterial(field)
-				if len(fragment) >= 8 {
-					// An unbroken eight-character run belongs to the
-					// single-run test; when it is hex it is also an encoded
-					// body's natural line width, so its mass counts toward
-					// the whole-hex rule in pooledShape.
-					if isHexToken(fragment) {
-						hexBody += len(fragment)
-					}
-					continue
-				}
-				fragmentNonLower := 0
-				for i := 0; i < len(fragment); i++ {
-					if !('a' <= fragment[i] && fragment[i] <= 'z') {
-						fragmentNonLower++
-					}
-				}
-				if isHexToken(fragment) {
-					// Hexadecimal characters are valid base64, so a hex-shaped
-					// fragment is a hash only while nothing chunk-shaped pools
-					// beside it. A dicing whose bulk spells hex — short non-hex
-					// prefix chunks followed by hex-looking chunks — passed
-					// neither shape test on its own and the block was exempted
-					// as prose (review finding on #10082), so a chunk-shaped
-					// hex fragment is counted here and pooledShape joins it to
-					// the pool's bound as soon as any real chunk pools.
-					// Lowercase hex is a prose word shape — cafe, beef — and
-					// is not counted at all.
-					if fragmentNonLower >= 2 {
-						hexChars += len(fragment)
-					}
-					continue
-				}
-				if fragmentNonLower < 2 {
-					continue
-				}
-				pooled.WriteString(fragment)
-				poolChars += len(fragment)
-				poolNonLower += fragmentNonLower
-			}
-			// A prose line ends the run of short chunks around it.
-			if shape() {
-				return true
-			}
-			joined.Reset()
-			joinedChars, nonLower, letters, digits = 0, 0, 0, 0
-			continue
-		}
-		material := pemBodyMaterial(trimmed)
-		switch {
-		case material == "":
-			continue
-		case len(material) >= 8 && isHexToken(material):
-			// A hash, an ID or a commit SHA: not body material — but hex
-			// characters are valid base64, so the mass still counts toward
-			// the whole-hex rule in pooledShape, where only a body's scale
-			// of hex weighs against the exemption.
-			hexBody += len(material)
-			continue
-		case len(material) >= 8:
-			// Majority non-lowercase is the shape of base64, not of a path
-			// or an identifier: pemBodyMaterial has already dropped the
-			// separators, so the counts are over the material itself.
-			if majorityNonLowercase(material) {
-				return true
-			}
-		default:
-			// Short materials feed both the run they sit in and the pool,
-			// but the pool only from material chunk-shaped enough to be a
-			// diced body's piece: a padding line written as a list of short
-			// lowercase words — one word per line, so every line is short
-			// and solid — pooled them too, and enough of them diluted the
-			// pool's majority until a diced body read as prose and was
-			// exempted with its recoverable material (review finding on
-			// #10082). The gate is the same one a padded line's fragments
-			// pass: at least two non-lowercase characters, and not a
-			// hexadecimal token.
-			joined.WriteString(material)
-			joinedChars += len(material)
-			materialNonLower := 0
-			for i := 0; i < len(material); i++ {
-				switch c := material[i]; {
-				case 'A' <= c && c <= 'Z':
-					nonLower++
-					letters++
-					materialNonLower++
-				case 'a' <= c && c <= 'z':
-					letters++
-				default:
-					nonLower++
-					digits++
-					materialNonLower++
-				}
-			}
-			if isHexToken(material) || materialNonLower < 2 {
-				// Chunk-shaped hex stays out of the majority pool — hex alone
-				// is the declared hash residue — but solid hex lines count
-				// toward the pool's bound exactly like a padded line's hex
-				// fragments, so a dicing that mixes them with short non-hex
-				// chunks cannot slice its material below both shape tests
-				// (review finding on #10082). Lowercase material — a hex word
-				// such as cafe — carries no chunk shape and counts nowhere.
-				if isHexToken(material) && materialNonLower >= 2 {
-					hexChars += len(material)
-				}
-				continue
-			}
-			pooled.WriteString(material)
-			poolChars += len(material)
-			poolNonLower += materialNonLower
-		}
-	}
-	if shape() {
-		return true
-	}
-	return pooledShape()
-}
-
-// pemBlockIsProse reports whether a matched private-key block is prose that only
-// names the markers. A PEM body holds base64 runs with no interior whitespace,
-// and a body split across JSON leaves is separated by newlines, so three words
-// between the markers mean a mention rather than a key — unless the span also
-// carries key material: a qualifying run anywhere in it (review findings on
-// #10082), or material that reads as a body line or as diced chunks when the
-// span is read line by line, which pemBodyHasKeyMaterial decides.
-func pemBlockIsProse(block string) bool {
-	body, ok := splitPEMBody(block)
-	if !ok || !splitPEMProseRe.MatchString(body) {
-		return false
-	}
-	for _, run := range splitPEMBodyRunRe.FindAllString(body, -1) {
-		if pemBodyRunIsKeyMaterial(run) {
-			return false
-		}
-	}
-	return !pemBodyHasKeyMaterial(body)
-}
-
-// splitPEMBody returns the text between a matched block's BEGIN and END markers:
-// everything after the BEGIN line's closing ----- and before the END marker.
-func splitPEMBody(block string) (string, bool) {
-	begin := strings.Index(block, "-----BEGIN")
-	if begin < 0 {
-		return "", false
-	}
-	rest := block[begin+len("-----BEGIN"):]
-	lineEnd := strings.Index(rest, "-----")
-	if lineEnd < 0 {
-		return "", false
-	}
-	rest = rest[lineEnd+len("-----"):]
-	end := strings.Index(rest, "-----END")
-	if end < 0 {
-		return "", false
-	}
-	return rest[:end], true
-}
 
 // decodedLeafView flattens every string in doc — object keys and scalar values,
 // in document order — into the decoded text a reader would see, joined by
@@ -833,100 +315,26 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 	return view.String(), bounds
 }
 
-// encodedLeafSpans returns the byte range of each string token in doc's
-// encoded form, in document order — the same token sequence decodedLeafView
-// flattens, so index i here is index i of that view's bounds. A range starts
-// where the previous token ended, which for the compact rebuilt document is
-// the token's own first byte; leading whitespace in a pretty-printed original
-// only widens a range leftward, and a match still maps to the leaf whose
-// bytes carry it.
-func encodedLeafSpans(doc []byte) [][2]int {
-	dec := json.NewDecoder(bytes.NewReader(doc))
-	dec.UseNumber()
-	var spans [][2]int
-	for {
-		start := dec.InputOffset()
-		tok, err := dec.Token()
-		if err != nil {
-			break
-		}
-		if _, ok := tok.(string); ok {
-			spans = append(spans, [2]int{int(start), int(dec.InputOffset())})
-		}
-	}
-	return spans
-}
-
-// splitPEMPrecheck is what the decoded-leaf-view pass over a document decides
-// before the token walk rewrites anything: whether the document must fail
-// closed for a private-key block the walk cannot mask in place, and which leaf
-// ranges that pass classified as prose mentions.
-type splitPEMPrecheck struct {
-	// split reports that the document carries a block the leaf walk cannot
-	// mask in place, so the document fails closed before the walk runs.
-	split bool
-	// proseSpans holds the first and last leaf index of every view match that
-	// reads as prose, keyed as a range for lookup against a rebuilt match's
-	// own leaf range (guardPEMProseMentions).
-	proseSpans map[[2]int]bool
-	// leaves is the number of string tokens the view flattened. The rebuilt
-	// document's string tokens correspond to them one for one — the walk
-	// rewrites values but never adds, removes or reorders a member — unless a
-	// redacted number was rewritten as a string, so a leaf-count mismatch
-	// disables the prose exemption instead of letting a shifted range exempt
-	// the wrong span.
-	leaves int
-}
-
-// precheckSplitPEM reports whether the document carries a private-key block that
-// crosses a leaf boundary. A JSON string literal cannot contain a raw quote, so a
-// match that spans one necessarily runs from a marker in one leaf to a marker in
-// another, and the walk cannot mask it leaf by leaf. The check runs on the decoded
-// and normalized view: the leaf walk masks a marker stored under a sensitive-named
-// key, so after the walk the rebuilt-document backstop sees only the body and the
-// surviving marker and would return the key material in clear text; and a marker
-// written with a JSON escape or an invisible character only reads as a marker
-// after decoding and normalization (review findings on #10082). A block that
-// lives inside a single leaf is left to the walk, which masks it in place.
-//
-// A cross-leaf match is only treated as a split key when the text between its
-// markers reads like key material. Two findings that each quote one marker are
-// ordinary review prose, not a key: failing the whole document closed for them
-// would drop a legitimate review once the sanitizer is wired in (review finding
-// on #10082). Prose between the markers means a mention, unless it also carries
-// a base64 run long enough to be a body line. Each prose match's leaf range is
-// recorded for the rebuilt-document backstop: the walk can mask the prose that
-// earned the exemption, and the backstop compares the reshaped mention's own
-// leaf range against the range the view judged (review finding on #10082).
-func precheckSplitPEM(doc []byte) splitPEMPrecheck {
+// precheckSplitPEM reports whether the document carries a private-key block
+// that crosses a leaf boundary. A JSON string literal cannot contain a raw
+// quote, so such a match runs from a marker in one leaf to a marker in another,
+// and the leaf walk cannot mask it in place. The check runs on the decoded and
+// normalized view: the walk masks a marker stored under a sensitive key, after
+// which the rebuilt-document backstop sees only the body, and a marker written
+// with a JSON escape or an invisible character only reads as a marker once
+// decoded and normalized. A block inside one leaf is left to the walk.
+func precheckSplitPEM(doc []byte) bool {
 	view, bounds := decodedLeafView(doc)
-	if view == "" {
-		return splitPEMPrecheck{}
-	}
-	pre := splitPEMPrecheck{leaves: len(bounds)}
 	for _, match := range splitPEMBlockRe.FindAllStringIndex(view, -1) {
-		first, last := matchLeafRange(match, bounds)
-		if pemBlockIsProse(view[match[0]:match[1]]) {
-			if pre.proseSpans == nil {
-				pre.proseSpans = map[[2]int]bool{}
-			}
-			pre.proseSpans[[2]int{first, last}] = true
-			continue
-		}
-		if first < 0 || first != last {
-			// A match that touches no leaf, or more than one, is not a block
-			// the walk can mask in place.
-			pre.split = true
-			return pre
+		if first, last := matchLeafRange(match, bounds); first < 0 || first != last {
+			return true
 		}
 	}
-	return pre
+	return false
 }
 
 // matchLeafRange returns the first and last leaf whose bounds overlap the
-// match, or (-1, -1) when the match touches no leaf. A match runs from a
-// marker in its first leaf to a marker in its last and covers every leaf
-// between them, so the pair identifies the span the match was judged on.
+// match, or (-1, -1) when the match touches no leaf.
 func matchLeafRange(match []int, bounds [][2]int) (int, int) {
 	first, last := -1, -1
 	for i, b := range bounds {
@@ -952,136 +360,28 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 	return append(encoded, tail...)
 }
 
-// redactJSONOutput scans the rebuilt form of a document for secrets that only
-// appear in the serialized form. Callers pass the walk's rebuilt document rather
-// than the bytes received, so a marker or value written with a JSON escape is
-// still seen as the text it decodes to; they write the original bytes instead
-// when the scan finds nothing. Such a match does not map to a single leaf, so it
-// is applied only when the redacted text is still valid JSON; otherwise the
-// document fails closed with a valid marker. clean is returned unchanged when
-// the scan finds nothing.
-//
-// Registered runtime values are masked before anything else, against the bytes
-// as received, because the prose-mention guard that follows edits those bytes:
-// it holds a mentioned block out of the private-key scan by replacing its
-// leading marker with a sentinel, and a registered value that spans JSON
-// framing and overlaps that marker can then no longer be found — the guarded
-// scans would report nothing and the document would be called clean with the
-// secret in it (review finding on #10082). Masking first leaves the guard's
-// exemption working exactly as before for content that is not a secret.
-//
-// Only whole-value patterns run here. The leaf walk has already applied the
-// value patterns to the decoded document, so a value match on the re-encoded
-// bytes is a redaction placeholder followed by JSON escape characters rather
-// than a secret, and masking it again would drop both the placeholder's prefix
-// and a non-secret backslash (#5705).
-//
-// A private-key run that only brackets prose mentions of the markers never
-// reaches this scan as a finding while the prose is still readable: the
-// redactor skips a prose-only block, so it cannot be masked, and a document
-// that merely talks about PEM headers is returned unchanged instead of failing
-// closed (review finding on #10082). The walk can destroy that prose before
-// this scan sees it — a mention under a sensitive-named key is masked to a
-// placeholder — so the prose decision the pre-walk view made is carried in
-// through pre and a rebuilt match covering the same leaves as a
-// prose-classified view match is held out of the scan
-// (guardPEMProseMentions). A private-key finding that survives that guard is
-// a block spanning JSON framing the walk could not mask in place, and the
-// document fails closed naming the split key rather than a generic syntax
-// failure, so an operator alert states the real cause (review finding on
-// #10082).
-func redactJSONOutput(clean []byte, pre splitPEMPrecheck, p *Pipeline) ([]byte, []Finding) {
-	masked, runtimeFindings := p.maskRuntimeSecrets(string(clean))
-	text, restore := guardPEMProseMentions([]byte(masked), pre)
-	res := p.scanWholeValueSecrets(text)
-	if len(runtimeFindings) == 0 && len(res.Findings) == 0 {
+// redactJSONOutput scans a serialized document for the whole-value secrets a
+// leaf scan cannot see: a registered runtime value or a private-key block that
+// spans JSON framing. Only whole-value patterns run, because a value pattern
+// over re-encoded bytes matches a placeholder plus escape characters (#5705).
+// A private-key match spans framing the walk could not mask in place, so the
+// document fails closed naming the split key; any other rewrite is kept only
+// if the result is still valid JSON. clean is returned unchanged when the scan
+// finds nothing.
+func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
+	res := p.scanWholeValueSecrets(string(clean))
+	if len(res.Findings) == 0 {
 		return clean, nil
 	}
-	if res.Sanitized == "" {
-		// The whole-value scan rewrote nothing; the bytes to write back are
-		// the guarded text the runtime pass already masked.
-		res.Sanitized = text
-	}
-	if restore != nil {
-		// The guarded markers are written back before the sanitized text is
-		// validated or returned, so no sentinel reaches the output.
-		res.Sanitized = restore(res.Sanitized)
-	}
-	findings := append(runtimeFindings, res.Findings...)
-	for _, finding := range findings {
-		// A private-key block that survives the leaf walk spans JSON framing,
-		// so it cannot be masked in place without breaking the document.
+	for _, finding := range res.Findings {
 		if finding.Name == "private_key" {
-			return []byte(failClosedSplitPEMJSON), findings
+			return []byte(failClosedSplitPEMJSON), res.Findings
 		}
 	}
 	if res.Sanitized == "" || !json.Valid([]byte(res.Sanitized)) {
-		return []byte(failClosedInvalidJSON), findings
+		return []byte(failClosedInvalidJSON), res.Findings
 	}
-	return []byte(res.Sanitized), findings
-}
-
-// guardPEMProseMentions holds the markers of a prose-mentioned private-key
-// block out of the whole-value scan run over clean — the rebuilt form of the
-// document pre was computed from, or that document's original bytes — and
-// returns the function that writes the markers back into the scan's output.
-// The walk can mask the prose that earned a mention its exemption (a mention
-// under a sensitive-named key becomes a placeholder), so the scan over the
-// rebuilt bytes would otherwise match the mention's markers and fail the
-// document closed for content that holds no key (review finding on #10082).
-//
-// A mention is identified by the leaf range its match covers. The walk
-// rewrites leaf values but never adds, removes or reorders a member, so the
-// rebuilt document's string tokens correspond to the pre-walk view's leaves
-// one for one, and a match covering the same leaves as a prose-classified
-// view match is that mention reshaped by masking. A match covering any other
-// range — the walk masked an END marker, so the rebuilt match pairs a
-// mention's BEGIN with a later END and spans leaves no view match was judged
-// on — is left in for the scan to fail closed, which is what keeps key
-// material sitting between two mentions from riding an exemption. The leaf
-// count guards the correspondence itself (splitPEMPrecheck.leaves).
-//
-// Guarding replaces only the match's leading -----BEGIN with a sentinel the
-// private-key pattern cannot match, so every other byte of the mention stays
-// available to the scan: a registered runtime value that spans framing inside
-// the mention is still masked, and the marker is written back afterwards.
-// clean is returned unchanged with a nil restore when there is nothing to
-// guard.
-func guardPEMProseMentions(clean []byte, pre splitPEMPrecheck) (string, func(string) string) {
-	text := string(clean)
-	if len(pre.proseSpans) == 0 || !strings.Contains(text, pemBeginLiteral) {
-		return text, nil
-	}
-	spans := encodedLeafSpans(clean)
-	if len(spans) != pre.leaves {
-		return text, nil
-	}
-	var (
-		guarded  strings.Builder
-		restores []string
-		cursor   int
-	)
-	for _, match := range splitPEMBlockRe.FindAllStringIndex(text, -1) {
-		first, last := matchLeafRange(match, spans)
-		if !pre.proseSpans[[2]int{first, last}] {
-			continue
-		}
-		sentinel := fmt.Sprintf("\x00pem mention %d\x00", len(restores)/2)
-		guarded.WriteString(text[cursor:match[0]])
-		guarded.WriteString(sentinel)
-		restores = append(restores, sentinel, text[match[0]:match[0]+len(pemBeginLiteral)])
-		cursor = match[0] + len(pemBeginLiteral)
-	}
-	if len(restores) == 0 {
-		return text, nil
-	}
-	guarded.WriteString(text[cursor:])
-	return guarded.String(), func(s string) string {
-		for i := 0; i < len(restores); i += 2 {
-			s = strings.ReplaceAll(s, restores[i], restores[i+1])
-		}
-		return s
-	}
+	return []byte(res.Sanitized), res.Findings
 }
 
 // SanitizeJSONLines sanitizes newline-delimited JSON one record at a time,
@@ -1664,7 +964,7 @@ func writeJSONString(buf *bytes.Buffer, s string) error {
 // empty was removed entirely, so it is replaced with a placeholder rather than
 // kept as-is.
 func sanitizeJSONKey(key string, p *Pipeline) (string, []Finding) {
-	res := p.scanJSONLeaf(key)
+	res := p.Scan(key)
 	if len(res.Findings) == 0 {
 		return key, nil
 	}
@@ -1679,7 +979,7 @@ func sanitizeJSONKey(key string, p *Pipeline) (string, []Finding) {
 // object key, used to mask values whose key name marks them as sensitive even
 // when the value itself matches no secret pattern.
 func sanitizeJSONString(value, memberKey string, p *Pipeline) (string, []Finding) {
-	res := p.scanJSONLeaf(value)
+	res := p.Scan(value)
 	out := value
 	var findings []Finding
 	rewritten := len(res.Findings) > 0

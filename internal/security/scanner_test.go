@@ -212,186 +212,26 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "MIIEpAIBAAK")
 	})
 
-	t.Run("private key diced into space-separated groups is redacted", func(t *testing.T) {
-		// A dicing can lay its groups out space-separated on one line. The
-		// groups never form an eight-character run, and the line's interior
-		// whitespace used to make the whole span read as prose, so the
-		// recoverable body came back in clear text on the text path (review
-		// finding on #10082). The line is now judged by its
-		// whitespace-stripped material, which a real body keeps majority
-		// non-lowercase however it is grouped, with or without a prose line
-		// beside it. The markers are spelled by concatenation so a secret
-		// scanner does not read the fixture as a real key.
-		const body = "MIIE pAIB AAKC AQEA 0123 4567 89ab cdef ghij klmn"
+	t.Run("private key body survives a value mask that ate its marker", func(t *testing.T) {
+		// The END marker is also a json_field value, so its mask eats the
+		// marker and the block never matches; the body is masked anyway.
 		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
 		end := "-----END RSA" + " PRIVATE KEY-----"
-		for _, input := range []string{
-			begin + "\n" + body + "\n" + end,
-			begin + "\nnote this is fine\n" + body + "\n" + end,
-		} {
-			result := r.Scan(input)
-			assert.False(t, result.Safe, "input: %q", input)
-			assert.True(t, hasFinding(result, "private_key"), "input: %q", input)
-			assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]", "input: %q", input)
-			for _, group := range strings.Fields(body) {
-				assert.NotContains(t, result.Sanitized, group, "a diced group must not survive: %q", input)
-			}
-		}
+		input := "note: " + begin + "\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7\n" + `"token": "` + end + `"`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "private_key"))
+		assert.True(t, strings.HasPrefix(result.Sanitized, "note: [REDACTED PRIVATE KEY]"), result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "MIIBVQ")
 	})
 
-	t.Run("text PEM masking does not depend on the body classifier", func(t *testing.T) {
+	t.Run("prose between private key markers is masked", func(t *testing.T) {
 		input := "-----BEGIN RSA" + " PRIVATE KEY-----" +
 			"\nnote this is fine and not a key\n" +
 			"-----END RSA" + " PRIVATE KEY-----"
 		result := r.Scan(input)
 		assert.False(t, result.Safe)
 		assert.Equal(t, "[REDACTED PRIVATE KEY]", result.Sanitized)
-		require.Len(t, result.Findings, 1)
-		assert.Equal(t, "private_key", result.Findings[0].Name)
-		assert.Equal(t, "critical", result.Findings[0].Severity)
-	})
-
-	t.Run("private key diced into prose-padded chunks is redacted", func(t *testing.T) {
-		// A dicing can pad each chunk with a prose word on the same line. The
-		// line's stripped material is half prose and fails the majority test,
-		// no group reaches the eight-character run minimum, and the line used
-		// to be excluded whole, so the body came back in clear text (review
-		// finding on #10082). The line's short majority-non-lowercase
-		// fragments now pool like the short material of a solid line, whether
-		// the chunk follows the prose word or sits between two.
-		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-		end := "-----END RSA" + " PRIVATE KEY-----"
-		for _, chunks := range []string{
-			"part: MIIE\npart: owIB\npart: AAKC\npart: AQEA",
-			"note this is fine MIIE\nnote this is fine owIB\nnote this is fine AAKC\nnote this is fine AQEA",
-		} {
-			input := begin + "\nnote this is fine\n" + chunks + "\n" + end
-			result := r.Scan(input)
-			assert.False(t, result.Safe, "chunks: %q", chunks)
-			assert.True(t, hasFinding(result, "private_key"), "chunks: %q", chunks)
-			assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]", "chunks: %q", chunks)
-			for _, chunk := range []string{"MIIE", "owIB", "AAKC", "AQEA"} {
-				assert.NotContains(t, result.Sanitized, chunk, "a padded chunk must not survive: %q", chunks)
-			}
-		}
-	})
-
-	t.Run("private key diced into three-character padded chunks is redacted", func(t *testing.T) {
-		// The fragment pool's gate used to carry a length minimum — fragments
-		// of four through seven characters — so a body diced into
-		// three-character chunks never reached the pool however much of it
-		// there was. That went beyond the residue the exemption declares,
-		// which is about pooled material staying under sixteen characters,
-		// not about material the pool never sees (review finding on #10082).
-		// The gate now carries the chunk shape alone — two non-lowercase
-		// characters — with no length minimum, so the chunks pool past the
-		// bound and the block is redacted. The markers are spelled by
-		// concatenation so a secret scanner does not read the fixture as a
-		// real key.
-		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-		end := "-----END RSA" + " PRIVATE KEY-----"
-		const chunks = "part: MII\npart: Eow\npart: IBA\npart: AAK\n" +
-			"part: CAQ\npart: AwJ\npart: DAQ\npart: ABE"
-		input := begin + "\nnote this is fine\n" + chunks + "\n" + end
-		result := r.Scan(input)
-		assert.False(t, result.Safe)
-		assert.True(t, hasFinding(result, "private_key"))
-		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
-		for _, chunk := range []string{"MII", "Eow", "IBA", "AAK", "CAQ", "AwJ", "DAQ", "ABE"} {
-			assert.NotContains(t, result.Sanitized, chunk, "a three-character chunk must not survive")
-		}
-	})
-
-	t.Run("private key diced into chunks diluted by word lines is redacted", func(t *testing.T) {
-		// The pool used to take every short solid line unconditionally, so a
-		// body diced into three-character chunks could be padded with a list
-		// of one-word lowercase lines — "this", "is", "fine" — and enough of
-		// them diluted the pool's majority below half: the shape test
-		// rejected the chunks, the span read as prose, and the recoverable
-		// material came back in clear text (review finding on #10082). The
-		// pool now gates on the chunk shape the padded-line fragments get,
-		// so prose words cannot dilute it. The markers are spelled by
-		// concatenation so a secret scanner does not read the fixture as a
-		// real key.
-		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-		end := "-----END RSA" + " PRIVATE KEY-----"
-		const chunks = "MII\nthis\nIBA\nis\nAAK\nfine\nCAQ\nand\nAMI\nnot\nBQI\nat\nall\nok"
-		input := begin + "\nnote this is fine\n" + chunks + "\n" + end
-		result := r.Scan(input)
-		assert.False(t, result.Safe)
-		assert.True(t, hasFinding(result, "private_key"))
-		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
-		for _, chunk := range []string{"MII", "IBA", "AAK", "CAQ", "AMI", "BQI"} {
-			assert.NotContains(t, result.Sanitized, chunk, "a chunk must not survive a diluted pool")
-		}
-	})
-
-	t.Run("private key diced into hex-shaped chunks beside real chunks is redacted", func(t *testing.T) {
-		// Hexadecimal characters are valid base64, so material a dicing laid
-		// out as hex after its short non-hex prefix chunks need not pass
-		// either shape test: the hex fragments were skipped as hashes, the
-		// remaining pool stayed under the bound, and the span was exempted as
-		// prose with its recoverable material (review finding on #10082).
-		// Chunk-shaped hex now counts toward the pool's bound, and any real
-		// chunk pooling beside it fails the span closed. The markers are
-		// spelled by concatenation so a secret scanner does not read the
-		// fixture as a real key.
-		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-		end := "-----END RSA" + " PRIVATE KEY-----"
-		const chunks = "part: MII\npart: DE05\npart: A31E\npart: 9F7C\n" +
-			"part: 4B6D\npart: 8E12\npart: 0C5A\npart: F3B9"
-		input := begin + "\nnote this is fine go on\n" + chunks + "\n" + end
-		result := r.Scan(input)
-		assert.False(t, result.Safe)
-		assert.True(t, hasFinding(result, "private_key"))
-		for _, chunk := range []string{"MII", "DE05", "A31E", "9F7C", "4B6D", "8E12", "0C5A", "F3B9"} {
-			assert.NotContains(t, result.Sanitized, chunk, "a hex-shaped chunk must not survive")
-		}
-
-		// The prose face of the hex exemption holds: a sentence quoting short
-		// hex tokens, with nothing chunk-shaped pooling beside them, stays
-		// prose — and lowercase hex never counts at all.
-		mention := begin + "\nnote the ids CA FE BE EF cafe babe are quoted here\n" + end
-		kept := r.scanJSONLeaf(mention)
-		assert.True(t, kept.Safe, "a mention quoting hex words must stay intact: %v", kept.Findings)
-		assert.Empty(t, kept.Sanitized)
-	})
-
-	t.Run("private key hex-encoded between the markers is redacted", func(t *testing.T) {
-		// Hex characters are valid base64, so a body that was hex-encoded
-		// between the markers reads as nothing but hashes to the line tests,
-		// each long hex line skipped as an ID or a commit SHA. With one prose
-		// sentence arming the prose exemption, the whole recoverable key came
-		// back unchanged — where the base redacted every PEM block
-		// unconditionally (review finding on #10082, regression vs main). The
-		// text path masks any matched block again, classifier-independent, and
-		// the whole-hex rule re-weighs a hex mass at a body's scale as key
-		// material in the structural modes where the prose exemption still
-		// applies — the JSON leaf scan and the split-PEM pre-check. The
-		// markers are spelled by concatenation so a secret scanner does not
-		// read the fixture as a real key.
-		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
-		end := "-----END RSA" + " PRIVATE KEY-----"
-		const hexline = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
-			"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		input := begin + "\nthis is the key we found\n" + hexline + "\n" + hexline + "\n" + end
-		result := r.Scan(input)
-		assert.False(t, result.Safe)
-		assert.True(t, hasFinding(result, "private_key"))
-		assert.Equal(t, "[REDACTED PRIVATE KEY]", result.Sanitized)
-		assert.NotContains(t, result.Sanitized, hexline, "the encoded body must not survive")
-
-		// In the JSON leaf mode, where the prose exemption still governs, the
-		// quoted-hash face of it holds: a prose line quoting a commit SHA
-		// between two marker mentions stays intact, because one hash is far
-		// below a body's hex mass and sits as a minority of the span's
-		// material (the structural fail-closed face is pinned in the
-		// jsonsanitize tests).
-		sha := "abc123def456abc123def456abc123def456abc12"
-		mention := begin + "\nthe commit abc123 is " + sha + " in this line\n" + end
-		kept := r.scanJSONLeaf(mention)
-		assert.True(t, kept.Safe, "a mention quoting one SHA must stay intact: %v", kept.Findings)
-		assert.Empty(t, kept.Sanitized)
 	})
 
 	t.Run("db connection password redacted", func(t *testing.T) {

@@ -92,34 +92,7 @@ func NewSecretRedactor() *SecretRedactor {
 func (s *SecretRedactor) Name() string { return "secret_redactor" }
 
 func (s *SecretRedactor) Scan(text string) ScanResult {
-	return s.scan(text, textScan)
-}
-
-func (s *SecretRedactor) scanJSONLeaf(text string) ScanResult {
-	return s.scan(text, jsonLeafScan)
-}
-
-// maskRuntimeSecrets replaces every registered runtime value in text with the
-// whole-value mask and reports the findings.
-func (s *SecretRedactor) maskRuntimeSecrets(text string) (string, []Finding) {
-	var (
-		current  = text
-		findings []Finding
-	)
-	const masked = "***"
-	for _, secret := range runtimeSecretSnapshot() {
-		if !strings.Contains(current, secret) {
-			continue
-		}
-		findings = append(findings, Finding{
-			Scanner:  "secret_redactor",
-			Name:     "runtime_secret",
-			Severity: "critical",
-			Detail:   "Redacted runtime_secret -> " + masked,
-		})
-		current = strings.ReplaceAll(current, secret, masked)
-	}
-	return current, findings
+	return s.scan(text, false)
 }
 
 // scanWholeValueSecrets masks only the secrets whose match is the entire value:
@@ -127,19 +100,10 @@ func (s *SecretRedactor) maskRuntimeSecrets(text string) (string, []Finding) {
 // has already redacted, where a value-pattern match can be a placeholder plus
 // JSON escape characters rather than a new secret (#5705).
 func (s *SecretRedactor) scanWholeValueSecrets(text string) ScanResult {
-	return s.scan(text, jsonWholeValueScan)
+	return s.scan(text, true)
 }
 
-type redactorScanMode uint8
-
-const (
-	textScan redactorScanMode = iota
-	jsonLeafScan
-	jsonWholeValueScan
-)
-
-func (s *SecretRedactor) scan(text string, mode redactorScanMode) ScanResult {
-	wholeValueOnly := mode == jsonWholeValueScan
+func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 	result := ScanResult{Safe: true, Sanitized: text}
 	current := text
 
@@ -186,6 +150,13 @@ func (s *SecretRedactor) scan(text string, mode redactorScanMode) ScanResult {
 		}
 	}
 
+	// A value mask below can eat a private-key marker and leave the block
+	// unmatched, so the blocks are recorded first and checked afterwards.
+	var keyBlocks [][]string
+	if !wholeValueOnly {
+		keyBlocks = privateKeyPartsRe.FindAllStringSubmatch(current, -1)
+	}
+
 	// Structural patterns (capture group is the secret). In whole-value mode
 	// only private_key runs: the others capture a value out of surrounding
 	// text, which on redacted bytes can be a placeholder.
@@ -197,9 +168,6 @@ func (s *SecretRedactor) scan(text string, mode redactorScanMode) ScanResult {
 		if p.name == "private_key" {
 			matches := p.regex.FindAllString(current, -1)
 			for _, match := range matches {
-				if mode != textScan && pemBlockIsProse(match) {
-					continue
-				}
 				result.Findings = append(result.Findings, Finding{
 					Scanner:  "secret_redactor",
 					Name:     p.name,
@@ -249,6 +217,17 @@ func (s *SecretRedactor) scan(text string, mode redactorScanMode) ScanResult {
 			current = current[:start] + masked + current[end:]
 			result.Safe = false
 		}
+	}
+
+	if masked := maskSurvivingKeyBodies(current, keyBlocks); masked != current {
+		result.Findings = append(result.Findings, Finding{
+			Scanner:  "secret_redactor",
+			Name:     "private_key",
+			Severity: "critical",
+			Detail:   "Private key block detected and redacted",
+		})
+		current = masked
+		result.Safe = false
 	}
 
 	if current != text {
@@ -364,9 +343,53 @@ func defaultPrefixPatterns() []secretPattern {
 // which keys are sensitive.
 const sensitiveKeyAlternation = `key|token|secret|password|credential|auth`
 
-// privateKeyPattern matches a complete PEM private-key block. The split-PEM
-// check in jsonsanitize.go shares it.
-const privateKeyPattern = `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`
+// The PEM private-key markers, and the block they bracket. privateKeyPattern
+// is shared with the split-PEM check in jsonsanitize.go.
+const (
+	pemBeginMarker    = `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`
+	pemEndMarker      = `-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`
+	privateKeyPattern = pemBeginMarker + `[\s\S]*?` + pemEndMarker
+)
+
+// privateKeyPartsRe captures a block's BEGIN marker, body and END marker.
+var privateKeyPartsRe = regexp.MustCompile(`(` + pemBeginMarker + `)([\s\S]*?)(` + pemEndMarker + `)`)
+
+// minKeyBodyLine is the shortest body line maskSurvivingKeyBodies masks on its
+// own; a shorter line is too likely to occur in unrelated text.
+const minKeyBodyLine = 8
+
+// maskSurvivingKeyBodies masks the body of any block in blocks (matches of
+// privateKeyPartsRe on the text before the value patterns ran) that is still
+// in text. A body that survives whole is masked with the markers beside it;
+// otherwise each surviving body line of minKeyBodyLine or more bytes is.
+// It only adds masks, so the result never shows more than text.
+func maskSurvivingKeyBodies(text string, blocks [][]string) string {
+	const masked = "[REDACTED PRIVATE KEY]"
+	for _, block := range blocks {
+		begin, body, end := block[1], block[2], block[3]
+		if strings.TrimSpace(body) == "" {
+			continue
+		}
+		if i := strings.Index(text, body); i >= 0 {
+			start, stop := i, i+len(body)
+			if strings.HasSuffix(text[:start], begin) {
+				start -= len(begin)
+			}
+			if strings.HasPrefix(text[stop:], end) {
+				stop += len(end)
+			}
+			text = text[:start] + masked + text[stop:]
+			continue
+		}
+		for _, line := range strings.Split(body, "\n") {
+			line = strings.TrimSpace(line)
+			if len(line) >= minKeyBodyLine && strings.Contains(text, line) {
+				text = strings.ReplaceAll(text, line, masked)
+			}
+		}
+	}
+	return text
+}
 
 func defaultStructuralPatterns() []secretPattern {
 	patterns := []struct {
