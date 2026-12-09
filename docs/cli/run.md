@@ -794,13 +794,20 @@ and the delivery rules in the [harness field reference](../reference/harness-ref
 unset, and the entry is omitted rather than passed empty. The OAuth client credentials
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` are optional the same way, and
 `FULLSEND_JIRA_TOKEN` is optional while the complete pair is set, or when the run originated from
-a forge rather than Jira and the harness does not set `FULLSEND_TRACKER: jira` in `env.runner`. A
-Jira-originated run, or a harness that opts in to Jira filing, still requires the token unless
-the complete client-credential pair is set. The filing opt-in checks the script environment, so
-the credential must be mapped under `env.runner` as `JIRA_TOKEN` (or as both
-`FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`); a `FULLSEND_JIRA_TOKEN` entry on its
-own does not satisfy it, and a value present only in the `fullsend run` process environment
-never reaches the pre-script. A harness with the retro role (`role: retro`, the field dispatch
+a forge rather than Jira and the harness does not opt in to Jira filing. A Jira-originated run,
+or a harness that opts in to Jira filing, still requires the token unless the complete
+client-credential pair is set. The filing opt-in is either a `FULLSEND_TRACKER: jira` declared
+in `env.runner` (or the deprecated top-level `runner_env`), which always counts, or one
+inherited from the environment the scripts receive, such as a GitLab project CI/CD variable. An
+inherited opt-in counts only when the harness also maps a Jira credential under `env.runner`: an
+entry for `JIRA_TOKEN`, `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness
+that maps no Jira credential is not gated by an inherited `FULLSEND_TRACKER=jira`, so a
+workflow- or GitLab-project-level variable does not make the token required for an unrelated
+agent. The filing opt-in checks the script environment, so the credential must be mapped under
+`env.runner` as `JIRA_TOKEN` (or as both `FULLSEND_JIRA_CLIENT_ID` and
+`FULLSEND_JIRA_CLIENT_SECRET`); a `FULLSEND_JIRA_TOKEN` entry on its own does not satisfy it,
+and a value present only in the `fullsend run` process environment never reaches the
+pre-script. A harness with the retro role (`role: retro`, the field dispatch
 keys its Jira credential forwarding on) that also sets `RETRO_MODE: summary_only` files no
 issue on a run that originates from the forge and is not treated as a filing opt-in, so it needs
 no credential there and its `${JIRA_BASE_URL}` reference resolves empty as well; a run that

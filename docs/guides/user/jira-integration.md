@@ -773,9 +773,16 @@ Host-side scripts receive them only when the harness declares them in
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` — so an
   OAuth-only overlay with neither configured, or an overlay that relies on a
   credential present only in the `fullsend run` process environment, fails
-  before the pre-script instead of starting and then exiting. The opt-in counts
-  whether it is declared in `env.runner` or inherited from the environment the
-  scripts receive, such as a GitLab project CI/CD variable. A
+  before the pre-script instead of starting and then exiting. The opt-in is
+  either a `FULLSEND_TRACKER: jira` declared in `env.runner` (or the
+  deprecated top-level `runner_env`), which always counts, or one inherited
+  from the environment the scripts receive, such as a GitLab project CI/CD
+  variable. An inherited opt-in counts only when the harness also maps a Jira
+  credential under `env.runner`: an entry for `JIRA_TOKEN`,
+  `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness that
+  maps no Jira credential is not gated by an inherited
+  `FULLSEND_TRACKER=jira`, so a workflow- or GitLab-project-level variable
+  does not make the token required for an unrelated agent. A
   `FULLSEND_JIRA_TOKEN` entry on its own does not satisfy it: the host-side
   scripts pass only `JIRA_TOKEN` to their auth selector, so an overlay must map
   `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The one exception is
