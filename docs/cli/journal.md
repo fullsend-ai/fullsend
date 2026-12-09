@@ -42,6 +42,23 @@ single GitLab CI resource group when all writers run in the same project. The
 Files API checks `last_commit_id` separately from the branch update, so
 concurrent writers can lose updates. Hosted conformance remains pending.
 
+The rule checks see only the rules in place at each access. GitLab lets a
+Maintainer or Owner of the control project, or anyone whose custom role has
+the `admin_protected_branch` permission,
+[add another rule](https://docs.gitlab.com/user/project/repository/branches/protected/#use-wildcard-rules)
+that matches the journal branch. GitLab applies the most permissive matching
+rule, so such a rule can open the branch and be removed again between two
+accesses. The journal does not check who holds those roles and cannot tell
+afterwards that a rule was added and removed. Everyone who holds them is
+therefore inside the journal's trust boundary: members added directly,
+[inherited or through an invited group](https://docs.gitlab.com/user/project/members/),
+and access tokens with those roles. So are the instance's administrators.
+Give those roles on the control project only to people and tokens you trust
+with the journal. GitLab's
+[audit events](https://docs.gitlab.com/user/compliance/audit_event_types/#source-code-management)
+record when a protection rule is added or removed, but the journal does not
+read them.
+
 The profile selects its exact scope; there are no command flags to redirect
 writes elsewhere.
 
@@ -83,7 +100,7 @@ After admission and claim, leased mutations require `--id`, `--owner` and the
 | --- | --- |
 | `admit` | `--binding`; bounded JSON data on stdin |
 | `claim` | `--owner`, optional `--ttl` (default 5m, maximum 24h) |
-| `renew` | Optional `--ttl` |
+| `renew` | Optional `--ttl` (default 5m, maximum 24h); extends the lease, never shortens it |
 | `release` | Releases the current lease |
 | `update` | Bounded replacement domain data on stdin; retains budgets/effects |
 | `rebind` | `--binding` plus new reviewed domain data on stdin; preserves consumed bounds and effects |
@@ -91,6 +108,11 @@ After admission and claim, leased mutations require `--id`, `--owner` and the
 | `effect` | `--effect-id`, `--status`; confirmed receipt JSON on stdin |
 | `spend` | `--counter`, `--limit`; consumption survives later attempts |
 | `read` | No mutation flags or stdin |
+
+`renew` moves the end of the lease to `--ttl` from now only when that is later
+than its current end. Otherwise it returns the lease unchanged and writes
+nothing, so a renewal with the default `--ttl` cannot cut short a lease that
+was claimed for longer. Use `release` to give a lease up early.
 
 The effect states are `intended`, `in_flight`, `ambiguous` and `confirmed`.
 While writers are serialized, transition checks and immutable receipts prevent
@@ -145,7 +167,7 @@ spellings. Extract the raw value without parsing and reserializing it through a
 serializer that changes those bytes. Go callers can use `json.Marshal(record.Data)`
 to obtain the same representation. Storage indentation does not affect the digest.
 Every mutation checks all parent requirements on its fresh loaded snapshot, including idempotent no-op paths, and again in the
-whole-document conditional write. While writers are serialized, a changed
+whole-document conditional write when it writes one. While writers are serialized, a changed
 parent rejects the mutation. A
 concurrent revision conflict can trigger the bounded transaction retry above;
 a newly stale parent then fails its fresh check. This does not retry a model call
@@ -174,7 +196,8 @@ acceptance.
 
 Store only bounded identities, digests and receipts. Checksums detect corruption,
 not a writer's identity. Protected storage and host authorization supply that
-boundary. Run artifact-level filters do not remove data from journal commits.
+boundary, and [everyone who can add a protection rule](#protected-host-profile)
+is inside it. Run artifact-level filters do not remove data from journal commits.
 Use a separately authorized immutable evidence store when recovery evidence
 cannot be retained in run artifacts. Retention, reader access and compaction are
 installation responsibilities; exhaustion holds work rather than discarding

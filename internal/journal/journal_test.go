@@ -72,6 +72,97 @@ func TestAdmissionOwnershipAndRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, l3.Generation, l2.Generation)
 }
+
+// countingBackend counts conditional writes, so a test can show that a no-op
+// path wrote nothing.
+type countingBackend struct {
+	Backend
+	writes int
+}
+
+func (b *countingBackend) CompareAndSwap(ctx context.Context, rev string, d Document) (string, error) {
+	b.writes++
+	return b.Backend.CompareAndSwap(ctx, rev, d)
+}
+
+func TestRenewNeverShortensLease(t *testing.T) {
+	ctx := context.Background()
+	// claimed returns a fresh journal with a one-hour lease on case-1, so each
+	// case below stands on its own.
+	claimed := func(t *testing.T) (*Engine, *countingBackend, Lease, *time.Time) {
+		t.Helper()
+		_, b, _, now := fixture(t)
+		counted := &countingBackend{Backend: b}
+		e := New(counted, func() time.Time { return *now })
+		_, err := e.Admit(ctx, "case-1", "binding-1", json.RawMessage(`{}`))
+		require.NoError(t, err)
+		lease, err := e.Claim(ctx, "case-1", "host-1", time.Hour)
+		require.NoError(t, err)
+		return e, counted, lease, now
+	}
+
+	t.Run("a shorter renewal keeps the longer lease and writes nothing", func(t *testing.T) {
+		e, counted, lease, _ := claimed(t)
+		before := counted.writes
+		// Like the CLI, pass only owner and generation: the expiry returned
+		// must be the stored one, not the caller's.
+		kept, err := e.Renew(ctx, "case-1", Lease{Owner: lease.Owner, Generation: lease.Generation}, 5*time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, lease.Owner, kept.Owner)
+		require.Equal(t, lease.Generation, kept.Generation)
+		require.True(t, kept.ExpiresAt.Equal(lease.ExpiresAt), "expiry moved from %s to %s", lease.ExpiresAt, kept.ExpiresAt)
+		require.Equal(t, before, counted.writes)
+		stored, err := e.Read(ctx, "case-1")
+		require.NoError(t, err)
+		require.True(t, stored.Lease.ExpiresAt.Equal(lease.ExpiresAt))
+	})
+	t.Run("a renewal that ends at the current expiry writes nothing", func(t *testing.T) {
+		e, counted, lease, _ := claimed(t)
+		before := counted.writes
+		kept, err := e.Renew(ctx, "case-1", lease, time.Hour)
+		require.NoError(t, err)
+		require.True(t, kept.ExpiresAt.Equal(lease.ExpiresAt))
+		require.Equal(t, before, counted.writes)
+	})
+	t.Run("a longer renewal extends the lease", func(t *testing.T) {
+		e, counted, lease, now := claimed(t)
+		before := counted.writes
+		extended, err := e.Renew(ctx, "case-1", lease, 2*time.Hour)
+		require.NoError(t, err)
+		require.True(t, extended.ExpiresAt.Equal(now.Add(2*time.Hour)))
+		require.Equal(t, before+1, counted.writes)
+		stored, err := e.Read(ctx, "case-1")
+		require.NoError(t, err)
+		require.True(t, stored.Lease.ExpiresAt.Equal(extended.ExpiresAt))
+	})
+	t.Run("a short renewal extends a lease that is about to end", func(t *testing.T) {
+		e, _, lease, now := claimed(t)
+		*now = now.Add(58 * time.Minute)
+		extended, err := e.Renew(ctx, "case-1", lease, 5*time.Minute)
+		require.NoError(t, err)
+		require.True(t, extended.ExpiresAt.Equal(now.Add(5*time.Minute)))
+	})
+	t.Run("a shorter renewal gives another owner or an old generation nothing", func(t *testing.T) {
+		e, counted, lease, _ := claimed(t)
+		before := counted.writes
+		for _, other := range []Lease{
+			{Owner: "host-2", Generation: lease.Generation},
+			{Owner: lease.Owner, Generation: lease.Generation - 1},
+			{Generation: lease.Generation},
+		} {
+			got, err := e.Renew(ctx, "case-1", other, 5*time.Minute)
+			require.ErrorIs(t, err, ErrOwnership)
+			require.Equal(t, Lease{}, got)
+		}
+		require.Equal(t, before, counted.writes)
+	})
+	t.Run("an expired lease cannot be renewed", func(t *testing.T) {
+		e, _, lease, now := claimed(t)
+		*now = now.Add(time.Hour)
+		_, err := e.Renew(ctx, "case-1", lease, 2*time.Hour)
+		require.ErrorIs(t, err, ErrOwnership)
+	})
+}
 func TestEffectRecoveryAndImmutableReceipts(t *testing.T) {
 	ctx := context.Background()
 	e, b, _, _ := fixture(t)

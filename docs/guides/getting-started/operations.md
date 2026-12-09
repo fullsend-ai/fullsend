@@ -249,7 +249,11 @@ also rejects matching token values or user identities for other role
 credentials present on the host, and stops if their users cannot be verified.
 Restrict every matching branch rule's push and merge grants to the
 journal writer's user ID (or no access), and grant unprotect permission only
-to that user. Role-level, group and deploy-key grants are refused. Limit use to
+to that user. Role-level, group and deploy-key grants are refused. A
+Maintainer or Owner of the control repository, direct or inherited, and any
+custom role that manages protected branches can still add a more permissive
+rule for the same branch. Give those roles only to people and tokens you trust
+with the journal. Limit use to
 a controlled trial and serialize all mutations with a shared lock per journal. Follow the
 [journal command reference](../../cli/journal.md#protected-host-profile) to
 configure these prerequisites.

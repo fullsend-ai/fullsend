@@ -179,6 +179,12 @@ func (p Profile) verifyPrivateRepository(ctx context.Context, client forge.Clien
 
 // verifyWriterIsolation checks every matching rule: GitLab combines overlapping
 // protections permissively, so an exact rule cannot neutralize a broad wildcard.
+// It sees only the rules in place at this access. Whoever may add a protection
+// rule to the project (on GitLab: Maintainers and Owners, direct or indirect,
+// custom roles with admin_protected_branch, and instance administrators) can
+// add a permissive rule and remove it again between accesses, so they are
+// inside the journal's trust boundary. docs/cli/journal.md says so; nothing
+// here detects it.
 func (p Profile) verifyWriterIsolation(ctx context.Context, client forge.Client) error {
 	identity, ok := client.(interface {
 		GetAuthenticatedUserID(context.Context) (int, error)

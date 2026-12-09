@@ -88,6 +88,30 @@ func TestJournalCLIDurableLifecycle(t *testing.T) {
 	require.Equal(t, "source-sha-2", record.Binding)
 	require.Equal(t, "confirmed", record.Effects["dispatch-1"].Status)
 }
+func TestJournalCLIRenewWithoutTTLKeepsLongerLease(t *testing.T) {
+	_, backend, opener := journalCommandFixture(t)
+	require.NoError(t, backend.Initialize(context.Background()))
+	_, err := runJournal(t, opener, `{}`, "admit", "--id", "case", "--binding", "sha")
+	require.NoError(t, err)
+	output, err := runJournal(t, opener, "", "claim", "--id", "case", "--owner", "host", "--ttl", "1h")
+	require.NoError(t, err)
+	var claimed journal.Lease
+	require.NoError(t, json.Unmarshal([]byte(output), &claimed))
+	flags := []string{"--id", "case", "--owner", claimed.Owner, "--generation", fmt.Sprint(claimed.Generation)}
+
+	// --ttl falls back to 5m here, which must not cut the claimed hour short.
+	output, err = runJournal(t, opener, "", append([]string{"renew"}, flags...)...)
+	require.NoError(t, err)
+	var kept journal.Lease
+	require.NoError(t, json.Unmarshal([]byte(output), &kept))
+	require.True(t, kept.ExpiresAt.Equal(claimed.ExpiresAt), "renew without --ttl moved the expiry from %s to %s", claimed.ExpiresAt, kept.ExpiresAt)
+
+	output, err = runJournal(t, opener, "", append([]string{"renew", "--ttl", "2h"}, flags...)...)
+	require.NoError(t, err)
+	var extended journal.Lease
+	require.NoError(t, json.Unmarshal([]byte(output), &extended))
+	require.True(t, extended.ExpiresAt.After(claimed.ExpiresAt))
+}
 func TestJournalCLIRejectsMalformedAndUnownedOperations(t *testing.T) {
 	_, backend, opener := journalCommandFixture(t)
 	require.NoError(t, backend.Initialize(context.Background()))

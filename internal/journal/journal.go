@@ -283,6 +283,12 @@ func (e *Engine) Rebind(ctx context.Context, id string, l Lease, binding string,
 	}
 	return &r, nil
 }
+
+// Renew extends the caller's lease to ttl from now and returns the lease as
+// stored. It never moves the expiry earlier: when ttl from now ends at or
+// before the current expiry, the lease is returned unchanged and nothing is
+// written. The 24-hour limit applies to ttl, so an expiry already later than
+// that is kept. A caller that wants to give the lease up uses Release.
 func (e *Engine) Renew(ctx context.Context, id string, l Lease, ttl time.Duration) (Lease, error) {
 	if ttl <= 0 || ttl > 24*time.Hour {
 		return Lease{}, ErrOwnership
@@ -298,7 +304,12 @@ func (e *Engine) Renew(ctx context.Context, id string, l Lease, ttl time.Duratio
 	if !e.owns(r, l) {
 		return Lease{}, ErrOwnership
 	}
-	r.Lease.ExpiresAt = e.clock().UTC().Add(ttl)
+	extended := e.clock().UTC().Add(ttl)
+	if !extended.After(r.Lease.ExpiresAt) {
+		// A shorter renewal must not cut a longer lease short.
+		return r.Lease, nil
+	}
+	r.Lease.ExpiresAt = extended
 	d.Records[id] = r
 	if err = e.save(ctx, d, rev, id); err != nil {
 		return Lease{}, err

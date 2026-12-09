@@ -70,5 +70,6 @@ followed by an unconditional write is not equivalent. Callers authorize the
 control repository, branch and path before reading or writing; forge methods
 remain transport adapters. Journal checksums detect corruption, not writer
 authenticity; protected control storage and host authorization supply that
-boundary. A failed or ambiguous write must not be retried
+boundary. The [journal reference](../cli/journal.md#protected-host-profile)
+says who is inside it. A failed or ambiguous write must not be retried
 blindly by the transport.
