@@ -148,6 +148,61 @@ never creates a duplicate registration:
 `--resume` is safe to repeat. Recreating the VM (delete, then create) remains
 the compliance path for a VM that was configured and served jobs.
 
+### VM CPU and memory
+
+The VM must get its CPU explicitly. `cores` only sets how many vCPUs the
+guest sees. The host CPU time it gets comes from the `virt-launcher` pod's
+`compute` container. If `vm.yaml` set no CPU requests or limits, a namespace
+LimitRange default would apply instead (for example `limits.cpu: 1`). A
+4-vCPU guest would then get one core of host time and spend most of its CPU
+time in steal, so image pulls, sandbox creation and agent work would run
+several times slower than the VM size suggests.
+
+`create-openshift-vm.sh` therefore always sets CPU requests and limits on the
+VM, from `VM_CPU_CORES` (default 4), `VM_CPU_REQUEST` (default: half of `VM_CPU_CORES`, rounded up) and
+`VM_CPU_LIMIT` (default: `VM_CPU_CORES`). It refuses a limit below the vCPU
+count.
+
+Guest memory comes from `VM_MEMORY_GIB` (default 14). 14 GiB is the tested
+size. Do not lower it much: going below about 12 GiB risks swapping or OOM
+kills during agent runs. A point-in-time snapshot on the hub showed guests
+using only 1.1–4.2 GiB, but that understates the peak:
+
+- Each OpenShell sandbox runs with a hard 4 GiB memory cap
+  (`memory.max=4294967296`).
+- The runner job container peaks around 2 GiB.
+- The OS, Podman and the gateway need about 1 GiB.
+- Extracting the 2.3 GB sandbox image needs page cache.
+
+Several VMs used zram swap even at 14 GiB.
+
+KubeVirt also adds overhead above the VM's memory limit on the `virt-launcher`
+pod (a 15Gi VM limit became about 15.3 GiB). On a namespace whose LimitRange
+caps pods at 16Gi, a `VM_MEMORY_GIB` of 15 or more is rejected.
+
+A soft topology spread (`ScheduleAnyway`) prefers placing runner VMs on
+different nodes. It still schedules them when there are fewer nodes than VMs.
+
+Check what a running VM's pod actually got:
+
+```bash
+oc -n my-namespace get pod -l kubevirt.io=virt-launcher \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.spec.containers[?(@.name=="compute")].resources.limits.cpu}{"\n"}{end}'
+oc -n my-namespace adm top pod -l kubevirt.io=virt-launcher
+```
+
+A busy VM whose pod sits at exactly its CPU limit, with a limit below the
+vCPU count, is throttled. Inside the guest, check the share of CPU time lost
+to steal since boot (the 8th value on the `cpu` line of `/proc/stat`):
+
+```bash
+awk '/^cpu /{t=0; for (i=2; i<=9; i++) t+=$i; printf "steal: %.0f%%\n", 100*$9/t}' /proc/stat
+```
+
+These settings apply when a VM is created. `--resume` does not re-apply the
+manifest, so an existing VM keeps its old resources until its
+`spec.template.spec.domain.resources` is patched and the VM is restarted.
+
 ## Quick start — GCE (Google Compute Engine)
 
 > **Requires:** `gcloud` CLI (authenticated), `python3`, `curl`.
@@ -431,6 +486,10 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 | `NAMESPACE` | yes (create/delete) | — | OpenShift namespace |
 | `VM_USER` | no | `fedora` | Cloud-image login user (`cloud-user` on RHEL/CentOS Stream images) |
 | `SSH_PUBLIC_KEY` | no | contents of `~/.ssh/id_rsa.pub` or `id_ed25519.pub` | SSH public key contents (not a path) |
+| `VM_CPU_CORES` | no | `4` | Guest vCPUs (see [VM CPU and memory](#vm-cpu-and-memory)) |
+| `VM_CPU_REQUEST` | no | half of `VM_CPU_CORES`, rounded up (`2`) | CPU request for the VM's `virt-launcher` pod: whole cores (`2`) or millicores (`1500m`). Must not exceed `VM_CPU_LIMIT` |
+| `VM_CPU_LIMIT` | no | `VM_CPU_CORES` | CPU limit for the VM's `virt-launcher` pod: whole cores or millicores. Must be at least `VM_CPU_CORES`. Set explicitly so a namespace LimitRange default cannot cap the guest at one core |
+| `VM_MEMORY_GIB` | no | `14` | Guest memory in GiB. The pod requests this plus 512 MiB and is limited to this plus 1 GiB |
 | `RUNNER_USER` | no | `VM_USER` | Delete mode only: Unix account gitlab-runner/podman run as on the VM (setup.sh's `RUNNER_USER`). Used to drain as the correct identity when it differs from `VM_USER` |
 
 ### GCE-specific
