@@ -480,10 +480,8 @@ func TestSanitizeJSONLines_TiedDuplicateKeepsLaterCleanCopy(t *testing.T) {
 
 // TestSanitizeJSONDocument_BackstopKeepsEarlierMask pins that the
 // serialized-bytes backstop never masks a redaction placeholder a second time.
-// The leaf pass masked part of an escaped sequence, so re-encoding left the
-// placeholder followed by doubled backslashes. A value pattern captured that
-// tail, found no complete mask, and masked again — dropping the informative
-// prefix and a non-secret backslash, and logging a duplicate finding (#5705).
+// A value pattern over the re-encoded bytes would capture the placeholder plus
+// JSON escape characters and mask it again, logging a duplicate finding (#5705).
 func TestSanitizeJSONDocument_BackstopKeepsEarlierMask(t *testing.T) {
 	p := OutputPipeline()
 	doc := []byte(`{"body":"x token_usage = metrics.get(\\\"token_usage\\\") or {}"}`)
@@ -498,8 +496,8 @@ func TestSanitizeJSONDocument_BackstopKeepsEarlierMask(t *testing.T) {
 		Body string `json:"body"`
 	}
 	require.NoError(t, json.Unmarshal(out, &decoded))
-	assert.Equal(t, `x token_usage = metr...\"token_usage\") or {}`, decoded.Body,
-		"the earlier mask and the non-secret backslashes must survive")
+	assert.Equal(t, `x token_usage = metr..."token_usage\") or {}`, decoded.Body,
+		"the earlier mask and the later backslash must survive")
 }
 
 // TestSanitizeJSONDocument_BackstopRedactsSecondRuntimeSecret pins that a

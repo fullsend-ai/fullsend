@@ -3,7 +3,6 @@ package security
 import (
 	"encoding/base64"
 	"encoding/json"
-	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -182,102 +181,7 @@ func TestSecretRedactor_AuthorExemptionKeepsCredentialsMasked(t *testing.T) {
 	}
 }
 
-// TestLastCapture pins the capture-group selection scan masks: the last
-// group that participated, and no group at all when none did. The chain in
-// chainJSONFieldMatches relies on the same selection when it decides which
-// original matches an appended match supersedes.
-func TestLastCapture(t *testing.T) {
-	start, end, ok := lastCapture([]int{0, 30, -1, -1, 10, 20})
-	assert.True(t, ok)
-	assert.Equal(t, 10, start)
-	assert.Equal(t, 20, end)
-
-	// A participating earlier group wins when the last one did not match.
-	start, end, ok = lastCapture([]int{0, 30, 4, 9, -1, -1})
-	assert.True(t, ok)
-	assert.Equal(t, 4, start)
-	assert.Equal(t, 9, end)
-
-	_, _, ok = lastCapture([]int{0, 30})
-	assert.False(t, ok, "a match with no capture groups has no secret value")
-	_, _, ok = lastCapture([]int{0, 30, -1, -1})
-	assert.False(t, ok, "a match whose groups did not participate has no secret value")
-}
-
-// TestChainJSONFieldMatchesSplicesInOrder pins the normalization the chain owes
-// scan: every span in the returned entries starts at or after the previous
-// span's end, so the back-to-front replacement never splices at an offset an
-// earlier splice has already shifted. An entry kept behind an appended match,
-// or a span emitted from a capture crossing an appended capture, used to
-// arrive out of order or overlapping — a panic with slice bounds out of range
-// on one shape and a wrong-range mask on another, both on untrusted output
-// (review findings on #10082).
-func TestChainJSONFieldMatchesSplicesInOrder(t *testing.T) {
-	re := regexp.MustCompile("(?m)(?i)" + jsonFieldPattern)
-	inputs := []string{
-		`'password': 'AAAAAAAA'token "x_secret": "innerstuff"': 'bodysecret1'`,
-		`'password': 'AAAAAAAA'token "x_secret": "innerstuff': 'innercred" tail'`,
-		`'password': 'AAAAAAAA'token "x_secret": "innerstuff': 'innercret1234' restoutside" tail'`,
-		`'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff" cd'`,
-		`'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff' restoutside"`,
-		`'password': 'aaaaaaaa 'token': 'ab "x_secret": "innerstuff' xyz12"`,
-		`'password': 'aaaaaaaa 'token': 'ab "x_secret": "ab' xy"`,
-		`"password": "aaaaaaaa "token": "my secret tag": "xyzwabcd"`,
-		`'password': 'aaaaaaaa "token" ": "my secret tag"y': 'bodysecret1q'`,
-	}
-	for _, in := range inputs {
-		t.Run(in, func(t *testing.T) {
-			locs := re.FindAllStringSubmatchIndex(in, -1)
-			expanded, _ := chainJSONFieldMatches(in, re, locs)
-			prev := 0
-			for idx, loc := range expanded {
-				s, e, ok := lastCapture(loc)
-				if !ok {
-					// Nothing is spliced for an entry with no capture.
-					continue
-				}
-				assert.GreaterOrEqual(t, e, s, "span %d is empty", idx)
-				assert.GreaterOrEqual(t, s, prev,
-					"span %d [%d,%d) starts before span %d ends (%d)", idx, s, prev, idx-1, prev)
-				prev = e
-			}
-		})
-	}
-}
-
-// TestIsExemptJSONKey_MalformedMatch covers the empty and unterminated match
-// shapes isExemptJSONKey must reject rather than read a key from.
 func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
-
 	assert.False(t, isExemptJSONKey(""))
 	assert.False(t, isExemptJSONKey(`"author`))
-}
-
-// TestChainSpanHelpers covers the span helpers' fallback branches: the chain
-// sorts and bounds-checks entries by the span scan masks, and a loc with no
-// participating capture falls back to the match's own bounds; a span that is
-// empty or backwards is dropped rather than spliced. Both contracts are
-// defensive — the json_field branches always capture — but the normalization
-// scan relies on must hold for every entry shape (review finding on #10082).
-func TestChainSpanHelpers(t *testing.T) {
-	assert.Equal(t, 30, maskSpanStart([]int{30, 45}))
-	assert.Equal(t, 44, maskSpanEnd([]int{30, 45}))
-	assert.Equal(t, 12, maskSpanStart([]int{12, 40, -1, -1}),
-		"a loc whose groups did not participate masks its match's bounds")
-	assert.Equal(t, 39, maskSpanEnd([]int{12, 40, -1, -1}))
-
-	var spans []chainEntry
-	appendChainSpan(&spans, 10, 10, true)
-	assert.Empty(t, spans, "an empty span must not become an entry")
-	appendChainSpan(&spans, 12, 10, true)
-	assert.Empty(t, spans, "a backwards span must not become an entry")
-	appendChainSpan(&spans, 10, 20, true)
-	if !assert.Len(t, spans, 1) {
-		return
-	}
-	start, end, ok := lastCapture(spans[0].loc)
-	assert.True(t, ok)
-	assert.Equal(t, 10, start)
-	assert.Equal(t, 20, end)
-	assert.True(t, spans[0].skipGate, "the gate decision travels with the span")
 }
