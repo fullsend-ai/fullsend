@@ -366,6 +366,61 @@ func TestSecretRedactor(t *testing.T) {
 		}
 	})
 
+	t.Run("private key diced into chunks diluted by word lines is redacted", func(t *testing.T) {
+		// The pool used to take every short solid line unconditionally, so a
+		// body diced into three-character chunks could be padded with a list
+		// of one-word lowercase lines — "this", "is", "fine" — and enough of
+		// them diluted the pool's majority below half: the shape test
+		// rejected the chunks, the span read as prose, and the recoverable
+		// material came back in clear text (review finding on #10082). The
+		// pool now gates on the chunk shape the padded-line fragments get,
+		// so prose words cannot dilute it. The markers are spelled by
+		// concatenation so a secret scanner does not read the fixture as a
+		// real key.
+		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
+		end := "-----END RSA" + " PRIVATE KEY-----"
+		const chunks = "MII\nthis\nIBA\nis\nAAK\nfine\nCAQ\nand\nAMI\nnot\nBQI\nat\nall\nok"
+		input := begin + "\nnote this is fine\n" + chunks + "\n" + end
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "private_key"))
+		assert.Contains(t, result.Sanitized, "[REDACTED PRIVATE KEY]")
+		for _, chunk := range []string{"MII", "IBA", "AAK", "CAQ", "AMI", "BQI"} {
+			assert.NotContains(t, result.Sanitized, chunk, "a chunk must not survive a diluted pool")
+		}
+	})
+
+	t.Run("private key diced into hex-shaped chunks beside real chunks is redacted", func(t *testing.T) {
+		// Hexadecimal characters are valid base64, so material a dicing laid
+		// out as hex after its short non-hex prefix chunks need not pass
+		// either shape test: the hex fragments were skipped as hashes, the
+		// remaining pool stayed under the bound, and the span was exempted as
+		// prose with its recoverable material (review finding on #10082).
+		// Chunk-shaped hex now counts toward the pool's bound, and any real
+		// chunk pooling beside it fails the span closed. The markers are
+		// spelled by concatenation so a secret scanner does not read the
+		// fixture as a real key.
+		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
+		end := "-----END RSA" + " PRIVATE KEY-----"
+		const chunks = "part: MII\npart: DE05\npart: A31E\npart: 9F7C\n" +
+			"part: 4B6D\npart: 8E12\npart: 0C5A\npart: F3B9"
+		input := begin + "\nnote this is fine go on\n" + chunks + "\n" + end
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "private_key"))
+		for _, chunk := range []string{"MII", "DE05", "A31E", "9F7C", "4B6D", "8E12", "0C5A", "F3B9"} {
+			assert.NotContains(t, result.Sanitized, chunk, "a hex-shaped chunk must not survive")
+		}
+
+		// The prose face of the hex exemption holds: a sentence quoting short
+		// hex tokens, with nothing chunk-shaped pooling beside them, stays
+		// prose — and lowercase hex never counts at all.
+		mention := begin + "\nnote the ids CA FE BE EF cafe babe are quoted here\n" + end
+		kept := r.Scan(mention)
+		assert.True(t, kept.Safe, "a mention quoting hex words must stay intact: %v", kept.Findings)
+		assert.Empty(t, kept.Sanitized)
+	})
+
 	t.Run("db connection password redacted", func(t *testing.T) {
 		result := r.Scan("postgres://admin:hunter2secret@db:5432/app")
 		assert.False(t, result.Safe)

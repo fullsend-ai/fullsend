@@ -460,7 +460,11 @@ func majorityNonLowercase(material string) bool {
 //     across the whole span, and the pool is tested with the conservative
 //     shape alone: majority non-lowercase and not hex, with no
 //     letters-and-digits branch, so a short digit-bearing field name cannot
-//     tip a pooled word list over the line. An unmodified key body cannot be
+//     tip a pooled word list over the line. Only chunk-shaped material enters
+//     the pool — at least two non-lowercase characters and not a hexadecimal
+//     token, the same gate a padded line's fragments pass — so padding a body
+//     with a list of short lowercase words cannot dilute the pool's majority
+//     (review finding on #10082). An unmodified key body cannot be
 //     partitioned entirely into pieces that read majority lowercase — base64
 //     draws 26 of its 64 characters from lowercase, so a real body holds well
 //     over half non-lowercase characters and some piece or some pool of them
@@ -471,10 +475,10 @@ func majorityNonLowercase(material string) bool {
 //
 // The residue is narrower than the single-run test's but real: material
 // re-encoded so it stops reading as base64 — a body hex-encoded between the
-// markers is skipped as a hash — and dicings whose pooled material never
-// reaches sixteen characters. #10084 masks a split body member by member from
-// a decoded view instead of trusting this classification to catch every
-// dicing.
+// markers, with no chunk-shaped material beside it, is skipped as a hash — and
+// dicings whose pooled material never reaches sixteen characters. #10084 masks
+// a split body member by member from a decoded view instead of trusting this
+// classification to catch every dicing.
 func pemBodyHasKeyMaterial(body string) bool {
 	var (
 		joined       strings.Builder
@@ -485,6 +489,11 @@ func pemBodyHasKeyMaterial(body string) bool {
 		pooled       strings.Builder
 		poolNonLower int
 		poolChars    int
+		// hexChars counts the chunk-shaped material that a padded line's
+		// fragments carry but the hex gate keeps out of the pool: hex
+		// characters are valid base64, so that material is body-shaped when
+		// anything else pools beside it (see pooledShape).
+		hexChars int
 	)
 	// shape judges one run of consecutive short chunks: both shapes are
 	// available to it, because everything in it sits on adjacent lines the way
@@ -503,9 +512,21 @@ func pemBodyHasKeyMaterial(body string) bool {
 	// conservative shape is available to it: pooling crosses prose lines, so a
 	// letters-and-digits branch would let one short digit-bearing field name
 	// turn a pooled list of ordinary keys into key material.
+	//
+	// Hexadecimal material joins the balance through hexChars rather than the
+	// majority count, because hex alone is the declared hash residue — a
+	// review quoting a SHA between the markers must stay intact. But hex
+	// beside chunk-shaped material is a dicing whose bulk stops reading as
+	// base64 only where it spells hex, and it kept the recoverable material
+	// clear while non-hex prefix chunks pooled under the bound (review finding
+	// on #10082). The mixed rule fails that span closed; a sentence quoting
+	// short hex words has no chunk-shaped material pooling beside them.
 	pooledShape := func() bool {
 		s := pooled.String()
-		return poolChars >= 16 && !isHexToken(s) && 2*poolNonLower > poolChars
+		if poolChars >= 16 && !isHexToken(s) && 2*poolNonLower > poolChars {
+			return true
+		}
+		return poolChars > 0 && poolChars+hexChars >= 16
 	}
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -550,7 +571,7 @@ func pemBodyHasKeyMaterial(body string) bool {
 			// do pool cannot turn a span into key material on their own.
 			for _, field := range strings.Fields(trimmed) {
 				fragment := pemBodyMaterial(field)
-				if len(fragment) >= 8 || isHexToken(fragment) {
+				if len(fragment) >= 8 {
 					continue
 				}
 				fragmentNonLower := 0
@@ -558,6 +579,22 @@ func pemBodyHasKeyMaterial(body string) bool {
 					if !('a' <= fragment[i] && fragment[i] <= 'z') {
 						fragmentNonLower++
 					}
+				}
+				if isHexToken(fragment) {
+					// Hexadecimal characters are valid base64, so a hex-shaped
+					// fragment is a hash only while nothing chunk-shaped pools
+					// beside it. A dicing whose bulk spells hex — short non-hex
+					// prefix chunks followed by hex-looking chunks — passed
+					// neither shape test on its own and the block was exempted
+					// as prose (review finding on #10082), so a chunk-shaped
+					// hex fragment is counted here and pooledShape joins it to
+					// the pool's bound as soon as any real chunk pools.
+					// Lowercase hex is a prose word shape — cafe, beef — and
+					// is not counted at all.
+					if fragmentNonLower >= 2 {
+						hexChars += len(fragment)
+					}
+					continue
 				}
 				if fragmentNonLower < 2 {
 					continue
@@ -589,24 +626,49 @@ func pemBodyHasKeyMaterial(body string) bool {
 				return true
 			}
 		default:
+			// Short materials feed both the run they sit in and the pool,
+			// but the pool only from material chunk-shaped enough to be a
+			// diced body's piece: a padding line written as a list of short
+			// lowercase words — one word per line, so every line is short
+			// and solid — pooled them too, and enough of them diluted the
+			// pool's majority until a diced body read as prose and was
+			// exempted with its recoverable material (review finding on
+			// #10082). The gate is the same one a padded line's fragments
+			// pass: at least two non-lowercase characters, and not a
+			// hexadecimal token.
 			joined.WriteString(material)
 			joinedChars += len(material)
-			pooled.WriteString(material)
-			poolChars += len(material)
+			materialNonLower := 0
 			for i := 0; i < len(material); i++ {
 				switch c := material[i]; {
 				case 'A' <= c && c <= 'Z':
 					nonLower++
 					letters++
-					poolNonLower++
+					materialNonLower++
 				case 'a' <= c && c <= 'z':
 					letters++
 				default:
 					nonLower++
 					digits++
-					poolNonLower++
+					materialNonLower++
 				}
 			}
+			if isHexToken(material) || materialNonLower < 2 {
+				// Chunk-shaped hex stays out of the majority pool — hex alone
+				// is the declared hash residue — but solid hex lines count
+				// toward the pool's bound exactly like a padded line's hex
+				// fragments, so a dicing that mixes them with short non-hex
+				// chunks cannot slice its material below both shape tests
+				// (review finding on #10082). Lowercase material — a hex word
+				// such as cafe — carries no chunk shape and counts nowhere.
+				if isHexToken(material) && materialNonLower >= 2 {
+					hexChars += len(material)
+				}
+				continue
+			}
+			pooled.WriteString(material)
+			poolChars += len(material)
+			poolNonLower += materialNonLower
 		}
 	}
 	if shape() {

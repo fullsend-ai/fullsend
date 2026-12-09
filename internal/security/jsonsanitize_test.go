@@ -1757,6 +1757,67 @@ func TestSanitizeJSONDocument_ProsePaddedChunksFailsClosed(t *testing.T) {
 	}
 }
 
+// TestSanitizeJSONDocument_DilutedChunkPoolFailsClosed pins that padding a
+// diced body with a list of short lowercase words — one word to a line, so
+// every padding line is solid and short — cannot dilute the pool: those lines
+// used to enter the pool unconditionally, and with enough of them the pool's
+// majority flipped to lowercase, pooledShape rejected the chunks, and the block
+// read as prose and came back with every chunk intact (review finding on
+// #10082). The pool now takes only chunk-shaped material, so the chunks alone
+// decide its majority. The chunks are digit-free and the padding words long
+// enough that the positional join cannot decide the span in either direction.
+func TestSanitizeJSONDocument_DilutedChunkPoolFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `","note":"this note splits runs",` +
+		`"c":["MII","padding","IBA","padding","AAK","padding","CAQ","padding",` +
+		`"AMI","padding","BQI","padding"],"z":"` + pemEnd + `"}`)
+
+	out, _, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a diluted dicing must fail the document closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	for _, chunk := range []string{"MII", "IBA", "AAK", "CAQ", "AMI", "BQI"} {
+		assert.NotContains(t, string(out), chunk, "a chunk must not survive: %s", out)
+	}
+}
+
+// TestSanitizeJSONDocument_HexDicedBesideRealChunksFailsClosed pins the
+// hexadecimal half of the pool's reach: hex characters are valid base64, so a
+// dicing whose bulk spells hex after short non-hex prefix chunks passed neither
+// shape test before — the hex gate kept every hex fragment out of the pool, the
+// non-hex prefixes alone stayed under sixteen characters, and the block was
+// exempted as prose with its recoverable material (review finding on #10082).
+// Chunk-shaped hex now counts toward the pool's bound, and any real chunk
+// pooling beside it fails the span closed.
+func TestSanitizeJSONDocument_HexDicedBesideRealChunksFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `","note":"this is fine here",` +
+		`"p1":"part: MII","p2":"part: DE05","p3":"part: A31E","p4":"part: 9F7C",` +
+		`"p5":"part: 4B6D","p6":"part: 8E12","p7":"part: 0C5A","p8":"part: F3B9",` +
+		`"z":"` + pemEnd + `"}`)
+
+	out, _, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a hex-shaped dicing beside real chunks must fail closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	for _, chunk := range []string{"MII", "DE05", "A31E", "9F7C", "4B6D", "8E12", "0C5A", "F3B9"} {
+		assert.NotContains(t, string(out), chunk, "a hex-shaped chunk must not survive: %s", out)
+	}
+
+	// The quoted-hash faces of the exemption hold: a sentence carrying short
+	// uppercase hex words, with nothing chunk-shaped pooling beside them,
+	// still reads as prose, and lowercase hex never counts at all.
+	clean := []byte(`{"a":"` + pemBegin + `",` +
+		`"note":"the ids CA FE BE EF cafe babe keep the pids straight here",` +
+		`"z":"` + pemEnd + `"}`)
+	out, findings, err := SanitizeJSONDocument(clean, p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "a sentence quoting hex words is not a split key")
+	assert.JSONEq(t, string(clean), string(out))
+}
+
 // TestSanitizeJSONDocument_ThreeCharPaddedChunksFailsClosed pins that the
 // padded dicing cannot shrink its chunks out of the fragment pool: the pool's
 // gate used to admit fragments of four through seven characters, so a body
