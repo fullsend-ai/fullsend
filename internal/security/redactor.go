@@ -628,7 +628,12 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]in
 			chained := shiftSubmatch(follow, quote)
 			appendEntry(chainEntry{loc: chained})
 			changed = true
-			outcome, eligibleForKept := dropSupersededLocs(text, locs, &i, chained, &spans)
+			outcome, eligibleForKept, coveredEligible := dropSupersededLocs(text, locs, &i, chained, &spans)
+			if coveredEligible {
+				// The just-appended chained entry shares bytes with an
+				// eligible capture this round covered or absorbed.
+				expanded[len(expanded)-1].skipGate = true
+			}
 			if outcome != chainContinue {
 				// Stepping past an absorbed capture could re-overlap one of
 				// the spans it emitted, and stepping past a kept one could
@@ -665,6 +670,10 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]in
 				if ccs, _, cok := lastCapture(chained); cok && ccs >= maxEnd {
 					appendEntry(chainEntry{loc: chained})
 					changed = true
+					_, _, coveredEligible := dropSupersededLocs(text, locs, &i, chained, &spans)
+					if coveredEligible {
+						expanded[len(expanded)-1].skipGate = true
+					}
 					chainFrom = chained
 					for {
 						quote := chainFrom[1] - 1
@@ -679,7 +688,10 @@ func chainJSONFieldMatches(text string, re *regexp.Regexp, locs [][]int) ([][]in
 						chained2 := shiftSubmatch(follow2, quote)
 						appendEntry(chainEntry{loc: chained2})
 						changed = true
-						outcome, eligibleForKept := dropSupersededLocs(text, locs, &i, chained2, &spans)
+						outcome, eligibleForKept, coveredEligible := dropSupersededLocs(text, locs, &i, chained2, &spans)
+						if coveredEligible {
+							expanded[len(expanded)-1].skipGate = true
+						}
 						if outcome != chainContinue {
 							if outcome == chainKeep {
 								pendingEligible = eligibleForKept
@@ -760,11 +772,13 @@ func appendChainSpan(expanded *[]chainEntry, start, end int, eligible bool) {
 
 // dropSupersededLocs advances *index past the locs entries that chained
 // supersedes or absorbs, records the uncovered spans the absorbed captures
-// still need to have masked (with their gate decision), and reports what the
-// caller should do: chainKeep stops it on a match the caller must append
-// as-is — with the gate flag when that match's capture was trimmed to the
-// uncovered suffix of the chained capture — chainSettled stops it once an
-// absorbed capture has reached past the chained capture's end, and
+// still need to have masked (with their gate decision), reports whether an
+// eligible original covered or crossed the chained capture — the bytes the
+// chained entry carries belong to a credential that qualified for the gate, so
+// that entry inherits the eligibility — and reports what the caller should do:
+// chainKeep stops it on a match the caller must append as-is — with the gate
+// flag when that match's capture was trimmed to the uncovered suffix of the
+// chained capture — chainSettled stops it after an absorption, and
 // chainContinue lets it step to the field the chained value's closing quote
 // opened.
 //
@@ -801,9 +815,14 @@ func appendChainSpan(expanded *[]chainEntry, start, end int, eligible bool) {
 // minimum would be skipped unmasked even though the capture it came from was
 // eligible whole. The gate is therefore decided here, on the original capture,
 // and handed to scan with the shortened entry (review finding on #10082).
-func dropSupersededLocs(text string, locs [][]int, index *int, chained []int, spans *[]chainEntry) (chainOutcome, bool) {
+func dropSupersededLocs(text string, locs [][]int, index *int, chained []int, spans *[]chainEntry) (chainOutcome, bool, bool) {
 	ccs, cce, cok := lastCapture(chained)
 	crossedEnd := false
+	// coveredEligible reports that an original the chained capture covered or
+	// absorbed was eligible for scan's gate, so the chained entry — the bytes
+	// between the emitted spans — carries part of a credential that qualified
+	// and inherits the eligibility (review finding on #10082).
+	coveredEligible := false
 	for *index < len(locs) && locs[*index][0] < chained[1] {
 		o := locs[*index]
 		if o[0] == chained[1]-1 {
@@ -814,10 +833,16 @@ func dropSupersededLocs(text string, locs [][]int, index *int, chained []int, sp
 		if !ok || !cok {
 			// A match with no capture to mask splices nothing, so it cannot
 			// conflict; keep it and stop.
-			return chainKeep, false
+			return chainKeep, false, coveredEligible
 		}
 		if os >= ccs && oe <= cce {
 			// Wholly inside the chained capture: its mask already covers it.
+			// When the covered capture was eligible for the gate, the
+			// chained entry carrying these bytes inherits that eligibility:
+			// the shared segment is part of a credential that qualified, and
+			// a short chained capture left it visible below the gate (review
+			// finding on #10082).
+			coveredEligible = coveredEligible || utf8.RuneCountInString(text[os:oe]) >= minJSONFieldLen
 			*index++
 			continue
 		}
@@ -825,8 +850,13 @@ func dropSupersededLocs(text string, locs [][]int, index *int, chained []int, sp
 			// The capture crosses the chained capture's start: absorb the
 			// match and emit the portions the chained mask will not cover as
 			// bare spans. Keep scanning the remaining originals against the
-			// same chained capture, because they can still overlap it.
+			// same chained capture, because they can still overlap it. An
+			// absorbed capture that was eligible also covers the chained
+			// entry's middle segment, which the emitted spans skip, so that
+			// entry inherits the eligibility for the same reason (review
+			// finding on #10082).
 			eligible := utf8.RuneCountInString(text[os:oe]) >= minJSONFieldLen
+			coveredEligible = coveredEligible || eligible
 			if oe > cce {
 				appendChainSpan(spans, cce, oe, eligible)
 				crossedEnd = true
@@ -841,7 +871,7 @@ func dropSupersededLocs(text string, locs [][]int, index *int, chained []int, sp
 			// in chainJSONFieldMatches restores its splice order, and its
 			// own key, value and exemptions stay exactly as the pattern
 			// reported them.
-			return chainKeep, false
+			return chainKeep, false, coveredEligible
 		}
 		// The capture starts inside the chained capture and reaches past its
 		// end: keep the match, trimmed to the uncovered suffix. Whether the
@@ -850,18 +880,18 @@ func dropSupersededLocs(text string, locs [][]int, index *int, chained []int, sp
 		eligible := utf8.RuneCountInString(text[os:oe]) >= minJSONFieldLen
 		if g := lastCaptureIndex(o); g >= 0 {
 			o[g*2] = cce
-			return chainKeep, eligible
+			return chainKeep, eligible, coveredEligible
 		}
-		return chainKeep, false
+		return chainKeep, false, coveredEligible
 	}
 	if crossedEnd {
 		// Everything overlapping was resolved, but an absorbed capture
 		// reached past the chained capture's end: the match the chain would
 		// find from the chained value's closing quote can sit inside it and
 		// overlap an emitted span, so the chain stops.
-		return chainSettled, false
+		return chainSettled, false, coveredEligible
 	}
-	return chainContinue, false
+	return chainContinue, false, coveredEligible
 }
 
 // shiftSubmatch moves a FindStringSubmatchIndex result computed on a tail of

@@ -1304,6 +1304,23 @@ func TestSecretRedactor(t *testing.T) {
 			"the absorbed capture's suffix must be masked: %s", result.Sanitized)
 	})
 
+	t.Run("json_field shares eligibility with the bytes it covers", func(t *testing.T) {
+		// An eligible capture that a chained match covers or absorbs hands
+		// its eligibility to the chained entry carrying the shared bytes:
+		// the emitted prefix and suffix spans already inherit it, but the
+		// middle segment left to a short chained capture was failing
+		// scan's gate and part of a qualified credential stayed visible
+		// (review finding on #10082).
+		input := `'password': 'AAAAAAAA'token "x_secret": "innerstuff': 'leakend', restoutside" tail'`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.NotContains(t, result.Sanitized, "AAAAAAAA")
+		assert.NotContains(t, result.Sanitized, "innerstuff")
+		assert.NotContains(t, result.Sanitized, "leakend",
+			"the shared segment inherits the covered capture's eligibility: %s", result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "restoutside")
+	})
+
 	t.Run("json_field keeps an author path nested before a chained value", func(t *testing.T) {
 		// The author exemption is decided on the match text, so a nested
 		// author field kept as an original keeps its exempt value even when

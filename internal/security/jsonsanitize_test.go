@@ -1883,6 +1883,34 @@ func TestSanitizeJSONDocument_HexEncodedBodyFailsClosed(t *testing.T) {
 	assert.Equal(t, string(clean), string(out), "the mention must come back byte for byte")
 }
 
+// TestSanitizeJSONDocument_PaddedHexBodyFailsClosed pins the whole-hex rule
+// against dilution: the share bound once compared the hex mass against every
+// material byte the markers bracketed, so padding a hex-encoded body with
+// roughly half as much lowercase prose pushed the share below the threshold
+// and exempted the body (review finding on #10082). The share is now taken
+// over the material the chunk gates admitted — the pool and the counted hex —
+// never the prose the pool gate exists to ignore, so padding cannot rescue a
+// body-scale hex mass; a prose line quoting one SHA stays intact, because
+// forty hex characters never reach minHexBodyChars.
+func TestSanitizeJSONDocument_PaddedHexBodyFailsClosed(t *testing.T) {
+	p := OutputPipeline()
+	const hexline = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" +
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	doc := []byte(`{"a":"` + pemBegin + `",` +
+		`"n1":"this is one padding line of prose",` +
+		`"n2":"and here is some more padding friends",` +
+		`"c1":"` + hexline + `","c2":"` + hexline + `",` +
+		`"n3":"enough lowercase words to try diluting the share",` +
+		`"z":"` + pemEnd + `"}`)
+
+	out, _, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	reason, removed := OutputRemoval(out)
+	require.True(t, removed, "a padded hex body must fail the document closed: %s", out)
+	assert.Equal(t, RemovalReasonSplitPrivateKey, reason)
+	assert.NotContains(t, string(out), hexline, "the encoded body must not survive: %s", out)
+}
+
 func TestSanitizeJSONDocument_ThreeCharPaddedChunksFailsClosed(t *testing.T) {
 	p := OutputPipeline()
 	doc := []byte(`{"a":"` + pemBegin + `","note":"this is fine here",` +

@@ -521,13 +521,11 @@ func pemBodyHasKeyMaterial(body string) bool {
 		// characters are valid base64, so that material is body-shaped when
 		// anything else pools beside it (see pooledShape).
 		hexChars int
-		// hexBody and bodyTotal track the span's hex mass against its whole
-		// material mass: hex characters are valid base64, so a body that was
-		// hex-encoded between the markers reads as nothing but "hashes" to
-		// the line tests while holding a whole recoverable key (see
-		// pooledShape).
-		hexBody   int
-		bodyTotal int
+		// hexBody tracks the span's hex mass from the long solid hex lines: hex
+		// characters are valid base64, so a body that was hex-encoded between
+		// the markers reads as nothing but "hashes" to the line tests while
+		// holding a whole recoverable key (see pooledShape).
+		hexBody int
 	)
 	// shape judges one run of consecutive short chunks: both shapes are
 	// available to it, because everything in it sits on adjacent lines the way
@@ -565,8 +563,11 @@ func pemBodyHasKeyMaterial(body string) bool {
 	// #10082). Two bounds hold the quoted-hash side of the exemption: the hex
 	// mass must reach a body's smallest real scale — an RSA body is hundreds
 	// of hex characters, a quoted SHA forty to sixty-four (minHexBodyChars) —
-	// and it must dominate the span's material, so prose quoting one or two
-	// hashes among its words keeps a minority-hex span and stays intact.
+	// and it must dominate the span's material. Material is what the chunk
+	// gates admitted — the pool and the counted hex — never the prose around
+	// it: lowercase padding is what the pool gate exists to ignore, and
+	// letting it dilute the share re-opened the bypass for a body padded
+	// with half as much prose (review finding on #10082).
 	pooledShape := func() bool {
 		s := pooled.String()
 		if poolChars >= 16 && !isHexToken(s) && 2*poolNonLower > poolChars {
@@ -575,8 +576,11 @@ func pemBodyHasKeyMaterial(body string) bool {
 		if poolChars > 0 && poolChars+hexChars >= 16 {
 			return true
 		}
-		return minHexBodyChars <= hexBody &&
-			3*hexBody >= 2*bodyTotal
+		if hexBody < minHexBodyChars {
+			return false
+		}
+		material := hexBody + poolChars + hexChars
+		return 3*hexBody >= 2*material
 	}
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -660,10 +664,6 @@ func pemBodyHasKeyMaterial(body string) bool {
 				poolChars += len(fragment)
 				poolNonLower += fragmentNonLower
 			}
-			// The line's whole material counts toward the span's mass whether
-			// or not it is chunk-shaped: the whole-hex rule in pooledShape
-			// compares hex against everything the markers bracket.
-			bodyTotal += len(pemBodyMaterial(trimmed))
 			// A prose line ends the run of short chunks around it.
 			if shape() {
 				return true
@@ -673,7 +673,6 @@ func pemBodyHasKeyMaterial(body string) bool {
 			continue
 		}
 		material := pemBodyMaterial(trimmed)
-		bodyTotal += len(material)
 		switch {
 		case material == "":
 			continue
