@@ -350,6 +350,9 @@ type jiraPollSettings struct {
 	query    string   // the selected sources' query; for tracker.jira, poll.query or the default
 	enabled  bool     // a selected source permits discovery (discovery: true, or tracker.jira.poll.enabled: true)
 	sources  []string // the selected entity source names, for diagnostics
+	// maxDispatches is tracker.jira.poll.max_dispatches_per_cycle, or its
+	// default. It is a setting of the poller, not of a source.
+	maxDispatches int
 }
 
 // loadJiraPollSettings resolves the Jira site, API gateway, project set, and
@@ -397,6 +400,13 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 			return jiraPollSettings{}, err
 		}
 	}
+	// The per-cycle limit is read from tracker.jira.poll. It is validated
+	// with the rest of the block, and JiraDiscoveryScope above returns that
+	// error. A config with no tracker block gets the default.
+	var tracker *config.JiraTrackingConfig
+	if tracking := cfg.IssueTracking(); tracking != nil {
+		tracker = tracking.Jira
+	}
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -404,6 +414,8 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		query:    scope.Query,
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
+
+		maxDispatches: tracker.PollMaxDispatchesPerCycle(),
 	}, nil
 }
 
@@ -705,6 +717,8 @@ func jiraPollOptions(args jiraPollArgs, matcher *celMatcher, getenv func(string)
 		JiraProjects: args.jira.projects,
 		JQL:          args.jira.query,
 		OutputPath:   args.outputPath,
+
+		MaxDispatchesPerCycle: args.jira.maxDispatches,
 
 		Authorization: jiraPollAuthorization(matcher.jiraAuth, getenv),
 	}
