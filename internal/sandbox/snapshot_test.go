@@ -462,6 +462,12 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 			want: "relative CA path",
 		},
 		{
+			name:  "home-relative file",
+			key:   caInfo,
+			value: func(r *gitRepo) string { return "~/ca.pem" },
+			want:  "relative CA path",
+		},
+		{
 			name:  "absolute file inside the repository",
 			key:   caInfo,
 			value: func(r *gitRepo) string { return writeFile(t, r.dir, "certs/ca.pem", "ca") },

@@ -443,6 +443,82 @@ func httpCAKey(key string) bool {
 	return false
 }
 
+// urlResetKey matches the multi-valued destination lists whose empty entries
+// newer Git versions read as list resets. The replay is verbatim either way,
+// so the round trip preserves whatever the host's Git reads. Refspec-shaped
+// lists keep their raw sequence instead.
+func urlResetKey(key string) bool {
+	if !strings.HasPrefix(key, "remote.") {
+		return false
+	}
+	for _, suffix := range []string{".url", ".pushurl"} {
+		if strings.HasSuffix(key, suffix) && len(key) > len("remote.")+len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// submoduleActiveKey matches submodule.<name>.active, a Git boolean where a
+// bare key means true and an empty value means false.
+func submoduleActiveKey(key string) bool {
+	return strings.HasPrefix(key, "submodule.") &&
+		strings.HasSuffix(key, ".active") &&
+		len(key) > len("submodule.")+len(".active")
+}
+
+// partialCloneRemoteKey matches remote.<name>.promisor and
+// .partialclonefilter, the remote-based form of a partial clone that may
+// appear without the extensions.partialClone marker.
+func partialCloneRemoteKey(key string) bool {
+	if !strings.HasPrefix(key, "remote.") {
+		return false
+	}
+	for _, suffix := range []string{".promisor", ".partialclonefilter"} {
+		if strings.HasSuffix(key, suffix) && len(key) > len("remote.")+len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// singleValuedTrackingKey matches the tracking settings Git reads as one
+// value, where only the final entry takes effect: branch.<name>.remote and
+// .pushRemote, and submodule.<name>.url. Refspecs, remote URLs, and merge
+// refs are multi-valued and keep their deduplicated sequence.
+func singleValuedTrackingKey(key string) bool {
+	if strings.HasPrefix(key, "submodule.") &&
+		strings.HasSuffix(key, ".url") &&
+		len(key) > len("submodule.")+len(".url") {
+		return true
+	}
+	if !strings.HasPrefix(key, "branch.") {
+		return false
+	}
+	for _, suffix := range []string{".remote", ".pushremote"} {
+		if strings.HasSuffix(key, suffix) && len(key) > len("branch.")+len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// submoduleActivationKey matches submodule.<name>.url and .active, the keys
+// that keep an initialised submodule initialised once its store and gitfile
+// survive the round trip. A store's own config holds the activation keys of
+// its nested submodules, so this applies to store capture too.
+func submoduleActivationKey(key string) bool {
+	if !strings.HasPrefix(key, "submodule.") {
+		return false
+	}
+	for _, suffix := range []string{".url", ".active"} {
+		if strings.HasSuffix(key, suffix) && len(key) > len("submodule.")+len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkTrustedCAPaths rejects a captured CA setting the downloaded checkout
 // could supply. Git resolves a relative value against the working tree, so it
 // can name a file inside the checkout, and so can an absolute path that lands
@@ -487,40 +563,6 @@ func checkTrustedCAPaths(repoRoot string, entries []configEntry) error {
 					return err
 				}
 			}
-		}
-	}
-	return nil
-}
-
-// checkCADirEntries inspects the lookup entries of a CA directory: a
-// certificate symlink that resolves into the target repository would let the
-// downloaded checkout supply a trusted certificate even though the directory
-// itself is outside it. A directory that does not exist holds no certificates
-// for Git to use and is left alone. A directory that cannot be listed fails
-// closed: a searchable but unreadable directory still lets OpenSSL open
-// hash-named entries, so its contents cannot be ruled out.
-func (r *caRepoRoot) checkCADirEntries(key, dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			return nil
-		}
-		return fmt.Errorf("trusted git config %q: reading CA directory %q: %w", key, dir, err)
-	}
-	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		// Append the name without cleaning: filepath.Join would fold ".." in
-		// dir lexically and check a different location from the one ReadDir
-		// and OpenSSL use when a symlink precedes the "..".
-		path := dir + string(filepath.Separator) + entry.Name()
-		enters, err := r.pathEnters(path)
-		if err != nil {
-			return fmt.Errorf("trusted git config %q: CA directory entry %q has a destination that cannot be established outside the target repository: %w", key, path, err)
-		}
-		if enters {
-			return fmt.Errorf("trusted git config %q: CA directory entry %q resolves inside the target repository; use a directory whose entries lie outside the repository", key, path)
 		}
 	}
 	return nil
@@ -619,84 +661,42 @@ func (r *caRepoRoot) pathEnters(path string) (bool, error) {
 	return false, nil
 }
 
+// checkCADirEntries inspects the lookup entries of a CA directory: a
+// certificate symlink that resolves into the target repository would let the
+// downloaded checkout supply a trusted certificate even though the directory
+// itself is outside it. A directory that does not exist holds no certificates
+// for Git to use and is left alone. A directory that cannot be listed fails
+// closed: a searchable but unreadable directory still lets OpenSSL open
+// hash-named entries, so its contents cannot be ruled out.
+func (r *caRepoRoot) checkCADirEntries(key, dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		return fmt.Errorf("trusted git config %q: reading CA directory %q: %w", key, dir, err)
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		// Append the name without cleaning: filepath.Join would fold ".." in
+		// dir lexically and check a different location from the one ReadDir
+		// and OpenSSL use when a symlink precedes the "..".
+		path := dir + string(filepath.Separator) + entry.Name()
+		enters, err := r.pathEnters(path)
+		if err != nil {
+			return fmt.Errorf("trusted git config %q: CA directory entry %q has a destination that cannot be established outside the target repository: %w", key, path, err)
+		}
+		if enters {
+			return fmt.Errorf("trusted git config %q: CA directory entry %q resolves inside the target repository; use a directory whose entries lie outside the repository", key, path)
+		}
+	}
+	return nil
+}
+
 func splitCAPath(path string) []string {
 	return strings.Split(path, string(filepath.Separator))
-}
-
-// urlResetKey matches the multi-valued destination lists whose empty entries
-// newer Git versions read as list resets. The replay is verbatim either way,
-// so the round trip preserves whatever the host's Git reads. Refspec-shaped
-// lists keep their raw sequence instead.
-func urlResetKey(key string) bool {
-	if !strings.HasPrefix(key, "remote.") {
-		return false
-	}
-	for _, suffix := range []string{".url", ".pushurl"} {
-		if strings.HasSuffix(key, suffix) && len(key) > len("remote.")+len(suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// submoduleActiveKey matches submodule.<name>.active, a Git boolean where a
-// bare key means true and an empty value means false.
-func submoduleActiveKey(key string) bool {
-	return strings.HasPrefix(key, "submodule.") &&
-		strings.HasSuffix(key, ".active") &&
-		len(key) > len("submodule.")+len(".active")
-}
-
-// partialCloneRemoteKey matches remote.<name>.promisor and
-// .partialclonefilter, the remote-based form of a partial clone that may
-// appear without the extensions.partialClone marker.
-func partialCloneRemoteKey(key string) bool {
-	if !strings.HasPrefix(key, "remote.") {
-		return false
-	}
-	for _, suffix := range []string{".promisor", ".partialclonefilter"} {
-		if strings.HasSuffix(key, suffix) && len(key) > len("remote.")+len(suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// singleValuedTrackingKey matches the tracking settings Git reads as one
-// value, where only the final entry takes effect: branch.<name>.remote and
-// .pushRemote, and submodule.<name>.url. Refspecs, remote URLs, and merge
-// refs are multi-valued and keep their deduplicated sequence.
-func singleValuedTrackingKey(key string) bool {
-	if strings.HasPrefix(key, "submodule.") &&
-		strings.HasSuffix(key, ".url") &&
-		len(key) > len("submodule.")+len(".url") {
-		return true
-	}
-	if !strings.HasPrefix(key, "branch.") {
-		return false
-	}
-	for _, suffix := range []string{".remote", ".pushremote"} {
-		if strings.HasSuffix(key, suffix) && len(key) > len("branch.")+len(suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// submoduleActivationKey matches submodule.<name>.url and .active, the keys
-// that keep an initialised submodule initialised once its store and gitfile
-// survive the round trip. A store's own config holds the activation keys of
-// its nested submodules, so this applies to store capture too.
-func submoduleActivationKey(key string) bool {
-	if !strings.HasPrefix(key, "submodule.") {
-		return false
-	}
-	for _, suffix := range []string{".url", ".active"} {
-		if strings.HasSuffix(key, suffix) && len(key) > len("submodule.")+len(suffix) {
-			return true
-		}
-	}
-	return false
 }
 
 // isExecutableTransport reports whether a destination names the ext helper,
