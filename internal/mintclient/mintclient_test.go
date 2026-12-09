@@ -1354,3 +1354,51 @@ func TestOIDCRetryFitsMaxMintDuration(t *testing.T) {
 			oidcRetry.Window, clientTimeout, mintBackoff, total, MaxMintDuration)
 	}
 }
+
+// TestOIDCRetry_WindowEndsRetriesAtAnyJitter checks the production jittered
+// policy at the minimum, an intermediate and the maximum jitter draw: with
+// fast failures the retry window, not the MaxAttempts backstop, must end the
+// retries, so the last attempt starts at the window boundary.
+func TestOIDCRetry_WindowEndsRetriesAtAnyJitter(t *testing.T) {
+	origDelay := retryBaseDelay
+	retryBaseDelay = time.Second
+	defer func() { retryBaseDelay = origDelay }()
+
+	p := withBaseDelay(oidcRetry)
+	if p.Jitter == nil {
+		t.Fatal("oidcRetry.Jitter is nil, want jittered OIDC retries (#10189)")
+	}
+	// Recovery just before the window closes.
+	const recoversAt = 55 * time.Second
+
+	for name, jitter := range map[string]func(time.Duration) time.Duration{
+		"min": func(d time.Duration) time.Duration { return d / 2 },
+		"mid": func(d time.Duration) time.Duration { return d * 3 / 4 },
+		"max": func(d time.Duration) time.Duration { return d },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := p
+			p.Jitter = jitter
+			var elapsed time.Duration
+			attempts := 1 // the first attempt, at 0s
+			for attempts < max(p.MaxAttempts, 1) {
+				delay, ok := p.NextDelay(attempts, elapsed)
+				if !ok {
+					break
+				}
+				elapsed += delay
+				attempts++
+			}
+			if elapsed != p.Window {
+				t.Errorf("last attempt starts at %s, want the window boundary %s (attempts=%d; the attempt cap must not cut it off)",
+					elapsed, p.Window, attempts)
+			}
+			if attempts >= p.MaxAttempts {
+				t.Errorf("used all %d attempts; MaxAttempts, not the window, ended the retries", p.MaxAttempts)
+			}
+			if elapsed < recoversAt {
+				t.Errorf("retries end at %s, want an endpoint recovering at %s to be retried afterwards", elapsed, recoversAt)
+			}
+		})
+	}
+}

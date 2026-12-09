@@ -3494,25 +3494,27 @@ func TestOIDCRefreshRetry_WindowEndsRetriesAtAnyJitter(t *testing.T) {
 }
 
 func TestNextOIDCRefreshWait(t *testing.T) {
-	origInterval, origJitterMax, origJitter := oidcRefreshInterval, oidcRefreshJitter, oidcJitterFn
-	t.Cleanup(func() { oidcRefreshInterval, oidcRefreshJitter, oidcJitterFn = origInterval, origJitterMax, origJitter })
+	origInterval, origJitterMax, origJitter := oidcRefreshInterval, oidcRefreshJitter, oidcRefreshJitterFn
+	t.Cleanup(func() {
+		oidcRefreshInterval, oidcRefreshJitter, oidcRefreshJitterFn = origInterval, origJitterMax, origJitter
+	})
 	oidcRefreshInterval, oidcRefreshJitter = 4*time.Minute, 30*time.Second
 
-	oidcJitterFn = func(max time.Duration) time.Duration { return max }
+	oidcRefreshJitterFn = func(max time.Duration) time.Duration { return max }
 	assert.Equal(t, 3*time.Minute+30*time.Second, nextOIDCRefreshWait())
-	oidcJitterFn = func(time.Duration) time.Duration { return 0 }
+	oidcRefreshJitterFn = func(time.Duration) time.Duration { return 0 }
 	assert.Equal(t, 4*time.Minute, nextOIDCRefreshWait())
 
 	// Jitter larger than half the interval is capped so the wait stays positive.
 	oidcRefreshInterval = 40 * time.Second
-	oidcJitterFn = func(max time.Duration) time.Duration { return max }
+	oidcRefreshJitterFn = func(max time.Duration) time.Duration { return max }
 	assert.Equal(t, 20*time.Second, nextOIDCRefreshWait())
 
 	// The real jitter stays within [0, max].
-	oidcJitterFn = origJitter
-	assert.Equal(t, time.Duration(0), oidcJitterFn(0))
+	oidcRefreshJitterFn = origJitter
+	assert.Equal(t, time.Duration(0), oidcRefreshJitterFn(0))
 	for range 20 {
-		j := oidcJitterFn(time.Second)
+		j := oidcRefreshJitterFn(time.Second)
 		assert.GreaterOrEqual(t, j, time.Duration(0))
 		assert.LessOrEqual(t, j, time.Second)
 	}
