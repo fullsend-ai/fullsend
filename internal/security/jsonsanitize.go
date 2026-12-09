@@ -896,6 +896,15 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 // document fails closed with a valid marker. clean is returned unchanged when
 // the scan finds nothing.
 //
+// Registered runtime values are masked before anything else, against the bytes
+// as received, because the prose-mention guard that follows edits those bytes:
+// it holds a mentioned block out of the private-key scan by replacing its
+// leading marker with a sentinel, and a registered value that spans JSON
+// framing and overlaps that marker can then no longer be found — the guarded
+// scans would report nothing and the document would be called clean with the
+// secret in it (review finding on #10082). Masking first leaves the guard's
+// exemption working exactly as before for content that is not a secret.
+//
 // Only whole-value patterns run here. The leaf walk has already applied the
 // value patterns to the decoded document, so a value match on the re-encoded
 // bytes is a redaction placeholder followed by JSON escape characters rather
@@ -917,27 +926,34 @@ func preserveTrailingNewline(encoded, doc []byte) []byte {
 // failure, so an operator alert states the real cause (review finding on
 // #10082).
 func redactJSONOutput(clean []byte, pre splitPEMPrecheck, p *Pipeline) ([]byte, []Finding) {
-	text, restore := guardPEMProseMentions(clean, pre)
+	masked, runtimeFindings := p.maskRuntimeSecrets(string(clean))
+	text, restore := guardPEMProseMentions([]byte(masked), pre)
 	res := p.scanWholeValueSecrets(text)
-	if len(res.Findings) == 0 {
+	if len(runtimeFindings) == 0 && len(res.Findings) == 0 {
 		return clean, nil
+	}
+	if res.Sanitized == "" {
+		// The whole-value scan rewrote nothing; the bytes to write back are
+		// the guarded text the runtime pass already masked.
+		res.Sanitized = text
 	}
 	if restore != nil {
 		// The guarded markers are written back before the sanitized text is
 		// validated or returned, so no sentinel reaches the output.
 		res.Sanitized = restore(res.Sanitized)
 	}
-	for _, finding := range res.Findings {
+	findings := append(runtimeFindings, res.Findings...)
+	for _, finding := range findings {
 		// A private-key block that survives the leaf walk spans JSON framing,
 		// so it cannot be masked in place without breaking the document.
 		if finding.Name == "private_key" {
-			return []byte(failClosedSplitPEMJSON), res.Findings
+			return []byte(failClosedSplitPEMJSON), findings
 		}
 	}
 	if res.Sanitized == "" || !json.Valid([]byte(res.Sanitized)) {
-		return []byte(failClosedInvalidJSON), res.Findings
+		return []byte(failClosedInvalidJSON), findings
 	}
-	return []byte(res.Sanitized), res.Findings
+	return []byte(res.Sanitized), findings
 }
 
 // guardPEMProseMentions holds the markers of a prose-mentioned private-key

@@ -102,6 +102,39 @@ func (s *SecretRedactor) Scan(text string) ScanResult {
 	return s.scan(text, false)
 }
 
+// maskRuntimeSecrets replaces every registered runtime value in text with the
+// whole-value mask and reports the findings. It is the runtime pass scan runs
+// before any pattern, split out so a caller that must not run the patterns —
+// the JSON backstop, over bytes a leaf scan has already redacted — can apply
+// exactly the masking the redactor would, against the bytes the caller
+// chooses: a caller that edits the bytes first, such as the prose-mention
+// guard replacing a mentioned marker, would otherwise blind its own runtime
+// pass to any registered value crossing the edited bytes (review finding on
+// #10082).
+func (s *SecretRedactor) maskRuntimeSecrets(text string) (string, []Finding) {
+	var (
+		current  = text
+		findings []Finding
+	)
+	// Exact runtime values first: they are the highest-confidence match
+	// and must not be partially consumed by a looser pattern. No prefix is
+	// informative for an opaque value, so mask it whole.
+	const masked = "***"
+	for _, secret := range runtimeSecretSnapshot() {
+		if !strings.Contains(current, secret) {
+			continue
+		}
+		findings = append(findings, Finding{
+			Scanner:  "secret_redactor",
+			Name:     "runtime_secret",
+			Severity: "critical",
+			Detail:   "Redacted runtime_secret -> " + masked,
+		})
+		current = strings.ReplaceAll(current, secret, masked)
+	}
+	return current, findings
+}
+
 // scanWholeValueSecrets masks only the secrets whose match is the entire value:
 // registered runtime values and private-key blocks. It is meant for bytes a leaf
 // scan has already redacted, where a pattern match can be a redaction
@@ -115,23 +148,13 @@ func (s *SecretRedactor) scanWholeValueSecrets(text string) ScanResult {
 // in bytes an earlier pass already redacted.
 func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 	result := ScanResult{Safe: true, Sanitized: text}
-	current := text
-
-	// Exact runtime values first: they are the highest-confidence match
-	// and must not be partially consumed by a looser pattern.
-	for _, secret := range runtimeSecretSnapshot() {
-		if !strings.Contains(current, secret) {
-			continue
-		}
-		// No prefix is informative for an opaque value, so mask it whole.
-		const masked = "***"
-		result.Findings = append(result.Findings, Finding{
-			Scanner:  "secret_redactor",
-			Name:     "runtime_secret",
-			Severity: "critical",
-			Detail:   "Redacted runtime_secret -> " + masked,
-		})
-		current = strings.ReplaceAll(current, secret, masked)
+	// Exact runtime values first: they are the highest-confidence match and
+	// must not be partially consumed by a looser pattern. The pass is
+	// maskRuntimeSecrets, shared with the callers that mask the bytes
+	// themselves before running any pattern.
+	current, runtimeFindings := s.maskRuntimeSecrets(text)
+	if len(runtimeFindings) > 0 {
+		result.Findings = append(result.Findings, runtimeFindings...)
 		result.Safe = false
 	}
 

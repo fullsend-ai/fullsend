@@ -86,6 +86,38 @@ type wholeValueScanner interface {
 	scanWholeValueSecrets(text string) ScanResult
 }
 
+// runtimeSecretMasker masks the registered runtime values and nothing else.
+// Pipeline.maskRuntimeSecrets uses it for callers that must mask exact values
+// against bytes of their own choosing, before they edit those bytes for a
+// scan: the prose-mention guard in the JSON backstop replaces a mentioned
+// marker, and a runtime value crossing that marker would otherwise be
+// invisible to every scan that follows (review finding on #10082).
+type runtimeSecretMasker interface {
+	maskRuntimeSecrets(text string) (string, []Finding)
+}
+
+// maskRuntimeSecrets replaces the registered runtime values in the pipeline's
+// redactor, longest first, so a value that is a substring of another never
+// breaks the longer match. It runs no pattern and normalizes nothing.
+func (p *Pipeline) maskRuntimeSecrets(text string) (string, []Finding) {
+	var (
+		current  = text
+		findings []Finding
+	)
+	for _, s := range p.scanners {
+		m, ok := s.(runtimeSecretMasker)
+		if !ok {
+			continue
+		}
+		masked, found := m.maskRuntimeSecrets(current)
+		if len(found) > 0 {
+			current = masked
+			findings = append(findings, found...)
+		}
+	}
+	return current, findings
+}
+
 // scanWholeValueSecrets runs only the whole-value masking of the pipeline's
 // scanners: registered runtime values and private-key blocks. Normalizers and
 // value patterns are skipped, because the leaf scan has already applied them to

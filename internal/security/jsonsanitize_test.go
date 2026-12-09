@@ -1987,6 +1987,54 @@ func TestSanitizeJSONDocument_ProseMentionUnderSensitiveKeyStaysIntact(t *testin
 	assert.Equal(t, doc, string(out), "a clean document must come back byte for byte")
 }
 
+// TestSanitizeJSONDocument_RuntimeSecretOverlappingProseMentionIsMasked pins
+// the order of the document backstop's passes: registered runtime values are
+// masked against the unmodified bytes, and only what they leave runs under the
+// prose-mention guard. The guard holds a mentioned block out of the
+// private-key scan by replacing its leading marker with a sentinel, so a
+// registered value that spans JSON framing and overlaps that marker could no
+// longer be found in the guarded bytes — both whole-value scans reported
+// nothing, the document was called clean, and it came back byte for byte with
+// the secret in it (review finding on #10082). Masking first still leaves the
+// guard exactly as wide for content that is not a secret, which the
+// prose-mention tests above and the unrelated-secret test below pin.
+func TestSanitizeJSONDocument_RuntimeSecretOverlappingProseMentionIsMasked(t *testing.T) {
+	secret := pemBegin + `","note":"never put`
+	registerTestRuntimeSecrets(t, secret)
+
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `",` +
+		`"note":"never put secrets in prose between markers friend",` +
+		`"z":"` + pemEnd + ` nothing to see"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	require.NotEmpty(t, findings, "a registered runtime value must produce a finding")
+	assert.True(t, json.Valid(out), "the masked document must stay valid: %s", out)
+	assert.NotContains(t, string(out), secret, "the runtime secret must be masked: %s", out)
+	assert.Contains(t, string(out), "***", "the mask replaces the secret: %s", out)
+	assert.NotContains(t, string(out), "never put secrets",
+		"the tail the mask swallowed the framing of must not survive: %s", out)
+}
+
+// TestSanitizeJSONDocument_ProseMentionWithUnrelatedRuntimeSecretStaysIntact
+// pins that moving the runtime pass ahead of the prose guard did not narrow
+// the guard: with a registered value the mention does not carry, the whole
+// document is still exempt and comes back exactly as received.
+func TestSanitizeJSONDocument_ProseMentionWithUnrelatedRuntimeSecretStaysIntact(t *testing.T) {
+	registerTestRuntimeSecrets(t, "not-in-this-document-at-all-42")
+
+	p := OutputPipeline()
+	doc := []byte(`{"a":"` + pemBegin + `",` +
+		`"note":"never put a key like this at home friend",` +
+		`"z":"` + pemEnd + ` mentioned once"}`)
+
+	out, findings, err := SanitizeJSONDocument(doc, p)
+	require.NoError(t, err)
+	assert.Empty(t, findings, "a mention with no secret is not key material")
+	assert.Equal(t, string(doc), string(out), "the mention must come back byte for byte")
+}
+
 // TestSanitizeJSONDocument_EscapedProseSeparatorsStayIntact pins that a
 // mention whose prose separators are JSON escapes is not read as a key by the
 // rebuilt-document backstop. The leaf value decodes to tab- and
