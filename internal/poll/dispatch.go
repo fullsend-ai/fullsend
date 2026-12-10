@@ -58,6 +58,9 @@ func resourceKey(event RoutableEvent) string {
 // The /fs-fix-stop control stage returns early: the router has already
 // authorized the actor, and applyFixStop applies the fullsend-no-fix
 // label and posts a confirmation note instead of creating a pipeline.
+// A bot-triggered fix stage whose merge request has reached the bot
+// iteration cap also returns early, without a pipeline (see
+// fixBotCapReached).
 func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event RoutableEvent, ne *dispatch.NormalizedEvent) error {
 	// /fs-fix-stop routes to a control stage, not an agent. Applying the
 	// label here (rather than launching a pipeline) is what gives GitLab
@@ -66,7 +69,24 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 		return p.applyFixStop(ctx, owner, repo, event)
 	}
 
-	payload, err := buildEventPayload(event, ne)
+	// A bot-triggered fix run past the bot iteration cap would only start a
+	// job that pre-fix.sh stops before the agent runs. Skip the pipeline,
+	// tell a human once, and return nil so the caller records the event as
+	// handled and does not replay it. pre-fix.sh stays the final guard.
+	if stage == fixStage {
+		if reached, limit, fixCommits := p.fixBotCapReached(ctx, owner, repo, event); reached {
+			log.Printf("  → skipping fix for !%d: %d fix-agent commit(s) reach the bot iteration cap of %d", event.IID, fixCommits, limit)
+			p.noteFixCapReached(ctx, owner, repo, event, limit, fixCommits)
+			return nil
+		}
+	}
+
+	// The payload's is_bot decides bot vs human trigger in the fix job. Use
+	// the same resolved classification as the cap gate above (isBotEvent),
+	// not the raw API flag, which the GitLab Notes API omits.
+	payloadEvent := event
+	payloadEvent.IsBot = p.isBotEvent(event)
+	payload, err := buildEventPayload(payloadEvent, ne)
 	if err != nil {
 		return fmt.Errorf("build event payload: %w", err)
 	}

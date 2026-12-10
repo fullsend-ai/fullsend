@@ -1240,3 +1240,51 @@ func TestPollClient_GetAuthenticatedUserID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 42, id)
 }
+
+// ---------------------------------------------------------------------------
+// ListMergeRequestCommits
+// ---------------------------------------------------------------------------
+
+func TestListMergeRequestCommits(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/10/commits", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "100", r.URL.Query().Get("per_page"))
+		page := r.URL.Query().Get("page")
+		if page == "1" {
+			full := make([]map[string]any, 100)
+			for i := range full {
+				full[i] = map[string]any{"id": fmt.Sprintf("c%d", i), "author_name": "alice"}
+			}
+			full[0]["author_name"] = "fullsend-fix"
+			writeJSON(t, w, http.StatusOK, full)
+			return
+		}
+		assert.Equal(t, "2", page)
+		writeJSON(t, w, http.StatusOK, []map[string]any{{"id": "last", "author_name": "fullsend-fix"}})
+	})
+
+	commits, err := pc.ListMergeRequestCommits(ctx, "myorg", "myrepo", 10)
+	require.NoError(t, err)
+	require.Len(t, commits, 101)
+	assert.Equal(t, "fullsend-fix", commits[0].AuthorName)
+	assert.Equal(t, "c1", commits[1].ID)
+	assert.Equal(t, "last", commits[100].ID)
+}
+
+func TestListMergeRequestCommits_Error(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	handlerCalled := false
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/10/commits", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		writeJSON(t, w, http.StatusNotFound, map[string]any{"message": "404 Not Found"})
+	})
+
+	_, err := pc.ListMergeRequestCommits(ctx, "myorg", "myrepo", 10)
+	require.Error(t, err)
+	assert.True(t, handlerCalled)
+}

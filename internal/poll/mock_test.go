@@ -78,6 +78,11 @@ type mockClient struct {
 	mrVersions    map[int][]MergeRequestDiffVersion // keyed by MR IID
 	mrVersionsErr map[int]error
 
+	mrCommits    map[int][]Commit // keyed by MR IID
+	mrCommitsErr map[int]error
+	// mrCommitCalls counts ListMergeRequestCommits invocations.
+	mrCommitCalls int
+
 	events    []ProjectEvent
 	eventsErr error
 
@@ -268,6 +273,14 @@ func (m *mockClient) ListMergeRequestNotes(_ context.Context, _, _ string, mrIID
 		return nil, err
 	}
 	return m.mrNotes[mrIID], nil
+}
+
+func (m *mockClient) ListMergeRequestCommits(_ context.Context, _, _ string, mrIID int) ([]Commit, error) {
+	m.mrCommitCalls++
+	if err := m.mrCommitsErr[mrIID]; err != nil {
+		return nil, err
+	}
+	return m.mrCommits[mrIID], nil
 }
 
 func (m *mockClient) ListMergeRequestDiffVersions(_ context.Context, _, _ string, mrIID int) ([]MergeRequestDiffVersion, error) {
