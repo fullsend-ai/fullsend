@@ -219,6 +219,7 @@ script-test:
 	$(call run-timed,bash hack/gitlab-runner-vm/podman-prune_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/os-update_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/grow-root-fs_test.sh)
+	$(call run-timed,bash hack/gitlab-runner-vm/virtctl-repair-podman-secret-store_test.sh)
 	$(call run-timed,bash hack/setup-e2e-inference-gateway_test.sh)
 	$(call run-timed,bash e2e/org-pool/setup-org_test.sh)
 	$(call run-timed,bash hack/pad-e2e-org-repos_test.sh)

@@ -524,6 +524,12 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 
 - `create-openshift-vm.sh` — end-to-end VM creation on OpenShift + runner registration + setup
 - `delete-openshift-vm.sh` — drain in-flight jobs, then OpenShift VM teardown + runner deregistration
+- `virtctl-check-runner-vms-drained.sh` — print `✓` or `x` for each
+  OpenShift runner VM
+- `virtctl-diagnose-podman-secret-store.sh` — gather a diagnostic bundle for
+  drained OpenShift runner VMs
+- `virtctl-repair-podman-secret-store.sh` — repair one confirmed-broken
+  Podman secret store on an OpenShift runner VM
 - `create-gcp-vm.sh` — end-to-end VM creation on GCE + runner registration + setup
 - `delete-gcp-vm.sh` — drain in-flight jobs, then GCE VM teardown + runner deregistration
 - `setup.sh` — standalone VM configuration (called by create-openshift-vm.sh / create-gcp-vm.sh). Idempotent and safe to re-run in place as a debug convenience; recreation is the compliance path (see #7257). Re-running it on an already-provisioned VM also installs/refreshes the Podman prune timer and the daily package update timer.
@@ -719,95 +725,114 @@ systemctl --user start fullsend-podman-prune.service
 
 ## Repairing the Podman secret store
 
-OpenShell creates a Podman secret for every sandbox. Podman keeps its
-secret index in `secrets/secrets.json` and the secret data in
-`secrets/filedriver/secretsdata.json`, both under the storage root. If either
-file is empty or otherwise unreadable, secret commands fail with
-`unexpected end of JSON input`. An unreadable `secrets.json` breaks every
-`podman secret` command, including `podman secret ls`. An unreadable
-`secretsdata.json` breaks only `podman secret create` (the error is prefixed
-`creating secret <name>:`) while `podman secret ls` still succeeds. Either
-way every sandbox creation fails with
-`creating secret openshell-resolver-<uuid>: unexpected end of JSON input`,
-while jobs that never create a sandbox still pass (#9675).
+OpenShell stores sandbox secrets in `secrets/secrets.json` and
+`secrets/filedriver/secretsdata.json` under the Podman storage root.
+`prepare.sh` tests the store before pulling the job image. An empty or invalid
+file causes sandbox jobs to fail during prepare with
+`unexpected end of JSON input`; jobs that do not create a sandbox may still
+pass. A broken `secrets.json` also breaks `podman secret ls`, while a broken
+`secretsdata.json` can leave listing functional but prevent secret creation
+(#9675).
 
-`prepare.sh` creates and removes a throwaway Podman secret before pulling the
-job image. If either step fails, the prepare stage exits with GitLab's
-system-failure code and logs
-`ERROR: Podman secret store is unusable on this runner VM`. GitLab then
-reports a runner system failure rather than a job script failure. The VM
-stays broken until it is repaired by hand:
+### OpenShift
 
-1. Drain the VM so no job is using Podman. First pause the runner in GitLab
-   (the runner's **Pause** toggle in the Admin or group/project CI/CD
-   settings, or `PUT /runners/:id` with `paused=true`) so it is not offered
-   new jobs. Pausing alone does not stop a job already assigned or running.
-   Then wait until both of these hold, checking again after a minute to
-   catch a job that was assigned just before the pause:
+Before either repair path, let an active `fullsend-os-update.service` finish;
+it can reboot the VM while the runner is held. If a failed update leaves the
+runner held, follow the `--resume` instructions in
+[Daily Fedora package updates](#daily-fedora-package-updates).
 
-   - No executor stage is running under gitlab-runner. A job still in its
-     prepare stage (image pull, gateway setup) has no container yet, so
-     this is the check that covers it:
+The `virtctl` scripts accept new VM host keys and store them separately from
+your regular SSH keys at `$XDG_CACHE_HOME/fullsend/virtctl-runner-vm/known_hosts`
+(or `$HOME/.cache/fullsend/virtctl-runner-vm/known_hosts` if
+`XDG_CACHE_HOME` is unset). If you recreate a VM with the same name, remove its
+old key before connecting again:
 
-     ```bash
-     main_pid="$(systemctl show -p MainPID --value gitlab-runner)"
-     pgrep -P "${main_pid}" || echo "no executor stage running"
-     ```
+```bash
+VM_NAME=fullsend-gitlab-runner-01
+NAMESPACE=my-namespace
+known_hosts="${XDG_CACHE_HOME:-${HOME}/.cache}/fullsend/virtctl-runner-vm/known_hosts"
+ssh-keygen -R "vm.${VM_NAME}.${NAMESPACE}" -f "${known_hosts}"
+```
 
-   - As the runner user (`systemctl show -p User gitlab-runner`),
-     `podman ps --format '{{.Names}}'` lists no `runner-*` or `openshell-*`
-     container.
+Pause the shared runner in GitLab and wait for assigned jobs to finish. Check
+the pool, repeating after a minute until affected VMs show `✓`:
 
-   Then stop the runner with `sudo systemctl stop gitlab-runner`. This is a
-   stop of an idle, paused runner. To drain a busy runner gracefully instead
-   (SIGQUIT, raised `shutdown_timeout`, hold file), see
-   [Daily Fedora package updates](#daily-fedora-package-updates).
+```bash
+NAMESPACE=my-namespace ./virtctl-check-runner-vms-drained.sh
+```
 
-2. As the runner user, confirm the fault and find the files. Use the create
-   probe: `podman secret ls` alone passes when only `secretsdata.json` is
-   broken. Also check that the root disk is not full, since a write on a
-   full disk is one possible cause:
+`✓` means the VM has no executor process or `runner-*` / `openshell-*`
+container. `x` means it is busy or the remote check could not confirm it is
+drained. `? (unexpected SSH response)` means SSH returned output without a
+recognized drain marker. `? (SSH failed)` means the SSH command failed before
+returning a drain result.
 
-   ```bash
-   podman secret ls
-   printf x | podman secret create fullsend-secret-probe -
-   podman secret rm fullsend-secret-probe
-   secrets_dir="$(podman info --format '{{.Store.GraphRoot}}')/secrets"
-   ls -l "${secrets_dir}/secrets.json" "${secrets_dir}/filedriver/secretsdata.json"
-   df -h /
-   ```
+For an agent-review bundle, stop the target VM's runner service, then run:
 
-   If the create fails with `unexpected end of JSON input`, the secret store
-   is broken; a zero-byte file in the `ls -l` output is the likely culprit.
-   If the disk is full, free space first (see
-   [Disk / image prune](#disk--image-prune)).
+```bash
+NAMESPACE=my-namespace \
+  ./virtctl-diagnose-podman-secret-store.sh fullsend-gitlab-runner-01
+```
 
-3. Move the broken files aside. Podman creates new, empty ones on the next
-   secret command. Move both files so the index and the data stay
-   consistent. This discards every existing secret. The secrets OpenShell
-   creates are per sandbox, so nothing is needed from them once the VM is
-   drained.
+The bundle is written under `/tmp`; it includes file metadata and JSON status,
+never secret-store contents. This collector leaves the service stopped.
 
-   ```bash
-   stamp="$(date +%Y%m%d%H%M%S)"
-   for f in "${secrets_dir}/secrets.json" "${secrets_dir}/filedriver/secretsdata.json"; do
-     [ -e "${f}" ] && mv "${f}" "${f}.broken-${stamp}"
-   done
-   ```
+Repair one affected VM with:
 
-4. Check that secrets can be listed, created, and removed again, then
-   restart the runner:
+```bash
+CONFIRM_RUNNER_PAUSED=yes \
+  NAMESPACE=my-namespace \
+  VM_NAME=fullsend-gitlab-runner-01 \
+  ./virtctl-repair-podman-secret-store.sh
+```
 
-   ```bash
-   podman secret ls
-   printf x | podman secret create fullsend-secret-probe -
-   podman secret rm fullsend-secret-probe
-   sudo systemctl start gitlab-runner
-   ```
+The script checks drain and disk state, stops `gitlab-runner`, and confirms
+corruption before moving the files to timestamped `.broken-*` backups. It
+tests the rebuilt store and restarts the service. Existing Podman secrets are
+not available from the rebuilt store. A healthy store is left in place; a
+failed post-repair check leaves the runner stopped.
 
-   Then unpause the runner in GitLab.
+Set `CONFIRM_RUNNER_PAUSED=yes` only after pausing the runner in GitLab; the
+script cannot verify the pause state.
 
-Keep the `.broken-*` copies until you know why the files were emptied.
+### GCE
+
+The scripts above use `virtctl` and only target OpenShift VMs. For GCE, connect
+as the runner service user after pausing the shared runner and waiting for
+jobs to finish. Proceed only when `pgrep` finds no executor and Podman lists
+no `runner-*` / `openshell-*` containers. Recheck after a minute, then stop
+the service and check disk space. If the disk is full, free space first:
+
+```bash
+main_pid="$(systemctl show -p MainPID --value gitlab-runner)"
+pgrep -P "${main_pid}" || echo "no executor stage running"
+podman ps --format '{{.Names}}'
+sudo systemctl stop gitlab-runner
+df -h /
+podman secret ls
+printf x | podman secret create fullsend-secret-probe -
+podman secret rm fullsend-secret-probe
+```
+
+If the probe succeeds, run `sudo systemctl start gitlab-runner` and stop here.
+If it fails with `unexpected end of JSON input`, move both store files to
+timestamped `.broken-*` backups, then verify the store and start the service:
+
+```bash
+secrets_dir="$(podman info --format '{{.Store.GraphRoot}}')/secrets"
+stamp="$(date +%Y%m%d%H%M%S)"
+for f in "${secrets_dir}/secrets.json" "${secrets_dir}/filedriver/secretsdata.json"; do
+  [ -e "${f}" ] && mv "${f}" "${f}.broken-${stamp}"
+done
+podman secret ls
+printf x | podman secret create fullsend-secret-probe -
+podman secret rm fullsend-secret-probe
+sudo systemctl start gitlab-runner
+```
+
+Keep the `.broken-*` backups on the VM until you know why they were emptied.
+
+After all affected VMs are active, unpause the shared runner in GitLab.
 
 ## Daily Fedora package updates
 
