@@ -121,6 +121,9 @@ fullsend issues create --tracker jira --fullsend-dir .fullsend \
   --type Task --title "Retro: flaky checkout"
 ```
 
+- Omit the flag to skip the check. An explicitly empty value, such as
+  `--expect-jira-site "$JIRA_BASE_URL"` with the variable unset, is
+  rejected when the flags are parsed and never disables the check.
 - The value is compared with the `base_url` of the resolved Jira
   connection (`connections.jira` or `tracker.jira`, after layering over
   `config.base.yaml`). It is never compared with `api_url`, so a custom

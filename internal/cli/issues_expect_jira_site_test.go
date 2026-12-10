@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -258,4 +259,44 @@ func TestExpectJiraSite_FlagRegistered(t *testing.T) {
 	cmd.SetOut(&buf)
 	_ = cmd.Usage()
 	assert.Contains(t, buf.String(), "--expect-jira-site")
+}
+
+// An explicitly empty --expect-jira-site (typically an unset variable passed
+// as --expect-jira-site "$JIRA_BASE_URL") must fail instead of silently
+// skipping the check, and must do so before any command runs.
+func TestExpectJiraSite_ExplicitEmptyRejected(t *testing.T) {
+	srv, requests := newRecordingJiraServer(t)
+	_ = srv
+	for _, c := range []struct {
+		name string
+		cmd  func() *cobra.Command
+		args []string
+	}{
+		{"get", newIssuesGetCmd, []string{"--number", "7"}},
+		{"find-duplicates", newIssuesFindDuplicatesCmd, []string{"--title", "t"}},
+		{"create", newIssuesCreateCmd, []string{"--title", "t"}},
+		{"add-label", newIssuesAddLabelCmd, []string{"--number", "7", "--label", "retro"}},
+		{"remove-label", newIssuesRemoveLabelCmd, []string{"--number", "7", "--label", "retro"}},
+	} {
+		for _, form := range [][]string{{"--expect-jira-site="}, {"--expect-jira-site", ""}} {
+			t.Run(c.name+"/"+strings.Join(form, " "), func(t *testing.T) {
+				cmd := c.cmd()
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(io.Discard)
+				cmd.SetArgs(append(append([]string{"--tracker", "jira"}, c.args...), form...))
+				err := cmd.Execute()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "--expect-jira-site")
+				assert.Contains(t, err.Error(), "must not be empty")
+				assert.Zero(t, requests.Load(), "an empty assertion sends no request")
+			})
+		}
+	}
+}
+
+func TestExpectJiraSite_OmittedFlagParses(t *testing.T) {
+	cmd := newIssuesGetCmd()
+	require.NoError(t, cmd.ParseFlags([]string{"--number", "7"}))
+	require.NoError(t, cmd.ParseFlags([]string{"--expect-jira-site", otherJiraSite}))
+	assert.Equal(t, otherJiraSite, cmd.Flags().Lookup(expectJiraSiteFlag).Value.String())
 }

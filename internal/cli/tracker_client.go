@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
@@ -306,9 +307,36 @@ an error naming both sites before any request is sent. The flag never
 selects the site, the connection, or the credentials, and is rejected for
 GitHub and GitLab. Without it, the configured site is used unchecked.`
 
+// expectJiraSiteValue is the pflag.Value behind --expect-jira-site. It
+// rejects an explicitly supplied empty value while the flags are parsed, so
+// an omitted flag (target stays "", no assertion) cannot be confused with
+// `--expect-jira-site ""`, typically an unset shell variable that would
+// otherwise silently disable the check. Parsing fails before any command
+// resolves configuration or builds a client, so nothing is sent.
+type expectJiraSiteValue struct{ target *string }
+
+func (v expectJiraSiteValue) String() string {
+	if v.target == nil {
+		return ""
+	}
+	return *v.target
+}
+
+func (v expectJiraSiteValue) Set(s string) error {
+	if s == "" {
+		return errors.New("must not be empty (is the variable it is read from unset?); omit the flag to skip the check")
+	}
+	*v.target = s
+	return nil
+}
+
+func (expectJiraSiteValue) Type() string { return "string" }
+
+var _ pflag.Value = expectJiraSiteValue{}
+
 // addExpectJiraSiteFlag registers --expect-jira-site on cmd.
 func addExpectJiraSiteFlag(cmd *cobra.Command, target *string) {
-	cmd.Flags().StringVar(target, expectJiraSiteFlag, "", expectJiraSiteFlagUsage)
+	cmd.Flags().Var(expectJiraSiteValue{target: target}, expectJiraSiteFlag, expectJiraSiteFlagUsage)
 }
 
 // checkExpectedJiraSite enforces an --expect-jira-site assertion. It is a
