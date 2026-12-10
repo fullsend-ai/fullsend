@@ -28,14 +28,18 @@ import (
 // the plugin API. A scripted Anthropic endpoint makes tool selection and the
 // model-visible continuation deterministic. Opt in with an absolute binary
 // path; the normal test suite never downloads or launches a runtime. CI sets
-// FULLSEND_REQUIRE_OPENCODE_PROBE=1 so a missing binary fails instead of
-// skipping.
+// FULLSEND_REQUIRE_OPENCODE_PROBE=1, which runs the probe even under -short
+// and fails instead of skipping when the binary is missing.
 func TestOpenCodeNativeHooks(t *testing.T) {
+	required := os.Getenv("FULLSEND_REQUIRE_OPENCODE_PROBE") == "1"
 	binary := os.Getenv("OPENCODE_HOOK_PROBE_BINARY")
+	if required && binary == "" {
+		t.Fatal("FULLSEND_REQUIRE_OPENCODE_PROBE=1 but OPENCODE_HOOK_PROBE_BINARY is unset")
+	}
+	if !required && testing.Short() {
+		t.Skip("skipping the native OpenCode probe in -short mode")
+	}
 	if binary == "" {
-		if os.Getenv("FULLSEND_REQUIRE_OPENCODE_PROBE") == "1" {
-			t.Fatal("FULLSEND_REQUIRE_OPENCODE_PROBE=1 but OPENCODE_HOOK_PROBE_BINARY is unset")
-		}
 		t.Skip("set OPENCODE_HOOK_PROBE_BINARY to run the native plugin probe")
 	}
 	require.True(t, filepath.IsAbs(binary), "use an absolute path to the binary under test")

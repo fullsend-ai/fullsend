@@ -18,6 +18,9 @@ import (
 )
 
 func TestOpenCodeHookAdapter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the node:test adapter suite in -short mode")
+	}
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node unavailable")
@@ -102,6 +105,9 @@ func TestOpenCodeHookSerializationFailure(t *testing.T) {
 }
 
 func TestOpenCodeBashBuiltinInventory(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping the bash builtin inventory in -short mode")
+	}
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash unavailable")
