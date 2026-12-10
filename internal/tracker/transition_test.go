@@ -178,6 +178,7 @@ func TestForgeTransition(t *testing.T) {
 		{name: "already closed", state: "closed", opts: TransitionOptions{State: "closed"}},
 		{name: "unsupported", opts: TransitionOptions{Name: "Review"}, wantErr: "not supported"},
 		{name: "resolution", opts: TransitionOptions{State: "closed", Resolution: "Fixed"}, wantErr: "not supported"},
+		{name: "issue type", opts: TransitionOptions{State: "closed", IfIssueType: "Bug"}, wantErr: "--if-issue-type"},
 		{name: "invalid", opts: TransitionOptions{State: "open"}, wantErr: "unsupported lifecycle"},
 		{name: "started", opts: TransitionOptions{State: "started"}, wantErr: "not supported"},
 		{name: "get fails", opts: TransitionOptions{State: "closed"}, getErr: forge.ErrNotFound, wantErr: "not found"},
@@ -445,6 +446,55 @@ func TestJiraTransitionSiteDefaultResolution(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, map[string]any{"resolution": map[string]string{"id": tt.wantID}}, f.fields)
+		})
+	}
+}
+
+func TestJiraTransitionIssueType(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		opts     TransitionOptions
+		read     bool
+		mismatch bool
+	}{
+		{"name", TransitionOptions{Name: "Review", IfIssueType: "Story, Bug"}, true, false},
+		{"id", TransitionOptions{Status: "In Review", IfIssueType: "10001"}, true, false},
+		{"named mismatch", TransitionOptions{Name: "Review", IfIssueType: "Story"}, true, true},
+		{"status mismatch", TransitionOptions{Status: "In Review", IfIssueType: "Story"}, true, true},
+		{"closed mismatch", TransitionOptions{State: StateClosed, IfIssueType: "Story"}, true, true},
+		{"omitted", TransitionOptions{Name: "Review"}, false, false},
+		{"missing issue type", TransitionOptions{Name: "Review", IfIssueType: "Bug"}, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &transitionJira{FakeJiraClient: &FakeJiraClient{}, transitions: []jira.Transition{
+				{ID: "1", Name: "Review", To: jira.Status{Name: "In Review"}},
+			}}
+			if tt.read {
+				f.Issues = map[string]*jira.Issue{"P-1": {Fields: jira.IssueFields{
+					IssueType: &jira.IssueType{ID: "10001", Name: "Bug"},
+					Status:    jira.Status{StatusCategory: jira.StatusCategory{Key: "done"}},
+				}}}
+			}
+			if tt.name == "missing issue type" {
+				f.Issues["P-1"].Fields.IssueType = nil
+			}
+			if tt.mismatch {
+				f.listErr = errors.New("must skip before listing transitions")
+				f.commentErr = errors.New("must skip before commenting")
+			}
+			c, err := NewJiraClient(f, "https://example.atlassian.net")
+			require.NoError(t, err)
+			tt.opts.Comment = "Ready"
+			result, err := c.TransitionIssue(context.Background(), "P", 1, tt.opts)
+			require.NoError(t, err)
+			assert.Equal(t, tt.mismatch, result.Skipped)
+			assert.Equal(t, !tt.mismatch, result.Changed)
+			if tt.mismatch {
+				assert.Contains(t, result.Reason, "issue type")
+				assert.Zero(t, f.calls)
+			} else {
+				assert.Equal(t, 1, f.calls)
+			}
 		})
 	}
 }

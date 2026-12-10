@@ -37,13 +37,15 @@ var preferredStatuses = map[string][]string{
 // TransitionOptions selects exactly one semantic State ("started" or
 // "closed"), exact Jira transition Name, or exact Jira target Status.
 // Resolution is an optional Jira resolution ID/name; Comment explains the
-// action in Markdown.
+// action in Markdown. IfIssueType is a Jira-only comma-separated allowlist
+// of issue type names or IDs.
 type TransitionOptions struct {
-	State      string
-	Name       string
-	Status     string
-	Resolution string
-	Comment    Body
+	State       string
+	Name        string
+	Status      string
+	Resolution  string
+	IfIssueType string
+	Comment     Body
 }
 
 // Validate rejects conflicting or missing selectors before any write.
@@ -114,6 +116,9 @@ func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, numbe
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
+	if opts.IfIssueType != "" {
+		return nil, fmt.Errorf("--if-issue-type: %w (Jira only)", ErrNotSupported)
+	}
 	if opts.State == StateStarted {
 		return nil, fmt.Errorf("lifecycle state %q: %w (Jira only)", opts.State, ErrNotSupported)
 	}
@@ -173,7 +178,7 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 	key := issueKey(project, number)
 	var issueType string
 	var hierarchyLevel *int
-	if opts.State != "" {
+	if opts.State != "" || opts.IfIssueType != "" {
 		issue, err := c.jira.GetIssue(ctx, key)
 		if err != nil {
 			return nil, wrapNotFound(err)
@@ -181,10 +186,16 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 		if it := issue.Fields.IssueType; it != nil {
 			issueType, hierarchyLevel = it.Name, it.HierarchyLevel
 		}
+		if opts.IfIssueType != "" && !matchesIssueType(issue.Fields.IssueType, opts.IfIssueType) {
+			return &TransitionResult{
+				Skipped: true, Reason: "Jira issue type does not match --if-issue-type",
+				Status: issue.Fields.Status.Name, IssueType: issueType, HierarchyLevel: hierarchyLevel,
+			}, nil
+		}
 		// A start is satisfied by an in-progress or done issue, so a re-run is
 		// safe and a start never reopens a closed issue.
 		category := issue.Fields.Status.StatusCategory.Key
-		if category == "done" || (opts.State == StateStarted && category == "indeterminate") {
+		if (opts.State != "" && category == "done") || (opts.State == StateStarted && category == "indeterminate") {
 			if opts.Resolution != "" {
 				return nil, fmt.Errorf("issue %q is already closed; applying a resolution requires an explicit transition name or target status", key)
 			}
@@ -341,4 +352,17 @@ func automaticResolution(transition string, field jira.TransitionField, siteDefa
 		}
 	}
 	return "", fmt.Errorf("transition %q requires a resolution (an allowed resolution ID or name)", transition)
+}
+
+func matchesIssueType(issueType *jira.IssueType, allowlist string) bool {
+	if issueType == nil {
+		return false
+	}
+	for entry := range strings.SplitSeq(allowlist, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry != "" && (entry == issueType.Name || entry == issueType.ID) {
+			return true
+		}
+	}
+	return false
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
@@ -74,6 +75,9 @@ on GitHub/GitLab. A comment failure on a forge leaves the issue closed and
 returns an error. Inspect the issue after an uncertain failure before retrying.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("if-issue-type") && strings.TrimSpace(cfg.opts.IfIssueType) == "" {
+				return fmt.Errorf("--if-issue-type requires at least one Jira issue type name or ID")
+			}
 			return runIssuesTransition(cmd.Context(), &cfg)
 		},
 	}
@@ -86,6 +90,7 @@ returns an error. Inspect the issue after an uncertain failure before retrying.`
 	cmd.Flags().StringVar(&cfg.opts.Name, "transition", "", "exact Jira transition name")
 	cmd.Flags().StringVar(&cfg.opts.Status, "status", "", "exact Jira target status name")
 	cmd.Flags().StringVar(&cfg.opts.Resolution, "resolution", "", "Jira resolution ID or name allowed by the transition")
+	cmd.Flags().StringVar(&cfg.opts.IfIssueType, "if-issue-type", "", "comma-separated Jira issue type names or IDs")
 	cmd.Flags().StringVar(&cfg.comment, "comment", "", "optional Markdown comment explaining the transition")
 	_ = cmd.MarkFlagRequired("number")
 	return cmd

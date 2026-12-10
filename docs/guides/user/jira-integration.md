@@ -596,7 +596,9 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
   `Duplicate`, `Won't Do`, and `Obsolete`). Override them in a harness if your
   Jira workflow uses different names. Custom agents can use the shared
   [`fullsend issues transition`](issues-commands.md#fullsend-issues-transition)
-  command to discover and apply Jira transitions.
+  command to discover and apply Jira transitions. Pass `--if-issue-type Bug,Story`
+  to limit a transition to those issue types. Other issue types produce a
+  successful skip without a status change or comment.
 - **Updates Jira cannot apply:** triage lists them under **Not applied in
   Jira** in its comment instead of dropping them. This covers a label add for
   a label not used anywhere on the Jira site (triage does not create new

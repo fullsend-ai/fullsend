@@ -955,6 +955,7 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 | `--state started` | Jira only. Selects the available transition whose destination has status category `indeterminate` (in progress). Leaves the status unchanged when the issue is already in progress or done, and still posts a requested comment. GitHub and GitLab return a not-supported error. |
 | `--transition NAME` | Exact, case-sensitive Jira transition name, such as `Review`. This names an action, not its destination status. |
 | `--status NAME` | Exact Jira destination status name. Requires one available transition to that status. |
+| `--if-issue-type NAME_OR_ID,...` | Jira-only allowlist of issue type names or IDs. Matching is exact and surrounding whitespace is ignored. A mismatch prints `skipped: true` and a reason in the JSON result, exits 0, and leaves the issue and comments untouched. |
 | `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value (or, for `--state closed`, does not allow the site default resolution). Not accepted with `--state started`. |
 | `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
 
@@ -967,12 +968,10 @@ its connection settings in the configuration directory. The target project must 
 other projects are rejected before a client is built.
 
 The command prints JSON with `changed`, and, where available, `transition` and
-`status`. For Jira `--state`, it also prints `issue_type` and `hierarchy_level`
-(`-1` sub-task, `0` standard work, `1` epic, higher above epics) when Jira
-reports them. They report the kind of issue the command acted on. A run that
-moves the issue builds them after the transition, so they cannot keep an epic
-from moving, and the command has no filter or dry run to check the level
-beforehand.
+`status`. For Jira, `--state` and `--if-issue-type` also report `issue_type`
+and `hierarchy_level` (`-1` sub-task, `0` standard work, `1` epic, higher above
+epics) when Jira provides them. The allowlist matches type names or IDs.
+
 Portable closure of an already closed issue returns `changed: false`,
 but still posts a requested comment. `--state started` on an issue already in
 progress or done also returns `changed: false` and posts a requested comment; a

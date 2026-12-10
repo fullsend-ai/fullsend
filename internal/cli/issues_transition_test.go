@@ -33,7 +33,7 @@ func TestIssuesTransitionCommand(t *testing.T) {
 	found, _, err := cmd.Find([]string{"transition"})
 	require.NoError(t, err)
 	assert.Equal(t, "transition", found.Name())
-	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "comment"} {
+	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "if-issue-type", "comment"} {
 		require.NotNil(t, found.Flags().Lookup(name))
 	}
 	for _, args := range [][]string{{"--number", "1"}, {"--state", "closed"}, {"--number", "1", "unexpected"}} {
@@ -41,6 +41,9 @@ func TestIssuesTransitionCommand(t *testing.T) {
 		c.SetArgs(args)
 		require.Error(t, c.Execute())
 	}
+	cmd = newIssuesTransitionCmd()
+	cmd.SetArgs([]string{"--number", "1", "--state", "closed", "--if-issue-type", ""})
+	require.ErrorContains(t, cmd.Execute(), "--if-issue-type requires")
 }
 
 func TestRunIssuesTransition(t *testing.T) {
