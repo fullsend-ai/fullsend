@@ -2116,6 +2116,10 @@ fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 
 Until such a fleet exists, the only way to run control jobs is on the
 sandbox fleet. Expect agent jobs to wait longer while they share it.
+`repos install` and `repos status` print an advisory warning when every
+`gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`. The
+warning doesn't change exit codes. See
+[GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
 
 > **Migration note.** Upgrading an existing install that only had the
 > legacy `gitlab.runner_tags` key changes the poll job's default: the
