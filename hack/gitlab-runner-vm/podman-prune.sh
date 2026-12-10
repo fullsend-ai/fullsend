@@ -41,7 +41,8 @@
 #   them (R! /var/tmp/container_images*) runs only at boot. Only this
 #   user's directories in which no file changed for
 #   FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN minutes are removed, so a pull
-#   still downloading is left alone. This runs before the in-flight skip:
+#   still downloading is left alone, and so is one find cannot fully check.
+#   This runs before the in-flight skip:
 #   the age test, not the container state, keeps it safe, and a busy runner
 #   almost always has a job in flight.
 #
@@ -329,7 +330,7 @@ forget_unretained_markers() {
 # abandoned only when no file anywhere in it changed in the last
 # PULL_TMP_MAX_AGE_MIN minutes.
 prune_abandoned_pulls() {
-  local tmp_dir dir
+  local tmp_dir dir recent find_rc
   if ! [[ "${PULL_TMP_MAX_AGE_MIN}" =~ ^[1-9][0-9]*$ ]]; then
     log "FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN must be a positive integer (got: ${PULL_TMP_MAX_AGE_MIN}) — skipping abandoned-pull removal"
     return 0
@@ -341,7 +342,16 @@ prune_abandoned_pulls() {
   tmp_dir="${tmp_dir:-/var/tmp}"
   [ -d "${tmp_dir}" ] || return 0
   while IFS= read -r -d '' dir; do
-    if [ -n "$(find "${dir}" -mmin "-${PULL_TMP_MAX_AGE_MIN}" -print -quit 2>/dev/null)" ]; then
+    # A find that fails part-way (an unreadable subdirectory, say) may have
+    # missed a recent file, so its empty answer proves nothing: keep the
+    # directory rather than treat it as abandoned.
+    find_rc=0
+    recent=$(find "${dir}" -mmin "-${PULL_TMP_MAX_AGE_MIN}" -print -quit 2>/dev/null) || find_rc=$?
+    if [ "${find_rc}" -ne 0 ]; then
+      log "keeping ${dir}: could not check it for recent changes (find exit ${find_rc})"
+      continue
+    fi
+    if [ -n "${recent}" ]; then
       log "keeping ${dir}: changed in the last ${PULL_TMP_MAX_AGE_MIN}m (pull in progress?)"
       continue
     fi

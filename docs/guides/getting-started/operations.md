@@ -535,6 +535,8 @@ A successful sandboxed agent run against the private-CA GitLab instance is the e
 
 GitLab Runner VMs provisioned via `hack/gitlab-runner-vm/` run rootless Podman to execute job containers and OpenShell agent sandboxes. Storage is periodically reclaimed by `podman-prune.sh` (via systemd user timer `fullsend-podman-prune.timer` and custom executor hooks in `prepare.sh` and `cleanup.sh`). In-flight jobs (`runner-*`, `openshell-*`, and `openshell.managed` agent sandboxes `fs-*`) are preserved and never stopped.
 
+Each run also removes abandoned image-pull staging directories (`container_images*` under Podman's image copy tmp dir, `/var/tmp` by default). A pull that is killed part-way, for example when a job is cancelled or its pull times out, leaves about 2 GiB behind, and Fedora removes these directories only at boot. Only the runner user's directories in which no file changed for `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` minutes are removed, so a pull still downloading is kept.
+
 Storage reclamation can be customized via the following environment variables:
 
 | Variable | Default | Description |
@@ -546,6 +548,8 @@ Storage reclamation can be customized via the following environment variables:
 | `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images (`ghcr.io/fullsend-ai/fullsend-runner`) that a job used within this many hours, so the next job does not pull them again. `0` or a non-numeric value disables retention. |
 | `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images. When free space stays below `FULLSEND_PODMAN_LOW_DISK_KIB`, kept images are removed least recently used first. `0` or a non-numeric value disables retention. |
 | `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory where `prepare.sh` records each runner image's last use. |
+| `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` | `60` | Minutes without a change to any file in a `container_images*` pull staging directory before the prune removes it as abandoned. Must be a positive integer; any other value skips abandoned-pull removal for that run. Keep it above the pull timeout below. |
+| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. |
 | `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` | `900` (15 minutes) | Time limit for the job image pull in `prepare.sh`. A pull that does not finish in time fails the job with GitLab's system-failure code. `0` disables the limit. |
 
 `setup.sh` sets the runner's `prepare_exec_timeout` to 1200 seconds (20 minutes) so GitLab Runner does not kill `prepare.sh` before the 900 s pull timeout can fire. Keep `prepare_exec_timeout` above `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` if you raise the pull limit.

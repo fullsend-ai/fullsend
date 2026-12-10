@@ -44,10 +44,13 @@ export PODMAN_LOG PS_A_FILE IMAGES_FILE DIGEST_IMAGES_FILE IN_USE_FILE \
   IMAGE_IDS_FILE DF_FREE_FILE
 
 mkdir -p "${FAKE_HOME}/.config/fullsend-gitlab-runner"
-# Image-pull staging dir for the abandoned-pull cases. Every run_prune points
-# FULLSEND_PODMAN_PULL_TMP_DIR here, so no test ever scans the real /var/tmp.
+# Image-pull staging dir for the abandoned-pull cases. Exported for the whole
+# suite, so every invocation of the prune (run_prune or a direct
+# `bash "${PRUNE}"`) scans this directory and never the real /var/tmp. Only
+# the podman-info discovery case unsets it, and points PULL_TMP_INFO here.
 PULL_TMP_DIR="${FAKE_HOME}/pull-tmp"
 mkdir -p "${PULL_TMP_DIR}"
+export FULLSEND_PODMAN_PULL_TMP_DIR="${PULL_TMP_DIR}"
 
 write_podman_stub() {
   cat > "${SHIM_DIR}/podman" <<'STUB'
@@ -144,7 +147,6 @@ run_prune() {
   RUN_PRUNE_OUT=$(
     FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" \
     FULLSEND_PODMAN_LOW_DISK_KIB="${FULLSEND_PODMAN_LOW_DISK_KIB-0}" \
-    FULLSEND_PODMAN_PULL_TMP_DIR="${PULL_TMP_DIR}" \
     bash "${PRUNE}"
   ) && RUN_PRUNE_RC=0 || RUN_PRUNE_RC=$?
 }
@@ -909,7 +911,7 @@ rm -rf "${PULL_TMP_DIR:?}"/*
 make_pull container_images_storage555 old
 RUN_PRUNE_RC=0
 RUN_PRUNE_OUT=$(FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
-  FULLSEND_PODMAN_PULL_TMP_DIR="${PULL_TMP_DIR}" FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=soon \
+  FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=soon \
   bash "${PRUNE}") || RUN_PRUNE_RC=$?
 if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
   fail "invalid max age should not fail the prune (rc=${RUN_PRUNE_RC})"
@@ -919,6 +921,43 @@ elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'must be a positive integer'; t
   fail "invalid max age not reported: ${RUN_PRUNE_OUT}"
 else
   pass "an invalid max age skips abandoned-pull removal and says why"
+fi
+
+# A direct invocation, with no per-call override, still uses the exported
+# fixture directory: the suite must never fall back to the real /var/tmp.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage888 old
+FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 bash "${PRUNE}" > /dev/null 2>&1 || true
+if [ -e "${PULL_TMP_DIR}/container_images_storage888" ]; then
+  fail "a direct prune invocation did not use the exported fixture dir"
+else
+  pass "a direct prune invocation scans the fixture dir, never the real /var/tmp"
+fi
+
+# A find that fails while checking a directory must keep it: its empty
+# answer may hide a recent file. The shim fails only for that directory and
+# hands every other call to the real find.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage777 old
+REAL_FIND=$(command -v find)
+cat > "${SHIM_DIR}/find" <<STUB
+#!/bin/sh
+case "\$1" in
+  */container_images_storage777) echo "find: permission denied" >&2; exit 1 ;;
+esac
+exec "${REAL_FIND}" "\$@"
+STUB
+chmod +x "${SHIM_DIR}/find"
+run_prune
+rm -f "${SHIM_DIR}/find"
+if [ ! -e "${PULL_TMP_DIR}/container_images_storage777" ]; then
+  fail "a pull dir find could not check was removed: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'could not check it for recent changes'; then
+  fail "a find failure was not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "a pull dir find cannot fully check is kept, and the run says why"
 fi
 
 # Without the override the directory comes from podman info's
