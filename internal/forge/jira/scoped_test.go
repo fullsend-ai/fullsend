@@ -227,14 +227,16 @@ func TestCloudID_FailureIsNotCached(t *testing.T) {
 
 	client, err := NewScoped(ScopedConfig{BaseURL: f.siteURL(), APIURL: f.gatewayURL()}, Credentials{Token: testToken})
 	require.NoError(t, err)
+	client.backoff = noBackoff
 
 	_, err = client.GetMyself(context.Background())
 	require.Error(t, err)
+	assert.Equal(t, int32(maxRetries), f.tenantHits.Load(), "a 503 is retried up to maxRetries attempts")
 
 	f.tenantStatus.Store(http.StatusOK)
 	_, err = client.GetMyself(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, int32(2), f.tenantHits.Load())
+	assert.Equal(t, int32(maxRetries+1), f.tenantHits.Load())
 }
 
 func TestCloudID_TransportError(t *testing.T) {
@@ -245,6 +247,7 @@ func TestCloudID_TransportError(t *testing.T) {
 
 	client, err := NewScoped(ScopedConfig{BaseURL: site, APIURL: site}, Credentials{Token: testToken})
 	require.NoError(t, err)
+	client.backoff = noBackoff
 	_, err = client.GetMyself(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "discover cloud ID")

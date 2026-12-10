@@ -549,7 +549,7 @@ For a Jira-sourced run, `fullsend run` also sets two Jira URLs and the Jira acco
 | Variable | Value |
 |---|---|
 | `JIRA_BASE_URL` | The `base_url` of `connections.jira` (or `tracker.jira.base_url`). It replaces any inherited value, such as the `JIRA_BASE_URL` repository variable or the `jira_base_url` dispatch input, so config is the only source. |
-| `JIRA_API_URL` | The per-site API gateway base `{api_url}/ex/jira/{cloudId}`, with no trailing slash, where `api_url` is `connections.jira.api_url` (or `tracker.jira.api_url`; default `https://api.atlassian.com`). It is the same base fullsend's own Jira client uses, and the cloud ID is discovered the same way, from `{base_url}/_edge/tenant_info`. |
+| `JIRA_API_URL` | The per-site API gateway base `{api_url}/ex/jira/{cloudId}`, with no trailing slash, where `api_url` is `connections.jira.api_url` (or `tracker.jira.api_url`; default `https://api.atlassian.com`). It is the same base fullsend's own Jira client uses, and the cloud ID is discovered the same way, from `{base_url}/_edge/tenant_info`. `fullsend` commands that the run's scripts start, such as `fullsend issues comment` in a post-script, reuse this cloud ID instead of looking it up again, but only when `JIRA_BASE_URL` and the gateway match the configured connection. |
 | `JIRA_USER_EMAIL` | The trimmed `FULLSEND_JIRA_EMAIL`, or empty when that secret is unset or blank. A set value selects Basic auth for a bot account's token; an empty value selects Bearer auth for a service account's token. It replaces any inherited value. |
 
 The built-in agents send Jira REST calls to `${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/...`. Because `fullsend run` always sets `JIRA_API_URL` for a Jira-sourced run that starts, those calls go through the gateway, which accepts a service account's scoped token and an OAuth 2.0 access token; a bot user's classic token has been observed to work there too, though Atlassian does not promise it.
@@ -559,7 +559,7 @@ A Jira-sourced run fails closed. It stops before the sandbox starts, rather than
 | Case | Result |
 |---|---|
 | Discovery succeeds | The variables are set; the run continues |
-| Discovery fails or times out (10-second limit) | The run stops; the error names the site URL |
+| Discovery fails or times out | The run stops; the error names the site URL. A dropped connection, a timeout, a rate limit or a server error is first retried, up to five attempts within about a minute |
 | `fullsend run --offline` | The run stops: the gateway address needs a network lookup |
 | `connections.jira` (or `tracker.jira`) connection settings missing or invalid (for example `base_url` or `api_url` not `https`, or with credentials, a query, or a fragment) | The run stops; the URL is never printed |
 

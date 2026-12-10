@@ -44,6 +44,18 @@ type LiveClient struct {
 	// on the next request.
 	cloudSem chan struct{}
 	cloudID  string
+
+	// backoff, when set, replaces retryDelay between retry attempts.
+	// Tests set it to avoid real waits.
+	backoff func(resp *http.Response, attempt int) time.Duration
+}
+
+// retryWait returns how long to wait before retrying after attempt.
+func (c *LiveClient) retryWait(resp *http.Response, attempt int) time.Duration {
+	if c.backoff != nil {
+		return c.backoff(resp, attempt)
+	}
+	return retryDelay(resp, attempt)
 }
 
 // Option configures the Jira client.
@@ -79,6 +91,18 @@ func WithEmail(email string) Option {
 func WithAPIGateway(apiURL string) Option {
 	return func(c *LiveClient) {
 		c.gatewayURL = strings.TrimRight(apiURL, "/")
+	}
+}
+
+// WithCloudID supplies the site's cloud ID for WithAPIGateway, so the
+// client uses it instead of discovering it from tenant_info. Use it only
+// with a cloud ID already discovered for the same site URL, for example
+// the one in the JIRA_API_URL a parent fullsend run resolved. New rejects
+// a value that is not a valid cloud ID, or one given without
+// WithAPIGateway.
+func WithCloudID(cloudID string) Option {
+	return func(c *LiveClient) {
+		c.cloudID = cloudID
 	}
 }
 
@@ -161,7 +185,35 @@ func New(token string, opts ...Option) (*LiveClient, error) {
 	if err := c.validateEndpoints(); err != nil {
 		return nil, err
 	}
+	if c.cloudID != "" {
+		if c.gatewayURL == "" {
+			return nil, fmt.Errorf("jira: a cloud ID applies only with an API gateway URL")
+		}
+		if !cloudIDRe.MatchString(c.cloudID) {
+			return nil, fmt.Errorf("jira: invalid cloud ID")
+		}
+	}
 	return c, nil
+}
+
+// Timeouts of the default HTTP client. requestTimeout bounds a whole
+// request. connectTimeout and tlsHandshakeTimeout bound opening a
+// connection, so a connection that will never complete (a dropped SYN)
+// fails within seconds rather than holding the request for
+// requestTimeout, and the retry gets a fresh connection.
+const (
+	requestTimeout      = 30 * time.Second
+	connectTimeout      = 5 * time.Second
+	tlsHandshakeTimeout = 10 * time.Second
+)
+
+// newTransport returns a copy of http.DefaultTransport, which keeps its
+// proxy settings, with connectTimeout and tlsHandshakeTimeout.
+func newTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	t.TLSHandshakeTimeout = tlsHandshakeTimeout
+	return t
 }
 
 // newLiveClient returns a client with the default HTTP client and opts
@@ -169,7 +221,8 @@ func New(token string, opts ...Option) (*LiveClient, error) {
 func newLiveClient(token string, opts []Option) *LiveClient {
 	c := &LiveClient{
 		httpClient: &http.Client{
-			Timeout:       30 * time.Second,
+			Transport:     newTransport(),
+			Timeout:       requestTimeout,
 			CheckRedirect: checkRedirect,
 		},
 		token:    token,
@@ -285,40 +338,86 @@ func (c *LiveClient) resolveCloudID(ctx context.Context) (string, error) {
 	return cloudID, nil
 }
 
+// cloudIDAttemptTimeout bounds one tenant_info request. The response is
+// small and unauthenticated, so an attempt that takes longer is retried on
+// a fresh connection rather than waiting out requestTimeout.
+const cloudIDAttemptTimeout = 10 * time.Second
+
+// CloudIDDiscoveryTimeout is the time cloud-ID discovery needs to make
+// every attempt: maxRetries attempts of at most cloudIDAttemptTimeout
+// each, plus the longest backoff between them. A caller that bounds
+// discovery with a deadline should allow at least this long, or the
+// retries cannot run.
+const CloudIDDiscoveryTimeout = maxRetries*cloudIDAttemptTimeout + maxBackoffTotal
+
 // fetchCloudID reads the cloud ID from GET {baseURL}/_edge/tenant_info.
-// The endpoint is public, so no credentials are sent to it.
+// The endpoint is public, so no credentials are sent to it. The request
+// is an idempotent GET, so transport errors, rate limits and server errors
+// are retried up to maxRetries attempts, each on a new connection and
+// bounded by cloudIDAttemptTimeout, within ctx.
 func (c *LiveClient) fetchCloudID(ctx context.Context) (string, error) {
 	tenantURL := c.baseURL + "/_edge/tenant_info"
+	for attempt := 0; ; attempt++ {
+		cloudID, resp, err := c.fetchCloudIDOnce(ctx, tenantURL)
+		if err == nil {
+			return cloudID, nil
+		}
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%w (stopped retrying: %w)", err, ctx.Err())
+		}
+		retryable := isTransientError(err)
+		if resp != nil {
+			retryable = resp.StatusCode == http.StatusTooManyRequests ||
+				(resp.StatusCode >= 500 && resp.StatusCode <= 504)
+		}
+		if !retryable || attempt == maxRetries-1 {
+			return "", err
+		}
+		delay := c.retryWait(resp, attempt)
+		logRetry("GET "+tenantURL, attempt, resp, err, delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return "", fmt.Errorf("%w (stopped retrying: %w)", err, ctx.Err())
+		}
+	}
+}
+
+// fetchCloudIDOnce makes one tenant_info request. resp is non-nil only
+// when the response had an unexpected status; its body is closed.
+func (c *LiveClient) fetchCloudIDOnce(ctx context.Context, tenantURL string) (string, *http.Response, error) {
+	ctx, cancel := context.WithTimeout(ctx, cloudIDAttemptTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tenantURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("jira: discover cloud ID: create request: %w", err)
+		return "", nil, fmt.Errorf("jira: discover cloud ID: create request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("jira: discover cloud ID: %w", err)
+		return "", nil, fmt.Errorf("jira: discover cloud ID: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("jira: discover cloud ID from %q: unexpected status %d", tenantURL, resp.StatusCode)
+		return "", resp, fmt.Errorf("jira: discover cloud ID from %q: unexpected status %d", tenantURL, resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTenantInfoBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("jira: discover cloud ID from %q: read response: %w", tenantURL, err)
+		return "", nil, fmt.Errorf("jira: discover cloud ID from %q: read response: %w", tenantURL, err)
 	}
 	if len(data) > maxTenantInfoBytes {
-		return "", fmt.Errorf("jira: discover cloud ID from %q: response exceeds %d bytes", tenantURL, maxTenantInfoBytes)
+		return "", nil, fmt.Errorf("jira: discover cloud ID from %q: response exceeds %d bytes", tenantURL, maxTenantInfoBytes)
 	}
 	var info struct {
 		CloudID string `json:"cloudId"`
 	}
 	if err := json.Unmarshal(data, &info); err != nil {
-		return "", fmt.Errorf("jira: discover cloud ID from %q: malformed response: %w", tenantURL, err)
+		return "", nil, fmt.Errorf("jira: discover cloud ID from %q: malformed response: %w", tenantURL, err)
 	}
 	if !cloudIDRe.MatchString(info.CloudID) {
-		return "", fmt.Errorf("jira: discover cloud ID from %q: response has no valid cloudId", tenantURL)
+		return "", nil, fmt.Errorf("jira: discover cloud ID from %q: response has no valid cloudId", tenantURL)
 	}
-	return info.CloudID, nil
+	return info.CloudID, nil, nil
 }
 
 // authorize sets the request's Authorization header and returns the OAuth
@@ -389,8 +488,11 @@ func (c *LiveClient) do(ctx context.Context, method, path string, body io.Reader
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			if isTransientError(err) && isIdempotent(method, path) && attempt < maxRetries-1 {
-				delay := retryDelay(nil, attempt)
+			// A connect error means the request was never sent, so it is
+			// safe to retry for any method, including a comment POST.
+			if isTransientError(err) && (isIdempotent(method, path) || isConnectError(err)) && attempt < maxRetries-1 {
+				delay := c.retryWait(nil, attempt)
+				logRetry(method+" "+path, attempt, nil, err, delay)
 				select {
 				case <-time.After(delay):
 				case <-ctx.Done():
@@ -415,7 +517,8 @@ func (c *LiveClient) do(ctx context.Context, method, path string, body io.Reader
 					Message:    fmt.Sprintf("retryable error after %d attempts on %s %s", maxRetries, method, path),
 				}
 			}
-			delay := retryDelay(resp, attempt)
+			delay := c.retryWait(resp, attempt)
+			logRetry(method+" "+path, attempt, resp, nil, delay)
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
@@ -487,6 +590,48 @@ func isTransientError(err error) bool {
 	return false
 }
 
+// isConnectError reports whether err happened while opening the
+// connection (DNS lookup or TCP connect, including connectTimeout), before
+// any of the request was written.
+func isConnectError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// retryErrorClass names the kind of failure a retry follows, so job logs
+// tell a connection that never opened from a response that never came.
+func retryErrorClass(resp *http.Response, err error) string {
+	if resp != nil {
+		return fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	var netErr net.Error
+	timeout := errors.As(err, &netErr) && netErr.Timeout()
+	switch {
+	case isConnectError(err) && timeout:
+		return "connect timeout"
+	case isConnectError(err):
+		return "connect error"
+	case strings.Contains(err.Error(), "TLS handshake timeout"):
+		return "TLS handshake timeout"
+	case timeout:
+		return "response timeout"
+	default:
+		return "connection error"
+	}
+}
+
+// logRetry logs a failed attempt that is about to be retried. what names
+// the request (method and path or URL); err is the transport error, or nil
+// when resp carries a retryable status.
+func logRetry(what string, attempt int, resp *http.Response, err error, delay time.Duration) {
+	detail := ""
+	if err != nil {
+		detail = ": " + err.Error()
+	}
+	log.Printf("jira: %s: attempt %d/%d failed (%s)%s; retrying in %s",
+		what, attempt+1, maxRetries, retryErrorClass(resp, err), detail, delay.Round(time.Millisecond))
+}
+
 func isIdempotent(method, path string) bool {
 	if method == http.MethodGet || method == http.MethodHead ||
 		method == http.MethodPut || method == http.MethodDelete {
@@ -496,6 +641,11 @@ func isIdempotent(method, path string) bool {
 	// query is passed in the request body; it's safe to retry like a GET.
 	return method == http.MethodPost && path == "/search/jql"
 }
+
+// maxBackoffTotal is the longest total backoff retryDelay waits between
+// maxRetries attempts without a Retry-After header: 2^attempt seconds at
+// most after each attempt but the last.
+const maxBackoffTotal = (1<<(maxRetries-1) - 1) * time.Second
 
 func retryDelay(resp *http.Response, attempt int) time.Duration {
 	const maxRetryAfterSecs = 300
