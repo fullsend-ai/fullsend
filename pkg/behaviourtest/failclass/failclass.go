@@ -37,7 +37,9 @@ import (
 //     gh.IsServerError rule below, since the typed error does not
 //     cross the process boundary (#9497)), and a not-dispatched
 //     timeout whose workflow never ran in a repo installed fresh for
-//     the scenario (steps.CollectFailureLogs, #9779).
+//     the scenario (steps.CollectFailureLogs, #9779), and a Cloudflare
+//     preview-mint deploy that still hit a transient Cloudflare API
+//     error after its retries (#10309).
 //   - a rate-limit gh.APIError: primary 429, or a 403 whose message
 //     says "rate limit" (secondary limit), per gh.IsRateLimitError.
 //   - a GitHub server error, per gh.IsServerError: a REST gh.APIError
