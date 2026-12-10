@@ -724,8 +724,8 @@ The command itself never edits a comment in place; when the run that
 posted it completes, its status merges into that comment (one comment
 per run) when the run's start comment was posted and this comment is an
 eligible result; otherwise (suppressed start comment, later activity
-pushing past the start, a review run whose review comment never posted,
-or a Jira review run) completion appears as its own comment. There are no
+pushing past the start with no result posted, a review run whose review
+comment never posted, or a Jira review run) completion appears as its own comment. There are no
 collapsed "Previous run" sections — the thread itself is the history.
 
 Works across GitHub, GitLab, and Jira via --tracker.

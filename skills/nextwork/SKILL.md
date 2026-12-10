@@ -219,15 +219,17 @@ like production dispatch: first whitespace token of the first comment line.
 - In-flight agent detection uses HTML markers from status comments
   (`<!-- fullsend:agent-status:<runID> -->` without
   `<!-- fullsend:status:terminal -->`), not `gh run list` / GHA polling.
-  Only the live, unescaped marker forms count, and only within the
-  comment's runner-controlled opening (the preamble before the first
-  blank line, which fullsend itself writes): a marker quoted inside an
-  agent result body was escaped by the runner and never identifies a
-  run, and a live copy in a comment posted around the CLI doors (the
-  agents post-scripts post with `gh` directly) never sits in the
-  runner's opening either.
+  Only the live, unescaped marker forms count, and the run marker only
+  as the body's literal first line (every comment shape fullsend posts
+  carries it at the very top): a marker quoted inside an agent result
+  body was escaped by the runner and never identifies a run, and a live
+  copy in a comment posted around the CLI doors (the agents post-scripts
+  post with `gh` directly) sits below the first line in agent text, so
+  it identifies no run; the residual — a live marker as the first line
+  of a raw `gh`-posted comment — is inherent to that door.
   Status comments are grouped by run marker; a run is terminal when its
-  latest comment carries the terminal tag (a merged completion is a run's
+  latest comment carries the terminal tag in its runner-written opening
+  (the text before the first blank line) (a merged completion is a run's
   last comment, and a workflow re-run keeps the run id and posts a fresh
   start after it), and the latest still-active run (by its latest start
   comment's creation time) wins — but only while its start is later than

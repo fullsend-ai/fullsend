@@ -465,11 +465,19 @@ const trimmedResultNotice = "...(result trimmed to fit Jira's comment size limit
 // newline) and the runner-owned tail (from the last <details> block to
 // the end — the run-details summary the merge builder appends last; a
 // result that itself unfolds <details> blocks only makes that tail start
-// earlier, preserving more). What gets cut is the original result
-// content, from the bottom, at a line boundary; the cut content ends
-// with trimmedResultNotice so a reader knows the merge posted a partial
-// result. Only bodies already over the limit take this path, so shorter
-// updates round-trip byte-for-byte as before.
+// earlier, preserving more) — but only while the frame around the tail
+// (header, separators, trim notice, tail) itself fits the cap: a tail
+// the frame cannot carry is trimmed away with the content, because a
+// merge that still exceeds the cap fails the whole update, the very
+// failure this trim exists to avoid. What gets cut is the original
+// result content, from the bottom, at a line boundary; the cut content
+// ends with trimmedResultNotice so a reader knows the merge posted a
+// partial result. When the cut lands inside a fenced code block the
+// fence is closed, and the closer's bytes are counted against the cap
+// like any other kept byte: the assembled body never grows past the
+// limit — overruns drop one more line of content and reassemble. Only
+// bodies already over the limit take this path, so shorter updates
+// round-trip byte-for-byte as before.
 //
 // A body with no newline has no header to preserve (and cannot be a
 // merged body); it is returned unchanged so the conversion fails
@@ -489,32 +497,55 @@ func fitStatusBodyForJira(body string) string {
 		head = body[:headEnd+2]
 	}
 	// tail: from the last <details> block to the end, without its
-	// leading blank line (that separator is re-added on assembly).
+	// leading blank line (that separator is re-added on assembly). A
+	// tail is preserved only when the fixed frame around it fits the
+	// cap even with no result content at all; otherwise it is ordinary
+	// content and is trimmed with the rest.
 	tail := ""
-	if tailStart := strings.LastIndex(body, "\n\n<details>"); tailStart >= 0 {
-		tail = body[tailStart+2:]
+	if tailStart := strings.LastIndex(body, "\n\n<details>"); tailStart >= len(head) {
+		if candidate := body[tailStart+2:]; len(head)+len(candidate)+2*len("\n\n")+len(trimmedResultNotice) <= jira.MaxMarkdownBytes {
+			tail = candidate
+		}
 	}
+	middle := body[len(head) : len(body)-len(tail)]
 	// The result content keeps what fits between the separator lines
-	// around it and the trim notice.
+	// around it and the trim notice. The assembly is bounded by the cap:
+	// a fence closer the kept block needs is part of the kept bytes, and
+	// an assembly that still overshoots drops one more line of content
+	// and reassembles.
 	budget := jira.MaxMarkdownBytes - len(head) - len(tail) - 2*len("\n\n") - len(trimmedResultNotice)
 	if budget < 0 {
 		budget = 0
 	}
-	middle := body[len(head) : len(body)-len(tail)]
-	for budget > 0 && middle[budget-1] != '\n' {
-		budget-- // never cut a line in half (also keeps UTF-8 valid)
+	if budget > len(middle) {
+		budget = len(middle)
 	}
-	kept := strings.TrimRight(middle[:budget], "\n")
-	if closer, open := unclosedFenceCloser(kept); open {
-		// The cut can land inside a fenced code block; close the fence
-		// so the trim notice and the run-details tail below render
-		// outside it instead of being swallowed as code content.
-		kept += "\n" + closer
+	for {
+		for budget > 0 && middle[budget-1] != '\n' {
+			budget-- // never cut a line in half (also keeps UTF-8 valid)
+		}
+		kept := strings.TrimRight(middle[:budget], "\n")
+		if closer, open := unclosedFenceCloser(kept); open {
+			// The cut can land inside a fenced code block; close the
+			// fence so the trim notice and the run-details tail below
+			// render outside it instead of being swallowed as code
+			// content — and the closer's bytes count against the cap,
+			// so the loop below drops another line when they push the
+			// assembly back over.
+			kept += "\n" + closer
+		}
+		out := head + kept + "\n\n" + trimmedResultNotice
+		if tail != "" {
+			out += "\n\n" + tail
+		}
+		if len(out) <= jira.MaxMarkdownBytes || budget == 0 {
+			return out
+		}
+		// Still over the cap (the fence closer's bytes, or a frame that
+		// crowds the content out): drop one more line of result content
+		// and reassemble.
+		budget = strings.LastIndexByte(middle[:budget-1], '\n') + 1
 	}
-	if tail != "" {
-		return head + kept + "\n\n" + trimmedResultNotice + "\n\n" + tail
-	}
-	return head + kept + "\n\n" + trimmedResultNotice
 }
 
 // unclosedFenceCloser reports the closing delimiter line needed when

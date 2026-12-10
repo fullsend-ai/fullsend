@@ -134,9 +134,9 @@ command never edits an earlier run's comment; when the
 run that posted it completes, its status merges into that comment (one
 comment per run) when the run's start comment was posted and this
 comment is an eligible result; otherwise (suppressed start comment,
-later activity pushing past the start, a review run whose review
-comment never posted, or a Jira review run) completion appears as its
-own comment. There are no collapsed "Previous run" sections — the
+later activity pushing past the start with no result posted, a review
+run whose review comment never posted, or a Jira review run) completion
+appears as its own comment. There are no collapsed "Previous run" sections — the
 thread itself is the history. Once the new review comment is posted,
 the same user's earlier review comments are minimized as outdated, and
 stale formal reviews by the same user are minimized before submitting

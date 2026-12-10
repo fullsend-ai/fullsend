@@ -33,11 +33,11 @@ Feature: Re-running review folds the earlier results as outdated
       | Emit review JSON | write_fixture | output/agent-result.json, fixtures/review/comment-with-risk.json |
     And the write actor posts "/fs-review" on the pull request
     Then the harness "review" workflow completes successfully
-    And the pull request has 1 visible comment containing "<!-- fullsend:review-agent -->"
+    And the pull request has 1 visible comment containing "<!-- fullsend:review-agent"
     And the pull request has 1 visible comment containing "<!-- fullsend:risk-assessment -->"
     When the write actor posts "/fs-review" on the pull request
     Then the harness "review" workflow completes successfully
-    And every comment on the pull request containing "<!-- fullsend:review-agent -->" other than the last is minimized
+    And every comment on the pull request containing "<!-- fullsend:review-agent" other than the last is minimized
     And every comment on the pull request containing "<!-- fullsend:risk-assessment -->" other than the last is minimized
-    And the pull request has 1 visible comment containing "<!-- fullsend:review-agent -->"
+    And the pull request has 1 visible comment containing "<!-- fullsend:review-agent"
     And the pull request has 1 visible comment containing "<!-- fullsend:risk-assessment -->"
