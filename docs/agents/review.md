@@ -115,8 +115,11 @@ event, the review bot posts an MR note with the hidden
 `<!-- fullsend:changes-requested -->` marker; the webhook fast path, with the
 scheduled poller as reconciliation backstop, retains that bot-authored note and
 the dispatch router routes it to fix. Both paths retain the note only when its
-author is the Poller bot user, so with distinct Analyst and Poller identities
-it does not dispatch automatically and `/fs-fix` is needed. Fork merge requests
+author is the registered Analyst identity (the Poller bot user in
+single-identity installs), so with distinct Analyst and Poller identities the
+Analyst-authored changes-requested note does dispatch fix automatically; the
+router enforces the `fullsend-fix` opt-in label per the MR author (see the
+GitLab scope note in the [fix agent](fix.md) docs). Fork merge requests
 are blocked from automatic fix runs, matching GitHub. Comment-only reviews do
 not carry the marker and do not dispatch fix.
 
