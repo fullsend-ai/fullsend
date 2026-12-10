@@ -39,6 +39,36 @@ const (
 
 var openCodeBashProgram = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
+// validateOpenCodeBashAllowlist rejects Bash(...) entries the OpenCode hook
+// adapter cannot enforce: anything but a bare program name, and builtins
+// outside the safe set.
+func validateOpenCodeBashAllowlist(allowlist []string) error {
+	bashBuiltins, bashSafeBuiltins := openCodeBashBuiltins(), openCodeBashSafeBuiltins()
+	for _, program := range allowlist {
+		if !openCodeBashProgram.MatchString(program) {
+			return fmt.Errorf("unsupported OpenCode Bash allowlist entry %q: use bare program names containing only letters, digits, '.', '_' or '-', for example Bash(gh,jq); command arguments, paths and Claude-style patterns are not supported", program)
+		}
+		if slices.Contains(bashBuiltins, program) && !slices.Contains(bashSafeBuiltins, program) {
+			return fmt.Errorf("unsupported OpenCode Bash allowlist entry %q: Bash builtins and reserved words are restricted to %s; use an external program instead", program, strings.Join(bashSafeBuiltins, ", "))
+		}
+	}
+	return nil
+}
+
+// ValidateAgentDefinition parses an agent definition and, for "opencode",
+// checks its Bash allowlist entries as OpenCode's Bootstrap does. Other
+// runtimes get only the parse check.
+func ValidateAgentDefinition(runtimeName string, data []byte) error {
+	def, err := parsePiAgent(data)
+	if err != nil {
+		return err
+	}
+	if runtimeName == "opencode" {
+		return validateOpenCodeBashAllowlist(def.BashAllowlist)
+	}
+	return nil
+}
+
 // openCodeAgentPath is the sandbox path of the translated agent definition.
 func (r OpenCodeRuntime) openCodeAgentPath(agentName string) string {
 	return r.ConfigDir() + "/" + openCodeAgentDir + "/" + agentName + ".md"
@@ -81,14 +111,8 @@ func (r OpenCodeRuntime) Bootstrap(input BootstrapInput) error {
 	if err != nil {
 		return err
 	}
-	bashBuiltins, bashSafeBuiltins := openCodeBashBuiltins(), openCodeBashSafeBuiltins()
-	for _, program := range def.BashAllowlist {
-		if !openCodeBashProgram.MatchString(program) {
-			return fmt.Errorf("unsupported OpenCode Bash allowlist entry %q: use bare program names containing only letters, digits, '.', '_' or '-', for example Bash(gh,jq); command arguments, paths and Claude-style patterns are not supported", program)
-		}
-		if slices.Contains(bashBuiltins, program) && !slices.Contains(bashSafeBuiltins, program) {
-			return fmt.Errorf("unsupported OpenCode Bash allowlist entry %q: Bash builtins and reserved words are restricted to %s; use an external program instead", program, strings.Join(bashSafeBuiltins, ", "))
-		}
+	if err := validateOpenCodeBashAllowlist(def.BashAllowlist); err != nil {
+		return err
 	}
 	agentName := input.AgentName()
 	if agentName == "" {

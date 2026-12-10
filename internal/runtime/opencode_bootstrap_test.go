@@ -172,6 +172,14 @@ func TestOpenCodeRuntimeBootstrap_RejectsUnvettedBashBuiltins(t *testing.T) {
 	}
 }
 
+func TestValidateAgentDefinition(t *testing.T) {
+	pathEntry := strings.Replace(openCodeTestAgentDef, "Bash(gh,jq)", "Bash(gh,/sandbox/workspace/bin/fullsend-check-output)", 1)
+	require.NoError(t, ValidateAgentDefinition("opencode", []byte(openCodeTestAgentDef)))
+	require.ErrorContains(t, ValidateAgentDefinition("opencode", []byte(pathEntry)), "unsupported OpenCode Bash allowlist entry")
+	require.NoError(t, ValidateAgentDefinition("pi", []byte(pathEntry)), "pi accepts allowlist paths as written")
+	require.Error(t, ValidateAgentDefinition("pi", []byte("---\nname: [\n---\n")))
+}
+
 func TestOpenCodeRuntimeBootstrap_AllowsVettedBashBuiltins(t *testing.T) {
 	work := t.TempDir()
 	fakeOpenshellOpenCode(t, filepath.Join(work, "log"), filepath.Join(work, "store"))
