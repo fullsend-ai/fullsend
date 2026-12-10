@@ -58,6 +58,9 @@ The Kubernetes executor does not run this hook — do not treat a job-local
 Gateway mTLS credentials are mounted read-only from the runner user's
 OpenShell config. `prepare.sh` reaps leftover `openshell-*` / `openshell.managed`
 containers from an abruptly-killed prior job before starting the new gateway.
+It skips that reap when the prior job's `cleanup.sh` completed its teardown and
+left the marker `~/.local/state/fullsend-gitlab-runner/openshell-gateway-clean`;
+the marker is removed before any gateway starts.
 
 This is a deployment variant of the container isolation model described in
 ADR-0036. It uses a Podman custom executor instead of Docker/Kubernetes
@@ -661,7 +664,7 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `executor/job_id.sh` — shared helper resolving the trusted job ID
 - `executor/prepare.sh` — custom executor prepare stage (logs the recorded fullsend executor version, reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version)
 - `executor/run.sh` — custom executor run stage
-- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes)
+- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes, and records a complete teardown so the next prepare can skip its reap)
 - `executor/gateway.sh` — shared per-job gateway helpers sourced by prepare/cleanup
 
 ## Executor script layout

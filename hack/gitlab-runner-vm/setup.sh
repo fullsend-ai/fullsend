@@ -815,6 +815,9 @@ configure_per_job_gateway() {
 
   # Seed PKI + gateway.toml.default via a one-shot start, then stop and
   # disable. The next job's prepare.sh starts it for real with a wiped store.
+  # The seed start writes gateway state, so drop the clean marker a previous
+  # job's cleanup.sh may have left (gateway.sh): prepare.sh must wipe it.
+  clear_openshell_gateway_clean_marker
   user_systemctl start openshell-gateway.service || true
   if ! wait_for_openshell_gateway; then
     fail "openshell-gateway.service did not become active during the seed start — check: journalctl --user -u openshell-gateway"
