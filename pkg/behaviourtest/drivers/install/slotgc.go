@@ -28,8 +28,9 @@
 // classified failed suite once, as a second sequential `go test` process
 // after the first exits: each attempt keeps its own `-timeout`, and a job
 // kill can only shorten a process, never extend a slot repository past the
-// per-attempt bound. A Godog context deadline alone would not stop a step,
-// so it is not the bound. The margin covers requests still in flight when a
+// per-attempt bound. No godog context deadline is configured, and step
+// work outside the guarded mutation path does not observe one, so it is
+// not the bound. The margin covers requests still in flight when a
 // job is killed and clock skew between GitHub's creation time and the
 // runner clock. TestSlotReclaimAgeCoversJobLimits fails if the per-attempt
 // -timeout is raised past slotJobTimeLimit, or a job budget past the two

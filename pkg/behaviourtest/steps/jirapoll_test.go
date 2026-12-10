@@ -25,7 +25,7 @@ func newJiraPollWorld(t *testing.T) *world.World {
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
 	t.Cleanup(func() {
-		CleanupScenario(w)
+		CleanupScenario(context.Background(), w)
 	})
 	require.NoError(t, givenLocalHarness(w, "triage", "triage", jiraPollTriageTrigger))
 	require.NoError(t, givenLocalHarness(w, "code", "coder", jiraPollCodeTrigger))
@@ -159,7 +159,7 @@ func TestJiraPoll_IssueIDUnknownIssue(t *testing.T) {
 
 	require.NoError(t, givenMockJiraServer(w))
 	t.Cleanup(func() {
-		CleanupScenario(w)
+		CleanupScenario(context.Background(), w)
 	})
 
 	err := givenJiraIssueID(w, "PROJ-404", "1")
@@ -172,7 +172,7 @@ func TestJiraPollCLI_RefusalRecordedAndChecked(t *testing.T) {
 	t.Parallel()
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() { CleanupScenario(w) })
+	t.Cleanup(func() { CleanupScenario(context.Background(), w) })
 
 	assert.ErrorContains(t, thenJiraPollCLIFails(w, "x"), "has not run")
 
@@ -197,7 +197,7 @@ func TestJiraPollCLI_Preconditions(t *testing.T) {
 	assert.ErrorContains(t, whenJiraPollCLIRuns(context.Background(), &world.World{}, "a/b"), "not initialized")
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() { CleanupScenario(w) })
+	t.Cleanup(func() { CleanupScenario(context.Background(), w) })
 	assert.ErrorContains(t, whenJiraPollCLIRuns(context.Background(), w, "a/b"), "no fullsend CLI binary")
 }
 
@@ -248,7 +248,7 @@ func TestJiraPollCLI_WritesTrackerConfig(t *testing.T) {
 	t.Parallel()
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() { CleanupScenario(w) })
+	t.Cleanup(func() { CleanupScenario(context.Background(), w) })
 	w.CLIBinary = writeFakeCLI(t, t.TempDir(), fmt.Sprintf("printf '%%s\\n' %q\nexit %d", "refused", 1))
 
 	require.NoError(t, whenJiraPollCLIRuns(context.Background(), w, "test-org/.."))
