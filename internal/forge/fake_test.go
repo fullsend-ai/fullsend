@@ -879,6 +879,10 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 			return pack(fc.ListDirectoryContents(ctx, "o", "r", "p", "main", false))
 		},
 		"ListRepositoryFiles": func(fc *FakeClient) []any { return pack(fc.ListRepositoryFiles(ctx, "o", "r")) },
+		"ReadVersionedFile":   func(fc *FakeClient) []any { return pack(fc.ReadVersionedFile(ctx, "o", "r", "b", "p")) },
+		"WriteFileIfRevision": func(fc *FakeClient) []any {
+			return pack(fc.WriteFileIfRevision(ctx, "o", "r", "b", "p", "", "m", []byte("c")))
+		},
 		"GetFileContentAtRef": func(fc *FakeClient) []any { return pack(fc.GetFileContentAtRef(ctx, "o", "r", "p", "main")) },
 		"CommitFiles": func(fc *FakeClient) []any {
 			return pack(fc.CommitFiles(ctx, "o", "r", "m", []TreeFile{{Path: "p", Content: []byte("c"), Mode: "100644"}}))
@@ -944,16 +948,20 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"DispatchWorkflow": func(fc *FakeClient) []any {
 			return pack(fc.DispatchWorkflow(ctx, "o", "r", "ci.yml", "main", map[string]string{"k": "v"}))
 		},
-		"CreateIssue":    func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
-		"AddIssueLabels": func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
-		"EnsureLabel":    func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
-		"LabelExists":    func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
+		"CreateIssue":           func(fc *FakeClient) []any { return pack(fc.CreateIssue(ctx, "o", "r", "t", "b", "bug")) },
+		"AddIssueLabels":        func(fc *FakeClient) []any { return pack(fc.AddIssueLabels(ctx, "o", "r", 1, "triaged")) },
+		"AddMergeRequestLabels": func(fc *FakeClient) []any { return pack(fc.AddMergeRequestLabels(ctx, "o", "r", 1, "triaged")) },
+		"EnsureLabel":           func(fc *FakeClient) []any { return pack(fc.EnsureLabel(ctx, "o", "r", "do-it")) },
+		"LabelExists":           func(fc *FakeClient) []any { return pack(fc.LabelExists(ctx, "o", "r", "do-it")) },
 		"CreateLabel": func(fc *FakeClient) []any {
 			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
 		},
-		"GetIssue":          func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
-		"CloseIssue":        func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
-		"ListOpenIssues":    func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
+		"GetIssue":       func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
+		"CloseIssue":     func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"ListOpenIssues": func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
+		"SearchIssuesByTitle": func(fc *FakeClient) []any {
+			return pack(fc.SearchIssuesByTitle(ctx, "o", "r", IssueTitleQuery{Terms: []string{"x"}, State: IssueStateAll, MaxResults: 1}))
+		},
 		"ListIssueComments": func(fc *FakeClient) []any { return pack(fc.ListIssueComments(ctx, "o", "r", 1)) },
 		"CreateIssueComment": func(fc *FakeClient) []any {
 			return pack(fc.CreateIssueComment(ctx, "o", "r", 1, "b"))
@@ -1529,6 +1537,18 @@ func TestFakeClient_AddIssueLabels(t *testing.T) {
 	assert.Contains(t, got.Labels, "ready-for-triage")
 
 	require.Error(t, fc.AddIssueLabels(context.Background(), "org", "repo", 999, "x"))
+}
+
+func TestFakeClient_AddMergeRequestLabels(t *testing.T) {
+	fc := NewFakeClient()
+	fc.PullRequests = map[string][]ChangeProposal{
+		"org/repo": {{Number: 7}},
+	}
+
+	require.NoError(t, fc.AddMergeRequestLabels(context.Background(), "org", "repo", 7, "fullsend-no-fix"))
+	assert.Equal(t, []string{"org/repo/7/fullsend-no-fix"}, fc.AddedMergeRequestLabels)
+
+	require.Error(t, fc.AddMergeRequestLabels(context.Background(), "org", "repo", 999, "x"))
 }
 
 func TestFakeClient_RemoveIssueLabel(t *testing.T) {
@@ -2702,6 +2722,23 @@ func TestFakeClient_UpdateRepoVisibility(t *testing.T) {
 		err = fc.UpdateRepoVisibility(ctx, "org", "new-repo", false)
 		require.NoError(t, err)
 		assert.False(t, fc.CreatedRepos[0].Private)
+	})
+
+	t.Run("keeps a seeded visibility level in step", func(t *testing.T) {
+		fc := &FakeClient{
+			Repos: []Repository{
+				{Name: "repo", FullName: "org/repo", Private: true, Visibility: "internal"},
+				{Name: "plain", FullName: "org/plain", Private: true},
+			},
+		}
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "repo", false))
+		assert.Equal(t, "public", fc.Repos[0].Visibility)
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "repo", true))
+		assert.Equal(t, "private", fc.Repos[0].Visibility)
+
+		// A repository seeded without a level keeps none.
+		require.NoError(t, fc.UpdateRepoVisibility(ctx, "org", "plain", false))
+		assert.Empty(t, fc.Repos[1].Visibility)
 	})
 
 	t.Run("returns ErrNotFound for missing repo", func(t *testing.T) {

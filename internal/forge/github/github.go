@@ -3767,6 +3767,13 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	return nil
 }
 
+// AddMergeRequestLabels adds labels to a pull request. GitHub addresses
+// pull request labels through the issues endpoint, so this delegates to
+// AddIssueLabels.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	return c.AddIssueLabels(ctx, owner, repo, number, labels...)
+}
+
 // newLabelColor is the color EnsureLabel gives a label it creates, the
 // same default GitHub uses for labels created by applying them to an issue.
 const newLabelColor = "ededed"
@@ -3874,10 +3881,25 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		State       string    `json:"state"`
 		StateReason string    `json:"state_reason"`
 		CreatedAt   string    `json:"created_at"`
+		UpdatedAt   string    `json:"updated_at"`
 		PullRequest *struct{} `json:"pull_request"`
+		User        *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Assignees []struct {
+			Login string `json:"login"`
+		} `json:"assignees"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode issue #%d: %w", number, err)
+	}
+	var author string
+	if result.User != nil {
+		author = result.User.Login
+	}
+	assignees := make([]string, 0, len(result.Assignees))
+	for _, a := range result.Assignees {
+		assignees = append(assignees, a.Login)
 	}
 	return &forge.Issue{
 		ID:            result.ID,
@@ -3889,6 +3911,9 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		State:         result.State,
 		StateReason:   result.StateReason,
 		CreatedAt:     result.CreatedAt,
+		UpdatedAt:     result.UpdatedAt,
+		Author:        author,
+		Assignees:     assignees,
 		IsPullRequest: result.PullRequest != nil,
 	}, nil
 }
@@ -3963,6 +3988,123 @@ func (c *LiveClient) ListOpenIssues(ctx context.Context, owner, repo string, lab
 		}
 		if len(raw) < 100 {
 			break
+		}
+	}
+	return result, nil
+}
+
+// githubSearchPageSize is the page size SearchIssuesByTitle requests. It
+// stays fixed across pages because GitHub derives a page's offset from
+// page and per_page together.
+const githubSearchPageSize = 100
+
+// githubSearchResultCap is the most results GitHub's search API returns
+// for one query, however many match.
+const githubSearchResultCap = 1000
+
+// validSearchOwner reports whether owner is a non-empty run of the
+// characters GitHub allows in a user or organization name (ASCII letters,
+// digits, and hyphens), so it cannot add a search qualifier or operator.
+func validSearchOwner(owner string) bool {
+	return owner != "" && !strings.ContainsFunc(owner, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-'
+	})
+}
+
+// validSearchRepo reports whether repo is a non-empty run of the
+// characters GitHub allows in a repository name (ASCII letters, digits,
+// hyphens, underscores, and dots), so it cannot add a search qualifier or
+// operator.
+func validSearchRepo(repo string) bool {
+	return repo != "" && !strings.ContainsFunc(repo, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-' && r != '_' && r != '.'
+	})
+}
+
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+// SearchIssuesByTitle implements forge.Client with the issue search API
+// (GET /search/issues), qualified to the repository, to issues (not pull
+// requests), to title text, and to q.State. Each term is a whole word, so
+// it is passed unquoted. The result is complete only when every result
+// GitHub counted (total_count) was read, GitHub did not flag the results
+// incomplete (incomplete_results, e.g. a search timeout), and neither
+// q.MaxResults nor GitHub's 1,000-result cap cut the listing short. The
+// search index lags writes, so a just-created issue may be missing.
+func (c *LiveClient) SearchIssuesByTitle(ctx context.Context, owner, repo string, q forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
+	if q.MaxResults <= 0 {
+		return nil, fmt.Errorf("search issues: MaxResults must be positive, got %d", q.MaxResults)
+	}
+	if !validSearchOwner(owner) || !validSearchRepo(repo) {
+		return nil, fmt.Errorf("search issues: invalid repository %q", owner+"/"+repo)
+	}
+	parts := []string{"repo:" + owner + "/" + repo, "is:issue", "in:title"}
+	switch q.State {
+	case forge.IssueStateOpen:
+		parts = append(parts, "is:open")
+	case forge.IssueStateClosed:
+		parts = append(parts, "is:closed")
+	case forge.IssueStateAll:
+	default:
+		return nil, fmt.Errorf("search issues: unsupported state %q", q.State)
+	}
+	query := strings.Join(append(parts, q.Terms...), " ")
+
+	result := &forge.IssueSearchResult{Issues: []forge.Issue{}}
+	providerComplete := true
+	seen := 0
+	for page := 1; page <= githubSearchResultCap/githubSearchPageSize; page++ {
+		params := url.Values{}
+		params.Set("q", query)
+		params.Set("per_page", strconv.Itoa(githubSearchPageSize))
+		params.Set("page", strconv.Itoa(page))
+		resp, err := c.get(ctx, "/search/issues?"+params.Encode())
+		if err != nil {
+			return nil, fmt.Errorf("search issues page %d: %w", page, wrapForbidden(err))
+		}
+		var raw struct {
+			TotalCount        int  `json:"total_count"`
+			IncompleteResults bool `json:"incomplete_results"`
+			Items             []struct {
+				ID          int64     `json:"id"`
+				Number      int       `json:"number"`
+				Title       string    `json:"title"`
+				HTMLURL     string    `json:"html_url"`
+				State       string    `json:"state"`
+				PullRequest *struct{} `json:"pull_request"`
+			} `json:"items"`
+		}
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode issue search page %d: %w", page, err)
+		}
+		if raw.IncompleteResults {
+			providerComplete = false
+		}
+		seen += len(raw.Items)
+		for _, item := range raw.Items {
+			if item.PullRequest != nil {
+				continue
+			}
+			if len(result.Issues) >= q.MaxResults {
+				return result, nil
+			}
+			result.Issues = append(result.Issues, forge.Issue{
+				ID:     item.ID,
+				Number: item.Number,
+				Title:  item.Title,
+				URL:    item.HTMLURL,
+				State:  item.State,
+			})
+		}
+		if seen >= raw.TotalCount {
+			result.Complete = providerComplete
+			return result, nil
+		}
+		if len(raw.Items) == 0 {
+			// GitHub counted more results than it returned.
+			return result, nil
 		}
 	}
 	return result, nil

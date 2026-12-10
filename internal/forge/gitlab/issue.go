@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -63,33 +65,135 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 	}
 
 	var result struct {
-		ID     int64        `json:"id"`
-		IID    int          `json:"iid"`
-		Title  string       `json:"title"`
-		Desc   string       `json:"description"`
-		WebURL string       `json:"web_url"`
-		Labels gitlabLabels `json:"labels"`
-		State  string       `json:"state"`
+		ID        int64        `json:"id"`
+		IID       int          `json:"iid"`
+		Title     string       `json:"title"`
+		Desc      string       `json:"description"`
+		WebURL    string       `json:"web_url"`
+		Labels    gitlabLabels `json:"labels"`
+		State     string       `json:"state"`
+		CreatedAt string       `json:"created_at"`
+		UpdatedAt string       `json:"updated_at"`
+		Author    *struct {
+			Username string `json:"username"`
+		} `json:"author"`
+		Assignees []struct {
+			Username string `json:"username"`
+		} `json:"assignees"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode issue #%d: %w", number, err)
 	}
 
-	// GitLab reports an open issue as "opened"; normalize to the
-	// forge-neutral "open" used by forge.Issue.State.
-	state := result.State
-	if state == "opened" {
-		state = "open"
+	var author string
+	if result.Author != nil {
+		author = result.Author.Username
+	}
+	assignees := make([]string, 0, len(result.Assignees))
+	for _, a := range result.Assignees {
+		assignees = append(assignees, a.Username)
 	}
 	return &forge.Issue{
-		ID:     result.ID,
-		Number: result.IID,
-		Title:  result.Title,
-		Body:   result.Desc,
-		URL:    result.WebURL,
-		Labels: result.Labels.strings(),
-		State:  state,
+		ID:        result.ID,
+		Number:    result.IID,
+		Title:     result.Title,
+		Body:      result.Desc,
+		URL:       result.WebURL,
+		Labels:    result.Labels.strings(),
+		State:     normalizeIssueState(result.State),
+		CreatedAt: result.CreatedAt,
+		UpdatedAt: result.UpdatedAt,
+		Author:    author,
+		Assignees: assignees,
 	}, nil
+}
+
+// normalizeIssueState maps GitLab's "opened" to the forge-neutral "open"
+// used by forge.Issue.State; other states pass through.
+func normalizeIssueState(state string) string {
+	if state == "opened" {
+		return forge.IssueStateOpen
+	}
+	return state
+}
+
+// gitlabIssueSearchPageSize is the page size SearchIssuesByTitle requests.
+const gitlabIssueSearchPageSize = 100
+
+// gitlabIssueSearchMaxPages is a safety cap on the pages one
+// SearchIssuesByTitle call reads, beyond the caller's MaxResults bound.
+const gitlabIssueSearchMaxPages = 100
+
+// SearchIssuesByTitle implements forge.Client with the project issues
+// API, searching titles only (search with in=title) for issues in q.State.
+// GitLab requires every search word to appear in the title, case
+// insensitively, so a title containing the terms is never excluded. The
+// result is complete only when the last page was read: a page shorter
+// than the page size, or an empty X-Next-Page header. A listing stopped
+// by q.MaxResults or the page cap is incomplete. Results are ordered by
+// creation time so pages do not shift as issues are updated.
+func (c *LiveClient) SearchIssuesByTitle(ctx context.Context, owner, repo string, q forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
+	if q.MaxResults <= 0 {
+		return nil, fmt.Errorf("search issues: MaxResults must be positive, got %d", q.MaxResults)
+	}
+	var state string
+	switch q.State {
+	case forge.IssueStateOpen:
+		state = "opened"
+	case forge.IssueStateClosed:
+		state = "closed"
+	case forge.IssueStateAll:
+		state = "all"
+	default:
+		return nil, fmt.Errorf("search issues: unsupported state %q", q.State)
+	}
+
+	result := &forge.IssueSearchResult{Issues: []forge.Issue{}}
+	proj := projectPath(owner, repo)
+	for page := 1; page <= gitlabIssueSearchMaxPages; page++ {
+		params := url.Values{}
+		if len(q.Terms) > 0 {
+			params.Set("search", strings.Join(q.Terms, " "))
+			params.Set("in", "title")
+		}
+		params.Set("state", state)
+		params.Set("order_by", "created_at")
+		params.Set("sort", "asc")
+		params.Set("per_page", strconv.Itoa(gitlabIssueSearchPageSize))
+		params.Set("page", strconv.Itoa(page))
+		resp, err := c.get(ctx, fmt.Sprintf("/projects/%s/issues?%s", proj, params.Encode()))
+		if err != nil {
+			return nil, fmt.Errorf("search issues page %d: %w", page, err)
+		}
+		var raw []struct {
+			ID     int64  `json:"id"`
+			IID    int    `json:"iid"`
+			Title  string `json:"title"`
+			WebURL string `json:"web_url"`
+			State  string `json:"state"`
+		}
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode issue search page %d: %w", page, err)
+		}
+		for _, item := range raw {
+			if len(result.Issues) >= q.MaxResults {
+				return result, nil
+			}
+			result.Issues = append(result.Issues, forge.Issue{
+				ID:     item.ID,
+				Number: item.IID,
+				Title:  item.Title,
+				URL:    item.WebURL,
+				State:  normalizeIssueState(item.State),
+			})
+		}
+		nextPage, hasNextHeader := resp.Header["X-Next-Page"]
+		if len(raw) < gitlabIssueSearchPageSize || (hasNextHeader && strings.Join(nextPage, "") == "") {
+			result.Complete = true
+			return result, nil
+		}
+	}
+	return result, nil
 }
 
 // ListOpenIssues returns open issues for a project, optionally filtered by labels.
@@ -157,21 +261,51 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 
 // AddIssueLabels atomically appends labels to an existing issue using
 // GitLab's add_labels parameter, avoiding the read-modify-write race of
-// replacing the full label set.
+// replacing the full label set. The response body is not inspected, so an
+// unreadable 2xx body cannot turn an applied label into an error.
 func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, number int, newLabels ...string) error {
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	_, err := c.addLabels(ctx, path, fmt.Sprintf("issue #%d", number), newLabels, false)
+	return err
+}
+
+// addLabels sends GitLab's add_labels parameter to path and owns the
+// response body. When verify is false the body is closed unread. When it
+// is true, addLabels returns the object's labels from the response; a nil
+// result means the response carried no labels to verify against (204,
+// empty body, missing or null field). An empty non-nil result means the
+// response reported that no labels are on the object. A label that does
+// not already exist in the project is created automatically when the
+// caller may create labels.
+func (c *LiveClient) addLabels(ctx context.Context, path, object string, newLabels []string, verify bool) ([]string, error) {
 	if len(newLabels) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
 	resp, err := c.put(ctx, path, map[string]string{
 		"add_labels": strings.Join(newLabels, ","),
 	})
 	if err != nil {
-		return fmt.Errorf("add labels to issue #%d: %w", number, err)
+		return nil, fmt.Errorf("add labels to %s: %w", object, err)
 	}
-	resp.Body.Close()
-	return nil
+	if !verify || resp.StatusCode == http.StatusNoContent {
+		resp.Body.Close()
+		return nil, nil
+	}
+
+	var result struct {
+		Labels *gitlabLabels `json:"labels"`
+	}
+	if err := decodeJSON(resp, &result); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("decode labels for %s: %w", object, err)
+	}
+	if result.Labels == nil {
+		return nil, nil
+	}
+	return result.Labels.strings(), nil
 }
 
 // newLabelColor is the color EnsureLabel gives a label it creates. GitLab
@@ -252,7 +386,9 @@ func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def fo
 
 // ListIssueComments returns all notes on an issue or merge request, sorted
 // ascending. GitLab calls comments "notes". The target type (issue vs MR) is
-// controlled by WithNoteTarget.
+// controlled by WithNoteTarget. It returns an error wrapping
+// forge.ErrPaginationLimit rather than a partial listing when the page cap
+// is reached.
 func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, number int) ([]forge.IssueComment, error) {
 	var result []forge.IssueComment
 
@@ -290,20 +426,30 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 		}
 
 		if len(raw) < 100 {
-			break
+			return result, nil
 		}
 	}
 
-	return result, nil
+	return nil, fmt.Errorf("list issue comments: %w", forge.ErrPaginationLimit)
 }
 
 // CreateIssueComment creates a new note on an issue or merge request.
 func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
-	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), c.noteTarget, number)
+	comment, err := c.createNote(ctx, owner, repo, c.noteTarget, number, body)
+	if err != nil {
+		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+	}
+	return comment, nil
+}
+
+// createNote posts body as a note on the issue or merge request segment
+// ("issues" or "merge_requests") and returns the created note.
+func (c *LiveClient) createNote(ctx context.Context, owner, repo, segment string, number int, body string) (*forge.IssueComment, error) {
+	path := fmt.Sprintf("/projects/%s/%s/%d/notes", projectPath(owner, repo), segment, number)
 
 	resp, err := c.post(ctx, path, map[string]string{"body": body})
 	if err != nil {
-		return nil, fmt.Errorf("create issue comment on #%d: %w", number, err)
+		return nil, err
 	}
 
 	var result struct {
@@ -319,7 +465,7 @@ func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string,
 	}
 
 	htmlURL := fmt.Sprintf("%s/-/%s/%d#note_%d",
-		c.projectWebURL(owner, repo), c.noteTarget, number, result.ID)
+		c.projectWebURL(owner, repo), segment, number, result.ID)
 
 	return &forge.IssueComment{
 		ID:        result.ID,

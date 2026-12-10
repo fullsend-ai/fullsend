@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -59,12 +60,16 @@ account's OAuth 2.0 client credentials in FULLSEND_JIRA_CLIENT_ID and
 FULLSEND_JIRA_CLIENT_SECRET.`,
 	}
 	cmd.AddCommand(newIssuesGetCmd())
+	cmd.AddCommand(newIssuesFindDuplicatesCmd())
 	cmd.AddCommand(newIssuesCreateCmd())
 	cmd.AddCommand(newIssuesPostCommentCmd())
 	cmd.AddCommand(newIssuesLinkCmd())
 	cmd.AddCommand(newIssuesTransitionCmd())
 	cmd.AddCommand(newIssuesAddLabelCmd())
 	cmd.AddCommand(newIssuesRemoveLabelCmd())
+	cmd.AddCommand(newIssuesListComponentsCmd())
+	cmd.AddCommand(newIssuesAddComponentCmd())
+	cmd.AddCommand(newIssuesRemoveComponentCmd())
 	return cmd
 }
 
@@ -76,11 +81,61 @@ type issueGetResult struct {
 	URL       string   `json:"url"`
 	Labels    []string `json:"labels"`
 	IssueType string   `json:"issue_type,omitempty"`
+	// Components holds the names of the issue's project components (Jira
+	// only). It is a pointer so a Jira issue without components still
+	// emits [], while GitHub and GitLab output omits the field.
+	Components *[]string `json:"components,omitempty"`
 	// CustomFields holds the --fields requested by the caller (Jira only).
 	// Every requested ID is present; a field the issue doesn't have, or
 	// whose value is unset, is emitted as null.
 	CustomFields map[string]json.RawMessage `json:"custom_fields,omitempty"`
 	Comments     []issueCommentGetResult    `json:"comments"`
+
+	// The fields below extend the output additively; every key above
+	// keeps its meaning. A field the tracker does not report is null (or
+	// omitted, for issue_type and components) and named in
+	// UnavailableFields, so null there never means "none".
+
+	// Key is the Jira issue key as Jira reports it (Jira only).
+	Key string `json:"key,omitempty"`
+	// Project is the project the issue belongs to: the Jira project key
+	// Jira reports (which can differ from --project after a move), or the
+	// GitHub/GitLab owner/repo the issue was read from.
+	Project string `json:"project"`
+	// State is "open" or "closed" (Jira: closed when the status category
+	// is done).
+	State *string `json:"state"`
+	// Status is the Jira workflow status name; GitHub and GitLab have none.
+	Status    *string            `json:"status"`
+	CreatedAt *string            `json:"created_at"`
+	UpdatedAt *string            `json:"updated_at"`
+	Reporter  *issuePersonResult `json:"reporter"`
+	// Assignees is [] when the issue is unassigned.
+	Assignees []issuePersonResult `json:"assignees"`
+	// Parent is null when the issue has no parent (Jira) or the tracker
+	// does not report parents (GitHub, GitLab: see UnavailableFields).
+	Parent *issueRefResult `json:"parent"`
+	// Links is [] when a Jira issue has no links, and null when the
+	// tracker does not report typed links (GitHub, GitLab).
+	Links []issueLinkResult `json:"links"`
+	// UnavailableFields names the fields this tracker does not report.
+	UnavailableFields []string `json:"unavailable_fields"`
+	// BodyTruncated reports that --max-body-chars clipped Body.
+	BodyTruncated bool `json:"body_truncated"`
+	// CommentsTotal is the number of comments read from the tracker, or
+	// the issue's comment count when --max-comments read the newest ones
+	// of an over-long listing directly.
+	CommentsTotal int `json:"comments_total"`
+	// CommentsOmitted is the number of oldest comments --max-comments
+	// left out of Comments.
+	CommentsOmitted int `json:"comments_omitted"`
+	// CommentsComplete reports that the tracker listing was read to the
+	// end; false when the tracker's pagination cap stopped it (Jira) and
+	// the newest-comments fallback did not retrieve every comment.
+	CommentsComplete bool `json:"comments_complete"`
+	// CommentsTruncated is true when Comments lacks any comment on the
+	// issue: CommentsOmitted > 0 or !CommentsComplete.
+	CommentsTruncated bool `json:"comments_truncated"`
 }
 
 type issueCommentGetResult struct {
@@ -89,7 +144,42 @@ type issueCommentGetResult struct {
 	Body      string `json:"body"`
 	CreatedAt string `json:"created_at"`
 	HTMLURL   string `json:"html_url,omitempty"`
+	// Truncated reports that --max-comment-chars clipped Body.
+	Truncated bool `json:"truncated"`
 }
+
+// issuePersonResult is an account in "fullsend issues get" output.
+type issuePersonResult struct {
+	// Name is the login (GitHub), username (GitLab), or display name (Jira).
+	Name string `json:"name"`
+	// AccountID is the stable Jira account ID (Jira only).
+	AccountID string `json:"account_id,omitempty"`
+}
+
+// issueRefResult is another issue (a parent or link target) in
+// "fullsend issues get" output.
+type issueRefResult struct {
+	Key   string `json:"key"`
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
+// issueLinkResult is a typed issue link in "fullsend issues get" output.
+type issueLinkResult struct {
+	// Type is the link type name (e.g. "Blocks").
+	Type string `json:"type"`
+	// Direction is "outward" (this issue blocks Key) or "inward" (Key
+	// blocks this issue).
+	Direction string `json:"direction"`
+	// Relation describes the link from this issue's side (e.g. "blocks"
+	// or "is blocked by").
+	Relation string `json:"relation"`
+	issueRefResult
+}
+
+// forgeUnavailableIssueFields are the "fullsend issues get" fields GitHub
+// and GitLab do not report.
+var forgeUnavailableIssueFields = []string{"issue_type", "components", "status", "parent", "links"}
 
 // issuesGetConfig holds the flags and test overrides for "fullsend issues get".
 type issuesGetConfig struct {
@@ -99,6 +189,13 @@ type issuesGetConfig struct {
 	token       string
 	fullsendDir string
 	fields      []string
+
+	// maxComments keeps only the newest maxComments comments (0: all).
+	// maxBodyChars and maxCommentChars clip the issue body and each
+	// comment body to that many characters (0: no limit).
+	maxComments     int
+	maxBodyChars    int
+	maxCommentChars int
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client. Not set by CLI flag parsing.
@@ -122,10 +219,39 @@ the Jira project key (e.g. "PROJ") and the issue number maps to
 PROJ-<number>; it defaults to tracker.jira.project.
 
 For Jira, the output always includes "issue_type" (e.g. "Bug",
-"Story"). Pass --fields with comma-separated Jira custom field IDs
+"Story") and "components", the names of the issue's project components
+([] when it has none). Pass --fields with comma-separated Jira custom field IDs
 (e.g. "customfield_10875") to include those fields' raw values under
 "custom_fields"; a requested field the issue does not have is emitted
-as null. --fields is ignored, with a warning, for GitHub and GitLab.`,
+as null. --fields is ignored, with a warning, for GitHub and GitLab.
+
+The output also carries the issue's context: "project", "state" (open or
+closed; for Jira, closed when the status category is done), "status"
+(the Jira workflow status), "created_at" and "updated_at" (as the
+tracker reports them), "reporter", "assignees", "parent", and "links"
+(Jira typed links), plus "key" for Jira. A field the tracker does not
+report is null and listed in "unavailable_fields": GitHub and GitLab
+report no status, parent, or links.
+
+Comments are listed oldest first. --max-comments keeps only the newest N
+comments, still oldest first; --max-body-chars and --max-comment-chars
+clip the issue body and each comment body to N characters. The output
+reports what was left out: "body_truncated", each comment's
+"truncated", "comments_total" (comments read), "comments_omitted"
+(oldest comments dropped by --max-comments), "comments_complete" (false
+when the tracker's pagination cap stopped the listing), and
+"comments_truncated" (true when any comment on the issue is missing from
+"comments"). Without these flags every comment is printed in full.
+
+When Jira refuses a read of the issue or its comments with HTTP 403, the
+command exits with status 12. Other failures, including a GitHub or
+GitLab 403, exit with status 1.`,
+		Example: `  # Read an issue's full context
+  fullsend issues get --tracker github --project acme/widgets --number 42
+
+  # Bounded context for an agent: newest 50 comments, clipped text
+  fullsend issues get --tracker jira --fullsend-dir .fullsend --number 7 \
+    --max-comments 50 --max-body-chars 20000 --max-comment-chars 4000`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesGet(cmd.Context(), &cfg)
 		},
@@ -137,6 +263,9 @@ as null. --fields is ignored, with a warning, for GitHub and GitLab.`,
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringSliceVar(&cfg.fields, "fields", nil, "comma-separated Jira custom field IDs to include under custom_fields (e.g. customfield_10875; Jira only)")
+	cmd.Flags().IntVar(&cfg.maxComments, "max-comments", 0, "keep only the newest N comments, oldest first (0: all comments)")
+	cmd.Flags().IntVar(&cfg.maxBodyChars, "max-body-chars", 0, "clip the issue body to N characters (0: no limit)")
+	cmd.Flags().IntVar(&cfg.maxCommentChars, "max-comment-chars", 0, "clip each comment body to N characters (0: no limit)")
 	_ = cmd.MarkFlagRequired("number")
 
 	return cmd
@@ -149,6 +278,14 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 	fields, err := parseCustomFieldIDs(cfg.fields)
 	if err != nil {
 		return err
+	}
+	for _, f := range []struct {
+		name  string
+		value int
+	}{{"--max-comments", cfg.maxComments}, {"--max-body-chars", cfg.maxBodyChars}, {"--max-comment-chars", cfg.maxCommentChars}} {
+		if f.value < 0 {
+			return fmt.Errorf("%s must not be negative, got %d", f.name, f.value)
+		}
 	}
 
 	tc := cfg.testClient
@@ -170,31 +307,114 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		}
 	}
 
-	issue, err := tc.GetIssue(ctx, project, cfg.number)
-	if err != nil {
-		return fmt.Errorf("getting issue: %w", err)
+	// A Jira HTTP 403 on any read is a permission denial (exit code 12);
+	// every other failure stays an ordinary error.
+	_, isJira := tc.(*tracker.JiraClient)
+	ref := issueRef(trackerJira, project, cfg.number)
+	readErr := func(err error, action, prefix string) error {
+		if isJira && forge.IsForbidden(err) {
+			return jiraReadRefused(action, err)
+		}
+		return fmt.Errorf("%s: %w", prefix, err)
 	}
 
-	comments, err := tc.ListComments(ctx, project, cfg.number)
+	issue, err := tc.GetIssue(ctx, project, cfg.number)
 	if err != nil {
-		return fmt.Errorf("listing comments: %w", err)
+		return readErr(err, "read issue "+ref, "getting issue")
+	}
+
+	// A tracker whose listing can stop at a page cap reports whether it
+	// did; every other tracker either lists all comments or fails.
+	var comments []tracker.Comment
+	commentsComplete := true
+	if cl, ok := tc.(tracker.CompletenessCommentLister); ok {
+		comments, commentsComplete, err = cl.ListCommentsWithCompleteness(ctx, project, cfg.number)
+	} else {
+		comments, err = tc.ListComments(ctx, project, cfg.number)
+	}
+	if err != nil {
+		return readErr(err, "list comments of "+ref, "listing comments")
+	}
+	total := len(comments)
+	// An incomplete listing holds the oldest comments, so slicing it would
+	// not keep the issue's newest ones. Read those directly when bounded.
+	if !commentsComplete && cfg.maxComments > 0 {
+		if nl, ok := tc.(tracker.NewestCommentLister); ok {
+			comments, total, err = nl.ListNewestComments(ctx, project, cfg.number, cfg.maxComments)
+			if err != nil {
+				return readErr(err, "list comments of "+ref, "listing newest comments")
+			}
+			// The fallback knows the issue's real total, so completeness
+			// now means every comment was retrieved.
+			commentsComplete = len(comments) >= total
+		}
 	}
 
 	labels := issue.Labels
 	if labels == nil {
 		labels = []string{}
 	}
+	omitted := 0
+	if cfg.maxComments > 0 && len(comments) > cfg.maxComments {
+		comments = comments[len(comments)-cfg.maxComments:]
+	}
+	if cfg.maxComments > 0 {
+		omitted = max(total-len(comments), 0)
+	}
+	body, bodyTruncated := clipChars(string(issue.Body), cfg.maxBodyChars)
 	result := issueGetResult{
-		Number:    issue.Number,
-		Title:     issue.Title,
-		Body:      string(issue.Body),
-		URL:       issue.URL,
-		Labels:    labels,
-		IssueType: issue.IssueType,
-		Comments:  make([]issueCommentGetResult, len(comments)),
+		Number:            issue.Number,
+		Title:             issue.Title,
+		Body:              body,
+		URL:               issue.URL,
+		Labels:            labels,
+		IssueType:         issue.IssueType,
+		Comments:          make([]issueCommentGetResult, len(comments)),
+		Key:               issue.Key,
+		Project:           project,
+		State:             optionalString(issue.State),
+		Status:            optionalString(issue.Status),
+		CreatedAt:         optionalString(issue.CreatedAt),
+		UpdatedAt:         optionalString(issue.UpdatedAt),
+		Assignees:         []issuePersonResult{},
+		UnavailableFields: []string{},
+		BodyTruncated:     bodyTruncated,
+		CommentsTotal:     total,
+		CommentsOmitted:   omitted,
+		CommentsComplete:  commentsComplete,
+		CommentsTruncated: omitted > 0 || !commentsComplete,
+	}
+	if issue.ProjectKey != "" {
+		result.Project = issue.ProjectKey
+	}
+	if issue.Reporter != nil {
+		result.Reporter = &issuePersonResult{Name: issue.Reporter.Name, AccountID: issue.Reporter.AccountID}
+	}
+	for _, a := range issue.Assignees {
+		result.Assignees = append(result.Assignees, issuePersonResult{Name: a.Name, AccountID: a.AccountID})
+	}
+	if issue.Parent != nil {
+		result.Parent = &issueRefResult{Key: issue.Parent.Key, Title: issue.Parent.Title, URL: issue.Parent.URL}
+	}
+	if isJira {
+		result.Links = make([]issueLinkResult, len(issue.Links))
+		for i, l := range issue.Links {
+			result.Links[i] = issueLinkResult{
+				Type:           l.Type,
+				Direction:      l.Direction,
+				Relation:       l.Relation,
+				issueRefResult: issueRefResult{Key: l.Issue.Key, Title: l.Issue.Title, URL: l.Issue.URL},
+			}
+		}
+	} else {
+		result.UnavailableFields = slices.Clone(forgeUnavailableIssueFields)
+	}
+	if issue.Components != nil {
+		components := issue.Components
+		result.Components = &components
 	}
 	if len(fields) > 0 {
-		if _, isJira := tc.(*tracker.JiraClient); isJira {
+		if isJira {
 			result.CustomFields = make(map[string]json.RawMessage, len(fields))
 			for _, id := range fields {
 				// A missing key yields a nil RawMessage, which encodes as null.
@@ -209,12 +429,14 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		}
 	}
 	for i, c := range comments {
+		commentBody, clipped := clipChars(string(c.Body), cfg.maxCommentChars)
 		result.Comments[i] = issueCommentGetResult{
 			ID:        c.ID,
 			Author:    c.Author,
-			Body:      string(c.Body),
+			Body:      commentBody,
 			CreatedAt: c.CreatedAt,
 			HTMLURL:   c.HTMLURL,
+			Truncated: clipped,
 		}
 	}
 
@@ -225,6 +447,25 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(result)
+}
+
+// clipChars returns s cut to at most limit characters (runes), and
+// whether it was cut. A limit of 0 means no limit.
+func clipChars(s string, limit int) (string, bool) {
+	if limit <= 0 || utf8.RuneCountInString(s) <= limit {
+		return s, false
+	}
+	runes := []rune(s)
+	return string(runes[:limit]), true
+}
+
+// optionalString returns nil for an empty s, so the JSON output carries
+// null rather than "" for a value the tracker did not report.
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 // issueCreateResult is the JSON output of "fullsend issues create".

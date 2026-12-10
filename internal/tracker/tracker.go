@@ -80,6 +80,10 @@ type Issue struct {
 	Body        Body
 	URL         string
 	Labels      []string
+	// Components holds the names of the issue's project components. Set
+	// by the Jira client (empty when the issue has none); nil for GitHub
+	// and GitLab, which have no components.
+	Components []string
 	// IssueType is the tracker's issue type name (e.g. "Bug", "Story").
 	// Set by the Jira client; empty for trackers that don't report one.
 	IssueType string
@@ -96,10 +100,77 @@ type Issue struct {
 	ProjectKey string
 
 	// Key is the tracker-assigned issue key (e.g. "PROJ-43"). It is
-	// populated by JiraClient.GetIssue and JiraClient.CreateIssue (the
-	// latter carries the key exactly as Jira returned it); it is empty
-	// for other trackers.
+	// populated by JiraClient.GetIssue, JiraClient.CreateIssue (the
+	// latter carries the key exactly as Jira returned it), and
+	// JiraClient.SearchIssuesByTitle; it is empty for other trackers.
 	Key string
+
+	// State is IssueStateOpen or IssueStateClosed: GitHub and GitLab
+	// report it directly, Jira derives it from the status category
+	// (closed for "done"). Empty when the tracker did not report it. Set
+	// by GetIssue and SearchIssuesByTitle.
+	State string
+	// Status is the tracker's workflow status name (e.g. "In Review").
+	// Set by the Jira client; empty for GitHub and GitLab, which have no
+	// workflow statuses.
+	Status string
+	// CreatedAt and UpdatedAt are the issue's creation and last update
+	// times exactly as the tracker reports them (RFC 3339 for GitHub and
+	// GitLab, Jira's own timestamp layout for Jira). Set by GetIssue.
+	CreatedAt string
+	UpdatedAt string
+	// Reporter is the account that opened the issue; nil when the
+	// tracker did not report one. Set by GetIssue.
+	Reporter *Person
+	// Assignees are the issue's assignees (at most one on Jira). Set by
+	// GetIssue.
+	Assignees []Person
+	// Parent is the issue's parent (a Jira epic or sub-task parent); nil
+	// when it has none. Only the Jira client reports parents.
+	Parent *IssueRef
+	// Links are the issue's typed links to other issues. Only the Jira
+	// client reports links.
+	Links []IssueLink
+}
+
+// Issue states reported in Issue.State and accepted by TitleQuery.State.
+const (
+	IssueStateOpen   = "open"
+	IssueStateClosed = "closed"
+	// IssueStateAll selects issues in any state (TitleQuery only).
+	IssueStateAll = "all"
+)
+
+// Person identifies an account as the tracker reports it.
+type Person struct {
+	// Name is the login (GitHub), username (GitLab), or display name
+	// (Jira). A Jira display name is not an identity.
+	Name string
+	// AccountID is the stable Jira account ID; empty for GitHub and
+	// GitLab, whose login is already stable.
+	AccountID string
+}
+
+// IssueRef identifies another issue, such as a parent or link target.
+type IssueRef struct {
+	Key   string
+	Title string
+	URL   string
+}
+
+// IssueLink is a typed link from the issue to another issue.
+type IssueLink struct {
+	// Type is the link type name (e.g. "Blocks").
+	Type string
+	// Direction is "outward" when the issue relates to Issue with the
+	// type's outward description (it "blocks" Issue), or "inward" when
+	// Issue relates to it that way (it "is blocked by" Issue).
+	Direction string
+	// Relation is the description of the link from this issue's side
+	// (e.g. "blocks" or "is blocked by").
+	Relation string
+	// Issue is the other end of the link.
+	Issue IssueRef
 }
 
 // Comment represents a comment on an issue.
@@ -153,6 +224,60 @@ type Client interface {
 	// DeleteComment removes the comment identified by commentID from the issue.
 	// number is included because Jira requires the issue key to delete a comment.
 	DeleteComment(ctx context.Context, project string, number int, commentID string) error
+}
+
+// CompletenessCommentLister is an optional capability for trackers whose
+// comment listing can stop at a pagination cap without failing. JiraClient
+// implements it. Trackers without it either list every comment or return
+// an error, so a successful ListComments from them is complete.
+type CompletenessCommentLister interface {
+	// ListCommentsWithCompleteness returns the issue's comments, oldest
+	// first, and whether the listing is complete. An incomplete listing
+	// still returns the comments it read.
+	ListCommentsWithCompleteness(ctx context.Context, project string, number int) (comments []Comment, complete bool, err error)
+}
+
+// NewestCommentLister is an optional capability for trackers that can read
+// the newest comments directly. A CompletenessCommentLister's incomplete
+// listing holds the oldest comments, so a caller that needs the most recent
+// ones uses this instead.
+type NewestCommentLister interface {
+	// ListNewestComments returns the issue's newest n comments, oldest
+	// first, and the issue's total comment count.
+	ListNewestComments(ctx context.Context, project string, number int, n int) (comments []Comment, total int, err error)
+}
+
+// TitleQuery describes a bounded candidate search by title words. It
+// carries plain words, never provider query syntax: implementations
+// build, quote, and escape the provider query. Use FindIssuesByTitle
+// rather than calling TitleSearcher directly; it chooses the terms and
+// compares titles exactly.
+type TitleQuery struct {
+	// Terms are lowercase words of letters and digits that every
+	// candidate's title must contain. Empty lists every issue in State.
+	Terms []string
+	// State is IssueStateOpen, IssueStateClosed, or IssueStateAll.
+	State string
+	// MaxResults bounds the candidates read. It must be positive.
+	MaxResults int
+}
+
+// TitleSearchResult holds the candidates a TitleSearcher read.
+type TitleSearchResult struct {
+	// Issues are the candidates, with Number, Title, URL, State, and (on
+	// Jira) Key populated. They are not yet compared with the title.
+	Issues []Issue
+	// Complete is true only when the tracker reported that no candidate
+	// exists beyond Issues.
+	Complete bool
+}
+
+// TitleSearcher is an optional capability for searching a project's
+// issues by title words. ForgeClient (GitHub and GitLab) and JiraClient
+// implement it. Search indexes lag writes, so a just-created issue can be
+// missing from the results.
+type TitleSearcher interface {
+	SearchIssuesByTitle(ctx context.Context, project string, q TitleQuery) (*TitleSearchResult, error)
 }
 
 // StatusCommentClient is an optional capability for trackers that can store
@@ -243,6 +368,54 @@ type Labeler interface {
 	// keeping its other labels.
 	RemoveIssueLabel(ctx context.Context, project string, number int, label string) error
 }
+
+// Component is a component defined in a tracker project (Jira project
+// components).
+type Component struct {
+	ID          string
+	Name        string
+	Description string
+}
+
+// Componenter is an optional capability for reading a project's
+// components and adding or removing a single component on an issue.
+// JiraClient implements it; GitHub and GitLab have no components and do
+// not implement it. Consumers should type-assert their tracker.Client to
+// Componenter and report ErrNotSupported when the tracker does not
+// implement it, never a successful no-op. The issue's current components
+// are read through GetIssue (Issue.Components).
+//
+// Component names match exactly. Add and remove are idempotent: adding a
+// component the issue already has and removing one it does not have
+// succeed without sending an update. Both change only the named
+// component, keeping every other component association, including ones
+// made concurrently. Adding a component the issue's project does not
+// define fails with an error satisfying IsNotFound.
+//
+// Authorizing the issue's project against the caller's allowlist is the
+// caller's job, not the implementation's. Because the project an issue
+// belongs to can change between two reads, add and remove take a
+// ProjectAuthorizer that the implementation calls with the project
+// reported by the same read it resolves the change from, before any
+// update is sent.
+type Componenter interface {
+	// ListProjectComponents returns the components defined in project.
+	ListProjectComponents(ctx context.Context, project string) ([]Component, error)
+	// AddIssueComponent adds component to the issue (project, number),
+	// keeping its other components. A non-nil authorize is called first
+	// (see ProjectAuthorizer); its error is returned and nothing changes.
+	AddIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error
+	// RemoveIssueComponent removes component from the issue (project,
+	// number), keeping its other components. authorize is applied as in
+	// AddIssueComponent.
+	RemoveIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error
+}
+
+// ProjectAuthorizer decides whether a change may be made to an issue in
+// the project the tracker reports for it, which can differ from the
+// project the caller addressed after a move. It receives "" when the
+// tracker reports no project. A non-nil error refuses the change.
+type ProjectAuthorizer func(issueProject string) error
 
 // LabelSpec is the metadata a label definition is created with.
 type LabelSpec struct {

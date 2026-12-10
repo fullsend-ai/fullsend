@@ -853,25 +853,43 @@ install_executor() {
 #                                        value decoded (quotes, \\ and \"
 #                                        escapes, any trailing comment removed),
 #                                        plus "executor=value" for the
-#                                        [[runners]] executor
+#                                        [[runners]] executor and, when set,
+#                                        "prepare_exec_timeout=value"
 #   custom_executor_keys write <file>  — prints the whole file with each managed
 #                                        key whose decoded value differs from the
-#                                        wanted one rewritten; every other line
+#                                        wanted one rewritten, and an integer
+#                                        prepare_exec_timeout below
+#                                        PREPARE_EXEC_TIMEOUT_MIN raised to it
+#                                        (any TOML integer spelling: 3_00, +300,
+#                                        0x12c);
+#                                        every other line
 #                                        (including a current key's comment)
 #                                        verbatim
+# Keys may be bare or quoted ("prepare_exec_timeout" = 300); a rewritten line
+# keeps the key spelling it had.
 # Table headers are matched after dropping a trailing comment and CR, and
 # values may be basic ("...") or literal ('...') strings, so a commented or
 # CRLF config is parsed the same as a plain one.
+# prepare_exec_timeout is a floor, not a wanted value: an administrator's
+# larger value stays, and an unset key stays unset (GitLab Runner's default
+# is above the floor). A non-integer value is left alone.
 # Keys are scoped to the table gitlab-runner reads them from — builds_dir and
-# cache_dir in [[runners]], the *_exec keys in [runners.custom] — so a
+# cache_dir in [[runners]], the *_exec keys and prepare_exec_timeout in
+# [runners.custom] — so a
 # same-named key under another table is never read or touched.
 # The wanted paths reach awk through ENVIRON, not -v, because -v interprets
 # backslash escapes. Basic strings are written with \ and " escaped and read
 # back by undoing exactly those two escapes; any other escape decodes to a
 # value that never matches, so such a line is rewritten.
+# GitLab Runner kills prepare.sh at prepare_exec_timeout. It must stay above
+# prepare.sh's 900 s image-pull bound plus the gateway work around the pull,
+# or the pull timeout can never fire.
+PREPARE_EXEC_TIMEOUT_MIN=1200
+
 custom_executor_keys() {
   local mode="$1" file="$2"
-  CE_BUILDS_DIR="${BUILDS_DIR}" \
+  CE_PREPARE_TIMEOUT_MIN="${PREPARE_EXEC_TIMEOUT_MIN}" \
+    CE_BUILDS_DIR="${BUILDS_DIR}" \
     CE_CACHE_DIR="${CACHE_DIR}" \
     CE_PREPARE_EXEC="${EXECUTOR_DIR}/prepare.sh" \
     CE_RUN_EXEC="${EXECUTOR_DIR}/run.sh" \
@@ -900,6 +918,35 @@ custom_executor_keys() {
       }
       return out
     }
+    # Value of a valid TOML integer (decimal with an optional sign and single
+    # underscores between digits, or 0x/0o/0b). Sets is_int to 1 when s is one
+    # and to 0 otherwise.
+    function tomlint(s,   sign, base, i, n, digits, v) {
+      is_int = 1
+      if (s ~ /^[+-]?(0|[1-9]([0-9]|_[0-9])*)$/) {
+        sign = (s ~ /^-/) ? -1 : 1
+        sub(/^[+-]/, "", s)
+        gsub(/_/, "", s)
+        return sign * (s + 0)
+      }
+      base = 0
+      if (s ~ /^0x[0-9A-Fa-f](_?[0-9A-Fa-f])*$/) base = 16
+      else if (s ~ /^0o[0-7](_?[0-7])*$/) base = 8
+      else if (s ~ /^0b[01](_?[01])*$/) base = 2
+      if (base == 0) {
+        is_int = 0
+        return 0
+      }
+      s = tolower(substr(s, 3))
+      gsub(/_/, "", s)
+      v = 0
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        digits = index("0123456789abcdef", substr(s, i, 1)) - 1
+        v = v * base + digits
+      }
+      return v
+    }
     BEGIN {
       want["builds_dir"] = ENVIRON["CE_BUILDS_DIR"]
       want["cache_dir"] = ENVIRON["CE_CACHE_DIR"]
@@ -915,33 +962,51 @@ custom_executor_keys() {
       if (mode == "write") print
       next
     }
-    /^[ \t]*[a-z_]+[ \t]*=/ {
+    /^[ \t]*("[a-z_]+"|\047[a-z_]+\047|[a-z_]+)[ \t]*=/ {
       key = $0
       sub(/^[ \t]+/, "", key)
       sub(/[ \t]*=.*$/, "", key)
+      # A quoted key ("k" or \047k\047) names the same key as the bare one; keep
+      # the spelling as written for any rewritten line.
+      rawkey = key
+      if (key ~ /^"/ || key ~ /^\047/) key = substr(key, 2, length(key) - 2)
       if (((key in want) \
         && ((section == "[[runners]]" && (key == "builds_dir" || key == "cache_dir")) \
           || (section == "[runners.custom]" && key ~ /_exec$/))) \
+        || (key == "prepare_exec_timeout" && section == "[runners.custom]") \
         || (mode == "read" && key == "executor" && section == "[[runners]]")) {
         val = $0
         sub(/^[^=]*=[ \t]*/, "", val)
+        quoted = 1
         if (match(val, /^"([^"\\]|\\.)*"/)) {
           val = tomldec(substr(val, 2, RLENGTH - 2))
         } else if (match(val, /^\047[^\047]*\047/)) {
           val = substr(val, 2, RLENGTH - 2)
         } else {
+          quoted = 0
           sub(/[ \t\r]*#.*$/, "", val)
           sub(/[ \t\r]+$/, "", val)
         }
         if (mode == "read") {
           print key "=" val
+        } else if (key == "prepare_exec_timeout") {
+          # A quoted value is a TOML string, not an integer: leave it alone.
+          timeout = tomlint(val)
+          if (!quoted && is_int && timeout < ENVIRON["CE_PREPARE_TIMEOUT_MIN"] + 0) {
+            indent = $0
+            sub(/[^ \t].*$/, "", indent)
+            eol = ($0 ~ /\r$/) ? "\r" : ""
+            print indent rawkey " = " ENVIRON["CE_PREPARE_TIMEOUT_MIN"] eol
+          } else {
+            print
+          }
         } else if (val == want[key]) {
           print
         } else {
           indent = $0
           sub(/[^ \t].*$/, "", indent)
           eol = ($0 ~ /\r$/) ? "\r" : ""
-          print indent key " = \"" tomlenc(want[key]) "\"" eol
+          print indent rawkey " = \"" tomlenc(want[key]) "\"" eol
         }
         next
       }
@@ -990,7 +1055,7 @@ reconcile_custom_executor_paths() {
   if [ "${current}" = "${wanted}" ]; then
     rm -f "${tmp}"
     trap - EXIT
-    ok "already using custom executor (executor, build and cache paths current)"
+    ok "already using custom executor (executor, build and cache paths, prepare timeout current)"
     return
   fi
 
@@ -1001,7 +1066,7 @@ reconcile_custom_executor_paths() {
     fail "rewritten config.toml is not valid TOML (multiline or otherwise unsupported managed value?) — ${CONFIG_TOML} left unchanged; patch manually"
   fi
 
-  for key in builds_dir cache_dir prepare_exec run_exec cleanup_exec; do
+  for key in builds_dir cache_dir prepare_exec run_exec cleanup_exec prepare_exec_timeout; do
     old=$(printf '%s\n' "${current}" | sed -n "s/^${key}=//p")
     new=$(printf '%s\n' "${wanted}" | sed -n "s/^${key}=//p")
     if [ "${old}" != "${new}" ]; then
@@ -1066,7 +1131,7 @@ patch_config() {
   cache_dir = "${CACHE_DIR}"
   [runners.custom]
     prepare_exec = "${EXECUTOR_DIR}/prepare.sh"
-    prepare_exec_timeout = 300
+    prepare_exec_timeout = ${PREPARE_EXEC_TIMEOUT_MIN}
     run_exec = "${EXECUTOR_DIR}/run.sh"
     cleanup_exec = "${EXECUTOR_DIR}/cleanup.sh"
     cleanup_exec_timeout = 120

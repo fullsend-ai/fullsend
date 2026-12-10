@@ -29,6 +29,11 @@ fullsend
 │       ├── --level <name>                   #   Privilege level (read or write; default: write)
 │       ├── --mint-url <url>                 #   Mint service URL ($FULLSEND_MINT_URL)
 │       └── --audience <string>              #   OIDC audience (default: fullsend-mint)
+├── journal <operation>                      # Explicit protected-host recovery journal
+│   ├── initialize                           # Create only on a pre-provisioned protected branch
+│   ├── read | admit | claim                  # Inspect or admit work and acquire ownership
+│   ├── renew | release | update | rebind     # Fenced lease and state transitions
+│   └── intent | effect | spend               # Record effects and persistent budget consumption
 ├── inference                                # Inference credentials (GCP Vertex, OpenAI)
 │   ├── provision    <org|owner/repo|group/project> # Create WIF pool/provider for Agent Platform
 │   │   ├── --forge <github|gitlab>          #   Forge whose CI identities the provider trusts (default: github)
@@ -165,11 +170,22 @@ fullsend
 │   ├── --version <tag>                      #   Release to install (default: latest)
 │   └── --dry-run                            #   Report the update without downloading
 ├── issues                                   # Read and write issue content across trackers
-│   ├── get                                  #   Read issue content (title, type, body, comments, labels, Jira custom fields)
+│   ├── get                                  #   Read issue content and context (title, type, body, comments, labels, state, status, people, parent, links, Jira custom fields)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
 │   │   ├── --number <int>                   #     Issue number
-│   │   └── --fields <ids>                   #     Jira custom field IDs (customfield_<digits>) to include under custom_fields (Jira only)
+│   │   ├── --fields <ids>                   #     Jira custom field IDs (customfield_<digits>) to include under custom_fields (Jira only)
+│   │   ├── --max-comments <int>             #     Keep only the newest N comments (0: all)
+│   │   ├── --max-body-chars <int>           #     Clip the body to N characters (0: no limit)
+│   │   └── --max-comment-chars <int>        #     Clip each comment body to N characters (0: no limit)
+│   ├── find-duplicates                      #   Find issues whose title exactly matches --title (exit 15 when incomplete without a match)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --project <project>              #     Project: owner/repo, GitLab project path, or Jira key
+│   │   ├── --title <string>                 #     Title to look for
+│   │   ├── --state <state>                  #     open, closed, or all (default all)
+│   │   ├── --max-candidates <int>           #     Most candidates to read (default 1000, max 10000)
+│   │   ├── --connection <name>              #     Named connection whose base_url applies (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker, connection settings)
 │   ├── create                               #   Create an issue (prints number, key, URL as JSON)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
@@ -210,6 +226,25 @@ fullsend
 │   │   ├── --label <name>                   #     Label to remove
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── list-components                      #   Print a Jira project's components as JSON (github/gitlab exit 14)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components
+│   │   ├── --project <key>                  #     Jira project key
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
+│   ├── add-component                        #   Add a defined Jira project component, keeping the others (idempotent)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components (github/gitlab exit 14)
+│   │   ├── --project <key>                  #     An allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --component <name>               #     Component to add, matched exactly
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── remove-component                     #   Remove a Jira component, keeping the others (idempotent); same flags as add-component
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components (github/gitlab exit 14)
+│   │   ├── --project <key>                  #     An allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --component <name>               #     Component to remove, matched exactly
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
@@ -1077,10 +1112,13 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/inference_openai.go` | ~900 | OpenAI WIF enrolment: request document, reply import, status/exchange |
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
-| `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/issues.go` | ~1250 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
+| `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
 | `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
+| `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
 | `internal/mint/main.go` | ~95 | GCF token mint entry point (wiring only) |
 | `cmd/mint/` | ~285 | Standalone mint server (no GCP dependency) |

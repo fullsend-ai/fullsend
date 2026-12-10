@@ -214,6 +214,13 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	return nil
 }
 
+// AddMergeRequestLabels adds labels to a pull request. Forgejo addresses
+// pull request labels through the issue endpoint, so this delegates to
+// AddIssueLabels.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	return c.AddIssueLabels(ctx, owner, repo, number, labels...)
+}
+
 // EnsureLabel creates a repository label named name unless one exists.
 // Forgejo accepts duplicate label names, so the labels are listed first
 // rather than relying on the create being rejected.
@@ -249,6 +256,14 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 		return fmt.Errorf("closing issue #%d in %q/%q: %w", number, owner, repo, err)
 	}
 	return nil
+}
+
+// SearchIssuesByTitle is not implemented for Forgejo, which is not an
+// issue tracker backend of the issues commands. It returns an error
+// wrapping forge.ErrNotSupported rather than an empty, seemingly complete
+// result.
+func (c *LiveClient) SearchIssuesByTitle(_ context.Context, owner, repo string, _ forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
+	return nil, fmt.Errorf("searching issues in %s/%s: %w", owner, repo, forge.ErrNotSupported)
 }
 
 // ListOpenIssues returns the open issues of owner/repo, excluding pull

@@ -124,6 +124,17 @@ func (f *fakeGitLabAPI) GetMemberAccessLevel(ctx context.Context, owner, repo st
 	return 0, forge.ErrNotFound
 }
 
+// AddMergeRequestLabels and CreateMergeRequestNote are no-ops: the Jira
+// transport scenarios exercise dispatch, not the /fs-fix-stop control
+// action.
+func (f *fakeGitLabAPI) AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error {
+	return nil
+}
+
+func (f *fakeGitLabAPI) CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error {
+	return nil
+}
+
 func (f *fakeGitLabAPI) GetProjectPath(ctx context.Context, projectID int) (string, error) {
 	return "", forge.ErrNotFound
 }
@@ -330,7 +341,6 @@ func whenJiraGitLabPollerRuns(ctx context.Context, w *world.World) error {
 		// jira_lifecycle_test.go uses).
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
-		N:            50, // process all candidates
 		TargetForge:  jirapoll.TargetForgeGitLab,
 		GitLabURL:    "https://gitlab.example.com",
 		Dispatcher:   jiradispatch.GitLabDispatcher{Poller: glPoller},

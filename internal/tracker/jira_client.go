@@ -60,10 +60,16 @@ type statusCommentProperty struct {
 type jiraClient interface {
 	AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
+	ListProjectComponents(ctx context.Context, projectIDOrKey string) ([]jira.Component, error)
+	AddIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error
+	RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error
 	LabelExists(ctx context.Context, label string) (bool, error)
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	CreateIssue(ctx context.Context, in jira.CreateIssueInput) (*jira.CreatedIssue, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
+	ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.Comment, bool, error)
+	ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]jira.Comment, int, error)
+	SearchIssuesBounded(ctx context.Context, jql string, fields []string, maxResults int) ([]jira.Issue, bool, error)
 	CreateComment(ctx context.Context, issueIDOrKey, body string) (*jira.Comment, error)
 	CreateCommentWithProperties(ctx context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error)
 	UpdateComment(ctx context.Context, issueIDOrKey, commentID, body string) error
@@ -130,9 +136,37 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 		containerID = parseJiraID(issue.Fields.Project.ID)
 		projectKey = issue.Fields.Project.Key
 	}
+	components := make([]string, len(issue.Fields.Components))
+	for i, component := range issue.Fields.Components {
+		components[i] = component.Name
+	}
 	canonicalKey := issue.Key
 	if canonicalKey == "" {
 		canonicalKey = key
+	}
+	assignees := []Person{}
+	if a := jiraPerson(issue.Fields.Assignee); a != nil {
+		assignees = append(assignees, *a)
+	}
+	var parent *IssueRef
+	if p := issue.Fields.Parent; p != nil && p.Key != "" {
+		parent = &IssueRef{Key: p.Key, Title: p.Fields.Summary, URL: c.baseURL + "/browse/" + p.Key}
+	}
+	links := []IssueLink{}
+	for _, l := range issue.Fields.IssueLinks {
+		link := IssueLink{Type: l.Type.Name}
+		other := l.OutwardIssue
+		if other != nil {
+			link.Direction, link.Relation = "outward", l.Type.Outward
+		} else {
+			other = l.InwardIssue
+			link.Direction, link.Relation = "inward", l.Type.Inward
+		}
+		if other == nil || other.Key == "" {
+			continue
+		}
+		link.Issue = IssueRef{Key: other.Key, Title: other.Fields.Summary, URL: c.baseURL + "/browse/" + other.Key}
+		links = append(links, link)
 	}
 	return &Issue{
 		ID:           parseJiraID(issue.ID),
@@ -143,10 +177,95 @@ func (c *JiraClient) GetIssue(ctx context.Context, project string, number int) (
 		Body:         Body(jira.ADFToMarkdown(issue.Fields.Description)),
 		URL:          c.baseURL + "/browse/" + canonicalKey,
 		Labels:       issue.Fields.Labels,
+		Components:   components,
 		IssueType:    issueType,
 		CustomFields: issue.Fields.CustomFields,
 		Key:          canonicalKey,
+		State:        jiraIssueState(issue.Fields.Status),
+		Status:       issue.Fields.Status.Name,
+		CreatedAt:    issue.Fields.Created,
+		UpdatedAt:    issue.Fields.Updated,
+		Reporter:     jiraPerson(issue.Fields.Reporter),
+		Assignees:    assignees,
+		Parent:       parent,
+		Links:        links,
 	}, nil
+}
+
+// jiraPerson converts a Jira user to a Person, or nil when Jira reported
+// none (an unassigned issue's null assignee decodes to the zero User).
+func jiraPerson(u jira.User) *Person {
+	if u.AccountID == "" && u.DisplayName == "" {
+		return nil
+	}
+	return &Person{Name: u.DisplayName, AccountID: u.AccountID}
+}
+
+// jiraIssueState derives Issue.State from a Jira status: closed when its
+// category is "done", open for any other category, and empty when Jira
+// reported no category.
+func jiraIssueState(status jira.Status) string {
+	switch status.StatusCategory.Key {
+	case "":
+		return ""
+	case "done":
+		return IssueStateClosed
+	default:
+		return IssueStateOpen
+	}
+}
+
+// titleSearchFields are the issue fields SearchIssuesByTitle requests.
+var titleSearchFields = []string{"summary", "status"}
+
+// jqlString quotes s as a JQL string literal, escaping backslashes and
+// double quotes.
+func jqlString(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// SearchIssuesByTitle implements TitleSearcher with a JQL search of
+// project: one "summary ~" text clause per term, so Jira's text search
+// requires every term, and a status category clause for an open (not
+// Done) or closed (Done) state. The JQL is built here from plain words;
+// callers never supply it. Results are ordered by creation so the cursor
+// does not shift as issues are updated. The search index lags writes.
+func (c *JiraClient) SearchIssuesByTitle(ctx context.Context, project string, q TitleQuery) (*TitleSearchResult, error) {
+	clauses := []string{"project = " + jqlString(project)}
+	for _, term := range q.Terms {
+		clauses = append(clauses, "summary ~ "+jqlString(term))
+	}
+	switch q.State {
+	case IssueStateOpen:
+		clauses = append(clauses, "statusCategory != Done")
+	case IssueStateClosed:
+		clauses = append(clauses, "statusCategory = Done")
+	case IssueStateAll:
+	default:
+		return nil, fmt.Errorf("tracker: unsupported issue state %q", q.State)
+	}
+	jql := strings.Join(clauses, " AND ") + " ORDER BY created ASC"
+	issues, complete, err := c.jira.SearchIssuesBounded(ctx, jql, titleSearchFields, q.MaxResults)
+	if err != nil {
+		return nil, wrapNotFound(err)
+	}
+	out := &TitleSearchResult{Issues: make([]Issue, len(issues)), Complete: complete}
+	for i, issue := range issues {
+		number, err := issueNumberFromKey(issue.Key)
+		if err != nil {
+			return nil, err
+		}
+		out.Issues[i] = Issue{
+			ID:     parseJiraID(issue.ID),
+			Number: number,
+			Key:    issue.Key,
+			Title:  issue.Fields.Summary,
+			URL:    c.baseURL + "/browse/" + issue.Key,
+			State:  jiraIssueState(issue.Fields.Status),
+			Status: issue.Fields.Status.Name,
+		}
+	}
+	return out, nil
 }
 
 // CreateIssue implements Client. opts.IssueType is required (Jira rejects
@@ -223,6 +342,38 @@ func (c *JiraClient) ListComments(ctx context.Context, project string, number in
 		result[i] = fromJiraComment(comment)
 	}
 	return result, nil
+}
+
+// ListCommentsWithCompleteness implements CompletenessCommentLister:
+// complete is false when the Jira client's pagination cap stopped the
+// listing with comments remaining.
+func (c *JiraClient) ListCommentsWithCompleteness(ctx context.Context, project string, number int) ([]Comment, bool, error) {
+	key := issueKey(project, number)
+	comments, complete, err := c.jira.ListCommentsWithCompleteness(ctx, key)
+	if err != nil {
+		return nil, false, wrapNotFound(err)
+	}
+	result := make([]Comment, len(comments))
+	for i, comment := range comments {
+		result[i] = fromJiraComment(comment)
+	}
+	return result, complete, nil
+}
+
+// ListNewestComments implements NewestCommentLister: it reads the
+// issue's comments newest-first, so the newest n are returned even when
+// the issue has more comments than ListCommentsWithCompleteness can page.
+func (c *JiraClient) ListNewestComments(ctx context.Context, project string, number int, n int) ([]Comment, int, error) {
+	key := issueKey(project, number)
+	comments, total, err := c.jira.ListNewestComments(ctx, key, n)
+	if err != nil {
+		return nil, 0, wrapNotFound(err)
+	}
+	result := make([]Comment, len(comments))
+	for i, comment := range comments {
+		result[i] = fromJiraComment(comment)
+	}
+	return result, total, nil
 }
 
 // ListJiraComments returns the raw jira.Comment objects (including
@@ -517,6 +668,37 @@ func (c *JiraClient) AddIssueLabel(ctx context.Context, project string, number i
 // other labels. It implements Labeler; an absent label sends no update.
 func (c *JiraClient) RemoveIssueLabel(ctx context.Context, project string, number int, label string) error {
 	return c.jira.RemoveIssueLabel(ctx, issueKey(project, number), label)
+}
+
+// ListProjectComponents implements Componenter. project is a Jira project
+// key.
+func (c *JiraClient) ListProjectComponents(ctx context.Context, project string) ([]Component, error) {
+	components, err := c.jira.ListProjectComponents(ctx, project)
+	if err != nil {
+		return nil, wrapNotFound(err)
+	}
+	result := make([]Component, len(components))
+	for i, component := range components {
+		result[i] = Component{ID: component.ID, Name: component.Name, Description: component.Description}
+	}
+	return result, nil
+}
+
+// AddIssueComponent adds a project component to a Jira work item,
+// preserving its other components. It implements Componenter; an already
+// present component sends no update, and a component the issue's project
+// does not define is an error satisfying IsNotFound. authorize is applied
+// as described on Componenter.
+func (c *JiraClient) AddIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error {
+	return wrapNotFound(c.jira.AddIssueComponent(ctx, issueKey(project, number), component, authorize))
+}
+
+// RemoveIssueComponent removes a component from a Jira work item,
+// preserving its other components. It implements Componenter; an absent
+// component sends no update. authorize is applied as described on
+// Componenter.
+func (c *JiraClient) RemoveIssueComponent(ctx context.Context, project string, number int, component string, authorize ProjectAuthorizer) error {
+	return wrapNotFound(c.jira.RemoveIssueComponent(ctx, issueKey(project, number), component, authorize))
 }
 
 // LabelExists implements LabelCatalog. Jira labels have no per-project
