@@ -804,7 +804,11 @@ Posts a comment carrying a hidden marker on an issue, or on a GitLab merge
 request. The command itself never edits a comment in place; when the run
 that posted it completes, its status merges into that comment (one comment
 per run, #9335), so the posted body gains the run's status header and a
-folded run-details section. There are no collapsed "Previous run" sections
+folded run-details section. That merge happens only when the run's start
+comment was posted and this comment is an eligible result; otherwise
+(suppressed start comment, later activity pushing past the start, a review
+run whose review comment never posted, or a Jira review run) completion
+appears as its own comment. There are no collapsed "Previous run" sections
 — the thread itself is
 the history. For GitHub and GitLab, the marker is embedded as an invisible
 HTML comment in the body. For Jira, the marker is stored as a comment
