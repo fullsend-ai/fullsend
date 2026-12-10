@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -27,6 +28,16 @@ type LiveClient struct {
 	baseURL    string
 	noteTarget string // "issues" (default) or "merge_requests"
 	afterFunc  func(time.Duration) <-chan time.Time
+
+	// noteParents remembers, for notes the client has observed, the
+	// noteable each note lives on, so the ID-only note operations
+	// (GetIssueComment, UpdateIssueComment, DeleteIssueComment) can
+	// address the Notes API directly instead of spending the run's
+	// remaining time scanning the project for the note's parent
+	// (#10276). See noteParent in issue.go.
+	noteMu      sync.Mutex
+	noteParents map[int]noteParent
+	noteOrder   []int // insertion order of noteParents keys, for bounded eviction
 }
 
 // Compile-time interface checks.

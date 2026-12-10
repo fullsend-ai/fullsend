@@ -189,6 +189,22 @@ func TestDecideReviewDedup_SkipsMatchingApprovedReview(t *testing.T) {
 	assert.False(t, result.Skip, "a head change before the final check must fail open")
 }
 
+// The prior-review lookup must find a review posted with the run-scoped
+// marker (#10277) exactly like a plain one: post-review writes
+// "<!-- fullsend:review-agent:<runID> -->" in CI, which does not contain
+// the plain marker as a substring.
+func TestLatestVerifiedReviewComment_MatchesRunScopedMarker(t *testing.T) {
+	comments := []forge.IssueComment{
+		{ID: 1, Author: "fullsend-ai-review[bot]", AppClientID: "client", CreatedAt: "2026-01-01T00:00:00Z",
+			Body: reviewMarker + "\nolder plain review"},
+		{ID: 2, Author: "fullsend-ai-review[bot]", AppClientID: "client", CreatedAt: "2026-01-02T00:00:00Z",
+			Body: "<!-- fullsend:review-agent:9876543210 -->\nnewer scoped review"},
+	}
+	prior := latestVerifiedReviewComment(comments, "fullsend-ai", "", "client")
+	require.NotNil(t, prior)
+	assert.Equal(t, 2, prior.ID, "the newest review is found through its run-scoped marker")
+}
+
 func TestHasApprovedReview_UsesLatestBotReviewWithoutAppMetadata(t *testing.T) {
 	const head = "0123456789012345678901234567890123456789"
 	reviews := []forge.PullRequestReview{

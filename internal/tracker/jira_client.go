@@ -430,15 +430,158 @@ func (c *JiraClient) CreateStatusComment(ctx context.Context, project string, nu
 	return &result, nil
 }
 
-// UpdateStatusComment implements StatusCommentClient. Writing the property
-// first preserves discoverability if the subsequent body update fails.
+// UpdateStatusComment implements StatusCommentClient. The visible body is
+// written first and the status property only after that write succeeded:
+// writing the property first would tag the comment as the run's status
+// comment even when the body update (or its Markdown→ADF conversion)
+// fails or is rejected for size, leaving the agent's unchanged result
+// classified as a status comment (#10275). A body-update failure means
+// no property write happens at all, so the comment keeps whatever
+// classification it had before.
 func (c *JiraClient) UpdateStatusComment(ctx context.Context, project string, number int, commentID string, body Body, marker string, terminal bool) error {
 	key := issueKey(project, number)
+	if err := wrapNotFound(c.jira.UpdateComment(ctx, key, commentID, fitStatusBodyForJira(string(body)))); err != nil {
+		return err
+	}
 	property := statusCommentProperty{Marker: marker, Terminal: terminal}
 	if err := c.jira.SetCommentProperty(ctx, key, commentID, statusPropertyKey, property); err != nil {
 		return fmt.Errorf("setting status property on comment %s of %s: %w", commentID, key, err)
 	}
-	return wrapNotFound(c.jira.UpdateComment(ctx, key, commentID, string(body)))
+	return nil
+}
+
+// trimmedResultNotice ends the result content of a merged status body
+// that was cut to fit Jira's comment size limit.
+const trimmedResultNotice = "...(result trimmed to fit Jira's comment size limit)"
+
+// fitStatusBodyForJira trims a merged status body so it fits under
+// jira.MaxMarkdownBytes, the size at which jira.MarkdownToADF rejects
+// input rather than storing a truncated comment — which is how a merged
+// body near the cap would otherwise fail the whole merge (#10275).
+//
+// A merged body is the terminal status header, the agent's original
+// result content, and the run-details <details> section, in that order.
+// The trim always preserves the header (everything up to the first
+// newline) and the runner-owned tail (from the last <details> block to
+// the end — the run-details summary the merge builder appends last; a
+// result that itself unfolds <details> blocks only makes that tail start
+// earlier, preserving more). What gets cut is the original result
+// content, from the bottom, at a line boundary; the cut content ends
+// with trimmedResultNotice so a reader knows the merge posted a partial
+// result. Only bodies already over the limit take this path, so shorter
+// updates round-trip byte-for-byte as before.
+//
+// A body with no newline has no header to preserve (and cannot be a
+// merged body); it is returned unchanged so the conversion fails
+// visibly rather than corrupting it.
+func fitStatusBodyForJira(body string) string {
+	if len(body) <= jira.MaxMarkdownBytes {
+		return body
+	}
+	headEnd := strings.IndexByte(body, '\n')
+	if headEnd < 0 {
+		return body
+	}
+	// head: the status header plus the blank line separating it from
+	// the result content.
+	head := body[:headEnd+1]
+	if strings.HasPrefix(body[headEnd+1:], "\n") {
+		head = body[:headEnd+2]
+	}
+	// tail: from the last <details> block to the end, without its
+	// leading blank line (that separator is re-added on assembly).
+	tail := ""
+	if tailStart := strings.LastIndex(body, "\n\n<details>"); tailStart >= 0 {
+		tail = body[tailStart+2:]
+	}
+	// The result content keeps what fits between the separator lines
+	// around it and the trim notice.
+	budget := jira.MaxMarkdownBytes - len(head) - len(tail) - 2*len("\n\n") - len(trimmedResultNotice)
+	if budget < 0 {
+		budget = 0
+	}
+	middle := body[len(head) : len(body)-len(tail)]
+	for budget > 0 && middle[budget-1] != '\n' {
+		budget-- // never cut a line in half (also keeps UTF-8 valid)
+	}
+	kept := strings.TrimRight(middle[:budget], "\n")
+	if closer, open := unclosedFenceCloser(kept); open {
+		// The cut can land inside a fenced code block; close the fence
+		// so the trim notice and the run-details tail below render
+		// outside it instead of being swallowed as code content.
+		kept += "\n" + closer
+	}
+	if tail != "" {
+		return head + kept + "\n\n" + trimmedResultNotice + "\n\n" + tail
+	}
+	return head + kept + "\n\n" + trimmedResultNotice
+}
+
+// unclosedFenceCloser reports the closing delimiter line needed when
+// body ends inside an unclosed fenced code block, and whether one is
+// open at all. It recognizes the CommonMark subset that matters here:
+// fences opened by a run of three or more backticks or tildes with up
+// to three leading spaces of indentation (a backtick fence's info
+// string cannot contain a backtick), closed only by a run of the
+// opening character at least as long with no trailing content. Unlike
+// statuscomment's container-aware openCodeFence it does not track list
+// items; the trim is best effort for a body this large, and a mis-guessed
+// cut only changes how the trimmed tail renders, never what the trim
+// preserves.
+func unclosedFenceCloser(body string) (closer string, open bool) {
+	var (
+		ch    byte
+		width int
+	)
+	for body != "" {
+		line := body
+		if i := strings.IndexByte(body, '\n'); i >= 0 {
+			line, body = body[:i], body[i+1:]
+		} else {
+			body = ""
+		}
+		trimmed := strings.TrimLeft(line, " ")
+		if len(line)-len(trimmed) > 3 {
+			continue // deeper indentation never opens or closes a fence
+		}
+		if ch != 0 {
+			// Inside a fence: only a run of the opening character, at
+			// least as long and alone on the line (besides indentation),
+			// closes it.
+			if t := strings.TrimRight(trimmed, " "); len(t) >= width && strings.TrimLeft(t, string(ch)) == "" {
+				ch, width = 0, 0
+			}
+			continue
+		}
+		c, run, ok := fenceOpener(trimmed)
+		if ok {
+			ch, width = c, run
+		}
+	}
+	if ch == 0 {
+		return "", false
+	}
+	return strings.Repeat(string(ch), width), true
+}
+
+// fenceOpener reports whether line opens a fenced code block, returning
+// the fence character and the delimiter run's length.
+func fenceOpener(line string) (ch byte, run int, ok bool) {
+	if len(line) < 3 || (line[0] != '`' && line[0] != '~') {
+		return 0, 0, false
+	}
+	c := line[0]
+	n := 0
+	for n < len(line) && line[n] == c {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if c == '`' && strings.ContainsAny(line[n:], "`") {
+		return 0, 0, false // a backtick fence's info string cannot contain a backtick
+	}
+	return c, n, true
 }
 
 // FindStatusComment implements StatusCommentClient. Property lookup is the
@@ -546,16 +689,22 @@ func (c *JiraClient) FindCommentByMarkerProperty(comments []jira.Comment, marker
 }
 
 // hasStickyMarkerProperty reports whether c carries a sticky marker
-// property whose value decodes and exactly matches marker. Mere presence
-// of the property key, a malformed value, or a different marker is not a
-// match.
+// property whose value decodes and matches marker. Mere presence of the
+// property key, a malformed value, or a different marker is not a match.
+// The stored value is the marker exactly as the posting door chose it,
+// run scope included, so a lookup by the base marker also accepts its
+// run-scoped form "<!-- …:<runID> -->" (#10277); the stored value is
+// never rewritten, so no speculative scope is ever recorded.
 func hasStickyMarkerProperty(c jira.Comment, marker string) bool {
 	for _, prop := range c.Properties {
 		if prop.Key != stickyPropertyKey {
 			continue
 		}
 		var stored stickyMarkerProperty
-		if json.Unmarshal(prop.Value, &stored) == nil && stored.Marker == marker {
+		if json.Unmarshal(prop.Value, &stored) != nil {
+			continue
+		}
+		if stored.Marker == marker || isRunScopedMarkerForm(stored.Marker, marker) {
 			return true
 		}
 	}

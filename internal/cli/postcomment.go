@@ -34,7 +34,11 @@ or Jira support.
 
 Every run adds a new comment at the end of the thread. The command
 itself never edits a comment in place; when the run that posted it
-completes, its status merges into that comment (one comment per run).
+completes, its status merges into that comment (one comment per run)
+when the run's start comment was posted and this comment is an
+eligible result; otherwise (suppressed start comment, later activity
+pushing past the start, a review run whose review comment never
+posted, or a Jira review run) completion appears as its own comment.
 There are no collapsed "Previous run" sections — the thread itself is
 the history.
 

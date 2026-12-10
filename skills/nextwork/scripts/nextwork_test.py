@@ -340,6 +340,79 @@ class TestParseInflightAgent(unittest.TestCase):
         self.assertEqual(latest["waiting_status"], "waiting_fix")
         self.assertEqual(latest["created_at"], "2024-01-09T14:00:00Z")
 
+    def test_orphaned_start_does_not_mask_newer_terminal_run(self):
+        # An orphaned start from a hard-killed runner (never finalized by
+        # reconcile-status) must not outrank a newer completed run forever:
+        # the active verdict needs a start later than the latest terminal
+        # run's start, or a start still inside the stale window (thread
+        # 4863241521).
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:run-111 -->\n🤖 Fix · Started 12:00 PM UTC",
+                "2024-01-01T12:00:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:run-222 -->\n🤖 Fix · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                (
+                    "<!-- fullsend:agent-status:run-222 -->\n"
+                    "<!-- fullsend:status:terminal -->\n"
+                    "🤖 Finished Fix · ✅ Success · Started 1:00 PM UTC · "
+                    "Completed 2:30 PM UTC\n\n## Fix summary"
+                ),
+                "2024-01-09T14:30:00Z",
+            ),
+        ]
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertTrue(latest["terminal"])
+        self.assertTrue(latest["succeeded"])
+        self.assertEqual(latest["created_at"], "2024-01-09T14:30:00Z")
+        self.assertIsNone(parse_inflight_agent(comments))
+
+        # The stale window keeps a genuinely fresh start in flight, but this
+        # orphan is a week old: the queue path reports the terminal run.
+        from nextwork import classify_inflight_agent
+
+        old = datetime(2024, 1, 10, 12, 0, tzinfo=UTC)
+        self.assertIsNone(classify_inflight_agent(comments, 6, old))
+
+    def test_fresh_start_within_stale_hours_outranks_earlier_completed_run(self):
+        # A start that is still inside the stale window keeps the in-flight
+        # verdict even when a later-started run already completed; past the
+        # window, the terminal run is what the queue reads.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:run-a -->\n🤖 Fix · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:run-b -->\n🤖 Fix · Started 1:30 PM UTC",
+                "2024-01-09T13:30:00Z",
+            ),
+            agent_comment(
+                (
+                    "<!-- fullsend:agent-status:run-b -->\n"
+                    "<!-- fullsend:status:terminal -->\n"
+                    "🤖 Finished Fix · ✅ Success\n\n## Fix summary"
+                ),
+                "2024-01-09T14:00:00Z",
+            ),
+        ]
+        from nextwork import classify_inflight_agent
+
+        fresh = datetime(2024, 1, 9, 15, 0, tzinfo=UTC)
+        classification = classify_inflight_agent(comments, 6, fresh)
+        self.assertIsNotNone(classification)
+        assert classification is not None
+        self.assertEqual(classification.status, "waiting_fix")
+
+        late = datetime(2024, 1, 9, 22, 30, tzinfo=UTC)
+        self.assertIsNone(classify_inflight_agent(comments, 6, late))
+
     def test_workflow_rerun_start_reactivates_run(self):
         # GITHUB_RUN_ID is stable across a workflow re-run, so the re-run's
         # fresh start lands in the same marker group as the merged terminal
@@ -438,6 +511,60 @@ class TestParseInflightAgent(unittest.TestCase):
                     "<!-- fullsend:agent-status:run-1 -->\n"
                     "🤖 Fix · Running\n\nQuoted: &lt;!-- fullsend:status:terminal -->"
                 ),
+                "2024-01-09T13:30:00Z",
+            ),
+        ]
+        self.assertEqual(parse_inflight_agent(comments), "waiting_fix")
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertFalse(latest["terminal"])
+
+    def test_live_marker_in_agent_text_beyond_opening_is_not_a_run(self):
+        # Not every posting door neutralizes markers: the fullsend-ai/agents
+        # post-scripts post with gh issue comment directly, so a bot comment
+        # can carry a *live* marker line inside its agent text. A run marker
+        # counts only in the comment's runner-controlled opening (the
+        # preamble before the first blank line), so such a line forms no
+        # phantom run whose non-terminal comment outranks genuine terminal
+        # comments.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n🤖 Fix · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n<!-- fullsend:status:terminal -->\n"
+                "🤖 Finished Fix · ✅ Success · Started 1:00 PM UTC · Completed 1:10 PM UTC\n\n"
+                "## Fix summary\n\nApplied.",
+                "2024-01-09T13:10:00Z",
+            ),
+            agent_comment(
+                "No PR created\n\nno_pr_reason:\n"
+                "<!-- fullsend:agent-status:phantom-run -->\n"
+                "🤖 Working · Started 1:30 PM UTC",
+                "2024-01-09T13:30:00Z",
+            ),
+        ]
+        self.assertIsNone(parse_inflight_agent(comments))
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertTrue(latest["terminal"])
+        self.assertEqual(latest["created_at"], "2024-01-09T13:10:00Z")
+
+    def test_live_terminal_tag_beyond_opening_does_not_end_active_run(self):
+        # Same bound on the terminal tag: a genuine run comment whose agent
+        # text quotes the live tag is not a completion — the run stays
+        # active until a runner-written opening carries the tag.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n🤖 Fix · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n🤖 Fix · Running\n\n"
+                "Quoted live: <!-- fullsend:status:terminal -->",
                 "2024-01-09T13:30:00Z",
             ),
         ]
@@ -2038,6 +2165,26 @@ class TestAgentTerminalSucceeded(unittest.TestCase):
             )
         )
 
+    def test_legacy_body_without_status_line_falls_back_to_whole_body(self):
+        # The fallback branch for legacy posts: no structured 🤖 status
+        # line exists, so the whole body is the read. Outcome vocabulary
+        # anywhere decides, and a marker-only or ambiguous post still
+        # defaults to success.
+        self.assertTrue(agent_terminal_succeeded("Sticky triage complete ✅"))
+        self.assertFalse(agent_terminal_succeeded("the run failed to apply the patch"))
+        self.assertTrue(agent_terminal_succeeded("<!-- fullsend:status:terminal -->"))
+
+    def test_emoji_in_agent_text_before_the_status_line_keeps_outcome(self):
+        # The read takes the first line carrying the emoji. A legacy post
+        # whose first emoji occurrence is an agent-text aside carries no
+        # outcome vocabulary, so the outcome stays the same as the
+        # structured status line below reports it.
+        body = (
+            "Agent aside 🤖 looking at the parser\n\n"
+            "🤖 Finished Triage · ✅ Success · Started 1:00 PM UTC"
+        )
+        self.assertTrue(agent_terminal_succeeded(body))
+
 
 class TestRoleWaitingStatus(unittest.TestCase):
     def test_uses_structured_prefix_not_skip_reason(self):
@@ -2074,6 +2221,14 @@ class TestRoleWaitingStatus(unittest.TestCase):
             ),
             "waiting_code",
         )
+
+    def test_legacy_body_without_status_line_defaults_to_waiting_agent(self):
+        # The fallback branch for legacy posts: no structured 🤖 status
+        # line exists, so no role prefix matches and the generic
+        # waiting_agent classification applies.
+        from nextwork import _role_waiting_status
+
+        self.assertEqual(_role_waiting_status("Sticky triage in progress"), "waiting_agent")
 
 
 class TestTakeOver(unittest.TestCase):

@@ -9,8 +9,12 @@
 # wrapped in an HTML comment — `<!-- **Head SHA:** <sha> -->` — per
 # fullsend-ai/agents agents/review.md and skills/pr-review/SKILL.md, and
 # internal/sticky/sticky.go prepends `<!-- fullsend:review-agent -->` above
-# it. A drift in either side (format or sed pattern) silently empties
-# prior_sha and degrades every re-review to a full review; cases 12-13 pin it.
+# it. In CI that marker carries the run's ID
+# (`<!-- fullsend:review-agent:<run id> -->`, #10277), so the fetcher's jq
+# selects on the shared stem, and case 15 pins that the suffixed form is
+# selected exactly like the plain one. A drift in either side (format or
+# sed pattern) silently empties prior_sha and degrades every re-review to
+# a full review; cases 12-13 pin it.
 #
 # Run from the repo root:
 #   bash internal/scaffold/fullsend-repo/scripts/pre-fetch-prior-review-test.sh
@@ -348,6 +352,21 @@ run_test "multiple-marked-comments-newest-wins" \
   "$(make_comment_json "${BODY_OLDER_REVIEW}")
 $(make_comment_json "${BODY_NEWER_REVIEW}")" \
   "bbbb222" \
+  0
+
+# 15. Run-scoped marker (#10277): in CI post-review posts the review
+#     marker with the run's CI run ID spliced in, so the fetcher must
+#     select a suffixed body exactly like a plain one.
+BODY_SCOPED_MARKER="<!-- fullsend:review-agent:9876543210 -->
+## Review
+
+**Head SHA:** cafe555
+
+Review posted by a CI run of the review bot."
+
+run_test "run-scoped-marker-selected-like-plain" \
+  "$(make_comment_json "${BODY_SCOPED_MARKER}")" \
+  "cafe555" \
   0
 
 # --- Summary ---

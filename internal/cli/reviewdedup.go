@@ -219,7 +219,10 @@ func latestVerifiedReviewComment(comments []forge.IssueComment, owner, appSet, a
 	logins := reviewBotLogins(owner, appSet)
 	var matches []forge.IssueComment
 	for _, comment := range comments {
-		if logins[comment.Author] && comment.AppClientID == appClientID && strings.Contains(comment.Body, reviewMarker) {
+		// The stem matches both marker forms — the plain legacy marker
+		// and the run-scoped form post-review writes in CI (#10277);
+		// the scoped form does not contain the plain one.
+		if logins[comment.Author] && comment.AppClientID == appClientID && strings.Contains(comment.Body, reviewMarkerStem) {
 			matches = append(matches, comment)
 		}
 	}
