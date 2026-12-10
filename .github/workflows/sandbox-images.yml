@@ -217,6 +217,7 @@ jobs:
             --volume "${RUNNER_TEMP}/opencode-native-hooks.test:/tmp/opencode-native-hooks.test:ro" \
             --workdir /workspace/internal/runtime \
             --env OPENCODE_HOOK_PROBE_BINARY=/usr/local/bin/opencode \
+            --env FULLSEND_REQUIRE_OPENCODE_PROBE=1 \
             --env BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 \
             --entrypoint /bin/sh \
             fullsend-sandbox:ci-smoke -ec '
