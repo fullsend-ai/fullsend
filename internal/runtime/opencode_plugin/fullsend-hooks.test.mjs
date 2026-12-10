@@ -644,6 +644,30 @@ test("malformed or absent trusted configuration locks down hooks", async (t) => 
   for (const cfg of ["{not json", "null", "[]"]) await assertLockdown(t, cfg, { directory: tmpdir() });
 });
 
+test("only the active config hook lifts the startup barrier", async (t) => {
+  const barrier = () => ({ permission: { "*": "deny" }, enabled_providers: ["fullsend-hook-barrier"], model: "m" });
+  const trusted = { "*": "deny", bash: { "*": "deny", "gh *": "allow" } };
+  let h = await setup(t, { restore: { permission: trusted, enabled_providers: null } });
+  let config = barrier();
+  await h.hooks.config(config);
+  assert.deepEqual(config, { permission: trusted, model: "m" });
+  assert.deepEqual(Object.keys(config.permission.bash), ["*", "gh *"], "rule order is preserved");
+
+  h = await setup(t, { restore: { permission: null, enabled_providers: ["google-vertex-anthropic"] } });
+  config = barrier();
+  await h.hooks.config(config);
+  assert.deepEqual(config, { enabled_providers: ["google-vertex-anthropic"], model: "m" });
+
+  // Without a runner-held restore the barrier stays.
+  h = await setup(t);
+  config = barrier();
+  await assert.rejects(h.hooks.config(config), /startup barrier restore is missing/);
+  assert.deepEqual(config, barrier());
+
+  const locked = await assertLockdown(t, "null", { directory: tmpdir() });
+  assert.equal(locked.config, undefined);
+});
+
 test("a failing stderr write still returns lockdown hooks", async (t) => {
   const previous = process.env.FULLSEND_OPENCODE_HOOK_CONFIG;
   t.after(() => {

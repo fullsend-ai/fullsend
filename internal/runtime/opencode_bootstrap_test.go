@@ -669,7 +669,8 @@ func TestOpenCodeRuntimeRun_UploadsRetryPrompt(t *testing.T) {
 			logPath, store := filepath.Join(work, "calls.log"), filepath.Join(work, "store")
 			fakeOpenshellOpenCode(t, logPath, store)
 			recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
-				Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, &piAgentDef{}, nil),
+				ConfigContent: `{"permission":{"*":"deny"}}`,
+				Hooks:         openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, &piAgentDef{}, nil),
 			})
 			if failUpload {
 				t.Setenv("FULLSEND_OPENCODE_TEST_FAIL", openCodePromptFile)
@@ -711,8 +712,9 @@ func TestOpenCodeRuntimeRun_IntegrityFailureDiagnostic(t *testing.T) {
 			fakeOpenshellOpenCode(t, filepath.Join(work, "calls.log"), filepath.Join(work, "store"))
 			t.Setenv("FULLSEND_OPENCODE_TEST_RUN_EXIT", fmt.Sprint(tt.exit))
 			recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
-				AgentPath: "/trusted/agent.md",
-				Hooks:     openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, &piAgentDef{}, nil),
+				ConfigContent: `{"permission":{"*":"deny"}}`,
+				AgentPath:     "/trusted/agent.md",
+				Hooks:         openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, &piAgentDef{}, nil),
 			})
 			params := RunParams{
 				SandboxName: sb, AgentBaseName: "fix", RepoDir: "/repo",

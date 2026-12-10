@@ -62,7 +62,7 @@ func TestOpenCodeNativeHooks(t *testing.T) {
 	for _, scenario := range []string{"pre-block", "rewrite", "post-block", "nested", "ls-only",
 		"bash-patterns", "native-bash-patterns", "trusted-bash-patterns", "native-trusted-bash-patterns",
 		"error-rewrite", "error-canary", "error-scanner-failure", "nested-error", "repo-config-isolation",
-		"bash-failed-verification", "trusted-file-patterns", "nested-trusted-bash", "relative-paths", "stdin-prompt", "shell-env", "apply-patch", "init-failure"} {
+		"bash-failed-verification", "trusted-file-patterns", "nested-trusted-bash", "relative-paths", "stdin-prompt", "shell-env", "apply-patch", "init-failure", "load-failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			runOpenCodeHookProbe(t, binary, gotVersion, scenario, openCodeHookProbeDeadline(scenario))
 		})
@@ -70,7 +70,7 @@ func TestOpenCodeNativeHooks(t *testing.T) {
 }
 
 func openCodeHookProbeDeadline(scenario string) time.Duration {
-	if scenario == "repo-config-isolation" || scenario == "init-failure" {
+	if scenario == "repo-config-isolation" || scenario == "init-failure" || scenario == "load-failure" {
 		return 10 * time.Second
 	}
 	return 6 * time.Second
@@ -119,7 +119,10 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	nativeOnly := strings.HasPrefix(scenario, "native-")
 	lsProbe := scenario == "ls-only"
 	errorProbe := strings.HasPrefix(scenario, "error-") || scenario == "nested-error"
-	initFailure := scenario == "init-failure"
+	// init-failure: the adapter loads but its setup fails (lockdown).
+	// load-failure: the adapter module throws on import, so it adds no hooks.
+	loadFailure := scenario == "load-failure"
+	initFailure := scenario == "init-failure" || loadFailure
 	stopBeforeSend := scenario == "error-canary" || scenario == "error-scanner-failure" || scenario == "post-block" || initFailure
 	for _, subdir := range []string{work, filepath.Join(configDir, "plugins"), filepath.Join(configDir, openCodeAgentDir)} {
 		require.NoError(t, os.MkdirAll(subdir, 0o700))
@@ -142,7 +145,11 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "plugins", "00-probe-observer.ts"), fixture, 0o600))
 	if !nativeOnly {
-		require.NoError(t, os.WriteFile(filepath.Join(configDir, "plugins", "fullsend-hooks.ts"), openCodeHookAdapter, 0o600))
+		adapter := openCodeHookAdapter
+		if loadFailure {
+			adapter = append([]byte("throw new Error(\"probe: adapter import failed\");\n"), adapter...)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(configDir, "plugins", "fullsend-hooks.ts"), adapter, 0o600))
 	}
 	gate := filepath.Join(dir, "title-gate")
 	if initFailure {
@@ -231,7 +238,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		require.NoError(t, os.WriteFile(filepath.Join(policy.Dir, file), content, 0o600))
 		policy.Digests[file] = codexAssetSHA256(content)
 	}
-	if initFailure {
+	if initFailure && !loadFailure {
 		// A missing activation parent makes the factory's final setup step fail.
 		policy.Activation.Path = filepath.Join(dir, "missing", "plugin-activation")
 	}
@@ -360,7 +367,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	}
 	if initFailure {
 		steps["root"] = []openCodeProbeCall{{name: "bash", args: map[string]any{
-			"command": "touch init-failure-side-effect", "description": "probe-init-failure",
+			"command": "touch " + scenario + "-side-effect", "description": "probe-" + scenario,
 		}}}
 	}
 	if failedVerification {
@@ -487,6 +494,12 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	}
 	configJSON, err := json.Marshal(config)
 	require.NoError(t, err)
+	if !nativeOnly {
+		// As Run does: start behind the barrier that only the adapter lifts.
+		barrier, restore, err := openCodeBarrierConfig(string(configJSON))
+		require.NoError(t, err)
+		configJSON, policy.Restore = []byte(barrier), restore
+	}
 	eventsPath := filepath.Join(dir, "events.jsonl")
 	args := []string{"--print-logs", "--log-level", "DEBUG", "run", "--format", "json", "--model", model, "--agent", "probe-parent"}
 	if strings.HasPrefix(version, "2.") {
@@ -562,18 +575,16 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	}
 	mu.Unlock()
 	if initFailure {
-		// The title request starts in the background before the main loop's
-		// message transform. The gate holds that transform until the title
-		// request reached request preparation, so a title request that is
-		// not refused there would reach the provider.
-		prepared, _ := os.ReadFile(gate + ".prepare")
-		assert.Equal(t, "title", string(prepared), "the title request must reach request preparation; output: %s", output)
-		held, _ := os.ReadFile(gate + ".held")
-		assert.Equal(t, "held-until-prepare", string(held), "the gate must hold the main loop until the title request is prepared; output: %s", output)
+		// Without the adapter's config hook the startup barrier stays: no
+		// provider resolves, so neither the title request nor the main loop
+		// is sent. The gate would hold the main loop for a title request.
 		assert.NoFileExists(t, gate+".request", "no model request may reach the provider")
 		assert.Empty(t, string(captured), "no model request may reach the provider; output: %s", output)
-		assert.Contains(t, string(output), "adapter setup failed: setup error ENOENT")
-		assert.NoFileExists(t, filepath.Join(work, "init-failure-side-effect"))
+		assert.Contains(t, string(output), "Model not found: "+model, "the barrier must leave no usable provider")
+		if !loadFailure {
+			assert.Contains(t, string(output), "adapter setup failed: setup error ENOENT")
+		}
+		assert.NoFileExists(t, filepath.Join(work, scenario+"-side-effect"))
 		assert.NoFileExists(t, policy.Activation.Path)
 		guardCtx, guardCancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer guardCancel()
@@ -582,7 +593,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		var exit *exec.ExitError
 		require.ErrorAs(t, guardErr, &exit, "%s", guardOutput)
 		assert.Equal(t, openCodeHookActivationMissingExit, exit.ExitCode(), "%s", guardOutput)
-		t.Logf("plugin setup failure locked down the run (opencode: %v, provider request bytes: %d, activation guard exit: %d)", err, len(captured), exit.ExitCode())
+		t.Logf("%s kept the startup barrier (opencode: %v, provider request bytes: %d, activation guard exit: %d)", scenario, err, len(captured), exit.ExitCode())
 		return
 	}
 	if stdinPrompt {

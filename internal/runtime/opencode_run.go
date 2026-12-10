@@ -190,6 +190,17 @@ func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv open
 	r := OpenCodeRuntime{}
 	envFile := sandbox.SandboxWorkspace + "/.env"
 	hooksEnabled := params.HooksSettingsPath != "" || trustedEnv.Hooks != nil
+	if trustedEnv.Hooks != nil {
+		// Default deny until the adapter's config hook restores the trusted
+		// permission and provider settings.
+		barrier, restore, err := openCodeBarrierConfig(trustedEnv.ConfigContent)
+		if err != nil {
+			return "", err
+		}
+		hooks := *trustedEnv.Hooks
+		hooks.Restore = restore
+		trustedEnv.ConfigContent, trustedEnv.Hooks = barrier, &hooks
+	}
 
 	modelSpec := translateOpenCodeModel(EffectiveModel(params.Model, trustedEnv.AgentModel), params.ModelAliases)
 

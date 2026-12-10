@@ -874,7 +874,7 @@ func TestBuildOpenCodeRunCommand_HooksGuard(t *testing.T) {
 		RepoDir:           "/repo",
 		HooksSettingsPath: "enabled",
 	}
-	cmd, err := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil)})
+	cmd, err := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{ConfigContent: "{}", Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil)})
 	require.NoError(t, err)
 	// The sha256 fail-closed guard is emitted before and after .env is sourced.
 	firstGuardIdx := strings.Index(cmd, "refusing to run unhooked")
@@ -1151,7 +1151,7 @@ func TestOpenCodeHookActivationEntropyFailureFailsClosed(t *testing.T) {
 	assert.Nil(t, activation)
 
 	name := openCodeTestSandbox(t)
-	recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{Hooks: &openCodeHookConfig{Dir: "/tmp"}})
+	recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{ConfigContent: "{}", Hooks: &openCodeHookConfig{Dir: "/tmp"}})
 	exit, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{SandboxName: name, AgentBaseName: "code"}, nil, time.Now(), &RunMetrics{})
 	require.ErrorContains(t, err, "generating hook activation token")
 	assert.Equal(t, -1, exit)

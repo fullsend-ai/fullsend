@@ -39,6 +39,39 @@ type openCodeHookConfig struct {
 	BashSafeBuiltins []string                `json:"bashSafeBuiltins"`
 	Permission       map[string]any          `json:"permission"`
 	Activation       *openCodeHookActivation `json:"activation,omitempty"`
+	// Restore is the trusted config the adapter's config hook puts back over
+	// the startup barrier (openCodeBarrierConfig).
+	Restore *openCodeConfigRestore `json:"restore,omitempty"`
+}
+
+// openCodeConfigRestore holds the trusted values of the keys the barrier
+// replaces. A null value means the trusted config did not set the key.
+type openCodeConfigRestore struct {
+	Permission       json.RawMessage `json:"permission"`
+	EnabledProviders json.RawMessage `json:"enabled_providers"`
+}
+
+// openCodeBarrierProvider matches no provider, so with the barrier in place
+// OpenCode resolves no model and sends no request.
+const openCodeBarrierProvider = "fullsend-hook-barrier"
+
+// openCodeBarrierConfig returns a hooked run's OPENCODE_CONFIG_CONTENT: every
+// tool denied and no usable provider. Only the adapter's config hook restores
+// the trusted values, so a run whose adapter never loads cannot reach a model
+// (provider/provider.ts reads config after plugin config hooks).
+func openCodeBarrierConfig(content string) (string, *openCodeConfigRestore, error) {
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(content), &config); err != nil || config == nil {
+		return "", nil, fmt.Errorf("building the OpenCode startup barrier: invalid OPENCODE_CONFIG_CONTENT")
+	}
+	restore := &openCodeConfigRestore{Permission: config["permission"], EnabledProviders: config["enabled_providers"]}
+	config["permission"] = json.RawMessage(`{"*":"deny"}`)
+	config["enabled_providers"] = json.RawMessage(`["` + openCodeBarrierProvider + `"]`)
+	data, err := json.Marshal(config)
+	if err != nil {
+		return "", nil, fmt.Errorf("building the OpenCode startup barrier: %w", err)
+	}
+	return string(data), restore, nil
 }
 
 // openCodeHookActivation is a runner-held, per-iteration challenge. The

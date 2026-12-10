@@ -449,6 +449,17 @@ async function activeHooks({ directory, worktree }) {
     writeFileSync(cfg.activation.path, cfg.activation.token, { mode: 0o600 });
   }
   return {
+    // The runner starts OpenCode behind a barrier (all tools denied, no
+    // usable provider). Only this hook lifts it, so lockdown and a module
+    // that never loads keep it. OpenCode reads this live config afterwards.
+    config: async (config) => {
+      const restore = cfg?.restore;
+      if (!restore || typeof restore !== "object") deny("startup barrier restore is missing");
+      for (const key of ["permission", "enabled_providers"]) {
+        if (restore[key] === null || restore[key] === undefined) delete config[key];
+        else config[key] = restore[key];
+      }
+    },
     "shell.env": async (_input, output) => {
       // Use the bootstrap-captured command HOME and avoid shell-startup code.
       if (cfg?.shellHome) {

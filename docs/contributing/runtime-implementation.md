@@ -183,6 +183,10 @@ How the shared PostToolUse chain reaches each runtime — the three sanitizer ro
   If adapter setup fails, the plugin returns lockdown hooks instead: `experimental.chat.system.transform`,
   `chat.params` and `chat.headers` refuse every model request before it is sent, the message
   transform and `tool.execute.before` refuse too, and no activation challenge is returned (exit 99).
+  Hooked runs start behind a barrier: `openCodeBarrierConfig` replaces the trusted config's
+  `permission` with `{"*":"deny"}` and its `enabled_providers` with a sentinel that matches no
+  provider. Only the active hooks' `config` hook restores the trusted values, so a plugin that
+  never loads (or locks down) leaves no usable model (`load-failure` and `init-failure` probes).
   **Scope decision:** the adapter matches pi's bootstrap-and-hash-check pattern rather than
   introducing image-owned enforcement storage. Files remain writable by the same sandbox user;
   the verification-to-load race is explicitly unresolved. Stronger OS-backed storage is left for

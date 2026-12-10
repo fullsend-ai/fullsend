@@ -50,7 +50,7 @@ func TestOpenCodeHookAdapter(t *testing.T) {
 	t.Logf("node:test summary: %v", summary)
 	// Top-level test() cases in fullsend-hooks.test.mjs (the TAP plan line);
 	// raise it when adding tests.
-	const minTopLevelTests = 49
+	const minTopLevelTests = 50
 	assert.Zero(t, summary["fail"], "%s", out)
 	assert.Zero(t, summary["cancelled"], "%s", out)
 	assert.Equal(t, summary["tests"], summary["pass"]+summary["fail"]+summary["cancelled"]+summary["skipped"]+summary["todo"], "%s", out)
@@ -90,7 +90,7 @@ func TestOpenCodeHookSerializationFailure(t *testing.T) {
 			sb := openCodeTestSandbox(t)
 			policy := openCodeHookPolicy("/hooks", "/workspace", &piAgentDef{}, nil)
 			policy.Permission["bash"] = tt.value
-			trusted := openCodeTrustedEnv{Hooks: policy}
+			trusted := openCodeTrustedEnv{ConfigContent: "{}", Hooks: policy}
 			for _, stage := range []struct {
 				name string
 				run  func() (string, error)
@@ -387,7 +387,7 @@ func TestOpenCodeRejectsAdditionalNativePlugins(t *testing.T) {
 func TestOpenCodeMissingHookPolicy(t *testing.T) {
 	name := openCodeTestSandbox(t)
 	for _, hooks := range []*openCodeHookConfig{nil, {}} {
-		recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{Hooks: hooks})
+		recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{ConfigContent: "{}", Hooks: hooks})
 		_, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{SandboxName: name, AgentBaseName: "code", HooksSettingsPath: "enabled"}, nil, time.Now(), &RunMetrics{})
 		require.ErrorContains(t, err, "hook policy was not installed")
 	}
@@ -472,4 +472,55 @@ func TestOpenCodeHookIntegrity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenCodeBarrierConfig(t *testing.T) {
+	trusted := `{"provider":{"google-vertex-anthropic":{"options":{"project":"p"}}},"permission":{"*":"deny","bash":{"*":"deny","gh *":"allow"}},"autoupdate":false}`
+	barrier, restore, err := openCodeBarrierConfig(trusted)
+	require.NoError(t, err)
+	var got map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(barrier), &got))
+	assert.JSONEq(t, `{"*":"deny"}`, string(got["permission"]))
+	assert.JSONEq(t, `["fullsend-hook-barrier"]`, string(got["enabled_providers"]))
+	assert.JSONEq(t, `{"google-vertex-anthropic":{"options":{"project":"p"}}}`, string(got["provider"]))
+	assert.JSONEq(t, `false`, string(got["autoupdate"]))
+	// Rule order matters to OpenCode, so the trusted policy is kept verbatim.
+	assert.Equal(t, `{"*":"deny","bash":{"*":"deny","gh *":"allow"}}`, string(restore.Permission))
+	data, err := json.Marshal(restore)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"permission":{"*":"deny","bash":{"*":"deny","gh *":"allow"}},"enabled_providers":null}`, string(data))
+
+	_, restore, err = openCodeBarrierConfig(`{"enabled_providers":["google-vertex-anthropic"]}`)
+	require.NoError(t, err)
+	data, err = json.Marshal(restore)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"permission":null,"enabled_providers":["google-vertex-anthropic"]}`, string(data))
+
+	for _, invalid := range []string{"", "null", "[]", "{not json"} {
+		_, _, err := openCodeBarrierConfig(invalid)
+		assert.ErrorContains(t, err, "building the OpenCode startup barrier", invalid)
+	}
+}
+
+func TestBuildOpenCodeRunCommand_StartupBarrier(t *testing.T) {
+	trusted := `{"permission":{"*":"allow"}}`
+	params := RunParams{AgentBaseName: "fix", RepoDir: "/repo", HooksSettingsPath: "/hooks.json"}
+	policy := openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil)
+	cmd, err := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{ConfigContent: trusted, Hooks: policy})
+	require.NoError(t, err)
+	barrier, restore, err := openCodeBarrierConfig(trusted)
+	require.NoError(t, err)
+	assert.Contains(t, cmd, openCodeConfigContentPinVar+"="+shellQuote(barrier))
+	assert.NotContains(t, cmd, shellQuote(trusted), "a hooked run must not start with the trusted config")
+	withRestore := *policy
+	withRestore.Restore = restore
+	hookEnv, err := openCodeHookEnvExport(&withRestore)
+	require.NoError(t, err)
+	assert.Contains(t, cmd, hookEnv)
+	assert.Nil(t, policy.Restore, "the recorded policy is not modified")
+
+	// Unhooked runs keep the trusted config.
+	cmd, err = buildOpenCodeRunCommand(RunParams{AgentBaseName: "fix", RepoDir: "/repo"}, "fix", openCodeTrustedEnv{ConfigContent: trusted})
+	require.NoError(t, err)
+	assert.Contains(t, cmd, openCodeConfigContentPinVar+"="+shellQuote(trusted))
 }

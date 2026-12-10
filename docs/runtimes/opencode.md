@@ -179,11 +179,11 @@ example above.
   Each iteration also requires the loaded plugin to return a runner-held activation challenge.
   If the adapter fails to set up, it locks down: it blocks every model request and tool call,
   logs `[fullsend-hooks] adapter setup failed:` to the agent's stderr, and the iteration exits 99.
-  If the plugin fails to load at all, the iteration runs unhooked and still exits 99 when it ends.
-  The pinned-version preflight (`opencode hook adapter requires version 1.19.1`) and the CI native
-  hook probe guard against that. Exit 99 takes precedence over transcript or exit-status
-  persistence errors. Preventing unloaded-plugin runs before they start is tracked in
-  [#9207](https://github.com/fullsend-ai/fullsend/issues/9207); trusted adapter
+  OpenCode starts behind a barrier: the runner's config sets a deny-all permission and enables no provider,
+  and only the loaded adapter's `config` hook restores the trusted permission and provider settings.
+  If the plugin fails to load at all, the run sends no model request, runs no tool and exits 99.
+  The native hook probe checks that OpenCode 1.19.1 reads its config only after plugin `config` hooks.
+  Exit 99 takes precedence over transcript or exit-status persistence errors. Trusted adapter
   storage is tracked in [#9022](https://github.com/fullsend-ai/fullsend/issues/9022).
   Each intercepted tool call rechecks the script directory. Native
   write/edit/patch tools cannot write outside the workspace or into `.env`,
@@ -280,7 +280,7 @@ image-owned SDK writable or downloading it again.
 | `opencode hook adapter requires version 1.19.1` | Use the pinned sandbox image; v2 needs a separate adapter migration |
 | Hook adapter/scripts missing or modified (exit 97) | A security file changed after bootstrap. Recreate the sandbox; do not disable security |
 | Retry prompt missing or modified (exit 96) | The prompt file changed before launch. Recreate the sandbox or rerun from the runner so it uploads the expected prompt |
-| Hook activation missing (exit 99) | Recreate the sandbox with the pinned image. If the agent's stderr (the job log, or `agent-stderr.log` at quiet verbosity) contains `[fullsend-hooks] adapter setup failed:`, the run was locked down and sent no model requests; if not, the plugin failed to load and the run was unhooked |
+| Hook activation missing (exit 99) | Recreate the sandbox with the pinned image. If the agent's stderr (the job log, or `agent-stderr.log` at quiet verbosity) contains `[fullsend-hooks] adapter setup failed:`, the run was locked down; if not, the plugin failed to load. Either way the run sent no model requests |
 | `OpenCode plugin SDK missing` | Use an image with the pinned plugin SDK installed under `/usr/local/share/opencode-sdk` |
 | `ProviderModelNotFoundError` | The id is not in OpenCode's built-in catalog. Use an id from the table above |
 | Vertex `404 NOT_FOUND` for the model | Your project does not serve it. Name one it serves |
