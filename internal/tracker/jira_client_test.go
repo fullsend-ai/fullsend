@@ -656,46 +656,58 @@ func tailExcerpt(s string) string {
 }
 
 // The trim cut can land inside a fenced code block; the fence must be
-// closed so the trim notice and run-details tail render outside it.
+// closed so the trim notice and run-details tail render outside it. The
+// closer's bytes count against the cap like any other kept byte, so the
+// assembled body must fit for every header alignment — a cut that lands
+// exactly on a line boundary is the alignment that used to leave the
+// body len(closer) bytes over, and the padding cases shift the header
+// (and so the cut) across several alignments.
 func TestJiraClient_UpdateStatusComment_TrimsOverLimitBodyInsideFence(t *testing.T) {
-	fc := &FakeJiraClient{}
-	c := newTestJiraClient(t, fc, "https://jira.example.com")
-	ctx := context.Background()
-	marker := "<!-- fullsend:agent-status:run-42 -->"
+	for _, pad := range []string{"", "xx", "xxxx", "xxxxxx", "xxxxxxx", "xxxxxxxx", "xxxxxxxxx"} {
+		t.Run(fmt.Sprintf("header pad %d", len(pad)), func(t *testing.T) {
+			fc := &FakeJiraClient{}
+			c := newTestJiraClient(t, fc, "https://jira.example.com")
+			ctx := context.Background()
+			marker := "<!-- fullsend:agent-status:run-42 -->"
 
-	created, err := c.CreateStatusComment(ctx, "PROJ", 42, "started", marker, false)
-	if err != nil {
-		t.Fatalf("CreateStatusComment: %v", err)
-	}
+			created, err := c.CreateStatusComment(ctx, "PROJ", 42, "started", marker, false)
+			if err != nil {
+				t.Fatalf("CreateStatusComment: %v", err)
+			}
 
-	const header = "🤖 Finished Triaging issue · ✅ Success · Started 12:00 PM UTC · Completed 12:05 PM UTC"
-	const details = "<details>\n<summary>Run details</summary>\n\nRun: https://ci/run/42 · commit a1b2c3d\n\n</details>"
-	// An open code fence running past the trim's cut point: the trimmed
-	// body must close it so the notice and details aren't swallowed
-	// into the code block.
-	fenced := "```bash\n" + strings.Repeat("late line abcdefgh\n", 1800)
-	merged := header + "\n\n" + fenced + "\n\n" + details
-	if len(merged) <= jira.MaxMarkdownBytes {
-		t.Fatalf("test merged body is %d bytes, want over %d", len(merged), jira.MaxMarkdownBytes)
-	}
+			header := "🤖 Finished Triaging issue · ✅ Success · Started 12:00 PM UTC · Completed 12:05 PM UTC" + pad
+			const details = "<details>\n<summary>Run details</summary>\n\nRun: https://ci/run/42 · commit a1b2c3d\n\n</details>"
+			// An open code fence running past the trim's cut point: the trimmed
+			// body must close it so the notice and details aren't swallowed
+			// into the code block.
+			fenced := "```bash\n" + strings.Repeat("late line abcdefgh\n", 1800)
+			merged := header + "\n\n" + fenced + "\n\n" + details
+			if len(merged) <= jira.MaxMarkdownBytes {
+				t.Fatalf("test merged body is %d bytes, want over %d", len(merged), jira.MaxMarkdownBytes)
+			}
 
-	if err := c.UpdateStatusComment(ctx, "PROJ", 42, created.ID, Body(merged), marker, true); err != nil {
-		t.Fatalf("UpdateStatusComment with over-limit fenced body: %v", err)
-	}
-	if !strings.Contains(fc.UpdatedBody, trimmedResultNotice) {
-		t.Errorf("updated body must say the result was trimmed, got tail:\n%s", tailExcerpt(fc.UpdatedBody))
-	}
-	if !strings.HasSuffix(fc.UpdatedBody, details) {
-		t.Errorf("updated body must end with the run-details section, got tail:\n%s", tailExcerpt(fc.UpdatedBody))
-	}
-	// The trimmed result must end with a closed fence before the notice.
-	trimmedEnd := strings.Index(fc.UpdatedBody, trimmedResultNotice)
-	if trimmedEnd < 0 {
-		t.Fatal("trim notice not found")
-	}
-	result := strings.TrimRight(fc.UpdatedBody[:trimmedEnd], "\n")
-	if !strings.HasSuffix(result, "```") {
-		t.Errorf("trimmed result must close the fence it was cut in, got tail:\n%s", tailExcerpt(result))
+			if err := c.UpdateStatusComment(ctx, "PROJ", 42, created.ID, Body(merged), marker, true); err != nil {
+				t.Fatalf("UpdateStatusComment with over-limit fenced body: %v", err)
+			}
+			if len(fc.UpdatedBody) > jira.MaxMarkdownBytes {
+				t.Errorf("updated body is %d bytes, want <= %d — the fence closer must fit inside the cap", len(fc.UpdatedBody), jira.MaxMarkdownBytes)
+			}
+			if !strings.Contains(fc.UpdatedBody, trimmedResultNotice) {
+				t.Errorf("updated body must say the result was trimmed, got tail:\n%s", tailExcerpt(fc.UpdatedBody))
+			}
+			if !strings.HasSuffix(fc.UpdatedBody, details) {
+				t.Errorf("updated body must end with the run-details section, got tail:\n%s", tailExcerpt(fc.UpdatedBody))
+			}
+			// The trimmed result must end with a closed fence before the notice.
+			trimmedEnd := strings.Index(fc.UpdatedBody, trimmedResultNotice)
+			if trimmedEnd < 0 {
+				t.Fatal("trim notice not found")
+			}
+			result := strings.TrimRight(fc.UpdatedBody[:trimmedEnd], "\n")
+			if !strings.HasSuffix(result, "```") {
+				t.Errorf("trimmed result must close the fence it was cut in, got tail:\n%s", tailExcerpt(result))
+			}
+		})
 	}
 }
 
@@ -1190,6 +1202,27 @@ func TestFitStatusBodyForJira(t *testing.T) {
 		}
 		if len(got) > jira.MaxMarkdownBytes {
 			t.Errorf("trimmed body is %d bytes, want <= %d", len(got), jira.MaxMarkdownBytes)
+		}
+	})
+	t.Run("oversized details tail is trimmed with the content", func(t *testing.T) {
+		// A body whose last <details> block cannot fit beside the
+		// header, separators and trim notice must not be preserved as
+		// the tail: preserving it kept the rebuilt comment over the
+		// cap and Jira rejected the merge (#10275's failure mode).
+		details := "<details>\n<summary>Result details</summary>\n\n" + strings.Repeat("d", jira.MaxMarkdownBytes) + "\n\n</details>"
+		body := "header line\n\n" + strings.Repeat("result para\n\n", 7000) + details
+		got := fitStatusBodyForJira(body)
+		if len(got) > jira.MaxMarkdownBytes {
+			t.Errorf("trimmed body is %d bytes, want <= %d", len(got), jira.MaxMarkdownBytes)
+		}
+		if !strings.HasPrefix(got, "header line\n\n") {
+			t.Errorf("trimmed body must keep the header first, got:\n%.100s", got)
+		}
+		if !strings.HasSuffix(got, trimmedResultNotice) {
+			t.Errorf("trimmed body must end with the trim notice, got tail:\n%s", tailExcerpt(got))
+		}
+		if strings.Contains(got, "<details>") {
+			t.Error("a details block the frame cannot carry must be trimmed with the content, not preserved as the tail")
 		}
 	})
 }
