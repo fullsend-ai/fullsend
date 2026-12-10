@@ -421,8 +421,9 @@ OPENCODE_HOOK_PROBE_BINARY=/tmp/opencode \
 ```
 
 Success ends with `--- PASS: TestOpenCodeNativeHooks`. The test skips under `-short` or when no
-binary path is supplied (a missing binary fails instead when `FULLSEND_REQUIRE_OPENCODE_PROBE=1`
-is set, as in CI), and fails when the binary's version differs from `OPENCODE_VERSION`.
+binary path is supplied. With `FULLSEND_REQUIRE_OPENCODE_PROBE=1`, as in CI, it always runs and
+fails if the binary is missing. It also fails when the binary's version differs from
+`OPENCODE_VERSION`.
 
 For a version comparison, select another binary and its exact version explicitly:
 
