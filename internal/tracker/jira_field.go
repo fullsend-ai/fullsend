@@ -100,6 +100,17 @@ func (c *JiraClient) GetIssueFields(ctx context.Context, project string, number 
 	// metadata lists only the options still allowed. A field missing from
 	// the metadata cannot be checked and is reported as invalid.
 	meta, err := fc.GetEditMeta(ctx, key)
+	if forge.IsForbidden(err) {
+		// The caller may read the issue but not its edit metadata. Keep
+		// the values already read; only the selects cannot be checked.
+		for _, i := range options {
+			result, name := results[i], resolved[i].spec.Name
+			value := result.Value.(string)
+			result.Value, result.Valid = nil, false
+			result.Reason = fmt.Sprintf("option %q of field %q cannot be validated: the caller is not permitted to read the issue's edit metadata", value, name)
+		}
+		return results, nil
+	}
 	if err != nil {
 		return nil, wrapNotFound(err)
 	}

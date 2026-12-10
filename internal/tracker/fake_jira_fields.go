@@ -24,6 +24,9 @@ type FakeJiraFields struct {
 	// Properties maps an issue key to its entity properties.
 	Properties map[string]map[string]json.RawMessage
 
+	// EditMetaError, when non-nil, is returned by GetEditMeta instead.
+	EditMetaError error
+
 	// FieldWrites counts UpdateIssueFields calls that were applied;
 	// UpdateError, when non-nil, is returned by UpdateIssueFields instead.
 	FieldWrites int
@@ -56,6 +59,9 @@ func (f *FakeJiraClient) ListFields(_ context.Context) ([]jira.Field, error) {
 func (f *FakeJiraClient) GetEditMeta(ctx context.Context, issueIDOrKey string) (map[string]jira.EditMetaField, error) {
 	s := f.fields()
 	s.Requests = append(s.Requests, "GetEditMeta")
+	if s.EditMetaError != nil {
+		return nil, s.EditMetaError
+	}
 	if _, err := f.GetIssue(ctx, issueIDOrKey); err != nil {
 		return nil, err
 	}

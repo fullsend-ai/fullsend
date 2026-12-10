@@ -12,26 +12,6 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
-// GetIssueField reads one field through GetIssueFields. It is a test
-// convenience for the single-field cases; the Fielder contract is plural.
-func (c *JiraClient) GetIssueField(ctx context.Context, project string, number int, spec FieldSpec) (*FieldValue, error) {
-	got, err := c.GetIssueFields(ctx, project, number, []FieldSpec{spec})
-	if err != nil {
-		return nil, err
-	}
-	return got[0], nil
-}
-
-// SetIssueField writes one field through SetIssueFields. It is a test
-// convenience for the single-field cases; the Fielder contract is plural.
-func (c *JiraClient) SetIssueField(ctx context.Context, project string, number int, spec FieldSpec, value string, authorize ProjectAuthorizer) (*FieldValue, error) {
-	got, err := c.SetIssueFields(ctx, project, number, []FieldAssignment{{Spec: spec, Value: value}}, authorize)
-	if err != nil {
-		return nil, err
-	}
-	return got[0], nil
-}
-
 func TestJiraSetIssueFields_VisibleInOneRequest(t *testing.T) {
 	jc, fake := newFieldFake(t)
 	ctx := context.Background()

@@ -54,6 +54,26 @@ func newFieldFake(t *testing.T) (*JiraClient, *FakeJiraClient) {
 	return jc, fake
 }
 
+// GetIssueField reads one field through GetIssueFields. It is a test
+// convenience for the single-field cases; the Fielder contract is plural.
+func (c *JiraClient) GetIssueField(ctx context.Context, project string, number int, spec FieldSpec) (*FieldValue, error) {
+	got, err := c.GetIssueFields(ctx, project, number, []FieldSpec{spec})
+	if err != nil {
+		return nil, err
+	}
+	return got[0], nil
+}
+
+// SetIssueField writes one field through SetIssueFields. It is a test
+// convenience for the single-field cases; the Fielder contract is plural.
+func (c *JiraClient) SetIssueField(ctx context.Context, project string, number int, spec FieldSpec, value string, authorize ProjectAuthorizer) (*FieldValue, error) {
+	got, err := c.SetIssueFields(ctx, project, number, []FieldAssignment{{Spec: spec, Value: value}}, authorize)
+	if err != nil {
+		return nil, err
+	}
+	return got[0], nil
+}
+
 func TestJiraSetIssueField_NumberAndSelect(t *testing.T) {
 	jc, fake := newFieldFake(t)
 	ctx := context.Background()
@@ -423,4 +443,27 @@ func TestJiraIssueField_NotSupportedWithoutFieldAPI(t *testing.T) {
 	assert.True(t, IsNotSupported(err))
 	_, err = jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
 	assert.True(t, IsNotSupported(err))
+}
+
+func TestJiraGetIssueField_EditMetaForbiddenKeepsOtherFields(t *testing.T) {
+	jc, fake := newFieldFake(t)
+	ctx := context.Background()
+	fake.FieldState.Values["PROJ-5"]["customfield_3"] = json.RawMessage(`{"id":"10","value":"High"}`)
+	fake.FieldState.Values["PROJ-5"]["customfield_1"] = json.RawMessage(`8`)
+	fake.FieldState.EditMetaError = fmt.Errorf("editmeta: %w", &jira.APIError{StatusCode: http.StatusForbidden})
+	specs := []FieldSpec{{Name: "Reach", Type: FieldNumber}, {Name: "Confidence", Type: FieldString}}
+
+	got, err := jc.GetIssueFields(ctx, "PROJ", 5, specs)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.True(t, got[0].Valid)
+	assert.Equal(t, float64(8), got[0].Value)
+	assert.False(t, got[1].Valid)
+	assert.Nil(t, got[1].Value)
+	assert.Contains(t, got[1].Reason, "edit metadata")
+
+	// Other errors are still propagated.
+	fake.FieldState.EditMetaError = fmt.Errorf("editmeta: %w", &jira.APIError{StatusCode: http.StatusInternalServerError})
+	_, err = jc.GetIssueFields(ctx, "PROJ", 5, specs)
+	require.Error(t, err)
 }
