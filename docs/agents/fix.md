@@ -121,6 +121,23 @@ The fix agent enforces iteration caps to prevent infinite review-fix loops:
   `needs-human` label.
 - When the cap is exceeded, the run fails before the sandbox starts and the
   status comment shows the escalation message (a human can still `/fs-fix`).
+- On GitLab, the poller checks the bot cap before it dispatches a
+  bot-triggered fix pipeline. It counts the merge request's commits by the
+  `fullsend-fix` author, as the fix job does. It applies the default cap of 5,
+  or a lower `fullsend-fix-budget/N` label. When the next run would exceed the
+  cap, the poller starts no pipeline and records the review as handled. It
+  posts one note on the merge request saying a human needs to take over.
+  The poller treats a note as bot-authored when the API's `author.bot` flag
+  is set, or when the author is the poller itself, the registered Analyst, or
+  a project access token bot. The GitLab Notes API can omit `author.bot`, so
+  the poller sets `is_bot` in the dispatch payload from this same
+  classification. The fix job reads `is_bot` to choose the bot or human cap,
+  so the gate and the job agree.
+  Human `/fs-fix` commands are not gated by the poller. If the commit lookup
+  fails, the poller dispatches anyway. The in-job check stays the final guard.
+  The poller skips this check when the repository customizes the fix harness
+  (a local `harness/fix.yaml`, or a `config.yaml` fix entry with `source:` or
+  `harness:`), because the cap may differ from the default.
 - Each `/fs-fix` comment cancels any in-flight fix run for the same PR and
   starts a new one.
 

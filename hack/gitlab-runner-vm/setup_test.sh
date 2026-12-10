@@ -216,7 +216,7 @@ check_interval = 0
     MaxUploadedArchiveSize = 0
   [runners.custom]
     prepare_exec = "${home}/gitlab-runner-executor/prepare.sh"
-    prepare_exec_timeout = 300
+    prepare_exec_timeout = 1200
     run_exec = "${home}/gitlab-runner-executor/run.sh"
     cleanup_exec = "${home}/gitlab-runner-executor/cleanup.sh"
     cleanup_exec_timeout = 120
@@ -318,6 +318,15 @@ else
   fail "patch_config did not patch executor=custom (out=${RUN_SETUP_OUT})"
 fi
 
+# prepare.sh's image pull is bounded at 900 s by default; GitLab Runner kills
+# prepare.sh at prepare_exec_timeout, so that must stay above the pull bound
+# plus the gateway work around the pull, or the pull timeout can never fire.
+if grep -Fxq '    prepare_exec_timeout = 1200' "${CONFIG_TOML}"; then
+  pass "patch_config sets prepare_exec_timeout above the 900 s pull timeout"
+else
+  fail "patch_config did not set prepare_exec_timeout = 1200: $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
 # Revert to shell and patch again — the .bak must be overwritten, not
 # timestamp-suffixed.
 write_shell_config
@@ -377,7 +386,144 @@ else
   pass "stale custom-executor paths are reconciled; registration and other keys preserved"
 fi
 
+# An existing custom-executor VM provisioned before the pull timeout keeps
+# prepare_exec_timeout = 300; re-running setup.sh raises it to 1200.
+echo "== patch_config: reconcile prepare_exec_timeout on an existing custom executor =="
+write_custom_config
+awk '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = 300 # kept short"; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/old-timeout.toml"
+cp "${WORK_DIR}/old-timeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "patch_config on a custom config with prepare_exec_timeout = 300 should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif ! grep -Fxq '    prepare_exec_timeout = 1200' "${CONFIG_TOML}"; then
+  fail "patch_config did not raise prepare_exec_timeout to 1200: $(tr '\n' '|' < "${CONFIG_TOML}")"
+elif ! cmp -s "${WORK_DIR}/old-timeout.toml" "${CONFIG_TOML}.bak"; then
+  fail "patch_config did not back up the config before raising prepare_exec_timeout"
+elif [ "$(unmanaged_lines "${WORK_DIR}/old-timeout.toml" | grep -v prepare_exec_timeout)" != "$(unmanaged_lines "${CONFIG_TOML}" | grep -v prepare_exec_timeout)" ]; then
+  fail "patch_config changed unmanaged config while raising prepare_exec_timeout"
+else
+  pass "existing custom executor: prepare_exec_timeout = 300 is raised to 1200"
+fi
+
+cp "${CONFIG_TOML}" "${WORK_DIR}/raised.toml"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/raised.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
+  pass "re-run after raising prepare_exec_timeout is a no-op"
+else
+  fail "re-run after raising prepare_exec_timeout changed the config (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+# A larger administrator value, an unset key and a same-named key under another
+# table are all left as they are.
+write_custom_config
+awk '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = 3600"; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/big-timeout.toml"
+cp "${WORK_DIR}/big-timeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/big-timeout.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
+  pass "a prepare_exec_timeout above 1200 is preserved"
+else
+  fail "patch_config changed a larger prepare_exec_timeout (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+write_custom_config
+grep -v '^    prepare_exec_timeout = ' "${CONFIG_TOML}" > "${WORK_DIR}/no-timeout.toml"
+cp "${WORK_DIR}/no-timeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/no-timeout.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
+  pass "an unset prepare_exec_timeout is left unset"
+else
+  fail "patch_config changed a config without prepare_exec_timeout (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+write_custom_config
+awk '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = 300"; next } { print } END { print "  [runners.docker]"; print "    prepare_exec_timeout = 300" }' "${CONFIG_TOML}" > "${WORK_DIR}/other-table.toml"
+cp "${WORK_DIR}/other-table.toml" "${CONFIG_TOML}"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] \
+  && [ "$(grep -c '^    prepare_exec_timeout = 1200$' "${CONFIG_TOML}")" -eq 1 ] \
+  && [ "$(grep -c '^    prepare_exec_timeout = 300$' "${CONFIG_TOML}")" -eq 1 ]; then
+  pass "only [runners.custom] prepare_exec_timeout is raised"
+else
+  fail "patch_config touched prepare_exec_timeout outside [runners.custom] (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
+# Other valid TOML integer spellings below the floor are raised too; spellings
+# at or above it are kept as written.
+for spelling in 3_00 +300 0x12c 0o454 0b100101100; do
+  write_custom_config
+  awk -v v="${spelling}" '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = " v; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/spelled-timeout.toml"
+  cp "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}"
+  rm -f "${CONFIG_TOML}.bak"
+  run_setup patch_config
+  if [ "${RUN_SETUP_RC}" -eq 0 ] && grep -Fxq '    prepare_exec_timeout = 1200' "${CONFIG_TOML}"; then
+    pass "prepare_exec_timeout = ${spelling} is raised to 1200"
+  else
+    fail "patch_config did not raise prepare_exec_timeout = ${spelling} (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+  fi
+done
+
+for spelling in 1_800 +1200 0x4b0 3.0 3__00; do
+  write_custom_config
+  awk -v v="${spelling}" '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = " v; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/spelled-timeout.toml"
+  cp "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}"
+  rm -f "${CONFIG_TOML}.bak"
+  run_setup patch_config
+  if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
+    pass "prepare_exec_timeout = ${spelling} is left as written"
+  else
+    fail "patch_config changed prepare_exec_timeout = ${spelling} (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+  fi
+done
+
+# Quoted numeric strings are TOML strings, not integers: left as written.
+for spelling in '"300"' "'300'" '"0x12c"'; do
+  write_custom_config
+  awk -v v="${spelling}" '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = " v; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/spelled-timeout.toml"
+  cp "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}"
+  rm -f "${CONFIG_TOML}.bak"
+  run_setup patch_config
+  if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
+    pass "prepare_exec_timeout = ${spelling} is left as written"
+  else
+    fail "patch_config changed prepare_exec_timeout = ${spelling} (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+  fi
+done
+
+# A quoted key names the same key as the bare one: the floor still applies and
+# the key keeps its quoted spelling.
+for quoted_key in '"prepare_exec_timeout"' "'prepare_exec_timeout'"; do
+  write_custom_config
+  awk -v k="${quoted_key}" '/^    prepare_exec_timeout = / { print "    " k " = 300"; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/quoted-key.toml"
+  cp "${WORK_DIR}/quoted-key.toml" "${CONFIG_TOML}"
+  rm -f "${CONFIG_TOML}.bak"
+  run_setup patch_config
+  if [ "${RUN_SETUP_RC}" -eq 0 ] && grep -Fxq "    ${quoted_key} = 1200" "${CONFIG_TOML}" \
+    && [ "$(grep -c 'prepare_exec_timeout' "${CONFIG_TOML}")" -eq 1 ]; then
+    pass "quoted key ${quoted_key} = 300 is raised to 1200"
+  else
+    fail "patch_config did not raise quoted key ${quoted_key} (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+  fi
+done
+
+# A quoted key already at or above the floor is left as written.
+write_custom_config
+awk '/^    prepare_exec_timeout = / { print "    \"prepare_exec_timeout\" = 3600"; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/quoted-key.toml"
+cp "${WORK_DIR}/quoted-key.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/quoted-key.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
+  pass "a quoted prepare_exec_timeout key above the floor is left as written"
+else
+  fail "patch_config changed a quoted prepare_exec_timeout key above the floor (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
 # Re-running on the repaired config is a no-op.
+write_custom_config /home/fedora
+run_setup patch_config
 cp "${CONFIG_TOML}" "${WORK_DIR}/repaired.toml"
 rm -f "${CONFIG_TOML}.bak"
 run_setup patch_config

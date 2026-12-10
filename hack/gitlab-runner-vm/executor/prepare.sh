@@ -139,13 +139,35 @@ if ! secret_err=$(timeout --kill-after=5 30 podman secret create "${secret_probe
   exit "${SYSTEM_FAILURE_EXIT_CODE:-1}"
 fi
 
+# Bound the pull: on a slow registry path an unbounded pull holds this VM's
+# only job slot until the job itself times out (#10202). A timed-out pull is
+# a runner fault, so fail as a system failure (a job with `retry: when:
+# runner_system_failure` can then land on another VM). 0 disables the bound;
+# a non-numeric value falls back to the default.
+PULL_TIMEOUT_SECONDS="${FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS:-900}"
+if ! [[ "${PULL_TIMEOUT_SECONDS}" =~ ^[0-9]+$ ]]; then
+  echo "WARN: FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS is not a number (${PULL_TIMEOUT_SECONDS}); using 900" >&2
+  PULL_TIMEOUT_SECONDS=900
+fi
+PULL_TIMEOUT_SECONDS=$((10#${PULL_TIMEOUT_SECONDS}))
 echo "Pulling image: ${IMAGE}"
-podman pull -- "${IMAGE}"
+pull_rc=0
+timeout --kill-after=30 "${PULL_TIMEOUT_SECONDS}" podman pull -- "${IMAGE}" || pull_rc=$?
+if [ "${pull_rc}" -eq 124 ] || [ "${pull_rc}" -eq 137 ]; then
+  echo "ERROR: image pull did not finish in ${PULL_TIMEOUT_SECONDS} seconds (FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS); retry the job" >&2
+  exit "${SYSTEM_FAILURE_EXIT_CODE:-1}"
+elif [ "${pull_rc}" -ne 0 ]; then
+  exit "${pull_rc}"
+fi
 
 ensure_job_openshell_gateway "${IMAGE}" || {
   echo "ERROR: failed to start a per-job OpenShell gateway" >&2
   exit 1
 }
+
+# The image passed the provenance check above: record its use so
+# podman-prune.sh keeps it for the next job (#10202).
+record_image_last_used "${IMAGE}"
 
 # --network=host is required so the container can reach the OpenShell gateway.
 # The host CA trust bundle is injected into containers via the OCI createRuntime
