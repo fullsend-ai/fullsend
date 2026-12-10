@@ -246,7 +246,9 @@ func isGlob(s string) bool {
 
 // WriteManifest persists m to path in one write. `repos install` plans every
 // manifest edit in memory and calls it once the layered safety comparison has
-// passed, so a rejected install leaves the file untouched.
+// passed, so a rejected install leaves the file untouched. A manifest that
+// LoadManifest read keeps its comments and formatting outside the changed
+// values (see renderManifest).
 func WriteManifest(path string, m *Manifest) error {
 	return writeManifest(path, m)
 }
@@ -273,11 +275,11 @@ func writeManifest(path string, m *Manifest) error {
 	return nil
 }
 
-// marshalManifest renders m for path. LoadManifest refuses a larger file,
-// which would lock every later command out of it. A MarshalWithHeader error
-// already names the manifest, so it is returned as it is.
+// marshalManifest renders m for path (see renderManifest). LoadManifest
+// refuses a larger file, which would lock every later command out of it. A
+// rendering error already names the manifest, so it is returned as it is.
 func marshalManifest(path string, m *Manifest) ([]byte, error) {
-	data, err := MarshalWithHeader(m)
+	data, err := renderManifest(m)
 	if err == nil && int64(len(data)) > maxManifestBytes {
 		return nil, fmt.Errorf("%s: resulting manifest would exceed the maximum size of %d bytes; the file was not changed", path, maxManifestBytes)
 	}

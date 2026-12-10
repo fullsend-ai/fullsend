@@ -328,7 +328,12 @@ configuration described below; the `trace_context` block of a GitHub
 repository's [trace signing keys](#trace-signing-keys); and, after a first
 install, the CLI's release written to `github.fullsend_ref` or
 `gitlab.fullsend_ref` when that key is unset. `--dry-run` writes none of them.
-Install writes the first three together. These checks run before that write,
+Install writes the first three together. Each write changes only the lines of
+the values it records: comments, key order, blank lines and indentation of the
+rest of the file stay as they were, and no generated header is added to an
+existing file. A value that defines a YAML anchor used elsewhere cannot be
+edited in place; then install writes the whole file in its own formatting,
+without comments. These checks run before that write,
 so a run they stop leaves `repos.yaml` unchanged:
 
 - the command-line flags, the manifest and the repository selection;
@@ -1917,7 +1922,8 @@ refuses it too, and `--dry-run` reports the same refusal. To uninstall from
 one, run with `--uninstall-only`, which tears down without editing the
 manifest, then remove each torn-down entry from its source.
 
-Uninstall rewrites the whole `repos.yaml` with its own formatting. When the
+Uninstall removes only the lines of the torn-down entries from `repos.yaml`
+and keeps the comments and formatting of the rest. When the
 rewritten file would exceed the 1 MB limit that loading a manifest enforces,
 uninstall fails after teardown and leaves the file unchanged. `--dry-run`
 reports the same refusal. A retry or `--manifest-only` fails the same way.
