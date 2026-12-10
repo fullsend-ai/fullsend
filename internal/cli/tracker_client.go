@@ -3,8 +3,11 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
+
+	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
@@ -282,6 +285,101 @@ func checkJiraTargetProject(conn config.ResolvedConnection, project string) erro
 	}
 	return issueTargetDenied("Jira project %q is not allowed: add the project to %s",
 		project, allowedTargetsSetting(trackerJira, conn)+".projects")
+}
+
+// expectJiraSiteFlag is the flag through which a caller asserts the Jira site
+// the issues commands must reach.
+const expectJiraSiteFlag = "expect-jira-site"
+
+// expectJiraSiteFlagUsage is the usage text of --expect-jira-site.
+const expectJiraSiteFlagUsage = "Jira site URL the resolved Jira connection must use, e.g. https://acme.atlassian.net (Jira only). It is compared with connections.jira.base_url (or tracker.jira.base_url), not api_url, and a different site fails before any request is sent. It never selects the site or the credentials"
+
+// expectJiraSiteHelp is the help paragraph of the commands that take
+// --expect-jira-site.
+const expectJiraSiteHelp = `
+
+--expect-jira-site asserts the Jira site the caller intends to reach. It
+is compared with the resolved Jira connection's base_url, never api_url,
+so a custom API gateway keeps working. Scheme and host case, a default
+:443 port, and trailing slashes are ignored. A different site fails with
+an error naming both sites before any request is sent. The flag never
+selects the site, the connection, or the credentials, and is rejected for
+GitHub and GitLab. Without it, the configured site is used unchecked.`
+
+// addExpectJiraSiteFlag registers --expect-jira-site on cmd.
+func addExpectJiraSiteFlag(cmd *cobra.Command, target *string) {
+	cmd.Flags().StringVar(target, expectJiraSiteFlag, "", expectJiraSiteFlagUsage)
+}
+
+// checkExpectedJiraSite enforces an --expect-jira-site assertion. It is a
+// no-op when expected is empty. Otherwise the tracker must be Jira, and the
+// site of the effective Jira connection (its base_url, never the api_url
+// gateway) must equal expected once both are normalized with
+// normalizeJiraSiteURL. The connection is resolved from fullsendDir (or
+// testConfigReader) exactly as the commands resolve it, so the assertion
+// only confirms the configured site: it never selects a site, a connection,
+// or credentials. It reads only configuration, so callers run it before
+// building a client and a mismatch sends no request (no cloud-ID discovery,
+// authentication, or provider call).
+func checkExpectedJiraSite(trackerFlag, expected, fullsendDir string, testConfigReader config.PerRepoConfigReader) error {
+	if expected == "" {
+		return nil
+	}
+	trackerName, err := resolveTracker(trackerFlag, fullsendDir, testConfigReader)
+	if err != nil {
+		return err
+	}
+	if trackerName != trackerJira {
+		return fmt.Errorf("--%s is only supported with --tracker jira", expectJiraSiteFlag)
+	}
+	want, ok := normalizeJiraSiteURL(expected)
+	if !ok {
+		// The raw value is left out of the error: it may embed credentials.
+		return fmt.Errorf("--%s must be an https URL without credentials, query, or fragment (e.g. https://acme.atlassian.net)", expectJiraSiteFlag)
+	}
+	conn, _, err := loadJiraConnection(fullsendDir, testConfigReader)
+	if err != nil {
+		return err
+	}
+	setting := jiraBaseURLSetting(conn)
+	got, ok := normalizeJiraSiteURL(conn.BaseURL)
+	if !ok {
+		return fmt.Errorf("%s must be an https URL without credentials, query, or fragment", setting)
+	}
+	if got != want {
+		return fmt.Errorf("Jira site mismatch: --%s is %s but %s resolves to %s; no request was sent (point %s at the expected site, or pass the site this configuration is meant to reach)",
+			expectJiraSiteFlag, want, setting, got, setting)
+	}
+	return nil
+}
+
+// jiraBaseURLSetting names the config setting conn's base_url came from.
+func jiraBaseURLSetting(conn config.ResolvedConnection) string {
+	if conn.Origin == config.EntryTranslated {
+		return "tracker.jira.base_url"
+	}
+	name := conn.Name
+	if name == "" {
+		name = trackerJira
+	}
+	return "connections." + name + ".base_url"
+}
+
+// normalizeJiraSiteURL returns the canonical form of a Jira site URL, and
+// false when raw is not an https URL without credentials, query, or fragment
+// (the forms a Jira base_url accepts). The scheme and host are lowercased,
+// the default port 443 is dropped, and trailing slashes are removed from the
+// path, so equivalent spellings of one site compare equal. The path (a Jira
+// Data Center context path) keeps its case. The result never carries
+// credentials, so it is safe to print.
+func normalizeJiraSiteURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Host), ":443")
+	return "https://" + host + strings.TrimRight(u.EscapedPath(), "/"), true
 }
 
 // resolveGitLabTrackerToken returns a GitLab token from the explicit

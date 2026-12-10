@@ -86,6 +86,9 @@ type issuesFindDuplicatesConfig struct {
 	token         string
 	fullsendDir   string
 	connection    string
+	// expectJiraSite, when set, is the Jira site the resolved connection
+	// must use (see checkExpectedJiraSite).
+	expectJiraSite string
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client or writing os.Stdout. Not set by CLI flag parsing.
@@ -141,7 +144,7 @@ path). For Jira, --project is the project key and defaults to
 tracker.jira.project. --connection selects a named connection of the
 --tracker kind whose base_url selects the GitHub or GitLab instance, as
 for "issues create"; Jira uses connections.jira (or tracker.jira) and
-the FULLSEND_JIRA_* credentials.`,
+the FULLSEND_JIRA_* credentials.` + expectJiraSiteHelp,
 		Example: `  # Before filing, check for an issue with the same title in any state
   fullsend issues find-duplicates --tracker github --project acme/widgets \
     --title "Retro: flaky e2e timeout in checkout"
@@ -167,6 +170,7 @@ the FULLSEND_JIRA_* credentials.`,
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose base_url applies; its kind must match --tracker (default: the connection named after --tracker)")
+	addExpectJiraSiteFlag(cmd, &cfg.expectJiraSite)
 	_ = cmd.MarkFlagRequired("title")
 
 	return cmd
@@ -186,6 +190,9 @@ func runIssuesFindDuplicates(ctx context.Context, cfg *issuesFindDuplicatesConfi
 
 	trackerName, err := resolveTracker(cfg.trackerName, cfg.fullsendDir, cfg.testConfigReader)
 	if err != nil {
+		return err
+	}
+	if err := checkExpectedJiraSite(trackerName, cfg.expectJiraSite, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 		return err
 	}
 	project, err := resolveIssueProject(trackerName, cfg.project, cfg.fullsendDir, cfg.testConfigReader)

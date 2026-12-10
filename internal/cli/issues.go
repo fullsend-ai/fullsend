@@ -189,6 +189,9 @@ type issuesGetConfig struct {
 	token       string
 	fullsendDir string
 	fields      []string
+	// expectJiraSite, when set, is the Jira site the resolved connection
+	// must use (see checkExpectedJiraSite).
+	expectJiraSite string
 
 	// maxComments keeps only the newest maxComments comments (0: all).
 	// maxBodyChars and maxCommentChars clip the issue body and each
@@ -245,7 +248,7 @@ when the tracker's pagination cap stopped the listing), and
 
 When Jira refuses a read of the issue or its comments with HTTP 403, the
 command exits with status 12. Other failures, including a GitHub or
-GitLab 403, exit with status 1.`,
+GitLab 403, exit with status 1.` + expectJiraSiteHelp,
 		Example: `  # Read an issue's full context
   fullsend issues get --tracker github --project acme/widgets --number 42
 
@@ -266,6 +269,7 @@ GitLab 403, exit with status 1.`,
 	cmd.Flags().IntVar(&cfg.maxComments, "max-comments", 0, "keep only the newest N comments, oldest first (0: all comments)")
 	cmd.Flags().IntVar(&cfg.maxBodyChars, "max-body-chars", 0, "clip the issue body to N characters (0: no limit)")
 	cmd.Flags().IntVar(&cfg.maxCommentChars, "max-comment-chars", 0, "clip each comment body to N characters (0: no limit)")
+	addExpectJiraSiteFlag(cmd, &cfg.expectJiraSite)
 	_ = cmd.MarkFlagRequired("number")
 
 	return cmd
@@ -286,6 +290,9 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		if f.value < 0 {
 			return fmt.Errorf("%s must not be negative, got %d", f.name, f.value)
 		}
+	}
+	if err := checkExpectedJiraSite(cfg.trackerName, cfg.expectJiraSite, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+		return err
 	}
 
 	tc := cfg.testClient
@@ -488,6 +495,9 @@ type issuesCreateConfig struct {
 	token       string
 	fullsendDir string
 	connection  string
+	// expectJiraSite, when set, is the Jira site the resolved connection
+	// must use (see checkExpectedJiraSite).
+	expectJiraSite string
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client, reading os.Stdin, or writing os.Stdout. Not set by
@@ -537,7 +547,7 @@ issue type name (e.g. "Sub-task"). --parent is the parent issue key
 --tracker github or gitlab is an error.
 
 --body is the issue description as Markdown, or "-" to read it from
-stdin. For Jira it is converted to Atlassian Document Format.`,
+stdin. For Jira it is converted to Atlassian Document Format.` + expectJiraSiteHelp,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesCreate(cmd.Context(), &cfg)
 		},
@@ -552,6 +562,7 @@ stdin. For Jira it is converted to Atlassian Document Format.`,
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
+	addExpectJiraSiteFlag(cmd, &cfg.expectJiraSite)
 	_ = cmd.MarkFlagRequired("title")
 
 	return cmd
@@ -578,6 +589,9 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 		}
 	} else if strings.TrimSpace(cfg.issueType) == "" {
 		return fmt.Errorf("--type is required with --tracker jira")
+	}
+	if err := checkExpectedJiraSite(trackerName, cfg.expectJiraSite, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+		return err
 	}
 
 	body := cfg.body

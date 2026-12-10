@@ -58,6 +58,9 @@ type issuesLabelConfig struct {
 	token       string
 	fullsendDir string
 	connection  string
+	// expectJiraSite, when set, is the Jira site the resolved connection
+	// must use (see checkExpectedJiraSite).
+	expectJiraSite string
 
 	// add-label only. onlyIfExists adds the label only when the tracker
 	// already knows it; color and description are the metadata a missing
@@ -130,7 +133,7 @@ issue's current location, which can differ from --project when the issue
 or its repository was moved, must be allowed too: the issue is read once,
 using the name built from --project, before any label change. For GitHub
 and GitLab an allowed new location is changed under its new name.
-Other failures exit with status 1.`,
+Other failures exit with status 1.` + expectJiraSiteHelp,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesLabel(cmd.Context(), &cfg, op)
 		},
@@ -143,6 +146,7 @@ Other failures exit with status 1.`,
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
+	addExpectJiraSiteFlag(cmd, &cfg.expectJiraSite)
 	_ = cmd.MarkFlagRequired("number")
 	_ = cmd.MarkFlagRequired("label")
 	if op.verb == labelAdd.verb {
@@ -182,6 +186,9 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 	// would turn one label into several.
 	if trackerName == trackerGitLab && strings.Contains(label, ",") {
 		return fmt.Errorf("--label %q must not contain a comma for --tracker gitlab", label)
+	}
+	if err := checkExpectedJiraSite(trackerName, cfg.expectJiraSite, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+		return err
 	}
 
 	ec, err := loadEntityConfig(cfg.fullsendDir, cfg.testConfigReader)

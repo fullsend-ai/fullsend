@@ -177,7 +177,8 @@ fullsend
 │   │   ├── --fields <ids>                   #     Jira custom field IDs (customfield_<digits>) to include under custom_fields (Jira only)
 │   │   ├── --max-comments <int>             #     Keep only the newest N comments (0: all)
 │   │   ├── --max-body-chars <int>           #     Clip the body to N characters (0: no limit)
-│   │   └── --max-comment-chars <int>        #     Clip each comment body to N characters (0: no limit)
+│   │   ├── --max-comment-chars <int>        #     Clip each comment body to N characters (0: no limit)
+│   │   └── --expect-jira-site <url>         #     Jira site the resolved base_url must be; a mismatch fails before any request (Jira only)
 │   ├── find-duplicates                      #   Find issues whose title exactly matches --title (exit 15 when incomplete without a match)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo, GitLab project path, or Jira key
@@ -185,6 +186,7 @@ fullsend
 │   │   ├── --state <state>                  #     open, closed, or all (default all)
 │   │   ├── --max-candidates <int>           #     Most candidates to read (default 1000, max 10000)
 │   │   ├── --connection <name>              #     Named connection whose base_url applies (default: the connection named after --tracker)
+│   │   ├── --expect-jira-site <url>         #     Jira site the resolved base_url must be; a mismatch fails before any request (Jira only)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker, connection settings)
 │   ├── create                               #   Create an issue (prints number, key, URL as JSON)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
@@ -194,6 +196,7 @@ fullsend
 │   │   ├── --type <id-or-name>              #     Jira issue type ID or name (required for Jira; Jira only)
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   ├── --expect-jira-site <url>         #     Jira site the resolved base_url must be; a mismatch fails before any request (Jira only)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
 │   ├── post-comment                         #   Post a marked comment on an issue
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
@@ -218,6 +221,7 @@ fullsend
 │   │   ├── --description <text>             #     Description for a label definition this command creates (GitHub/GitLab)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
+│   │   ├── --expect-jira-site <url>         #     Jira site the resolved base_url must be; a mismatch fails before any request (Jira only)
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
 │   ├── remove-label                         #   Remove a label, keeping the others (idempotent); add-label's flags without --only-if-exists, --color, --description
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
@@ -226,6 +230,7 @@ fullsend
 │   │   ├── --label <name>                   #     Label to remove
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
+│   │   ├── --expect-jira-site <url>         #     Jira site the resolved base_url must be; a mismatch fails before any request (Jira only)
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
 │   ├── list-components                      #   Print a Jira project's components as JSON (github/gitlab exit 14)
 │   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components

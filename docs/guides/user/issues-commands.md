@@ -107,6 +107,37 @@ Credentials come only from the environment:
 `--token` is rejected with `--tracker jira`, so the token never appears on
 the command line.
 
+### Expected Jira site
+
+`issues get`, `issues find-duplicates`, `issues create`, `issues add-label`,
+and `issues remove-label` accept `--expect-jira-site URL`. It asserts the
+Jira site the caller intends to reach, such as the site a workflow was
+triggered for, so a configuration that points at another site is caught
+before anything is read or written there:
+
+```bash
+fullsend issues create --tracker jira --fullsend-dir .fullsend \
+  --expect-jira-site https://myteam.atlassian.net \
+  --type Task --title "Retro: flaky checkout"
+```
+
+- The value is compared with the `base_url` of the resolved Jira
+  connection (`connections.jira` or `tracker.jira`, after layering over
+  `config.base.yaml`). It is never compared with `api_url`, so a custom
+  API gateway keeps working.
+- Both URLs are normalized first: scheme and host case, an explicit `:443`
+  port, and trailing slashes are ignored. A different host or path is a
+  different site, even when it has a project with the same key.
+- A mismatch fails with an error naming the expected site and the
+  `base_url` setting it was compared with, and exit status 1. No request is
+  sent: no cloud ID lookup, no authentication, and no Jira API call.
+- The value must be an https URL without credentials, query, or fragment.
+  An invalid value is rejected without echoing it.
+- The flag only checks the configuration. It never selects the site, the
+  connection, or the credentials, and does not relax `allowed_targets`. It
+  is rejected with `--tracker github` or `gitlab`. Without it, the
+  configured site is used as before.
+
 ## `fullsend issues get`
 
 Reads an issue's title, body, labels, and comments from the specified
@@ -289,6 +320,7 @@ esac
 | `--max-body-chars` | No | Clip the issue body to N characters (default `0`: no limit) |
 | `--max-comment-chars` | No | Clip each comment body to N characters (default `0`: no limit) |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+| `--expect-jira-site` | No | Jira only. The Jira site the caller intends to reach, e.g. `https://myteam.atlassian.net`. A different resolved `base_url` fails before any request is sent; see [Expected Jira site](#expected-jira-site) |
 
 ## `fullsend issues find-duplicates`
 
@@ -429,6 +461,7 @@ read-only, so `allowed_targets` does not restrict it.
 | `--connection` | No | Named connection whose `base_url` applies. Its kind must match `--tracker`. Default: the connection named after `--tracker` |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connections, and the [Jira connection settings](#jira-connection-settings) |
+| `--expect-jira-site` | No | Jira only. The Jira site the caller intends to reach, e.g. `https://myteam.atlassian.net`. A different resolved `base_url` fails before any request is sent; see [Expected Jira site](#expected-jira-site) |
 
 ## `fullsend issues create`
 
@@ -600,6 +633,7 @@ project.
 | `--parent` | Jira only | Parent issue key (e.g. `PROJ-42`) for sub-task creation |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
+| `--expect-jira-site` | No | Jira only. The Jira site the caller intends to reach, e.g. `https://myteam.atlassian.net`. A different resolved `base_url` fails before any request is sent; see [Expected Jira site](#expected-jira-site) |
 
 ## `fullsend issues post-comment`
 
@@ -799,6 +833,7 @@ and sends no update.
 | `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
+| `--expect-jira-site` | No | Jira only. The Jira site the caller intends to reach, e.g. `https://myteam.atlassian.net`. A different resolved `base_url` fails before any request is sent; see [Expected Jira site](#expected-jira-site) |
 
 ## `fullsend issues list-components`
 
