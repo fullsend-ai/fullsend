@@ -258,6 +258,14 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	return nil
 }
 
+// SearchIssuesByTitle is not implemented for Forgejo, which is not an
+// issue tracker backend of the issues commands. It returns an error
+// wrapping forge.ErrNotSupported rather than an empty, seemingly complete
+// result.
+func (c *LiveClient) SearchIssuesByTitle(_ context.Context, owner, repo string, _ forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
+	return nil, fmt.Errorf("searching issues in %s/%s: %w", owner, repo, forge.ErrNotSupported)
+}
+
 // ListOpenIssues returns the open issues of owner/repo, excluding pull
 // requests. When labels are given, only issues carrying every one of them
 // are returned. The filter is also applied to the response, because

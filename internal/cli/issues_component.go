@@ -271,7 +271,10 @@ tracker.jira.project. Read an issue's current components with
 "fullsend issues get", whose Jira output includes "components".
 
 Only Jira has project components. With --tracker github or gitlab the
-command sends no request and exits with status 14.`,
+command sends no request and exits with status 14.
+
+When Jira refuses the read with HTTP 403, the command exits with status
+12. Other failures exit with status 1.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesListComponents(cmd.Context(), &cfg)
 		},
@@ -312,6 +315,11 @@ func runIssuesListComponents(ctx context.Context, cfg *issuesListComponentsConfi
 
 	components, err := componenter.ListProjectComponents(ctx, project)
 	if err != nil {
+		// A Jira HTTP 403 is a permission denial (exit code 12); every
+		// other failure stays an ordinary error.
+		if forge.IsForbidden(err) {
+			return jiraReadRefused("list components of project "+project, err)
+		}
 		return fmt.Errorf("listing components of project %s: %w", project, err)
 	}
 	result := make([]issueComponentResult, len(components))
