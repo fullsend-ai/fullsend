@@ -812,6 +812,7 @@ everything else stays `scenario` — never retried, never masked.
 | Infrastructure mode | Recognized by |
 |---------------------|---------------|
 | GitHub API rate limit: 429 or secondary-rate-limit 403 | `gh.IsRateLimitError` on the forge client's `APIError` |
+| GitHub core quota exhausted — remaining 0 until after the deadline of a harness, workflow or artifact-run wait ([#10310](https://github.com/fullsend-ai/fullsend/issues/10310)) | `behaviourfail.Mark` in `quotaExhaustedError` (`drivers/ci/githubactions/githubactions.go`) |
 | GitHub server error: a REST 500–504 the client did not retry further (its retries were used up, or it did not resend because the request may already have been applied; the suite then retries the scenario, it does not resend the request), or an untyped GraphQL error whose message starts with GitHub's generic "Something went wrong while executing your query" | `gh.IsServerError` on the forge client's `APIError` or GraphQL error |
 | Pool capacity exhausted — every org rate-limited, denied or failed | `install.CapacityError` (all causes), when it reaches the classifier on its own |
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
@@ -868,6 +869,11 @@ GitHub Actions job:
 
 The per-failure report counts these timeouts so a follow-up (#9469) can
 decide from data whether to classify them.
+
+On GitHub Actions, a wait that ends because the org's core quota is
+exhausted does not wrap `ci.ErrWorkflowNotDispatched`. Instead, the
+quota error itself is marked `infrastructure` (see the table above): the
+step does not retry the wait, and the suite retries the scenario.
 
 The **run** class is decided at completion: `infrastructure` only when at
 least one failure was recorded and none of them is scenario. A mixed run —
