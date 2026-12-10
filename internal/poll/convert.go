@@ -397,15 +397,43 @@ func (p *Poller) buildChangeProposalState(ctx context.Context, event RoutableEve
 	}
 
 	return &dispatch.ChangeProposalState{
-		ID:       event.IID,
-		HeadRepo: headRepo,
-		BaseRepo: baseRepo,
-		HeadRef:  event.SourceBranch,
-		BaseRef:  event.TargetBranch,
-		HeadSHA:  p.changeProposalHeadSHA(ctx, event),
-		AuthorID: event.MRAuthorLogin,
-		IsFork:   event.MRSource == 0 || event.MRTarget == 0 || event.MRSource != event.MRTarget,
+		ID:         event.IID,
+		HeadRepo:   headRepo,
+		BaseRepo:   baseRepo,
+		HeadRef:    event.SourceBranch,
+		BaseRef:    event.TargetBranch,
+		HeadSHA:    p.changeProposalHeadSHA(ctx, event),
+		AuthorID:   event.MRAuthorLogin,
+		AuthorKind: p.mrAuthorKind(event),
+		IsFork:     event.MRSource == 0 || event.MRTarget == 0 || event.MRSource != event.MRTarget,
 	}, nil
+}
+
+// mrAuthorKind classifies the MR author for the router's fullsend-fix
+// opt-in gate (#7421), plumbed like IsFork: the poller resolves (the MR
+// author identity against the registered role identities and the
+// author's bot flag from the MR object), the normalized state carries
+// (ChangeProposalState.AuthorKind), the router decides. The registered
+// Coder identity is dispatch.AuthorKindCoder — the one author class
+// exempt from the label gate, matching GitHub's
+// check-fix-eligibility.sh; any other author whose bot flag is set is
+// "bot"; everything else is "human". A missing author ID is "" (unknown),
+// which the router fails closed. The bot flag is the nested author field
+// GitLab may omit for service accounts; such an author classifies as
+// "human", which errs on the side the gate already restricts, and the
+// registered Coder identity is matched by ID before the flag is
+// consulted.
+func (p *Poller) mrAuthorKind(event RoutableEvent) string {
+	if event.MRAuthorID == 0 {
+		return ""
+	}
+	if p.opts.CoderUserID != 0 && event.MRAuthorID == p.opts.CoderUserID {
+		return dispatch.AuthorKindCoder
+	}
+	if event.MRAuthorBot {
+		return "bot"
+	}
+	return "human"
 }
 
 // changeProposalHeadSHA returns the head commit for an MR event's

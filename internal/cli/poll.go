@@ -122,6 +122,10 @@ func newPollCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			coderUserID, err := gitlabCoderUserID(os.Getenv)
+			if err != nil {
+				return err
+			}
 
 			// Build the event router from config + agents-repo known agents.
 			router, err := buildRouter(fullsendDir)
@@ -145,6 +149,7 @@ func newPollCmd() *cobra.Command {
 			opts := poll.Options{
 				BotUserID:             botUserID,
 				AnalystUserID:         analystUserID,
+				CoderUserID:           coderUserID,
 				GitLabURL:             gitlabURL,
 				PipelineRef:           pipelineRef,
 				PollJobURL:            os.Getenv("CI_JOB_URL"),
@@ -265,6 +270,10 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 	if err != nil {
 		return err
 	}
+	coderUserID, err := gitlabCoderUserID(os.Getenv)
+	if err != nil {
+		return err
+	}
 
 	router, err := buildRouter(fullsendDir)
 	if err != nil {
@@ -279,6 +288,7 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 	opts := poll.Options{
 		BotUserID:             botUserID,
 		AnalystUserID:         analystUserID,
+		CoderUserID:           coderUserID,
 		GitLabURL:             gitlabURL,
 		PipelineRef:           pipelineRef,
 		PollJobURL:            os.Getenv("CI_JOB_URL"),
@@ -314,6 +324,31 @@ func gitlabAnalystUserID(getenv func(string) string) (int, error) {
 	id, err := strconv.Atoi(raw)
 	if err != nil || id <= 0 {
 		return 0, fmt.Errorf("%s=%q is not a positive GitLab user ID", forge.VarGitLabAnalystUserID, raw)
+	}
+	return id, nil
+}
+
+// gitlabCoderUserID reads the registered Coder identity's numeric GitLab
+// user ID that the poll and dispatcher job scripts export (#7421). The
+// poller classifies an MR author as the coder identity — the one author
+// exempt from the fullsend-fix opt-in gate on bot-triggered
+// changes-requested markers — only when the author's ID matches it.
+// Unset returns 0, which matches no author, so an older job script that
+// does not export the ID keeps every MR author subject to the label
+// gate (fail closed for the coder rather than fail open for everyone),
+// and warns once: without the warning the coder's label-free review→fix
+// loop silently pausing would read like policy rather than rollout
+// skew. A malformed value is an error rather than a silent 0, since the
+// scripts only export a validated positive integer.
+func gitlabCoderUserID(getenv func(string) string) (int, error) {
+	raw := getenv(forge.VarGitLabCoderUserID)
+	if raw == "" {
+		log.Printf("WARNING: %s is unset, so no MR author classifies as the coder: every bot-triggered changes-requested marker requires the fullsend-fix label until the poll job scripts export the Coder ID (re-run fullsend repos install)", forge.VarGitLabCoderUserID)
+		return 0, nil
+	}
+	id, err := strconv.Atoi(raw)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("%s=%q is not a positive GitLab user ID", forge.VarGitLabCoderUserID, raw)
 	}
 	return id, nil
 }

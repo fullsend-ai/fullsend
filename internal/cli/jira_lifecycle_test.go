@@ -548,7 +548,16 @@ func assertGitLabNativeStages(t *testing.T, configDir string) {
 	opened := loadExampleEvent(t, "gitlab-mr-opened.json")
 	merged := loadExampleEvent(t, "gitlab-mr-merged.json")
 	// The review agent's changes-requested note on the MR starts fix.
+	// The example's review-note case is the out-of-the-box loop: the
+	// review agent requests changes on an MR authored by the registered
+	// fullsend coder identity, the only author class that re-enters fix
+	// on a bot-authored marker with no fullsend-fix opt-in label (#7421)
+	// — classified before the wire round trip below, so the fixture
+	// carries author_kind through the same serialization the poller's
+	// transport uses.
 	changes := loadExampleEvent(t, "gitlab-mr-opened.json")
+	require.NotNil(t, changes.State.ChangeProposal)
+	changes.State.ChangeProposal.AuthorKind = dispatch.AuthorKindCoder
 	changes.Transition = normevent.Transition{
 		Kind:    normevent.TransitionCommentAdded,
 		Comment: &normevent.Comment{Body: "Changes requested.\n" + forge.ChangesRequestedMarker},

@@ -273,7 +273,7 @@ func dispatcherPinState(source, ref string) *pinAPIState {
 		projectJSON:  `{"id":42,"default_branch":"main","path_with_namespace":"pinned/project"}`,
 		branchJSON:   `{"name":"` + ref + `","protected":true}`,
 		pipelineJSON: `{"id":100,"source":"` + source + `"}`,
-		userIDByPAT:  map[string]int{"poller-pat": 10, "analyst-pat": 55},
+		userIDByPAT:  map[string]int{"poller-pat": 10, "analyst-pat": 55, "coder-pat": 66},
 	}
 }
 
@@ -390,6 +390,7 @@ echo "JOB_TOKEN=${FULLSEND_JOB_TOKEN:-}"
 echo "CODER=${FULLSEND_GITLAB_CODER_TOKEN:-<unset>}"
 echo "ANALYST=${FULLSEND_GITLAB_ANALYST_TOKEN:-<unset>}"
 echo "ANALYST_USER_ID=${FULLSEND_GITLAB_ANALYST_USER_ID:-<unset>}"
+echo "CODER_USER_ID=${FULLSEND_GITLAB_CODER_USER_ID:-<unset>}"
 echo "FORGE=${FULLSEND_FORGE_TOKEN:-<unset>}"
 echo "TRIGGER=${FULLSEND_TRIGGER_TOKEN:-<unset>}"
 echo "WEBHOOK_SECRET=${FULLSEND_WEBHOOK_SECRET:-<unset>}"
@@ -444,8 +445,10 @@ echo "JIRA_CLIENT_SECRET=${FULLSEND_JIRA_CLIENT_SECRET:-<unset>}"
 	assert.Contains(t, got, "JOB_TOKEN=poller-pat")
 	assert.Contains(t, got, "CODER=<unset>")
 	assert.Contains(t, got, "ANALYST=<unset>")
-	// Only the Analyst's numeric ID reaches the driver (#8807).
+	// Only the Analyst's and Coder's numeric IDs reach the driver
+	// (#8807, #7421) — never their tokens.
 	assert.Contains(t, got, "ANALYST_USER_ID=55")
+	assert.Contains(t, got, "CODER_USER_ID=66")
 	assert.NotContains(t, got, "analyst-pat")
 	assert.Contains(t, got, "FORGE=<unset>")
 	assert.Contains(t, got, "TRIGGER=<unset>", "the webhook trigger bearer must not reach the driver")
