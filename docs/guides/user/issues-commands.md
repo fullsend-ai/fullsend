@@ -977,8 +977,8 @@ but still posts a requested comment. `--state started` on an issue already in
 progress or done also returns `changed: false` and posts a requested comment; a
 start never reopens a closed issue. For Jira, supplying `--resolution` on an
 already closed issue instead returns an error before posting a comment: no
-transition would run to apply that resolution. Explicit named transitions always execute,
-including self-transitions. The command does not infer that an unavailable action
+transition would run to apply that resolution. Explicit named actions can run as self-transitions when the type filter is
+omitted or matches. A mismatch skips before transition lookup. The command does not infer that an unavailable action
 means the issue is already at the desired destination.
 
 Jira controls allowed source states and account permissions. The account needs

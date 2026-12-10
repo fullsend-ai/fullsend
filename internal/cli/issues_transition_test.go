@@ -41,9 +41,22 @@ func TestIssuesTransitionCommand(t *testing.T) {
 		c.SetArgs(args)
 		require.Error(t, c.Execute())
 	}
-	cmd = newIssuesTransitionCmd()
-	cmd.SetArgs([]string{"--number", "1", "--state", "closed", "--if-issue-type", ""})
-	require.ErrorContains(t, cmd.Execute(), "--if-issue-type requires")
+	for _, value := range []string{"", ",", " , "} {
+		cmd = newIssuesTransitionCmd()
+		cmd.SetArgs([]string{"--number", "1", "--state", "closed", "--if-issue-type", value})
+		require.ErrorContains(t, cmd.Execute(), "--if-issue-type requires")
+	}
+}
+
+func TestIssuesTransitionCommandForwardsIssueTypes(t *testing.T) {
+	f := &transitionTracker{}
+	var out bytes.Buffer
+	cmd := newIssuesTransitionCmdWithConfig(&issuesTransitionConfig{
+		testClient: f, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ"),
+	})
+	cmd.SetArgs([]string{"--tracker", "jira", "--number", "1", "--state", "closed", "--if-issue-type", "Story, Bug"})
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, []string{"Story", "Bug"}, f.opts.AllowedIssueTypes)
 }
 
 func TestRunIssuesTransition(t *testing.T) {

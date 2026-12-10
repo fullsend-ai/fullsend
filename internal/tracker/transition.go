@@ -37,15 +37,15 @@ var preferredStatuses = map[string][]string{
 // TransitionOptions selects exactly one semantic State ("started" or
 // "closed"), exact Jira transition Name, or exact Jira target Status.
 // Resolution is an optional Jira resolution ID/name; Comment explains the
-// action in Markdown. IfIssueType is a Jira-only comma-separated allowlist
+// action in Markdown. AllowedIssueTypes is a Jira-only allowlist
 // of issue type names or IDs.
 type TransitionOptions struct {
-	State       string
-	Name        string
-	Status      string
-	Resolution  string
-	IfIssueType string
-	Comment     Body
+	State             string
+	Name              string
+	Status            string
+	Resolution        string
+	AllowedIssueTypes []string
+	Comment           Body
 }
 
 // Validate rejects conflicting or missing selectors before any write.
@@ -116,7 +116,7 @@ func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, numbe
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	if opts.IfIssueType != "" {
+	if len(opts.AllowedIssueTypes) > 0 {
 		return nil, fmt.Errorf("--if-issue-type: %w (Jira only)", ErrNotSupported)
 	}
 	if opts.State == StateStarted {
@@ -178,7 +178,7 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 	key := issueKey(project, number)
 	var issueType string
 	var hierarchyLevel *int
-	if opts.State != "" || opts.IfIssueType != "" {
+	if opts.State != "" || len(opts.AllowedIssueTypes) > 0 {
 		issue, err := c.jira.GetIssue(ctx, key)
 		if err != nil {
 			return nil, wrapNotFound(err)
@@ -186,7 +186,7 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 		if it := issue.Fields.IssueType; it != nil {
 			issueType, hierarchyLevel = it.Name, it.HierarchyLevel
 		}
-		if opts.IfIssueType != "" && !matchesIssueType(issue.Fields.IssueType, opts.IfIssueType) {
+		if len(opts.AllowedIssueTypes) > 0 && !matchesIssueType(issue.Fields.IssueType, opts.AllowedIssueTypes) {
 			return &TransitionResult{
 				Skipped: true, Reason: "Jira issue type does not match --if-issue-type",
 				Status: issue.Fields.Status.Name, IssueType: issueType, HierarchyLevel: hierarchyLevel,
@@ -354,13 +354,13 @@ func automaticResolution(transition string, field jira.TransitionField, siteDefa
 	return "", fmt.Errorf("transition %q requires a resolution (an allowed resolution ID or name)", transition)
 }
 
-func matchesIssueType(issueType *jira.IssueType, allowlist string) bool {
+// matchesIssueType reports whether a known Jira issue type has a name or ID in the allowlist.
+func matchesIssueType(issueType *jira.IssueType, allowlist []string) bool {
 	if issueType == nil {
 		return false
 	}
-	for entry := range strings.SplitSeq(allowlist, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry != "" && (entry == issueType.Name || entry == issueType.ID) {
+	for _, entry := range allowlist {
+		if entry == issueType.Name || entry == issueType.ID {
 			return true
 		}
 	}

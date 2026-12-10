@@ -178,7 +178,7 @@ func TestForgeTransition(t *testing.T) {
 		{name: "already closed", state: "closed", opts: TransitionOptions{State: "closed"}},
 		{name: "unsupported", opts: TransitionOptions{Name: "Review"}, wantErr: "not supported"},
 		{name: "resolution", opts: TransitionOptions{State: "closed", Resolution: "Fixed"}, wantErr: "not supported"},
-		{name: "issue type", opts: TransitionOptions{State: "closed", IfIssueType: "Bug"}, wantErr: "--if-issue-type"},
+		{name: "issue type", opts: TransitionOptions{State: "closed", AllowedIssueTypes: []string{"Bug"}}, wantErr: "--if-issue-type"},
 		{name: "invalid", opts: TransitionOptions{State: "open"}, wantErr: "unsupported lifecycle"},
 		{name: "started", opts: TransitionOptions{State: "started"}, wantErr: "not supported"},
 		{name: "get fails", opts: TransitionOptions{State: "closed"}, getErr: forge.ErrNotFound, wantErr: "not found"},
@@ -457,13 +457,13 @@ func TestJiraTransitionIssueType(t *testing.T) {
 		read     bool
 		mismatch bool
 	}{
-		{"name", TransitionOptions{Name: "Review", IfIssueType: "Story, Bug"}, true, false},
-		{"id", TransitionOptions{Status: "In Review", IfIssueType: "10001"}, true, false},
-		{"named mismatch", TransitionOptions{Name: "Review", IfIssueType: "Story"}, true, true},
-		{"status mismatch", TransitionOptions{Status: "In Review", IfIssueType: "Story"}, true, true},
-		{"closed mismatch", TransitionOptions{State: StateClosed, IfIssueType: "Story"}, true, true},
+		{"name", TransitionOptions{Name: "Review", AllowedIssueTypes: []string{"Story", "Bug"}}, true, false},
+		{"id", TransitionOptions{Status: "In Review", AllowedIssueTypes: []string{"10001"}}, true, false},
+		{"named mismatch", TransitionOptions{Name: "Review", AllowedIssueTypes: []string{"Story"}}, true, true},
+		{"status mismatch", TransitionOptions{Status: "In Review", AllowedIssueTypes: []string{"Story"}}, true, true},
+		{"closed mismatch", TransitionOptions{State: StateClosed, AllowedIssueTypes: []string{"Story"}}, true, true},
 		{"omitted", TransitionOptions{Name: "Review"}, false, false},
-		{"missing issue type", TransitionOptions{Name: "Review", IfIssueType: "Bug"}, true, true},
+		{"missing issue type", TransitionOptions{Name: "Review", AllowedIssueTypes: []string{"Bug"}}, true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &transitionJira{FakeJiraClient: &FakeJiraClient{}, transitions: []jira.Transition{

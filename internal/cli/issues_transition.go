@@ -47,7 +47,11 @@ type issueTransitionCandidate struct {
 }
 
 func newIssuesTransitionCmd() *cobra.Command {
-	var cfg issuesTransitionConfig
+	return newIssuesTransitionCmdWithConfig(&issuesTransitionConfig{})
+}
+
+func newIssuesTransitionCmdWithConfig(cfg *issuesTransitionConfig) *cobra.Command {
+	var issueTypes string
 	cmd := &cobra.Command{
 		Use:   "transition",
 		Short: "Transition an issue through its tracker workflow",
@@ -75,10 +79,18 @@ on GitHub/GitLab. A comment failure on a forge leaves the issue closed and
 returns an error. Inspect the issue after an uncertain failure before retrying.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if cmd.Flags().Changed("if-issue-type") && strings.TrimSpace(cfg.opts.IfIssueType) == "" {
-				return fmt.Errorf("--if-issue-type requires at least one Jira issue type name or ID")
+			if cmd.Flags().Changed("if-issue-type") {
+				cfg.opts.AllowedIssueTypes = nil
+				for entry := range strings.SplitSeq(issueTypes, ",") {
+					if entry = strings.TrimSpace(entry); entry != "" {
+						cfg.opts.AllowedIssueTypes = append(cfg.opts.AllowedIssueTypes, entry)
+					}
+				}
+				if len(cfg.opts.AllowedIssueTypes) == 0 {
+					return fmt.Errorf("--if-issue-type requires at least one Jira issue type name or ID")
+				}
 			}
-			return runIssuesTransition(cmd.Context(), &cfg)
+			return runIssuesTransition(cmd.Context(), cfg)
 		},
 	}
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
@@ -90,7 +102,7 @@ returns an error. Inspect the issue after an uncertain failure before retrying.`
 	cmd.Flags().StringVar(&cfg.opts.Name, "transition", "", "exact Jira transition name")
 	cmd.Flags().StringVar(&cfg.opts.Status, "status", "", "exact Jira target status name")
 	cmd.Flags().StringVar(&cfg.opts.Resolution, "resolution", "", "Jira resolution ID or name allowed by the transition")
-	cmd.Flags().StringVar(&cfg.opts.IfIssueType, "if-issue-type", "", "comma-separated Jira issue type names or IDs")
+	cmd.Flags().StringVar(&issueTypes, "if-issue-type", "", "comma-separated Jira issue type names or IDs")
 	cmd.Flags().StringVar(&cfg.comment, "comment", "", "optional Markdown comment explaining the transition")
 	_ = cmd.MarkFlagRequired("number")
 	return cmd
