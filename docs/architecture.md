@@ -324,10 +324,13 @@ repo baseline and overrides)
   classified by semantic type — inline command (`sh -c`), local file path,
   resource reference, scalar value, or structural container — published in the
   [Harness Field Reference](contributing/harness-fields.md). Type-flagging in
-  `Harness.Lint()` remains planned
-  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)), not yet
-  implemented (Lint diagnostics non-fatal, with fail-fast as a tracked
-  follow-up). Incompatible field-type changes require a version bump;
+  `Harness.Lint()` is implemented for path-typed fields
+  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)): values that
+  are not path-shaped are flagged at error severity, so `fullsend lint` fails
+  on them, while `fullsend lock` and `fullsend run` print the diagnostic and
+  continue (fail-fast remains a tracked follow-up). Findings declared in a
+  URL `base:` harness are warnings, since consumers cannot edit them. Incompatible field-type
+  changes require a version bump;
   compatible additions do not require one. Version-aware loaders reject
   malformed, zero, negative, and unsupported versions at parse time as load
   failures, and mixed-version `base:` layers are rejected before any merge
@@ -817,7 +820,7 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [#8418](https://github.com/fullsend-ai/fullsend/issues/8418) and
   [#8421](https://github.com/fullsend-ai/fullsend/issues/8421).
 
-- Decided, not yet implemented: a saga journal stores versioned JSON in the
+- Decided, partly implemented: a saga journal stores versioned JSON in the
   control repository, initially on GitLab, independently of the source forge
   and tracker. Workflow-supplied trusted host adapters claim work and reconcile
   it on subsequent invocations. They retain separate dispatch, execution and
@@ -826,6 +829,11 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+  Implemented so far: the storage and host-operation primitives, as the
+  experimental [`fullsend journal`](cli/journal.md) command. No existing agent
+  run, poller or dispatch uses them yet; workflow integration and hosted
+  conformance are tracked in
+  [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
 - Repository resolution for implementation epics: a two-phase resolution
   skill (optional component-mapping hints, then LLM-verified resolution
   against architecture context with cited evidence) resolves the set of

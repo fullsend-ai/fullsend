@@ -85,6 +85,30 @@ type FakeJiraClient struct {
 	// LabelExists.
 	CatalogLabels []string
 	CatalogError  error
+
+	// IncompleteComments lists issue keys whose comment listing
+	// ListCommentsWithCompleteness reports as incomplete, as when the
+	// live client's page cap stops it.
+	IncompleteComments map[string]bool
+	// IncompleteCommentsRead, for an issue in IncompleteComments, is how
+	// many of its oldest comments the incomplete listing returns (0: all).
+	IncompleteCommentsRead map[string]int
+
+	// SearchResults are the issues SearchIssuesBounded returns, whatever
+	// the JQL, up to its maxResults. SearchIncomplete makes it report an
+	// incomplete search even within that bound; SearchError, when
+	// non-nil, is returned instead. Searches records every call.
+	SearchResults    []jira.Issue
+	SearchIncomplete bool
+	SearchError      error
+	Searches         []FakeJiraSearch
+}
+
+// FakeJiraSearch is a search recorded by FakeJiraClient.SearchIssuesBounded.
+type FakeJiraSearch struct {
+	JQL        string
+	Fields     []string
+	MaxResults int
 }
 
 // FakeJiraLink is an issue link recorded by FakeJiraClient.LinkIssues.
@@ -186,6 +210,42 @@ func (f *FakeJiraClient) ListComments(_ context.Context, issueIDOrKey string) ([
 		}
 	}
 	return result, nil
+}
+
+// ListCommentsWithCompleteness returns ListComments, complete unless
+// IncompleteComments lists the issue.
+func (f *FakeJiraClient) ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.Comment, bool, error) {
+	comments, err := f.ListComments(ctx, issueIDOrKey)
+	if n := f.IncompleteCommentsRead[issueIDOrKey]; f.IncompleteComments[issueIDOrKey] && n > 0 && n < len(comments) {
+		comments = comments[:n]
+	}
+	return comments, !f.IncompleteComments[issueIDOrKey], err
+}
+
+// ListNewestComments returns the newest n comments of the issue, oldest
+// first, and the issue's total comment count.
+func (f *FakeJiraClient) ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]jira.Comment, int, error) {
+	comments, err := f.ListComments(ctx, issueIDOrKey)
+	total := len(comments)
+	if n < total {
+		comments = comments[total-n:]
+	}
+	return comments, total, err
+}
+
+// SearchIssuesBounded records the search and returns SearchResults (see
+// FakeJiraClient.SearchResults).
+func (f *FakeJiraClient) SearchIssuesBounded(_ context.Context, jql string, fields []string, maxResults int) ([]jira.Issue, bool, error) {
+	f.Searches = append(f.Searches, FakeJiraSearch{JQL: jql, Fields: slices.Clone(fields), MaxResults: maxResults})
+	if f.SearchError != nil {
+		return nil, false, f.SearchError
+	}
+	issues := slices.Clone(f.SearchResults)
+	complete := !f.SearchIncomplete
+	if len(issues) > maxResults {
+		issues, complete = issues[:maxResults], false
+	}
+	return issues, complete, nil
 }
 
 func (f *FakeJiraClient) CreateComment(ctx context.Context, issueIDOrKey, body string) (*jira.Comment, error) {

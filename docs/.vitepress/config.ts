@@ -237,6 +237,7 @@ export default defineConfig({
             { text: "fullsend prepare", link: "/cli/prepare" },
             { text: "fullsend repos", link: "/cli/repos" },
             { text: "fullsend run", link: "/cli/run" },
+            { text: "fullsend journal", link: "/cli/journal" },
             { text: "fullsend self-update", link: "/cli/self-update" },
           ],
         },

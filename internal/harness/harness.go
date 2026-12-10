@@ -452,6 +452,15 @@ type Harness struct {
 	issueURLDiags         []Diagnostic `yaml:"-"`
 	issueURLDiagsCaptured bool         `yaml:"-"`
 
+	// fieldTypeDiags holds the path-unshaped-value diagnostics (ADR 0127
+	// Decision 3, #8723) captured from the raw harness before
+	// ResolveForge/ResolveOverlays (or base flattening) consumed its forge
+	// and overlay blocks, so Lint() can report every section at its
+	// declared position. Only meaningful when fieldTypeDiagsCaptured is
+	// true.
+	fieldTypeDiags         []Diagnostic `yaml:"-"`
+	fieldTypeDiagsCaptured bool         `yaml:"-"`
+
 	// declaredEnv holds the env names any layer declares, checked against
 	// an agents: entry's harness: block (ADR 0162).
 	declaredEnv declaredEnvNames `yaml:"-"`
@@ -468,7 +477,8 @@ type Harness struct {
 	// unresolvedForge holds the forge: sections of the harness under a
 	// harness: block while the block is composed with no forge selected;
 	// restoreUnresolvedForge puts them back.
-	unresolvedForge map[string]*ForgeConfig `yaml:"-"`
+	unresolvedForge    map[string]*ForgeConfig `yaml:"-"`
+	baseForgePlatforms map[string]bool         `yaml:"-"` // forge keys the base chain declared before composition consumed them; see BaseForgePlatforms
 }
 
 // Input source values for the input_source field and FULLSEND_INPUT_SOURCE
@@ -484,6 +494,23 @@ const (
 // ValidInputSource reports whether s is an accepted input_source value.
 func ValidInputSource(s string) bool {
 	return s == InputSourceExternal || s == InputSourceMaintainer
+}
+
+// BaseForgePlatforms returns the sorted forge platform keys declared by any
+// layer of the harness's base chain. LoadWithBase consumes each base layer's
+// forge block while composing, so after composition this is the only record
+// of which platforms the base chain configures. The child's own forge keys
+// are not included. It returns nil when no base layer declares a forge block.
+func (h *Harness) BaseForgePlatforms() []string {
+	if len(h.baseForgePlatforms) == 0 {
+		return nil
+	}
+	platforms := make([]string, 0, len(h.baseForgePlatforms))
+	for key := range h.baseForgePlatforms {
+		platforms = append(platforms, key)
+	}
+	sort.Strings(platforms)
+	return platforms
 }
 
 // Load reads a harness YAML file from path, unmarshals it, and validates it.

@@ -9672,6 +9672,40 @@ func TestRunAgent_GitLabMissingRoleFailsClosed(t *testing.T) {
 	assert.NotContains(t, err.Error(), "openshell")
 }
 
+// TestRunAgent_FieldTypeViolationShownBeforeFileValidation pins #10184: a
+// command inlined in pre_script has no matching file, so ValidateFilesExist
+// fails before run's normal lint emission. The field-type diagnostic must
+// still be printed, so the user sees the remedy (put the command in a
+// script file) and not only the stat failure.
+func TestRunAgent_FieldTypeViolationShownBeforeFileValidation(t *testing.T) {
+	useFakeOpenshell(t)
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
+	writePolicyFixture(t, dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", "code.md"), []byte("You are a coding agent."), 0o644))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "harness", "code.yaml"),
+		[]byte("agent: agents/code.md\nrole: coder\npolicy: policies/base.yaml\npre_script: \"npm ci && npm test\"\n"),
+		0o644,
+	))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/code.yaml\n"), 0o644))
+	t.Setenv("FULLSEND_MINT_URL", "")
+
+	var buf bytes.Buffer
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	printer := ui.New(&buf)
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "validating files")
+	out := buf.String()
+	assert.Contains(t, out, "pre_script")
+	assert.Contains(t, out, "is not a path")
+	assert.Less(t, strings.Index(out, "is not a path"), strings.Index(out, "File validation failed"),
+		"the field-type diagnostic is printed before the file-validation failure")
+}
+
 // TestRunAgent_SetsEnvFromFlags verifies that run.go exports TARGET_REPO_DIR,
 // REPO_FULL_NAME, and ISSUE_NUMBER from their CLI flag values before harness
 // env validation runs. #6865.
