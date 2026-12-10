@@ -2337,7 +2337,7 @@ func (c *LiveClient) createBlobFromFile(ctx context.Context, owner, repo, path s
 func blobTooLargeError(err error, fileSize, requestSize int64) error {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity ||
-		!strings.Contains(strings.ToLower(apiErr.Message), "too large") {
+		!strings.Contains(lowerAPIErrorText(apiErr), "too large") {
 		return err
 	}
 	return fmt.Errorf("file is %d bytes (a %d-byte base64 request body), above the GitHub blob API single-request limit (observed at about 42 MB raw / 56 MB encoded; see https://github.com/fullsend-ai/fullsend/issues/10287): %w",

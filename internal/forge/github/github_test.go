@@ -8248,6 +8248,17 @@ func TestCreateBlobFromFile_TooLargeNamesSizeAndLimit(t *testing.T) {
 	assert.Equal(t, http.StatusUnprocessableEntity, apiErr.StatusCode)
 }
 
+func TestBlobTooLargeError_DetailMessageOnly(t *testing.T) {
+	apiErr := &APIError{
+		StatusCode: http.StatusUnprocessableEntity,
+		Message:    "Validation Failed",
+		Errors:     []APIErrorDetail{{Message: "Input was too large to process"}},
+	}
+	err := blobTooLargeError(apiErr, 1024, 2048)
+	assert.Contains(t, err.Error(), "single-request limit")
+	assert.ErrorIs(t, err, apiErr)
+}
+
 func TestCreateBlobFromFile_Other422Unchanged(t *testing.T) {
 	path, _ := writeBlobTestFile(t, 16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
