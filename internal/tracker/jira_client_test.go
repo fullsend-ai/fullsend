@@ -557,7 +557,7 @@ func TestJiraClient_UpdateStatusComment_PropertyError(t *testing.T) {
 func TestJiraClient_UpdateStatusComment_BodyError_NoProperty(t *testing.T) {
 	updateErr := errors.New("update denied")
 	fc := &FakeJiraClient{UpdateError: updateErr}
-	c := newTestJiraClient(t, fc, "https://acme.atlassian.net")
+	c := newTestJiraClient(t, fc, "https://jira.example.com")
 	ctx := context.Background()
 	marker := "<!-- fullsend:agent-status:run-42 -->"
 
@@ -598,7 +598,7 @@ func TestJiraClient_UpdateStatusComment_BodyError_NoProperty(t *testing.T) {
 // fails without the trim.
 func TestJiraClient_UpdateStatusComment_TrimsOverLimitMergedBody(t *testing.T) {
 	fc := &FakeJiraClient{}
-	c := newTestJiraClient(t, fc, "https://acme.atlassian.net")
+	c := newTestJiraClient(t, fc, "https://jira.example.com")
 	ctx := context.Background()
 	marker := "<!-- fullsend:agent-status:run-42 -->"
 
@@ -659,7 +659,7 @@ func tailExcerpt(s string) string {
 // closed so the trim notice and run-details tail render outside it.
 func TestJiraClient_UpdateStatusComment_TrimsOverLimitBodyInsideFence(t *testing.T) {
 	fc := &FakeJiraClient{}
-	c := newTestJiraClient(t, fc, "https://acme.atlassian.net")
+	c := newTestJiraClient(t, fc, "https://jira.example.com")
 	ctx := context.Background()
 	marker := "<!-- fullsend:agent-status:run-42 -->"
 
@@ -738,7 +738,7 @@ func TestJiraClient_FindCommentByMarkerProperty(t *testing.T) {
 // chose, so the lookup must accept the scope without rewriting storage.
 func TestJiraClient_FindCommentByMarkerProperty_MatchesRunScopedStorage(t *testing.T) {
 	fc := &FakeJiraClient{}
-	c := newTestJiraClient(t, fc, "https://acme.atlassian.net")
+	c := newTestJiraClient(t, fc, "https://jira.example.com")
 	ctx := context.Background()
 	const base = "<!-- fullsend:review-agent -->"
 
