@@ -410,27 +410,30 @@ def _role_waiting_status(body: str) -> str:
 
 
 # Only the live, unescaped marker form identifies a run's own status
-# comment, and only inside the comment's runner-controlled opening: the
-# preamble before the body's first blank line, which fullsend itself
-# writes (run marker, terminal tag, structured status header). The
-# fullsend CLI posting doors escape markers copied into agent-written
-# text (internal/statuscomment NeutralizeMarkers turns the marker's "<"
-# into "&lt;"), but not every posting door does: the fullsend-ai/agents
-# post-scripts post with gh issue comment directly, so a live marker line
-# can still appear inside their comments' agent text. A marker read only
-# in the opening is beyond that reach either way: it never counts as a
-# run here, so it can form no phantom group whose non-terminal comment
-# outranks newer genuine terminal comments.
+# comment, and only as the body's literal first line: every comment
+# shape fullsend posts (start, completion, merged result) carries the
+# marker at the very top of the body. The fullsend CLI posting doors
+# escape markers copied into agent-written text (internal/statuscomment
+# NeutralizeMarkers turns the marker's "<" into "&lt;"), but not every
+# posting door does: the fullsend-ai/agents post-scripts post with gh
+# issue comment directly, and a prompt-injected result can place a live
+# marker line anywhere below the body's first line. Reading the marker
+# only on line 1 closes every position agent text can reach, so no
+# marker there forms a phantom run group whose non-terminal comment
+# outranks newer genuine terminal comments. The residual — a live
+# marker as the whole first line of a raw gh-posted comment — is
+# inherent to that door and tracked as the cross-repo ordering item.
 _AGENT_RUN_RE = re.compile(r"<!-- fullsend:agent-status:([A-Za-z0-9_.-]+) -->")
 
 
 def _runner_opening(body: str) -> str:
     """The runner-controlled opening of a comment body: everything before
-    the first blank line. Fullsend writes the run marker, the terminal tag
-    and the structured status header there for every comment shape it
-    posts (start, completion, merged result); anything beyond the opening
-    is agent-written text, where even a live marker line must not be
-    trusted to identify a run.
+    the first blank line. Fullsend writes the terminal tag and the
+    structured status header there for every comment shape it posts
+    (start, completion, merged result), with the run marker as the
+    body's literal first line (see _AGENT_RUN_RE); anything beyond the
+    opening is agent-written text, where even a live marker line must
+    not be trusted to identify a run.
     """
     return body.split("\n\n", 1)[0]
 
@@ -443,12 +446,16 @@ def latest_agent_status(
     """Latest bot-authored agent-status comment, resolved per run.
 
     Status comments are grouped by run marker, and only the live, unescaped
-    marker form in a comment's runner-controlled opening counts (see
-    _AGENT_RUN_RE and _runner_opening): a marker quoted in an agent result
-    body was escaped by the runner at the CLI doors, and a live copy in a
-    comment posted around them never sits in the runner's opening, so
-    neither identifies a run. A run
-    is terminal when its latest comment carries the terminal tag: the merged
+    marker form as the body's literal first line counts (see _AGENT_RUN_RE):
+    a marker quoted in an agent result body was escaped by the runner at the
+    CLI doors, and a live copy smuggled into a comment posted around them
+    sits below the first line, where it identifies no run. The residual — a
+    live marker as the first line of a raw gh-posted comment — is inherent
+    to that door and tracked as the cross-repo ordering item. A run
+    is terminal when its latest comment carries the terminal tag in its
+    runner-written opening (the text before the first blank line, what
+    _runner_opening returns — a live tag quoted in agent text beyond it
+    does not end a run): the merged
     result (#9335) moves the terminal tag onto the run's result comment,
     whose creation time can postdate a later run's start, so picking the
     chronologically latest status comment would let a merged completion
@@ -470,7 +477,7 @@ def latest_agent_status(
         if not _is_agent_bot_comment(c):
             continue
         body = c.get("body") or ""
-        m = _AGENT_RUN_RE.search(_runner_opening(body))
+        m = _AGENT_RUN_RE.match(body.split("\n", 1)[0])
         if not m:
             continue
         runs.setdefault(m.group(1), []).append((idx, c))
