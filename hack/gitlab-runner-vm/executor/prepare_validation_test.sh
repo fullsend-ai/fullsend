@@ -160,6 +160,8 @@ PROBE_STATE="${FAKE_HOME}/probe-secret-exists"
 BROKEN_DIR="${FAKE_HOME}/broken-shims"
 CALL_LOG="${FAKE_HOME}/calls.log"
 LOCK_LOG="${FAKE_HOME}/lock.log"
+# Image ID the broken shim reports for `podman image inspect --format {{.Id}}`.
+IMAGE_ID="$(printf 'e%.0s' $(seq 1 64))"
 REAL_FLOCK=$(command -v flock)
 mkdir -p "${BROKEN_DIR}"
 # prune_unused_podman_storage only runs an executable podman-prune.sh; install
@@ -176,6 +178,14 @@ printf '#!/bin/sh\necho "flock $*" >> "%s"\nexec "%s" "$@"\n' \
 cat > "${BROKEN_DIR}/podman" <<PODMAN
 #!/bin/sh
 echo "podman \$*" >> "${CALL_LOG}"
+# PULL_SLEEP: a pull that stalls for that many seconds. exec so the timeout
+# in prepare.sh kills the sleep itself rather than orphaning it.
+if [ "\$1" = pull ] && [ -n "\${PULL_SLEEP:-}" ]; then
+  exec sleep "\${PULL_SLEEP}"
+fi
+case "\$*" in
+  "image inspect --format {{.Id}} -- "*) echo "${IMAGE_ID}"; exit 0 ;;
+esac
 if [ "\$1" = secret ]; then
   case "\${SECRET_FAULT}:\$2" in
     index:ls)
@@ -316,6 +326,76 @@ else
     "${prune_line:-none}" "${probe_line:-none}" "${pull_line:-none}"
   failures=$((failures + 1))
 fi
+
+echo "== image pull timeout =="
+# A stalled pull must not hold the VM's only job slot until the job times out
+# (#10202): prepare.sh fails as a runner system failure with a retry message,
+# before starting a gateway or creating the job container.
+: > "${CALL_LOG}"
+: > "${LOCK_LOG}"
+pull_rc=0
+pull_output=$(
+  cd "${FAKE_HOME}" && \
+  PATH="${BROKEN_DIR}:${SHIM_DIR}:${PATH}" \
+  HOME="${FAKE_HOME}" \
+  JOB_RESPONSE_FILE="${JOB_RESPONSE}" \
+  CUSTOM_ENV_CI_JOB_IMAGE="registry.example.com/img:latest" \
+  FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS=1 \
+  PULL_SLEEP=30 \
+  SYSTEM_FAILURE_EXIT_CODE=42 \
+  bash "${PREPARE}" 2>&1
+) || pull_rc=$?
+if [ "${pull_rc}" -ne 42 ]; then
+  printf 'FAIL     stalled pull: rc=%s, want 42: %s\n' "${pull_rc}" \
+    "$(printf '%s' "${pull_output}" | tail -1)"
+  failures=$((failures + 1))
+elif ! printf '%s' "${pull_output}" | grep -qF "ERROR: image pull did not finish in 1 seconds (FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS); retry the job"; then
+  printf 'FAIL     stalled pull: missing retry message: %s\n' \
+    "$(printf '%s' "${pull_output}" | tail -1)"
+  failures=$((failures + 1))
+elif grep -q '^podman create' "${CALL_LOG}" ||
+  tail -n +"$(first_call_line '^podman pull')" "${CALL_LOG}" | grep -q '^openshell'; then
+  printf 'FAIL     stalled pull: prepare continued after the timeout\n'
+  failures=$((failures + 1))
+elif [ "$(grep -c '^flock -u' "${LOCK_LOG}")" -lt 1 ]; then
+  printf 'FAIL     stalled pull: prune lock was not released\n'
+  failures=$((failures + 1))
+else
+  printf 'ok       stalled pull -> SYSTEM_FAILURE_EXIT_CODE with a retry message\n'
+fi
+
+echo "== last use of the job image =="
+# After a verified pull, prepare.sh records the job image's last use so
+# podman-prune.sh keeps it for the next job (#10202). Only images in
+# Fullsend's runner repository are recorded.
+LAST_USED_DIR="${FAKE_HOME}/.local/state/fullsend-gitlab-runner/image-last-used"
+run_marker_case() {
+  local label="$1" image="$2" want="$3" rc=0 output got
+  rm -rf "${LAST_USED_DIR:?}"
+  output=$(
+    cd "${FAKE_HOME}" && \
+    PATH="${BROKEN_DIR}:${SHIM_DIR}:${PATH}" \
+    HOME="${FAKE_HOME}" \
+    JOB_RESPONSE_FILE="${JOB_RESPONSE}" \
+    CUSTOM_ENV_CI_JOB_IMAGE="${image}" \
+    bash "${PREPARE}" 2>&1
+  ) || rc=$?
+  got=absent
+  [ -f "${LAST_USED_DIR}/${IMAGE_ID}" ] && got=present
+  if [ "${rc}" -ne 0 ]; then
+    printf 'FAIL     %s: rc=%s: %s\n' "${label}" "${rc}" "$(printf '%s' "${output}" | tail -1)"
+    failures=$((failures + 1))
+  elif [ "${got}" != "${want}" ]; then
+    printf 'FAIL     %s: marker %s, want %s\n' "${label}" "${got}" "${want}"
+    failures=$((failures + 1))
+  else
+    printf 'ok       %s\n' "${label}"
+  fi
+}
+run_marker_case "official runner image -> last-use marker written" \
+  "ghcr.io/fullsend-ai/fullsend-runner:dev" present
+run_marker_case "other image -> no last-use marker" \
+  "registry.example.com/img:latest" absent
 
 if [ "${failures}" -ne 0 ]; then
   echo "${failures} case(s) failed" >&2

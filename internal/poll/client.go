@@ -37,6 +37,11 @@ type GitLabClient interface {
 	// branch is pushed, so the versions reveal pushes to an open MR.
 	// Order is not significant: callers order versions by ID.
 	ListMergeRequestDiffVersions(ctx context.Context, owner, repo string, mrIID int) ([]MergeRequestDiffVersion, error)
+	// ListMergeRequestCommits returns the merge request's commits in the
+	// order the merge request commits API returns them. The fix stage's
+	// pre-dispatch iteration cap counts fix-agent commits in it, the same
+	// list run-agent-job.sh counts in the job.
+	ListMergeRequestCommits(ctx context.Context, owner, repo string, mrIID int) ([]Commit, error)
 	// ListResourceLabelEvents MUST return events in ascending ID order
 	// (the poller iterates in reverse to find the most recent "add").
 	ListResourceLabelEvents(ctx context.Context, owner, repo string, issueIID int) ([]ResourceLabelEvent, error)
@@ -166,6 +171,13 @@ type MergeRequestDiffVersion struct {
 	ID            int       `json:"id"`
 	HeadCommitSHA string    `json:"head_commit_sha"`
 	CreatedAt     time.Time `json:"created_at"`
+}
+
+// Commit is a merge request commit as returned by the merge request
+// commits API. Only the fields the fix iteration count reads are kept.
+type Commit struct {
+	ID         string `json:"id"`
+	AuthorName string `json:"author_name"`
 }
 
 // UserRef is a minimal user reference from the GitLab API.
