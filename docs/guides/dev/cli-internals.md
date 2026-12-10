@@ -555,6 +555,18 @@ Linux binary resolution for `fullsend run` and vendoring lives in `internal/bina
 | `ResolveForVendor` | Cross-compile → matching release (released CLI only) → fail (no latest) |
 | `ResolveExplicit` | Validate linux/{arch} ELF for `--fullsend-binary` |
 
+Cross-compiled binaries are built with `-trimpath` and `-ldflags "-s -w"`.
+The vendoring cross-compile also sets the `fullsend_runner` build tag
+(`binary.RunnerBuildTag`). With that tag, `internal/cli/root_runner.go`
+leaves out the installer and admin commands (`admin`, `github`, `mint`,
+`repos`, `self-update`), which workflows and agents never run from
+`.fullsend/bin/fullsend`. This keeps the vendored binary under the GitHub
+blob API's single-request size limit
+([#10287](https://github.com/fullsend-ai/fullsend/issues/10287)). A source
+tree that predates the tag builds the full CLI. The release-download
+fallback still vendors the full release binary. When an upload goes over
+the limit, `createBlobFromFile` reports the file size and the limit.
+
 `fullsend self-update` (`internal/selfupdate`) uses the release helpers in
 `internal/binary` (`ResolveLatestReleaseTag`, `FetchReleaseFile`,
 `ChecksumForAsset`, `ExtractFullsendFromTarGz`) for the current OS and
