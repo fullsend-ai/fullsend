@@ -401,13 +401,28 @@ the subsequent model requests. No model credentials or live forge installation a
 The subprocess uses temporary home, config, data and cache directories and does not inherit
 provider credentials or the developer's OpenCode configuration.
 
-Run it from the repository root with a binary matching `OPENCODE_VERSION` in the sandbox
-Containerfile. The test skips unless the binary path is supplied and fails on a version mismatch:
+CI runs it on every PR against the pinned release binary in the `test` job of `lint.yml`, and
+inside the candidate image in `sandbox-images.yml` when sandbox or runtime paths change.
+
+To run it locally on Linux x64, fetch the release pinned in the sandbox Containerfile and point
+the test at it, from the repository root. The probe expects Linux tool paths, so on macOS run it
+in a Linux container.
 
 ```bash
-OPENCODE_HOOK_PROBE_BINARY=/absolute/path/to/opencode \
+V=$(awk -F= '/^ARG OPENCODE_VERSION=/{print $2}' images/sandbox/Containerfile)
+SHA=$(awk -F= '/^ARG OPENCODE_SHA256_AMD64=/{print $2}' images/sandbox/Containerfile)
+curl -fsSL -o /tmp/opencode.tar.gz \
+  "https://github.com/anomalyco/opencode/releases/download/v${V}/opencode-linux-x64.tar.gz"
+echo "${SHA}  /tmp/opencode.tar.gz" | sha256sum -c
+tar xzf /tmp/opencode.tar.gz -C /tmp opencode
+
+OPENCODE_HOOK_PROBE_BINARY=/tmp/opencode \
   go test ./internal/runtime -run '^TestOpenCodeNativeHooks$' -count=1 -v
 ```
+
+Success ends with `--- PASS: TestOpenCodeNativeHooks`. The test skips under `-short` or when no
+binary path is supplied (a missing binary fails instead when `FULLSEND_REQUIRE_OPENCODE_PROBE=1`
+is set, as in CI), and fails when the binary's version differs from `OPENCODE_VERSION`.
 
 For a version comparison, select another binary and its exact version explicitly:
 
