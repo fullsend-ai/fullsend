@@ -484,7 +484,7 @@ func TestResolveFromLock_APIServerScriptReplayContract(t *testing.T) {
 			}
 
 			entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{tc.entry}}
-			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.NoError(t, err)
 
 			for i, s := range h.APIServers {
