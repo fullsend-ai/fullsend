@@ -99,6 +99,9 @@ var gitlabCIScaffoldLocalEnvVars = map[string]struct{}{
 	// GitLab CI OIDC id_token for Vault-backed runner secrets (ADR 0155),
 	// declared in fullsend-agent.yml and read by `fullsend run`.
 	"FULLSEND_VAULT_ID_TOKEN": {},
+	// Control job templates set this for the GitLab Runner VM executor's
+	// prepare stage (hack/gitlab-runner-vm), which skips sandbox setup.
+	"FULLSEND_RUNNER_JOB_CLASS": {},
 	// Harness/CLI: status comments target MRs rather than issues.
 	"FULLSEND_NOTE_TARGET": {},
 	// trust-ci-server-ca.sh idempotency flag.

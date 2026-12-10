@@ -331,6 +331,32 @@ func TestControlJobsFetchSingleCommit(t *testing.T) {
 	}
 }
 
+// Control-plane jobs tell the runner VM executor's prepare stage they need
+// no sandbox (#10201); the agent job must not, or it would lose its gateway.
+func TestRunnerJobClassVariable(t *testing.T) {
+	for _, tc := range []struct{ path, job, want string }{
+		{".gitlab/ci/fullsend-poll.yml", "$[[ inputs.schedule_name | expand_vars ]]", "control"},
+		{".gitlab/ci/fullsend-dispatcher.yml", gitlabDispatcherJobName, "control"},
+		{".gitlab/ci/fullsend-agent.yml", "fullsend $[[ inputs.stage | expand_vars ]] agent", ""},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var jobs map[string]any
+			gitlabLastYAMLDocument(t, tc.path, &jobs)
+			raw, ok := jobs[tc.job]
+			require.True(t, ok, "job %q must exist", tc.job)
+			job, ok := raw.(map[string]any)
+			require.True(t, ok, "job %q must be a mapping", tc.job)
+			vars, _ := job["variables"].(map[string]any)
+			got, present := vars["FULLSEND_RUNNER_JOB_CLASS"]
+			if tc.want == "" {
+				assert.False(t, present, "agent job must not set FULLSEND_RUNNER_JOB_CLASS")
+				return
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // The same operator-supplied GitHub token used by the installer must survive
 // both shipped scripts and reach the Jira poll command. No GitLab credential
 // may be substituted when the operator leaves the GitHub token unset.

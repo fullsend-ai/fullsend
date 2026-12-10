@@ -470,6 +470,58 @@ keeps its current OpenShell version and gateway config.
 
 No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 
+## Control-plane jobs
+
+These VMs are sized for sandbox agent jobs. Fullsend's control-plane jobs
+(the scheduled event, slash and Jira polls, and the webhook dispatcher) only
+call forge APIs and never create a sandbox. Route them to a runner without
+sandbox capacity with `gitlab.control_runner_tags` (see
+[Runner Configuration](../../docs/guides/getting-started/configuring-gitlab.md#runner-configuration)).
+On a VM that registers one runner with a concurrency of 1, each control job
+otherwise holds the VM that agent jobs are waiting for.
+
+The scaffold's control job templates (`.gitlab/ci/fullsend-poll.yml` and
+`.gitlab/ci/fullsend-dispatcher.yml`) set the job variable
+`FULLSEND_RUNNER_JOB_CLASS: "control"`. When a control job still lands on
+this VM, `prepare.sh` runs it but skips the sandbox setup, and logs
+`WARN: control-plane job (FULLSEND_RUNNER_JOB_CLASS=control) on a sandbox
+runner VM`. It skips:
+
+- the image prune before the pull,
+- the Podman secret store probe,
+- the per-job OpenShell gateway, including the image provenance checks in
+  [OpenShell version per job](#openshell-version-per-job),
+- the read-only gateway mTLS credential mount into the job container.
+
+It still reaps leftovers from a killed prior job, pulls the job image, records
+the image's last use for the
+[recently used runner images](#recently-used-runner-images) retention rule,
+and starts the job container. Control jobs are run, not refused, so instances
+that share one runner pool between control and agent jobs keep working.
+Recording matters because poll and dispatcher jobs are the most frequent jobs
+on a hub VM: an unrecorded image would be eligible for the hourly prune and
+every poll would pull it again.
+
+`cleanup.sh` reads the same variable (exactly `control` means a control job;
+any other value is the agent path). For a control job it skips the per-job
+image prune, because control jobs never create sandboxes. Agent jobs keep
+the per-job prune, which protects the job image and leaves reclaiming it to
+the retention rule above. It still removes the job container and tears down
+the OpenShell gateway for every job. The hourly prune timer and agent jobs
+still reclaim disk.
+
+Project-defined API-only jobs routed to the runner hub, for example a custom
+Jira retry poll or controller job, can set
+`FULLSEND_RUNNER_JOB_CLASS: "control"` in their job `variables:` to get the
+same skip. Never set it on a job that creates a sandbox: that job then has no
+OpenShell gateway and fails.
+
+Only the exact value `control` selects this path. Any other value, or no
+value (the agent template sets none), keeps the full agent setup. The
+variable is a scheduling hint, **not a security boundary**: like every job
+variable it is controlled by the job, so any job can set it. A job that sets
+it only withholds the sandbox and the gateway credentials from itself.
+
 ## Environment variables
 
 ### Shared
@@ -542,7 +594,7 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `vm.yaml` — KubeVirt VirtualMachine template (OpenShift only)
 - `vm_test.sh` — tests that vm.yaml's `bootcmd` leaves Fedora repo files usable (HTTPS `baseurl=`) before cloud-init installs packages
 - `executor/job_id.sh` — shared helper resolving the trusted job ID
-- `executor/prepare.sh` — custom executor prepare stage (reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version)
+- `executor/prepare.sh` — custom executor prepare stage (reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version; skips the prune and gateway for [control-plane jobs](#control-plane-jobs))
 - `executor/run.sh` — custom executor run stage
 - `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes)
 - `executor/gateway.sh` — shared per-job gateway helpers sourced by prepare/cleanup

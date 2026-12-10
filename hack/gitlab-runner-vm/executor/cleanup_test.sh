@@ -60,7 +60,7 @@ esac
 exit 0
 PODMAN
 printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/systemctl"
-printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/openshell"
+printf '#!/bin/sh\necho "$*" >> "%s"\nexit 0\n' "${SHIM_DIR}/openshell.log" > "${SHIM_DIR}/openshell"
 chmod +x "${SHIM_DIR}/podman" "${SHIM_DIR}/systemctl" "${SHIM_DIR}/openshell"
 
 JOB_RESPONSE="${FAKE_HOME}/job-response.json"
@@ -68,6 +68,17 @@ printf '{"id": 42, "token": "x"}\n' > "${JOB_RESPONSE}"
 STATE_DIR="${FAKE_HOME}/.local/state/gitlab-runner"
 STATE_FILE="${STATE_DIR}/container-42"
 mkdir -p "${STATE_DIR}"
+
+# Stub podman-prune.sh, the script prune_unused_podman_storage runs. It
+# records each invocation, with the image prune_unused_podman_storage passes
+# to protect from the prune, so the job-class cases can tell whether cleanup
+# pruned and which image it kept.
+PRUNE_LOG="${SHIM_DIR}/prune.log"
+OPENSHELL_LOG="${SHIM_DIR}/openshell.log"
+mkdir -p "${FAKE_HOME}/.local/lib/fullsend"
+printf '#!/bin/sh\necho "pruned keep=${FULLSEND_PODMAN_PRUNE_EXTRA_KEEP:-}" >> "%s"\nexit 0\n' "${PRUNE_LOG}" \
+  > "${FAKE_HOME}/.local/lib/fullsend/podman-prune.sh"
+chmod +x "${FAKE_HOME}/.local/lib/fullsend/podman-prune.sh"
 
 failures=0
 pass() { echo "ok       $*"; }
@@ -77,13 +88,20 @@ fail() {
 }
 
 # run_cleanup: runs cleanup.sh against the stubs; sets RC and ELAPSED.
+JOB_IMAGE="ghcr.io/fullsend-ai/fullsend-runner:dev"
 run_cleanup() {
   local start=${SECONDS}
   (
+    # JOB_CLASS_ENV unset means the job class variable is unset too.
+    unset CUSTOM_ENV_FULLSEND_RUNNER_JOB_CLASS
+    if [ -n "${JOB_CLASS_ENV+x}" ]; then
+      export CUSTOM_ENV_FULLSEND_RUNNER_JOB_CLASS="${JOB_CLASS_ENV}"
+    fi
     cd "${FAKE_HOME}" \
       && PATH="${SHIM_DIR}:${PATH}" \
         HOME="${FAKE_HOME}" \
         JOB_RESPONSE_FILE="${JOB_RESPONSE}" \
+        CUSTOM_ENV_CI_JOB_IMAGE="${JOB_IMAGE}" \
         bash "${CLEANUP}"
   ) > "${SHIM_DIR}/cleanup.out" 2>&1
   RC=$?
@@ -131,6 +149,61 @@ if [ "${RC}" -eq 0 ]; then
 else
   fail "cleanup.sh with no state file exited ${RC}: $(cat "${SHIM_DIR}/cleanup.out")"
 fi
+
+# check_job_class <label> <prunes|skips> [value]: runs cleanup with a job
+# container in place and an optional job class value (omit to leave it
+# unset), then checks the prune ran or was skipped. The container removal and
+# the gateway teardown (`openshell gateway remove`) must happen either way.
+check_job_class() {
+  local label=$1 expect=$2
+  unset JOB_CLASS_ENV
+  if [ "$#" -ge 3 ]; then
+    JOB_CLASS_ENV=$3
+  fi
+  : > "${PRUNE_LOG}"
+  : > "${OPENSHELL_LOG}"
+  echo running > "${CONTAINERS}/runner-42"
+  echo "runner-42" > "${STATE_FILE}"
+  run_cleanup
+  unset JOB_CLASS_ENV
+  if [ "${RC}" -ne 0 ]; then
+    fail "${label}: cleanup.sh exited ${RC}: $(cat "${SHIM_DIR}/cleanup.out")"
+  fi
+  if [ "${expect}" = skips ]; then
+    if [ ! -s "${PRUNE_LOG}" ]; then
+      pass "${label}: Podman storage prune is skipped"
+    else
+      fail "${label}: Podman storage prune ran"
+    fi
+  else
+    if [ ! -s "${PRUNE_LOG}" ]; then
+      fail "${label}: Podman storage prune was skipped"
+    elif grep -qxF "pruned keep=${JOB_IMAGE}" "${PRUNE_LOG}"; then
+      pass "${label}: Podman storage prune runs and keeps the job image"
+    else
+      fail "${label}: Podman storage prune did not protect the job image: $(cat "${PRUNE_LOG}")"
+    fi
+  fi
+  if [ ! -e "${CONTAINERS}/runner-42" ] && [ ! -e "${STATE_FILE}" ]; then
+    pass "${label}: job container is still removed"
+  else
+    fail "${label}: job container or state file was left behind"
+  fi
+  if grep -Fq 'gateway remove openshell' "${OPENSHELL_LOG}"; then
+    pass "${label}: gateway teardown still runs"
+  else
+    fail "${label}: gateway teardown did not run"
+  fi
+}
+
+echo "== job class decides whether cleanup prunes Podman storage (#10201, #10202) =="
+check_job_class "control job" skips control
+check_job_class "unset job class" prunes
+check_job_class "empty job class" prunes ""
+check_job_class "agent job" prunes agent
+check_job_class "unknown job class" prunes garbage
+check_job_class "Control (wrong case)" prunes Control
+check_job_class "control with trailing space" prunes "control "
 
 if [ "${failures}" -ne 0 ]; then
   echo "${failures} case(s) failed" >&2

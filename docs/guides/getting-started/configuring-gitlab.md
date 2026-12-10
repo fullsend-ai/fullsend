@@ -2117,6 +2117,12 @@ fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 Until such a fleet exists, the only way to run control jobs is on the
 sandbox fleet. Expect agent jobs to wait longer while they share it.
 
+If control jobs still reach a sandbox runner VM, its executor runs them
+without the sandbox setup and logs a warning, but still records their
+runner image for image retention. See
+[Control-plane jobs](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md#control-plane-jobs)
+in the GitLab Runner VM README.
+
 > **Migration note.** Upgrading an existing install that only had the
 > legacy `gitlab.runner_tags` key changes the poll job's default: the
 > value still resolves to `gitlab.agent_runner_tags` for rendering the

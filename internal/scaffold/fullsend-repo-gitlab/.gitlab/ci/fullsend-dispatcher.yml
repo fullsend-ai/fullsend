@@ -55,6 +55,10 @@
     # commits than that. A project, group or instance GIT_DEPTH CI/CD
     # variable still takes precedence over this one.
     GIT_DEPTH: "1"
+    # Tells the GitLab Runner VM executor (hack/gitlab-runner-vm) that this
+    # job needs no OpenShell sandbox, so a misrouted control job skips the
+    # sandbox setup. A hint for the runner, not a security boundary (#10201).
+    FULLSEND_RUNNER_JOB_CLASS: "control"
   before_script:
     # Clear the trace-context signing seed first, so the before_script and
     # script commands after it do not inherit it. GitLab passes a

@@ -397,6 +397,84 @@ run_marker_case "official runner image -> last-use marker written" \
 run_marker_case "other image -> no last-use marker" \
   "registry.example.com/img:latest" absent
 
+echo "== job class =="
+# Control-plane jobs set FULLSEND_RUNNER_JOB_CLASS=control (#10201) and skip
+# the prune, the secret probe, the OpenShell gateway with its provenance
+# lookups, and the gateway credential mount, but still get a pulled image, a
+# started job container and the image's last-use record (#10202), so the
+# retention rule keeps the image that poll and dispatcher jobs reuse. Any other value, or none, must keep the agent path.
+# A logging curl shim makes the provenance lookups visible in CALL_LOG.
+CLASS_DIR="${FAKE_HOME}/class-shims"
+mkdir -p "${CLASS_DIR}" "${FAKE_HOME}/.config/openshell"
+: > "${FAKE_HOME}/.config/openshell/active_gateway"
+cat > "${CLASS_DIR}/curl" <<CLASSCURL
+#!/bin/sh
+echo "curl" >> "${CALL_LOG}"
+exec "${SHIM_DIR}/curl" "\$@"
+CLASSCURL
+chmod +x "${CLASS_DIR}/curl"
+
+# run_class_case <label> <want: agent|control> [FULLSEND_RUNNER_JOB_CLASS value]
+# With no third argument the variable is unset.
+run_class_case() {
+  local label="$1" want="$2" rc=0 output problem=""
+  local class_env=(-u CUSTOM_ENV_FULLSEND_RUNNER_JOB_CLASS)
+  [ "$#" -ge 3 ] && class_env=("CUSTOM_ENV_FULLSEND_RUNNER_JOB_CLASS=$3")
+  : > "${CALL_LOG}"
+  rm -rf "${LAST_USED_DIR:?}"
+  output=$(
+    cd "${FAKE_HOME}" && \
+    PATH="${CLASS_DIR}:${BROKEN_DIR}:${SHIM_DIR}:${PATH}" \
+    HOME="${FAKE_HOME}" \
+    JOB_RESPONSE_FILE="${JOB_RESPONSE}" \
+    CUSTOM_ENV_CI_JOB_IMAGE="ghcr.io/fullsend-ai/fullsend-runner:dev" \
+    env -u SECRET_FAULT "${class_env[@]}" bash "${PREPARE}" 2>&1
+  ) || rc=$?
+
+  if [ "${rc}" -ne 0 ]; then
+    problem="rc=${rc}: $(printf '%s' "${output}" | tail -1)"
+  elif ! grep -q '^podman pull' "${CALL_LOG}" || ! grep -q '^podman create' "${CALL_LOG}" ||
+    ! grep -q '^podman start' "${CALL_LOG}"; then
+    problem="image pull or job container create/start is missing"
+  elif [ ! -f "${LAST_USED_DIR}/${IMAGE_ID}" ]; then
+    problem="image last-use marker was not recorded"
+  elif [ "${want}" = control ]; then
+    if grep -qE '^(prune|podman secret|curl)' "${CALL_LOG}"; then
+      problem="sandbox setup ran: $(grep -E '^(prune|podman secret|curl)' "${CALL_LOG}" | head -n 1)"
+    elif grep '^podman create' "${CALL_LOG}" | grep -q '/root/.config/openshell'; then
+      problem="gateway credentials were mounted"
+    elif ! printf '%s' "${output}" | grep -qF 'see "Control-plane jobs" in hack/gitlab-runner-vm/README.md'; then
+      problem="missing control-plane warning"
+    fi
+  else
+    if ! grep -q '^prune$' "${CALL_LOG}" || ! grep -q '^podman secret create' "${CALL_LOG}"; then
+      problem="prune or secret probe did not run"
+    elif ! grep -q '^curl$' "${CALL_LOG}"; then
+      problem="gateway provenance checks did not run"
+    elif ! grep '^podman create' "${CALL_LOG}" | grep -q '/root/.config/openshell'; then
+      problem="gateway credentials were not mounted"
+    elif printf '%s' "${output}" | grep -q 'control-plane job'; then
+      problem="agent job got the control-plane warning"
+    fi
+  fi
+
+  if [ -z "${problem}" ]; then
+    printf 'ok       %s\n' "${label}"
+  else
+    printf 'FAIL     %s: %s\n' "${label}" "${problem}"
+    failures=$((failures + 1))
+  fi
+}
+
+run_class_case "class=control -> sandbox setup skipped" control control
+run_class_case "class unset -> agent path" agent
+run_class_case "class=agent -> agent path" agent agent
+run_class_case "class empty -> agent path" agent ""
+# Exact match only: anything else fails closed to the agent path.
+run_class_case "class=Control -> agent path" agent Control
+run_class_case "class='control ' -> agent path" agent "control "
+run_class_case "class=garbage -> agent path" agent garbage
+
 if [ "${failures}" -ne 0 ]; then
   echo "${failures} case(s) failed" >&2
   exit 1

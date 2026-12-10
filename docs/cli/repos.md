@@ -2115,11 +2115,14 @@ fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 `gitlab.control_runner_tags` must **not** include `fullsend-gitlab-runner`
 or any other `gitlab.agent_runner_tags` value that targets the sandbox
 executor. Control jobs (the poll jobs and the webhook dispatcher) only call
-APIs. On sandbox runners, each one pays the full per-job sandbox setup and
-makes GitHub API lookups, and agent jobs queue behind them. Use the tag of
-the instance's general-purpose shared runners, or of a separate lightweight
-control fleet such as `fullsend-api` above. See
-[Runner Configuration](../guides/getting-started/configuring-gitlab.md#runner-configuration).
+APIs. Control jobs on a sandbox runner VM skip sandbox setup and image
+provenance lookups, but still have their runner image recorded for image
+retention, and they still occupy runner capacity that agent jobs wait for.
+Use the tag of the instance's general-purpose shared runners, or
+of a separate lightweight control fleet such as `fullsend-api` above. See
+[Runner Configuration](../guides/getting-started/configuring-gitlab.md#runner-configuration)
+and
+[Control-plane jobs](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md#control-plane-jobs).
 
 Opt one GitLab project in to a "Minimum role to use pipeline variables"
 weaker than "No one allowed". The field is accepted only on a concrete GitLab

@@ -15,6 +15,35 @@ if [[ "${IMAGE}" == -* ]]; then
   exit 1
 fi
 
+# Job class (#10201). The scaffold's control-plane jobs (poll and webhook
+# dispatcher) set FULLSEND_RUNNER_JOB_CLASS=control in their CI template,
+# which this stage sees as CUSTOM_ENV_FULLSEND_RUNNER_JOB_CLASS. Those jobs
+# only call forge APIs and never create a sandbox, so they skip the image
+# prune, the Podman secret probe, the per-job OpenShell gateway (with its
+# image provenance checks) and the gateway credential mount. They still get
+# the leftover reap, the prune lock, the pull, a job container, and the
+# record of the image's last use that podman-prune.sh's retention relies on.
+# This is NOT a security boundary. Like every CUSTOM_ENV_* value it is
+# job-controlled, so any job can claim either class. It only spares
+# control jobs routed here by misconfiguration the sandbox setup cost; a
+# job that claims "control" only withholds the sandbox from itself. Any
+# other value, or none, keeps the full agent path (fail closed to the
+# pre-#10201 behavior).
+JOB_CLASS=agent
+case "${CUSTOM_ENV_FULLSEND_RUNNER_JOB_CLASS:-}" in
+  control)
+    JOB_CLASS=control
+    echo "WARN: control-plane job (FULLSEND_RUNNER_JOB_CLASS=control) on a sandbox runner VM;" \
+      "skipping OpenShell gateway setup. Route control jobs to a runner without sandbox" \
+      "capacity with gitlab.control_runner_tags; see \"Control-plane jobs\" in" \
+      "hack/gitlab-runner-vm/README.md" >&2
+    ;;
+  ""|agent) ;;
+  *)
+    echo "WARN: unknown FULLSEND_RUNNER_JOB_CLASS value; treating the job as an agent job" >&2
+    ;;
+esac
+
 # shellcheck source=job_id.sh
 source "$(dirname "${BASH_SOURCE[0]}")/job_id.sh"
 JOB_ID=$(resolve_job_id) || {
@@ -106,37 +135,44 @@ fi
 acquire_podman_prune_lock
 trap release_podman_prune_lock EXIT
 
-# Reclaim unused images so this pull has disk headroom (#7663). Protect this
-# job's own image: the keep-file only lists the provision-time warm cache,
-# and `podman images` lists newest-first, so a cached copy of ${IMAGE} could
-# otherwise be the first rmi target right before the pull below needs it.
-prune_unused_podman_storage "${IMAGE}"
+if [ "${JOB_CLASS}" = agent ]; then
+  # Reclaim unused images so this pull has disk headroom (#7663). Protect
+  # this job's own image: the keep-file only lists the provision-time warm
+  # cache, and `podman images` lists newest-first, so a cached copy of
+  # ${IMAGE} could otherwise be the first rmi target right before the pull
+  # below needs it. Control jobs skip this; cleanup.sh skips it for them too
+  # (it keeps the runner image cached), and the hourly timer and agent jobs
+  # still prune.
+  prune_unused_podman_storage "${IMAGE}"
 
-# OpenShell creates a Podman secret for every sandbox. If Podman's secret
-# store is unreadable — e.g. secrets/secrets.json or
-# secrets/filedriver/secretsdata.json under the storage root truncated to
-# zero bytes — every sandbox creation fails with "unexpected end of JSON
-# input", while jobs that never create a sandbox still pass (#9675). A
-# truncated secretsdata.json does not break `podman secret ls`, so probe with
-# a throwaway secret create and rm, the same write OpenShell does per
-# sandbox. Fail prepare as a runner system failure so GitLab reports a runner
-# fault instead of a script failure (a job with `retry: when:
-# runner_system_failure` can then land on another VM), and do it before the
-# image pull. Run it inside the prune-lock section, after the prune and before
-# the pull: the EXIT trap above releases the lock if the probe fails.
-# The probe name is fixed per job, so a probe left by an earlier attempt of
-# this job (create succeeded, rm failed or prepare was killed in between)
-# would make this create fail on a healthy store. Remove any leftover first;
-# a failure here is ignored because the create below reports a real fault.
-# SYSTEM_FAILURE_EXIT_CODE is set by GitLab Runner; fall back to 1.
-secret_probe="fullsend-secret-probe-${JOB_ID}"
-timeout --kill-after=5 30 podman secret rm "${secret_probe}" >/dev/null 2>&1 || true
-if ! secret_err=$(timeout --kill-after=5 30 podman secret create "${secret_probe}" - <<<x 2>&1 >/dev/null) ||
-  ! secret_err=$(timeout --kill-after=5 30 podman secret rm "${secret_probe}" 2>&1 >/dev/null); then
-  echo "ERROR: Podman secret store is unusable on this runner VM: ${secret_err:-podman secret create/rm probe failed}" >&2
-  echo "ERROR: OpenShell cannot create sandboxes until it is repaired; see" \
-    "\"Repairing the Podman secret store\" in hack/gitlab-runner-vm/README.md" >&2
-  exit "${SYSTEM_FAILURE_EXIT_CODE:-1}"
+  # OpenShell creates a Podman secret for every sandbox. If Podman's secret
+  # store is unreadable — e.g. secrets/secrets.json or
+  # secrets/filedriver/secretsdata.json under the storage root truncated to
+  # zero bytes — every sandbox creation fails with "unexpected end of JSON
+  # input", while jobs that never create a sandbox still pass (#9675). A
+  # truncated secretsdata.json does not break `podman secret ls`, so probe
+  # with a throwaway secret create and rm, the same write OpenShell does per
+  # sandbox. Fail prepare as a runner system failure so GitLab reports a
+  # runner fault instead of a script failure (a job with `retry: when:
+  # runner_system_failure` can then land on another VM), and do it before
+  # the image pull. Run it inside the prune-lock section, after the prune
+  # and before the pull: the EXIT trap above releases the lock if the probe
+  # fails.
+  # The probe name is fixed per job, so a probe left by an earlier attempt
+  # of this job (create succeeded, rm failed or prepare was killed in
+  # between) would make this create fail on a healthy store. Remove any
+  # leftover first; a failure here is ignored because the create below
+  # reports a real fault.
+  # SYSTEM_FAILURE_EXIT_CODE is set by GitLab Runner; fall back to 1.
+  secret_probe="fullsend-secret-probe-${JOB_ID}"
+  timeout --kill-after=5 30 podman secret rm "${secret_probe}" >/dev/null 2>&1 || true
+  if ! secret_err=$(timeout --kill-after=5 30 podman secret create "${secret_probe}" - <<<x 2>&1 >/dev/null) ||
+    ! secret_err=$(timeout --kill-after=5 30 podman secret rm "${secret_probe}" 2>&1 >/dev/null); then
+    echo "ERROR: Podman secret store is unusable on this runner VM: ${secret_err:-podman secret create/rm probe failed}" >&2
+    echo "ERROR: OpenShell cannot create sandboxes until it is repaired; see" \
+      "\"Repairing the Podman secret store\" in hack/gitlab-runner-vm/README.md" >&2
+    exit "${SYSTEM_FAILURE_EXIT_CODE:-1}"
+  fi
 fi
 
 # Bound the pull: on a slow registry path an unbounded pull holds this VM's
@@ -160,23 +196,29 @@ elif [ "${pull_rc}" -ne 0 ]; then
   exit "${pull_rc}"
 fi
 
-ensure_job_openshell_gateway "${IMAGE}" || {
-  echo "ERROR: failed to start a per-job OpenShell gateway" >&2
-  exit 1
-}
+if [ "${JOB_CLASS}" = agent ]; then
+  ensure_job_openshell_gateway "${IMAGE}" || {
+    echo "ERROR: failed to start a per-job OpenShell gateway" >&2
+    exit 1
+  }
+fi
 
-# The image passed the provenance check above: record its use so
-# podman-prune.sh keeps it for the next job (#10202).
+# Record the image's use so podman-prune.sh keeps it for the next job
+# (#10202). Every job class records it: agent jobs after the provenance check
+# in ensure_job_openshell_gateway above, control jobs (which skip the gateway)
+# straight after the pull. Poll and dispatcher jobs are the most frequent jobs
+# on a hub VM, so an unrecorded image would be pruned and pulled on every poll.
 record_image_last_used "${IMAGE}"
 
 # --network=host is required so the container can reach the OpenShell gateway.
 # The host CA trust bundle is injected into containers via the OCI createRuntime
 # hook (install_ca_hook in setup.sh). Gateway mTLS credentials are mounted
-# read-only from the runner user's OpenShell config.
+# read-only from the runner user's OpenShell config, for agent jobs only:
+# control jobs get no gateway and do not need them.
 OPENSHELL_CONFIG="${HOME}/.config/openshell"
 
 OPENSHELL_MOUNT=()
-if [ -d "${OPENSHELL_CONFIG}" ]; then
+if [ "${JOB_CLASS}" = agent ] && [ -d "${OPENSHELL_CONFIG}" ]; then
   OPENSHELL_STAGING="${STATE_DIR}/openshell-${JOB_ID}"
   stage_openshell_config "${OPENSHELL_CONFIG}" "${OPENSHELL_STAGING}" || {
     echo "ERROR: could not stage ${OPENSHELL_CONFIG} for the job container (openshell-gateway.service: $(openshell_gateway_state))" >&2
