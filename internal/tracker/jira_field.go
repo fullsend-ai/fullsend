@@ -477,7 +477,8 @@ func getJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 // setJiraHiddenFields writes hidden fields to their issue entity
 // properties, leaving every other property unchanged. Jira has no batch
 // call for entity properties, so each changed field is its own request.
-// The issue is read once, and authorized, before the first write.
+// The issue is read once, and authorized, before the first write. A
+// failure after an earlier field was written returns a *PartialFieldsError.
 func setJiraHiddenFields(ctx context.Context, fc jiraFieldClient, key string, specs []FieldSpec, parsed []any, authorize ProjectAuthorizer) ([]*FieldValue, error) {
 	vals, err := fc.GetIssueFieldValues(ctx, key)
 	if err != nil {
@@ -489,10 +490,17 @@ func setJiraHiddenFields(ctx context.Context, fc jiraFieldClient, key string, sp
 		}
 	}
 	results := make([]*FieldValue, len(specs))
+	var applied []string
 	for i, spec := range specs {
 		result, err := setJiraHiddenField(ctx, fc, key, spec, parsed[i])
 		if err != nil {
+			if len(applied) > 0 {
+				return nil, &PartialFieldsError{Applied: applied, Failed: spec.Name, Err: err}
+			}
 			return nil, err
+		}
+		if result.Changed {
+			applied = append(applied, spec.Name)
 		}
 		results[i] = result
 	}

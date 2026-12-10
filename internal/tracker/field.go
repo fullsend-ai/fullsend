@@ -72,6 +72,37 @@ var ErrFieldInvalid = errors.New("invalid field value")
 // IsFieldInvalid reports whether err satisfies ErrFieldInvalid.
 func IsFieldInvalid(err error) bool { return errors.Is(err, ErrFieldInvalid) }
 
+// PartialFieldsError is returned by SetIssueFields when an update failed
+// after at least one field was already written, so the change is partly
+// applied. It names the fields written and the field that failed, and
+// wraps the cause, so errors.Is and the Is* helpers see the cause (for
+// example IsFieldInvalid). A call that fails before any write returns the
+// plain cause instead.
+type PartialFieldsError struct {
+	// Applied names the fields written before the failure, in order.
+	Applied []string
+	// Failed names the field whose write failed.
+	Failed string
+	// Err is the underlying cause.
+	Err error
+}
+
+func (e *PartialFieldsError) Error() string {
+	quoted := make([]string, len(e.Applied))
+	for i, name := range e.Applied {
+		quoted[i] = fmt.Sprintf("%q", name)
+	}
+	return fmt.Sprintf("partially applied: field(s) %s written, then field %q failed: %v", strings.Join(quoted, ", "), e.Failed, e.Err)
+}
+
+func (e *PartialFieldsError) Unwrap() error { return e.Err }
+
+// IsPartialFields reports whether err is a PartialFieldsError.
+func IsPartialFields(err error) bool {
+	var p *PartialFieldsError
+	return errors.As(err, &p)
+}
+
 // FieldSpec identifies a field of an issue.
 type FieldSpec struct {
 	// Name is the field's name. For a visible field it is the tracker's
@@ -142,7 +173,8 @@ type FieldAssignment struct {
 // before the first update is sent. Visible fields are written in one
 // request, so they are never partially applied; hidden fields are stored
 // one by one, so an update that fails midway leaves the earlier ones
-// written.
+// written, and the error is a *PartialFieldsError naming the fields
+// written and the one that failed.
 //
 // Authorizing the issue's project against the caller's allowlist is the
 // caller's job. SetIssueFields calls a non-nil authorize with the project

@@ -32,9 +32,11 @@ type FakeJiraFields struct {
 	FieldWrites int
 	UpdateError error
 	// PropertyWrites counts SetEntityProperty calls that were applied;
-	// PropertyError, when non-nil, is returned by SetEntityProperty instead.
-	PropertyWrites int
-	PropertyError  error
+	// PropertyError, when non-nil, is returned by SetEntityProperty instead
+	// once PropertyErrorAfter writes have been applied (0 fails the first).
+	PropertyWrites     int
+	PropertyError      error
+	PropertyErrorAfter int
 	// Requests records every field API call, by method name, in order.
 	Requests []string
 }
@@ -147,7 +149,7 @@ func (f *FakeJiraClient) GetEntityProperty(_ context.Context, issueIDOrKey, prop
 func (f *FakeJiraClient) SetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string, value any) error {
 	s := f.fields()
 	s.Requests = append(s.Requests, "SetEntityProperty")
-	if s.PropertyError != nil {
+	if s.PropertyError != nil && s.PropertyWrites >= s.PropertyErrorAfter {
 		return s.PropertyError
 	}
 	if _, err := f.GetIssue(ctx, issueIDOrKey); err != nil {

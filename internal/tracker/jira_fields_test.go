@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -209,4 +210,51 @@ func TestJiraSetIssueFields_ProviderRejectionNamesFields(t *testing.T) {
 	}, nil)
 	assert.True(t, IsFieldInvalid(err))
 	assert.Contains(t, err.Error(), `"Reach", "Notes"`)
+}
+
+func TestJiraSetIssueFields_HiddenPartialApplication(t *testing.T) {
+	assignments := []FieldAssignment{
+		{Spec: FieldSpec{Name: "first", Type: FieldString, Hidden: true}, Value: "a"},
+		{Spec: FieldSpec{Name: "second", Type: FieldString, Hidden: true}, Value: "b"},
+		{Spec: FieldSpec{Name: "third", Type: FieldString, Hidden: true}, Value: "c"},
+	}
+
+	t.Run("later write fails after an earlier one", func(t *testing.T) {
+		jc, fake := newFieldFake(t)
+		fake.FieldState.PropertyError = fmt.Errorf("put: %w", &jira.APIError{StatusCode: http.StatusBadRequest, Message: "bad value"})
+		fake.FieldState.PropertyErrorAfter = 1
+		_, err := jc.SetIssueFields(context.Background(), "PROJ", 5, assignments, nil)
+		require.Error(t, err)
+		var partial *PartialFieldsError
+		require.ErrorAs(t, err, &partial)
+		assert.True(t, IsPartialFields(err))
+		assert.Equal(t, []string{"first"}, partial.Applied)
+		assert.Equal(t, "second", partial.Failed)
+		assert.True(t, IsFieldInvalid(err), "the cause is kept")
+		assert.Contains(t, err.Error(), "partially applied")
+		assert.Contains(t, err.Error(), `"first"`)
+		assert.Contains(t, err.Error(), `"second"`)
+		assert.Equal(t, 1, fake.FieldState.PropertyWrites)
+	})
+
+	t.Run("first write fails with nothing applied", func(t *testing.T) {
+		jc, fake := newFieldFake(t)
+		fake.FieldState.PropertyError = fmt.Errorf("put: %w", &jira.APIError{StatusCode: http.StatusBadRequest, Message: "bad value"})
+		_, err := jc.SetIssueFields(context.Background(), "PROJ", 5, assignments, nil)
+		require.Error(t, err)
+		assert.False(t, IsPartialFields(err))
+		assert.True(t, IsFieldInvalid(err))
+		assert.Zero(t, fake.FieldState.PropertyWrites)
+	})
+
+	t.Run("unchanged earlier fields are not reported as applied", func(t *testing.T) {
+		jc, fake := newFieldFake(t)
+		_, err := jc.SetIssueFields(context.Background(), "PROJ", 5, assignments[:1], nil)
+		require.NoError(t, err)
+		fake.FieldState.PropertyError = errors.New("boom")
+		fake.FieldState.PropertyErrorAfter = fake.FieldState.PropertyWrites
+		_, err = jc.SetIssueFields(context.Background(), "PROJ", 5, assignments, nil)
+		require.Error(t, err)
+		assert.False(t, IsPartialFields(err), "the first field was already stored, so nothing was written by this call")
+	})
 }

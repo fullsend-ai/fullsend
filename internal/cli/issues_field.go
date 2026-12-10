@@ -176,7 +176,8 @@ type. Quote the flag so the shell keeps spaces, e.g.
 Visible fields are written in one request, so the change is never
 partially applied. Hidden fields are stored one by one, because Jira has no
 batch call for entity properties; if a request fails midway, the fields
-before it stay written, and repeating the command finishes the rest.
+before it stay written, the error names them and the field that failed,
+and repeating the command finishes the rest.
 
 The project must be allowed by the Jira connection's allowed_targets,
 checked before any request is sent. The issue's current project, which

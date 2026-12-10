@@ -420,3 +420,19 @@ func TestRunIssuesSetFields_LegacyAndCanonicalEndpointsOverHTTP(t *testing.T) {
 		`PUT /issue/PROJ-5 {"fields":{"customfield_1":8,"customfield_2":"ready"}}`,
 	}, results["legacy"])
 }
+
+func TestRunIssuesSetFields_HiddenPartialApplication(t *testing.T) {
+	client, fake := newFieldJiraFake(t)
+	fake.FieldState.PropertyError = fmt.Errorf("put: %w", &jira.APIError{StatusCode: http.StatusBadRequest, Message: "bad value"})
+	fake.FieldState.PropertyErrorAfter = 1
+	var out bytes.Buffer
+	cfg := fieldCfg(client, &out, "first:string=a", "second:string=b")
+	cfg.hidden = true
+	cfg.testConfigReader = jiraCreateConfig(t, "PROJ", "PROJ")
+	err := runIssuesSetFields(context.Background(), &cfg)
+	assertExitCode(t, err, FieldInvalidExitCode)
+	assert.Contains(t, err.Error(), "partially applied")
+	assert.Contains(t, err.Error(), `"first"`)
+	assert.Contains(t, err.Error(), `field "second" failed`)
+	assert.Equal(t, 1, fake.FieldState.PropertyWrites)
+}

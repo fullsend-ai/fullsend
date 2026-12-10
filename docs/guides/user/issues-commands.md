@@ -1005,7 +1005,9 @@ rather than reporting an unchecked value as valid.
   field, and writes nothing. Visible fields are written in one request, so
   the change is never partly applied. Jira has no batch call for entity
   properties, so hidden fields are stored one request each. If one of those
-  requests fails midway, the earlier fields stay written. Repeat the
+  requests fails midway, the earlier fields stay written. The error says
+  "partially applied" and names the fields already written and the field
+  that failed; it keeps the exit code of the underlying cause. Repeat the
   command to finish the rest.
 - **Resolution inside the operation.** The CLI looks the fields up while it
   runs the command. A visible Jira field is matched by display name, or by
