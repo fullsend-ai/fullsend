@@ -116,9 +116,21 @@ repository to other repositories.
   - On a schedule, it runs `repos status`. When drift occurs, it opens one
     issue or updates that issue.
   - It installs the CLI release that agrees with `fullsend_ref`.
+  - Apply and the two checks are in different reusable workflows. GitHub
+    examines the permissions of each job in a called workflow, also of a job
+    that does not run. If one reusable workflow holds all the jobs, each caller
+    must give the permissions of all the jobs.
+  - The status check has a concurrency group. Without it, two runs at the same
+    time can open two drift issues.
+  - The job writes the dry-run comment and the drift issue with its own
+    `GITHUB_TOKEN`. It does not use the mint token for these writes.
 - **Installer role.** The mint adds an `installer` role with two levels. The
-  `read` level is for dry runs and status checks. The `write` level is for
-  apply, with the Contents, Pull requests, Workflows, Variables and Secrets
+  `read` level is for dry runs and status checks. It has read access to
+  Metadata, Contents, Pull requests, Workflows, Variables and Secrets. The
+  dry run and `repos status` examine which secrets the repository has. Without
+  Secrets read access, both commands fail with an HTTP 403 error. This access
+  shows the names and dates of secrets, not their values. The `write` level is
+  for apply, with the Contents, Pull requests, Workflows, Variables and Secrets
   permissions. The mint gives `write` only to the reusable apply workflow from
   `fullsend-ai/fullsend`. That workflow must run on a push to the default
   branch. The token is only for the calling repository. When a manifest lists
@@ -184,7 +196,14 @@ repository to other repositories.
 - **Secrets are not in git.** The workflow writes only secret values that it
   can calculate or that it already has. It does not make credentials. The dry
   run and `repos status` show missing secrets. An admin supplies each missing
-  secret one time.
+  secret one time. Apply does not need the inference key. When the secret
+  exists, install uses it again and does not change it.
+- **Declare each value that the check must protect.** `repos status` compares
+  the repository only with the values that `repos.yaml` declares. When
+  `repos.yaml` does not declare a value, status does not show a manual change
+  to it. For example, status does not show a change to `FULLSEND_APP_SET` when
+  the entry has no `app_set`. A repository that must keep its App set declares
+  `app_set` in `repos.yaml`.
 
 Admins can continue to run `repos install` directly. The scheduled status check
 then shows each difference from `repos.yaml`.
