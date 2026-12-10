@@ -25,6 +25,7 @@ forge: github                        # Hosting platform: github, gitlab, forgejo
 
 # ── Operations ───────────────────────────────────────────────
 kill_switch: false                   # Emergency stop — disables all agent dispatch when true
+resolve_fixed_threads: false         # Resolve review threads when agent confirms findings are fixed (opt-in)
 
 # ── Runtime ──────────────────────────────────────────────────
 runtime: claude                      # Default agent runtime: claude, pi, codex, opencode
@@ -220,6 +221,16 @@ comments were removed (#9334); every result is posted as a new comment. The
 `fullsend post-comment`, `fullsend post-review`) stays as a hidden no-op so
 pre-cleanup post-scripts keep working; it is not listed in `--help` and no
 removal release is scheduled yet.
+
+### `resolve_fixed_threads`
+
+Controls whether `post-review` resolves inline pull request review threads when
+the review agent explicitly reports findings as resolved by change via
+`dispositions` with non-empty rationale and evidence. Default is `false` (threads remain open).
+Can be overridden on the command line via `--resolve-fixed-threads`. Uses pointer
+semantics in the layered config system — `nil` (omitted) falls through to parent.
+Appears under `resolve_fixed_threads` in `fullsend config effective` (`EffectiveYAML`)
+output to reflect the resolved setting.
 
 ### `runtime`
 

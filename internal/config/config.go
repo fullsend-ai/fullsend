@@ -1174,8 +1174,12 @@ type perRepoConfig struct {
 	KillSwitch *bool           `yaml:"kill_switch,omitempty"`
 	Runtime    string          `yaml:"runtime,omitempty"`
 
-	Roles  []string     `yaml:"roles,omitempty"`
-	Agents []AgentEntry `yaml:"agents,omitempty"`
+	// ResolveFixedThreads controls whether review agent runs resolve fixed
+	// inline review threads when a finding is resolved by change. When nil
+	// (omitted), falls through to parent (code default false — opt-in).
+	ResolveFixedThreads *bool        `yaml:"resolve_fixed_threads,omitempty"`
+	Roles               []string     `yaml:"roles,omitempty"`
+	Agents              []AgentEntry `yaml:"agents,omitempty"`
 	// AllowedRemoteResources holds the locally-set allowed remote
 	// resource prefixes. MarshalYAML preserves the nil-vs-empty
 	// distinction: nil (unset) is omitted, empty (deny-all) is
@@ -1350,6 +1354,7 @@ type perRepoConfigMarshal struct {
 	Tracker                *TrackingConfig             `yaml:"tracker,omitempty"`
 	KillSwitch             *bool                       `yaml:"kill_switch,omitempty"`
 	Runtime                string                      `yaml:"runtime,omitempty"`
+	ResolveFixedThreads    *bool                       `yaml:"resolve_fixed_threads,omitempty"`
 	Roles                  *[]string                   `yaml:"roles,omitempty"`
 	Agents                 []AgentEntry                `yaml:"agents,omitempty"`
 	AllowedRemoteResources *[]string                   `yaml:"allowed_remote_resources,omitempty"`
@@ -1379,6 +1384,7 @@ func (c *perRepoConfig) MarshalYAML() (interface{}, error) {
 		Tracker:             c.Tracker,
 		KillSwitch:          c.KillSwitch,
 		Runtime:             c.Runtime,
+		ResolveFixedThreads: c.ResolveFixedThreads,
 		Agents:              c.Agents,
 		StatusNotifications: c.Notifications,
 		MintURL:             c.MintURL,

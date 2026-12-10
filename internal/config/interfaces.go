@@ -77,6 +77,7 @@ type PerRepoConfigReader interface {
 	// "the file resolves to the default" (e.g. fullsend run's
 	// warn-and-skip-minting fallback) use this instead of ConfigMintURL.
 	ConfigMintURLFromFile() string
+	ConfigResolveFixedThreads() bool
 	ConfigInferenceProvider() string
 	ConfigInferenceProject() string
 	ConfigInferenceRegion() string
@@ -145,6 +146,7 @@ type PerRepoConfigWriter interface {
 	SetRoles([]string)
 	SetRuntime(string)
 	SetMintURL(string)
+	SetResolveFixedThreads(bool)
 	SetInferenceProvider(string)
 	SetInferenceProject(string)
 	SetInferenceRegion(string)
@@ -469,6 +471,19 @@ func (c *perRepoConfig) ConfigForge() string {
 	return ""
 }
 
+// ConfigResolveFixedThreads reports whether review runs should resolve
+// fixed review threads. ResolveFixedThreads is a *bool: nil falls through
+// to parent, non-nil is the local decision. Code default is false (opt-in).
+func (c *perRepoConfig) ConfigResolveFixedThreads() bool {
+	if c.ResolveFixedThreads != nil {
+		return *c.ResolveFixedThreads
+	}
+	if c.parent != nil {
+		return c.parent.ConfigResolveFixedThreads()
+	}
+	return false
+}
+
 // ConfigTracker returns the provider selected by the tracker mapping
 // ("github", "gitlab", "jira"), or "" when none is selected. It is the
 // default for `fullsend issues` commands' --tracker flag when that flag
@@ -685,6 +700,10 @@ func (c *perRepoConfig) SetRoles(roles []string) { c.Roles = roles }
 
 // SetRuntime replaces the configured agent runtime.
 func (c *perRepoConfig) SetRuntime(runtime string) { c.Runtime = runtime }
+
+// SetResolveFixedThreads sets whether review runs resolve fixed review threads.
+// Stores a *bool so that explicit values are distinguishable from unset (nil).
+func (c *perRepoConfig) SetResolveFixedThreads(v bool) { c.ResolveFixedThreads = &v }
 
 // SetMintURL sets the token mint URL.
 func (c *perRepoConfig) SetMintURL(mintURL string) { c.MintURL = mintURL }
