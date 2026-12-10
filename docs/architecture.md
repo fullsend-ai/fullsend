@@ -324,10 +324,13 @@ repo baseline and overrides)
   classified by semantic type — inline command (`sh -c`), local file path,
   resource reference, scalar value, or structural container — published in the
   [Harness Field Reference](contributing/harness-fields.md). Type-flagging in
-  `Harness.Lint()` remains planned
-  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)), not yet
-  implemented (Lint diagnostics non-fatal, with fail-fast as a tracked
-  follow-up). Incompatible field-type changes require a version bump;
+  `Harness.Lint()` is implemented for path-typed fields
+  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)): values that
+  are not path-shaped are flagged at error severity, so `fullsend lint` fails
+  on them, while `fullsend lock` and `fullsend run` print the diagnostic and
+  continue (fail-fast remains a tracked follow-up). Findings declared in a
+  URL `base:` harness are warnings, since consumers cannot edit them. Incompatible field-type
+  changes require a version bump;
   compatible additions do not require one. Version-aware loaders reject
   malformed, zero, negative, and unsupported versions at parse time as load
   failures, and mixed-version `base:` layers are rejected before any merge
@@ -578,9 +581,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
   scope is per-repo mode only. The `jira-poll` driver no longer uses those
   locks (see the next item).
-- Jira poll candidate selection (target state): one poller per repository
-  reads every issue that changed within the backfill window
-  (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
+- Jira poll candidate selection: one poller per repository reads every issue
+  that changed within the 24-hour backfill window, oldest change
   first unless the configured query sets its own order, skips issues whose
   Jira `updated` is not newer than their
   per-repository checkpoint, and dispatches up to
@@ -590,6 +592,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially
   superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md) and
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
+  Target state: the window length becomes a setting,
+  `tracker.jira.poll.backfill_window_hours` (default 24).
 - On Jira, a person asks for an agent by label only (target state): typed
   commands do not start agents there for now, and fullsend removes the label
   when it starts the run or refuses the request. Triage still starts by
@@ -817,7 +821,7 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [#8418](https://github.com/fullsend-ai/fullsend/issues/8418) and
   [#8421](https://github.com/fullsend-ai/fullsend/issues/8421).
 
-- Decided, not yet implemented: a saga journal stores versioned JSON in the
+- Decided, partly implemented: a saga journal stores versioned JSON in the
   control repository, initially on GitLab, independently of the source forge
   and tracker. Workflow-supplied trusted host adapters claim work and reconcile
   it on subsequent invocations. They retain separate dispatch, execution and
@@ -826,6 +830,11 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+  Implemented so far: the storage and host-operation primitives, as the
+  experimental [`fullsend journal`](cli/journal.md) command. No existing agent
+  run, poller or dispatch uses them yet; workflow integration and hosted
+  conformance are tracked in
+  [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
 - Repository resolution for implementation epics: a two-phase resolution
   skill (optional component-mapping hints, then LLM-verified resolution
   against architecture context with cited evidence) resolves the set of
@@ -835,6 +844,25 @@ The existing design principle is that [the repo is the coordinator](problems/age
   group-configured Jira URL field, which polling agents use as a
   discovery signal
   ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
+- Descriptor-driven planning workloads: a decomposition pipeline's stages
+  (fetch, decompose, review, revise, submit) resolve workload behavior from
+  a validated, versioned descriptor selected once at entry, instead of
+  hard-coding one workload's planning policy in shared code. Adding a
+  workload means adding a descriptor and its policies; the legacy
+  single-workload behavior is preserved as a compatibility path, and
+  each workload is to own its own discovery query (decided; the caller
+  supplies it today)
+  ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- Default-agent label naming convention (target state): default-agent-owned
+  labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
+  parameter, up to 50 characters, no whitespace, commas, or `::`) with one
+  semantic owner per label and consumer-owned queue triggers
+  (`fs:triage:ready`, `fs:code:ready`, `fs:review:ready`). Deterministic host
+  code enforces reserved-label filtering and preserves a finite control set
+  under transport limits without exempting arbitrary `fs:*` labels. Existing
+  control semantics stay unchanged, rollout is consumer-first with dual-read
+  compatibility, and platform-owned labels remain outside this convention
+  ([ADR 0103](ADRs/0103-default-agent-label-naming-convention.md)).
 
 **Open questions:**
 
@@ -853,8 +881,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   protocol.
 - Is GitHub's event system sufficient for forge-native duplicate protection, or
   do we need additional coordination beyond label/state conventions and agent
-  idempotency? (Jira polling per ADR 0063 uses entity-property locks and runner
-  lock refresh, which ADR 0085 removes for the `jira-poll` driver in favor of
+  idempotency? (Jira polling per ADR 0063 used entity-property locks and runner
+  lock refresh, which ADR 0085 removed for the `jira-poll` driver in favor of
   one poller per repository; ADR 0165 chooses an operation journal for
   recoverable effects, while adapter implementation and external-system
   guarantees remain open.)

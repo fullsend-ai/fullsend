@@ -297,6 +297,7 @@ func (h *Harness) ResolveOverlays(event map[string]any, forgePlatform string, co
 	// Record GITHUB_ISSUE_URL diagnostics before the overlays are consumed
 	// so Lint() still sees non-matching entries (#8742).
 	h.captureDeprecatedIssueURL()
+	h.captureFieldTypeViolations()
 	if len(h.Overlays) == 0 {
 		h.Overlays = nil
 		return nil
@@ -348,6 +349,7 @@ func (h *Harness) ResolveForge(platform string) error {
 	// Record GITHUB_ISSUE_URL diagnostics before the forge map is consumed
 	// so Lint() still sees non-matching forge variants (#8742).
 	h.captureDeprecatedIssueURL()
+	h.captureFieldTypeViolations()
 	if platform == "" || h.Forge == nil {
 		return nil
 	}

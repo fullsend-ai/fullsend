@@ -732,10 +732,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	composeOpts.RunnerSecretNames = runnerSecretNameSet(runnerSecrets)
 
 	// Pin-mismatch and offline-miss errors advise this command, which
-	// names the harness and succeeds as written. The harness is not
-	// resolved yet, so the hint cannot carry --forge; it is rebuilt
-	// once the harness path is known.
-	composeOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, "", forgePlatform, true)
+	// names the harness and succeeds as written. It carries no --forge:
+	// a plain lock pins every forge variant.
+	composeOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, "", true)
 
 	// Resolve the agent source and compose the harness. fullsend prepare
 	// composes through the same function, so the image it warms is the one
@@ -832,7 +831,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 		if entry := lockState.entry; entry != nil && !lockState.stale {
 			printer.StepStart("Using pinned dependencies from lock file")
-			lockResult, lockResolveErr := resolveFromLock(h, entry, composeOpts.LockUpdateCommand, absFullsendDir, orgAllowlist, policy.Offline, printer)
+			lockResult, lockResolveErr := resolveFromLock(h, entry, composeOpts.LockUpdateCommand, absFullsendDir, orgAllowlist, policy.Offline, rFlags.maxDepth != 0, printer)
 			if lockResolveErr != nil {
 				printer.StepFail("Lock file resolution failed: " + lockResolveErr.Error())
 				printer.StepWarn("Falling back to normal resolution")
@@ -1366,6 +1365,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	}
 
 	if err := h.ValidateFilesExist(); err != nil {
+		// A command inlined in a path field (pre_script: "npm ci && npm
+		// test") fails the stat check below before the lint diagnostics
+		// are emitted further down. Print the field-type findings first so
+		// the user sees the remedy (move the command into a script file)
+		// rather than only "no such file" (#10184).
+		for _, diag := range lintDiags {
+			if diag.Code == harness.CodeFieldTypeViolation {
+				emitDiagnostic(printer, diag)
+			}
+		}
 		printer.StepFail("File validation failed")
 		return fmt.Errorf("validating files: %w", err)
 	}

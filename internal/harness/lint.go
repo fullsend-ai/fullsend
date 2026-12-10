@@ -66,6 +66,7 @@ const (
 	CodeBlockDropsRuntimeFetch         = "block-drops-runtime-fetch"
 	CodeBlockDropsCIVariableCred       = "block-drops-ci-variable-credential"
 	CodeBlockTriggerIgnored            = "block-trigger-ignored"
+	CodeFieldTypeViolation             = "field-type-violation"
 )
 
 // Diagnostic represents a non-fatal issue found by Lint.
@@ -207,6 +208,7 @@ func (h *Harness) Lint() []Diagnostic {
 	}
 
 	diags = append(diags, h.lintDeprecatedIssueURL()...)
+	diags = append(diags, h.lintFieldTypes()...)
 
 	return diags
 }

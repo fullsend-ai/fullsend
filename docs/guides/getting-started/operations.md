@@ -233,6 +233,55 @@ marker needs adoption and is left untouched (install skips that repository
 before any write, reports it as failed and exits non-zero, and converges the
 others).
 
+## Opt in to a recovery journal
+
+A recovery journal is a protected, conditionally updated record of operations
+that lets a workflow resume after interruption.
+
+### Prerequisites
+
+Provision a private control repository with a protected journal branch, a
+trusted `FULLSEND_JOURNAL_PROFILE` with `experimental_gitlab` set to `true`,
+and a separately registered GitLab role with its own `write_repository`
+credential and a GitLab user distinct from the other registered roles. The
+journal refuses a repository whose GitLab visibility is internal or public. It
+also rejects matching token values or user identities for other role
+credentials present on the host, and stops if their users cannot be verified.
+Restrict every matching branch rule's push and merge grants to the
+journal writer's user ID (or no access), and grant unprotect permission only
+to that user. Role-level, group and deploy-key grants are refused. A
+Maintainer or Owner of the control repository, direct or inherited, and any
+custom role that manages protected branches can still add a more permissive
+rule for the same branch. Give those roles only to people and tokens you trust
+with the journal. Limit use to
+a controlled trial and serialize all mutations with a shared lock per journal. Follow the
+[journal command reference](../../cli/journal.md#protected-host-profile) to
+configure these prerequisites.
+
+### Initialize and inspect
+
+1. Initialize a new journal:
+
+   ```sh
+   fullsend journal initialize
+   ```
+
+   Initialize only a new journal; never recreate or reset missing state to
+   release budgets or unresolved effects.
+
+2. Read an admitted operation:
+
+   ```sh
+   fullsend journal read --id OPERATION_ID
+   ```
+
+Workflow integration is explicit. The command neither adds a schedule nor
+changes normal poll/webhook dispatch. Keep writer credentials outside assessment
+runs, including their pre/post scripts. Trusted adapters remain responsible for
+fresh authorization, source binding, evidence retention and reconciliation.
+[ADR 0165](../../ADRs/0165-recover-work-through-repository-owned-operation-journals.md)
+defines that boundary.
+
 ## Uninstalling
 
 ### Per-repo teardown
@@ -494,6 +543,14 @@ Storage reclamation can be customized via the following environment variables:
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace window for stopped containers (`until` filter in `podman container prune`). Stopped containers younger than this duration are preserved during normal runs to allow post-mortem log retrieval. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the keep-images file listing warm cache container images and supervisor digests that must never be removed. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional container image references or digests protected from deletion during prune runs (e.g. passed dynamically by `prepare.sh`). |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images (`ghcr.io/fullsend-ai/fullsend-runner`) that a job used within this many hours, so the next job does not pull them again. `0` or a non-numeric value disables retention. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images. When free space stays below `FULLSEND_PODMAN_LOW_DISK_KIB`, kept images are removed least recently used first. `0` or a non-numeric value disables retention. |
+| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory where `prepare.sh` records each runner image's last use. |
+| `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` | `900` (15 minutes) | Time limit for the job image pull in `prepare.sh`. A pull that does not finish in time fails the job with GitLab's system-failure code. `0` disables the limit. |
+
+`setup.sh` sets the runner's `prepare_exec_timeout` to 1200 seconds (20 minutes) so GitLab Runner does not kill `prepare.sh` before the 900 s pull timeout can fire. Keep `prepare_exec_timeout` above `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` if you raise the pull limit.
+
+See [Disk / image prune](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md#disk--image-prune) in the runner VM README for the retention rule and advice for hubs serving many releases.
 
 ## See Also
 

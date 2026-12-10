@@ -545,6 +545,10 @@ var searchFields = []string{"summary", "status", "labels", "reporter", "assignee
 // from overly broad JQL queries.
 const maxSearchPages = 200
 
+// ErrSearchTruncated is returned by SearchIssues, together with the issues
+// it read, when the search still had results after maxSearchPages pages.
+var ErrSearchTruncated = errors.New("search stopped at the page limit with results remaining")
+
 // SearchIssues executes a JQL search and returns up to limit matching
 // issues, using the POST /rest/api/3/search/jql endpoint with cursor-based
 // pagination (nextPageToken + isLast). Pagination stops as soon as limit
@@ -552,7 +556,9 @@ const maxSearchPages = 200
 // bounds API cost rather than fetching everything and truncating
 // afterward. A limit <= 0 fetches all matching issues, capped at
 // maxSearchPages pages (10,000 issues at 50 per page) to prevent unbounded
-// memory growth.
+// memory growth. A search cut short by that cap returns the issues read so
+// far with ErrSearchTruncated, so the caller can tell a cut from a complete
+// result.
 //
 // properties names issue entity properties to return with each issue in
 // Issue.Properties (Jira returns at most five), so a caller that needs one
@@ -593,15 +599,67 @@ func (c *LiveClient) SearchIssues(ctx context.Context, jql string, limit int, pr
 		}
 		all = append(all, result.Issues...)
 		if limit > 0 && len(all) >= limit {
-			all = all[:limit]
-			break
+			return all[:limit], nil
 		}
 		if result.IsLast || len(result.Issues) == 0 || result.NextPageToken == "" {
-			break
+			return all, nil
 		}
 		nextPageToken = result.NextPageToken
 	}
-	return all, nil
+	return all, ErrSearchTruncated
+}
+
+// boundedSearchPageSize is the page size SearchIssuesBounded requests.
+const boundedSearchPageSize = 100
+
+// SearchIssuesBounded runs a JQL search requesting only fields and reads at
+// most maxResults issues, following the nextPageToken cursor. complete is
+// true only when Jira reported the last page (isLast) within that bound,
+// so a caller can tell an exhausted search from one cut short: reaching
+// maxResults with results possibly remaining, or the maxSearchPages
+// safety cap, returns the issues read with complete false. A response
+// that reports more results without a nextPageToken cannot be continued
+// and is an error, never an empty or complete result. maxResults must be
+// positive.
+//
+// Like SearchIssues, this endpoint is eventually consistent: an issue
+// created moments ago may be missing from the results.
+func (c *LiveClient) SearchIssuesBounded(ctx context.Context, jql string, fields []string, maxResults int) (issues []Issue, complete bool, err error) {
+	if maxResults <= 0 {
+		return nil, false, fmt.Errorf("search issues: maxResults must be positive, got %d", maxResults)
+	}
+	var all []Issue
+	var nextPageToken string
+	for page := range maxSearchPages {
+		bodyJSON, err := json.Marshal(searchRequest{
+			JQL:           jql,
+			MaxResults:    min(boundedSearchPageSize, maxResults-len(all)),
+			Fields:        fields,
+			NextPageToken: nextPageToken,
+		})
+		if err != nil {
+			return nil, false, fmt.Errorf("marshal search request: %w", err)
+		}
+		var result SearchResult
+		if err := c.do(ctx, http.MethodPost, "/search/jql", bytes.NewReader(bodyJSON), &result); err != nil {
+			return nil, false, fmt.Errorf("search issues (page %d): %w", page+1, err)
+		}
+		all = append(all, result.Issues...)
+		if result.IsLast {
+			if len(all) > maxResults {
+				return all[:maxResults], false, nil
+			}
+			return all, true, nil
+		}
+		if result.NextPageToken == "" {
+			return nil, false, fmt.Errorf("search issues (page %d): response reports more results but has no nextPageToken", page+1)
+		}
+		if len(all) >= maxResults {
+			return all[:maxResults], false, nil
+		}
+		nextPageToken = result.NextPageToken
+	}
+	return all, false, nil
 }
 
 // GetIssue fetches a single issue by ID or key.
@@ -788,27 +846,70 @@ const maxListPages = 100
 // ?expand=properties so callers can match sticky markers stored as
 // comment properties instead of scanning body text.
 func (c *LiveClient) ListComments(ctx context.Context, issueIDOrKey string) ([]Comment, error) {
+	all, complete, err := c.ListCommentsWithCompleteness(ctx, issueIDOrKey)
+	if err != nil {
+		return nil, err
+	}
+	if !complete {
+		log.Printf("WARNING: comment listing for %s truncated at %d pages; newer comments beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
+	}
+	return all, nil
+}
+
+// ListCommentsWithCompleteness fetches an issue's comments, oldest first,
+// like ListComments, and reports whether the listing is complete. complete
+// is false when the maxListPages cap stopped the listing with comments
+// remaining; the comments read so far are still returned, so a caller can
+// use them while telling the reader the list is cut short.
+func (c *LiveClient) ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) (comments []Comment, complete bool, err error) {
 	var all []Comment
 	startAt := 0
-	truncated := true
-	for page := 0; page < maxListPages; page++ {
+	for range maxListPages {
 		path := fmt.Sprintf("/issue/%s/comment?orderBy=created&maxResults=100&startAt=%d&expand=properties",
 			url.PathEscape(issueIDOrKey), startAt)
 		var result CommentPage
 		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
-			return nil, fmt.Errorf("list comments for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
+			return nil, false, fmt.Errorf("list comments for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
 		}
 		all = append(all, result.Comments...)
 		if startAt+len(result.Comments) >= result.Total || len(result.Comments) == 0 {
-			truncated = false
+			return all, true, nil
+		}
+		startAt += len(result.Comments)
+	}
+	return all, false, nil
+}
+
+// ListNewestComments fetches the newest n comments of an issue, oldest
+// first, and the issue's total comment count as Jira reports it. It reads
+// newest-first (orderBy=-created), so unlike ListCommentsWithCompleteness
+// it reaches the latest comments however many the issue has.
+func (c *LiveClient) ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]Comment, int, error) {
+	if n <= 0 {
+		return nil, 0, fmt.Errorf("list newest comments for %s: n must be positive, got %d", issueIDOrKey, n)
+	}
+	var newest []Comment
+	total := 0
+	for startAt := 0; len(newest) < n; {
+		pageSize := min(n-len(newest), 100)
+		path := fmt.Sprintf("/issue/%s/comment?orderBy=-created&maxResults=%d&startAt=%d&expand=properties",
+			url.PathEscape(issueIDOrKey), pageSize, startAt)
+		var result CommentPage
+		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
+			return nil, 0, fmt.Errorf("list newest comments for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
+		}
+		total = result.Total
+		newest = append(newest, result.Comments...)
+		if len(result.Comments) == 0 || startAt+len(result.Comments) >= result.Total {
 			break
 		}
 		startAt += len(result.Comments)
 	}
-	if truncated {
-		log.Printf("WARNING: comment listing for %s truncated at %d pages; newer comments beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
+	if len(newest) > n {
+		newest = newest[:n]
 	}
-	return all, nil
+	slices.Reverse(newest)
+	return newest, total, nil
 }
 
 // commentRequest is the request body shape for creating or updating a

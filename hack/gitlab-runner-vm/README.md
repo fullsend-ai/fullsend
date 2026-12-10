@@ -4,6 +4,19 @@ Provisions GitLab Runner VMs on OpenShift Virtualization or GCE (Google
 Compute Engine) with a Podman custom executor and OpenShell gateway for
 fullsend agent jobs.
 
+These runners, and runner hubs built from them, are for **agent jobs
+only**. Route agent jobs here with `gitlab.agent_runner_tags`. Do not
+put `RUNNER_TAG` (default `fullsend-gitlab-runner`) in
+`gitlab.control_runner_tags`. Control jobs (the poll jobs and the webhook
+dispatcher) only call APIs, but the executor's prepare stage runs the full
+sandbox setup for every job it receives: Podman storage prune, secret store
+probe, runner image pull, and a per-job OpenShell gateway with image
+provenance checks, including unauthenticated GitHub API lookups (#10196).
+Control jobs on these runners therefore run slower, can fail, and hold job
+slots that agent jobs from other projects wait for. Send control jobs to a
+general-purpose shared runner or a separate lightweight control fleet. See
+[Runner Configuration](../../docs/guides/getting-started/configuring-gitlab.md#runner-configuration).
+
 ## Architecture
 
 Each runner VM runs:
@@ -23,7 +36,8 @@ Each runner VM runs:
   cannot fill with superseded job layers (#7663). In-flight `runner-*` /
   `openshell-*` containers are never stopped; the warm-cache runner and
   supervisor images listed in `~/.config/fullsend-gitlab-runner/keep-images`
-  are never removed.
+  are never removed, and recently used runner images are kept for the next
+  job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
 - **OpenShell gateway** — started per job in `prepare.sh`, torn down in
   `cleanup.sh`. The VM does **not** keep a long-lived `systemd --user`
   gateway: that accumulated a stale profile registry, a baked-in OpenShell
@@ -147,6 +161,61 @@ never creates a duplicate registration:
 
 `--resume` is safe to repeat. Recreating the VM (delete, then create) remains
 the compliance path for a VM that was configured and served jobs.
+
+### VM CPU and memory
+
+The VM must get its CPU explicitly. `cores` only sets how many vCPUs the
+guest sees. The host CPU time it gets comes from the `virt-launcher` pod's
+`compute` container. If `vm.yaml` set no CPU requests or limits, a namespace
+LimitRange default would apply instead (for example `limits.cpu: 1`). A
+4-vCPU guest would then get one core of host time and spend most of its CPU
+time in steal, so image pulls, sandbox creation and agent work would run
+several times slower than the VM size suggests.
+
+`create-openshift-vm.sh` therefore always sets CPU requests and limits on the
+VM, from `VM_CPU_CORES` (default 4), `VM_CPU_REQUEST` (default: half of `VM_CPU_CORES`, rounded up) and
+`VM_CPU_LIMIT` (default: `VM_CPU_CORES`). It refuses a limit below the vCPU
+count.
+
+Guest memory comes from `VM_MEMORY_GIB` (default 14). 14 GiB is the tested
+size. Do not lower it much: going below about 12 GiB risks swapping or OOM
+kills during agent runs. A point-in-time snapshot on the hub showed guests
+using only 1.1–4.2 GiB, but that understates the peak:
+
+- Each OpenShell sandbox runs with a hard 4 GiB memory cap
+  (`memory.max=4294967296`).
+- The runner job container peaks around 2 GiB.
+- The OS, Podman and the gateway need about 1 GiB.
+- Extracting the 2.3 GB sandbox image needs page cache.
+
+Several VMs used zram swap even at 14 GiB.
+
+KubeVirt also adds overhead above the VM's memory limit on the `virt-launcher`
+pod (a 15Gi VM limit became about 15.3 GiB). On a namespace whose LimitRange
+caps pods at 16Gi, a `VM_MEMORY_GIB` of 15 or more is rejected.
+
+A soft topology spread (`ScheduleAnyway`) prefers placing runner VMs on
+different nodes. It still schedules them when there are fewer nodes than VMs.
+
+Check what a running VM's pod actually got:
+
+```bash
+oc -n my-namespace get pod -l kubevirt.io=virt-launcher \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.spec.containers[?(@.name=="compute")].resources.limits.cpu}{"\n"}{end}'
+oc -n my-namespace adm top pod -l kubevirt.io=virt-launcher
+```
+
+A busy VM whose pod sits at exactly its CPU limit, with a limit below the
+vCPU count, is throttled. Inside the guest, check the share of CPU time lost
+to steal since boot (the 8th value on the `cpu` line of `/proc/stat`):
+
+```bash
+awk '/^cpu /{t=0; for (i=2; i<=9; i++) t+=$i; printf "steal: %.0f%%\n", 100*$9/t}' /proc/stat
+```
+
+These settings apply when a VM is created. `--resume` does not re-apply the
+manifest, so an existing VM keeps its old resources until its
+`spec.template.spec.domain.resources` is patched and the VM is restarted.
 
 ## Quick start — GCE (Google Compute Engine)
 
@@ -431,6 +500,10 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 | `NAMESPACE` | yes (create/delete) | — | OpenShift namespace |
 | `VM_USER` | no | `fedora` | Cloud-image login user (`cloud-user` on RHEL/CentOS Stream images) |
 | `SSH_PUBLIC_KEY` | no | contents of `~/.ssh/id_rsa.pub` or `id_ed25519.pub` | SSH public key contents (not a path) |
+| `VM_CPU_CORES` | no | `4` | Guest vCPUs (see [VM CPU and memory](#vm-cpu-and-memory)) |
+| `VM_CPU_REQUEST` | no | half of `VM_CPU_CORES`, rounded up (`2`) | CPU request for the VM's `virt-launcher` pod: whole cores (`2`) or millicores (`1500m`). Must not exceed `VM_CPU_LIMIT` |
+| `VM_CPU_LIMIT` | no | `VM_CPU_CORES` | CPU limit for the VM's `virt-launcher` pod: whole cores or millicores. Must be at least `VM_CPU_CORES`. Set explicitly so a namespace LimitRange default cannot cap the guest at one core |
+| `VM_MEMORY_GIB` | no | `14` | Guest memory in GiB. The pod requests this plus 512 MiB and is limited to this plus 1 GiB |
 | `RUNNER_USER` | no | `VM_USER` | Delete mode only: Unix account gitlab-runner/podman run as on the VM (setup.sh's `RUNNER_USER`). Used to drain as the correct identity when it differs from `VM_USER` |
 
 ### GCE-specific
@@ -525,8 +598,9 @@ with the same `GITLAB_URL` / `RUNNER_IMAGE` used at provision time. Do not
 edit the TOML by hand or switch the executor back to `shell`. On an
 existing custom-executor config, `patch_config` then:
 
-- rewrites only those five managed keys when their values differ, after
-  saving the previous file as `config.toml.bak`. Registration (`name`,
+- rewrites only those five managed keys when their values differ, and raises
+  a `prepare_exec_timeout` below 1200 to 1200, after saving the previous
+  file as `config.toml.bak`. Registration (`name`,
   `url`, `id`, `token`) and every other setting are left unchanged;
 - leaves an already-correct config untouched (no write, no backup);
 - fails without modifying anything if `config.toml` has more than one
@@ -552,7 +626,60 @@ accumulate until `podman pull` fails with `no space left on device`.
    container (`fs-*`) is in-flight.
 3. Invokes the same helper from `prepare.sh` (before the job image pull)
    and `cleanup.sh` (after the job container is gone) so a busy runner
-   still reclaims space between jobs.
+   still reclaims space between jobs. Both calls protect the job's own
+   image (`CUSTOM_ENV_CI_JOB_IMAGE`) for that run.
+
+### Recently used runner images
+
+Each runner image is about 2 GB. Projects usually pin a release image
+(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), which is not in the
+keep-file. If the prune removed it after every job, the next job on the
+VM would pull it again (#10202). So the prune keeps recently used runner
+images:
+
+- After the job image is pulled and its provenance is verified,
+  `prepare.sh` records its last use in
+  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`. Only
+  images named `ghcr.io/fullsend-ai/fullsend-runner:<tag>` or
+  `ghcr.io/fullsend-ai/fullsend-runner@<digest>` are recorded and kept.
+- The prune keeps the `FULLSEND_PODMAN_RETAIN_MAX` most recently used of
+  these images, as long as their last use is within
+  `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use records are deleted.
+- If free space on `/` is still below `FULLSEND_PODMAN_LOW_DISK_KIB` after
+  the other images are removed, the prune removes kept images least
+  recently used first. It checks free space again after each removal and
+  stops once enough space is free. Keep-file images, and images a container
+  is still using, are never removed.
+
+A hub serving many projects on different releases can still pull often,
+for example when more releases are in use than `FULLSEND_PODMAN_RETAIN_MAX`.
+For such hubs, either pre-pull the releases in use and add them to the
+keep-file, or put a pull-through registry mirror in front of `ghcr.io`.
+Images pulled through a mirror under another name are not kept by the
+retention rule. List them in the keep-file instead.
+
+`prepare.sh` also bounds the job image pull with
+`FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, 900 (15 minutes) by default. A pull
+that does not finish in time fails the prepare stage with GitLab's
+system-failure code and logs `ERROR: image pull did not finish in <N>
+seconds (FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS); retry the job`. Without the
+bound, a stalled pull would hold the VM's only job slot until the job timed
+out. A job with `retry: when: runner_system_failure` is retried, possibly
+on another VM.
+
+GitLab Runner kills `prepare.sh` when it runs past `prepare_exec_timeout`,
+which would pre-empt the pull timeout and restart the pull from zero on the
+next attempt. `setup.sh` therefore writes `prepare_exec_timeout = 1200`
+(20 minutes) into the custom executor config, above the 900 s pull timeout
+with headroom for the gateway work around the pull. If you raise
+`FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, keep `prepare_exec_timeout` above it.
+
+Existing VMs pick up the new value when you re-run `setup.sh`. On a config
+that already uses the custom executor, `setup.sh` raises a
+`prepare_exec_timeout` below 1200 to 1200, after saving the previous file as
+`config.toml.bak`. It keeps a larger value you set, and it leaves an unset or
+non-integer value alone. Restart the `gitlab-runner` service afterwards so
+the runner reads the new value.
 
 ### Configuration environment variables
 
@@ -564,6 +691,21 @@ accumulate until `podman pull` fails with `no space left on device`.
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
+
+The pull timeout applies to `prepare.sh` only:
+
+| Variable | Default | Description |
+|---|---|---|
+| `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` | `900` (15 minutes) | Time limit for the job image pull. `0` disables the limit. A non-numeric value falls back to `900`. |
+
+The hourly timer reads these variables from the environment of
+`fullsend-podman-prune.service`. The prune calls from `prepare.sh` and
+`cleanup.sh`, and the pull timeout, read them from the `gitlab-runner`
+service environment, for example a systemd drop-in for that service.
+CI/CD variables a job sets do not reach them.
 
 To apply this to an already-provisioned VM, copy the updated
 `hack/gitlab-runner-vm/` files onto the VM and re-run `setup.sh` with

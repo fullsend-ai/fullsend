@@ -925,6 +925,37 @@ No fullsend code reads the signing key yet. For the whole lifecycle, see
 fullsend repos install acme/api --rotate-trace-signing-key
 ```
 
+### GitLab runner tag overlap
+
+In short: if the control runner tags would also let a job run on the agent
+(sandbox) runners, `repos install` warns.
+
+`repos install` warns when every entry in `gitlab.control_runner_tags` is also
+in `gitlab.agent_runner_tags`. GitLab runs a job only on a runner that has all
+of the job's tags, so when the control tags are a subset of the agent tags,
+control-plane jobs (the polls and the dispatcher) can land on the sandbox runner
+fleet. Every control job then pays the full sandbox setup, and agent jobs queue
+behind polls. Point `control_runner_tags` at general-purpose runners or a
+separate control fleet.
+
+The check is a conservative heuristic. It compares only the configured tags and
+cannot see the tags each runner is registered with. It assumes the sandbox
+runners carry no tags beyond `agent_runner_tags`. A sandbox runner with extra
+tags (for example `[shared, sandbox, general]`) could also take control jobs
+when the control tags only partly overlap the agent tags, and no warning is
+printed in that case.
+
+A partial overlap does not warn. With control tags `[shared, general]` and agent
+tags `[shared, sandbox]`, a control job needs a runner tagged both `shared` and
+`general`, and the agent runners lack `general`. The warning names the control
+tags.
+
+The check is a warning, not an error, because some instances have no other
+runner pool. Install continues either way. No warning is printed when either
+list is empty. An unset `control_runner_tags` renders `tags: []` (untagged)
+and never inherits the agent tags. [`repos status`](#repos-status) reports
+the same condition.
+
 ### Flags
 
 Install flags supply only secrets and sensitive provisioning inputs, local vendoring artifacts, and controls for one run. None of their values is written to `repos.yaml`. Persistent settings live in the manifest; the flags that used to set them were removed (see [Removed configuration flags](#removed-configuration-flags-breaking)).
@@ -1895,6 +1926,12 @@ current. JSON output carries the same result in `config_compatibility`
 (`compatible`, `incompatible`, or `unknown`), `config_compatibility_reason`,
 and `config_schema_ref`.
 
+When every `gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`,
+status prints a `WARNING:` line naming the control tags (see
+[GitLab runner tag overlap](#gitlab-runner-tag-overlap)). JSON output carries
+it in `warnings`. The warning does not count as drift and does not change the
+exit code.
+
 **JSON output** (`--json`) returns the full `StatusResult` object with per-repo details and aggregate summary counts.
 
 ### Exit codes
@@ -2111,6 +2148,15 @@ Set GitLab runner tags. `gitlab.control_runner_tags` is independent of `gitlab.a
 fullsend repos set gitlab.agent_runner_tags '[fullsend-agent, gpu-runner]'
 fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 ```
+
+`gitlab.control_runner_tags` must **not** include `fullsend-gitlab-runner`
+or any other `gitlab.agent_runner_tags` value that targets the sandbox
+executor. Control jobs (the poll jobs and the webhook dispatcher) only call
+APIs. On sandbox runners, each one pays the full per-job sandbox setup and
+makes GitHub API lookups, and agent jobs queue behind them. Use the tag of
+the instance's general-purpose shared runners, or of a separate lightweight
+control fleet such as `fullsend-api` above. See
+[Runner Configuration](../guides/getting-started/configuring-gitlab.md#runner-configuration).
 
 Opt one GitLab project in to a "Minimum role to use pipeline variables"
 weaker than "No one allowed". The field is accepted only on a concrete GitLab

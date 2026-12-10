@@ -252,6 +252,36 @@ func (pc *PollClient) ListMergeRequestDiffVersions(ctx context.Context, owner, r
 	return result, nil
 }
 
+// ListMergeRequestCommits returns every commit of the given merge request
+// in the order the merge request commits API returns them.
+func (pc *PollClient) ListMergeRequestCommits(ctx context.Context, owner, repo string, mrIID int) ([]poll.Commit, error) {
+	proj := projectPath(owner, repo)
+	var result []poll.Commit
+
+	for page := 1; page <= 100; page++ {
+		path := fmt.Sprintf("/projects/%s/merge_requests/%d/commits?per_page=%d&page=%d",
+			proj, mrIID, pollPerPage, page)
+
+		resp, err := pc.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list merge request commits page %d: %w", page, err)
+		}
+
+		var raw []poll.Commit
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode merge request commits page %d: %w", page, err)
+		}
+
+		result = append(result, raw...)
+
+		if len(raw) < pollPerPage {
+			break
+		}
+	}
+
+	return result, nil
+}
+
 // ListResourceLabelEvents returns all resource label events for the
 // given issue in ascending ID order.
 func (pc *PollClient) ListResourceLabelEvents(ctx context.Context, owner, repo string, issueIID int) ([]poll.ResourceLabelEvent, error) {
@@ -330,6 +360,16 @@ func (pc *PollClient) CreateNoteAwardEmoji(ctx context.Context, owner, repo stri
 		return fmt.Errorf("create award emoji on %s %s%d note %d: %w", noteableType, prefix, noteableIID, noteID, err)
 	}
 	resp.Body.Close()
+	return nil
+}
+
+// CreateMergeRequestNote posts a note on a merge request, independent of
+// the client's WithNoteTarget configuration (the poller reads notes on
+// both issues and merge requests).
+func (pc *PollClient) CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error {
+	if _, err := pc.createNote(ctx, owner, repo, "merge_requests", mrIID, body); err != nil {
+		return fmt.Errorf("create note on merge request !%d: %w", mrIID, err)
+	}
 	return nil
 }
 
