@@ -6,7 +6,9 @@ custom agent scripts using `fullsend issues get`,
 `fullsend issues link`, `fullsend issues transition`,
 `fullsend issues add-label`, `fullsend issues remove-label`, and, for Jira
 project components, `fullsend issues list-components`,
-`fullsend issues add-component`, and `fullsend issues remove-component`.
+`fullsend issues add-component`, and `fullsend issues remove-component`,
+and, for typed fields, `fullsend issues get-fields` and
+`fullsend issues set-fields`.
 
 ## When to use
 
@@ -29,6 +31,10 @@ commands when:
   the same way on every tracker.
 - A script needs to **list a Jira project's components**, or **add or
   remove one component** on an issue without overwriting the others.
+- A script needs to **read or write typed fields** of an issue, several in
+  one call (for example, prioritize's Reach, Impact, Effort, Confidence,
+  and RICE Score fields) without reading fullsend configuration or calling
+  the tracker's REST API.
 
 ## Jira connection settings
 
@@ -54,8 +60,8 @@ tracker:
 - `project` is the repository's primary project and the default
   `--project`.
 - `issues create`, `issues transition`, `issues add-label`,
-  `issues remove-label`, `issues add-component`, and
-  `issues remove-component` may target only `project` or a project listed
+  `issues remove-label`, `issues add-component`,
+  `issues remove-component`, and `issues set-fields` may target only `project` or a project listed
   in `allowed_targets.projects`. Any other project is refused before Jira
   is called.
 
@@ -68,7 +74,7 @@ project is the default. If they scope several projects, the default is
 ambiguous and `--project` is required. Only the connection's
 `allowed_targets.projects` lists the projects that `issues create`,
 `issues transition`, `issues add-label`, `issues remove-label`,
-`issues add-component`, and `issues remove-component` may target. The default project only fills in an omitted
+`issues add-component`, `issues remove-component`, and `issues set-fields` may target. The default project only fills in an omitted
 `--project` and grants no destination, so list it in
 `allowed_targets.projects` too if it must be targetable:
 
@@ -664,6 +670,171 @@ project.
 | `--component` | Yes | Component name, matched exactly |
 | `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues get-fields` and `set-fields`
+
+Read or write typed fields of an issue, several fields in one call. Agents
+pass each field's name, type, and value; the CLI resolves the field IDs,
+the tracker's encoding, the connection, and the credentials. Agents do not
+list fields, check permissions, or call the tracker's REST API first.
+Naming every field in one command saves API round trips: the CLI reads the
+field list, the issue, and the edit metadata once for all of them, and
+writes all visible fields in one update.
+
+Name each field with a repeated `--field` flag. `get-fields` takes `NAME`
+or `NAME:TYPE`. `set-fields` takes `NAME:TYPE=VALUE`. Quote each flag so
+the shell keeps spaces.
+
+```bash
+fullsend issues set-fields \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 42 \
+  --field "RICE Score:number=12.5" \
+  --field "Confidence:string=High"
+
+fullsend issues get-fields \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 42 \
+  --field "RICE Score" \
+  --field Confidence
+```
+
+Both commands print one JSON object whose `fields` array has one entry per
+`--field`, in the order given:
+
+```json
+{
+  "fields": [
+    {
+      "name": "RICE Score",
+      "type": "number",
+      "hidden": false,
+      "storage": "jira-field",
+      "field_id": "customfield_10875",
+      "value": 12.5,
+      "valid": true,
+      "changed": true
+    },
+    {
+      "name": "Confidence",
+      "type": "string",
+      "hidden": false,
+      "storage": "jira-field",
+      "field_id": "customfield_10876",
+      "value": "High",
+      "valid": true,
+      "changed": false
+    }
+  ]
+}
+```
+
+`changed` appears only in `set-fields` output. `value` is `null` when the
+field has no value. `get-fields` sets `valid` to `false`, `value` to
+`null`, and adds a `reason` when a stored value can't be shown as the
+field's type. For example, the stored select option is no longer allowed,
+or a hidden value was stored with another type. That affects only that
+field's entry. A Jira select option is checked against the issue's edit
+metadata. When the field is missing from that metadata (it is off the
+issue's edit screen, or the token can't edit the issue), the option can't
+be checked, so `get-fields` reports `valid` as `false` with a `reason`
+rather than reporting an unchecked value as valid.
+
+### Field contract
+
+- **Types.** Every field is read and written as `string`, `number`, or
+  `date` (`YYYY-MM-DD`). A tracker single-select field is read and written
+  as a `string` that holds the option's value. `set-fields` needs a type
+  for each field. Without one, `get-fields` uses the field's own type. A
+  type the field cannot hold is a validation error.
+- **The `--field` syntax.** In `NAME:TYPE=VALUE`, the name and type come
+  before the first `=`, split at the last colon, so a name may contain
+  colons but not `=`. The value is everything after the first `=`, so it
+  may contain `=`, colons, and commas. In `get-fields`, the text after the
+  last colon is taken as the type only when it is `string`, `number`, or
+  `date`.
+- **One kind of storage per call.** By default the fields are visible:
+  fields the tracker shows. `--hidden` uses fullsend's hidden storage for
+  every field of the call instead. A call is never a mix of the two. The
+  tracker UI does not show hidden fields, and they need no administrator
+  setup. The `storage` output names the storage that served each field.
+  The CLI never falls back from one storage to another. A field can be
+  named only once per call. Two names for the same Jira field, such as
+  its name and its ID, count as the same field.
+- **Only the named fields change.** Every other field stays as it was. If a
+  field already has the value, no update is sent for it and the entry
+  shows `"changed": false`, so you can repeat the command safely.
+  `set-fields` resolves every field and validates every value before it
+  writes anything. If any field fails, the command fails, names that
+  field, and writes nothing. Visible fields are written in one request, so
+  the change is never partly applied. Jira has no batch call for entity
+  properties, so hidden fields are stored one request each. If one of those
+  requests fails midway, the earlier fields stay written. Repeat the
+  command to finish the rest.
+- **Resolution inside the operation.** The CLI looks the fields up while it
+  runs the command. A visible Jira field is matched by display name, or by
+  a field ID such as `customfield_10875`. A native Jira field wins over a
+  custom field with the same name. Exact name matches win over matches
+  that differ only in letter case. When a name matches more than one
+  custom field, the command fails as ambiguous. Pass the field ID instead.
+
+### Storage by tracker
+
+| Tracker | Visible field | Hidden field | Status |
+|---------|---------------|--------------|--------|
+| Jira | Native field, or a custom field looked up by display name | Issue entity property `fullsend.field.<name>` | Implemented |
+| GitHub | Field of the issue's project, or a native issue field when there is no project | Hidden text in the issue description | Follow-up; exits with code `14` |
+| GitLab | Work item custom field | Hidden text in the issue description | Follow-up; exits with code `14` |
+
+Rich-text Jira fields (the description, environment, and multi-line text
+custom fields) need Atlassian Document Format, so these commands do not
+support them. Multi-value fields are not supported either. Both cases
+fail with a validation error (`16`). You can't clear a field yet, so an
+empty value for a visible Jira field also fails with `16`: Jira stores an
+empty text field as unset.
+
+### Authorization
+
+`set-fields` checks the issue's project against the Jira connection's
+`allowed_targets.projects` before it sends any request. It checks the
+project the issue belongs to now on the same read that resolves the
+change, before any update. This works the same way as
+[`add-component`](#fullsend-issues-add-component-and-remove-component).
+`get-fields` needs no allowed target, like `issues get`.
+
+The Jira account needs **Browse Projects**, and **Edit Issues** for
+`set-fields`, on the project.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success |
+| `12` | Denied: the project is not in `allowed_targets`, Jira does not report the issue's project, or Jira returns HTTP 403 |
+| `14` | Not supported: the tracker has no field support yet (`--tracker github` or `gitlab`). No request is sent |
+| `15` | Field not defined: a tracker administrator must define it first. No Jira field has the name, or the field is not on the issue's edit screen |
+| `16` | Validation error: a malformed `--field`, a malformed value, a select value the field doesn't allow, a type the field can't hold, an ambiguous or repeated name, or a value Jira rejects with HTTP 400 |
+| `1` | Any other failure, such as a missing issue or a network error |
+
+### Compatibility
+
+These commands first ship in the release after `v0.58.0`. Agents that call
+them need that fullsend CLI version or later. `fullsend issues get
+--fields` is unchanged.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend. Only `jira` is implemented; `github` and `gitlab` exit with code `14` |
+| `--project` | No (Jira) | Jira project key (default: `tracker.jira.project`, or the one project of the Jira sources on `connections.jira`) |
+| `--number` | Yes | Issue number |
+| `--field` | Yes, repeatable | A field to read (`NAME` or `NAME:TYPE`) or write (`NAME:TYPE=VALUE`). `TYPE` is `string`, `number`, or `date`. Commas in a value do not split it |
+| `--hidden` | No | Use hidden storage instead of visible tracker fields, for every field of the call |
+| `--token` | No | Not accepted for Jira, which reads its credentials from the environment |
+| `--fullsend-dir` | No | Path to the `.fullsend` config directory |
 
 ## `fullsend issues transition`
 

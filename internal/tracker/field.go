@@ -1,0 +1,219 @@
+package tracker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// FieldType is the type a field's value is read and written as. The
+// underlying tracker may store it differently (e.g. a Jira single select
+// is read and written as a FieldString option value).
+type FieldType string
+
+// The field types of the shared field contract.
+const (
+	FieldString FieldType = "string"
+	FieldNumber FieldType = "number"
+	FieldDate   FieldType = "date"
+)
+
+// FieldTypes lists the valid FieldType values, in documentation order.
+var FieldTypes = []FieldType{FieldString, FieldNumber, FieldDate}
+
+// FieldDateLayout is the layout of a FieldDate value (an ISO 8601
+// calendar date).
+const FieldDateLayout = "2006-01-02"
+
+// ParseFieldType parses a --type value. The empty string is returned as
+// is, meaning "not specified".
+func ParseFieldType(s string) (FieldType, error) {
+	if s == "" {
+		return "", nil
+	}
+	for _, t := range FieldTypes {
+		if string(t) == s {
+			return t, nil
+		}
+	}
+	return "", fmt.Errorf("invalid field type %q: expected string, number, or date: %w", s, ErrFieldInvalid)
+}
+
+// Field storage kinds reported in FieldValue.Storage. They name where a
+// field is stored, so a caller can tell which storage served it; one is
+// never silently substituted for another.
+const (
+	// StorageJiraField is a Jira issue field: a native field or a custom
+	// field defined by a Jira administrator.
+	StorageJiraField = "jira-field"
+	// StorageJiraEntityProperty is a Jira issue entity property, which is
+	// not shown in the Jira UI.
+	StorageJiraEntityProperty = "jira-entity-property"
+)
+
+// ErrFieldUndefined indicates the field must be defined by a tracker
+// administrator before it can be read or written (e.g. a Jira custom
+// field that does not exist, or is not on the issue's edit screen).
+var ErrFieldUndefined = errors.New("field is not defined")
+
+// IsFieldUndefined reports whether err satisfies ErrFieldUndefined.
+func IsFieldUndefined(err error) bool { return errors.Is(err, ErrFieldUndefined) }
+
+// ErrFieldInvalid indicates a validation failure: a malformed value, a
+// value the field does not allow (e.g. an unknown select option), a type
+// the field cannot hold, or a name matching several fields.
+var ErrFieldInvalid = errors.New("invalid field value")
+
+// IsFieldInvalid reports whether err satisfies ErrFieldInvalid.
+func IsFieldInvalid(err error) bool { return errors.Is(err, ErrFieldInvalid) }
+
+// FieldSpec identifies a field of an issue.
+type FieldSpec struct {
+	// Name is the field's name. For a visible field it is the tracker's
+	// display name (a Jira field ID such as "customfield_10875" is also
+	// accepted); for a hidden field it is the key fullsend stores it under.
+	Name string
+	// Type is the type the value is read or written as. It is required to
+	// set a field. To get a field, an empty Type uses the type the tracker
+	// defines for a visible field, or the type a hidden value was stored as.
+	Type FieldType
+	// Hidden selects fullsend-managed storage not shown in the tracker UI,
+	// rather than the tracker's visible fields. Hidden fields need no
+	// administrator definition.
+	Hidden bool
+}
+
+// FieldValue is the result of reading or writing a field.
+type FieldValue struct {
+	Name   string
+	Type   FieldType
+	Hidden bool
+	// Storage is where the field is stored (one of the Storage* constants).
+	Storage string
+	// FieldID is the tracker's identifier of the field (e.g. Jira's
+	// "customfield_10875", or the entity property key of a hidden field).
+	FieldID string
+	// Value is the field's value: a string for FieldString and FieldDate,
+	// a float64 for FieldNumber, or nil when the field has no value (or
+	// the stored value is invalid, see Valid).
+	Value any
+	// Valid is false when the stored value cannot be represented as Type,
+	// e.g. a select option that is no longer allowed or a hidden value
+	// stored with another type. Value is then nil and Reason explains why.
+	Valid  bool
+	Reason string
+	// Changed reports, for a set, whether an update was sent. A value
+	// equal to the current one is not written again.
+	Changed bool
+}
+
+// FieldAssignment is a value to write to a field: Value is text, parsed
+// as Spec.Type (see ParseFieldValue).
+type FieldAssignment struct {
+	Spec  FieldSpec
+	Value string
+}
+
+// Fielder is an optional capability for reading and writing typed fields
+// of an issue, several fields per call. JiraClient implements it.
+// Consumers should type-assert their tracker.Client to Fielder and report
+// ErrNotSupported when the tracker does not implement it, never a
+// successful no-op.
+//
+// All the fields of one call are either hidden or visible (FieldSpec.Hidden
+// must agree), so one call uses one kind of storage. A call names at least
+// one field and names no field twice. Results are returned in the order of
+// the request.
+//
+// The implementation resolves each field (ID, name, type, and the
+// tracker's value encoding) itself, inside the operation, so a caller
+// needs no separate field listing. A field that must be defined by an
+// administrator but is not yields an error satisfying IsFieldUndefined;
+// a validation failure yields one satisfying IsFieldInvalid. Either one
+// fails the whole call and names the field.
+//
+// SetIssueFields changes only the named fields and is idempotent: a value
+// equal to the current one is not written again. Every value is validated
+// before the first update is sent. Visible fields are written in one
+// request, so they are never partially applied; hidden fields are stored
+// one by one, so an update that fails midway leaves the earlier ones
+// written.
+//
+// Authorizing the issue's project against the caller's allowlist is the
+// caller's job. SetIssueFields calls a non-nil authorize with the project
+// reported by the read the change is resolved from, before any update.
+type Fielder interface {
+	// GetIssueFields reads the fields specs name from the issue (project,
+	// number).
+	GetIssueFields(ctx context.Context, project string, number int, specs []FieldSpec) ([]*FieldValue, error)
+	// SetIssueFields sets the fields on the issue (project, number).
+	SetIssueFields(ctx context.Context, project string, number int, assignments []FieldAssignment, authorize ProjectAuthorizer) ([]*FieldValue, error)
+}
+
+// checkFieldSpecs validates the specs of one Fielder call: at least one,
+// each with a valid name, none repeated, and all hidden or all visible.
+// It returns whether the fields are hidden.
+func checkFieldSpecs(specs []FieldSpec) (hidden bool, err error) {
+	if len(specs) == 0 {
+		return false, fmt.Errorf("at least one field is required: %w", ErrFieldInvalid)
+	}
+	hidden = specs[0].Hidden
+	seen := map[string]bool{}
+	for _, spec := range specs {
+		if err := ValidateFieldName(spec.Name); err != nil {
+			return false, err
+		}
+		if spec.Hidden != hidden {
+			return false, fmt.Errorf("fields of one call must be all hidden or all visible; field %q differs from field %q: %w", spec.Name, specs[0].Name, ErrFieldInvalid)
+		}
+		if seen[spec.Name] {
+			return false, fmt.Errorf("field %q is named more than once: %w", spec.Name, ErrFieldInvalid)
+		}
+		seen[spec.Name] = true
+	}
+	return hidden, nil
+}
+
+// ValidateFieldName checks a field name: it must be non-empty, at most
+// 200 characters, and free of control characters.
+func ValidateFieldName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("field name must not be empty: %w", ErrFieldInvalid)
+	}
+	if len(name) > 200 {
+		return fmt.Errorf("field name is longer than 200 characters: %w", ErrFieldInvalid)
+	}
+	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return fmt.Errorf("field name %q contains control characters: %w", name, ErrFieldInvalid)
+	}
+	return nil
+}
+
+// ParseFieldValue parses a value given as text into the Go value of
+// type t: a finite float64 for FieldNumber, a YYYY-MM-DD string for
+// FieldDate, and the text unchanged for FieldString.
+func ParseFieldValue(t FieldType, value string) (any, error) {
+	switch t {
+	case FieldString:
+		return value, nil
+	case FieldNumber:
+		n, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if err != nil || math.IsInf(n, 0) || math.IsNaN(n) {
+			return nil, fmt.Errorf("value %q is not a finite number: %w", value, ErrFieldInvalid)
+		}
+		return n, nil
+	case FieldDate:
+		d := strings.TrimSpace(value)
+		if _, err := time.Parse(FieldDateLayout, d); err != nil {
+			return nil, fmt.Errorf("value %q is not a date in YYYY-MM-DD form: %w", value, ErrFieldInvalid)
+		}
+		return d, nil
+	default:
+		return nil, fmt.Errorf("field type %q is not one of string, number, or date: %w", t, ErrFieldInvalid)
+	}
+}

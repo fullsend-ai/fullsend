@@ -85,6 +85,11 @@ type FakeJiraClient struct {
 	// LabelExists.
 	CatalogLabels []string
 	CatalogError  error
+
+	// FieldState holds the field definitions, values, and issue entity
+	// properties the field API (ListFields, UpdateIssueFields, ...) reads
+	// and writes. See FakeJiraFields.
+	FieldState *FakeJiraFields
 }
 
 // FakeJiraLink is an issue link recorded by FakeJiraClient.LinkIssues.
