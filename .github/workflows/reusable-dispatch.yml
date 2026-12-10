@@ -180,6 +180,7 @@ jobs:
             .fullsend/.defaults/.github/actions/prepare-workspace/
             .fullsend/.defaults/.github/actions/validate-enrollment/
             .fullsend/.defaults/internal/scaffold/fullsend-repo/
+            .fullsend/bin/fullsend.gz
             .fullsend/bin/fullsend
             /OWNERS
             /OWNERS_ALIASES
@@ -783,7 +784,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f .fullsend/bin/fullsend ]] && .fullsend/bin/fullsend review-dedup --help >/dev/null 2>&1; then
+          vendored=""
+          if [[ -f .fullsend/bin/fullsend.gz ]]; then
+            vendored="${RUNNER_TEMP}/fullsend-review-dedup-detect"
+            if ! gzip -dc .fullsend/bin/fullsend.gz > "${vendored}"; then
+              echo "::error::broken --vendor install: could not decompress .fullsend/bin/fullsend.gz"
+              exit 1
+            fi
+            chmod +x "${vendored}"
+          elif [[ -f .fullsend/bin/fullsend ]]; then
+            vendored=".fullsend/bin/fullsend"
+            chmod +x "${vendored}"
+          fi
+          if [[ -n "${vendored}" ]] && "${vendored}" review-dedup --help >/dev/null 2>&1; then
             echo "mode=vendored" >> "${GITHUB_OUTPUT}"
           else
             echo "mode=upstream" >> "${GITHUB_OUTPUT}"
@@ -796,7 +809,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend.gz', '.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       - name: Validate cached fullsend CLI for review dedup
         id: review-cli-cache-validation
@@ -817,9 +830,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/fullsend-review-dedup"
-          cp .fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
-          chmod +x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
+          install_dir="${RUNNER_TEMP}/fullsend-review-dedup"
+          mkdir -p "${install_dir}"
+          if [[ -f .fullsend/bin/fullsend.gz ]]; then
+            if ! gzip -dc .fullsend/bin/fullsend.gz > "${install_dir}/fullsend"; then
+              echo "::error::broken --vendor install: could not decompress .fullsend/bin/fullsend.gz"
+              exit 1
+            fi
+          elif [[ -f .fullsend/bin/fullsend ]]; then
+            cp .fullsend/bin/fullsend "${install_dir}/fullsend"
+          else
+            echo "::error::broken --vendor install: neither .fullsend/bin/fullsend.gz nor .fullsend/bin/fullsend exists"
+            exit 1
+          fi
+          chmod +x "${install_dir}/fullsend"
 
       - name: Checkout review dedup CLI installer
         if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true')
@@ -882,7 +906,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend.gz', '.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       # A synchronize event can be caused by merging the base branch into a
       # PR without changing its effective diff. A fork PR push comes in as
@@ -1122,7 +1146,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-cli-${{ steps.cel-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('cel-route/.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-cli-${{ steps.cel-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('cel-route/.fullsend/bin/fullsend.gz', 'cel-route/.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       - name: Validate cached fullsend CLI for CEL route
         id: cel-cli-cache-validation
@@ -1146,12 +1170,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f cel-route/.fullsend/bin/fullsend ]]; then
-            echo "::error::broken --vendor install: vendored marker present but .fullsend/bin/fullsend is missing"
+          mkdir -p "${RUNNER_TEMP}/fullsend"
+          if [[ -f cel-route/.fullsend/bin/fullsend.gz ]]; then
+            if ! gzip -dc cel-route/.fullsend/bin/fullsend.gz > "${RUNNER_TEMP}/fullsend/fullsend"; then
+              echo "::error::broken --vendor install: could not decompress cel-route/.fullsend/bin/fullsend.gz"
+              exit 1
+            fi
+          elif [[ -f cel-route/.fullsend/bin/fullsend ]]; then
+            cp cel-route/.fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend/fullsend"
+          else
+            echo "::error::broken --vendor install: neither cel-route/.fullsend/bin/fullsend.gz nor cel-route/.fullsend/bin/fullsend exists"
             exit 1
           fi
-          mkdir -p "${RUNNER_TEMP}/fullsend"
-          cp cel-route/.fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend/fullsend"
           chmod +x "${RUNNER_TEMP}/fullsend/fullsend"
           echo "${RUNNER_TEMP}/fullsend" >> "${GITHUB_PATH}"
 
@@ -1210,7 +1240,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-cli-${{ steps.cel-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('cel-route/.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-cli-${{ steps.cel-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('cel-route/.fullsend/bin/fullsend.gz', 'cel-route/.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       - name: Evaluate CEL route
         id: cel-route
@@ -2084,7 +2114,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f .fullsend/bin/fullsend ]] && .fullsend/bin/fullsend review-dedup --help >/dev/null 2>&1; then
+          vendored=""
+          if [[ -f .fullsend/bin/fullsend.gz ]]; then
+            vendored="${RUNNER_TEMP}/fullsend-review-dedup-detect"
+            if ! gzip -dc .fullsend/bin/fullsend.gz > "${vendored}"; then
+              echo "::error::broken --vendor install: could not decompress .fullsend/bin/fullsend.gz"
+              exit 1
+            fi
+            chmod +x "${vendored}"
+          elif [[ -f .fullsend/bin/fullsend ]]; then
+            vendored=".fullsend/bin/fullsend"
+            chmod +x "${vendored}"
+          fi
+          if [[ -n "${vendored}" ]] && "${vendored}" review-dedup --help >/dev/null 2>&1; then
             echo "mode=vendored" >> "${GITHUB_OUTPUT}"
           else
             echo "mode=upstream" >> "${GITHUB_OUTPUT}"
@@ -2097,7 +2139,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend.gz', '.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       - name: Validate cached fullsend CLI for review job
         id: review-job-cli-cache-validation
@@ -2118,9 +2160,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/fullsend-review-dedup"
-          cp .fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
-          chmod +x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
+          install_dir="${RUNNER_TEMP}/fullsend-review-dedup"
+          mkdir -p "${install_dir}"
+          if [[ -f .fullsend/bin/fullsend.gz ]]; then
+            if ! gzip -dc .fullsend/bin/fullsend.gz > "${install_dir}/fullsend"; then
+              echo "::error::broken --vendor install: could not decompress .fullsend/bin/fullsend.gz"
+              exit 1
+            fi
+          elif [[ -f .fullsend/bin/fullsend ]]; then
+            cp .fullsend/bin/fullsend "${install_dir}/fullsend"
+          else
+            echo "::error::broken --vendor install: neither .fullsend/bin/fullsend.gz nor .fullsend/bin/fullsend exists"
+            exit 1
+          fi
+          chmod +x "${install_dir}/fullsend"
 
       - name: Checkout review dedup CLI installer
         if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-job-cli-cache.outputs.cache-hit != 'true' || steps.review-job-cli-cache-validation.outputs.valid != 'true')
@@ -2183,7 +2236,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend.gz', '.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       - name: Prepare workspace
         id: workspace
@@ -3019,8 +3072,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f .fullsend/bin/fullsend ]]; then
-            echo "::error::broken --vendor install: vendored marker present but .fullsend/bin/fullsend is missing"
+          if [[ ! -f .fullsend/bin/fullsend.gz && ! -f .fullsend/bin/fullsend ]]; then
+            echo "::error::broken --vendor install: neither .fullsend/bin/fullsend.gz nor .fullsend/bin/fullsend exists"
             exit 1
           fi
 
@@ -3030,7 +3083,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-cli-${{ steps.mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-cli-${{ steps.mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend.gz', '.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       - name: Validate cached fullsend CLI
         if: steps.triggers.outputs.has_triggers == 'true' && steps.cli-cache.outputs.cache-hit == 'true'
@@ -3100,7 +3153,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-cli-${{ steps.mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          key: fullsend-cli-${{ steps.mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend.gz', '.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
       - name: Run fullsend dispatch
         id: dispatch
