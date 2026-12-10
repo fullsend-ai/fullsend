@@ -718,6 +718,12 @@ with a fail-closed marker does not count — the marker is valid JSON, but it is
 the agent's result — and neither does one the scan failed on, whose unredacted
 bytes may still parse.
 
+The host output scan limits each file to 256 MiB before format detection.
+It treats larger files as read failures and tries to replace or remove them
+without scanning a prefix. If both operations fail, the post-script is skipped
+even when the result file is intact. Artifact preparation independently rejects
+oversized regular files at level `all` and clears staging on failure.
+
 ## Agent rule layering
 
 When `fullsend run` executes an agent, Claude Code loads instructions from

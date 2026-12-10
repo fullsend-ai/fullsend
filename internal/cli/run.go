@@ -29,6 +29,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/binary"
 	"github.com/fullsend-ai/fullsend/internal/botidentity"
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -4484,6 +4485,9 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	if h.ValidationLoop != nil && !validationPassed {
 		return postScriptDecision{message: "Skipping post-script: validation did not pass"}
 	}
+	if errors.Is(runErr, errUncontainedOversizedOutput) {
+		return postScriptDecision{message: "Skipping post-script: the output scan could not contain an oversized file"}
+	}
 	// A result file the scan could not write or sanitize is only still parseable
 	// because the quarantine could not replace it either: its bytes were never
 	// redacted, so posting it would publish them (#5705). This is checked before
@@ -7502,7 +7506,7 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 		if path == filepath.Join(outputDir, telemetry.TelemetryFile) {
 			return nil
 		}
-		content, readErr := os.ReadFile(path)
+		content, readErr := readOutputFile(path, artifacts.MaxOutputFileBytes)
 		relPath, _ := filepath.Rel(outputDir, path)
 		if readErr != nil {
 			// A file that cannot be read cannot be scanned, so its bytes would
@@ -7637,6 +7641,36 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 	return nil
 }
 
+// readOutputFile rejects oversized files before format detection. The size
+// check avoids allocating a large buffer for a file already over the limit;
+// the bounded read enforces the limit even if the file grows after Stat.
+func readOutputFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxBytes {
+		return nil, artifacts.ErrOutputFileTooLarge
+	}
+	return readBoundedOutput(f, maxBytes)
+}
+
+func readBoundedOutput(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, artifacts.ErrOutputFileTooLarge
+	}
+	return data, nil
+}
+
 // failedOutputPaths collects the paths of the output files the scan could not
 // handle. The gate needs them to tell a result file that survived the scan from
 // one the scan failed on, and the paths stay internal: they name agent-chosen
@@ -7755,6 +7789,8 @@ func writeFailure(path, relPath string, writeErr error, unwritable *int) error {
 		fmt.Errorf("could not write sanitized %s: %w", relPath, writeErr), quarantineErr)}
 }
 
+var errUncontainedOversizedOutput = errors.New("oversized output file could not be replaced or removed")
+
 // readFailure records an output file that could not be read. Its bytes cannot be
 // scanned, so it is contained like a write failure: the file is replaced with a
 // marker, or removed, when the filesystem allows it, and the run fails closed
@@ -7764,6 +7800,9 @@ func writeFailure(path, relPath string, writeErr error, unwritable *int) error {
 func readFailure(path, relPath string, readErr error, unreadable *int) error {
 	*unreadable = *unreadable + 1
 	quarantineErr := quarantineOutput(path)
+	if errors.Is(readErr, artifacts.ErrOutputFileTooLarge) && quarantineErr != nil {
+		quarantineErr = errors.Join(errUncontainedOversizedOutput, quarantineErr)
+	}
 	return &outputFileFailure{path: path, err: errors.Join(
 		fmt.Errorf("could not read %s: %w", relPath, readErr), quarantineErr)}
 }

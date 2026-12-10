@@ -365,5 +365,10 @@ failure needs no annotation because the run itself fails.
 
 `fullsend run` leaves `output/` untouched. At the end of the job,
 `fullsend prepare-artifacts` builds a filtered copy at the level you set, and
-CI uploads only that copy. The field reference is
+CI uploads only that copy. The output scan rejects files larger than 256 MiB
+without sanitizing a truncated copy. If it cannot replace or remove an oversized
+file, it skips the post-script. At the `all` level, artifact preparation also
+refuses to stage a copy if any regular file exceeds 256 MiB. It leaves no partial
+artifact to upload. This staging check does not inspect symlink targets. The
+field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).

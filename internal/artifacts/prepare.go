@@ -32,6 +32,14 @@ import (
 // top of each run directory.
 const MetricsFile = "metrics.json"
 
+// MaxOutputFileBytes is the per-file limit for host output scanning and
+// staging regular files at the all level. It preserves the 256 MiB Codex
+// rollout allowance. It is not a total run-directory or memory limit.
+const MaxOutputFileBytes = 256 << 20
+
+// ErrOutputFileTooLarge indicates that an output file exceeded the byte limit.
+var ErrOutputFileTooLarge = errors.New("output file exceeds the size limit")
+
 // MetadataFiles is the metadata-level allowlist: the run-level files a
 // metadata artifact may hold. A file added to output/ later stays out
 // until this list names it.
@@ -62,13 +70,17 @@ func ResetArtifactDir(outputDir, artifactDir string) error {
 // which is emptied first. On error, artifactDir is emptied again so a partial
 // copy is never uploaded. A missing outputDir copies nothing.
 func Prepare(outputDir, artifactDir, level string) error {
+	return prepare(outputDir, artifactDir, level, MaxOutputFileBytes)
+}
+
+func prepare(outputDir, artifactDir, level string, maxFileBytes int64) error {
 	if err := ResetArtifactDir(outputDir, artifactDir); err != nil {
 		return err
 	}
 	var err error
 	switch level {
 	case config.ArtifactContentAll:
-		err = prepareAll(outputDir, artifactDir)
+		err = prepareAll(outputDir, artifactDir, maxFileBytes)
 	case config.ArtifactContentMetadata:
 		err = prepareMetadata(outputDir, artifactDir)
 	case config.ArtifactContentNone:
@@ -146,7 +158,7 @@ func within(parent, child string) bool {
 // prepareAll copies the whole output tree. Symlinks are recreated as
 // symlinks with the same target, so the upload sees what it saw when it
 // uploaded output/ directly.
-func prepareAll(outputDir, artifactDir string) error {
+func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 	if _, err := os.Lstat(outputDir); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -176,7 +188,10 @@ func prepareAll(outputDir, artifactDir string) error {
 			}
 			return os.MkdirAll(dst, info.Mode().Perm()|0o700)
 		case d.Type().IsRegular():
-			return copyFile(path, dst)
+			if err := copyFile(path, dst, maxFileBytes); err != nil {
+				return fmt.Errorf("staging output file %s: %w", rel, err)
+			}
+			return nil
 		default:
 			// Sockets, devices and pipes are not artifact content.
 			return nil
@@ -236,7 +251,7 @@ func prepareMetadata(outputDir, artifactDir string) error {
 			dst := filepath.Join(dstDir, name)
 			strip, filtered := metadataFilters[name]
 			if !filtered {
-				if err := copyFile(src, dst); err != nil {
+				if err := copyFile(src, dst, 0); err != nil {
 					return err
 				}
 				continue
@@ -260,7 +275,9 @@ func prepareMetadata(outputDir, artifactDir string) error {
 	return nil
 }
 
-func copyFile(src, dst string) error {
+// copyFile streams a file; a zero limit keeps the metadata copy unchanged.
+// Prepare clears staging on any error, including a file growing past the cap.
+func copyFile(src, dst string, maxBytes int64) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -270,13 +287,28 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return ErrOutputFileTooLarge
+	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
+	if maxBytes == 0 {
+		_, err = io.Copy(out, in)
+	} else {
+		err = copyBounded(out, in, maxBytes)
+	}
+	return errors.Join(err, out.Close())
+}
+
+func copyBounded(dst io.Writer, src io.Reader, maxBytes int64) error {
+	n, err := io.Copy(dst, io.LimitReader(src, maxBytes+1))
+	if err != nil {
 		return err
 	}
-	return out.Close()
+	if n > maxBytes {
+		return ErrOutputFileTooLarge
+	}
+	return nil
 }

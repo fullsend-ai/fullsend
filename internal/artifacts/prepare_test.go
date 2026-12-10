@@ -1,6 +1,7 @@
 package artifacts
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -8,12 +9,43 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 )
+
+func TestPrepare_AllOversized(t *testing.T) {
+	root := t.TempDir()
+	src, dst := filepath.Join(root, "output"), filepath.Join(root, "staging")
+	writeTree(t, src, map[string]string{"a-result.json": "data"})
+	if err := prepare(src, dst, "all", 4); err != nil {
+		t.Fatalf("prepare at limit: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "a-result.json")); string(got) != "data" || err != nil {
+		t.Fatalf("staged at limit: got %q, %v", got, err)
+	}
+	writeTree(t, src, map[string]string{"z-oversized.json": "large"})
+	if err := prepare(src, dst, "all", 4); !errors.Is(err, ErrOutputFileTooLarge) {
+		t.Fatalf("oversized staging: got %v", err)
+	}
+	if entries, err := os.ReadDir(dst); len(entries) != 0 || err != nil {
+		t.Fatalf("failed staging must be empty: got %v, %v", entries, err)
+	}
+}
+
+func TestBoundedCopy(t *testing.T) {
+	var dst strings.Builder
+	src := strings.NewReader("too long")
+	if err := copyBounded(&dst, src, 4); !errors.Is(err, ErrOutputFileTooLarge) || src.Len() != len("too long")-5 {
+		t.Fatalf("expected bounded rejection: got %v, %d bytes left", err, src.Len())
+	}
+	if err := copyBounded(&dst, iotest.ErrReader(os.ErrPermission), 4); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected read error: got %v", err)
+	}
+}
 
 const testRunDir = "fs-cod-0a1b2c"
 

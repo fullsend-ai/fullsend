@@ -33,7 +33,8 @@ artifacts.by_source, ADR 0161) for the run's source, then copy what that
 level allows from --output-dir into --artifact-dir. CI uploads only the
 artifact directory; --output-dir is never modified.
 
-  all       everything in --output-dir (the default)
+  all       everything in --output-dir (the default); fails if any regular
+            file being staged is larger than 256 MiB
   metadata  only metrics.json, eval-measurements.jsonl and
             run-telemetry.jsonl (with content capture stripped) from
             each run directory
