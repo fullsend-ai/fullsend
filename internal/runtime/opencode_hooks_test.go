@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,13 +39,43 @@ func TestOpenCodeHookAdapter(t *testing.T) {
 	require.NoError(t, os.WriteFile(adapter, openCodeHookAdapter, 0o600))
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, node, "--test", "opencode_plugin/fullsend-hooks.test.mjs")
+	cmd := exec.CommandContext(ctx, node, "--test", "--test-reporter=tap", "opencode_plugin/fullsend-hooks.test.mjs")
 	policy := openCodeHookPolicy("", "", &piAgentDef{}, nil)
 	policyJSON, err := openCodeHookConfigJSON(policy)
 	require.NoError(t, err)
 	cmd.Env = append(os.Environ(), "FULLSEND_TEST_ADAPTER="+adapter, "FULLSEND_TEST_PYTHON="+python, "FULLSEND_TEST_BASH="+bash, "FULLSEND_TEST_BASH_POLICY="+policyJSON)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", out)
+	summary := nodeTestSummary(t, string(out))
+	t.Logf("node:test summary: %v", summary)
+	// Top-level test() cases in fullsend-hooks.test.mjs (the TAP plan line);
+	// raise it when adding tests.
+	const minTopLevelTests = 47
+	assert.Zero(t, summary["fail"], "%s", out)
+	assert.Zero(t, summary["cancelled"], "%s", out)
+	assert.Equal(t, summary["tests"], summary["pass"]+summary["fail"]+summary["cancelled"]+summary["skipped"]+summary["todo"], "%s", out)
+	assert.GreaterOrEqual(t, summary["plan"], minTopLevelTests, "the adapter suite ran fewer top-level tests than it defines:\n%s", out)
+}
+
+// nodeTestSummary parses the "# <name> <count>" trailer of node --test TAP
+// output, plus the top-level plan count ("1..N") under "plan".
+func nodeTestSummary(t *testing.T, out string) map[string]int {
+	t.Helper()
+	summary := map[string]int{}
+	for _, m := range regexp.MustCompile(`(?m)^# (tests|suites|pass|fail|cancelled|skipped|todo) (\d+)$`).FindAllStringSubmatch(out, -1) {
+		n, err := strconv.Atoi(m[2])
+		require.NoError(t, err)
+		summary[m[1]] = n
+	}
+	plans := regexp.MustCompile(`(?m)^1\.\.(\d+)$`).FindAllStringSubmatch(out, -1)
+	require.NotEmpty(t, plans, "node:test output has no top-level plan line:\n%s", out)
+	plan, err := strconv.Atoi(plans[len(plans)-1][1])
+	require.NoError(t, err)
+	summary["plan"] = plan
+	for _, key := range []string{"tests", "pass", "fail", "cancelled", "skipped", "todo"} {
+		require.Contains(t, summary, key, "node:test summary has no %q count:\n%s", key, out)
+	}
+	return summary
 }
 
 func TestOpenCodeHookSerializationFailure(t *testing.T) {
