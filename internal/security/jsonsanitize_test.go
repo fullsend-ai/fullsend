@@ -1009,20 +1009,54 @@ func TestSanitizeJSONLines_PrivateKeyAcrossRecordsFailsClosed(t *testing.T) {
 	}
 }
 
+// TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords pins that a key spanning
+// JSON or text records causes the affected nonblank records to be replaced
+// while clean records and stream framing are preserved.
 func TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords(t *testing.T) {
 	sensitiveBegin := `{"key_start":"` + pemBegin + `"}`
 	escapedBegin := `{"header":"\u002d` + pemBegin[1:] + `"}`
 	jsonEnd := `{"tail":"` + pemEnd + `"}`
-	for _, tc := range []struct {
-		name, bom, start, body, end, sep, trailer string
+	cases := map[string]struct {
+		bom, start, body, end, sep, trailer string
 	}{
-		{"sensitive field", "", sensitiveBegin, `{"payload":"fixture body"}`, jsonEnd, "\n", "\n"},
-		{"escaped marker with BOM", "\ufeff", escapedBegin, `{"payload":"fixture body"}`, jsonEnd, "\r\n", ""},
-		{"sensitive field then text", "", sensitiveBegin, "fixture body", pemEnd, "\n", "\n"},
-		{"escaped marker then text", "", escapedBegin, "fixture body", pemEnd, "\n", "\n"},
-		{"text then sensitive field", "", pemBegin, "fixture body", `{"key_end":"` + pemEnd + `"}`, "\n", "\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+		"sensitive field": {
+			start:   sensitiveBegin,
+			body:    `{"payload":"fixture body"}`,
+			end:     jsonEnd,
+			sep:     "\n",
+			trailer: "\n",
+		},
+		"escaped marker with BOM": {
+			bom:   "\ufeff",
+			start: escapedBegin,
+			body:  `{"payload":"fixture body"}`,
+			end:   jsonEnd,
+			sep:   "\r\n",
+		},
+		"sensitive field then text": {
+			start:   sensitiveBegin,
+			body:    "fixture body",
+			end:     pemEnd,
+			sep:     "\n",
+			trailer: "\n",
+		},
+		"escaped marker then text": {
+			start:   escapedBegin,
+			body:    "fixture body",
+			end:     pemEnd,
+			sep:     "\n",
+			trailer: "\n",
+		},
+		"text then sensitive field": {
+			start:   pemBegin,
+			body:    "fixture body",
+			end:     `{"key_end":"` + pemEnd + `"}`,
+			sep:     "\n",
+			trailer: "\n",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			const clean = `{"keep":1,"keep":2}`
 			content := strings.Join([]string{
 				tc.bom + tc.start, "  ", tc.body, tc.end, clean,
@@ -1048,6 +1082,8 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords(t *testing.T) {
 	}
 }
 
+// TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret pins that both
+// cross-record secrets are reported and removed without changing clean records.
 func TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret(t *testing.T) {
 	const runtimeFirst, runtimeLast = `["fixture-one"]`, `["fixture-two"]`
 	redactor := NewSecretRedactor()
