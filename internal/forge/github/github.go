@@ -3811,6 +3811,16 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	return nil
 }
 
+// UpdateIssueBody replaces the body of an issue.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d body: %w", number, wrapForbidden(err))
+	}
+	resp.Body.Close()
+	return nil
+}
+
 // GetIssue returns an issue by number.
 func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
 	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number))

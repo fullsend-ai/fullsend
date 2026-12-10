@@ -143,12 +143,19 @@ func TestRunIssuesMove_DryRun(t *testing.T) {
 	assert.Empty(t, fc.CreatedIssues)
 	assert.Empty(t, fc.ClosedIssues)
 	assert.Empty(t, fc.IssueComments)
-	result := decodeMoveResult(t, &buf)
-	assert.True(t, result.DryRun)
-	assert.Equal(t, "acme/gadgets", result.DestProject)
-	assert.Zero(t, result.DestNumber)
-	assert.Empty(t, result.DestURL)
-	assert.Equal(t, string(tracker.MoveMethodCloseAndRecreate), result.Method)
+	// Assert on the raw output so a renamed tag or a dropped omitempty
+	// fails; decoding into issueMoveResult would round-trip either.
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &raw))
+	assert.Equal(t, true, raw["dry_run"])
+	assert.Equal(t, "acme/widgets", raw["source_project"])
+	assert.EqualValues(t, 42, raw["source_number"])
+	assert.Equal(t, "acme/gadgets", raw["dest_project"])
+	assert.Equal(t, string(tracker.MoveMethodCloseAndRecreate), raw["method"])
+	assert.NotContains(t, raw, "dest_number")
+	assert.NotContains(t, raw, "dest_url")
+	assert.NotContains(t, buf.String(), `"dest_number"`)
+	assert.NotContains(t, buf.String(), `"dest_url"`)
 }
 
 func TestRunIssuesMove_DeniedDestination(t *testing.T) {

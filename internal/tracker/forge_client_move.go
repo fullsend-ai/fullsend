@@ -53,7 +53,9 @@ type moveMarker struct {
 //
 // It does not fall back to a native transfer. A destination identity
 // recorded on the source by this identity is reused so a later call can
-// close the source after a previous attempt created the destination.
+// close the source after a previous attempt created the destination. The
+// destination is recorded in the source body right after it is created, so
+// a failed source comment does not lose it.
 func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, number int, targetProject string) (*MoveResult, error) {
 	if _, _, err := splitProject(sourceProject); err != nil {
 		return nil, err
@@ -83,6 +85,13 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	dstRepo, err := c.repo(ctx, targetProject)
 	if err != nil {
 		return nil, fmt.Errorf("getting destination repository %s: %w", targetProject, err)
+	}
+	// The CLI allowlist runs on the typed --target. A renamed or redirected
+	// repository resolves to a different canonical name, so refuse before
+	// any mutation rather than file the copy somewhere the allowlist never
+	// named. Callers must pass the canonical name.
+	if !strings.EqualFold(dstRepo.FullName, targetProject) {
+		return nil, fmt.Errorf("destination %s resolves to %q; pass the canonical repository name", targetProject, dstRepo.FullName)
 	}
 	if srcRepo.Private && !dstRepo.Private {
 		return nil, fmt.Errorf("refusing to move a private issue from %s into the public repository %s", sourceProject, targetProject)
@@ -164,6 +173,13 @@ func (c *ForgeClient) resolveDestination(ctx context.Context, sourceProject stri
 	if existing != nil {
 		return existing, false, nil
 	}
+	existing, err = c.destFromSourceBody(ctx, sourceProject, number, targetProject, src)
+	if err != nil {
+		return nil, false, err
+	}
+	if existing != nil {
+		return existing, false, nil
+	}
 
 	sourceRef := issueRef(sourceProject, number)
 	// Labels are omitted: GitHub rejects create when a label does not
@@ -172,7 +188,47 @@ func (c *ForgeClient) resolveDestination(ctx context.Context, sourceProject stri
 	if err != nil {
 		return nil, false, &DestCreateError{Project: targetProject, Err: err}
 	}
+
+	// Record the destination on the source before any comment, so a later
+	// call finds it even if the source comment fails.
+	destRef := issueRef(targetProject, filed.Number)
+	recorded := strings.TrimRight(string(src.Body), "\n")
+	if strings.TrimSpace(recorded) != "" {
+		recorded += "\n\n"
+	}
+	recorded += formatMoveMarker(moveMarker{Dest: destRef})
+	owner, repo, err := splitProject(sourceProject)
+	if err != nil {
+		return filed, true, err
+	}
+	if err := wrapNotFound(c.forge.UpdateIssueBody(ctx, owner, repo, number, recorded)); err != nil {
+		return filed, true, fmt.Errorf("created %s (%s) but failed to record the destination on the source issue body: %w", destRef, filed.URL, err)
+	}
 	return filed, true, nil
+}
+
+// destFromSourceBody returns a destination recorded in the source issue
+// body. The body is not authored only by this identity, so the destination
+// is accepted only when its own body carries the move marker for this
+// source.
+func (c *ForgeClient) destFromSourceBody(ctx context.Context, sourceProject string, number int, targetProject string, src *Issue) (*Issue, error) {
+	marker, ok := parseMoveMarker(string(src.Body))
+	if !ok || marker.Dest == "" {
+		return nil, nil
+	}
+	destProject, destNumber, ok := parseMoveIssueRef(marker.Dest)
+	if !ok || !strings.EqualFold(destProject, targetProject) {
+		return nil, nil
+	}
+	issue, err := c.GetIssue(ctx, destProject, destNumber)
+	if err != nil {
+		return nil, fmt.Errorf("recorded destination %s: %w", marker.Dest, err)
+	}
+	destMarker, ok := parseMoveMarker(string(issue.Body))
+	if !ok || destMarker.Source != issueRef(sourceProject, number) {
+		return nil, nil
+	}
+	return issue, nil
 }
 
 func (c *ForgeClient) destFromSourceComments(ctx context.Context, sourceProject string, number int, targetProject, self string) (*Issue, error) {

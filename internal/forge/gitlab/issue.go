@@ -156,6 +156,17 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	return nil
 }
 
+// UpdateIssueBody replaces an issue's description.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	resp, err := c.put(ctx, path, map[string]string{"description": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d description: %w", number, err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
 // AddIssueLabels atomically appends labels to an existing issue using
 // GitLab's add_labels parameter, avoiding the read-modify-write race of
 // replacing the full label set.

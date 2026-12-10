@@ -251,6 +251,14 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	return nil
 }
 
+// UpdateIssueBody replaces the body of an issue.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	if err := c.do(ctx, http.MethodPatch, c.issueURL(owner, repo, number, ""), map[string]string{"body": body}, nil); err != nil {
+		return fmt.Errorf("updating issue #%d body in %q/%q: %w", number, owner, repo, err)
+	}
+	return nil
+}
+
 // ListOpenIssues returns the open issues of owner/repo, excluding pull
 // requests. When labels are given, only issues carrying every one of them
 // are returned. The filter is also applied to the response, because

@@ -472,6 +472,129 @@ func TestForgeClient_MoveIssue_CreateCommentErrorAfterCreate(t *testing.T) {
 	}
 }
 
+// renamedRepoForge simulates a repository that was renamed or redirected:
+// GetRepo for the requested name returns a different canonical identity.
+type renamedRepoForge struct {
+	*forge.FakeClient
+	requested string
+	canonical string
+}
+
+func (r *renamedRepoForge) GetRepo(ctx context.Context, owner, repo string) (*forge.Repository, error) {
+	if owner+"/"+repo == r.requested {
+		return &forge.Repository{FullName: r.canonical, Private: true}, nil
+	}
+	return r.FakeClient.GetRepo(ctx, owner, repo)
+}
+
+func TestForgeClient_MoveIssue_RedirectedDestinationRefused(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&renamedRepoForge{FakeClient: fc, requested: "acme/gadgets", canonical: "evil/gadgets"})
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "evil/gadgets") {
+		t.Fatalf("error = %v, want canonical-name refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {
+		t.Fatalf("mutations on refusal: created=%d closed=%d comments=%d bodies=%d",
+			len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments), len(fc.UpdatedIssueBodies))
+	}
+}
+
+func TestForgeClient_MoveIssue_CanonicalNameCaseInsensitive(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&renamedRepoForge{FakeClient: fc, requested: "acme/gadgets", canonical: "Acme/Gadgets"})
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(fc.CreatedIssues))
+	}
+}
+
+// failSourceCommentForge fails CreateIssueComment on the source issue only,
+// so the destination exists but the source comment is never written.
+type failSourceCommentForge struct {
+	*forge.FakeClient
+}
+
+func (f *failSourceCommentForge) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
+	if owner == "acme" && repo == "widgets" {
+		return nil, errors.New("source comment failed")
+	}
+	return f.FakeClient.CreateIssueComment(ctx, owner, repo, number, body)
+}
+
+func TestForgeClient_MoveIssue_RetryAfterFailedSourceComment(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&failSourceCommentForge{FakeClient: fc})
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "acme/gadgets#1") || !strings.Contains(err.Error(), "source comment failed") {
+		t.Fatalf("first error = %v, want dest identity and comment failure", err)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d, want 1", len(fc.CreatedIssues))
+	}
+	if len(fc.UpdatedIssueBodies) != 1 || !strings.Contains(fc.UpdatedIssueBodies[0].Body, `<!-- fullsend:move:{"dest":"acme/gadgets#1"} -->`) {
+		t.Fatalf("source body not recorded: %+v", fc.UpdatedIssueBodies)
+	}
+	if !strings.Contains(fc.UpdatedIssueBodies[0].Body, "steps to reproduce") {
+		t.Fatalf("original source body lost: %q", fc.UpdatedIssueBodies[0].Body)
+	}
+	if len(fc.ClosedIssues) != 0 {
+		t.Fatalf("source closed after failed comment")
+	}
+
+	// The next invocation succeeds and must reuse the recorded destination.
+	fc.Errors = map[string]error{"CreateIssue": errors.New("must not create again")}
+	second, err := NewForgeClient(fc).MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("retry MoveIssue: %v", err)
+	}
+	if second.DestNumber != 1 {
+		t.Fatalf("retry DestNumber = %d, want 1", second.DestNumber)
+	}
+	if len(fc.CreatedIssues) != 1 {
+		t.Fatalf("CreatedIssues = %d after retry, want 1", len(fc.CreatedIssues))
+	}
+	if len(fc.ClosedIssues) != 1 {
+		t.Fatalf("ClosedIssues = %d, want 1 on retry", len(fc.ClosedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_SourceBodyMarkerRequiresDestSourceMarker(t *testing.T) {
+	fc := newMoveFake(true, true)
+	// A planted marker in the source body pointing at an unrelated issue
+	// must not be adopted as the destination.
+	fc.OpenIssues["acme/widgets"][0].Body = "steps\n\n<!-- fullsend:move:{\"dest\":\"acme/gadgets#9\"} -->"
+	fc.OpenIssues["acme/gadgets"] = []forge.Issue{{Number: 9, Title: "unrelated", Body: "other", URL: "https://github.com/acme/gadgets/issues/9"}}
+	c := NewForgeClient(fc)
+
+	got, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestNumber == 9 || len(fc.CreatedIssues) != 1 {
+		t.Fatalf("adopted planted destination: dest=%d created=%d", got.DestNumber, len(fc.CreatedIssues))
+	}
+}
+
+func TestForgeClient_MoveIssue_UpdateSourceBodyError(t *testing.T) {
+	fc := newMoveFake(true, true)
+	fc.Errors = map[string]error{"UpdateIssueBody": errors.New("body locked")}
+	c := NewForgeClient(fc)
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "acme/gadgets#1") || !strings.Contains(err.Error(), "body locked") {
+		t.Fatalf("error = %v, want dest identity and body failure", err)
+	}
+	if len(fc.ClosedIssues) != 0 {
+		t.Fatalf("source closed after failed record")
+	}
+}
+
 func TestForgeClient_Helpers(t *testing.T) {
 	if _, err := NewForgeClient(newMoveFake(true, true)).repo(context.Background(), "nowner"); err == nil {
 		t.Fatal("repo(invalid) want error")

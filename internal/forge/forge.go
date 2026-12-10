@@ -1404,6 +1404,8 @@ type Client interface {
 	EnsureLabel(ctx context.Context, owner, repo, name string) error
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
+	// UpdateIssueBody replaces the body (description) of an existing issue.
+	UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)
 	// ListIssueComments returns all comments, or an error wrapping
 	// ErrPaginationLimit if the implementation reaches its pagination safety

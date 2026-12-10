@@ -393,9 +393,14 @@ preserve confidentiality. A GitHub pull request number is refused.
 number or URL) without mutating issues.
 
 The destination issue body and a bot-authored comment on both issues
-record the move with a hidden `<!-- fullsend:move:... -->` marker so a
-later run can finish closing the source if the destination was already
-created.
+record the move with a hidden `<!-- fullsend:move:... -->` marker. The
+marker is also appended to the source issue body right after the
+destination is created, so a later run can finish closing the source
+even if the source comment failed.
+
+Pass the canonical repository name in `--target`. If the destination
+repository resolves to a different name (for example after a rename),
+the move is refused before anything is created.
 
 ### Flags
 

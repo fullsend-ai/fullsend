@@ -146,6 +146,13 @@ type ClosedIssueRecord struct {
 	Number      int
 }
 
+// UpdatedIssueBodyRecord records an UpdateIssueBody call.
+type UpdatedIssueBodyRecord struct {
+	Owner, Repo string
+	Number      int
+	Body        string
+}
+
 // MinimizedCommentRecord records a comment minimize call.
 type MinimizedCommentRecord struct {
 	NodeID string
@@ -471,6 +478,7 @@ type FakeClient struct {
 	DeletedOrgVariables     []string // "org/name"
 	CreatedIssues           []CreatedIssueRecord
 	ClosedIssues            []ClosedIssueRecord
+	UpdatedIssueBodies      []UpdatedIssueBodyRecord
 	UpdatedComments         []UpdatedCommentRecord
 	GetNoteOnParentCalls    []NoteOnParentRecord
 	UpdateNoteOnParentCalls []NoteOnParentRecord
@@ -1766,6 +1774,26 @@ func (f *FakeClient) CloseIssue(_ context.Context, owner, repo string, number in
 		Repo:   repo,
 		Number: number,
 	})
+	return nil
+}
+
+// UpdateIssueBody records the call and rewrites the body of a matching
+// open issue.
+func (f *FakeClient) UpdateIssueBody(_ context.Context, owner, repo string, number int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("UpdateIssueBody"); e != nil {
+		return e
+	}
+	f.UpdatedIssueBodies = append(f.UpdatedIssueBodies, UpdatedIssueBodyRecord{
+		Owner: owner, Repo: repo, Number: number, Body: body,
+	})
+	key := owner + "/" + repo
+	for i := range f.OpenIssues[key] {
+		if f.OpenIssues[key][i].Number == number {
+			f.OpenIssues[key][i].Body = body
+		}
+	}
 	return nil
 }
 
