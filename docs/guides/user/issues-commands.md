@@ -257,6 +257,25 @@ fullsend issues get \
 }
 ```
 
+### Exit codes
+
+When Jira refuses one of the command's reads (the issue or its comments)
+with HTTP 403, the command prints nothing and exits with code `12`.
+That is the same permission-denied code the write commands use. Every
+other failure exits with code `1`. That includes an issue that does not
+exist (HTTP 404), an invalid credential (HTTP 401), a server error, and
+a response that cannot be decoded. A GitHub or GitLab 403 also exits
+with code `1`. This command does not check `allowed_targets`.
+
+```bash
+fullsend issues get --fullsend-dir .fullsend --tracker jira --number 101 > issue.json
+case $? in
+  0)  echo "read" ;;
+  12) echo "permission denied" ;;
+  *)  echo "failed" ;;
+esac
+```
+
 ### Flags
 
 | Flag | Required | Description |
@@ -817,6 +836,14 @@ Only Jira has project components. With `--tracker github` or
 so a script can tell a tracker without components apart from a failure.
 Exit code `14` is distinct from `13`, which `add-label --only-if-exists`
 uses for a skipped add.
+
+When Jira refuses to list the project's components with HTTP 403, the
+command prints nothing and exits with code `12`. That is the same
+permission-denied code the write commands use. Every other failure
+exits with code `1`. That includes a project that does not exist
+(HTTP 404), an invalid credential (HTTP 401), a server error, and a
+response that cannot be decoded. This command does not check
+`allowed_targets`.
 
 ### Flags
 

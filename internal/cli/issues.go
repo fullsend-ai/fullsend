@@ -241,7 +241,11 @@ reports what was left out: "body_truncated", each comment's
 (oldest comments dropped by --max-comments), "comments_complete" (false
 when the tracker's pagination cap stopped the listing), and
 "comments_truncated" (true when any comment on the issue is missing from
-"comments"). Without these flags every comment is printed in full.`,
+"comments"). Without these flags every comment is printed in full.
+
+When Jira refuses a read of the issue or its comments with HTTP 403, the
+command exits with status 12. Other failures, including a GitHub or
+GitLab 403, exit with status 1.`,
 		Example: `  # Read an issue's full context
   fullsend issues get --tracker github --project acme/widgets --number 42
 
@@ -303,9 +307,20 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		}
 	}
 
+	// A Jira HTTP 403 on any read is a permission denial (exit code 12);
+	// every other failure stays an ordinary error.
+	_, isJira := tc.(*tracker.JiraClient)
+	ref := issueRef(trackerJira, project, cfg.number)
+	readErr := func(err error, action, prefix string) error {
+		if isJira && forge.IsForbidden(err) {
+			return jiraReadRefused(action, err)
+		}
+		return fmt.Errorf("%s: %w", prefix, err)
+	}
+
 	issue, err := tc.GetIssue(ctx, project, cfg.number)
 	if err != nil {
-		return fmt.Errorf("getting issue: %w", err)
+		return readErr(err, "read issue "+ref, "getting issue")
 	}
 
 	// A tracker whose listing can stop at a page cap reports whether it
@@ -318,7 +333,7 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		comments, err = tc.ListComments(ctx, project, cfg.number)
 	}
 	if err != nil {
-		return fmt.Errorf("listing comments: %w", err)
+		return readErr(err, "list comments of "+ref, "listing comments")
 	}
 	total := len(comments)
 	// An incomplete listing holds the oldest comments, so slicing it would
@@ -327,7 +342,7 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		if nl, ok := tc.(tracker.NewestCommentLister); ok {
 			comments, total, err = nl.ListNewestComments(ctx, project, cfg.number, cfg.maxComments)
 			if err != nil {
-				return fmt.Errorf("listing newest comments: %w", err)
+				return readErr(err, "list comments of "+ref, "listing newest comments")
 			}
 			// The fallback knows the issue's real total, so completeness
 			// now means every comment was retrieved.
@@ -339,7 +354,6 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 	if labels == nil {
 		labels = []string{}
 	}
-	_, isJira := tc.(*tracker.JiraClient)
 	omitted := 0
 	if cfg.maxComments > 0 && len(comments) > cfg.maxComments {
 		comments = comments[len(comments)-cfg.maxComments:]
