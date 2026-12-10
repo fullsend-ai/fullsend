@@ -737,6 +737,7 @@ RESTORE_STATE="${WORK_DIR}/restore-state"
 RESTORE_CONFIG="${WORK_DIR}/restore-config.toml"
 RESTORE_ORIG="${RESTORE_STATE}/os-update.shutdown-timeout.orig"
 RESTORE_HOLD="${RESTORE_STATE}/os-update.hold"
+RESTORE_LOCK="${WORK_DIR}/restore-os-update.lock"
 # os-update.sh's fixture config, used by the end-to-end case below (run_restore
 # overrides CONFIG_TOML only inside its subshell).
 UPDATE_CONFIG="${CONFIG_TOML}"
@@ -752,6 +753,7 @@ run_restore() {
     source "${SETUP}"
     CONFIG_TOML="${RESTORE_CONFIG}"
     OS_UPDATE_STATE_DIR="${RESTORE_STATE}"
+    OS_UPDATE_LOCK_FILE="${RESTORE_LOCK}"
     restore_drain_shutdown_timeout 2>&1
   ) || RESTORE_RC=$?
 }
@@ -844,6 +846,32 @@ else
 fi
 
 rm -f "${RESTORE_ORIG}"
+
+# An os-update.sh run holds the lock for its whole run, including the busy wait
+# before a drain: setup.sh must not rewrite config.toml or delete the saved
+# original under it, and must restore once the lock is free.
+write_restore_config
+cp "${RESTORE_CONFIG}" "${WORK_DIR}/locked.toml"
+printf 'shutdown_timeout = 30\n' > "${RESTORE_ORIG}"
+exec {HOLD_LOCK_FD}> "${RESTORE_LOCK}"
+flock -n "${HOLD_LOCK_FD}"
+run_restore
+exec {HOLD_LOCK_FD}>&-
+if [ "${RESTORE_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/locked.toml" "${RESTORE_CONFIG}" \
+  && [ -e "${RESTORE_ORIG}" ] && printf '%s' "${RESTORE_OUT}" | grep -Fq 'left unchanged'; then
+  pass "shutdown_timeout is left to an os-update.sh run that holds the lock"
+else
+  fail "restore ran while os-update.sh held the lock (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+run_restore
+if [ "${RESTORE_RC}" -eq 0 ] && [ "$(head -n1 "${RESTORE_CONFIG}")" = "shutdown_timeout = 30" ] \
+  && [ ! -e "${RESTORE_ORIG}" ]; then
+  pass "restore proceeds once the os-update.sh lock is released"
+else
+  fail "restore did not run after the lock was released (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+rm -f "${RESTORE_ORIG}"
+
 write_restore_config
 cp "${RESTORE_CONFIG}" "${WORK_DIR}/operator.toml"
 run_restore

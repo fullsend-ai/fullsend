@@ -394,7 +394,9 @@ the checked-out ref and keeps its registration:
   file (a stale drain), the saved original replaces whatever value is there
   now, so check `shutdown_timeout` in `/etc/gitlab-runner/config.toml` after
   the upgrade before removing anything. While the os-update hold file
-  exists, `setup.sh` leaves the value to `os-update.sh` and warns. Release
+  exists, or an `os-update.sh` run holds `/run/fullsend-os-update.lock`
+  (including its wait for a busy runner before a drain), `setup.sh` leaves
+  the value to `os-update.sh` and warns. Release
   the runner first (see
   [Daily Fedora package updates](#daily-fedora-package-updates)), then
   re-run.

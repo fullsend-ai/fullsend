@@ -108,6 +108,8 @@ YUM_REPOS_DIR="/etc/yum.repos.d"
 SYSTEMD_SYSTEM_DIR="/etc/systemd/system"
 OS_UPDATE_SCRIPT="/usr/local/libexec/fullsend/os-update.sh"
 OS_UPDATE_STATE_DIR="/var/lib/fullsend-gitlab-runner"
+# The lock os-update.sh holds for its whole run; overridable for tests.
+OS_UPDATE_LOCK_FILE="/run/fullsend-os-update.lock"
 
 # Source the central gitlab-runner version pin.
 _runner_version_sh="${SCRIPT_DIR}/gitlab-runner-version.sh"
@@ -1232,9 +1234,34 @@ EOF
 # same way os-update.sh's restore_shutdown_timeout does, and only while no
 # drain is in progress: the hold file means os-update.sh is draining or has
 # the runner held after an update, and still owns the value.
+#
+# os-update.sh holds OS_UPDATE_LOCK_FILE for its whole run, including the busy
+# wait that precedes a drain, and creates the hold file and saves the original
+# only while holding it. Take the same lock without waiting and check the hold
+# file under it, so a drain cannot start between the check and the restore. If
+# an update run holds the lock, it owns shutdown_timeout: leave it unchanged.
 restore_drain_shutdown_timeout() {
   info "Checking for a shutdown_timeout left by an os-update drain"
 
+  # Open the lock file read-only (flock works on it) after making sure it
+  # exists; a root-created file keeps os-update.sh's own open unaffected.
+  local lock_fd
+  sudo mkdir -p "$(dirname "${OS_UPDATE_LOCK_FILE}")"
+  sudo touch "${OS_UPDATE_LOCK_FILE}" || fail "could not create ${OS_UPDATE_LOCK_FILE}"
+  exec {lock_fd}< "${OS_UPDATE_LOCK_FILE}" || fail "could not open ${OS_UPDATE_LOCK_FILE}"
+  if ! flock -n "${lock_fd}"; then
+    echo "  WARN: an os-update.sh run holds ${OS_UPDATE_LOCK_FILE} — it owns shutdown_timeout; left unchanged (re-run once it finishes)"
+    exec {lock_fd}<&-
+    return 0
+  fi
+  local rc=0
+  restore_drain_shutdown_timeout_locked || rc=$?
+  exec {lock_fd}<&-
+  return "${rc}"
+}
+
+# The restore itself; the caller holds OS_UPDATE_LOCK_FILE.
+restore_drain_shutdown_timeout_locked() {
   local hold_file="${OS_UPDATE_STATE_DIR}/os-update.hold"
   local orig_file="${OS_UPDATE_STATE_DIR}/os-update.shutdown-timeout.orig"
   # Same pattern as os-update.sh's SHUTDOWN_TIMEOUT_KEY_RE.
