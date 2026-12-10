@@ -172,7 +172,7 @@ func TestRunPollJobScript_BlanksSiblingSecretsBeforePoll(t *testing.T) {
 		projectJSON:  `{"id":42,"default_branch":"main","path_with_namespace":"group/project"}`,
 		branchJSON:   `{"name":"main","protected":true}`,
 		pipelineJSON: `{"id":100,"source":"schedule"}`,
-		userIDByPAT:  map[string]int{"poll-pat": 10, "analyst-pat": 55},
+		userIDByPAT:  map[string]int{"poll-pat": 10, "analyst-pat": 55, "coder-pat": 66},
 	}
 	srv := startPinAPI(t, st)
 	t.Cleanup(srv.Close)
@@ -182,7 +182,7 @@ func TestRunPollJobScript_BlanksSiblingSecretsBeforePoll(t *testing.T) {
 		path := filepath.Join(bin, name)
 		require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755))
 	}
-	writeStub("fullsend", "echo POLL_RAN\necho POLL_ANALYST_USER_ID=\"${FULLSEND_GITLAB_ANALYST_USER_ID-unset}\"\nexit 0\n")
+	writeStub("fullsend", "echo POLL_RAN\necho POLL_ANALYST_USER_ID=\"${FULLSEND_GITLAB_ANALYST_USER_ID-unset}\"\necho POLL_CODER_USER_ID=\"${FULLSEND_GITLAB_CODER_USER_ID-unset}\"\nexit 0\n")
 
 	cmd := exec.Command("bash", "-c", `set -euo pipefail; . "$SCRIPT"; echo ANALYST="${FULLSEND_GITLAB_ANALYST_TOKEN-unset}"; echo CODER="${FULLSEND_GITLAB_CODER_TOKEN-unset}"; echo SHARED="${FULLSEND_FORGE_TOKEN-unset}"; echo JOB="${FULLSEND_JOB_TOKEN-unset}"; echo TRIGGER="${FULLSEND_TRIGGER_TOKEN-unset}"; echo ACCOUNT_TRIGGER="${FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN-unset}"; echo WEBHOOK_SECRET="${FULLSEND_WEBHOOK_SECRET-unset}"; echo JIRA_TOKEN="${FULLSEND_JIRA_TOKEN-unset}"; echo JIRA_EMAIL="${FULLSEND_JIRA_EMAIL-unset}"; echo JIRA_CLIENT_ID="${FULLSEND_JIRA_CLIENT_ID-unset}"; echo JIRA_CLIENT_SECRET="${FULLSEND_JIRA_CLIENT_SECRET-unset}"`)
 	cmd.Env = append([]string{
@@ -214,8 +214,12 @@ func TestRunPollJobScript_BlanksSiblingSecretsBeforePoll(t *testing.T) {
 	assert.Contains(t, got, "POLL_RAN")
 	// The Analyst's numeric ID (never its token) reaches `fullsend poll`
 	// so the poller can retain the Analyst's changes-requested markers
-	// in distinct-role installations (#8807).
+	// in distinct-role installations (#8807), and the Coder's numeric ID
+	// so the poller can exempt the coder's own MRs from the
+	// fullsend-fix opt-in gate (#7421).
 	assert.Contains(t, got, "POLL_ANALYST_USER_ID=55")
+	assert.Contains(t, got, "POLL_CODER_USER_ID=66")
+	assert.NotContains(t, got, "coder-pat")
 	assert.NotContains(t, got, "analyst-pat")
 	assert.Contains(t, got, "ANALYST=unset")
 	assert.Contains(t, got, "CODER=unset")
@@ -457,7 +461,7 @@ func TestRunPollJobScript_AnalystUserIDLookupFailureIsNonFatal(t *testing.T) {
 
 			bin := t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(
-				"#!/bin/sh\necho POLL_ANALYST_USER_ID=\"${FULLSEND_GITLAB_ANALYST_USER_ID-unset}\"\n",
+				"#!/bin/sh\necho POLL_ANALYST_USER_ID=\"${FULLSEND_GITLAB_ANALYST_USER_ID-unset}\"\necho POLL_CODER_USER_ID=\"${FULLSEND_GITLAB_CODER_USER_ID-unset}\"\n",
 			), 0o755))
 
 			env := []string{
@@ -475,6 +479,7 @@ func TestRunPollJobScript_AnalystUserIDLookupFailureIsNonFatal(t *testing.T) {
 				// A non-numeric sentinel cannot collide with the random
 				// numeric suffix of t.TempDir() paths echoed in the output.
 				"FULLSEND_GITLAB_ANALYST_USER_ID=" + inheritedAnalystID,
+				"FULLSEND_GITLAB_CODER_USER_ID=inherited-coder-id-sentinel",
 			}
 			if tc.analystPAT != "" {
 				env = append(env, "FULLSEND_GITLAB_ANALYST_TOKEN="+tc.analystPAT)
@@ -487,6 +492,10 @@ func TestRunPollJobScript_AnalystUserIDLookupFailureIsNonFatal(t *testing.T) {
 			assert.Contains(t, got, "POLL_ANALYST_USER_ID=unset")
 			assert.NotContains(t, got, inheritedAnalystID)
 			assert.Contains(t, got, tc.wantWarn)
+			// The Coder ID export (#7421) fails the same way: the inherited
+			// value is discarded, the poll still runs.
+			assert.Contains(t, got, "POLL_CODER_USER_ID=unset")
+			assert.NotContains(t, got, "inherited-coder-id-sentinel")
 		})
 	}
 }

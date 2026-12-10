@@ -687,6 +687,7 @@ func applyMRFields(ev *RoutableEvent, mr *MergeRequest) {
 	ev.TargetBranch = mr.TargetBranch
 	ev.MRAuthorID = mr.Author.ID
 	ev.MRAuthorLogin = mr.Author.Username
+	ev.MRAuthorBot = mr.Author.Bot
 	ev.MRAssigneeIDs = userIDs(mr.Assignees)
 	ev.Labels = mr.Labels
 	// A synchronized event keys on its diff-version head; never replace it.
