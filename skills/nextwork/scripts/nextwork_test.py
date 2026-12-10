@@ -3269,9 +3269,7 @@ class TestCanonicalLabels(unittest.TestCase):
             for labels in ([new], [old, new]):
                 with self.subTest(labels=labels):
                     expected = classify_pr(make_pr(labels=[old]), "alice", 6, NOW)
-                    self.assertEqual(
-                        classify_pr(make_pr(labels=labels), "alice", 6, NOW), expected
-                    )
+                    self.assertEqual(classify_pr(make_pr(labels=labels), "alice", 6, NOW), expected)
 
     def test_canonical_stop_preserves_manual_fix_suggestion(self):
         threads = [
