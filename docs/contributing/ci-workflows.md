@@ -222,8 +222,9 @@ The `check-e2e-authorization` gate job (`gate` in `e2e.yml`) mitigates the risk 
 The Go package `internal/e2eauth` implements the same-repository author/label
 policy and `/ok-to-test` comment mode. Workflows can call the hidden command
 `fullsend ci check-e2e-authorization [PR_NUMBER] [OWNER/REPO]` and read
-`authorized` from the step outputs. Exit status 0 alone does not grant
-authorization.
+`authorized`, `reason`, `label_removed`, `head_sha`, and `live` from the step
+outputs. The command sets `live=true` only for an authorized
+`/ok-to-test <sha> live` comment. Exit status 0 alone does not grant authorization.
 
 > **Planned:** Switch [the fullsend gate action](../../.github/actions/check-e2e-authorization/action.yml)
 > from `scripts/check-e2e-authorization.sh` to this command. The agents

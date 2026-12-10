@@ -195,7 +195,7 @@ func TestRunCheckE2EAuthorization_TrustedAuthor(t *testing.T) {
 	stdout, stderr, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, "")
 	require.NoError(t, err)
 	assert.Empty(t, stderr)
-	assert.Equal(t, "authorized=true reason=trusted_author label_removed=false head_sha=\n", stdout)
+	assert.Equal(t, "authorized=true reason=trusted_author label_removed=false head_sha= live=false\n", stdout)
 }
 
 func TestRunCheckE2EAuthorization_LabeledOkToTest(t *testing.T) {
@@ -215,7 +215,7 @@ func TestRunCheckE2EAuthorization_LabeledOkToTest(t *testing.T) {
 	stdout, stderr, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, "")
 	require.NoError(t, err)
 	assert.Empty(t, stderr)
-	assert.Equal(t, "authorized=true reason=ok_to_test label_removed=false head_sha=\n", stdout)
+	assert.Equal(t, "authorized=true reason=ok_to_test label_removed=false head_sha= live=false\n", stdout)
 }
 
 func TestRunCheckE2EAuthorization_LabeledOtherLabel(t *testing.T) {
@@ -235,7 +235,7 @@ func TestRunCheckE2EAuthorization_LabeledOtherLabel(t *testing.T) {
 	stdout, stderr, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, "")
 	require.NoError(t, err)
 	assert.Empty(t, stderr)
-	assert.Equal(t, "authorized=false reason=other_label label_removed=false head_sha=\n", stdout)
+	assert.Equal(t, "authorized=false reason=other_label label_removed=false head_sha= live=false\n", stdout)
 }
 
 func TestRunCheckE2EAuthorization_StaleRemovesLabel(t *testing.T) {
@@ -257,7 +257,7 @@ func TestRunCheckE2EAuthorization_StaleRemovesLabel(t *testing.T) {
 	stdout, stderr, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, "")
 	require.NoError(t, err)
 	assert.Empty(t, stderr)
-	assert.Equal(t, "authorized=false reason=stale_ok_to_test label_removed=true head_sha=\n", stdout)
+	assert.Equal(t, "authorized=false reason=stale_ok_to_test label_removed=true head_sha= live=false\n", stdout)
 	assert.Contains(t, fc.RemovedIssueLabels, e2eAuthKey+"/"+e2eauth.OkToTestLabel)
 }
 
@@ -280,7 +280,7 @@ func TestRunCheckE2EAuthorization_DryRunDoesNotRemove(t *testing.T) {
 	stdout, stderr, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, "")
 	require.NoError(t, err)
 	assert.Empty(t, stderr)
-	assert.Equal(t, "authorized=false reason=stale_ok_to_test label_removed=true head_sha=\n", stdout)
+	assert.Equal(t, "authorized=false reason=stale_ok_to_test label_removed=true head_sha= live=false\n", stdout)
 	assert.Empty(t, fc.RemovedIssueLabels)
 }
 
@@ -295,11 +295,11 @@ func TestRunCheckE2EAuthorization_GitHubOutput(t *testing.T) {
 	stdout, stderr, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, outPath)
 	require.NoError(t, err)
 	assert.Empty(t, stderr)
-	assert.Equal(t, "authorized=true reason=trusted_author label_removed=false head_sha=\n", stdout)
+	assert.Equal(t, "authorized=true reason=trusted_author label_removed=false head_sha= live=false\n", stdout)
 
 	got, err := os.ReadFile(outPath)
 	require.NoError(t, err)
-	assert.Equal(t, "authorized=true\nreason=trusted_author\nlabel_removed=false\nhead_sha=\n", string(got))
+	assert.Equal(t, "authorized=true\nreason=trusted_author\nlabel_removed=false\nhead_sha=\nlive=false\n", string(got))
 }
 
 func TestCiCheckE2EAuthorizationCmd_ExecuteTrustedAuthor(t *testing.T) {
@@ -324,11 +324,11 @@ func TestCiCheckE2EAuthorizationCmd_ExecuteTrustedAuthor(t *testing.T) {
 	cmd.SetArgs([]string{"42", "fullsend-ai/fullsend", "--pr-author-login", "author"})
 	require.NoError(t, cmd.Execute())
 	assert.Empty(t, stderr.String())
-	assert.Equal(t, "authorized=true reason=trusted_author label_removed=false head_sha=\n", stdout.String())
+	assert.Equal(t, "authorized=true reason=trusted_author label_removed=false head_sha= live=false\n", stdout.String())
 
 	got, err := os.ReadFile(outPath)
 	require.NoError(t, err)
-	assert.Equal(t, "authorized=true\nreason=trusted_author\nlabel_removed=false\nhead_sha=\n", string(got))
+	assert.Equal(t, "authorized=true\nreason=trusted_author\nlabel_removed=false\nhead_sha=\nlive=false\n", string(got))
 }
 
 func TestCiCheckE2EAuthorizationCmd_MissingToken(t *testing.T) {
@@ -344,7 +344,7 @@ func TestCiCheckE2EAuthorizationCmd_MissingToken(t *testing.T) {
 	cmd.SetArgs([]string{"42", "fullsend-ai/fullsend"})
 	err := cmd.Execute()
 	require.NoError(t, err)
-	assert.Equal(t, "authorized=false reason=error label_removed=false head_sha=\n", stdout.String())
+	assert.Equal(t, "authorized=false reason=error label_removed=false head_sha= live=false\n", stdout.String())
 	assert.Contains(t, stderr.String(), "check-e2e-authorization:")
 	assert.Contains(t, stderr.String(), "--forge-token")
 }
@@ -390,7 +390,7 @@ func TestCiCheckE2EAuthorizationCmd_ExecuteIssueCommentEnv(t *testing.T) {
 	key := e2eAuthOwner + "/" + e2eAuthRepo + "/42"
 	fc.IssueComments = map[string][]forge.IssueComment{key: {{
 		ID:          901,
-		Body:        "/ok-to-test " + head,
+		Body:        "/ok-to-test " + head + " live",
 		Author:      "maint",
 		IssueNumber: 42,
 	}}}
@@ -416,13 +416,12 @@ func TestCiCheckE2EAuthorizationCmd_ExecuteIssueCommentEnv(t *testing.T) {
 	cmd.SetArgs([]string{"42"})
 	require.NoError(t, cmd.Execute())
 	assert.Empty(t, stderr.String())
-	wantStdout := "authorized=true reason=ok_to_test label_removed=false head_sha=" + head + "\n"
+	wantStdout := "authorized=true reason=ok_to_test label_removed=false head_sha=" + head + " live=true\n"
 	assert.Equal(t, wantStdout, stdout.String())
 
 	got, err := os.ReadFile(outPath)
 	require.NoError(t, err)
-	assert.Contains(t, string(got), "reason=ok_to_test\n")
-	assert.Contains(t, string(got), "head_sha="+head+"\n")
+	assert.Equal(t, "authorized=true\nreason=ok_to_test\nlabel_removed=false\nhead_sha="+head+"\nlive=true\n", string(got))
 }
 
 func TestRunCheckE2EAuthorization_IssueComment(t *testing.T) {
@@ -446,7 +445,7 @@ func TestRunCheckE2EAuthorization_IssueComment(t *testing.T) {
 
 	stdout, _, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, "")
 	require.NoError(t, err)
-	assert.Equal(t, "authorized=true reason=ok_to_test label_removed=false head_sha="+head+"\n", stdout)
+	assert.Equal(t, "authorized=true reason=ok_to_test label_removed=false head_sha="+head+" live=false\n", stdout)
 }
 
 func TestRunCheckE2EAuthorization_APIErrorStderr(t *testing.T) {
@@ -458,7 +457,7 @@ func TestRunCheckE2EAuthorization_APIErrorStderr(t *testing.T) {
 
 	stdout, stderr, err := runE2EAuth(t, e2eAuthGate(t, fc), opts, "")
 	require.NoError(t, err)
-	assert.Equal(t, "authorized=false reason=error label_removed=false head_sha=\n", stdout)
+	assert.Equal(t, "authorized=false reason=error label_removed=false head_sha= live=false\n", stdout)
 	assert.True(t, strings.Contains(stderr, "check-e2e-authorization:"), stderr)
 	assert.True(t, strings.Contains(stderr, "permission API down"), stderr)
 }

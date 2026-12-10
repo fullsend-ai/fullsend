@@ -46,6 +46,7 @@ type Result struct {
 	Reason       string
 	LabelRemoved bool
 	HeadSHA      string
+	Live         bool // true only for an authorized /ok-to-test <sha> live comment
 	APIError     bool
 	Err          error
 }

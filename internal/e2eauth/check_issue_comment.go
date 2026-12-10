@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-var okToTestCommentRE = regexp.MustCompile(`(?i)^/ok-to-test[[:space:]]+([0-9a-fA-F]{40})[[:space:]]*$`)
+var okToTestCommentRE = regexp.MustCompile(`^(?i:/ok-to-test)[[:space:]]+([0-9a-fA-F]{40})(?:[[:space:]]+(live))?[[:space:]]*$`)
 
 func checkIssueComment(ctx context.Context, gh GitHubGate, in Input) Result {
 	owner, repo := in.Owner, in.Repo
@@ -48,7 +48,7 @@ func checkIssueComment(ctx context.Context, gh GitHubGate, in Input) Result {
 	}
 
 	res := Result{HeadSHA: headSHA}
-	namedSHA := parseOkToTestNamedSHA(comment.Body)
+	namedSHA, wantsLive := parseOkToTestComment(comment.Body)
 	if namedSHA == "" {
 		res.Reason = "missing_sha"
 		return res
@@ -56,19 +56,20 @@ func checkIssueComment(ctx context.Context, gh GitHubGate, in Input) Result {
 	if strings.EqualFold(headSHA, namedSHA) {
 		res.Authorized = true
 		res.Reason = "ok_to_test"
+		res.Live = wantsLive
 		return res
 	}
 	res.Reason = "stale_ok_to_test"
 	return res
 }
 
-func parseOkToTestNamedSHA(body string) string {
+func parseOkToTestComment(body string) (sha string, live bool) {
 	line := firstCommentLine(body)
 	m := okToTestCommentRE.FindStringSubmatch(line)
-	if len(m) != 2 {
-		return ""
+	if m == nil {
+		return "", false
 	}
-	return strings.ToLower(m[1])
+	return strings.ToLower(m[1]), m[2] == "live"
 }
 
 func firstCommentLine(body string) string {
