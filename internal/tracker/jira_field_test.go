@@ -54,9 +54,9 @@ func newFieldFake(t *testing.T) (*JiraClient, *FakeJiraClient) {
 	return jc, fake
 }
 
-// GetIssueField reads one field through GetIssueFields. It is a test
+// getIssueField reads one field through GetIssueFields. It is a test
 // convenience for the single-field cases; the Fielder contract is plural.
-func (c *JiraClient) GetIssueField(ctx context.Context, project string, number int, spec FieldSpec) (*FieldValue, error) {
+func getIssueField(ctx context.Context, c *JiraClient, project string, number int, spec FieldSpec) (*FieldValue, error) {
 	got, err := c.GetIssueFields(ctx, project, number, []FieldSpec{spec})
 	if err != nil {
 		return nil, err
@@ -64,9 +64,9 @@ func (c *JiraClient) GetIssueField(ctx context.Context, project string, number i
 	return got[0], nil
 }
 
-// SetIssueField writes one field through SetIssueFields. It is a test
+// setIssueField writes one field through SetIssueFields. It is a test
 // convenience for the single-field cases; the Fielder contract is plural.
-func (c *JiraClient) SetIssueField(ctx context.Context, project string, number int, spec FieldSpec, value string, authorize ProjectAuthorizer) (*FieldValue, error) {
+func setIssueField(ctx context.Context, c *JiraClient, project string, number int, spec FieldSpec, value string, authorize ProjectAuthorizer) (*FieldValue, error) {
 	got, err := c.SetIssueFields(ctx, project, number, []FieldAssignment{{Spec: spec, Value: value}}, authorize)
 	if err != nil {
 		return nil, err
@@ -78,7 +78,7 @@ func TestJiraSetIssueField_NumberAndSelect(t *testing.T) {
 	jc, fake := newFieldFake(t)
 	ctx := context.Background()
 
-	fv, err := jc.SetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "8", nil)
+	fv, err := setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "8", nil)
 	require.NoError(t, err)
 	assert.True(t, fv.Changed)
 	assert.Equal(t, "customfield_1", fv.FieldID)
@@ -86,7 +86,7 @@ func TestJiraSetIssueField_NumberAndSelect(t *testing.T) {
 	assert.Equal(t, 8.0, fv.Value)
 	assert.JSONEq(t, `8`, string(fake.FieldState.Values["PROJ-5"]["customfield_1"]))
 
-	fv, err = jc.SetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "Medium", nil)
+	fv, err = setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "Medium", nil)
 	require.NoError(t, err)
 	assert.True(t, fv.Changed)
 	assert.Equal(t, "Medium", fv.Value)
@@ -96,10 +96,10 @@ func TestJiraSetIssueField_NumberAndSelect(t *testing.T) {
 	assert.JSONEq(t, `42`, string(fake.FieldState.Values["PROJ-5"]["customfield_5"]), "unrelated fields are preserved")
 	assert.Equal(t, 2, fake.FieldState.FieldWrites)
 
-	got, err := jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Confidence"})
+	got, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Confidence"})
 	require.NoError(t, err)
 	assert.Equal(t, &FieldValue{Name: "Confidence", Type: FieldString, Storage: StorageJiraField, FieldID: "customfield_3", Value: "Medium", Valid: true}, got)
-	got, err = jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "reach", Type: FieldNumber})
+	got, err = getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "reach", Type: FieldNumber})
 	require.NoError(t, err)
 	assert.Equal(t, 8.0, got.Value, "names match without regard to case when nothing matches exactly")
 }
@@ -110,13 +110,13 @@ func TestJiraSetIssueField_RetiredOptionWithSameLabelIsReplaced(t *testing.T) {
 	// allowed option "High" (ID 10).
 	fake.FieldState.Values["PROJ-5"]["customfield_3"] = json.RawMessage(`{"id":"99","value":"High"}`)
 
-	fv, err := jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "High", nil)
+	fv, err := setIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "High", nil)
 	require.NoError(t, err)
 	assert.True(t, fv.Changed, "a stored option with another ID is not the assigned one")
 	assert.JSONEq(t, `{"id":"10","value":"High"}`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
 	assert.Equal(t, 1, fake.FieldState.FieldWrites)
 
-	fv, err = jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "High", nil)
+	fv, err = setIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "High", nil)
 	require.NoError(t, err)
 	assert.False(t, fv.Changed)
 	assert.Equal(t, 1, fake.FieldState.FieldWrites)
@@ -130,7 +130,7 @@ func TestJiraGetIssueField_RetiredOptionWithSameLabelIsInvalid(t *testing.T) {
 	// allowed option "High" (ID 10).
 	fake.FieldState.Values["PROJ-5"]["customfield_3"] = json.RawMessage(`{"id":"99","value":"High"}`)
 
-	got, err := jc.GetIssueField(ctx, "PROJ", 5, spec)
+	got, err := getIssueField(ctx, jc, "PROJ", 5, spec)
 	require.NoError(t, err)
 	assert.False(t, got.Valid, "a stored option is valid only if its ID is allowed")
 	assert.Nil(t, got.Value)
@@ -138,7 +138,7 @@ func TestJiraGetIssueField_RetiredOptionWithSameLabelIsInvalid(t *testing.T) {
 
 	// A stored option whose ID is allowed is valid.
 	fake.FieldState.Values["PROJ-5"]["customfield_3"] = json.RawMessage(`{"id":"10","value":"High"}`)
-	got, err = jc.GetIssueField(ctx, "PROJ", 5, spec)
+	got, err = getIssueField(ctx, jc, "PROJ", 5, spec)
 	require.NoError(t, err)
 	assert.True(t, got.Valid)
 	assert.Equal(t, "High", got.Value)
@@ -158,7 +158,7 @@ func TestJiraSetIssueField_RepeatSendsNoUpdate(t *testing.T) {
 	} {
 		writes := fake.FieldState.FieldWrites + fake.FieldState.PropertyWrites
 		for i := range 3 {
-			fv, err := jc.SetIssueField(context.Background(), "PROJ", 5, tc.spec, tc.value, nil)
+			fv, err := setIssueField(context.Background(), jc, "PROJ", 5, tc.spec, tc.value, nil)
 			require.NoError(t, err, tc.spec.Name)
 			assert.Equal(t, i == 0, fv.Changed, "%s attempt %d", tc.spec.Name, i)
 		}
@@ -170,7 +170,7 @@ func TestJiraSetIssueField_RepeatSendsNoUpdate(t *testing.T) {
 
 func TestJiraSetIssueField_ByID(t *testing.T) {
 	jc, fake := newFieldFake(t)
-	_, err := jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "customfield_1", Type: FieldNumber}, "1", nil)
+	_, err := setIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "customfield_1", Type: FieldNumber}, "1", nil)
 	require.NoError(t, err)
 	assert.JSONEq(t, `1`, string(fake.FieldState.Values["PROJ-5"]["customfield_1"]))
 }
@@ -199,7 +199,7 @@ func TestJiraIssueField_Errors(t *testing.T) {
 			fake.FieldState.Defined = append(fake.FieldState.Defined,
 				jira.Field{ID: "customfield_20", Name: "Size", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
 				jira.Field{ID: "customfield_21", Name: "Size", Custom: true, Schema: jira.FieldSchema{Type: "number"}})
-			_, err := jc.SetIssueField(ctx, "PROJ", 5, tc.spec, tc.value, nil)
+			_, err := setIssueField(ctx, jc, "PROJ", 5, tc.spec, tc.value, nil)
 			require.Error(t, err)
 			assert.Equal(t, tc.undefined, IsFieldUndefined(err))
 			assert.Equal(t, !tc.undefined, IsFieldInvalid(err))
@@ -213,25 +213,25 @@ func TestJiraIssueField_Errors(t *testing.T) {
 		fake.FieldState.Defined = append(fake.FieldState.Defined,
 			jira.Field{ID: "customfield_20", Name: "Size", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
 			jira.Field{ID: "customfield_21", Name: "Size", Custom: true, Schema: jira.FieldSchema{Type: "number"}})
-		_, err := jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Size"})
+		_, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Size"})
 		require.Error(t, err)
 		assert.True(t, IsFieldInvalid(err))
 		assert.Contains(t, err.Error(), "ambiguous (matches customfield_20, customfield_21)")
 	})
 	t.Run("get missing field", func(t *testing.T) {
 		jc, _ := newFieldFake(t)
-		_, err := jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Impact"})
+		_, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Impact"})
 		assert.True(t, IsFieldUndefined(err))
 	})
 	t.Run("missing issue", func(t *testing.T) {
 		jc, _ := newFieldFake(t)
-		_, err := jc.GetIssueField(ctx, "PROJ", 6, FieldSpec{Name: "Reach"})
+		_, err := getIssueField(ctx, jc, "PROJ", 6, FieldSpec{Name: "Reach"})
 		assert.True(t, IsNotFound(err))
-		_, err = jc.SetIssueField(ctx, "PROJ", 6, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
+		_, err = setIssueField(ctx, jc, "PROJ", 6, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
 		assert.True(t, IsNotFound(err))
-		_, err = jc.GetIssueField(ctx, "PROJ", 6, FieldSpec{Name: "x", Hidden: true})
+		_, err = getIssueField(ctx, jc, "PROJ", 6, FieldSpec{Name: "x", Hidden: true})
 		assert.True(t, IsNotFound(err))
-		_, err = jc.SetIssueField(ctx, "PROJ", 6, FieldSpec{Name: "x", Type: FieldString, Hidden: true}, "v", nil)
+		_, err = setIssueField(ctx, jc, "PROJ", 6, FieldSpec{Name: "x", Type: FieldString, Hidden: true}, "v", nil)
 		assert.True(t, IsNotFound(err))
 	})
 }
@@ -241,7 +241,7 @@ func TestJiraSetIssueField_AuthorizeBeforeWrite(t *testing.T) {
 		jc, fake := newFieldFake(t)
 		var seen string
 		denied := errors.New("denied")
-		_, err := jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber, Hidden: hidden}, "1",
+		_, err := setIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber, Hidden: hidden}, "1",
 			func(project string) error { seen = project; return denied })
 		require.ErrorIs(t, err, denied)
 		assert.Equal(t, "PROJ", seen)
@@ -254,12 +254,12 @@ func TestJiraSetIssueField_AuthorizeBeforeWrite(t *testing.T) {
 func TestJiraSetIssueField_ProviderRejection(t *testing.T) {
 	jc, fake := newFieldFake(t)
 	fake.FieldState.UpdateError = fmt.Errorf("update: %w", &jira.APIError{StatusCode: http.StatusBadRequest, Message: "bad value"})
-	_, err := jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
+	_, err := setIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
 	assert.True(t, IsFieldInvalid(err))
 	assert.Contains(t, err.Error(), "Jira rejected the value")
 
 	fake.FieldState.UpdateError = fmt.Errorf("update: %w", &jira.APIError{StatusCode: http.StatusForbidden})
-	_, err = jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
+	_, err = setIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
 	assert.True(t, forge.IsForbidden(err))
 	assert.False(t, IsFieldInvalid(err))
 }
@@ -268,14 +268,14 @@ func TestJiraSetIssueField_HiddenProviderRejection(t *testing.T) {
 	jc, fake := newFieldFake(t)
 	spec := FieldSpec{Name: "note", Type: FieldString, Hidden: true}
 	fake.FieldState.PropertyError = fmt.Errorf("set property: %w", &jira.APIError{StatusCode: http.StatusBadRequest, Message: "value too large"})
-	_, err := jc.SetIssueField(context.Background(), "PROJ", 5, spec, "x", nil)
+	_, err := setIssueField(context.Background(), jc, "PROJ", 5, spec, "x", nil)
 	assert.True(t, IsFieldInvalid(err))
 	assert.Contains(t, err.Error(), "Jira rejected the value")
 	var apiErr *jira.APIError
 	assert.True(t, errors.As(err, &apiErr), "the underlying API error is preserved")
 
 	fake.FieldState.PropertyError = fmt.Errorf("set property: %w", &jira.APIError{StatusCode: http.StatusForbidden})
-	_, err = jc.SetIssueField(context.Background(), "PROJ", 5, spec, "x", nil)
+	_, err = setIssueField(context.Background(), jc, "PROJ", 5, spec, "x", nil)
 	assert.True(t, forge.IsForbidden(err))
 	assert.False(t, IsFieldInvalid(err))
 }
@@ -283,7 +283,7 @@ func TestJiraSetIssueField_HiddenProviderRejection(t *testing.T) {
 func TestJiraGetIssueField_Values(t *testing.T) {
 	jc, fake := newFieldFake(t)
 	ctx := context.Background()
-	got, err := jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Reach"})
+	got, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Reach"})
 	require.NoError(t, err)
 	assert.Nil(t, got.Value, "an unset field reads as null")
 	assert.True(t, got.Valid)
@@ -291,7 +291,7 @@ func TestJiraGetIssueField_Values(t *testing.T) {
 
 	// An option that is no longer allowed is reported as invalid.
 	fake.FieldState.Values["PROJ-5"]["customfield_3"] = json.RawMessage(`{"id":"99","value":"Retired"}`)
-	got, err = jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString})
+	got, err = getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString})
 	require.NoError(t, err)
 	assert.False(t, got.Valid)
 	assert.Nil(t, got.Value)
@@ -301,7 +301,7 @@ func TestJiraGetIssueField_Values(t *testing.T) {
 	confidence := fake.FieldState.EditMeta["customfield_3"]
 	confidence.AllowedValues = nil
 	fake.FieldState.EditMeta["customfield_3"] = confidence
-	got, err = jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString})
+	got, err = getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString})
 	require.NoError(t, err)
 	assert.False(t, got.Valid)
 	assert.Nil(t, got.Value)
@@ -310,7 +310,7 @@ func TestJiraGetIssueField_Values(t *testing.T) {
 	// A select field absent from the edit metadata cannot be validated, so
 	// it is not reported as valid.
 	delete(fake.FieldState.EditMeta, "customfield_3")
-	got, err = jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString})
+	got, err = getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString})
 	require.NoError(t, err)
 	assert.False(t, got.Valid)
 	assert.Nil(t, got.Value)
@@ -318,7 +318,7 @@ func TestJiraGetIssueField_Values(t *testing.T) {
 
 	// A stored value of the wrong shape is reported as invalid.
 	fake.FieldState.Values["PROJ-5"]["customfield_1"] = json.RawMessage(`"eight"`)
-	got, err = jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "Reach"})
+	got, err = getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Reach"})
 	require.NoError(t, err)
 	assert.False(t, got.Valid)
 	assert.Contains(t, got.Reason, "is not a number")
@@ -328,7 +328,7 @@ func TestJiraHiddenField_RoundTrip(t *testing.T) {
 	jc, fake := newFieldFake(t)
 	ctx := context.Background()
 
-	got, err := jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "last-run", Hidden: true})
+	got, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "last-run", Hidden: true})
 	require.NoError(t, err)
 	assert.Equal(t, &FieldValue{Name: "last-run", Hidden: true, Storage: StorageJiraEntityProperty, FieldID: "fullsend.field.last-run", Valid: true}, got)
 
@@ -341,10 +341,10 @@ func TestJiraHiddenField_RoundTrip(t *testing.T) {
 		{FieldSpec{Name: "score", Type: FieldNumber, Hidden: true}, "7.5", 7.5},
 		{FieldSpec{Name: "note", Type: FieldString, Hidden: true}, "x y", "x y"},
 	} {
-		fv, err := jc.SetIssueField(ctx, "PROJ", 5, tc.spec, tc.value, nil)
+		fv, err := setIssueField(ctx, jc, "PROJ", 5, tc.spec, tc.value, nil)
 		require.NoError(t, err)
 		assert.True(t, fv.Changed)
-		got, err := jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: tc.spec.Name, Hidden: true})
+		got, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: tc.spec.Name, Hidden: true})
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, got.Value)
 		assert.Equal(t, tc.spec.Type, got.Type)
@@ -355,12 +355,12 @@ func TestJiraHiddenField_RoundTrip(t *testing.T) {
 	assert.Zero(t, fake.FieldState.FieldWrites, "hidden fields do not touch visible fields")
 
 	// Changing the type rewrites the value.
-	fv, err := jc.SetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "score", Type: FieldString, Hidden: true}, "7.5", nil)
+	fv, err := setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "score", Type: FieldString, Hidden: true}, "7.5", nil)
 	require.NoError(t, err)
 	assert.True(t, fv.Changed)
 
 	// Reading with another type reports the value as invalid.
-	got, err = jc.GetIssueField(ctx, "PROJ", 5, FieldSpec{Name: "score", Type: FieldNumber, Hidden: true})
+	got, err = getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "score", Type: FieldNumber, Hidden: true})
 	require.NoError(t, err)
 	assert.False(t, got.Valid)
 	assert.Nil(t, got.Value)
@@ -439,9 +439,9 @@ type noFieldsJira struct{ jiraClient }
 func TestJiraIssueField_NotSupportedWithoutFieldAPI(t *testing.T) {
 	jc, err := NewJiraClient(noFieldsJira{}, "https://acme.atlassian.net")
 	require.NoError(t, err)
-	_, err = jc.GetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Reach"})
+	_, err = getIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "Reach"})
 	assert.True(t, IsNotSupported(err))
-	_, err = jc.SetIssueField(context.Background(), "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
+	_, err = setIssueField(context.Background(), jc, "PROJ", 5, FieldSpec{Name: "Reach", Type: FieldNumber}, "1", nil)
 	assert.True(t, IsNotSupported(err))
 }
 
