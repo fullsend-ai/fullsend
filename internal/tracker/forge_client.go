@@ -69,14 +69,55 @@ func (c *ForgeClient) GetIssue(ctx context.Context, project string, number int) 
 	if err != nil {
 		return nil, wrapNotFound(err)
 	}
+	var reporter *Person
+	if issue.Author != "" {
+		reporter = &Person{Name: issue.Author}
+	}
+	assignees := make([]Person, len(issue.Assignees))
+	for i, login := range issue.Assignees {
+		assignees[i] = Person{Name: login}
+	}
 	return &Issue{
-		ID:     issue.ID,
-		Number: issue.Number,
-		Title:  issue.Title,
-		Body:   Body(issue.Body),
-		URL:    issue.URL,
-		Labels: issue.Labels,
+		ID:        issue.ID,
+		Number:    issue.Number,
+		Title:     issue.Title,
+		Body:      Body(issue.Body),
+		URL:       issue.URL,
+		Labels:    issue.Labels,
+		State:     issue.State,
+		CreatedAt: issue.CreatedAt,
+		UpdatedAt: issue.UpdatedAt,
+		Reporter:  reporter,
+		Assignees: assignees,
 	}, nil
+}
+
+// SearchIssuesByTitle implements TitleSearcher by splitting project into
+// owner/repo for the forge's issue search.
+func (c *ForgeClient) SearchIssuesByTitle(ctx context.Context, project string, q TitleQuery) (*TitleSearchResult, error) {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.forge.SearchIssuesByTitle(ctx, owner, repo, forge.IssueTitleQuery{
+		Terms:      q.Terms,
+		State:      q.State,
+		MaxResults: q.MaxResults,
+	})
+	if err != nil {
+		return nil, wrapNotFound(err)
+	}
+	out := &TitleSearchResult{Issues: make([]Issue, len(res.Issues)), Complete: res.Complete}
+	for i, issue := range res.Issues {
+		out.Issues[i] = Issue{
+			ID:     issue.ID,
+			Number: issue.Number,
+			Title:  issue.Title,
+			URL:    issue.URL,
+			State:  issue.State,
+		}
+	}
+	return out, nil
 }
 
 // CreateIssue implements Client by splitting project into owner/repo for

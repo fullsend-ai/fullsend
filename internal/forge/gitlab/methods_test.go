@@ -684,6 +684,30 @@ func TestListIssueComments(t *testing.T) {
 	assert.Equal(t, "bob", comments[1].Author)
 }
 
+func TestListIssueComments_PaginationLimit(t *testing.T) {
+	client, mux := setupTest(t)
+	pages := 0
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/3/notes", func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		notes := make([]map[string]any, 100)
+		for i := range notes {
+			notes[i] = map[string]any{
+				"id":         pages*100 + i,
+				"body":       "note",
+				"created_at": "2024-01-01T00:00:00Z",
+				"author":     map[string]string{"username": "alice"},
+			}
+		}
+		writeJSON(t, w, http.StatusOK, notes)
+	})
+
+	comments, err := client.ListIssueComments(context.Background(), "myorg", "myrepo", 3)
+	require.ErrorIs(t, err, forge.ErrPaginationLimit)
+	assert.Nil(t, comments)
+	assert.Equal(t, 100, pages)
+}
+
 func TestCreateIssueComment(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()
@@ -3178,7 +3202,8 @@ func TestGetProtectedBranch_UnionAcrossExactAndWildcard(t *testing.T) {
 
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/protected_branches/main", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, http.StatusOK, map[string]any{
-			"name": "main",
+			"name":                    "main",
+			"unprotect_access_levels": []map[string]any{{"user_id": 42}},
 			"merge_access_levels": []map[string]any{
 				{"access_level": 40},
 			},
@@ -3190,7 +3215,8 @@ func TestGetProtectedBranch_UnionAcrossExactAndWildcard(t *testing.T) {
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/protected_branches", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, http.StatusOK, []map[string]any{
 			{
-				"name": "*",
+				"name":                    "*",
+				"unprotect_access_levels": []map[string]any{{"member_role_id": 17}},
 				"merge_access_levels": []map[string]any{
 					{"access_level": 30},
 				},
@@ -3207,6 +3233,7 @@ func TestGetProtectedBranch_UnionAcrossExactAndWildcard(t *testing.T) {
 	assert.Equal(t, "main", rule.Name, "the exact-name rule is present, so the PATCH target must remain the branch itself")
 	require.Len(t, rule.MergeAccessLevels, 2, "must include both the exact rule's and the wildcard rule's access levels")
 	require.Len(t, rule.PushAccessLevels, 2, "must include both the exact rule's and the wildcard rule's access levels")
+	require.Equal(t, []forge.ProtectedBranchAccess{{UserID: 42}, {MemberRoleID: 17}}, rule.UnprotectAccessLevels)
 	hasDeveloperMerge := false
 	for _, l := range rule.MergeAccessLevels {
 		if l.AccessLevel == 30 {
@@ -6102,7 +6129,7 @@ func TestListProtectedBranches_IncludesWildcardRules(t *testing.T) {
 		assert.Equal(t, http.MethodGet, r.Method)
 		writeJSON(t, w, http.StatusOK, []map[string]any{
 			{"name": "main", "push_access_levels": []map[string]int{{"access_level": 40}}, "merge_access_levels": []map[string]int{{"access_level": 30}}},
-			{"name": "release/*", "push_access_levels": []map[string]int{{"access_level": 0}}, "merge_access_levels": []map[string]int{{"access_level": 40}}},
+			{"name": "release/*", "unprotect_access_levels": []map[string]int{{"access_level": 40}}, "push_access_levels": []map[string]int{{"access_level": 0}}, "merge_access_levels": []map[string]int{{"access_level": 40}}},
 		})
 	})
 
@@ -6113,6 +6140,7 @@ func TestListProtectedBranches_IncludesWildcardRules(t *testing.T) {
 	assert.Equal(t, "main", rules[0].Name)
 	assert.Equal(t, "release/*", rules[1].Name)
 	assert.Equal(t, 40, rules[1].MergeAccessLevels[0].AccessLevel)
+	assert.Equal(t, []forge.ProtectedBranchAccess{{AccessLevel: 40}}, rules[1].UnprotectAccessLevels)
 }
 
 func TestListProtectedBranches_ErrorStatus(t *testing.T) {

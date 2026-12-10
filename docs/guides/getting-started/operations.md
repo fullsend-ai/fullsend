@@ -233,6 +233,55 @@ marker needs adoption and is left untouched (install skips that repository
 before any write, reports it as failed and exits non-zero, and converges the
 others).
 
+## Opt in to a recovery journal
+
+A recovery journal is a protected, conditionally updated record of operations
+that lets a workflow resume after interruption.
+
+### Prerequisites
+
+Provision a private control repository with a protected journal branch, a
+trusted `FULLSEND_JOURNAL_PROFILE` with `experimental_gitlab` set to `true`,
+and a separately registered GitLab role with its own `write_repository`
+credential and a GitLab user distinct from the other registered roles. The
+journal refuses a repository whose GitLab visibility is internal or public. It
+also rejects matching token values or user identities for other role
+credentials present on the host, and stops if their users cannot be verified.
+Restrict every matching branch rule's push and merge grants to the
+journal writer's user ID (or no access), and grant unprotect permission only
+to that user. Role-level, group and deploy-key grants are refused. A
+Maintainer or Owner of the control repository, direct or inherited, and any
+custom role that manages protected branches can still add a more permissive
+rule for the same branch. Give those roles only to people and tokens you trust
+with the journal. Limit use to
+a controlled trial and serialize all mutations with a shared lock per journal. Follow the
+[journal command reference](../../cli/journal.md#protected-host-profile) to
+configure these prerequisites.
+
+### Initialize and inspect
+
+1. Initialize a new journal:
+
+   ```sh
+   fullsend journal initialize
+   ```
+
+   Initialize only a new journal; never recreate or reset missing state to
+   release budgets or unresolved effects.
+
+2. Read an admitted operation:
+
+   ```sh
+   fullsend journal read --id OPERATION_ID
+   ```
+
+Workflow integration is explicit. The command neither adds a schedule nor
+changes normal poll/webhook dispatch. Keep writer credentials outside assessment
+runs, including their pre/post scripts. Trusted adapters remain responsible for
+fresh authorization, source binding, evidence retention and reconciliation.
+[ADR 0165](../../ADRs/0165-recover-work-through-repository-owned-operation-journals.md)
+defines that boundary.
+
 ## Uninstalling
 
 ### Per-repo teardown

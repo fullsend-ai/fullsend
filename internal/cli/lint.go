@@ -348,15 +348,25 @@ func runLint(cmd *cobra.Command, fullsendDir, forgeFlag, only string, strict, of
 		}
 		agentOpts.Blocks = config.HarnessBlocksFor(entries, agentName)
 		agentOpts.Agent = agentName
-		// Offline-miss errors advise the named command, same as run,
-		// including --forge for a forge-less child composed under a forge
-		// platform (#8988).
-		agentOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, harnessPath, forgePlatform, true)
+		// Offline-miss errors advise the named command, same as run.
+		agentOpts.LockUpdateCommand = lockUpdateHint(agentName, fullsendDir, "", true)
 		h, _, err := harness.LoadWithBase(cmd.Context(), harnessPath, agentOpts)
 		if err != nil {
 			wrapped := fmt.Errorf("loading harness for agent %q: %w", agentName, err)
 			errs = append(errs, wrapped)
 			emitter.failure(agentName, lintCodeHarnessFailed, wrapped)
+			// A failed load still reports the field-type violations
+			// captured at raw parse time (#8723): the harness-failed
+			// error names why composition failed, and these name every
+			// path-typed field that already violated its declared type —
+			// the same diagnostics Lint() emits on a successful load, so
+			// an unrelated load failure does not hide them.
+			var loadErr *harness.LoadError
+			if errors.As(err, &loadErr) {
+				for _, diag := range loadErr.Diags {
+					emitter.diagnostic(agentName, diag)
+				}
+			}
 			continue
 		}
 		// Same path resolution as fullsend run: relative paths resolve

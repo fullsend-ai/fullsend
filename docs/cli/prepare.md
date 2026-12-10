@@ -64,8 +64,11 @@ that the runs use. The image can depend on all of them.
 5. Creates one sandbox from the image, with no providers and no workload, under
    a restrictive policy (the base policy generated agents use: filesystem,
    Landlock, and process rules, and no network access). It waits until the
-   sandbox is ready. The wait uses the harness `sandbox_timeout_seconds`, and
-   interrupting the command stops it. The gateway pulls any image of its own
+   sandbox is ready. The harness `sandbox_timeout_seconds` (or the
+   `FULLSEND_SANDBOX_READY_TIMEOUT` environment variable, when the harness sets
+   no value) bounds the create call and the readiness wait separately, so one
+   attempt can take up to about twice that setting. Interrupting the command
+   stops it. The gateway pulls any image of its own
    that it needs at this point, such as its supervisor image, and the image
    counts as `ready` only when this sandbox starts from it. The command then
    deletes the sandbox. A sandbox that fails to start is also deleted. A

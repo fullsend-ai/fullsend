@@ -679,7 +679,7 @@ shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
 `FULLSEND_JIRA_CLIENT_SECRET` replace both, as described above. The legacy
 `JIRA_TOKEN` and `JIRA_USER_EMAIL` variables are not used by the poller.
 
-The `fullsend issues` commands (`get`, `create`, `post-comment`, `link`, `transition`,
+The `fullsend issues` commands (`get`, `find-duplicates`, `create`, `post-comment`, `link`, `transition`,
 `add-label`, `remove-label`, `list-components`, `add-component`,
 `remove-component`, `get-fields`, `set-fields`),
 `fullsend run` Jira status updates, and `fullsend reconcile-status` read the
