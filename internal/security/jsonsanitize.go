@@ -266,6 +266,8 @@ var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
 // marker, and normalized like the leaf scan, so a marker hidden with an
 // invisible or fullwidth character does too. The newline separator is one a
 // PEM block tolerates, and keeps unrelated leaves from gluing into a match.
+// This view does not reconstruct a marker split inside a fixed token. Once a
+// marker pair is recognized, body chunk size does not affect removal.
 func decodedLeafView(doc []byte) (string, [][2]int) {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.UseNumber()
@@ -404,6 +406,8 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 				out.Write(line)
 			}
 		default:
+			// Use the original text, before the per-record scan rewrites it.
+			decoded.WriteString(decodedViewNormalizer.Scan(string(line)).Sanitized)
 			res := p.Scan(string(line))
 			if len(res.Findings) > 0 {
 				findings = append(findings, res.Findings...)

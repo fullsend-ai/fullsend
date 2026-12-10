@@ -1010,16 +1010,22 @@ func TestSanitizeJSONLines_PrivateKeyAcrossRecordsFailsClosed(t *testing.T) {
 }
 
 func TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords(t *testing.T) {
+	sensitiveBegin := `{"key_start":"` + pemBegin + `"}`
+	escapedBegin := `{"header":"\u002d` + pemBegin[1:] + `"}`
+	jsonEnd := `{"tail":"` + pemEnd + `"}`
 	for _, tc := range []struct {
-		name, bom, start, sep, trailer string
+		name, bom, start, body, end, sep, trailer string
 	}{
-		{"sensitive field", "", `{"key_start":"` + pemBegin + `"}`, "\n", "\n"},
-		{"escaped marker with BOM", "\ufeff", `{"header":"\u002d` + pemBegin[1:] + `"}`, "\r\n", ""},
+		{"sensitive field", "", sensitiveBegin, `{"payload":"fixture body"}`, jsonEnd, "\n", "\n"},
+		{"escaped marker with BOM", "\ufeff", escapedBegin, `{"payload":"fixture body"}`, jsonEnd, "\r\n", ""},
+		{"sensitive field then text", "", sensitiveBegin, "fixture body", pemEnd, "\n", "\n"},
+		{"escaped marker then text", "", escapedBegin, "fixture body", pemEnd, "\n", "\n"},
+		{"text then sensitive field", "", pemBegin, "fixture body", `{"key_end":"` + pemEnd + `"}`, "\n", "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const clean = `{"keep":1,"keep":2}`
 			content := strings.Join([]string{
-				tc.bom + tc.start, "  ", `{"payload":"fixture body"}`, `{"tail":"` + pemEnd + `"}`, clean,
+				tc.bom + tc.start, "  ", tc.body, tc.end, clean,
 			}, tc.sep) + tc.trailer
 			want := strings.Join([]string{
 				tc.bom + failClosedCrossRecordJSON, "  ", failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean,
@@ -1044,7 +1050,9 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords(t *testing.T) {
 
 func TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret(t *testing.T) {
 	const runtimeFirst, runtimeLast = `["fixture-one"]`, `["fixture-two"]`
-	registerTestRuntimeSecrets(t, runtimeFirst+"\n"+runtimeLast)
+	redactor := NewSecretRedactor()
+	redactor.runtimeSecrets = func() []string { return []string{runtimeFirst + "\n" + runtimeLast} }
+	p := NewPipeline(NewUnicodeNormalizer(), redactor)
 	const clean = `["keep"]`
 	content := strings.Join([]string{
 		runtimeFirst, runtimeLast, clean, `["\u002d` + pemBegin[1:] + `"]`, `["` + pemEnd + `"]`, clean,
@@ -1053,15 +1061,26 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret(t *testing.T) {
 		failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean, failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean,
 	}, "\n")
 
-	out, findings, err := SanitizeJSONLines([]byte(content), OutputPipeline())
+	out, findings, err := SanitizeJSONLines([]byte(content), p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(out) != want {
 		t.Errorf("output = %q, want %q", out, want)
 	}
-	if len(findings) != 2 || findings[1].Name != "private_key" {
-		t.Errorf("want two findings ending with a private key; got %+v", findings)
+	if reasons := OutputRecordRemovals(out); len(reasons) != 1 || reasons[0] != RemovalReasonCrossRecord {
+		t.Errorf("removal reasons = %v, want [%s]", reasons, RemovalReasonCrossRecord)
+	}
+	wantNames := map[string]int{"runtime_secret": 1, "private_key": 1}
+	for _, f := range findings {
+		if f.Scanner != "secret_redactor" || f.Severity != "critical" || wantNames[f.Name] == 0 {
+			t.Errorf("unexpected finding: %+v", f)
+			continue
+		}
+		delete(wantNames, f.Name)
+	}
+	if len(wantNames) != 0 {
+		t.Errorf("missing expected findings: %v", wantNames)
 	}
 }
 
