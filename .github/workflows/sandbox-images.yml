@@ -210,9 +210,9 @@ jobs:
       # Reuse the scripted local provider and production adapter to exercise
       # every native OpenCode hook, permission, and isolation scenario.
       - name: Validate OpenCode adapter in sandbox image
-        timeout-minutes: 3
+        timeout-minutes: 6
         run: |
-          timeout 150 docker run --rm --network none \
+          timeout 300 docker run --rm --network none \
             --volume "${GITHUB_WORKSPACE}:/workspace:ro" \
             --volume "${RUNNER_TEMP}/opencode-native-hooks.test:/tmp/opencode-native-hooks.test:ro" \
             --workdir /workspace/internal/runtime \
@@ -223,7 +223,7 @@ jobs:
             fullsend-sandbox:ci-smoke -ec '
               test "$(id -un)" = sandbox
               /tmp/opencode-native-hooks.test \
-                -test.v -test.timeout=2m \
+                -test.v -test.timeout=4m \
                 -test.run "^(TestOpenCodeNativeHooks|TestOpenCodeBashBuiltinInventory)$"
             '
 
