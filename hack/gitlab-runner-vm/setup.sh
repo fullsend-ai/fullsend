@@ -1245,9 +1245,14 @@ restore_drain_shutdown_timeout() {
 
   # Open the lock file read-only (flock works on it) after making sure it
   # exists; a root-created file keeps os-update.sh's own open unaffected.
+  # setup.sh runs as the runner user under umask 077 and sudo keeps the more
+  # restrictive umask, so on a fresh VM (or after a reboot, as /run is tmpfs)
+  # touch creates the lock root-owned 0600 and the open below would be denied.
+  # chmod it in place, keeping the inode os-update.sh locks.
   local lock_fd
   sudo mkdir -p "$(dirname "${OS_UPDATE_LOCK_FILE}")"
   sudo touch "${OS_UPDATE_LOCK_FILE}" || fail "could not create ${OS_UPDATE_LOCK_FILE}"
+  sudo chmod 0644 "${OS_UPDATE_LOCK_FILE}" || fail "could not make ${OS_UPDATE_LOCK_FILE} readable"
   exec {lock_fd}< "${OS_UPDATE_LOCK_FILE}" || fail "could not open ${OS_UPDATE_LOCK_FILE}"
   if ! flock -n "${lock_fd}"; then
     echo "  WARN: an os-update.sh run holds ${OS_UPDATE_LOCK_FILE} — it owns shutdown_timeout; left unchanged (re-run once it finishes)"

@@ -872,6 +872,29 @@ else
 fi
 rm -f "${RESTORE_ORIG}"
 
+# On a fresh VM the lock does not exist and setup.sh runs as the runner user
+# under umask 077; sudo keeps that umask, so a bare touch would leave the lock
+# root-owned 0600 and the runner user's read-only open would be denied. The
+# sudo shim applies umask 077 to model that, and the lock must end up readable.
+UMASK_SUDO_DIR="${WORK_DIR}/umask-sudo"
+mkdir -p "${UMASK_SUDO_DIR}"
+printf '#!/bin/sh\numask 077\nexec "$@"\n' > "${UMASK_SUDO_DIR}/sudo"
+chmod +x "${UMASK_SUDO_DIR}/sudo"
+write_restore_config
+printf 'shutdown_timeout = 30\n' > "${RESTORE_ORIG}"
+rm -f "${RESTORE_LOCK}"
+SHIM_DIR_SAVED="${SHIM_DIR}"
+SHIM_DIR="${UMASK_SUDO_DIR}:${SHIM_DIR}"
+run_restore
+SHIM_DIR="${SHIM_DIR_SAVED}"
+if [ "${RESTORE_RC}" -eq 0 ] && [ "$(stat -c '%a' "${RESTORE_LOCK}")" = "644" ] \
+  && [ "$(head -n1 "${RESTORE_CONFIG}")" = "shutdown_timeout = 30" ]; then
+  pass "an absent lock is created readable under sudo's umask 077"
+else
+  fail "lock not readable after creation under umask 077 (rc=${RESTORE_RC}, mode=$(stat -c '%a' "${RESTORE_LOCK}" 2>/dev/null)): ${RESTORE_OUT}"
+fi
+rm -f "${RESTORE_ORIG}"
+
 write_restore_config
 cp "${RESTORE_CONFIG}" "${WORK_DIR}/operator.toml"
 run_restore
