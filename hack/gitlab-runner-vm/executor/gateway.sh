@@ -99,6 +99,38 @@ prune_unused_podman_storage() {
   fi
 }
 
+# Last-use markers for podman-prune.sh's retention of recently used runner
+# images (#10202): one file per image ID, its mtime the last use. Must match
+# podman-prune.sh's LAST_USED_DIR default.
+IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
+
+# Fullsend's runner image repository on GHCR. Only Fullsend's release workflow
+# (.github/workflows/runner-image.yml) can push here, which is what makes a
+# digest published under it a statement by Fullsend, unlike the job image's
+# own labels. Constants, not configuration: nothing job-controlled may select
+# them.
+FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
+
+# Record that a job just used image $1, so podman-prune.sh keeps it for the
+# next job instead of removing it once this job's container is gone (each
+# runner image is ~2 GB to re-pull). prepare.sh calls this after the pull and
+# the image's provenance check, inside the prune lock. Only images named in
+# Fullsend's runner repository are recorded, the only ones podman-prune.sh
+# retains, so other images cannot take one of its FULLSEND_PODMAN_RETAIN_MAX
+# slots. Best effort: never fails the job stage.
+record_image_last_used() {
+  local image="$1" id
+  case "${image}" in
+    "ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}:"*|"ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}@"*) ;;
+    *) return 0 ;;
+  esac
+  id=$(podman image inspect --format '{{.Id}}' -- "${image}" 2>/dev/null) || return 0
+  id="${id#sha256:}"
+  [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 0
+  mkdir -p "${IMAGE_LAST_USED_DIR}" 2>/dev/null || return 0
+  touch -- "${IMAGE_LAST_USED_DIR}/${id}" 2>/dev/null || true
+}
+
 # Well-known lock serializing the hourly podman-prune.sh timer against
 # prepare.sh's own reclaim-then-pull-then-create window. job_in_flight() in
 # podman-prune.sh only treats a non-exited runner-*/openshell-* container as
@@ -308,13 +340,6 @@ verify_fullsend_commit_on_default_branch() {
   fi
   return 0
 }
-
-# Fullsend's runner image repository on GHCR. Only Fullsend's release workflow
-# (.github/workflows/runner-image.yml) can push here, which is what makes a
-# digest published under it a statement by Fullsend, unlike the job image's
-# own labels. Constants, not configuration: nothing job-controlled may select
-# them.
-FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
 
 # Print every sha256 digest podman records for the already-pulled image: its
 # manifest digest and the digests in its repo digests (a multi-arch pull
