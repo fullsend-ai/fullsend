@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/security"
 )
@@ -54,6 +55,21 @@ const (
 	// cloudflaredImage runs the quick tunnel that exposes the
 	// receiver to the tested workflows' runners.
 	cloudflaredImage = "docker.io/cloudflare/cloudflared:2025.2.0"
+
+	// cloudflaredRateLimitMarker is in the line cloudflared logs when
+	// Cloudflare rate-limits quick tunnel creation (Cloudflare error
+	// 1015): "ERR Error unmarshaling QuickTunnel response: error code:
+	// 1015". Every new quick tunnel then fails the same way, so a tunnel
+	// wait that sees it stops at once instead of timing out or retrying.
+	cloudflaredRateLimitMarker = "error code: 1015"
+
+	// cloudflaredScanLines is how much of the tunnel container's output
+	// each tunnel readiness poll checks for cloudflaredRateLimitMarker.
+	cloudflaredScanLines = "100"
+
+	// quickTunnelRateLimitReason is the behaviourfail reason of a quick
+	// tunnel that Cloudflare rate-limited.
+	quickTunnelRateLimitReason = "setup: cloudflare quick tunnel rate limited"
 
 	// otelTracesEndpointVar and otelTracesHeadersSecret are the
 	// repository variable and secret the reusable workflows read
@@ -503,21 +519,46 @@ func (c *traceCollector) postTraces(ctx context.Context, url, token string) (int
 	return resp.StatusCode, nil
 }
 
+// quickTunnelRateLimited reads the recent output of the tunnel container
+// and checks it for the line cloudflared logs when Cloudflare
+// rate-limits quick tunnels. On a match it returns the output read and
+// an error marked as infrastructure that quotes the line. Otherwise,
+// or when the output cannot be read, it returns a nil error so the
+// tunnel wait goes on.
+func quickTunnelRateLimited(ctx context.Context, run commandRunner, tunnelName string) ([]byte, error) {
+	out, err := run(ctx, nil, "podman", "logs", "--tail", cloudflaredScanLines, tunnelName)
+	if err != nil {
+		return nil, nil
+	}
+	for line := range strings.Lines(string(out)) {
+		if strings.Contains(line, cloudflaredRateLimitMarker) {
+			return out, behaviourfail.Mark(
+				fmt.Errorf("cloudflared quick tunnel rate-limited by Cloudflare, not retrying; cloudflared logged: %s",
+					strings.TrimSpace(line)),
+				quickTunnelRateLimitReason)
+		}
+	}
+	return out, nil
+}
+
 // awaitTunnel waits until cloudflared has registered a connection and
-// reports its quick-tunnel hostname.
+// reports its quick-tunnel hostname. Until a hostname is reported, it
+// also checks the tunnel output and fails at once with an
+// infrastructure error when Cloudflare rate-limited the quick tunnel.
 func (c *traceCollector) awaitTunnel(ctx context.Context, metricsURL string) (string, error) {
 	var host string
 	err := c.poll(ctx, "cloudflared quick tunnel", func() (bool, error) {
 		if host == "" {
 			body, status, err := c.get(ctx, metricsURL+"/quicktunnel")
-			if err != nil || status != http.StatusOK {
-				return false, nil
-			}
 			var qt struct {
 				Hostname string `json:"hostname"`
 			}
-			if json.Unmarshal(body, &qt) != nil || qt.Hostname == "" {
-				return false, nil
+			if err != nil || status != http.StatusOK || json.Unmarshal(body, &qt) != nil || qt.Hostname == "" {
+				out, rlErr := quickTunnelRateLimited(ctx, c.run, c.tunnelName)
+				if rlErr != nil {
+					c.logf("[trace-collector] %s output:\n%s", c.tunnelName, strings.TrimSpace(string(out)))
+				}
+				return false, rlErr
 			}
 			if !quickTunnelHostRe.MatchString(qt.Hostname) {
 				return false, fmt.Errorf("cloudflared reported an unexpected tunnel hostname")
