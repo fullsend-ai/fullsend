@@ -1,0 +1,188 @@
+package poll
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
+)
+
+// Acceptance tests for #7421: the GitLab fullsend-fix human-opt-in
+// parity gate. A bot-authored changes-requested marker on a GitLab MR
+// must dispatch the fix stage only when the MR author is the configured
+// fullsend coder identity or the MR carries the fullsend-fix opt-in
+// label — mirroring GitHub's check-fix-eligibility.sh. Human slash
+// commands (/fs-fix) stay ungated, and fullsend-no-fix keeps priority.
+//
+// The scenarios drive the poller end to end through the same mock
+// seams as the #8807 analyst-marker tests: the Analyst identity posts
+// the marker note, the MR author varies (human, non-coder bot), and
+// the dispatch outcome is read from the recorded pipeline calls.
+
+// humanMRAuthor is a human GitLab user who authors an MR but is not the
+// configured fullsend coder identity.
+var humanMRAuthor = UserRef{ID: 42, Username: "alice"}
+
+// optInEventsPoller returns an events-mode poller for the fix-opt-in
+// scenarios: the Poller credential is distinctPoller, the registered
+// Analyst (the marker author) is distinctAnalyst, and the fix agent is
+// installed.
+func optInEventsPoller(mc *mockClient) *Poller {
+	return New(mc, fixRouter(), "group/project", withTestSecret(Options{
+		Mode:          "events",
+		BotUserID:     distinctPoller.ID,
+		AnalystUserID: distinctAnalyst.ID,
+	}))
+}
+
+// seedOptInMarker queues an events-mode cycle: MR !3 authored by author
+// with the given labels, and the Analyst's changes-requested marker note
+// on it.
+func seedOptInMarker(mc *mockClient, author UserRef, labels []string, now time.Time) {
+	mc.setPollState(persistedPollState{LastPollAtFull: now.Add(-20 * time.Minute).Format(time.RFC3339)})
+	mc.projectPaths[7] = "group/project"
+	mc.mrs = []MergeRequest{{
+		IID: 3, State: "opened", Labels: labels,
+		SourceProjectID: 7, TargetProjectID: 7,
+		SourceBranch: "feat", TargetBranch: "main",
+		Author:    author,
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now,
+	}}
+	mc.mrNotes[3] = []Note{{ID: 31, Body: markerBody, Author: distinctAnalyst, CreatedAt: now}}
+}
+
+// TestFixOptIn_HumanAuthoredMRRequiresLabel: the poller
+// carries enough MR-author identity for the router to classify the
+// author, and a human author requires the fullsend-fix opt-in label —
+// without it the marker dispatches fix; with it, it does.
+func TestFixOptIn_HumanAuthoredMRRequiresLabel(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels []string
+		want   int
+	}{
+		{name: "no label suppresses fix", labels: nil, want: 0},
+		{name: "fullsend-fix label opts in", labels: []string{"fullsend-fix"}, want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			seedOptInMarker(mc, humanMRAuthor, tc.labels, now)
+
+			if err := optInEventsPoller(mc).Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			calls := fixStageCalls(mc)
+			if len(calls) != tc.want {
+				t.Fatalf("fix dispatches = %d (pipeline calls %+v), want %d", len(calls), mc.pipelineCalls, tc.want)
+			}
+		})
+	}
+}
+
+// TestFixOptIn_NonCoderBotAuthoredMRRequiresLabel: an MR
+// authored by a bot that is not the configured fullsend coder identity
+// also requires the opt-in label, like GitHub's gate for non-coder
+// bots.
+func TestFixOptIn_NonCoderBotAuthoredMRRequiresLabel(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels []string
+		want   int
+	}{
+		{name: "no label suppresses fix", labels: nil, want: 0},
+		{name: "fullsend-fix label opts in", labels: []string{"fullsend-fix"}, want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			seedOptInMarker(mc, unrelatedBot, tc.labels, now)
+
+			if err := optInEventsPoller(mc).Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			calls := fixStageCalls(mc)
+			if len(calls) != tc.want {
+				t.Fatalf("fix dispatches = %d (pipeline calls %+v), want %d", len(calls), mc.pipelineCalls, tc.want)
+			}
+		})
+	}
+}
+
+// TestFixOptIn_NoFixLabelTakesPriority: fullsend-no-fix keeps
+// priority over the new gate — the stop valve suppresses fix even with
+// the fullsend-fix label present, whichever kind authored the MR.
+func TestFixOptIn_NoFixLabelTakesPriority(t *testing.T) {
+	cases := []struct {
+		name   string
+		author UserRef
+	}{
+		{name: "human author", author: humanMRAuthor},
+		{name: "non-coder bot author", author: unrelatedBot},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			seedOptInMarker(mc, tc.author, []string{"fullsend-fix", "fullsend-no-fix"}, now)
+
+			if err := optInEventsPoller(mc).Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			calls := fixStageCalls(mc)
+			if len(calls) != 0 {
+				t.Fatalf("fix dispatches = %d (pipeline calls %+v), want none: %s must keep priority", len(calls), mc.pipelineCalls, dispatch.NoFixLabel)
+			}
+		})
+	}
+}
+
+// TestFixOptIn_WebhookHumanAuthoredMRRequiresLabel (webhook entry
+// point): the webhook dispatcher applies the same gate — a marker
+// delivered by webhook on a human-authored MR with no fullsend-fix
+// label dispatches nothing.
+func TestFixOptIn_WebhookHumanAuthoredMRRequiresLabel(t *testing.T) {
+	mc := newMockClient()
+	mc.mr[3] = sameProjectMR(3, "opened") // author: alice (human)
+	mc.projectPaths[7] = "group/project"
+	mc.mrNotes[3] = []Note{{ID: 21, Body: markerBody, Author: distinctAnalyst, CreatedAt: recent}}
+
+	p := New(mc, fixRouter(), "group/project", Options{
+		BotUserID:      distinctPoller.ID,
+		AnalystUserID:  distinctAnalyst.ID,
+		GitLabURL:      "https://gitlab.example.com",
+		PipelineRef:    "main",
+		DispatchSecret: testDispatchSecret,
+	})
+	p.now = func() time.Time { return webhookTestNow }
+	if err := p.RunWebhook(context.Background(), notePayload(t, "MergeRequest", distinctAnalyst.ID, 21, 3)); err != nil {
+		t.Fatalf("RunWebhook: %v", err)
+	}
+	if calls := fixStageCalls(mc); len(calls) != 0 {
+		t.Fatalf("fix dispatches = %d (pipeline calls %+v), want none without the fullsend-fix opt-in label", len(calls), mc.pipelineCalls)
+	}
+}
+
+// TestFixOptIn_WebhookHumanFixCommandNotGated: human commands are
+// unaffected — a human /fs-fix comment (actor with write access per ADR
+// 0054) on a human-authored MR dispatches fix with no fullsend-fix
+// label, exactly as before. The opt-in gates only bot-triggered runs.
+func TestFixOptIn_WebhookHumanFixCommandNotGated(t *testing.T) {
+	mc := newMockClient()
+	mc.memberLevel[alice.ID] = 30         // Developer → write
+	mc.mr[3] = sameProjectMR(3, "opened") // author: alice (human)
+	mc.projectPaths[7] = "group/project"
+	mc.mrNotes[3] = []Note{{ID: 21, Body: "/fs-fix", Author: alice, CreatedAt: recent}}
+	mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+
+	if err := newWebhookPoller(mc).RunWebhook(context.Background(), notePayload(t, "MergeRequest", alice.ID, 21, 3)); err != nil {
+		t.Fatalf("RunWebhook: %v", err)
+	}
+	if calls := fixStageCalls(mc); len(calls) != 1 {
+		t.Fatalf("fix dispatches = %d (pipeline calls %+v), want 1: human /fs-fix must not be gated", len(calls), mc.pipelineCalls)
+	}
+}
