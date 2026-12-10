@@ -190,6 +190,41 @@ func TestCloudIDDiscoveryTimeout_FitsEveryAttempt(t *testing.T) {
 	assert.Equal(t, maxRetries*cloudIDAttemptTimeout+backoff, CloudIDDiscoveryTimeout)
 }
 
+func TestCloudIDWait_CapsAtBackoff(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, 1*time.Second, cloudIDWait(300*time.Second, 0))
+	assert.Equal(t, 8*time.Second, cloudIDWait(120*time.Second, 3))
+	assert.Equal(t, 500*time.Millisecond, cloudIDWait(500*time.Millisecond, 2), "shorter delays are kept")
+	var total time.Duration
+	for attempt := range maxRetries - 1 {
+		total += cloudIDWait(300*time.Second, attempt)
+	}
+	assert.Equal(t, maxBackoffTotal, total)
+}
+
+// TestFetchCloudID_LongRetryAfterStillRetries checks that a Retry-After far
+// beyond the discovery budget does not use up the caller's deadline before
+// the second attempt.
+func TestFetchCloudID_LongRetryAfterStillRetries(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	client := newTenantClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			resp := testResponse(req, http.StatusServiceUnavailable, "")
+			resp.Header.Set("Retry-After", "120")
+			return resp, nil
+		}
+		return testResponse(req, http.StatusOK, tenantInfoBody), nil
+	}))
+	client.backoff = retryDelay
+	ctx, cancel := context.WithTimeout(context.Background(), CloudIDDiscoveryTimeout)
+	defer cancel()
+	got, err := client.fetchCloudID(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, testCloudID, got)
+	assert.Equal(t, int32(2), calls.Load())
+}
+
 func TestWithCloudID_SkipsDiscovery(t *testing.T) {
 	t.Parallel()
 	var tenantCalls atomic.Int32

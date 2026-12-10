@@ -345,16 +345,19 @@ const cloudIDAttemptTimeout = 10 * time.Second
 
 // CloudIDDiscoveryTimeout is the time cloud-ID discovery needs to make
 // every attempt: maxRetries attempts of at most cloudIDAttemptTimeout
-// each, plus the longest backoff between them. A caller that bounds
-// discovery with a deadline should allow at least this long, or the
-// retries cannot run.
+// each, plus the longest backoff between them. fetchCloudID caps each wait
+// at that backoff, even when the server sends a longer Retry-After, so the
+// budget holds in that case too. A caller that bounds discovery with a
+// deadline should allow at least this long, or the retries cannot run.
 const CloudIDDiscoveryTimeout = maxRetries*cloudIDAttemptTimeout + maxBackoffTotal
 
 // fetchCloudID reads the cloud ID from GET {baseURL}/_edge/tenant_info.
 // The endpoint is public, so no credentials are sent to it. The request
 // is an idempotent GET, so transport errors, rate limits and server errors
 // are retried up to maxRetries attempts, each on a new connection and
-// bounded by cloudIDAttemptTimeout, within ctx.
+// bounded by cloudIDAttemptTimeout, within ctx. A Retry-After longer than
+// the exponential backoff for the attempt is not honoured in full (see
+// cloudIDWait), so the retries fit within CloudIDDiscoveryTimeout.
 func (c *LiveClient) fetchCloudID(ctx context.Context) (string, error) {
 	tenantURL := c.baseURL + "/_edge/tenant_info"
 	for attempt := 0; ; attempt++ {
@@ -373,14 +376,28 @@ func (c *LiveClient) fetchCloudID(ctx context.Context) (string, error) {
 		if !retryable || attempt == maxRetries-1 {
 			return "", err
 		}
-		delay := c.retryWait(resp, attempt)
-		logRetry("GET "+tenantURL, attempt, resp, err, delay)
+		delay := cloudIDWait(c.retryWait(resp, attempt), attempt)
+		// err describes the same status resp does, so pass it only for a
+		// transport error, as do() does.
+		logErr := err
+		if resp != nil {
+			logErr = nil
+		}
+		logRetry("GET "+tenantURL, attempt, resp, logErr, delay)
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
 			return "", fmt.Errorf("%w (stopped retrying: %w)", err, ctx.Err())
 		}
 	}
+}
+
+// cloudIDWait caps delay at the longest exponential backoff after attempt
+// (2^attempt seconds), which keeps total waiting within maxBackoffTotal.
+// A larger server-sent Retry-After would otherwise run past the discovery
+// deadline before a second attempt.
+func cloudIDWait(delay time.Duration, attempt int) time.Duration {
+	return min(delay, time.Duration(1<<attempt)*time.Second)
 }
 
 // fetchCloudIDOnce makes one tenant_info request. resp is non-nil only
