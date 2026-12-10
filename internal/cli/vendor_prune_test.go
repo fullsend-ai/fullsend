@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/layers"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -83,18 +84,21 @@ func TestVendorCommitPathsPruneStaleFiles(t *testing.T) {
 				"  - .defaults/.github/scripts/redact-behaviour-artifacts.sh\n")
 		return client
 	}
-	countDeletes := func(files []forge.TreeFile) int {
-		n := 0
+	deletes := func(files []forge.TreeFile) []string {
+		var out []string
 		for _, f := range files {
 			if f.Delete {
-				n++
+				out = append(out, f.Path)
 			}
 		}
-		return n
+		return out
 	}
 
 	out, _, cleanup, err := appendVendorTreeFiles(ctx, seed(), ui.New(&strings.Builder{}), "org", "my-repo", nil, true, exe, "")
 	defer cleanup()
 	require.NoError(t, err)
-	assert.Equal(t, 1, countDeletes(out), "appendVendorTreeFiles must prune")
+	assert.ElementsMatch(t, []string{
+		".defaults/.github/scripts/redact-behaviour-artifacts.sh",
+		layers.LegacyVendoredBinaryPathPerRepo,
+	}, deletes(out), "appendVendorTreeFiles must prune stale content and the legacy uncompressed binary")
 }

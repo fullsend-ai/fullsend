@@ -12,11 +12,12 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
-// vendoredBinaryPathPerRepo is the upload path inside a per-repo target.
-// Duplicated from layers.VendoredBinaryPathPerRepo so this package does
-// not import internal/layers (which transitively pulls the nested mintcore
-// module via internal/repos).
-const vendoredBinaryPathPerRepo = ".fullsend/bin/fullsend"
+// vendoredBinaryPathPerRepo is the upload path inside a per-repo target
+// (the gzip-compressed binary). Taken from scaffold rather than
+// layers.VendoredBinaryPathPerRepo so this package does not import
+// internal/layers (which transitively pulls the nested mintcore module via
+// internal/repos).
+const vendoredBinaryPathPerRepo = scaffold.PerRepoVendoredBinaryPath
 
 // validateMaxAttempts is the number of GetFileContent attempts before
 // giving up. GitHub's API can return transient 404s immediately after a

@@ -190,14 +190,18 @@ runs:
         }
 
         # Use vendored binary if present (placed by fullsend admin install --vendor).
-        # Per-repo installs store it at .fullsend/bin/fullsend (in the target repo).
+        # Per-repo installs store it gzip-compressed at .fullsend/bin/fullsend.gz
+        # (in the target repo); installs vendored by older CLIs store the
+        # uncompressed binary at .fullsend/bin/fullsend.
         # The removed per-org mode's bin/fullsend location is not consulted.
         # GitHub Contents API does not preserve the executable bit, so check -f not -x.
         VENDORED=""
-        if [[ -f "${GITHUB_WORKSPACE}/.fullsend/bin/fullsend" ]]; then
+        if [[ -f "${GITHUB_WORKSPACE}/.fullsend/bin/fullsend.gz" ]]; then
+          VENDORED="${GITHUB_WORKSPACE}/.fullsend/bin/fullsend.gz"
+        elif [[ -f "${GITHUB_WORKSPACE}/.fullsend/bin/fullsend" ]]; then
           VENDORED="${GITHUB_WORKSPACE}/.fullsend/bin/fullsend"
         elif [[ -f "${GITHUB_WORKSPACE}/bin/fullsend" ]]; then
-          echo "::warning::Ignoring legacy per-org vendored binary bin/fullsend; per-org installation has been removed. Re-run per-repo setup with --vendor to vendor the CLI at .fullsend/bin/fullsend, or delete bin/fullsend to silence this warning."
+          echo "::warning::Ignoring legacy per-org vendored binary bin/fullsend; per-org installation has been removed. Re-run per-repo setup with --vendor to vendor the CLI at .fullsend/bin/fullsend.gz, or delete bin/fullsend to silence this warning."
         fi
         if [[ -n "${VENDORED}" ]]; then
           echo "Using vendored binary: ${VENDORED#"${GITHUB_WORKSPACE}/"}"
@@ -304,7 +308,14 @@ runs:
       run: |
         set -euo pipefail
         mkdir -p "${RUNNER_TEMP}/fullsend"
-        cp "${VENDORED}" "${RUNNER_TEMP}/fullsend/fullsend"
+        if [[ "${VENDORED}" == *.gz ]]; then
+          if ! gzip -dc "${VENDORED}" > "${RUNNER_TEMP}/fullsend/fullsend"; then
+            echo "::error::broken --vendor install: could not decompress ${VENDORED#"${GITHUB_WORKSPACE}/"}"
+            exit 1
+          fi
+        else
+          cp "${VENDORED}" "${RUNNER_TEMP}/fullsend/fullsend"
+        fi
         chmod +x "${RUNNER_TEMP}/fullsend/fullsend"
         echo "${RUNNER_TEMP}/fullsend" >> "${GITHUB_PATH}"
 

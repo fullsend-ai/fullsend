@@ -51,7 +51,7 @@ func TestValidatePerRepoPostInstall_OK(t *testing.T) {
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 
 	err = ValidatePerRepoPostInstall(context.Background(), client, org, repo)
@@ -120,7 +120,7 @@ func TestValidatePerRepoPostInstall_RuntimeFromBaseLayer(t *testing.T) {
 		org + "/" + repo + "/.fullsend/config.yaml":            overlay,
 		org + "/" + repo + "/.fullsend/config.base.yaml":       base,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 
 	err := ValidatePerRepoPostInstall(context.Background(), client, org, repo)
@@ -139,7 +139,7 @@ func TestValidatePerRepoPostInstall_BaseLayerReadError(t *testing.T) {
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 	client.GetFileContentErrors = map[string]error{
 		org + "/" + repo + "/.fullsend/config.base.yaml": fmt.Errorf("boom"),
@@ -161,7 +161,7 @@ func TestValidatePerRepoPostInstall_WrongRuntime(t *testing.T) {
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 
 	err = ValidatePerRepoPostInstall(context.Background(), client, org, repo)
@@ -181,7 +181,7 @@ func TestValidatePerRepoPostInstallWithRuntime_Playback(t *testing.T) {
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 
 	err = ValidatePerRepoPostInstallWithRuntime(context.Background(), client, org, repo, "dummy-playback")
@@ -200,7 +200,7 @@ func TestValidatePerRepoPostInstallWithRuntime_EmptyDefaultsToDummy(t *testing.T
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 
 	err = ValidatePerRepoPostInstallWithRuntime(context.Background(), client, org, repo, "")
@@ -219,7 +219,7 @@ func TestValidatePerRepoPostInstallWithRuntime_MismatchFails(t *testing.T) {
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 
 	err = ValidatePerRepoPostInstallWithRuntime(context.Background(), client, org, repo, "dummy-playback")
@@ -469,7 +469,7 @@ func TestValidatePerRepoPostInstall_RetriesTransient404(t *testing.T) {
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 
 	// Fail the first 2 GetFileContent calls with 404, then succeed.
@@ -510,7 +510,7 @@ func TestValidatePerRepoPostInstallWithRuntime_LogsRetriedVendoredMarker(t *test
 		org + "/" + repo + "/.github/workflows/fullsend.yaml":  []byte("name: fullsend"),
 		org + "/" + repo + "/.fullsend/config.yaml":            cfg,
 		org + "/" + repo + "/" + scaffold.VendoredMarkerPath(): []byte("marker"),
-		org + "/" + repo + "/.fullsend/bin/fullsend":           []byte("binary"),
+		org + "/" + repo + "/.fullsend/bin/fullsend.gz":        []byte("binary"),
 	}
 	// The first read (the shim) is a transient 404.
 	client := &transientNotFoundClient{FakeClient: inner, failCount: 1}

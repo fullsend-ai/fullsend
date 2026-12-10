@@ -70,8 +70,10 @@ func CrossCompile(opts CrossCompileOpts) error {
 }
 
 // crossCompileArgs returns the go build arguments for a vendored binary.
-// -s -w strip the symbol table and DWARF, as .goreleaser.yml does, so the
-// vendored binary stays under GitHub's blob API size limit (#7581).
+// -s -w strip the symbol table and DWARF, as .goreleaser.yml does. Stripping
+// alone is not enough to keep the vendored binary under GitHub's blob API
+// size limit (#7581): the stripped executable regrew to that limit, so it is
+// also committed gzip-compressed (see GzipFile, #10287).
 //
 // The version is stamped into both internal/buildinfo (current home) and
 // internal/cli (pre-buildinfo source trees): SourceDir may point at an older

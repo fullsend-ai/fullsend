@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -105,7 +108,6 @@ func TestPrepareVendorFiles_ExplicitBinary(t *testing.T) {
 
 	bundle, cleanup, err := prepareVendorFiles(context.Background(), forge.NewFakeClient(), ui.New(&strings.Builder{}), "org", "my-repo", exe, "")
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
 	assert.Greater(t, bundle.assetCount, 0)
 	assert.NotEmpty(t, bundle.files)
 
@@ -117,10 +119,55 @@ func TestPrepareVendorFiles_ExplicitBinary(t *testing.T) {
 		}
 	}
 	require.NotNil(t, binFile, "vendored binary tree entry")
+	assert.Equal(t, ".fullsend/bin/fullsend.gz", binFile.Path)
+	assert.Equal(t, "100644", binFile.Mode)
 	require.NotEmpty(t, binFile.LocalPath)
-	_, statErr := os.Stat(binFile.LocalPath)
-	require.NoError(t, statErr)
+	assert.NotEqual(t, exe, binFile.LocalPath, "the upload must be the compressed copy, not the raw binary")
 	assert.Empty(t, binFile.Content, "binary must not be buffered in TreeFile.Content")
+
+	compressed, err := os.ReadFile(binFile.LocalPath)
+	require.NoError(t, err)
+	raw, err := os.ReadFile(exe)
+	require.NoError(t, err)
+	assert.Equal(t, raw, gunzipVendoredBinary(t, compressed), "the compressed upload must decompress to the provided binary")
+
+	var legacyDelete bool
+	for _, f := range bundle.files {
+		if f.Path == layers.LegacyVendoredBinaryPathPerRepo {
+			assert.True(t, f.Delete, "the legacy uncompressed binary path must only be deleted")
+			legacyDelete = true
+		}
+	}
+	assert.True(t, legacyDelete, "the bundle must delete the legacy uncompressed binary")
+
+	manifest := findTreeFile(t, bundle.files, ".fullsend/vendor-manifest.yaml")
+	assert.Contains(t, string(manifest.Content), "binary_path: .fullsend/bin/fullsend.gz")
+
+	gzPath := binFile.LocalPath
+	cleanup()
+	_, statErr := os.Stat(gzPath)
+	assert.True(t, os.IsNotExist(statErr), "cleanup must remove the compressed temp copy")
+}
+
+func findTreeFile(t *testing.T, files []forge.TreeFile, path string) forge.TreeFile {
+	t.Helper()
+	for _, f := range files {
+		if f.Path == path {
+			return f
+		}
+	}
+	t.Fatalf("tree file %s not found", path)
+	return forge.TreeFile{}
+}
+
+// gunzipVendoredBinary decompresses a vendored .fullsend/bin/fullsend.gz.
+func gunzipVendoredBinary(t *testing.T, data []byte) []byte {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	out, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	return out
 }
 
 func TestPrepareVendorFiles_InvalidExplicitBinary(t *testing.T) {

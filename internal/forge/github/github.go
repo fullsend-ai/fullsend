@@ -2324,9 +2324,28 @@ func (c *LiveClient) createBlobFromFile(ctx context.Context, owner, repo, path s
 		return "", fmt.Errorf("create blob: %w", err)
 	}
 	if err := checkStatus(resp, http.StatusOK, http.StatusCreated); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && isBlobTooLargeError(apiErr) {
+			return "", fmt.Errorf("%w: the file is %d bytes (%d bytes as a base64 JSON request), which exceeds the GitHub Git blob API request size limit (about 40 MB raw, not published by GitHub); reduce the file size, for example by compressing it, see https://github.com/fullsend-ai/fullsend/issues/10287",
+				err, info.Size(), length)
+		}
 		return "", err
 	}
 	return decodeBlobSHA(resp)
+}
+
+// isBlobTooLargeError reports whether GitHub rejected a blob upload because
+// the request body exceeded its size ceiling: a 422 "Sorry, your input was
+// too large to process" (#7581, #10287), or a 413.
+func isBlobTooLargeError(apiErr *APIError) bool {
+	switch apiErr.StatusCode {
+	case http.StatusRequestEntityTooLarge:
+		return true
+	case http.StatusUnprocessableEntity:
+		return strings.Contains(lowerAPIErrorText(apiErr), "too large")
+	default:
+		return false
+	}
 }
 
 func decodeBlobSHA(resp *http.Response) (string, error) {

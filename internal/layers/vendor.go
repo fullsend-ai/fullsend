@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/binary"
@@ -13,8 +14,15 @@ import (
 )
 
 const (
-	// VendoredBinaryPathPerRepo is the upload path inside a per-repo target repo.
-	VendoredBinaryPathPerRepo = ".fullsend/bin/fullsend"
+	// VendoredBinaryPathPerRepo is the upload path inside a per-repo target
+	// repo. The binary is committed gzip-compressed so the upload stays under
+	// GitHub's blob API request size limit (#10287); CI decompresses it.
+	VendoredBinaryPathPerRepo = scaffold.PerRepoVendoredBinaryPath
+
+	// LegacyVendoredBinaryPathPerRepo is where older --vendor installs
+	// committed the uncompressed binary. A new --vendor install deletes it,
+	// and stale-asset cleanup removes it.
+	LegacyVendoredBinaryPathPerRepo = scaffold.LegacyPerRepoVendoredBinaryPath
 )
 
 // VendorBinary uploads a pre-built fullsend binary to the given destPath.
@@ -149,13 +157,25 @@ func DeleteVendoredPaths(ctx context.Context, client forge.Client, owner, repo s
 func RemoveStaleVendoredAssets(ctx context.Context, client forge.Client, printer *ui.Printer, owner, repo, workflowPrefix, binaryPath string) error {
 	manifestPath := scaffold.VendorManifestPath(workflowPrefix)
 	_, manifestErr := client.GetFileContent(ctx, owner, repo, manifestPath)
+	binaryPaths := []string{binaryPath}
+	if binaryPath != LegacyVendoredBinaryPathPerRepo {
+		binaryPaths = append(binaryPaths, LegacyVendoredBinaryPathPerRepo)
+	}
 	if manifestErr != nil && forge.IsNotFound(manifestErr) {
-		_, binErr := client.GetFileContent(ctx, owner, repo, binaryPath)
-		if binErr != nil && forge.IsNotFound(binErr) {
-			return nil
+		found := false
+		for _, p := range binaryPaths {
+			_, binErr := client.GetFileContent(ctx, owner, repo, p)
+			if binErr != nil && forge.IsNotFound(binErr) {
+				continue
+			}
+			if binErr != nil {
+				return fmt.Errorf("checking vendored binary: %w", binErr)
+			}
+			found = true
+			break
 		}
-		if binErr != nil {
-			return fmt.Errorf("checking vendored binary: %w", binErr)
+		if !found {
+			return nil
 		}
 	} else if manifestErr != nil {
 		return fmt.Errorf("checking vendor manifest: %w", manifestErr)
@@ -164,6 +184,13 @@ func RemoveStaleVendoredAssets(ctx context.Context, client forge.Client, printer
 	paths, err := scaffold.ResolveVendoredCleanupPaths(ctx, client, owner, repo, workflowPrefix, binaryPath)
 	if err != nil {
 		return fmt.Errorf("resolving vendored cleanup paths: %w", err)
+	}
+	// An install vendored before the switch to the compressed binary may
+	// still hold the other binary path; DeleteFiles skips absent paths.
+	for _, p := range binaryPaths {
+		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
 	}
 
 	printer.StepStart("Removing stale vendored content")

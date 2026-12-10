@@ -128,6 +128,46 @@ func TestFindStaleVendoredAssets_BinaryOnlyIsConservative(t *testing.T) {
 	assert.Zero(t, got.Ignored)
 }
 
+func TestFindStaleVendoredAssets_CompressedBinaryIsAMarker(t *testing.T) {
+	fc := forge.NewFakeClient()
+	putRepoFile(fc, PerRepoVendoredBinaryPath, "gzip")
+	putRepoFile(fc, ".defaults/action.yml", "x")
+	putRepoFile(fc, ".fullsend/config.yaml", "x")
+
+	got, err := FindStaleVendoredAssets(context.Background(), fc, "acme", "api")
+	require.NoError(t, err)
+	assert.Equal(t, []string{".defaults/action.yml", ".fullsend/bin/fullsend.gz"}, got.Paths)
+}
+
+func TestFindStaleVendoredAssets_ManifestClaimsBothBinaryPaths(t *testing.T) {
+	// A compressed install whose legacy uncompressed binary survived (for
+	// example a partial earlier cleanup) must lose both binaries.
+	fc := forge.NewFakeClient()
+	putRepoFile(fc, ".fullsend/vendor-manifest.yaml", "version: \"1\"\nbinary_path: .fullsend/bin/fullsend.gz\npaths:\n  - .defaults/action.yml\n")
+	putRepoFile(fc, ".defaults/action.yml", "x")
+	putRepoFile(fc, PerRepoVendoredBinaryPath, "gzip")
+	putRepoFile(fc, LegacyPerRepoVendoredBinaryPath, "ELF")
+
+	got, err := FindStaleVendoredAssets(context.Background(), fc, "acme", "api")
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		".defaults/action.yml",
+		".fullsend/bin/fullsend",
+		".fullsend/bin/fullsend.gz",
+		".fullsend/vendor-manifest.yaml",
+	}, got.Paths)
+	assert.Zero(t, got.Ignored)
+}
+
+func TestFindStaleVendoredAssets_TruncatedTreeNamesBothBinaryPaths(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.Errors = map[string]error{"ListRepositoryFiles": forge.ErrTreeTruncated}
+	putRepoFile(fc, PerRepoVendoredBinaryPath, "gzip")
+	_, err := FindStaleVendoredAssets(context.Background(), fc, "acme", "api")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), ".fullsend/bin/fullsend.gz, .fullsend/bin/fullsend")
+}
+
 func TestFindStaleVendoredAssets_MalformedManifestFails(t *testing.T) {
 	for name, body := range map[string]string{
 		"bad version":    "version: \"9\"\nbinary_path: .fullsend/bin/fullsend\n",
@@ -203,6 +243,7 @@ func TestFindStaleVendoredAssets_TruncatedTree(t *testing.T) {
 func TestIsFullsendOwnedVendoredPath(t *testing.T) {
 	owned := []string{
 		".fullsend/bin/fullsend",
+		".fullsend/bin/fullsend.gz",
 		".fullsend/vendor-manifest.yaml",
 		".defaults/action.yml",
 		".fullsend/.defaults/action.yml",

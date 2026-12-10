@@ -747,8 +747,9 @@ jobs:
 `fullsend lint` first ships in the release after v0.50.0. Replace both
 `vX.Y.Z` values with that release or a later one. The `version` input picks the CLI release
 the step installs, and it defaults to `latest`. If the repository vendors the
-CLI at `.fullsend/bin/fullsend`, the step uses that binary instead, so it
-must also be that release or later.
+CLI at `.fullsend/bin/fullsend.gz` (or `.fullsend/bin/fullsend`, from an older
+CLI), the step uses that binary instead, so it must also be that release or
+later.
 
 An entry without `source:` makes `fullsend lint` fetch the agent from the
 agents repository, so the job needs network access; `GH_TOKEN` authenticates

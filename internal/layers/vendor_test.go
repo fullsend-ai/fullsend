@@ -13,6 +13,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/binary"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 func TestVendorCommitMessage_HasTitleAndBody(t *testing.T) {
@@ -152,4 +153,69 @@ func TestVendorCommitMessage_UnknownSource(t *testing.T) {
 	msg := VendorCommitMessage(binary.Source(99), "dev", "bin/fullsend", 512)
 	assert.Contains(t, msg, "chore: vendor fullsend binary for development")
 	assert.Contains(t, msg, "Path: bin/fullsend")
+}
+
+func TestVendoredBinaryPaths(t *testing.T) {
+	assert.Equal(t, ".fullsend/bin/fullsend.gz", VendoredBinaryPathPerRepo)
+	assert.Equal(t, ".fullsend/bin/fullsend", LegacyVendoredBinaryPathPerRepo)
+}
+
+func TestRemoveStaleVendoredAssets_NoMarkersIsNoOp(t *testing.T) {
+	client := forge.NewFakeClient()
+	err := RemoveStaleVendoredAssets(context.Background(), client, ui.New(&strings.Builder{}), "org", "repo", ".fullsend/", VendoredBinaryPathPerRepo)
+	require.NoError(t, err)
+	assert.Empty(t, client.DeletedFiles)
+}
+
+func TestRemoveStaleVendoredAssets_RemovesBothBinaryPaths(t *testing.T) {
+	tests := []struct {
+		name  string
+		files []string
+	}{
+		{name: "legacy uncompressed binary only", files: []string{LegacyVendoredBinaryPathPerRepo}},
+		{name: "compressed binary only", files: []string{VendoredBinaryPathPerRepo}},
+		{name: "both binaries", files: []string{VendoredBinaryPathPerRepo, LegacyVendoredBinaryPathPerRepo}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := forge.NewFakeClient()
+			for _, p := range tt.files {
+				client.FileContents["org/repo/"+p] = []byte("bin")
+			}
+			err := RemoveStaleVendoredAssets(context.Background(), client, ui.New(&strings.Builder{}), "org", "repo", ".fullsend/", VendoredBinaryPathPerRepo)
+			require.NoError(t, err)
+			var deleted []string
+			for _, rec := range client.DeletedFiles {
+				deleted = append(deleted, rec.Path)
+			}
+			assert.ElementsMatch(t, tt.files, deleted)
+		})
+	}
+}
+
+func TestRemoveStaleVendoredAssets_ManifestInstallDropsLegacyBinary(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.FileContents["org/repo/.fullsend/vendor-manifest.yaml"] = []byte("version: \"1\"\nbinary_path: .fullsend/bin/fullsend.gz\npaths: []\n")
+	client.FileContents["org/repo/"+VendoredBinaryPathPerRepo] = []byte("gz")
+	client.FileContents["org/repo/"+LegacyVendoredBinaryPathPerRepo] = []byte("bin")
+
+	err := RemoveStaleVendoredAssets(context.Background(), client, ui.New(&strings.Builder{}), "org", "repo", ".fullsend/", VendoredBinaryPathPerRepo)
+	require.NoError(t, err)
+	var deleted []string
+	for _, rec := range client.DeletedFiles {
+		deleted = append(deleted, rec.Path)
+	}
+	assert.ElementsMatch(t, []string{
+		".fullsend/vendor-manifest.yaml",
+		VendoredBinaryPathPerRepo,
+		LegacyVendoredBinaryPathPerRepo,
+	}, deleted)
+}
+
+func TestRemoveStaleVendoredAssets_BinaryReadError(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.GetFileContentErrors = map[string]error{"org/repo/" + VendoredBinaryPathPerRepo: errors.New("boom")}
+	err := RemoveStaleVendoredAssets(context.Background(), client, ui.New(&strings.Builder{}), "org", "repo", ".fullsend/", VendoredBinaryPathPerRepo)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "checking vendored binary")
 }

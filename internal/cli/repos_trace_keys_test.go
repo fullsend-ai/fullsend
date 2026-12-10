@@ -357,8 +357,8 @@ func TestRunReposInstall_VendorFlagsFollowTheCopiedEntry(t *testing.T) {
 			assert.True(t, strings.Contains(out, "[acme/api] Persisted config.trace_context in the new manifest entry acme/api, copied from the glob entry acme/api*: "),
 				"the install reports the entry copied from acme/api*")
 			assert.Contains(t, manifestEntryYAML(t, manifestPath, "acme/api"), "vendor: true", "the new entry copies acme/api*")
-			assert.True(t, bytes.Equal(fc.FileContents["acme/api/"+layers.VendoredBinaryPathPerRepo], minimalLinuxAmd64ELF),
-				"the scaffold commit carries the vendored binary")
+			assert.True(t, bytes.Equal(gunzipVendoredBinary(t, fc.FileContents["acme/api/"+layers.VendoredBinaryPathPerRepo]), minimalLinuxAmd64ELF),
+				"the scaffold commit carries the compressed vendored binary")
 		})
 	}
 }

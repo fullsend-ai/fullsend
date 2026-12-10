@@ -18,9 +18,20 @@ const (
 	PerRepoVendorPrefix = ".fullsend/"
 
 	// PerRepoVendoredBinaryPath is the vendored binary path inside a
-	// per-repo target repo.
-	PerRepoVendoredBinaryPath = ".fullsend/bin/fullsend"
+	// per-repo target repo. The binary is committed gzip-compressed so the
+	// upload stays under GitHub's blob API request size limit (#10287).
+	PerRepoVendoredBinaryPath = ".fullsend/bin/fullsend.gz"
+
+	// LegacyPerRepoVendoredBinaryPath is where installs vendored before the
+	// compressed binary committed the uncompressed executable. It is still
+	// recognized as a vendored marker and as a Fullsend-owned path so
+	// cleanup removes it.
+	LegacyPerRepoVendoredBinaryPath = ".fullsend/bin/fullsend"
 )
+
+// perRepoVendoredBinaryPaths lists every path a vendored binary may live at,
+// current first.
+var perRepoVendoredBinaryPaths = []string{PerRepoVendoredBinaryPath, LegacyPerRepoVendoredBinaryPath}
 
 // StaleVendoredAssets describes the Fullsend-owned assets an earlier
 // vendored install left in a repository whose vendoring is now disabled.
@@ -43,11 +54,11 @@ type StaleVendoredAssets struct {
 // in a repository. Repository content is treated as untrusted evidence of
 // ownership:
 //
-//   - Nothing is reported unless the vendor manifest or the vendored binary
-//     is present.
+//   - Nothing is reported unless the vendor manifest or a vendored binary
+//     (compressed or legacy uncompressed) is present.
 //   - With a vendor manifest, only its entries that are files Fullsend is
 //     known to have shipped (the current embedded .defaults/ layout, explicit
-//     historical paths, the known reusable workflow files, the vendored binary
+//     historical paths, the known reusable workflow files, the vendored binaries
 //     and the manifest itself) are reported. Any other entry, including a
 //     user-created file under .defaults/ or .fullsend/.defaults/ and entries
 //     such as .fullsend/config.yaml or custom actions, is counted in Ignored
@@ -64,7 +75,7 @@ func FindStaleVendoredAssets(ctx context.Context, client forge.Client, owner, re
 	// Probe the markers before listing the tree: listing resolves the
 	// default-branch ref and fails on a repository with no commits, which
 	// can never hold vendored assets.
-	hasManifest, hasBinary, err := vendoredMarkersPresent(ctx, client, owner, repo, manifestPath, PerRepoVendoredBinaryPath)
+	hasManifest, hasBinary, err := vendoredMarkersPresent(ctx, client, owner, repo, manifestPath, perRepoVendoredBinaryPaths...)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +86,7 @@ func FindStaleVendoredAssets(ctx context.Context, client forge.Client, owner, re
 	files, listErr := client.ListRepositoryFiles(ctx, owner, repo)
 	if listErr != nil {
 		if forge.IsTreeTruncated(listErr) {
-			return nil, fmt.Errorf("the repository tree is too large to list, so the stale vendored assets cannot be verified; remove %s, %s and the files they list manually", manifestPath, PerRepoVendoredBinaryPath)
+			return nil, fmt.Errorf("the repository tree is too large to list, so the stale vendored assets cannot be verified; remove %s, %s and the files they list manually", manifestPath, strings.Join(perRepoVendoredBinaryPaths, ", "))
 		}
 		return nil, fmt.Errorf("listing repository files: %w", listErr)
 	}
@@ -112,7 +123,8 @@ func FindStaleVendoredAssets(ctx context.Context, client forge.Client, owner, re
 		} else {
 			result.Ignored++
 		}
-		candidates = append(candidates, manifestPath, PerRepoVendoredBinaryPath)
+		candidates = append(candidates, manifestPath)
+		candidates = append(candidates, perRepoVendoredBinaryPaths...)
 	} else {
 		legacy, err := enumerateVendoredPaths()
 		if err != nil {
@@ -122,7 +134,7 @@ func FindStaleVendoredAssets(ctx context.Context, client forge.Client, owner, re
 		for _, name := range retiredVendoredReusableWorkflows {
 			candidates = append(candidates, ".github/workflows/"+name)
 		}
-		candidates = append(candidates, PerRepoVendoredBinaryPath)
+		candidates = append(candidates, perRepoVendoredBinaryPaths...)
 	}
 
 	seen := make(map[string]bool, len(candidates))
@@ -182,7 +194,7 @@ func isFullsendOwnedVendoredPath(p string) bool {
 		return false
 	}
 	switch p {
-	case PerRepoVendoredBinaryPath, VendorManifestPath(PerRepoVendorPrefix):
+	case PerRepoVendoredBinaryPath, LegacyPerRepoVendoredBinaryPath, VendorManifestPath(PerRepoVendorPrefix):
 		return true
 	}
 	for _, prefix := range []string{defaultsVendoredPrefix, PerRepoVendorPrefix + defaultsVendoredPrefix} {
@@ -210,13 +222,21 @@ func isVendoredMirrorPath(rest string) bool {
 	return set[rest]
 }
 
-// vendoredMarkersPresent reports whether the vendor manifest and the
-// vendored binary exist, checking each path individually.
-func vendoredMarkersPresent(ctx context.Context, client forge.Client, owner, repo, manifestPath, binaryPath string) (hasManifest, hasBinary bool, err error) {
-	for _, check := range []struct {
+// vendoredMarkersPresent reports whether the vendor manifest and any of the
+// vendored binary paths exist, checking each path individually.
+func vendoredMarkersPresent(ctx context.Context, client forge.Client, owner, repo, manifestPath string, binaryPaths ...string) (hasManifest, hasBinary bool, err error) {
+	type check struct {
 		path string
 		dst  *bool
-	}{{manifestPath, &hasManifest}, {binaryPath, &hasBinary}} {
+	}
+	checks := []check{{manifestPath, &hasManifest}}
+	for _, p := range binaryPaths {
+		checks = append(checks, check{p, &hasBinary})
+	}
+	for _, check := range checks {
+		if *check.dst {
+			continue // an earlier binary path already matched
+		}
 		_, readErr := client.GetFileContent(ctx, owner, repo, check.path)
 		switch {
 		case readErr == nil:

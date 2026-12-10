@@ -137,6 +137,32 @@ func prepareVendorFiles(ctx context.Context, client forge.Client, printer *ui.Pr
 		return vendorFileBundle{}, func() {}, fmt.Errorf("binary is %d bytes, exceeds %d byte limit", info.Size(), maxVendoredBinarySize)
 	}
 
+	// Commit the binary gzip-compressed: the raw executable is at GitHub's
+	// blob API request size limit (#10287). This covers every source —
+	// --fullsend-binary, a checkout build and the release-download fallback.
+	gzDir, err := os.MkdirTemp("", "fullsend-vendor-gz-*")
+	if err != nil {
+		cleanup()
+		return vendorFileBundle{}, func() {}, fmt.Errorf("creating temp dir: %w", err)
+	}
+	cleanupBinary := cleanup
+	cleanup = func() {
+		os.RemoveAll(gzDir)
+		cleanupBinary()
+	}
+	gzPath := filepath.Join(gzDir, "fullsend.gz")
+	if err := binary.GzipFile(binPath, gzPath); err != nil {
+		printer.StepFail("Failed to compress binary for vendoring")
+		cleanup()
+		return vendorFileBundle{}, func() {}, fmt.Errorf("compressing vendored binary: %w", err)
+	}
+	gzInfo, err := os.Stat(gzPath)
+	if err != nil {
+		cleanup()
+		return vendorFileBundle{}, func() {}, fmt.Errorf("stat compressed binary: %w", err)
+	}
+	printer.StepInfo(fmt.Sprintf("Compressed vendored binary from %d to %d bytes (%s)", info.Size(), gzInfo.Size(), destPath))
+
 	assets, err := scaffold.CollectVendoredAssets(root.Path, pathPrefix)
 	if err != nil {
 		printer.StepFail("Failed to collect vendored content")
@@ -153,11 +179,16 @@ func prepareVendorFiles(ctx context.Context, client forge.Client, printer *ui.Pr
 		return vendorFileBundle{}, func() {}, fmt.Errorf("building vendor manifest: %w", err)
 	}
 
-	files := []forge.TreeFile{{
-		Path:      destPath,
-		LocalPath: binPath,
-		Mode:      "100755",
-	}}
+	files := []forge.TreeFile{
+		{
+			Path:      destPath,
+			LocalPath: gzPath,
+			Mode:      "100644",
+		},
+		// Drop the uncompressed binary an older --vendor install committed;
+		// the commit skips the delete when the path is absent.
+		{Path: layers.LegacyVendoredBinaryPathPerRepo, Delete: true},
+	}
 	for _, f := range assets {
 		files = append(files, forge.TreeFile{
 			Path:    f.Path,

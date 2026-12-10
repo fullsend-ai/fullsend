@@ -63,12 +63,26 @@ runs:
         ADD_TO_PATH: ${{ inputs.add_to_path }}
       run: |
         set -euo pipefail
+        # --vendor installs commit the binary gzip-compressed
+        # (.fullsend/bin/fullsend.gz); older installs committed it
+        # uncompressed. Accept either, and fall back to "<path>.gz" so a
+        # caller still passing the uncompressed path finds a compressed install.
+        if [[ ! -f "${VENDORED}" && -f "${VENDORED}.gz" ]]; then
+          VENDORED="${VENDORED}.gz"
+        fi
         if [[ ! -f "${VENDORED}" ]]; then
           echo "vendored binary not found" >&2
           exit 1
         fi
         mkdir -p "${INSTALL_DIR}"
-        cp "${VENDORED}" "${INSTALL_DIR}/fullsend"
+        if [[ "${VENDORED}" == *.gz ]]; then
+          if ! gzip -dc "${VENDORED}" > "${INSTALL_DIR}/fullsend"; then
+            echo "vendored binary could not be decompressed" >&2
+            exit 1
+          fi
+        else
+          cp "${VENDORED}" "${INSTALL_DIR}/fullsend"
+        fi
         chmod +x "${INSTALL_DIR}/fullsend"
         if [[ "${ADD_TO_PATH}" == "true" ]]; then
           echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
