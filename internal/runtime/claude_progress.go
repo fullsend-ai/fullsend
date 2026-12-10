@@ -722,84 +722,81 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 }
 
 // extractSafeContext returns a safe, non-secret string for progress display.
-// The result is run through SecretRedactor to scrub tokens, keys, and
-// credentials before anything reaches the terminal or CI annotations.
+// The argument is redacted before it is collapsed or capped, as the pi and
+// codex runtimes already do: the secret patterns need the whole token, so a
+// display cut landing mid-token would leave a fragment too short to match
+// and print it. taskProgressText scans the raw value, scans it again after
+// whitespace folding can reconstruct a split token, and only then truncates
+// to limit. A tool with no display limit yields no context rather than a
+// bare ellipsis.
 func extractSafeContext(toolName string, input json.RawMessage) string {
-	raw := extractRawContext(toolName, input)
-	if raw == "" {
+	raw, limit := extractRawContext(toolName, input)
+	if raw == "" || limit <= 0 {
 		return ""
 	}
-	if result := progressRedactor.Scan(raw); result.Sanitized != "" {
-		return result.Sanitized
-	}
-	return raw
+	return taskProgressText(raw, limit)
 }
 
-func extractRawContext(toolName string, input json.RawMessage) string {
+// extractRawContext returns the unredacted, uncut argument to display for a
+// tool call and the rune limit it is capped at. Redaction and truncation
+// belong to extractSafeContext, which must scan before it cuts.
+func extractRawContext(toolName string, input json.RawMessage) (string, int) {
 	if len(input) == 0 {
-		return ""
+		return "", 0
 	}
 
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(input, &fields); err != nil {
-		return ""
+		return "", 0
 	}
 
 	switch toolName {
 	case "Bash":
 		raw, ok := fields["command"]
 		if !ok {
-			return ""
+			return "", 0
 		}
 		var cmd string
 		if err := json.Unmarshal(raw, &cmd); err != nil {
-			return ""
+			return "", 0
 		}
-		return collapseCommand(cmd)
+		return cmd, maxCommandDisplay
 
 	case "Read", "Write", "Edit":
 		raw, ok := fields["file_path"]
 		if !ok {
-			return ""
+			return "", 0
 		}
 		var path string
 		if err := json.Unmarshal(raw, &path); err != nil {
-			return ""
+			return "", 0
 		}
-		if utf8.RuneCountInString(path) > maxPathDisplay {
-			runes := []rune(path)
-			return string(runes[:maxPathDisplay]) + "…"
-		}
-		return path
+		return path, maxPathDisplay
 
 	case "Agent":
 		raw, ok := fields["prompt"]
 		if !ok {
-			return ""
+			return "", 0
 		}
 		var prompt string
 		if err := json.Unmarshal(raw, &prompt); err != nil {
-			return ""
+			return "", 0
 		}
-		return collapseCommand(prompt)
+		return prompt, maxCommandDisplay
 
 	case "Grep", "Glob":
 		raw, ok := fields["pattern"]
 		if !ok {
-			return ""
+			return "", 0
 		}
 		var pattern string
 		if err := json.Unmarshal(raw, &pattern); err != nil {
-			return ""
+			return "", 0
 		}
-		if utf8.RuneCountInString(pattern) > maxPatternDisplay {
-			runes := []rune(pattern)
-			return string(runes[:maxPatternDisplay]) + "…"
-		}
-		return pattern
+		return pattern, maxPatternDisplay
 	}
 
-	return ""
+	return "", 0
 }
 
 // collapseCommand collapses a multi-line shell command to a single line
