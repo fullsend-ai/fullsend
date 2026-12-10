@@ -456,23 +456,25 @@ type FakeClient struct {
 	// Call recorders
 	DeletedProjectServiceAccounts []int
 
-	CreatedRepos            []Repository
-	CreatedFiles            []FileRecord
-	CreatedBranches         []string // "owner/repo/branch"
-	CreatedBranchSHAs       []BranchSHARecord
-	DeletedBranches         []string // "owner/repo/branch"
-	DeletedRefs             []string // "owner/repo/refPath"
-	CreatedProposals        []ChangeProposal
-	DeletedRepos            []string // "owner/repo"
-	DeletedFiles            []FileRecord
-	CreatedSecrets          []SecretRecord
-	DeletedSecrets          []SecretRecord
-	Variables               []VariableRecord
-	DeletedVariables        []VariableRecord
-	DeletedOrgSecrets       []string // "org/name"
-	CreatedOrgVariables     []OrgVariableRecord
-	DeletedOrgVariables     []string // "org/name"
-	CreatedIssues           []CreatedIssueRecord
+	CreatedRepos        []Repository
+	CreatedFiles        []FileRecord
+	CreatedBranches     []string // "owner/repo/branch"
+	CreatedBranchSHAs   []BranchSHARecord
+	DeletedBranches     []string // "owner/repo/branch"
+	DeletedRefs         []string // "owner/repo/refPath"
+	CreatedProposals    []ChangeProposal
+	DeletedRepos        []string // "owner/repo"
+	DeletedFiles        []FileRecord
+	CreatedSecrets      []SecretRecord
+	DeletedSecrets      []SecretRecord
+	Variables           []VariableRecord
+	DeletedVariables    []VariableRecord
+	DeletedOrgSecrets   []string // "org/name"
+	CreatedOrgVariables []OrgVariableRecord
+	DeletedOrgVariables []string // "org/name"
+	CreatedIssues       []CreatedIssueRecord
+	// TitleSearches records every SearchIssuesByTitle query, in call order.
+	TitleSearches           []IssueTitleQuery
 	UpdatedComments         []UpdatedCommentRecord
 	GetNoteOnParentCalls    []NoteOnParentRecord
 	UpdateNoteOnParentCalls []NoteOnParentRecord
@@ -1855,6 +1857,47 @@ func (f *FakeClient) ListOpenIssues(_ context.Context, owner, repo string, label
 		}
 	}
 	return filtered, nil
+}
+
+// SearchIssuesByTitle searches OpenIssues for owner/repo, which despite
+// its name holds every fake issue: an empty State counts as open. A
+// candidate's title must contain every term as a whole word, compared
+// without regard to case. At most q.MaxResults candidates are returned;
+// Complete reports whether that bound held them all. Each query is
+// recorded in TitleSearches.
+func (f *FakeClient) SearchIssuesByTitle(_ context.Context, owner, repo string, q IssueTitleQuery) (*IssueSearchResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("SearchIssuesByTitle"); e != nil {
+		return nil, e
+	}
+	f.TitleSearches = append(f.TitleSearches, IssueTitleQuery{
+		Terms:      slices.Clone(q.Terms),
+		State:      q.State,
+		MaxResults: q.MaxResults,
+	})
+	result := &IssueSearchResult{Issues: []Issue{}, Complete: true}
+	for _, issue := range f.OpenIssues[owner+"/"+repo] {
+		state := issue.State
+		if state == "" {
+			state = IssueStateOpen
+		}
+		if q.State != IssueStateAll && q.State != state {
+			continue
+		}
+		words := strings.Fields(strings.ToLower(issue.Title))
+		if !slices.ContainsFunc(q.Terms, func(t string) bool { return !slices.Contains(words, strings.ToLower(t)) }) {
+			if len(result.Issues) >= q.MaxResults {
+				result.Complete = false
+				break
+			}
+			issue.State = state
+			issue.Labels = slices.Clone(issue.Labels)
+			issue.Assignees = slices.Clone(issue.Assignees)
+			result.Issues = append(result.Issues, issue)
+		}
+	}
+	return result, nil
 }
 
 func issueHasLabels(issue Issue, labels []string) bool {

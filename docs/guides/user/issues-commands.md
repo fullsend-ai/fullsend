@@ -2,6 +2,7 @@
 
 Read and write issue content across GitHub, GitLab, and Jira from
 custom agent scripts using `fullsend issues get`,
+`fullsend issues find-duplicates`,
 `fullsend issues create`, `fullsend issues post-comment`,
 `fullsend issues link`, `fullsend issues transition`,
 `fullsend issues add-label`, `fullsend issues remove-label`, and, for Jira
@@ -18,7 +19,10 @@ commands when:
 
 - A custom agent needs to post results back to **Jira** or **GitLab**.
 - An agent script needs to **read** issue content (title, body, labels,
-  comments) from any tracker as structured JSON.
+  comments) and context (state, status, people, timestamps, parent, links)
+  from any tracker as structured JSON, optionally bounded in size.
+- A script needs to **check for an existing issue with the same title**
+  before filing one, without writing JQL or provider search syntax.
 - An agent needs to **post a marked comment** (findable by its hidden
   marker) on a non-GitHub tracker.
 - A workflow depends on **typed issue links** in Jira (for example, a
@@ -166,6 +170,93 @@ objects, not strings. GitHub and GitLab output has no `issue_type`,
 `components`, or `custom_fields`. For those trackers, `--fields` prints a warning and is
 otherwise ignored.
 
+### Issue context
+
+The output also carries the issue's context. These keys were added
+alongside the ones above, which keep their meaning:
+
+| Key | Description |
+|-----|-------------|
+| `key` | Jira only: the issue key as Jira reports it (for example `PROJ-101`) |
+| `project` | The Jira project key Jira reports (which can differ from `--project` after a move), or the GitHub/GitLab `owner/repo` |
+| `state` | `open` or `closed`. For Jira, `closed` when the status category is Done |
+| `status` | The Jira workflow status name (for example `In Review`) |
+| `created_at`, `updated_at` | Creation and last-update times exactly as the tracker reports them: RFC 3339 for GitHub and GitLab, Jira's own timestamp format for Jira |
+| `reporter` | `{"name": …}` for the account that opened the issue: the login (GitHub), username (GitLab), or display name (Jira). Jira also reports `account_id`, the stable account ID |
+| `assignees` | The assignees in the same shape; `[]` when the issue is unassigned |
+| `parent` | Jira only: `{"key", "title", "url"}` of the parent (an epic or the parent of a sub-task) |
+| `links` | Jira only: typed links, each with `type` (for example `Blocks`), `direction` (`outward`: this issue blocks `key`; `inward`: `key` blocks this issue), `relation` (`blocks` or `is blocked by`), `key`, `title`, and `url`. `[]` when there are none |
+| `unavailable_fields` | The fields this tracker does not report. GitHub and GitLab list `issue_type`, `components`, `status`, `parent`, and `links`; Jira lists none |
+
+A value the tracker does not report is `null`. Check
+`unavailable_fields` to tell a field the tracker cannot report from one
+that is simply empty: on GitHub, `"links": null` with `links` listed means
+unavailable, while on Jira `"links": []` means the issue has no links.
+
+### Bounded output and completeness
+
+Comments are listed oldest first. By default every comment is printed in
+full. To bound the output, for example before handing it to an agent:
+
+- `--max-comments N` keeps only the newest N comments, still oldest
+  first. On Jira, this holds even for an issue with more comments than
+  the listing can page through: the newest N are read directly.
+- `--max-body-chars N` clips the issue body to N characters.
+- `--max-comment-chars N` clips each comment body to N characters.
+
+Limits count characters, not bytes, so a multi-byte character is never
+split. The output says what was left out:
+
+| Key | Description |
+|-----|-------------|
+| `body_truncated` | `--max-body-chars` clipped the body |
+| `comments[].truncated` | `--max-comment-chars` clipped this comment |
+| `comments_total` | Comments read from the tracker |
+| `comments_omitted` | Oldest comments that `--max-comments` dropped |
+| `comments_complete` | `false` when the tracker's pagination cap stopped the listing before the last comment and `--max-comments` did not retrieve every comment (Jira reads up to 10,000 comments; GitHub and GitLab fail instead of returning a partial list) |
+| `comments_truncated` | `true` when any comment on the issue is missing from `comments`: `comments_omitted` is above 0 or `comments_complete` is `false` |
+
+```bash
+fullsend issues get \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --number 101 \
+  --max-comments 50 --max-body-chars 20000 --max-comment-chars 4000
+```
+
+```json
+{
+  "number": 101,
+  "title": "Checkout times out",
+  "body": "...",
+  "url": "https://myteam.atlassian.net/browse/PROJ-101",
+  "labels": ["retro"],
+  "issue_type": "Bug",
+  "components": [],
+  "comments": [
+    {"id": "10042", "author": "Rita", "body": "...", "created_at": "2026-01-03T09:00:00.000+0000", "truncated": false}
+  ],
+  "key": "PROJ-101",
+  "project": "PROJ",
+  "state": "open",
+  "status": "In Review",
+  "created_at": "2026-01-02T03:04:05.000+0000",
+  "updated_at": "2026-01-03T09:00:00.000+0000",
+  "reporter": {"name": "Rita", "account_id": "5b10a2844c20165700ede21g"},
+  "assignees": [],
+  "parent": {"key": "PROJ-90", "title": "Checkout reliability", "url": "https://myteam.atlassian.net/browse/PROJ-90"},
+  "links": [
+    {"type": "Blocks", "direction": "inward", "relation": "is blocked by", "key": "OPS-7", "title": "Gateway upgrade", "url": "https://myteam.atlassian.net/browse/OPS-7"}
+  ],
+  "unavailable_fields": [],
+  "body_truncated": false,
+  "comments_total": 63,
+  "comments_omitted": 13,
+  "comments_complete": true,
+  "comments_truncated": true
+}
+```
+
 ### Flags
 
 | Flag | Required | Description |
@@ -175,7 +266,150 @@ otherwise ignored.
 | `--number` | Yes | Issue number (must be a positive integer) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fields` | Jira only | Comma-separated Jira custom field IDs (`customfield_<digits>`) to include under `custom_fields`. Repeatable. |
+| `--max-comments` | No | Keep only the newest N comments, oldest first (default `0`: all) |
+| `--max-body-chars` | No | Clip the issue body to N characters (default `0`: no limit) |
+| `--max-comment-chars` | No | Clip each comment body to N characters (default `0`: no limit) |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues find-duplicates`
+
+Looks in one project for issues whose title is exactly a given title,
+and reports whether the search was complete. Use it before filing an
+issue so a rerun does not file a duplicate. It works the same way on
+GitHub, GitLab, and Jira, and searches only the project named by
+`--project`, never several trackers at once.
+
+```bash
+fullsend issues find-duplicates \
+  --tracker github \
+  --project acme/widgets \
+  --title "Retro: flaky e2e timeout in checkout"
+```
+
+```json
+{
+  "tracker": "github",
+  "project": "acme/widgets",
+  "title": "Retro: flaky e2e timeout in checkout",
+  "state": "all",
+  "found": true,
+  "complete": true,
+  "candidates_examined": 4,
+  "matches": [
+    {"number": 812, "title": "Retro: flaky e2e timeout in checkout", "url": "https://github.com/acme/widgets/issues/812", "state": "closed"}
+  ]
+}
+```
+
+For Jira, `--project` defaults to `tracker.jira.project`, and each match
+also has a `key`:
+
+```bash
+fullsend issues find-duplicates \
+  --fullsend-dir .fullsend \
+  --tracker jira \
+  --title "Retro: flaky e2e timeout in checkout" \
+  --state open
+```
+
+### Matching rules
+
+- **Exact title.** Both titles are compared after every run of white
+  space is collapsed to one space and the ends are trimmed. Otherwise the
+  comparison is exact, including case and punctuation: `Fix login` does
+  not match `fix login` or `Fix login.`.
+- **Issues only.** Pull requests and merge requests never match.
+- **State.** `--state` is `open`, `closed`, or `all` (the default, so a
+  closed duplicate still counts). On Jira, an issue is closed when its
+  status category is Done.
+- **Canonical URLs.** Each match carries the tracker's own issue URL: the
+  issue page on GitHub and GitLab, and `<base_url>/browse/<key>` on Jira.
+
+### How the search works
+
+Callers pass only the title. Fullsend never accepts JQL or provider search
+syntax. It picks up to three of the title's longest plain words, which are
+words made only of letters and digits that are at least three characters
+long and are not common stop words such as "the" or "and". It sends those
+words to the tracker's own search as candidates:
+
+| Tracker | Candidate search |
+|---------|------------------|
+| GitHub | The issue search API, limited to the repository, to issues, and to title text, with `is:open` or `is:closed` for `--state` |
+| GitLab | The project issues API with `search` limited to titles (`in=title`) and `state` |
+| Jira | A JQL search of the project with one `summary ~` text clause per word, and `statusCategory = Done` or `!= Done` for `--state` |
+
+Every exact match contains those words, so the candidate search cannot
+exclude one. Fullsend then compares each candidate's title itself.
+Words joined to punctuation, such as `post-retro.sh` or `fix:`, are
+skipped rather than split, because trackers tokenize punctuation
+differently. Quotes, operators, and qualifiers in a title therefore never
+reach the provider query. A title with no usable word lists every issue
+in `--state`, so it is more likely to reach the candidate limit.
+
+### Completeness and exit codes
+
+At most `--max-candidates` candidates are read (default 1,000, at most
+10,000). GitHub's search returns at most 1,000 results for one query.
+`complete` is `true` only when the tracker reported that no further
+candidate exists. A search stopped by the candidate limit, by GitHub's
+result cap, or flagged incomplete by GitHub is not complete.
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | A match was found (`"found": true`), or the search was complete and found none (`"found": false, "complete": true`) |
+| `15` | No match was found, but the search was incomplete. The JSON is still printed. The empty `matches` proves nothing |
+| `1` | The search failed (credentials, network, or provider error). Nothing is printed on stdout |
+| `14` | The tracker client cannot search issues by title |
+
+A failed or incomplete search can never look like "no duplicate":
+
+```bash
+if out=$(fullsend issues find-duplicates --tracker gitlab \
+    --project group/app --title "$title"); then
+  existing=$(jq -r '.matches[0].url // empty' <<<"$out")
+  if [[ -n "$existing" ]]; then
+    echo "Already filed: $existing"
+  else
+    : # complete search, no match: safe to create
+  fi
+else
+  echo "Duplicate check failed or was incomplete; not creating" >&2
+fi
+```
+
+### Search index delay
+
+Tracker search indexes lag recent writes. An issue created seconds ago can
+be missing even from a complete search. A script that creates several
+issues in one run, or retries a create, must also remember the titles it
+created earlier in that run and check them first. The search alone does
+not prevent every duplicate.
+
+### Connections and credentials
+
+`find-duplicates` selects its connection the same way as
+[`issues create`](#fullsend-issues-create), so a check before a create
+reads the instance the create writes to. `--connection` selects a named
+connection of the `--tracker` kind, whose `base_url` selects the GitHub or
+GitLab instance. Without it, the connection named after the tracker is
+used. Jira uses `connections.jira` (or the legacy `tracker.jira`), its API
+gateway and cloud ID check, and the `FULLSEND_JIRA_*` credentials (see
+[Jira connection settings](#jira-connection-settings)). The lookup is
+read-only, so `allowed_targets` does not restrict it.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
+| `--project` | GitHub/GitLab | `owner/repo` (GitHub), the full project path (GitLab), or the project key (Jira, default: `tracker.jira.project`) |
+| `--title` | Yes | The title to look for |
+| `--state` | No | `open`, `closed`, or `all` (default `all`) |
+| `--max-candidates` | No | Most candidate issues to read, 1 to 10,000 (default 1,000). A search cut short is reported incomplete (exit code `15` without a match) |
+| `--connection` | No | Named connection whose `base_url` applies. Its kind must match `--tracker`. Default: the connection named after `--tracker` |
+| `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connections, and the [Jira connection settings](#jira-connection-settings) |
 
 ## `fullsend issues create`
 
