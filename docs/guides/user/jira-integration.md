@@ -1740,7 +1740,7 @@ poller needs do not change.
 | | Up to v0.58.0 | After v0.58.0 |
 |---|---|---|
 | Issues served in a cycle | Five, picked at random from the first 50 the query returned | Every issue with new activity, in the query's order, until the cycle holds 100 dispatch records |
-| What the search covers | The first 50 issues of the query, newest change first by default | Every issue that matches the query and changed within the backfill window, 24 hours by default, oldest change first by default |
+| What the search covers | The first 50 issues of the query, newest change first by default | Every issue that matches the query and changed within the backfill window, 24 hours (a setting after v0.59.0), oldest change first by default |
 | Default `poll.query` | `statusCategory != Done ORDER BY updated DESC` | `statusCategory != Done` |
 | Two cycles at the same time | Kept apart by a lock on each issue | Not kept apart: the scheduler runs one cycle at a time |
 | Time a cycle may take | Limited only by the job's timeout | Reading stops after five minutes, and after two minutes on one issue; what is left waits for the next cycle |
@@ -1765,8 +1765,10 @@ needs no change before the upgrade: both already run one cycle at a time.
   `tracker.jira.poll.backfill_window_hours` (see
   [Rolling out a new fullsend version](../getting-started/repo-management.md#rolling-out-a-new-fullsend-version)).
   Fullsend v0.58.0 and older can't load a configuration that sets either,
-  so polling and every other command that reads the configuration stop. For
-  the same reason, remove them before you go back to an older version.
+  and v0.59.0 can't load one that sets `backfill_window_hours`, so polling
+  and every other command that reads the configuration stop. For the same
+  reason, remove each setting before you go back to a version that can't
+  load it.
   A configuration that declares `connections.jira` directly can't set them.
 
 **After you upgrade:**
@@ -1777,9 +1779,9 @@ needs no change before the upgrade: both already run one cycle at a time.
   that were still waiting to be picked. To start fewer runs per cycle, set
   `tracker.jira.poll.max_dispatches_per_cycle` to a lower number, from 1 to
   250. Requests then wait longer, and one that waits longer than the
-  backfill window, 24 hours by default, is lost. A configuration that
-  declares `connections.jira` directly keeps the limit at 100, because
-  adding a `tracker.jira` block to it fails validation.
+  backfill window is lost. A configuration that declares `connections.jira`
+  directly keeps the limit at 100, because adding a `tracker.jira` block to
+  it fails validation.
 - **A lost batch.** On GitHub the poller moves each issue's `lastCheck`
   before the dispatch jobs start. A batch that does not reach them fails the
   run. "Re-run failed jobs" can still deliver it for a day, while the poll
@@ -1792,7 +1794,7 @@ needs no change before the upgrade: both already run one cycle at a time.
   `true`, a cycle still drops the requests it reads and moves each issue's
   `lastCheck`, as before. It now does that for every active issue it reads,
   where it read five.
-- **A longer window.** The 24 hours are now a default. Set
+- **A longer window.** On a release after v0.59.0, set
   `tracker.jira.poll.backfill_window_hours` to let requests wait longer, or
   to survive a longer stop of the poller; [Poll coordination](#poll-coordination)
   says what a longer window costs. A configuration that declares
@@ -1802,7 +1804,8 @@ needs no change before the upgrade: both already run one cycle at a time.
   `ORDER BY updated` with no direction, which Jira sorts the same way, remove
   it. The query still runs, and the poller logs a WARNING every cycle: under
   a sustained backlog, newest change first can leave the older requests
-  waiting until they leave the backfill window. See
+  waiting until they leave the backfill window. Fullsend v0.59.0 logs no
+  WARNING for `ORDER BY updated` with no direction. See
   [Custom JQL](#custom-jql).
 - **Log lines.** If you search the run logs for the poller's lines, the
   summary now reads
