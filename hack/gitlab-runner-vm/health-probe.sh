@@ -286,15 +286,18 @@ for key in ("prepare_exec", "run_exec", "cleanup_exec"):
   fi
 }
 
-# check_leftovers — job containers that outlive their job hold disk and, for
-# sandboxes, a Podman secret. A busy runner almost always has a job running,
-# so while one runs, only containers older than LEFTOVER_MAX_SEC (longer than
-# any job may run) count; with no job running, every job container does.
+# check_leftovers — job containers that outlive their job, running or not,
+# hold disk and, for sandboxes, a Podman secret. A busy runner almost always
+# has a job running, so while one runs, only containers older than
+# LEFTOVER_MAX_SEC (longer than any job may run) count; with no job running,
+# every job container does.
 # Containers are listed before the executor check, so a job that starts in
 # between is treated as running.
 check_leftovers() {
   local listing main_pid busy=false now name created old=() all=()
-  if ! listing=$(as_runner podman ps --format '{{.Names}} {{.Created.Unix}}' 2>/dev/null); then
+  # --all: an exited or never-started job container holds disk (and, for a
+  # sandbox, a Podman secret) just like a running one.
+  if ! listing=$(as_runner podman ps --all --format '{{.Names}} {{.Created.Unix}}' 2>/dev/null); then
     report leftovers SKIP "podman ps failed"
     return
   fi
@@ -345,8 +348,10 @@ for d in glob.glob(os.path.join(root, "container_images*")):
         continue
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
         continue
-    newest, size = st.st_mtime, 0
-    for base, dirs, files in os.walk(d):
+    newest, size, unreadable = st.st_mtime, 0, []
+    # A part it cannot read may hold a recent file: like podman-prune.sh,
+    # which keeps a directory its find cannot fully check, do not count it.
+    for base, dirs, files in os.walk(d, onerror=unreadable.append):
         for name in dirs + files:
             try:
                 s = os.lstat(os.path.join(base, name))
@@ -355,7 +360,7 @@ for d in glob.glob(os.path.join(root, "container_images*")):
             newest = max(newest, s.st_mtime)
             if not stat.S_ISDIR(s.st_mode):
                 size += s.st_blocks * 512
-    if now - newest < min_age:
+    if unreadable or now - newest < min_age:
         continue
     count += 1
     total += size

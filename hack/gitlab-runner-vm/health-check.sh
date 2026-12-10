@@ -228,7 +228,7 @@ probe_vm() {
 
 # check_runner <target> <runner_id> — GitLab's view of one runner.
 check_runner() {
-  local target="$1" id="$2" runner_json jobs_json verdict
+  local target="$1" id="$2" runner_json jobs_json verdict recent
   if ! runner_json=$(gl_curl "${GITLAB_URL}/api/v4/runners/${id}" 2>/dev/null); then
     report "${target}" gitlab_status FAIL "could not fetch runner ${id} from GitLab"
     return

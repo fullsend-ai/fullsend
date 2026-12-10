@@ -98,7 +98,12 @@ cat >"${SHIM}/podman" <<'EOF'
 [ -f "${STUB}/podman-broken" ] && { echo "Error: cannot set up namespace" >&2; exit 125; }
 case "$1" in
   info) cat "${STUB}/graphroot" ;;
-  ps) cat "${STUB}/ps" 2>/dev/null ;;
+  ps)
+    # Running containers only, unless asked for --all: then the stopped
+    # ones in ps-stopped too, as podman does.
+    cat "${STUB}/ps" 2>/dev/null
+    case " $* " in *" --all "* | *" -a "*) cat "${STUB}/ps-stopped" 2>/dev/null || true ;; esac
+    ;;
 esac
 EOF
 
@@ -323,6 +328,11 @@ printf 'runner-123-project-1 %s\nrunner-99-project-1 %s\n' "$(date +%s)" "$(($(d
 run_probe
 expect leftovers WARN "runner-99-project-1" "a day-old job container during another job warns"
 
+reset_fixture
+printf 'runner-77-project-1 %s\n' "$(date +%s)" >"${STUB}/ps-stopped"
+run_probe
+expect leftovers WARN "runner-77-project-1" "an exited job container on an idle runner warns"
+
 # make_pull <name> <old|fresh-file> — a pull staging dir with one layer
 # file; "old" backdates everything, "fresh-file" backdates the directories
 # but leaves the layer just written, as during a long download.
@@ -358,6 +368,16 @@ make_pull keep-target old
 ln -s "${WORK}/vartmp/keep-target" "${WORK}/vartmp/container_images_storage321"
 run_probe
 expect pull_tmp OK "no abandoned image pulls" "a symlink named container_images* is not counted"
+
+reset_fixture
+make_pull container_images_storage987 old
+mkdir -p "${WORK}/vartmp/container_images_storage987/locked"
+touch -t 202001010000 "${WORK}/vartmp/container_images_storage987/locked"
+chmod 000 "${WORK}/vartmp/container_images_storage987/locked"
+touch -t 202001010000 "${WORK}/vartmp/container_images_storage987"
+run_probe
+chmod 755 "${WORK}/vartmp/container_images_storage987/locked"
+expect pull_tmp OK "no abandoned image pulls" "a pull directory the probe cannot fully read is not counted"
 
 reset_fixture
 make_pull container_images_storage654 old
