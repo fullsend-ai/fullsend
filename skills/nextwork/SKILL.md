@@ -219,13 +219,22 @@ like production dispatch: first whitespace token of the first comment line.
 - In-flight agent detection uses HTML markers from status comments
   (`<!-- fullsend:agent-status:<runID> -->` without
   `<!-- fullsend:status:terminal -->`), not `gh run list` / GHA polling.
-  Only the live, unescaped marker forms count: a marker quoted inside an
-  agent result body was escaped by the runner and never identifies a run.
+  Only the live, unescaped marker forms count, and only within the
+  comment's runner-controlled opening (the preamble before the first
+  blank line, which fullsend itself writes): a marker quoted inside an
+  agent result body was escaped by the runner and never identifies a
+  run, and a live copy in a comment posted around the CLI doors (the
+  agents post-scripts post with `gh` directly) never sits in the
+  runner's opening either.
   Status comments are grouped by run marker; a run is terminal when its
   latest comment carries the terminal tag (a merged completion is a run's
   last comment, and a workflow re-run keeps the run id and posts a fresh
   start after it), and the latest still-active run (by its latest start
-  comment's creation time) wins. When every run is terminal,
+  comment's creation time) wins — but only while its start is later than
+  the latest terminal run's start or still inside `--stale-hours`: an
+  orphaned start from a hard-killed runner never masks a newer completed
+  run. When every run is terminal (or the only active starts lost that
+  comparison),
   the chronologically latest terminal comment is returned. A non-terminal
   start younger than `--stale-hours` stays `waiting_*` (no `/fs-*`
   suggestion); once that start is older than `--stale-hours`, nextwork

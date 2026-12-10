@@ -116,10 +116,13 @@ func TestPostCompletion_NewComment_WhenInterveningHumanActivity(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, fc.UpdatedComments, "should post new comment when non-bot activity intervenes")
+	// The separate completion removes the start comment (#9335), so the
+	// thread keeps the human's comment and the terminal completion only.
+	require.Equal(t, []int{1}, fc.DeletedComments)
 
 	comments := fc.IssueComments["org/repo/7"]
-	require.Len(t, comments, 3)
-	assert.Contains(t, comments[2].Body, "Finished Triaging issue")
+	require.Len(t, comments, 2)
+	assert.Contains(t, comments[1].Body, "Finished Triaging issue")
 }
 
 func TestPostCompletion_MergesIntoResultComment_WhenAgentPostedOutput(t *testing.T) {
@@ -569,7 +572,7 @@ func TestAnalyzeTimeline_EmptyBotUser_FallsBackToPositionOnly(t *testing.T) {
 	err = n.PostCompletion(context.Background(), "Reviewing this PR", "success")
 	require.NoError(t, err)
 
-	require.Len(t, fc.UpdatedComments, 1, "should edit start in place via startIsLast fallback")
+	require.Len(t, fc.UpdatedComments, 1, "should edit start in place via finalize-in-place fallback")
 	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Reviewing this PR")
 }
 
@@ -597,9 +600,11 @@ func TestAnalyzeTimeline_EmptyBotUser_NewCommentWhenNotLast(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, fc.UpdatedComments, "should not edit start when bot identity unknown and not last")
+	require.Equal(t, []int{1}, fc.DeletedComments,
+		"the start comment is removed once the separate completion is posted")
 	comments := fc.IssueComments["org/repo/7"]
-	require.Len(t, comments, 3)
-	assert.Contains(t, comments[2].Body, "Finished Reviewing this PR")
+	require.Len(t, comments, 2)
+	assert.Contains(t, comments[1].Body, "Finished Reviewing this PR")
 }
 
 func TestAnalyzeTimeline_UsesStartCommentAuthor(t *testing.T) {

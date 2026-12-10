@@ -119,6 +119,11 @@ func TestPostCompletion_ReviewRun_NoReviewComment_PostsSeparateCompletion(t *tes
 		"the risk assessment must not be rewritten when no review comment was posted")
 	assert.Contains(t, comments[1].Body, "Finished Reviewing pull request")
 	assert.Contains(t, comments[1].Body, "<!-- fullsend:status:terminal -->")
+	// Assert directly that the completion comment carries the run marker:
+	// without this, the invariant loop below only asserts inside a marker
+	// condition and would pass vacuously if the marker were missing.
+	assert.Contains(t, comments[1].Body, "<!-- fullsend:agent-status:run-42 -->",
+		"the completion comment must carry the run marker")
 	for _, c := range comments {
 		if strings.Contains(c.Body, "<!-- fullsend:agent-status:run-42 -->") {
 			assert.Contains(t, c.Body, "<!-- fullsend:status:terminal -->",

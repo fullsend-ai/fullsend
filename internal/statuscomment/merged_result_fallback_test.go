@@ -3,6 +3,7 @@ package statuscomment
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,4 +117,144 @@ func TestPostCompletion_MergeDeleteFails_FinalizesStartComment(t *testing.T) {
 
 	// Both comments remain — the delete failed — and both are terminal.
 	assert.Len(t, fc.IssueComments["org/repo/7"], 2)
+}
+
+// The separate-completion path's start-comment cleanup (#9335), which
+// applies to every agent, not only review runs: a non-review agent whose
+// run was pushed past its start by other activity posts a separate
+// completion, and its start comment must not survive in a non-terminal
+// state — reconcile-status takes the first comment carrying the run
+// marker and would rewrite the thread of a successfully completed run as
+// interrupted.
+
+func TestPostCompletion_SeparateCompletion_NonReviewAgentDeletesStartComment(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+
+	require.NoError(t, n.PostStart(context.Background(), "Coding issue"))
+
+	// A human comment pushes past the start; the agent posts no result.
+	fc.IssueComments["org/repo/7"] = append(fc.IssueComments["org/repo/7"], forge.IssueComment{
+		ID:     9999,
+		Body:   "Taking a look meanwhile",
+		Author: "some-human",
+	})
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Coding issue", "success"))
+
+	// The separate completion is posted and the start comment removed, so
+	// no comment carrying the run marker stays non-terminal.
+	require.Equal(t, []int{1}, fc.DeletedComments,
+		"every agent reaching the separate-completion path removes its start comment")
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, 9999, comments[0].ID, "the human's comment stays untouched")
+	assert.Contains(t, comments[1].Body, "Finished Coding issue")
+	for _, c := range comments {
+		if strings.Contains(c.Body, "<!-- fullsend:agent-status:run-42 -->") {
+			assert.Contains(t, c.Body, "<!-- fullsend:status:terminal -->",
+				"every comment carrying the run's marker must be terminal")
+		}
+	}
+
+	// ReconcileOrphaned over the same thread therefore changes nothing: the
+	// first comment carrying the run marker is the terminal completion, so
+	// no interrupted rewrite happens for the successful run.
+	tc := tracker.NewForgeClient(fc)
+	require.NoError(t, ReconcileOrphaned(context.Background(), tc, "org/repo", 7,
+		"run-42", "https://ci/run/42", "a1b2c3d4e5f6789", ReasonTerminated,
+		"enabled", "success", false, "Coding issue", ReconcileOptions{}))
+	after := fc.IssueComments["org/repo/7"]
+	require.Len(t, after, 2, "reconcile must not rewrite or add anything")
+	assert.Equal(t, comments[1].Body, after[1].Body,
+		"the terminal completion must not be rewritten as interrupted")
+	assert.Empty(t, fc.UpdatedComments)
+}
+
+// TestPostCompletion_SeparateCompletion_DeleteFails_FinalizesStartComment
+// pins the separate-completion branch's delete-failure fallback: a review
+// run whose start comment cannot be removed after posting a separate
+// completion finalizes the start comment in place, upholding the same
+// no-non-terminal-marker invariant as the merge branch's fallbacks.
+func TestPostCompletion_SeparateCompletion_DeleteFails_FinalizesStartComment(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+	n.SetPreferredResultMarker("<!-- fullsend:review-agent -->")
+
+	require.NoError(t, n.PostStart(context.Background(), "Reviewing pull request"))
+	// A human comment pushes the run past its start; no comment carries
+	// the preferred review marker, so the separate-completion rule runs.
+	fc.IssueComments["org/repo/7"] = append(fc.IssueComments["org/repo/7"], forge.IssueComment{
+		ID:     9998,
+		Body:   "Question about the diff",
+		Author: "some-human",
+	})
+
+	fc.Errors = map[string]error{"DeleteIssueComment": fmt.Errorf("api down")}
+
+	var warnings []string
+	n.SetWarnFunc(func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Reviewing pull request", "success"))
+
+	// The delete failed, so the start comment was finalized in place: the
+	// run still ends with no non-terminal marker.
+	require.Len(t, fc.UpdatedComments, 1)
+	assert.Equal(t, 1, fc.UpdatedComments[0].CommentID)
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Reviewing pull request")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "<!-- fullsend:status:terminal -->")
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "failed to delete start comment after posting a separate completion")
+
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 3,
+		"the human's comment, the finalized start and the separate completion remain")
+	for _, c := range comments {
+		if strings.Contains(c.Body, "<!-- fullsend:agent-status:run-42 -->") {
+			assert.Contains(t, c.Body, "<!-- fullsend:status:terminal -->",
+				"every comment carrying the run's marker must be terminal")
+		}
+	}
+}
+
+// TestPostCompletion_SuppressedStartWithResult_PostsSeparateCompletion
+// pins the suppressed-start path documented on PostCompletionWithDetail: a
+// run whose start comment is suppressed cannot merge into its posted
+// result — the completion posts separately and the result stays exactly as
+// posted.
+func TestPostCompletion_SuppressedStartWithResult_PostsSeparateCompletion(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment: config.CommentNotificationConfig{Start: "disabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+
+	require.NoError(t, n.PostStart(context.Background(), "Working"))
+	result, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
+		"<!-- fullsend:triage-agent -->\n**Triage complete**")
+	require.NoError(t, err)
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Working", "success"))
+
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, result.ID, comments[0].ID)
+	assert.Equal(t, "<!-- fullsend:triage-agent -->\n**Triage complete**", comments[0].Body,
+		"a run with a suppressed start never rewrites its posted result")
+	assert.Contains(t, comments[1].Body, "Finished Working")
+	assert.Contains(t, comments[1].Body, "<!-- fullsend:status:terminal -->",
+		"the separate completion carries the terminal record")
+	assert.Empty(t, fc.UpdatedComments, "nothing is merged when no start comment exists")
+	assert.Empty(t, fc.DeletedComments)
 }

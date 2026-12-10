@@ -2580,6 +2580,27 @@ func TestPostReviewCmd_GitLabCoderCannotApprove(t *testing.T) {
 	assert.NotContains(t, err.Error(), "glpat-")
 }
 
+// post-review scopes the review marker with this run's CI run ID in CI
+// and posts the plain legacy marker outside it (#10277): the ID is the
+// same one the status notifier derives in the same process, so the
+// completion's run-affine claim matches the comment this run posts.
+func TestReviewRunMarker(t *testing.T) {
+	env := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	assert.Equal(t, "<!-- fullsend:review-agent:9876543210 -->",
+		reviewRunMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210"})),
+		"a GitHub Actions run scopes the marker with GITHUB_RUN_ID")
+	assert.Equal(t, "<!-- fullsend:review-agent:123456 -->",
+		reviewRunMarker(env(map[string]string{"CI_PIPELINE_ID": "123456"})),
+		"a GitLab CI run scopes the marker with CI_PIPELINE_ID")
+	assert.Equal(t, "<!-- fullsend:review-agent:9876543210 -->",
+		reviewRunMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210", "CI_PIPELINE_ID": "123456"})),
+		"GITHUB_RUN_ID wins when both are set")
+	assert.Equal(t, reviewMarker, reviewRunMarker(env(map[string]string{})),
+		"outside CI the plain legacy marker keeps the positional rules")
+}
+
 // The review-findings-v2 projection marker that the agents post-review
 // script places at the start of the body must stay a live, hidden marker,
 // while every other marker in the review is escaped (#8544).
