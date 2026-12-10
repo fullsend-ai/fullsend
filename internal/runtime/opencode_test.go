@@ -3,6 +3,7 @@ package runtime
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1128,11 +1129,34 @@ func TestOpenCodeExitPipelineChecksActivationAfterFailedRun(t *testing.T) {
 }
 
 func TestNewOpenCodeHookActivation(t *testing.T) {
-	first := newOpenCodeHookActivation()
-	second := newOpenCodeHookActivation()
+	first, err := newOpenCodeHookActivation()
+	require.NoError(t, err)
+	second, err := newOpenCodeHookActivation()
+	require.NoError(t, err)
 	assert.Equal(t, sandbox.SandboxWorkspace+"/"+openCodeHookActivationFile, first.Path)
 	assert.Len(t, first.Token, 64)
 	assert.NotEqual(t, first.Token, second.Token, "each iteration needs a distinct activation challenge")
+}
+
+type failingOpenCodeRand struct{}
+
+func (failingOpenCodeRand) Read([]byte) (int, error) { return 0, errors.New("entropy unavailable") }
+
+func TestOpenCodeHookActivationEntropyFailureFailsClosed(t *testing.T) {
+	orig := openCodeActivationRand
+	openCodeActivationRand = failingOpenCodeRand{}
+	t.Cleanup(func() { openCodeActivationRand = orig })
+
+	activation, err := newOpenCodeHookActivation()
+	require.ErrorContains(t, err, "entropy unavailable")
+	assert.Nil(t, activation)
+
+	name := t.Name()
+	recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{Hooks: &openCodeHookConfig{Dir: "/tmp"}})
+	t.Cleanup(func() { forgetOpenCodeTrustedEnv(name) })
+	exit, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{SandboxName: name, AgentBaseName: "code"}, nil, time.Now(), &RunMetrics{})
+	require.ErrorContains(t, err, "generating hook activation token")
+	assert.Equal(t, -1, exit)
 }
 
 func TestParseOpenCodeTranscriptFile(t *testing.T) {

@@ -506,7 +506,11 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 		return -1, fmt.Errorf("opencode run: hook policy was not installed during bootstrap")
 	}
 	hooks := *trustedEnv.Hooks
-	hooks.Activation = newOpenCodeHookActivation()
+	activation, err := newOpenCodeHookActivation()
+	if err != nil {
+		return -1, fmt.Errorf("opencode run: %w", err)
+	}
+	hooks.Activation = activation
 	trustedEnv.Hooks = &hooks
 	cmd, err := buildOpenCodeRunCommand(params, agentName, trustedEnv)
 	if err != nil {
@@ -635,14 +639,19 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 	return exitCode, nil
 }
 
-func newOpenCodeHookActivation() *openCodeHookActivation {
+// openCodeActivationRand is the entropy source for activation tokens; tests
+// replace it to exercise the failure path.
+var openCodeActivationRand io.Reader = rand.Reader
+
+func newOpenCodeHookActivation() (*openCodeHookActivation, error) {
 	token := make([]byte, 32)
-	// crypto/rand.Read fills the entire buffer and never returns an error.
-	rand.Read(token)
+	if _, err := io.ReadFull(openCodeActivationRand, token); err != nil {
+		return nil, fmt.Errorf("generating hook activation token: %w", err)
+	}
 	return &openCodeHookActivation{
 		Path:  sandbox.SandboxWorkspace + "/" + openCodeHookActivationFile,
 		Token: hex.EncodeToString(token),
-	}
+	}, nil
 }
 
 // openCodeOverridePaths lists shell-quoted mutable override paths for callers
