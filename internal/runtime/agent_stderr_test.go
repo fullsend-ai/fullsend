@@ -278,11 +278,11 @@ func runOpenCodeStream(t *testing.T, stream, level string) (int, error, string, 
 	t.Setenv(openCodeProviderEnv, "")
 	fixture := filepath.Join(t.TempDir(), "stream.jsonl")
 	require.NoError(t, os.WriteFile(fixture, []byte(stream), 0o644))
-	fakeOpenshellOpenCodeStream(t, fixture)
+	sb := fakeOpenshellOpenCodeStream(t, fixture)
 	path := filepath.Join(t.TempDir(), AgentStderrFile)
 	var out bytes.Buffer
 	exit, err := OpenCodeRuntime{}.Run(context.Background(), RunParams{
-		SandboxName: "sb", AgentBaseName: "triage", RepoDir: "/repo",
+		SandboxName: sb, AgentBaseName: "triage", RepoDir: "/repo",
 		Timeout: 30 * time.Second, OnEvent: func(AgentEvent) {},
 		ProgressVerbosity: level, StderrPath: path,
 	}, ui.New(&out), time.Now(), &RunMetrics{})

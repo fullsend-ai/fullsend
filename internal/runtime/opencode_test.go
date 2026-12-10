@@ -782,9 +782,8 @@ func TestOpenCodeRunnerEnvConcurrentAccess(t *testing.T) {
 }
 
 func TestOpenCodeBootstrapFailureClearsTrustedEnv(t *testing.T) {
-	const sandboxName = "failed-opencode-rebootstrap"
+	sandboxName := openCodeTestSandbox(t)
 	recordOpenCodeTrustedEnv(sandboxName, openCodeTrustedEnv{ConfigContent: "stale"})
-	t.Cleanup(func() { forgetOpenCodeTrustedEnv(sandboxName) })
 
 	err := (OpenCodeRuntime{}).Bootstrap(bootstrapInput{sandboxName: sandboxName})
 	require.Error(t, err)
@@ -1151,9 +1150,8 @@ func TestOpenCodeHookActivationEntropyFailureFailsClosed(t *testing.T) {
 	require.ErrorContains(t, err, "entropy unavailable")
 	assert.Nil(t, activation)
 
-	name := t.Name()
+	name := openCodeTestSandbox(t)
 	recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{Hooks: &openCodeHookConfig{Dir: "/tmp"}})
-	t.Cleanup(func() { forgetOpenCodeTrustedEnv(name) })
 	exit, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{SandboxName: name, AgentBaseName: "code"}, nil, time.Now(), &RunMetrics{})
 	require.ErrorContains(t, err, "generating hook activation token")
 	assert.Equal(t, -1, exit)

@@ -2,9 +2,12 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -63,7 +66,19 @@ exit 0
 `
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Cleanup(func() { forgetOpenCodeTrustedEnv("sb") })
+}
+
+var openCodeTestSandboxUnsafe = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
+
+// openCodeTestSandbox returns a sandbox name unique to t, so tests never share
+// a trusted-env registry entry, and removes that entry when t ends. The hash
+// keeps names distinct when sanitizing would merge them.
+func openCodeTestSandbox(t *testing.T) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(t.Name()))
+	name := "sb-" + openCodeTestSandboxUnsafe.ReplaceAllString(t.Name(), "-") + "-" + hex.EncodeToString(sum[:4])
+	t.Cleanup(func() { forgetOpenCodeTrustedEnv(name) })
+	return name
 }
 
 const openCodeTestAgentDef = `---
@@ -76,6 +91,7 @@ You are the triage agent. Use gh.
 `
 
 func TestOpenCodeRuntimeBootstrap_WritesAgentDefinition(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	store := filepath.Join(work, "store")
@@ -86,7 +102,7 @@ func TestOpenCodeRuntimeBootstrap_WritesAgentDefinition(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: issue-labels\n---\n# labels"), 0o644))
 
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 		agentName:   "triage",
 		skillDirs:   []string{skillDir},
@@ -118,7 +134,7 @@ func TestOpenCodeRuntimeBootstrap_WritesAgentDefinition(t *testing.T) {
 	assert.NotContains(t, logStr, "/usr/local/bin/opencode --version")
 	// Skills go through the upload/tar path; the archive lands under skills/.
 	assert.Contains(t, logStr, cfg+"/skills/")
-	trustedEnv, ok := lookupOpenCodeTrustedEnv("sb")
+	trustedEnv, ok := lookupOpenCodeTrustedEnv(sb)
 	require.True(t, ok)
 	assert.Equal(t, `{"permission":{"*":"deny","bash":"allow","read":"allow","glob":"allow","grep":"allow","skill":"allow"}}`, trustedEnv.ConfigContent)
 	assert.Equal(t, "/runner/adc.json", trustedEnv.CredentialsPath)
@@ -135,9 +151,10 @@ func TestOpenCodeRuntimeBootstrap_RejectsBashPatternsBeforeSandboxSetup(t *testi
 	fakeOpenshellOpenCode(t, logPath, filepath.Join(work, "store"))
 	for _, entry := range []string{"git tag:*", "gh *", "gh:*", "*", "gh?", "[g]h", "/usr/bin/gh", "./gh", "gh;rm"} {
 		t.Run(entry, func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
 			definition := strings.Replace(openCodeTestAgentDef, "Bash(gh,jq)", "Bash("+entry+")", 1)
 			err := OpenCodeRuntime{}.Bootstrap(bootstrapInput{
-				sandboxName: "sb", agentPath: writeAgentFile(t, definition),
+				sandboxName: sb, agentPath: writeAgentFile(t, definition),
 			})
 			require.ErrorContains(t, err, "unsupported OpenCode Bash allowlist entry")
 			assert.Contains(t, err.Error(), "Bash(gh,jq)")
@@ -157,9 +174,10 @@ func TestOpenCodeRuntimeBootstrap_RejectsUnvettedBashBuiltins(t *testing.T) {
 			continue
 		}
 		t.Run(entry, func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
 			definition := strings.Replace(openCodeTestAgentDef, "Bash(gh,jq)", "Bash("+entry+")", 1)
 			err := OpenCodeRuntime{}.Bootstrap(bootstrapInput{
-				sandboxName: "sb", agentPath: writeAgentFile(t, definition),
+				sandboxName: sb, agentPath: writeAgentFile(t, definition),
 			})
 			require.ErrorContains(t, err, "unsupported OpenCode Bash allowlist entry")
 			if openCodeBashProgram.MatchString(entry) {
@@ -181,15 +199,16 @@ func TestValidateAgentDefinition(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_AllowsVettedBashBuiltins(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	fakeOpenshellOpenCode(t, filepath.Join(work, "log"), filepath.Join(work, "store"))
 	programs := append(openCodeBashSafeBuiltins(), "gh", "jq")
 	definition := strings.Replace(openCodeTestAgentDef, "Bash(gh,jq)", "Bash("+strings.Join(programs, ",")+")", 1)
 	err := OpenCodeRuntime{}.Bootstrap(bootstrapInput{
-		sandboxName: "sb", agentPath: writeAgentFile(t, definition),
+		sandboxName: sb, agentPath: writeAgentFile(t, definition),
 	})
 	require.NoError(t, err)
-	env, ok := lookupOpenCodeTrustedEnv("sb")
+	env, ok := lookupOpenCodeTrustedEnv(sb)
 	require.True(t, ok)
 	assert.Equal(t, programs, env.Hooks.BashAllowlist)
 	assert.Equal(t, openCodeBashBuiltins(), env.Hooks.BashBuiltins)
@@ -197,7 +216,8 @@ func TestOpenCodeRuntimeBootstrap_AllowsVettedBashBuiltins(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_EmptyAgentPath(t *testing.T) {
-	err := OpenCodeRuntime{}.Bootstrap(bootstrapInput{sandboxName: "sb"})
+	sb := openCodeTestSandbox(t)
+	err := OpenCodeRuntime{}.Bootstrap(bootstrapInput{sandboxName: sb})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "agent path is required")
 }
@@ -209,6 +229,7 @@ func TestOpenCodeRuntimeBootstrap_NilInput(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_AgentNameFallback(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	// When agentName is empty but the frontmatter has a name, use the
 	// frontmatter name; when both are empty, derive from the file path.
 	work := t.TempDir()
@@ -218,7 +239,7 @@ func TestOpenCodeRuntimeBootstrap_AgentNameFallback(t *testing.T) {
 
 	// Case 1: agentName empty → falls back to frontmatter name "triage".
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 	}
 	require.NoError(t, OpenCodeRuntime{}.Bootstrap(in))
@@ -228,6 +249,7 @@ func TestOpenCodeRuntimeBootstrap_AgentNameFallback(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_AgentNameFromPath(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	// When both agentName and the frontmatter name are empty, the bootstrap
 	// derives the agent name from the file path.
 	work := t.TempDir()
@@ -243,7 +265,7 @@ model: sonnet
 Do something.
 `
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, namelessDef),
 	}
 	require.NoError(t, OpenCodeRuntime{}.Bootstrap(in))
@@ -254,13 +276,14 @@ Do something.
 }
 
 func TestOpenCodeRuntimeBootstrap_BadAgentFile(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	store := filepath.Join(work, "store")
 	fakeOpenshellOpenCode(t, logPath, store)
 
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   filepath.Join(t.TempDir(), "noexist.md"),
 	}
 	err := OpenCodeRuntime{}.Bootstrap(in)
@@ -269,6 +292,7 @@ func TestOpenCodeRuntimeBootstrap_BadAgentFile(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_BodyOnlyAgent(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	store := filepath.Join(work, "store")
@@ -278,7 +302,7 @@ func TestOpenCodeRuntimeBootstrap_BodyOnlyAgent(t *testing.T) {
 	// the bootstrap should still succeed with the agent name from input.
 	bodyOnly := `No frontmatter, just a prompt.`
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, bodyOnly),
 		agentName:   "test",
 	}
@@ -289,6 +313,7 @@ func TestOpenCodeRuntimeBootstrap_BodyOnlyAgent(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_InvalidTrustedEnvFailsClosed(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	storeDir := filepath.Join(work, "store")
@@ -313,10 +338,9 @@ exit 0
 `
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Cleanup(func() { forgetOpenCodeTrustedEnv("sb") })
 
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 		agentName:   "triage",
 	}
@@ -324,11 +348,12 @@ exit 0
 	require.Error(t, err, "Bootstrap must fail with an invalid permission policy")
 	assert.Contains(t, err.Error(), "no permission policy")
 	// The invalid state must NOT be recorded for Run.
-	_, ok := lookupOpenCodeTrustedEnv("sb")
+	_, ok := lookupOpenCodeTrustedEnv(sb)
 	assert.False(t, ok, "invalid trustedEnv must not be recorded")
 }
 
 func TestOpenCodeRuntimeBootstrap_AgentNameSanitizationFailure(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	store := filepath.Join(work, "store")
@@ -337,7 +362,7 @@ func TestOpenCodeRuntimeBootstrap_AgentNameSanitizationFailure(t *testing.T) {
 	// An agent name with shell metacharacters will be sanitized differently
 	// by openCodeValidatedArg, causing a mismatch.
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 		agentName:   "agent;rm",
 	}
@@ -347,6 +372,7 @@ func TestOpenCodeRuntimeBootstrap_AgentNameSanitizationFailure(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_DuplicateSkillName(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	store := filepath.Join(work, "store")
@@ -362,7 +388,7 @@ func TestOpenCodeRuntimeBootstrap_DuplicateSkillName(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(skillDir2, "SKILL.md"), []byte("---\nname: my-skill\n---\n# b"), 0o644))
 
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 		agentName:   "triage",
 		skillDirs:   []string{skillDir1, skillDir2},
@@ -373,6 +399,7 @@ func TestOpenCodeRuntimeBootstrap_DuplicateSkillName(t *testing.T) {
 }
 
 func TestOpenCodeRuntimeBootstrap_SkillEmptyPath(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	logPath := filepath.Join(work, "openshell.log")
 	store := filepath.Join(work, "store")
@@ -380,7 +407,7 @@ func TestOpenCodeRuntimeBootstrap_SkillEmptyPath(t *testing.T) {
 
 	// An empty skill path should be skipped (not cause an error).
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 		agentName:   "triage",
 		skillDirs:   []string{""},
@@ -389,6 +416,7 @@ func TestOpenCodeRuntimeBootstrap_SkillEmptyPath(t *testing.T) {
 }
 
 func TestOpenCodePreflightVersionFailure(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	binDir := t.TempDir()
 	// A fake openshell whose `opencode --version` exec exits non-zero.
@@ -406,7 +434,7 @@ exit 0
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 		agentName:   "triage",
 	}
@@ -488,14 +516,14 @@ func TestOpenCodePathHelpers(t *testing.T) {
 
 // fakeOpenshellOpenCodeStream installs a fake openshell that streams
 // streamFixture for the `opencode run` command and otherwise succeeds.
-func fakeOpenshellOpenCodeStream(t *testing.T, streamFixture string) {
+func fakeOpenshellOpenCodeStream(t *testing.T, streamFixture string) string {
 	t.Helper()
-	recordOpenCodeTrustedEnv("sb", openCodeTrustedEnv{
+	sb := openCodeTestSandbox(t)
+	recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
 		ConfigContent:   `{"permission":{"*":"deny"}}`,
 		CredentialsPath: "/runner/adc.json",
 		Hooks:           openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil),
 	})
-	t.Cleanup(func() { forgetOpenCodeTrustedEnv("sb") })
 	binDir := t.TempDir()
 	script := `#!/bin/sh
 if [ "$2" = "exec" ]; then
@@ -509,6 +537,7 @@ exit 0
 `
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return sb
 }
 
 func TestOpenCodeRuntimeRun_HappyPath(t *testing.T) {
@@ -521,13 +550,13 @@ func TestOpenCodeRuntimeRun_HappyPath(t *testing.T) {
 		`{"type":"step_finish","timestamp":3,"sessionID":"s1","part":{"reason":"stop","cost":0.02,"tokens":{"input":100,"output":50,"reasoning":0,"cache":{"read":0,"write":0}}}}`,
 	}, "\n") + "\n"
 	require.NoError(t, os.WriteFile(fixture, []byte(stream), 0o644))
-	fakeOpenshellOpenCodeStream(t, fixture)
+	sb := fakeOpenshellOpenCodeStream(t, fixture)
 
 	var events []AgentEvent
 	printer := ui.New(&strings.Builder{})
 	metrics := &RunMetrics{}
 	params := RunParams{
-		SandboxName:   "sb",
+		SandboxName:   sb,
 		AgentBaseName: "triage",
 		Model:         "opus",
 		RepoDir:       "/sandbox/workspace/repo",
@@ -558,16 +587,16 @@ func TestOpenCodeRuntimeRun_HappyPath(t *testing.T) {
 // file Bootstrap wrote, and a run where OpenCode reports falling back to its
 // default agent fails.
 func TestOpenCodeRuntimeRun_RestoresAgentAndRejectsFallback(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	t.Setenv(openCodeProviderEnv, "")
 	agentPath := OpenCodeRuntime{}.openCodeAgentPath("triage")
-	recordOpenCodeTrustedEnv("sb", openCodeTrustedEnv{
+	recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
 		ConfigContent:   `{"permission":{"*":"deny"}}`,
 		CredentialsPath: "/runner/adc.json",
 		AgentPath:       agentPath,
 		AgentDefinition: "---\n{\"mode\":\"primary\"}\n---\n",
 		Hooks:           openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil),
 	})
-	t.Cleanup(func() { forgetOpenCodeTrustedEnv("sb") })
 	binDir := t.TempDir()
 	logPath := filepath.Join(binDir, "calls.log")
 	script := `#!/bin/sh
@@ -584,7 +613,7 @@ exit 0
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	params := RunParams{SandboxName: "sb", AgentBaseName: "triage", Model: "opus", Timeout: 30 * time.Second, OnEvent: func(AgentEvent) {}}
+	params := RunParams{SandboxName: sb, AgentBaseName: "triage", Model: "opus", Timeout: 30 * time.Second, OnEvent: func(AgentEvent) {}}
 	_, err := OpenCodeRuntime{}.Run(context.Background(), params, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "default agent")
@@ -592,7 +621,7 @@ exit 0
 	calls, readErr := os.ReadFile(logPath)
 	require.NoError(t, readErr)
 	assert.Contains(t, string(calls), "refusing to run unhooked", "adapter checked before debug verification")
-	env, ok := lookupOpenCodeTrustedEnv("sb")
+	env, ok := lookupOpenCodeTrustedEnv(sb)
 	require.True(t, ok)
 	assert.Contains(t, string(calls), openCodeHookGuardCommand(env.Hooks), "adapter guard pins its utilities before restore")
 	assert.Contains(t, string(calls), agentPath, "agent file re-uploaded before the run")
@@ -612,15 +641,16 @@ func TestOpenCodeRuntimeRun_RestoreFailurePreventsLaunch(t *testing.T) {
 		{"agent verification", "debug agent", "opencode debug agent"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
 			work := t.TempDir()
 			logPath := filepath.Join(work, "calls.log")
 			fakeOpenshellOpenCode(t, logPath, filepath.Join(work, "store"))
 			in := hooksBootstrapInput{bootstrapInput: bootstrapInput{
-				sandboxName: "sb", agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef),
+				sandboxName: sb, agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef),
 			}}
 			require.NoError(t, OpenCodeRuntime{}.Bootstrap(in))
 			t.Setenv("FULLSEND_OPENCODE_TEST_FAIL", tt.failure)
-			params := RunParams{SandboxName: "sb", AgentBaseName: "triage", HooksSettingsPath: "enabled"}
+			params := RunParams{SandboxName: sb, AgentBaseName: "triage", HooksSettingsPath: "enabled"}
 			exit, err := OpenCodeRuntime{}.Run(t.Context(), params, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
 			require.ErrorContains(t, err, tt.want)
 			assert.Equal(t, -1, exit)
@@ -634,17 +664,18 @@ func TestOpenCodeRuntimeRun_RestoreFailurePreventsLaunch(t *testing.T) {
 func TestOpenCodeRuntimeRun_UploadsRetryPrompt(t *testing.T) {
 	for _, failUpload := range []bool{false, true} {
 		t.Run(fmt.Sprintf("upload_failure=%t", failUpload), func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
 			work := t.TempDir()
 			logPath, store := filepath.Join(work, "calls.log"), filepath.Join(work, "store")
 			fakeOpenshellOpenCode(t, logPath, store)
-			recordOpenCodeTrustedEnv("sb", openCodeTrustedEnv{
+			recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
 				Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, &piAgentDef{}, nil),
 			})
 			if failUpload {
 				t.Setenv("FULLSEND_OPENCODE_TEST_FAIL", openCodePromptFile)
 			}
 			prompt := "Previous attempt failed: '$HOME' $(touch marker)\n\n"
-			params := RunParams{SandboxName: "sb", AgentBaseName: "fix", RepoDir: "/repo", Prompt: prompt, Timeout: 30 * time.Second, OnEvent: func(AgentEvent) {}}
+			params := RunParams{SandboxName: sb, AgentBaseName: "fix", RepoDir: "/repo", Prompt: prompt, Timeout: 30 * time.Second, OnEvent: func(AgentEvent) {}}
 			_, err := OpenCodeRuntime{}.Run(t.Context(), params, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
 			calls, readErr := os.ReadFile(logPath)
 			require.NoError(t, readErr)
@@ -675,15 +706,16 @@ func TestOpenCodeRuntimeRun_IntegrityFailureDiagnostic(t *testing.T) {
 		{"activation", openCodeHookActivationMissingExit, "opencode hook plugin did not activate for this iteration; detected an unhooked iteration"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
 			work := t.TempDir()
 			fakeOpenshellOpenCode(t, filepath.Join(work, "calls.log"), filepath.Join(work, "store"))
 			t.Setenv("FULLSEND_OPENCODE_TEST_RUN_EXIT", fmt.Sprint(tt.exit))
-			recordOpenCodeTrustedEnv("sb", openCodeTrustedEnv{
+			recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
 				AgentPath: "/trusted/agent.md",
 				Hooks:     openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, &piAgentDef{}, nil),
 			})
 			params := RunParams{
-				SandboxName: "sb", AgentBaseName: "fix", RepoDir: "/repo",
+				SandboxName: sb, AgentBaseName: "fix", RepoDir: "/repo",
 				Prompt: "Retry the previous attempt", Timeout: 30 * time.Second, OnEvent: func(AgentEvent) {},
 			}
 			exit, err := OpenCodeRuntime{}.Run(t.Context(), params, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
@@ -699,12 +731,12 @@ func TestOpenCodeRuntimeRun_TeesToOutputPath(t *testing.T) {
 	fixture := filepath.Join(work, "stream.jsonl")
 	stream := `{"type":"step_finish","timestamp":1,"sessionID":"s1","part":{"reason":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}` + "\n"
 	require.NoError(t, os.WriteFile(fixture, []byte(stream), 0o644))
-	fakeOpenshellOpenCodeStream(t, fixture)
+	sb := fakeOpenshellOpenCodeStream(t, fixture)
 
 	out := filepath.Join(work, "output.jsonl")
 	printer := ui.New(&strings.Builder{})
 	params := RunParams{
-		SandboxName:   "sb",
+		SandboxName:   sb,
 		AgentBaseName: "triage",
 		RepoDir:       "/repo",
 		Timeout:       30 * time.Second,
@@ -759,11 +791,11 @@ func TestOpenCodeRuntimeRun_StreamErrorOverridesExit(t *testing.T) {
 	fixture := filepath.Join(work, "err.jsonl")
 	stream := `{"type":"error","timestamp":1,"sessionID":"s1","error":{"name":"ProviderError","data":{"message":"quota exhausted"}}}` + "\n"
 	require.NoError(t, os.WriteFile(fixture, []byte(stream), 0o644))
-	fakeOpenshellOpenCodeStream(t, fixture)
+	sb := fakeOpenshellOpenCodeStream(t, fixture)
 
 	printer := ui.New(&strings.Builder{})
 	params := RunParams{
-		SandboxName:   "sb",
+		SandboxName:   sb,
 		AgentBaseName: "triage",
 		RepoDir:       "/repo",
 		Timeout:       30 * time.Second,
@@ -781,12 +813,12 @@ func TestOpenCodeRuntimeRun_FallbackModelsWarning(t *testing.T) {
 	fixture := filepath.Join(work, "stream.jsonl")
 	stream := `{"type":"step_finish","timestamp":1,"sessionID":"s1","part":{"reason":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}` + "\n"
 	require.NoError(t, os.WriteFile(fixture, []byte(stream), 0o644))
-	fakeOpenshellOpenCodeStream(t, fixture)
+	sb := fakeOpenshellOpenCodeStream(t, fixture)
 
 	var buf strings.Builder
 	printer := ui.New(&buf)
 	params := RunParams{
-		SandboxName:    "sb",
+		SandboxName:    sb,
 		AgentBaseName:  "triage",
 		RepoDir:        "/repo",
 		Timeout:        30 * time.Second,
@@ -807,11 +839,11 @@ func TestOpenCodeRuntimeRun_DefaultHandler(t *testing.T) {
 	fixture := filepath.Join(work, "stream.jsonl")
 	stream := `{"type":"step_finish","timestamp":1,"sessionID":"s1","part":{"reason":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}` + "\n"
 	require.NoError(t, os.WriteFile(fixture, []byte(stream), 0o644))
-	fakeOpenshellOpenCodeStream(t, fixture)
+	sb := fakeOpenshellOpenCodeStream(t, fixture)
 
 	printer := ui.New(&strings.Builder{})
 	params := RunParams{
-		SandboxName:   "sb",
+		SandboxName:   sb,
 		AgentBaseName: "triage",
 		RepoDir:       "/repo",
 		Timeout:       30 * time.Second,
@@ -830,12 +862,12 @@ func TestOpenCodeRuntimeRun_ErrorSubtypeEmptyMessage(t *testing.T) {
 	fixture := filepath.Join(work, "err.jsonl")
 	stream := `{"type":"error","timestamp":1,"sessionID":"s1","error":{"name":"UnknownError","data":{}}}` + "\n"
 	require.NoError(t, os.WriteFile(fixture, []byte(stream), 0o644))
-	fakeOpenshellOpenCodeStream(t, fixture)
+	sb := fakeOpenshellOpenCodeStream(t, fixture)
 
 	var buf strings.Builder
 	printer := ui.New(&buf)
 	params := RunParams{
-		SandboxName:   "sb",
+		SandboxName:   sb,
 		AgentBaseName: "triage",
 		RepoDir:       "/repo",
 		Timeout:       30 * time.Second,
@@ -848,6 +880,7 @@ func TestOpenCodeRuntimeRun_ErrorSubtypeEmptyMessage(t *testing.T) {
 }
 
 func TestOpenCodeVerifyAgent_FallbackDetected(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	binDir := t.TempDir()
 	// Fake openshell that reports a non-primary agent.
 	script := `#!/bin/sh
@@ -865,10 +898,9 @@ exit 0
 `
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Cleanup(func() { forgetOpenCodeTrustedEnv("sb") })
 
 	in := bootstrapInput{
-		sandboxName: "sb",
+		sandboxName: sb,
 		agentPath:   writeAgentFile(t, openCodeTestAgentDef),
 		agentName:   "triage",
 	}

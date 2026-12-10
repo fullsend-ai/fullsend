@@ -52,6 +52,7 @@ func TestOpenCodeHookSerializationFailure(t *testing.T) {
 		{name: "invalid raw JSON", value: json.RawMessage(`{"*":`)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
 			policy := openCodeHookPolicy("/hooks", "/workspace", &piAgentDef{}, nil)
 			policy.Permission["bash"] = tt.value
 			trusted := openCodeTrustedEnv{Hooks: policy}
@@ -87,9 +88,9 @@ func TestOpenCodeHookSerializationFailure(t *testing.T) {
 			// precede both debug-agent verification and stream execution.
 			trusted.AgentPath = OpenCodeRuntime{}.openCodeAgentPath("triage")
 			trusted.AgentDefinition = "---\n{}\n---\nbody\n"
-			recordOpenCodeTrustedEnv("sb", trusted)
+			recordOpenCodeTrustedEnv(sb, trusted)
 			exitCode, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{
-				SandboxName: "sb", AgentBaseName: "triage", RepoDir: "/repo", Prompt: "retry",
+				SandboxName: sb, AgentBaseName: "triage", RepoDir: "/repo", Prompt: "retry",
 			}, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
 			require.ErrorContains(t, err, "opencode run: serializing OpenCode hook configuration")
 			assert.Equal(t, -1, exitCode)
@@ -190,12 +191,13 @@ func TestOpenCodeApplyBashPatterns(t *testing.T) {
 }
 
 func TestOpenCodeBootstrapHookPlan(t *testing.T) {
+	sb := openCodeTestSandbox(t)
 	work := t.TempDir()
 	store := filepath.Join(work, "store")
 	fakeOpenshellOpenCode(t, filepath.Join(work, "log"), store)
-	in := hooksBootstrapInput{bootstrapInput: bootstrapInput{sandboxName: "sb", agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef)}, hooks: security.SandboxHookConfig{}}
+	in := hooksBootstrapInput{bootstrapInput: bootstrapInput{sandboxName: sb, agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef)}, hooks: security.SandboxHookConfig{}}
 	require.NoError(t, OpenCodeRuntime{}.Bootstrap(in))
-	env, ok := lookupOpenCodeTrustedEnv("sb")
+	env, ok := lookupOpenCodeTrustedEnv(sb)
 	require.True(t, ok)
 	require.True(t, openCodeHookInterpreterConfigured(env.Hooks))
 	assert.Equal(t, security.HookPlan(in.hooks), env.Hooks.Groups)
@@ -264,12 +266,13 @@ func TestOpenCodeBootstrapHookFailure(t *testing.T) {
 		{"debug agent", "opencode debug agent"},
 	} {
 		t.Run(tt.failure, func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
 			work := t.TempDir()
 			fakeOpenshellOpenCode(t, filepath.Join(work, "log"), filepath.Join(work, "store"))
 			t.Setenv("FULLSEND_OPENCODE_TEST_FAIL", tt.failure)
-			in := hooksBootstrapInput{bootstrapInput: bootstrapInput{sandboxName: "sb", agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef)}}
+			in := hooksBootstrapInput{bootstrapInput: bootstrapInput{sandboxName: sb, agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef)}}
 			require.ErrorContains(t, OpenCodeRuntime{}.Bootstrap(in), tt.want)
-			_, ok := lookupOpenCodeTrustedEnv("sb")
+			_, ok := lookupOpenCodeTrustedEnv(sb)
 			assert.False(t, ok, "failed bootstrap must not leave a runnable policy")
 		})
 	}
@@ -344,10 +347,9 @@ func TestOpenCodeRejectsAdditionalNativePlugins(t *testing.T) {
 }
 
 func TestOpenCodeMissingHookPolicy(t *testing.T) {
+	name := openCodeTestSandbox(t)
 	for _, hooks := range []*openCodeHookConfig{nil, {}} {
-		name := t.Name()
 		recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{Hooks: hooks})
-		t.Cleanup(func() { forgetOpenCodeTrustedEnv(name) })
 		_, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{SandboxName: name, AgentBaseName: "code", HooksSettingsPath: "enabled"}, nil, time.Now(), &RunMetrics{})
 		require.ErrorContains(t, err, "hook policy was not installed")
 	}
