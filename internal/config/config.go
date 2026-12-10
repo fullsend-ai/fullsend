@@ -1039,7 +1039,7 @@ func validateAgentEntriesAt(agents []AgentEntry, positions []int, allowlist []st
 			// merge (the merged entry carries the parent's source), so by the
 			// time an entry reaches validation without one it must be built in.
 			if !entry.HasSettings() {
-				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger or harness)", i)
+				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger, harness or entities)", i)
 			}
 			if entry.Name == "" {
 				return fmt.Errorf("agents[%d]: agent entry without a source must name the agent it tunes", i)
@@ -1173,12 +1173,6 @@ type perRepoConfig struct {
 	Tracker    *TrackingConfig `yaml:"tracker,omitempty"`
 	KillSwitch *bool           `yaml:"kill_switch,omitempty"`
 	Runtime    string          `yaml:"runtime,omitempty"`
-
-	// KeepHistory is deprecated and has no effect: sticky comments were
-	// removed (#9334); every result is a new comment. Kept until a
-	// cleanup removes the field. When nil (omitted), falls through to
-	// parent (code default true).
-	KeepHistory *bool `yaml:"keep_history,omitempty"`
 
 	Roles  []string     `yaml:"roles,omitempty"`
 	Agents []AgentEntry `yaml:"agents,omitempty"`
@@ -1356,7 +1350,6 @@ type perRepoConfigMarshal struct {
 	Tracker                *TrackingConfig             `yaml:"tracker,omitempty"`
 	KillSwitch             *bool                       `yaml:"kill_switch,omitempty"`
 	Runtime                string                      `yaml:"runtime,omitempty"`
-	KeepHistory            *bool                       `yaml:"keep_history,omitempty"`
 	Roles                  *[]string                   `yaml:"roles,omitempty"`
 	Agents                 []AgentEntry                `yaml:"agents,omitempty"`
 	AllowedRemoteResources *[]string                   `yaml:"allowed_remote_resources,omitempty"`
@@ -1386,7 +1379,6 @@ func (c *perRepoConfig) MarshalYAML() (interface{}, error) {
 		Tracker:             c.Tracker,
 		KillSwitch:          c.KillSwitch,
 		Runtime:             c.Runtime,
-		KeepHistory:         c.KeepHistory,
 		Agents:              c.Agents,
 		StatusNotifications: c.Notifications,
 		MintURL:             c.MintURL,

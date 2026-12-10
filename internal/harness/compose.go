@@ -293,6 +293,24 @@ func (opts ComposeOpts) checkLockedHash(field, rawURL, pin, got string) error {
 	return fmt.Errorf("base %s: content fetched from %s has sha256=%s, but the lock file pins sha256=%s (run %s to re-pin)", field, rawURL, got, pin, opts.lockUpdateCommand())
 }
 
+// LoadError wraps a harness load failure that occurred after the raw
+// harness's field-type diagnostics were captured (#8723). Diags carries
+// that snapshot — the same diagnostics Lint() reports on a successful
+// load — so a failed load does not silently drop declared field-type
+// violations: fullsend lint reports them alongside the load error, each
+// invalid path-typed field once at its declared position. Consumers that
+// cannot report diagnostics (run, lock, dispatch) treat a *LoadError as
+// any other load error: Error and Unwrap expose the underlying failure
+// unchanged.
+type LoadError struct {
+	Err   error
+	Diags []Diagnostic
+}
+
+func (e *LoadError) Error() string { return e.Err.Error() }
+
+func (e *LoadError) Unwrap() error { return e.Err }
+
 // LoadWithBase loads a harness with base composition and conditional
 // configuration resolution (forge blocks and CEL-guarded overlays).
 // If the harness has a `base` field, the base chain is recursively loaded
@@ -315,13 +333,37 @@ func (opts ComposeOpts) checkLockedHash(field, rawURL, pin, got string) error {
 //
 // When base is absent and opts.Blocks is empty, this behaves identically to
 // LoadWithOpts.
+//
+// On failure the returned harness is nil. When the failure happened after
+// the raw parse captured field-type diagnostics (step 1), the returned
+// error is a *LoadError carrying them, so a load failure does not hide
+// declared field-type violations (#8723).
 func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness, []Dependency, error) {
+	child, deps, err := loadWithBase(ctx, path, opts)
+	if err != nil {
+		if child != nil && len(child.fieldTypeDiags) > 0 {
+			err = &LoadError{Err: err, Diags: child.lintFieldTypes()}
+		}
+		return nil, nil, err
+	}
+	return child, deps, nil
+}
+
+// loadWithBase is the pipeline body of LoadWithBase. Unlike the exported
+// wrapper, it returns the partially composed child alongside an error so
+// the wrapper can attach the captured field-type diagnostics.
+func loadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness, []Dependency, error) {
 	childDir := filepath.Dir(path)
 
 	child, err := LoadRaw(path)
 	if err != nil {
 		return nil, nil, err
 	}
+	// Snapshot the declared field values before composition rewrites them
+	// (skill sources absolutized below, URL fetches replacing scripts and
+	// resources with cache paths): Lint() must judge the declared values,
+	// not the resolved ones (#8723).
+	child.captureFieldTypeViolations()
 	// A local harness's relative skill paths are resolved against the
 	// workspace root now, so every merge below compares declared names;
 	// ResolveRelativeTo later finds them absolute. The root comes from the
@@ -329,7 +371,7 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	// harness's skills are fetched instead, below.
 	if opts.SourceURL == "" && opts.WorkspaceRoot != "" {
 		if err := child.resolveSkillSourcesWithin(opts.WorkspaceRoot); err != nil {
-			return nil, nil, err
+			return child, nil, err
 		}
 	}
 
@@ -342,53 +384,53 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 		if opts.SourceURL != "" {
 			scriptDeps, err := resolveBaseScripts(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced scripts: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced scripts: %w", err)
 			}
 			deps = append(deps, scriptDeps...)
 
 			resourceDeps, err := resolveBaseResources(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced resources: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced resources: %w", err)
 			}
 			deps = append(deps, resourceDeps...)
 
 			hostFileDeps, err := resolveBaseHostFiles(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced host_files: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced host_files: %w", err)
 			}
 			deps = append(deps, hostFileDeps...)
 
 			profileDeps, err := resolveBaseProfiles(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced profiles: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced profiles: %w", err)
 			}
 			deps = append(deps, profileDeps...)
 
 			providerDeps, err := resolveBaseProviders(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced providers: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced providers: %w", err)
 			}
 			deps = append(deps, providerDeps...)
 
 			pluginDeps, err := resolveBasePlugins(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced plugins: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced plugins: %w", err)
 			}
 			deps = append(deps, pluginDeps...)
 		}
 
 		child, err = composeAgentBlocks(child, opts)
 		if err != nil {
-			return nil, nil, err
+			return child, nil, err
 		}
 		if err := child.validateForge(); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
 		if err := child.validateOverlays(); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
 		if err := ValidateOverlayRunnerSecretRefs(child.Overlays, opts.RunnerSecretNames); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
 		// Capture forge presence before ResolveForge nils the map so Lint()
 		// can emit the forge deprecation warning; LoadWithOpts does the same.
@@ -398,13 +440,13 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 			child.hadForgeBeforeResolve = true
 		}
 		if err := child.ResolveForge(opts.ForgePlatform); err != nil {
-			return nil, nil, fmt.Errorf("resolving forge config: %w", err)
+			return child, nil, fmt.Errorf("resolving forge config: %w", err)
 		}
 		if err := child.ResolveOverlays(opts.Event, opts.ForgePlatform, opts.Config); err != nil {
-			return nil, nil, fmt.Errorf("resolving overlays: %w", err)
+			return child, nil, fmt.Errorf("resolving overlays: %w", err)
 		}
 		if err := child.Validate(); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
 		child.restoreUnresolvedForge()
 		return child, deps, nil
@@ -415,7 +457,7 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	// self-authorization (child harness declaring its own allowed URLs).
 	allowlist := opts.OrgAllowlist
 	if len(allowlist) == 0 && IsURL(child.Base) && !opts.allowSelfAllowlist {
-		return nil, nil, fmt.Errorf("URL base requires config-level allowed_remote_resources")
+		return child, nil, fmt.Errorf("URL base requires config-level allowed_remote_resources")
 	}
 	// For testing, allowSelfAllowlist permits using the child's own list.
 	if opts.allowSelfAllowlist && len(allowlist) == 0 {
@@ -425,13 +467,13 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	visited := make(map[string]bool)
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolving absolute path: %w", err)
+		return child, nil, fmt.Errorf("resolving absolute path: %w", err)
 	}
 	visited[absPath] = true // Mark child as visited to detect self-reference
 
 	base, deps, err := loadBaseChain(ctx, child.Base, childDir, allowlist, opts, visited, 1)
 	if err != nil {
-		return nil, nil, fmt.Errorf("loading base chain: %w", err)
+		return child, nil, fmt.Errorf("loading base chain: %w", err)
 	}
 
 	// A URL-sourced child's relative skill paths are resolved before the
@@ -443,7 +485,7 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	if opts.SourceURL != "" {
 		skillDeps, err := resolveBaseResources(ctx, &Harness{Skills: child.Skills}, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced skills before base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced skills before base composition: %w", err)
 		}
 		deps = append(deps, skillDeps...)
 	}
@@ -454,12 +496,12 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	// base reference for the error label; it is cleared below. A failure
 	// here fails the load, so no merge runs.
 	if err := checkSchemaVersionsCompose(base, child, child.Base); err != nil {
-		return nil, nil, err
+		return child, nil, err
 	}
 
 	// Merge base into child (child overrides base)
 	if err := mergeBaseIntoChild(base, child); err != nil {
-		return nil, nil, fmt.Errorf("merging base harness %s: %w", child.Base, err)
+		return child, nil, fmt.Errorf("merging base harness %s: %w", child.Base, err)
 	}
 
 	// Clear the base field (consumed)
@@ -484,55 +526,55 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	if opts.SourceURL != "" {
 		scriptDeps, err := resolveBaseScripts(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced scripts after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced scripts after base composition: %w", err)
 		}
 		deps = append(deps, scriptDeps...)
 
 		resourceDeps, err := resolveBaseResources(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced resources after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced resources after base composition: %w", err)
 		}
 		deps = append(deps, resourceDeps...)
 
 		hostFileDeps, err := resolveBaseHostFiles(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced host_files after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced host_files after base composition: %w", err)
 		}
 		deps = append(deps, hostFileDeps...)
 
 		profileDeps, err := resolveBaseProfiles(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced profiles after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced profiles after base composition: %w", err)
 		}
 		deps = append(deps, profileDeps...)
 
 		providerDeps, err := resolveBaseProviders(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced providers after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced providers after base composition: %w", err)
 		}
 		deps = append(deps, providerDeps...)
 
 		pluginDeps, err := resolveBasePlugins(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced plugins after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced plugins after base composition: %w", err)
 		}
 		deps = append(deps, pluginDeps...)
 	}
 
 	child, err = composeAgentBlocks(child, opts)
 	if err != nil {
-		return nil, nil, err
+		return child, nil, err
 	}
 
 	// ResolveForge and ResolveOverlays once on the merged result
 	if err := child.validateForge(); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
 	if err := child.validateOverlays(); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
 	if err := ValidateOverlayRunnerSecretRefs(child.Overlays, opts.RunnerSecretNames); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
 	// mergeBaseIntoChild already propagated the base chain's marker; capture
 	// the child's own forge presence before ResolveForge nils the map.
@@ -540,13 +582,13 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 		child.hadForgeBeforeResolve = true
 	}
 	if err := child.ResolveForge(opts.ForgePlatform); err != nil {
-		return nil, nil, fmt.Errorf("resolving forge config: %w", err)
+		return child, nil, fmt.Errorf("resolving forge config: %w", err)
 	}
 	if err := child.ResolveOverlays(opts.Event, opts.ForgePlatform, opts.Config); err != nil {
-		return nil, nil, fmt.Errorf("resolving overlays: %w", err)
+		return child, nil, fmt.Errorf("resolving overlays: %w", err)
 	}
 	if err := child.Validate(); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
 	child.restoreUnresolvedForge()
 
@@ -597,6 +639,14 @@ func loadBaseChain(
 		if err != nil {
 			return nil, nil, fmt.Errorf("parsing base harness from %s: %w", cleanURL, err)
 		}
+		// Snapshot the base's declared field values before the fetch steps
+		// below rewrite them to cache paths or clear agent_input: Lint()
+		// must judge the declared values, not the resolved ones (#8723).
+		base.captureFieldTypeViolations()
+		// A URL base is upstream content the linted repo cannot edit, so its
+		// findings are warnings: they must not fail every consumer's lint
+		// (#10191). A local base stays at error severity.
+		base.markFieldTypeDiagsUpstream()
 
 		// Resolve script fields in the base by fetching them from the base's
 		// source URL. Must run before resolveBaseForgeAndOverlays, which nils
@@ -723,6 +773,10 @@ func loadBaseChain(
 		if err != nil {
 			return nil, nil, fmt.Errorf("loading base harness %s: %w", resolvedBasePath, err)
 		}
+		// Snapshot the base's declared field values before its skill sources
+		// are absolutized against the workspace root below: Lint() must
+		// judge the declared values, not the resolved ones (#8723).
+		base.captureFieldTypeViolations()
 		// Same root as the child's skills: a local base's relative skill
 		// paths resolve against the workspace root after the merge.
 		if opts.WorkspaceRoot != "" {
@@ -813,6 +867,17 @@ func resolveLayerForgeAndOverlays(base *Harness, opts ComposeOpts, isBase bool) 
 	// forge and overlay blocks are still present (#8742). No-op when an
 	// ancestor merge in loadBaseChain already captured them.
 	base.captureDeprecatedIssueURL()
+	base.captureFieldTypeViolations()
+	// Record this layer's forge keys before the map is niled below so
+	// callers can still see which platforms the base chain configures
+	// (fullsend lock locks each of them; #8988). mergeBaseIntoChild
+	// propagates them up the chain.
+	for key := range base.Forge {
+		if base.baseForgePlatforms == nil {
+			base.baseForgePlatforms = make(map[string]bool)
+		}
+		base.baseForgePlatforms[key] = true
+	}
 	// Validate forge and overlays before resolving. Validation must run
 	// while both are still present so mutual-exclusion checks fire.
 	if base.Forge != nil {
@@ -1010,6 +1075,22 @@ func mergeBaseIntoChild(base, child *Harness) error {
 		d.Field = "base." + d.Field
 		child.issueURLDiags = append(child.issueURLDiags, d)
 	}
+	for key := range base.baseForgePlatforms {
+		if child.baseForgePlatforms == nil {
+			child.baseForgePlatforms = make(map[string]bool)
+		}
+		child.baseForgePlatforms[key] = true
+	}
+
+	// Field-type violations (ADR 0127 Decision 3, #8723): the same split —
+	// the child's own capture before base fields are merged into its top
+	// level, then the base's snapshot appended under a "base." prefix,
+	// which keeps its overlay indices distinct from the child's.
+	child.captureFieldTypeViolations()
+	for _, d := range base.lintFieldTypes() {
+		d.Field = "base." + d.Field
+		child.fieldTypeDiags = append(child.fieldTypeDiags, d)
+	}
 
 	// Scalars: child overrides if non-zero
 	if child.Agent == "" {
@@ -1066,6 +1147,9 @@ func mergeBaseIntoChild(base, child *Harness) error {
 	}
 	if child.PostScript == "" {
 		child.PostScript = base.PostScript
+	}
+	if strings.TrimSpace(child.PreflightCheck) == "" {
+		child.PreflightCheck = base.PreflightCheck
 	}
 	if child.AgentInput == "" {
 		child.AgentInput = base.AgentInput

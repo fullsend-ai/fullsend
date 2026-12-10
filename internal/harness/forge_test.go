@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,6 +68,92 @@ func TestResolveForge_PolicyNotOverriddenWhenEmpty(t *testing.T) {
 
 	require.NoError(t, h.ResolveForge("github"))
 	assert.Equal(t, "policies/default.yaml", h.Policy)
+}
+
+// TestResolveForge_PreflightCheckNotSettableFromForgeConfig pins the
+// compose/forge merge-function invariant (docs/contributing/harness-composition.md,
+// ADR 0129 Decision 4) on the forge side for the top-level preflight_check:
+// ForgeConfig has no preflight field, so mergeForgeConfig — the single merge
+// every forge.<platform> and overlay value flows through — cannot set or
+// change Harness.PreflightCheck. The invariant is preserved by omission:
+// the documented pairing of compose and forge merge functions applies to
+// fields present in both functions, and preflight_check is present in
+// neither.
+//
+// Go structs make "field absent" a compile-level guarantee — there is no
+// fc.PreflightCheck to read — so the runtime assertions below characterize
+// the omission rather than create it: each subtest first proves the forge
+// merge demonstrably ran (its mergeable fields apply, from the scalar block
+// where a preflight line would sit next to PreScript/PostScript through the
+// RunnerEnv map merge), then asserts the gate is identical to the top-level
+// declaration — or stays unset. If someone ever adds a preflight field to
+// ForgeConfig, this test plus the overlay-selection and loader
+// ignored-key tests in compose_test.go
+// (TestResolveOverlays_PreflightCheckUnchangedByStageScriptSelection,
+// TestLoadWithBase_PreflightCheckIgnoredInForgeAndOverlays) should
+// fail or force a conscious decision: the gate is a top-level-only
+// declaration (ADR 0129 Decision 4), so the field must not silently
+// flow through mergeForgeConfig.
+func TestResolveForge_PreflightCheckNotSettableFromForgeConfig(t *testing.T) {
+	// Distinct literal command so a set, replaced, or combined gate would
+	// be detectable in the merged value (mirrors the compose- and
+	// loader-side characterization tests in compose_test.go).
+	const topLevelCheck = "echo top-level-check"
+
+	// newHarness builds the shared shape: a top-level gate (possibly unset)
+	// plus a ForgeConfig populated across mergeForgeConfig's merge kinds —
+	// the scalars PreScript/PostScript/Policy from the block where a
+	// preflight line would sit, and the RunnerEnv map merge — so each
+	// subtest can prove the merge demonstrably ran before asserting the
+	// gate is untouched.
+	newHarness := func(preflight string) *Harness {
+		return &Harness{
+			Agent:          "agents/test.md",
+			PreflightCheck: preflight,
+			Forge: map[string]*ForgeConfig{
+				"github": {
+					PreScript:  "scripts/pre-gh.sh",
+					PostScript: "scripts/post-gh.sh",
+					Policy:     "policies/gh.yaml",
+					RunnerEnv:  map[string]string{"GH_TOKEN": "${GH_TOKEN}"},
+				},
+			},
+		}
+	}
+
+	// assertForgeMerged proves the forge side of the merge fully applied:
+	// this is what makes "the gate is unchanged" meaningful rather than
+	// vacuous — the merge ran; it simply has nothing to say about the gate.
+	assertForgeMerged := func(t *testing.T, h *Harness) {
+		t.Helper()
+		assert.Equal(t, "scripts/pre-gh.sh", h.PreScript)
+		assert.Equal(t, "scripts/post-gh.sh", h.PostScript)
+		assert.Equal(t, "policies/gh.yaml", h.Policy)
+		assert.Equal(t, "${GH_TOKEN}", h.RunnerEnv["GH_TOKEN"])
+		assert.Nil(t, h.Forge, "forge map consumed after resolution")
+	}
+
+	t.Run("top-level set: forge merge cannot change the gate", func(t *testing.T) {
+		h := newHarness(topLevelCheck)
+
+		require.NoError(t, h.ResolveForge("github"))
+
+		assertForgeMerged(t, h)
+		// The gate is identical to the top-level declaration: the forge
+		// config can neither replace it nor leave any trace of its own.
+		assert.Equal(t, topLevelCheck, h.PreflightCheck)
+	})
+
+	t.Run("top-level unset: forge merge cannot set the gate", func(t *testing.T) {
+		h := newHarness("")
+
+		require.NoError(t, h.ResolveForge("github"))
+
+		assertForgeMerged(t, h)
+		// No conditional value can create a gate: the merged harness
+		// carries none.
+		assert.Empty(t, h.PreflightCheck)
+	})
 }
 
 func TestResolveForge_SkillsConcat(t *testing.T) {
@@ -1777,6 +1864,106 @@ func TestBuildConfigMap_AllFields(t *testing.T) {
 	assert.Equal(t, []any{"fullsend-ai/fullsend", "fullsend-ai/agents"}, repos)
 	assert.NotContains(t, repos, "org/repo")
 	assert.NotContains(t, m, "create_issues")
+}
+
+// TestBuildConfigMap_EntityConfig checks that overlays see the canonical
+// connections and entity sources the same way for a legacy tracker.jira
+// block (normalized in memory) and its explicit equivalent, without
+// endpoints or credentials, and that config.tracker is only the raw legacy
+// block: it is not synthesized for the explicit form.
+func TestBuildConfigMap_EntityConfig(t *testing.T) {
+	t.Parallel()
+	const legacy = `tracker:
+  jira:
+    base_url: https://jira-host.example.net
+    api_url: https://gateway-host.example.net
+    project: PROJ
+    poll:
+      enabled: true
+`
+	const explicit = `connections:
+  jira:
+    kind: jira
+    base_url: https://jira-host.example.net
+    api_url: https://gateway-host.example.net
+  vault:
+    kind: vault
+    vault_address: https://vault-host.example.net
+entity_sources:
+  jira:
+    projects: [PROJ]
+    query: 'statusCategory != Done ORDER BY updated DESC'
+    discovery: true
+`
+	build := func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		cfg, err := config.ParsePerRepoConfig([]byte(body))
+		require.NoError(t, err)
+		m := BuildConfigMap(cfg)
+		require.NotNil(t, m)
+		return m
+	}
+	for _, tc := range []struct {
+		name, body, origin string
+		tracker            bool
+	}{
+		{name: "legacy tracker", body: legacy, origin: "translated", tracker: true},
+		{name: "explicit", body: explicit, origin: "explicit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := build(t, tc.body)
+			conns, ok := m["connections"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, map[string]any{"kind": "jira", "origin": tc.origin}, conns["jira"],
+				"a connection exposes only its kind and origin")
+			sources, ok := m["entity_sources"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, map[string]any{
+				"connection": "jira", "projects": []any{"PROJ"}, "discovery": true, "origin": tc.origin,
+			}, sources["jira"])
+			_, hasTracker := m["tracker"]
+			assert.Equal(t, tc.tracker, hasTracker, "config.tracker is the raw legacy block only")
+
+			rendered := fmt.Sprintf("%v", m)
+			for _, host := range []string{"jira-host", "gateway-host", "vault-host"} {
+				assert.NotContains(t, rendered, host, "endpoints are not exposed")
+			}
+
+			// The same canonical condition matches both shapes.
+			ok, err := EvaluateOverlay(`has(config.connections) && has(config.connections.jira) && config.connections.jira.kind == "jira"`, map[string]any{}, "github", m)
+			require.NoError(t, err)
+			assert.True(t, ok)
+		})
+	}
+
+	t.Run("vault connection exposes only kind and origin", func(t *testing.T) {
+		t.Parallel()
+		conns := build(t, explicit)["connections"].(map[string]any)
+		assert.Equal(t, map[string]any{"kind": "vault", "origin": "explicit"}, conns["vault"])
+	})
+	t.Run("forge source repositories and disabled discovery", func(t *testing.T) {
+		t.Parallel()
+		m := build(t, "connections:\n  ghe:\n    kind: github\n    base_url: https://ghe-host.example.net\n"+
+			"entity_sources:\n  work:\n    connection: ghe\n    repositories: [owner/repo]\n    query: 'is:open'\n    discovery: false\n")
+		sources := m["entity_sources"].(map[string]any)
+		assert.Equal(t, map[string]any{
+			"connection": "ghe", "repositories": []any{"owner/repo"}, "discovery": false, "origin": "explicit",
+		}, sources["work"])
+		assert.NotContains(t, fmt.Sprintf("%v", m), "ghe-host")
+	})
+	t.Run("unresolvable configuration omits the canonical maps", func(t *testing.T) {
+		t.Parallel()
+		m := build(t, legacy+"entity_sources:\n  work:\n    connection: jira\n    projects: [A]\n    query: ''\n")
+		assert.NotContains(t, m, "connections")
+		assert.NotContains(t, m, "entity_sources")
+	})
+	t.Run("no entity configuration", func(t *testing.T) {
+		t.Parallel()
+		m := build(t, "runtime: claude\n")
+		assert.NotContains(t, m, "connections")
+		assert.NotContains(t, m, "entity_sources")
+	})
 }
 
 // TestBuildConfigMap_AllowlistShapes pins the effective allowlist

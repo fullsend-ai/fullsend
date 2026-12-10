@@ -17,7 +17,8 @@
 # config.yaml reads them with groups_from or accounts_from, reach the poll job
 # alone.
 #
-# Concurrency: overlapping poll cycles queue rather than cancel each other.
+# Concurrency: a new poll cycle waits for the running one instead of
+# cancelling it. GitHub keeps only the newest waiting run.
 name: fullsend Jira poll
 
 on:

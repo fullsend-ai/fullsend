@@ -82,6 +82,7 @@ func newRootCmd() *cobra.Command {
 	cmd.AddCommand(newGitHubCmd())
 	cmd.AddCommand(newInferenceCmd())
 	cmd.AddCommand(newLockCmd())
+	cmd.AddCommand(newJournalCmd())
 	cmd.AddCommand(newMintCmd())
 	cmd.AddCommand(newFetchSkillCmd())
 	cmd.AddCommand(newBotRoleCmd())

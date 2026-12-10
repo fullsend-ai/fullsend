@@ -5880,6 +5880,23 @@ func TestAddIssueLabels_Empty(t *testing.T) {
 	require.NoError(t, client.AddIssueLabels(context.Background(), "org", "repo", 7))
 }
 
+func TestAddMergeRequestLabels(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "POST", r.Method)
+		assert.Equal(t, "/repos/org/repo/issues/7/labels", r.URL.Path)
+		var body struct {
+			Labels []string `json:"labels"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Equal(t, []string{"fullsend-no-fix"}, body.Labels)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	require.NoError(t, client.AddMergeRequestLabels(context.Background(), "org", "repo", 7, "fullsend-no-fix"))
+}
+
 func TestEnsureLabel(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)

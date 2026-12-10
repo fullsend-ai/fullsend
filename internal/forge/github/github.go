@@ -2787,9 +2787,9 @@ func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head
 // wrapForbidden marks a 403 APIError that is not a rate-limit response as
 // forge.ErrForbidden while keeping the underlying APIError in the chain. Other
 // errors are returned unchanged. CreateBranch, CreateBranchFromSHA,
-// CreateChangeProposal and the Git Data steps of commitFilesTo (blob, tree,
-// commit and ref update) use it so a throttled 403 is not reported as a
-// missing permission.
+// CreateChangeProposal, CreateIssue and the Git Data steps of commitFilesTo
+// (blob, tree, commit and ref update) use it so a throttled 403 is not
+// reported as a missing permission.
 func wrapForbidden(err error) error {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && !IsRateLimitError(err) {
@@ -3721,14 +3721,14 @@ func (c *LiveClient) CreateIssue(ctx context.Context, owner, repo, title, body s
 	if err != nil {
 		var apiErr *APIError
 		if len(labels) == 0 || !errors.As(err, &apiErr) || !isValidationErrorForField(apiErr, "labels") {
-			return nil, fmt.Errorf("create issue: %w", err)
+			return nil, fmt.Errorf("create issue: %w", wrapForbidden(err))
 		}
 		if err := checkMutationGuard(ctx, fmt.Sprintf("create issue without labels on %s/%s", owner, repo)); err != nil {
 			return nil, err
 		}
 		resp, err = c.post(ctx, path, map[string]any{"title": title, "body": body})
 		if err != nil {
-			return nil, fmt.Errorf("create issue without labels after label rejection: %w", err)
+			return nil, fmt.Errorf("create issue without labels after label rejection: %w", wrapForbidden(err))
 		}
 	}
 	var result struct {
@@ -3761,10 +3761,17 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	}
 	resp, err := c.post(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/labels", owner, repo, number), map[string][]string{"labels": labels})
 	if err != nil {
-		return fmt.Errorf("add issue labels: %w", err)
+		return fmt.Errorf("add issue labels: %w", wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// AddMergeRequestLabels adds labels to a pull request. GitHub addresses
+// pull request labels through the issues endpoint, so this delegates to
+// AddIssueLabels.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	return c.AddIssueLabels(ctx, owner, repo, number, labels...)
 }
 
 // newLabelColor is the color EnsureLabel gives a label it creates, the
@@ -3782,6 +3789,47 @@ func (c *LiveClient) EnsureLabel(ctx context.Context, owner, repo, name string) 
 			return nil
 		}
 		return fmt.Errorf("create label %q: %w", name, err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// LabelExists reports whether the repository has a label named name.
+// GitHub looks label names up without regard to case.
+func (c *LiveClient) LabelExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	path := fmt.Sprintf("/repos/%s/%s/labels/%s", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(name))
+	resp, err := c.get(ctx, path)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("get label %q: %w", name, wrapForbidden(err))
+	}
+	resp.Body.Close()
+	return true, nil
+}
+
+// CreateLabel creates a repository label with def's metadata. GitHub
+// answers 422 with an already_exists validation error when the label
+// exists; that is reported as forge.ErrAlreadyExists and changes nothing.
+func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def forge.LabelDefinition) error {
+	color := def.Color
+	if color == "" {
+		color = newLabelColor
+	}
+	body := map[string]string{"name": def.Name, "color": color}
+	if def.Description != "" {
+		body["description"] = def.Description
+	}
+	path := fmt.Sprintf("/repos/%s/%s/labels", url.PathEscape(owner), url.PathEscape(repo))
+	resp, err := c.post(ctx, path, body)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && isAlreadyExistsValidationError(apiErr) {
+			return fmt.Errorf("create label %q: %w: %w", def.Name, forge.ErrAlreadyExists, err)
+		}
+		return fmt.Errorf("create label %q: %w", def.Name, wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
@@ -3819,7 +3867,7 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 			return nil, forge.ErrNotFound
 		}
-		return nil, fmt.Errorf("get issue #%d: %w", number, err)
+		return nil, fmt.Errorf("get issue #%d: %w", number, wrapForbidden(err))
 	}
 	var result struct {
 		ID      int64  `json:"id"`
@@ -3833,10 +3881,25 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		State       string    `json:"state"`
 		StateReason string    `json:"state_reason"`
 		CreatedAt   string    `json:"created_at"`
+		UpdatedAt   string    `json:"updated_at"`
 		PullRequest *struct{} `json:"pull_request"`
+		User        *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Assignees []struct {
+			Login string `json:"login"`
+		} `json:"assignees"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode issue #%d: %w", number, err)
+	}
+	var author string
+	if result.User != nil {
+		author = result.User.Login
+	}
+	assignees := make([]string, 0, len(result.Assignees))
+	for _, a := range result.Assignees {
+		assignees = append(assignees, a.Login)
 	}
 	return &forge.Issue{
 		ID:            result.ID,
@@ -3848,6 +3911,9 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		State:         result.State,
 		StateReason:   result.StateReason,
 		CreatedAt:     result.CreatedAt,
+		UpdatedAt:     result.UpdatedAt,
+		Author:        author,
+		Assignees:     assignees,
 		IsPullRequest: result.PullRequest != nil,
 	}, nil
 }
@@ -3927,6 +3993,123 @@ func (c *LiveClient) ListOpenIssues(ctx context.Context, owner, repo string, lab
 	return result, nil
 }
 
+// githubSearchPageSize is the page size SearchIssuesByTitle requests. It
+// stays fixed across pages because GitHub derives a page's offset from
+// page and per_page together.
+const githubSearchPageSize = 100
+
+// githubSearchResultCap is the most results GitHub's search API returns
+// for one query, however many match.
+const githubSearchResultCap = 1000
+
+// validSearchOwner reports whether owner is a non-empty run of the
+// characters GitHub allows in a user or organization name (ASCII letters,
+// digits, and hyphens), so it cannot add a search qualifier or operator.
+func validSearchOwner(owner string) bool {
+	return owner != "" && !strings.ContainsFunc(owner, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-'
+	})
+}
+
+// validSearchRepo reports whether repo is a non-empty run of the
+// characters GitHub allows in a repository name (ASCII letters, digits,
+// hyphens, underscores, and dots), so it cannot add a search qualifier or
+// operator.
+func validSearchRepo(repo string) bool {
+	return repo != "" && !strings.ContainsFunc(repo, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-' && r != '_' && r != '.'
+	})
+}
+
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+// SearchIssuesByTitle implements forge.Client with the issue search API
+// (GET /search/issues), qualified to the repository, to issues (not pull
+// requests), to title text, and to q.State. Each term is a whole word, so
+// it is passed unquoted. The result is complete only when every result
+// GitHub counted (total_count) was read, GitHub did not flag the results
+// incomplete (incomplete_results, e.g. a search timeout), and neither
+// q.MaxResults nor GitHub's 1,000-result cap cut the listing short. The
+// search index lags writes, so a just-created issue may be missing.
+func (c *LiveClient) SearchIssuesByTitle(ctx context.Context, owner, repo string, q forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
+	if q.MaxResults <= 0 {
+		return nil, fmt.Errorf("search issues: MaxResults must be positive, got %d", q.MaxResults)
+	}
+	if !validSearchOwner(owner) || !validSearchRepo(repo) {
+		return nil, fmt.Errorf("search issues: invalid repository %q", owner+"/"+repo)
+	}
+	parts := []string{"repo:" + owner + "/" + repo, "is:issue", "in:title"}
+	switch q.State {
+	case forge.IssueStateOpen:
+		parts = append(parts, "is:open")
+	case forge.IssueStateClosed:
+		parts = append(parts, "is:closed")
+	case forge.IssueStateAll:
+	default:
+		return nil, fmt.Errorf("search issues: unsupported state %q", q.State)
+	}
+	query := strings.Join(append(parts, q.Terms...), " ")
+
+	result := &forge.IssueSearchResult{Issues: []forge.Issue{}}
+	providerComplete := true
+	seen := 0
+	for page := 1; page <= githubSearchResultCap/githubSearchPageSize; page++ {
+		params := url.Values{}
+		params.Set("q", query)
+		params.Set("per_page", strconv.Itoa(githubSearchPageSize))
+		params.Set("page", strconv.Itoa(page))
+		resp, err := c.get(ctx, "/search/issues?"+params.Encode())
+		if err != nil {
+			return nil, fmt.Errorf("search issues page %d: %w", page, wrapForbidden(err))
+		}
+		var raw struct {
+			TotalCount        int  `json:"total_count"`
+			IncompleteResults bool `json:"incomplete_results"`
+			Items             []struct {
+				ID          int64     `json:"id"`
+				Number      int       `json:"number"`
+				Title       string    `json:"title"`
+				HTMLURL     string    `json:"html_url"`
+				State       string    `json:"state"`
+				PullRequest *struct{} `json:"pull_request"`
+			} `json:"items"`
+		}
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode issue search page %d: %w", page, err)
+		}
+		if raw.IncompleteResults {
+			providerComplete = false
+		}
+		seen += len(raw.Items)
+		for _, item := range raw.Items {
+			if item.PullRequest != nil {
+				continue
+			}
+			if len(result.Issues) >= q.MaxResults {
+				return result, nil
+			}
+			result.Issues = append(result.Issues, forge.Issue{
+				ID:     item.ID,
+				Number: item.Number,
+				Title:  item.Title,
+				URL:    item.HTMLURL,
+				State:  item.State,
+			})
+		}
+		if seen >= raw.TotalCount {
+			result.Complete = providerComplete
+			return result, nil
+		}
+		if len(raw.Items) == 0 {
+			// GitHub counted more results than it returned.
+			return result, nil
+		}
+	}
+	return result, nil
+}
+
 // ListIssueLabelEvents returns labeled events on an issue or pull request.
 func (c *LiveClient) ListIssueLabelEvents(ctx context.Context, owner, repo string, number int) ([]forge.IssueLabelEvent, error) {
 	var result []forge.IssueLabelEvent
@@ -3980,7 +4163,7 @@ func (c *LiveClient) RemoveIssueLabel(ctx context.Context, owner, repo string, n
 	if resp.StatusCode == http.StatusNotFound {
 		return forge.ErrNotFound
 	}
-	return checkStatus(resp, http.StatusNoContent, http.StatusOK)
+	return wrapForbidden(checkStatus(resp, http.StatusNoContent, http.StatusOK))
 }
 
 // ListIssueComments returns all comments on an issue, paginating automatically.
@@ -4173,6 +4356,101 @@ func (c *LiveClient) MinimizeComment(ctx context.Context, nodeID, reason string)
 		return fmt.Errorf("minimize comment %s: %s", nodeID, gqlResult.Errors[0].Message)
 	}
 	return nil
+}
+
+// commentMinimizedStatesQuery pages through the conversation comments of
+// an issue or pull request with their minimized state. It reads the
+// comments from the thread rather than node(id:) so it also works on
+// servers whose node lookup does not cover comments.
+const commentMinimizedStatesQuery = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+	repository(owner: $owner, name: $name) {
+		issueOrPullRequest(number: $number) {
+			... on Issue {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+			... on PullRequest {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+		}
+	}
+}`
+
+// ListCommentMinimizedStates reads the minimized state of every
+// conversation comment on an issue or pull request through the GitHub
+// GraphQL API (the REST comment payload does not carry it), keyed by
+// comment node ID. A null issueOrPullRequest returns an error wrapping
+// forge.ErrNotFound; github.com reports a missing number as a GraphQL
+// error instead, returned as a plain error.
+func (c *LiveClient) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	type commentPage struct {
+		Nodes []struct {
+			ID          string `json:"id"`
+			IsMinimized bool   `json:"isMinimized"`
+		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool   `json:"hasNextPage"`
+			EndCursor   string `json:"endCursor"`
+		} `json:"pageInfo"`
+	}
+	type gqlResponse struct {
+		Data struct {
+			Repository *struct {
+				IssueOrPullRequest *struct {
+					Comments commentPage `json:"comments"`
+				} `json:"issueOrPullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+
+	states := map[string]bool{}
+	var cursor *string
+	for page := 1; page <= 100; page++ {
+		gqlPayload := map[string]any{
+			"query": commentMinimizedStatesQuery,
+			"variables": map[string]any{
+				"owner":  owner,
+				"name":   repo,
+				"number": number,
+				"cursor": cursor,
+			},
+		}
+		gqlResp, err := c.post(ctx, c.graphqlEndpoint(), gqlPayload)
+		if err != nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		var gqlResult gqlResponse
+		if err := decodeJSON(gqlResp, &gqlResult); err != nil {
+			return nil, fmt.Errorf("decode minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		if len(gqlResult.Errors) > 0 {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %s", number, gqlResult.Errors[0].Message)
+		}
+		if gqlResult.Data.Repository == nil || gqlResult.Data.Repository.IssueOrPullRequest == nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrNotFound)
+		}
+		comments := gqlResult.Data.Repository.IssueOrPullRequest.Comments
+		for _, n := range comments.Nodes {
+			states[n.ID] = n.IsMinimized
+		}
+		if !comments.PageInfo.HasNextPage {
+			return states, nil
+		}
+		if comments.PageInfo.EndCursor == "" {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: missing pagination cursor", number, page)
+		}
+		next := comments.PageInfo.EndCursor
+		cursor = &next
+	}
+	return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrPaginationLimit)
 }
 
 // validReactionContent lists the emoji reaction values accepted by the
