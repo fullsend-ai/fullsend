@@ -254,8 +254,8 @@ func TestVaultStepsRequireServerAndRepo(t *testing.T) {
 	require.ErrorContains(t, givenVaultTraceCollectorHeaders(ctx, &world.World{}), "no Vault test server")
 	require.ErrorContains(t, givenTrustedVaultSelection(&world.World{}, "JIRA_TOKEN", false), "no Vault test server")
 	require.ErrorContains(t, givenUntrustedVaultOverridePR(ctx, &world.World{}, "JIRA_TOKEN"), "no Vault test server")
-	require.ErrorContains(t, givenNativeTracesHeadersWrong(&world.World{}), "no repo configured")
-	require.ErrorContains(t, givenNativeTracesHeadersWrong(&world.World{Org: "o", RepoName: "r", SCM: &fakeVaultSCM{}}), "GitHub SCM driver")
+	require.ErrorContains(t, givenNativeTracesHeadersWrong(context.Background(), &world.World{}), "no repo configured")
+	require.ErrorContains(t, givenNativeTracesHeadersWrong(context.Background(), &world.World{Org: "o", RepoName: "r", SCM: &fakeVaultSCM{}}), "GitHub SCM driver")
 
 	srv := &fakeVaultServer{}
 	w := vaultWorld(srv, &fakeVaultSCM{})

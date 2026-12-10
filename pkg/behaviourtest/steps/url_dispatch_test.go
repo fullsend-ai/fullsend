@@ -850,7 +850,7 @@ func TestRestoreAllowedResources_RestoresOriginal(t *testing.T) {
 		SCM:                      scm,
 		AllowedResourcesOriginal: original,
 	}
-	err := RestoreAllowedResources(w)
+	err := RestoreAllowedResources(context.Background(), w)
 	require.NoError(t, err)
 
 	// Parse the committed config and verify the allowlist was restored.
@@ -866,7 +866,7 @@ func TestRestoreAllowedResources_EmptyOrg(t *testing.T) {
 		RepoName: "repo",
 		SCM:      &fakeURLSCM{files: map[string][]byte{}},
 	}
-	err := RestoreAllowedResources(w)
+	err := RestoreAllowedResources(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no repo configured")
 }
@@ -969,7 +969,7 @@ func TestRestoreAgents_RestoresOriginal(t *testing.T) {
 		SCM:            scm,
 		AgentsOriginal: original,
 	}
-	err := RestoreAgents(w)
+	err := RestoreAgents(context.Background(), w)
 	require.NoError(t, err)
 
 	// Parse the committed config and verify agents were restored.
@@ -985,7 +985,7 @@ func TestRestoreAgents_EmptyOrg(t *testing.T) {
 		RepoName: "repo",
 		SCM:      &fakeURLSCM{files: map[string][]byte{}},
 	}
-	err := RestoreAgents(w)
+	err := RestoreAgents(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no repo configured")
 }

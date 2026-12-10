@@ -160,7 +160,7 @@ func afterScenario(ctx context.Context, driver install.Driver, scenarioErr error
 		// returned error then carries the infrastructure mark (#9779).
 		recordScenarioFailure(w, steps.CollectFailureLogs(ctx, w, scenarioErr))
 	}
-	steps.CleanupScenario(w)
+	steps.CleanupScenario(ctx, w)
 	return ctx, nil
 }
 

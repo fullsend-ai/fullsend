@@ -77,7 +77,7 @@ func TestDeactivateKillSwitch_ClearsKillSwitch(t *testing.T) {
 		Org:      "org",
 		RepoName: "repo",
 	}
-	err := DeactivateKillSwitch(w)
+	err := DeactivateKillSwitch(context.Background(), w)
 	require.NoError(t, err)
 	assert.True(t, scm.commitCalled, "CommitFile should have been called")
 	assert.Contains(t, string(scm.committedContent), "kill_switch: false")
@@ -92,7 +92,7 @@ func TestDeactivateKillSwitch_GetFileContentError(t *testing.T) {
 		Org:      "org",
 		RepoName: "repo",
 	}
-	err := DeactivateKillSwitch(w)
+	err := DeactivateKillSwitch(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reading config")
 }
@@ -107,7 +107,7 @@ func TestDeactivateKillSwitch_CommitFileError(t *testing.T) {
 		Org:      "org",
 		RepoName: "repo",
 	}
-	err := DeactivateKillSwitch(w)
+	err := DeactivateKillSwitch(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "updating config")
 }
@@ -227,7 +227,7 @@ func TestDeactivateKillSwitchBase_ClearsKillSwitch(t *testing.T) {
 		Org:      "org",
 		RepoName: "repo",
 	}
-	err := DeactivateKillSwitchBase(w)
+	err := DeactivateKillSwitchBase(context.Background(), w)
 	require.NoError(t, err)
 	assert.True(t, scm.commitCalled, "CommitFile should have been called")
 	assert.Contains(t, string(scm.committedContent), "kill_switch: false")
@@ -242,7 +242,7 @@ func TestDeactivateKillSwitchBase_MissingFileTreatedAsEmpty(t *testing.T) {
 		Org:      "org",
 		RepoName: "repo",
 	}
-	err := DeactivateKillSwitchBase(w)
+	err := DeactivateKillSwitchBase(context.Background(), w)
 	require.NoError(t, err, "a missing config.base.yaml should be treated as an empty starting point, not an error")
 	assert.True(t, scm.commitCalled, "CommitFile should have been called")
 	assert.Contains(t, string(scm.committedContent), "kill_switch: false")
@@ -257,7 +257,7 @@ func TestDeactivateKillSwitchBase_GetFileContentError(t *testing.T) {
 		Org:      "org",
 		RepoName: "repo",
 	}
-	err := DeactivateKillSwitchBase(w)
+	err := DeactivateKillSwitchBase(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reading base config")
 }
@@ -272,7 +272,7 @@ func TestDeactivateKillSwitchBase_CommitFileError(t *testing.T) {
 		Org:      "org",
 		RepoName: "repo",
 	}
-	err := DeactivateKillSwitchBase(w)
+	err := DeactivateKillSwitchBase(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "updating base config")
 }
@@ -280,7 +280,7 @@ func TestDeactivateKillSwitchBase_CommitFileError(t *testing.T) {
 func TestDeactivateKillSwitchBase_EmptyIdentity(t *testing.T) {
 	t.Parallel()
 	w := &world.World{SCM: &fakeDispatchSCM{}}
-	err := DeactivateKillSwitchBase(w)
+	err := DeactivateKillSwitchBase(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no repo configured")
 }
@@ -311,7 +311,7 @@ func TestGivenKillSwitchActive_EmptyIdentity(t *testing.T) {
 func TestDeactivateKillSwitch_EmptyIdentity(t *testing.T) {
 	t.Parallel()
 	w := &world.World{SCM: &fakeDispatchSCM{}}
-	err := DeactivateKillSwitch(w)
+	err := DeactivateKillSwitch(context.Background(), w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no repo configured")
 }

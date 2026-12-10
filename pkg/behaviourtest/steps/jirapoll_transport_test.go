@@ -38,7 +38,7 @@ func newTransportWorld(t *testing.T) *world.World {
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
 	t.Cleanup(func() {
-		CleanupScenario(w)
+		CleanupScenario(context.Background(), w)
 	})
 	require.NoError(t, givenLocalHarness(w, "code", "coder", transportCodeTrigger))
 	require.NoError(t, givenLocalHarness(w, "triage", "triage", transportTriageTrigger))
@@ -265,7 +265,7 @@ func TestJiraTransport_StepGuards(t *testing.T) {
 	noTarget := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(noTarget))
 	t.Cleanup(func() {
-		CleanupScenario(noTarget)
+		CleanupScenario(context.Background(), noTarget)
 	})
 	require.ErrorContains(t, whenJiraGitLabPollerRuns(context.Background(), noTarget), "GitLab target not set")
 }

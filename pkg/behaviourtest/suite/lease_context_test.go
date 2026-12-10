@@ -132,6 +132,12 @@ func TestAfterScenario_CancelledScenarioContext_CleanupRunsDetachedAndBounded(t 
 	scm := &detachedCleanupSCM{}
 	var logs []string
 	w := leasedWorldWithResources(&scm.recordingSCM)
+	// The fixture stored the embedded *recordingSCM, which would take
+	// every cleanup call itself and never dispatch to the wrapper's
+	// overridden methods: rebind the world to the wrapper (the same
+	// recordingSCM underneath) so the mutations under test route
+	// through detachedCleanupSCM and their contexts are recorded.
+	w.SCM = scm
 	w.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	driver := &detachedCleanupDriver{fakeLeaseDriver: &fakeLeaseDriver{fakeDriver: newFakeDriver(1)}}
 
