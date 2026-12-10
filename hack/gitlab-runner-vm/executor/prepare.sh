@@ -5,6 +5,16 @@
 # and must stay that way.
 set -euo pipefail
 
+# Log the fullsend commit setup.sh installed these executor scripts from, so
+# a VM running stale scripts is visible in the job log (#10211). First, so
+# even a job that fails validation below shows it.
+EXECUTOR_VERSION=$(head -n 1 "$(dirname "${BASH_SOURCE[0]}")/fullsend-version" 2>/dev/null) \
+  || EXECUTOR_VERSION=""
+if ! [[ "${EXECUTOR_VERSION}" =~ ^([0-9a-f]{7,40}(-dirty)?|unknown)$ ]]; then
+  EXECUTOR_VERSION="unknown"
+fi
+echo "fullsend executor version: ${EXECUTOR_VERSION}"
+
 IMAGE="${CUSTOM_ENV_CI_JOB_IMAGE:-}"
 if [ -z "${IMAGE}" ]; then
   echo "ERROR: CUSTOM_ENV_CI_JOB_IMAGE is not set — job must specify an image"
