@@ -147,7 +147,12 @@ repository to other repositories.
   - The policy can require that the `ref` claim is the default branch of the
     calling repository. The OIDC token does not contain the default branch.
     Thus the mint reads it from the GitHub API with the role's App.
-  - Roles and levels without a policy do not change.
+  - The `installer`/`write` policy is mandatory. When the policy is missing,
+    empty, or malformed, or when the mint cannot validate a claim or resolve
+    the default branch, the mint rejects the issuance or refuses to start.
+    Only a configuration that names a role and level as a legacy role may
+    omit a policy. Roles and levels on that legacy list keep the existing
+    authorization.
 
   A deployment environment with a branch policy is not sufficient as the only
   check. GitHub makes an environment with no protection rules when a job names
@@ -165,9 +170,16 @@ repository to other repositories.
   fails. A merge in one repository cannot change the installation of a
   different repository.
 - **The merge of `repos.yaml` is privileged.** `repos install` adds a code
-  owners entry for `repos.yaml` and for the managed workflow files. Pull
-  requests from forks do not get a dry run, because the mint gives no token to
-  fork contexts.
+  owners entry for `repos.yaml` and for the managed workflow files. A code
+  owners entry alone does not enforce an approval, and it does not block a
+  direct push. Privileged apply is conditional on an enforcing branch
+  protection rule or ruleset that an administrator of the repository
+  establishes. The rule requires an approval from a code owner for each
+  change to `repos.yaml`, to the managed caller workflows and to the code
+  owners file, and it blocks direct pushes and bypasses. `repos install`
+  verifies these prerequisites and refuses to enable privileged apply when
+  one of them is missing. Pull requests from forks do not get a dry run,
+  because the mint gives no token to fork contexts.
 - **Install does not write to the default branch.** Sometimes apply must change
   `repos.yaml` itself, for example `fullsend_ref` or generated defaults. Then
   apply opens a pull request with that change. It does not push the change.
@@ -231,7 +243,10 @@ then shows each difference from `repos.yaml`.
   accept this on a shared mint. These orgs must operate a self-managed mint, as
   ADR 0029 already lets them do.
 - Each repository must install the `installer` App. An admin does this one
-  time. The repository must also keep a code owners rule on `repos.yaml`.
+  time. The repository must also keep an enforcing branch protection rule and
+  a code owners rule for `repos.yaml`, for the managed workflow files and for
+  the code owners file. Privileged apply stays disabled until these
+  prerequisites are in place.
 - Apply with an App token has two dependencies: a sign-off identity
   ([#8514](https://github.com/fullsend-ai/fullsend/issues/8514)) and
   organization-level inference secrets
