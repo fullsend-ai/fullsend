@@ -177,9 +177,10 @@ The fix agent also triggers automatically when the [review agent](review.md) sub
 this is the native `pull_request_review` event; on GitLab it is an MR note that
 contains `<!-- fullsend:changes-requested -->`, dispatched through the webhook
 fast path with the poller as backstop. Both paths keep the note only when its
-author is the Poller bot user, so with distinct Analyst and Poller identities
-the Analyst-authored note does not dispatch fix automatically; comment `/fs-fix`
-instead.
+author is the registered Analyst identity (the Poller bot user in
+single-identity installs), so with distinct Analyst and Poller identities the
+Analyst-authored changes-requested note does dispatch fix automatically;
+markers from the Poller or any other bot stay filtered.
 
 For **PRs authored by the fullsend code agent** (`fullsend-ai-coder[bot]`), or
 by the configured app-set coder (`${FULLSEND_APP_SET}-coder[bot]`), automatic
@@ -203,22 +204,31 @@ further bot-triggered fix runs. It does not cancel a fix run that is already
 in flight. Human-triggered `/fs-fix` commands still work. Remove the label or
 use `/fs-fix` to re-engage.
 
-**GitLab scope note:** on GitLab, the dispatch router enforces the
-`fullsend-no-fix` stop valve for the changes-requested MR-note path
-described above. The `fullsend-fix` opt-in gate for human-authored and
-non-coder-bot MRs — enforced on GitHub by
-[`check-fix-eligibility.sh`](../../.github/scripts/check-fix-eligibility.sh) —
-is not yet implemented for GitLab: the router does not currently have
-enough MR-author identity information to distinguish the fullsend code
-agent from other authors. Until that parity lands, bot-triggered fix
-runs on GitLab MRs are gated only by `fullsend-no-fix`, not by
-`fullsend-fix`.
+**GitLab scope note:** on GitLab, the dispatch router enforces the same
+two gates as GitHub for the changes-requested MR-note path described
+above: the `fullsend-no-fix` stop valve, and the `fullsend-fix` opt-in
+gate for human-authored and non-coder-bot MRs (the gate
+[`check-fix-eligibility.sh`](../../.github/scripts/check-fix-eligibility.sh)
+enforces on GitHub). The poller carries the MR author's identity in the
+normalized event (`state.change_proposal.author_kind`), resolved the way
+fork detection is: the registered Coder identity — whose GitLab user ID
+the poll and dispatcher jobs export after resolving it with the Coder
+credential — classifies as `coder` and re-enters fix label-free; every
+other bot the forge flags as a bot classifies as `bot` (a service
+account whose GitLab bot flag is omitted classifies as `human`, erring
+toward the side the gate already restricts), a human as `human`, and an
+author that cannot be resolved is unknown and fails closed. Human
+`/fs-fix` commands are not gated: the label only controls automatic
+(bot-triggered) runs. Repos installed before this release must re-run
+`fullsend repos install` so the poll and dispatcher job scripts export
+the Coder ID; until then the coder exemption is inert and bot-triggered
+fix on coder-authored MRs stays label-gated (the poll job warns).
 
 ## Control labels
 
 | Label | Meaning |
 |-------|---------|
-| `fullsend-fix` | Enables automatic bot-triggered fix runs on human-authored PRs and PRs from bots other than the fullsend code agent. Without this label, the fix agent only runs when explicitly invoked via `/fs-fix`. PRs authored by `fullsend-ai-coder[bot]` are always eligible without this label. **GitLab:** not yet enforced — see the scope note above. |
+| `fullsend-fix` | Enables automatic bot-triggered fix runs on human-authored PRs and PRs from bots other than the fullsend code agent. Without this label, the fix agent only runs when explicitly invoked via `/fs-fix`. PRs authored by `fullsend-ai-coder[bot]` are always eligible without this label. **GitLab:** enforced — MRs authored by the registered Coder identity are eligible without this label; every other author (human, other bot, or unresolvable — which fails closed) requires it. See the scope note above. |
 | `fullsend-no-fix` | Prevents bot-triggered fix runs on this PR. Applied by `/fs-fix-stop`. Human `/fs-fix` commands are unaffected. Takes priority over `fullsend-fix`. Enforced on both GitHub and GitLab. |
 | `needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when a bot-triggered fix iteration reaches the warning threshold. |
 

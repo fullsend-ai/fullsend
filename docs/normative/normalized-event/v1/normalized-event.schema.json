@@ -491,6 +491,11 @@
               "minLength": 1,
               "maxLength": 255
             },
+            "author_kind": {
+              "type": "string",
+              "enum": ["coder", "bot", "human"],
+              "description": "The change proposal author's classification as the adapter resolved it (#7421; the GitLab cron-poll and webhook adapters are the only adapters that populate it today): 'coder' is the configured fullsend coder identity, 'bot' an author the forge flags as a bot, 'human' everything else (a bot identity whose bot flag the forge omitted — e.g. a GitLab service account — classifies as 'human', erring toward the side author-sensitive gates already restrict). Empty/absent means the author could not be resolved and MUST be treated as unknown: consumers fail closed for author-sensitive gates, the same way they do for a nil change_proposal on fork-sensitive ones. It is a resolved routing fact, not authorization."
+            },
             "is_fork": {
               "type": "boolean"
             },

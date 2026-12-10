@@ -108,7 +108,8 @@ still holds for shapes consumers accept.
 The new optional fields are additive, but consumers that vendor this
 schema with `additionalProperties: false` must refresh their copy before an
 adapter emits `actor.bot_role`, `actor.role_verified`,
-`actor.is_entity_assignee` or `state.issue_type`; otherwise
+`actor.is_entity_assignee`, `state.issue_type` or
+`state.change_proposal.author_kind`; otherwise
 their local validator may reject an otherwise valid v1 event. Fullsend controls the supported
 NormalizedEvent producers and consumers, so the bundled validator and other
 supported consumers MUST be updated to this v1 schema before any adapter emits
@@ -332,6 +333,30 @@ merge. GitHub App and bot senders have `role: none`, so their close or merge
 events, including bot automerges through a merge queue, do not start retro. A
 write-authorized user can run `/fs-retro` afterward.
 
+### Author identity (`state.change_proposal.author_kind`)
+
+GitLab events — cron-poll and webhook — carry the MR author's
+classification as the adapter resolved it (#7421): `coder` — the
+configured fullsend coder identity
+(the registered Coder role, whose numeric user ID the poll jobs export
+and the poller matches by ID), `bot` — any other identity the forge
+flags as a bot, or `human` — everything else (a bot identity whose
+GitLab bot flag is omitted — e.g. a service account — classifies as
+`human`, erring toward the side the gate already restricts). Empty/absent means the author could not be resolved, and
+consumers MUST treat that as **unknown** and fail closed for
+author-sensitive gates, the same way a nil `change_proposal` fails
+fork-sensitive ones — the dispatch router's
+[fix eligibility gate](../../../agents/fix.md) is the shipped example:
+a bot-triggered changes-requested marker dispatches fix for the `coder`
+author without a label and requires the `fullsend-fix` opt-in label for
+every other author class, known or unknown.
+
+It is a resolved routing fact, not authorization: an adapter can emit
+any value, so a trigger or overlay must not use it to admit an actor the
+platform role gate would deny. Adapters other than the GitLab cron-poll
+and webhook adapters do not populate it yet; an event from them reads as
+unknown.
+
 ### Change facts (`state.change_proposal.diff`, `state.change_proposal.linked_work_items`)
 
 Optional and added for
@@ -453,7 +478,7 @@ contract):
 | `event_payload.issue` | `entity` when `entity.kind == "work_item"`: `{number: entity.id, html_url: entity.url}` |
 | `event_payload.pull_request` | See below |
 | `event_payload.comment` | `transition.comment` when present: `{body: transition.comment.body}` |
-| `event_payload._normalized_event` | Complete `NormalizedEvent` embedded by `buildEventPayload` for CEL overlay resolution during `fullsend run` (#6748); includes optional `state.issue_type` (`id`, `name`, `is_subtask`) from Jira snapshots and `actor.bot_role` and `actor.role_verified` only when the adapter set them (ADR 0107) |
+| `event_payload._normalized_event` | Complete `NormalizedEvent` embedded by `buildEventPayload` for CEL overlay resolution during `fullsend run` (#6748); includes optional `state.issue_type` (`id`, `name`, `is_subtask`) from Jira snapshots and `actor.bot_role` and `actor.role_verified` only when the adapter set them (ADR 0107), and `state.change_proposal.author_kind` only when the GitLab adapters resolved the MR author (#7421) |
 | `trigger_source` (fix agent only) | See below |
 | `status-repo` | `repo` |
 | `status-number` | `entity.id` |
