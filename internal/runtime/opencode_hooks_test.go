@@ -50,7 +50,7 @@ func TestOpenCodeHookAdapter(t *testing.T) {
 	t.Logf("node:test summary: %v", summary)
 	// Top-level test() cases in fullsend-hooks.test.mjs (the TAP plan line);
 	// raise it when adding tests.
-	const minTopLevelTests = 47
+	const minTopLevelTests = 49
 	assert.Zero(t, summary["fail"], "%s", out)
 	assert.Zero(t, summary["cancelled"], "%s", out)
 	assert.Equal(t, summary["tests"], summary["pass"]+summary["fail"]+summary["cancelled"]+summary["skipped"]+summary["todo"], "%s", out)

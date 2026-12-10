@@ -298,7 +298,46 @@ function checkWrites(cfg, targets, cwd) {
   }
 }
 
-export default async ({ directory, worktree }) => {
+// OpenCode logs and ignores a plugin-factory error, so the factory never
+// throws. Any setup failure returns hooks that refuse every model request and
+// tool call, and never writes the activation token (the runner exits 99).
+function lockdown(error) {
+  const reason = error instanceof Error && error.message.startsWith("[fullsend-hooks] ")
+    ? error.message.slice("[fullsend-hooks] ".length)
+    : `setup error ${error?.code ?? error?.name ?? "unknown"}`;
+  // A failed write (EPIPE) must not turn lockdown into a factory error.
+  try { process.stderr.write(`[fullsend-hooks] adapter setup failed: ${reason}\n`); } catch { /* still lock down */ }
+  const refuse = () => deny(`hook adapter failed to initialize (${reason}); refusing model requests and tool calls`);
+  return {
+    "shell.env": async (_input, output) => { output.env.FULLSEND_OPENCODE_HOOK_CONFIG = ""; },
+    // Every LLM request (main loop, title, Task, compaction) passes these
+    // before it is sent; the title request skips the messages transform.
+    // system.transform runs first and is the gate the native probe verifies;
+    // chat.params and chat.headers are defence in depth.
+    "experimental.chat.system.transform": async () => refuse(),
+    "chat.params": async () => refuse(),
+    "chat.headers": async () => refuse(),
+    "experimental.chat.messages.transform": async () => refuse(),
+    "tool.execute.before": async () => refuse(),
+    "tool.execute.after": async (_input, output) => {
+      output.output = "";
+      output.metadata = {};
+      output.attachments = [];
+      output.title = "Tool result withheld by Fullsend";
+      refuse();
+    },
+  };
+}
+
+export default async (input) => {
+  try {
+    return await activeHooks(input);
+  } catch (error) {
+    return lockdown(error);
+  }
+};
+
+async function activeHooks({ directory, worktree }) {
   let cfg;
   try { cfg = JSON.parse(process.env.FULLSEND_OPENCODE_HOOK_CONFIG ?? "null"); } catch { /* all calls fail closed below */ }
   const cwd = directory ?? process.cwd();
@@ -404,8 +443,8 @@ export default async ({ directory, worktree }) => {
     part.id, part.callID, part.tool, part.state.input ?? {},
     part.state.error, part.state.metadata ?? {},
   ]));
-  // Write only after all plugin-factory setup succeeds. OpenCode logs and
-  // ignores a factory error, so an earlier signal would falsely pass the guard.
+  checkFiles(cfg);
+  // Write only after all setup succeeds; lockdown never signals activation.
   if (typeof cfg?.activation?.path === "string" && typeof cfg.activation.token === "string") {
     writeFileSync(cfg.activation.path, cfg.activation.token, { mode: 0o600 });
   }
@@ -488,4 +527,4 @@ export default async ({ directory, worktree }) => {
       }
     },
   };
-};
+}

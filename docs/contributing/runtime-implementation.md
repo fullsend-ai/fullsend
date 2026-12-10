@@ -180,6 +180,9 @@ How the shared PostToolUse chain reaches each runtime — the three sanitizer ro
   stage files are installed, so the shared chain retains its presence-based stage selection.
   The message-transform hook also sanitizes native failed-tool parts before model sending;
   canary/scanner failures stop the request. These controls cover nested Task sessions.
+  If adapter setup fails, the plugin returns lockdown hooks instead: `experimental.chat.system.transform`,
+  `chat.params` and `chat.headers` refuse every model request before it is sent, the message
+  transform and `tool.execute.before` refuse too, and no activation challenge is returned (exit 99).
   **Scope decision:** the adapter matches pi's bootstrap-and-hash-check pattern rather than
   introducing image-owned enforcement storage. Files remain writable by the same sandbox user;
   the verification-to-load race is explicitly unresolved. Stronger OS-backed storage is left for

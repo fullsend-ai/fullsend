@@ -573,17 +573,90 @@ test("patch targets use native header recognition and trimming", async (t) => {
   await assert.rejects(h.before("apply_patch", { patchText: "*** Add File: \t" }), /missing write path/);
 });
 
-test("plugin setup failure does not signal activation", async (t) => {
-  const h = await setup(t);
+async function assertLockdown(t, cfg, factoryInput) {
+  const previous = process.env.FULLSEND_OPENCODE_HOOK_CONFIG;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FULLSEND_OPENCODE_HOOK_CONFIG;
+    else process.env.FULLSEND_OPENCODE_HOOK_CONFIG = previous;
+  });
+  process.env.FULLSEND_OPENCODE_HOOK_CONFIG = typeof cfg === "string" ? cfg : JSON.stringify(cfg);
+  const stderr = process.stderr.write;
+  const logged = [];
+  process.stderr.write = (chunk) => { logged.push(String(chunk)); return true; };
+  let hooks;
+  try { hooks = await plugin(factoryInput); } finally { process.stderr.write = stderr; }
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /^\[fullsend-hooks\] adapter setup failed: /);
+  assert.doesNotMatch(logged[0], /runner-held-token/);
+  assert.deepEqual(Object.keys(hooks).sort(), [
+    "chat.headers", "chat.params", "experimental.chat.messages.transform",
+    "experimental.chat.system.transform", "shell.env", "tool.execute.after", "tool.execute.before",
+  ]);
+  const refused = /hook adapter failed to initialize/;
+  await assert.rejects(hooks["experimental.chat.system.transform"]({}, { system: [] }), refused);
+  await assert.rejects(hooks["chat.params"]({}, { options: {} }), refused);
+  await assert.rejects(hooks["chat.headers"]({}, { headers: {} }), refused);
+  await assert.rejects(hooks["experimental.chat.messages.transform"]({}, { messages: [] }), refused);
+  await assert.rejects(hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } }), refused);
+  const result = { output: "raw", metadata: { output: "raw" }, attachments: [{ url: "raw" }], title: "raw" };
+  await assert.rejects(hooks["tool.execute.after"]({ tool: "bash", args: {} }, result), refused);
+  assert.deepEqual(result, { output: "", metadata: {}, attachments: [], title: "Tool result withheld by Fullsend" });
+  const env = { FULLSEND_OPENCODE_HOOK_CONFIG: "inherited" };
+  await hooks["shell.env"]({}, { env });
+  assert.deepEqual(env, { FULLSEND_OPENCODE_HOOK_CONFIG: "" });
+  return hooks;
+}
+
+test("plugin setup failures lock down hooks without signalling activation", async (t) => {
+  const source = "print('{}')\n";
+  const h = await setup(t, {}, { "hook.py": source });
   const activation = path.join(h.root, "activation");
+  const cfg = { ...h.cfg, activation: { path: activation, token: "runner-held-token" } };
+  const factory = { directory: h.workspace, worktree: h.workspace };
+
+  // An unresolvable worktree.
   const notADirectory = path.join(h.root, "not-a-directory");
   writeFileSync(notADirectory, "not a directory");
-  const invalidWorktree = path.join(notADirectory, "child");
-  h.cfg.activation = { path: activation, token: "runner-held-token" };
-  process.env.FULLSEND_OPENCODE_HOOK_CONFIG = JSON.stringify(h.cfg);
+  await assertLockdown(t, cfg, { directory: h.workspace, worktree: path.join(notADirectory, "child") });
+  assert.equal(existsSync(activation), false);
 
-  await assert.rejects(plugin({ directory: h.workspace, worktree: invalidWorktree }));
-  assert.throws(() => readFileSync(activation));
+  // A hook script digest mismatch.
+  await assertLockdown(t, { ...cfg, digests: { "hook.py": "0".repeat(64) } }, factory);
+  assert.equal(existsSync(activation), false);
+
+  // One more expected script than the directory holds (entry-count check).
+  await assertLockdown(t, { ...cfg, digests: { ...cfg.digests, "missing.py": "0".repeat(64) } }, factory);
+  assert.equal(existsSync(activation), false);
+
+  // An unwritable activation path.
+  const unwritable = path.join(h.root, "missing-parent", "activation");
+  await assertLockdown(t, { ...cfg, activation: { path: unwritable, token: "runner-held-token" } }, factory);
+  assert.equal(existsSync(unwritable), false);
+
+  // The same configuration activates once setup can succeed.
+  process.env.FULLSEND_OPENCODE_HOOK_CONFIG = JSON.stringify(cfg);
+  const hooks = await plugin(factory);
+  assert.equal(readFileSync(activation, "utf8"), "runner-held-token");
+  await hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } });
+});
+
+test("malformed or absent trusted configuration locks down hooks", async (t) => {
+  for (const cfg of ["{not json", "null", "[]"]) await assertLockdown(t, cfg, { directory: tmpdir() });
+});
+
+test("a failing stderr write still returns lockdown hooks", async (t) => {
+  const previous = process.env.FULLSEND_OPENCODE_HOOK_CONFIG;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FULLSEND_OPENCODE_HOOK_CONFIG;
+    else process.env.FULLSEND_OPENCODE_HOOK_CONFIG = previous;
+  });
+  process.env.FULLSEND_OPENCODE_HOOK_CONFIG = "null";
+  const stderr = process.stderr.write;
+  process.stderr.write = () => { throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" }); };
+  let hooks;
+  try { hooks = await plugin({ directory: tmpdir() }); } finally { process.stderr.write = stderr; }
+  await assert.rejects(hooks["chat.params"]({}, { options: {} }), /hook adapter failed to initialize/);
+  await assert.rejects(hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } }), /hook adapter failed to initialize/);
 });
 
 test("trusted file permissions use worktree-relative paths for every patch target", async (t) => {
@@ -782,7 +855,10 @@ test("missing policy blocks all calls", async (t) => {
     else process.env.FULLSEND_OPENCODE_HOOK_CONFIG = previous;
   });
   process.env.FULLSEND_OPENCODE_HOOK_CONFIG = "not json";
-  const hooks = await plugin({ directory: tmpdir() });
+  const stderr = process.stderr.write;
+  process.stderr.write = () => true;
+  let hooks;
+  try { hooks = await plugin({ directory: tmpdir() }); } finally { process.stderr.write = stderr; }
   await assert.rejects(hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } }), /policy unavailable/);
 });
 
