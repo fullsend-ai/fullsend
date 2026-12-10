@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,5 +165,56 @@ func TestSandboxImageRelevanceGuard(t *testing.T) {
 			assert.Equal(t, "relevant="+tt.want+"\n", string(result))
 			assert.Equal(t, tt.warning, strings.Contains(string(out), "::warning::"), "%s", out)
 		})
+	}
+}
+
+// TestOpenCodeSDKInstallStaysLocked guards the baked OpenCode plugin SDK
+// against supply-chain drift: the image installs it with npm ci, both npm
+// commands that touch it skip lifecycle scripts, and every locked package is
+// pinned to an npm registry tarball with an integrity hash that npm ci verifies.
+func TestOpenCodeSDKInstallStaysLocked(t *testing.T) {
+	npmInstall := regexp.MustCompile(`(?:^|\s)npm\s+(ci|install|i)(?:\s|$)`)
+	commandSep := regexp.MustCompile(`&&|\|\||;|\n`)
+	// check joins shell line continuations, then requires every npm
+	// ci/install/i command naming target to be subcommand with --ignore-scripts.
+	check := func(t *testing.T, path, target, subcommand string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		found := 0
+		joined := strings.ReplaceAll(string(data), "\\\n", " ")
+		for _, cmd := range commandSep.Split(joined, -1) {
+			m := npmInstall.FindStringSubmatch(cmd)
+			if m == nil || !strings.Contains(cmd, target) {
+				continue
+			}
+			found++
+			cmd = strings.TrimSpace(cmd)
+			assert.Equal(t, subcommand, m[1], "%s: SDK install must use npm %s: %s", path, subcommand, cmd)
+			assert.Contains(t, strings.Fields(cmd), "--ignore-scripts", "%s: %s", path, cmd)
+		}
+		require.NotZero(t, found, "no npm install for %s in %s", target, path)
+	}
+	check(t, "../../images/sandbox/Containerfile", "/usr/local/share/opencode-sdk", "ci")
+	check(t, "../../scripts/renovate/update-opencode-checksums.sh", "images/sandbox/opencode-sdk", "install")
+
+	data, err := os.ReadFile("../../images/sandbox/opencode-sdk/package-lock.json")
+	require.NoError(t, err)
+	var lock struct {
+		Packages map[string]struct {
+			Resolved  string `json:"resolved"`
+			Integrity string `json:"integrity"`
+			Link      bool   `json:"link"`
+		} `json:"packages"`
+	}
+	require.NoError(t, json.Unmarshal(data, &lock))
+	require.Greater(t, len(lock.Packages), 1, "lockfile lists no dependencies")
+	for name, pkg := range lock.Packages {
+		if name == "" {
+			continue
+		}
+		assert.False(t, pkg.Link, "%s: linked packages bypass the registry", name)
+		assert.True(t, strings.HasPrefix(pkg.Integrity, "sha512-") && len(pkg.Integrity) > len("sha512-"), "%s: integrity %q", name, pkg.Integrity)
+		assert.True(t, strings.HasPrefix(pkg.Resolved, "https://registry.npmjs.org/"), "%s: resolved %q", name, pkg.Resolved)
 	}
 }
