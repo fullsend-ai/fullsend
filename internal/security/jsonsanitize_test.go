@@ -1026,11 +1026,18 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords(t *testing.T) {
 			}, tc.sep) + tc.trailer
 
 			out, findings, err := SanitizeJSONLines([]byte(content), OutputPipeline())
-			require.NoError(t, err)
-			assert.Equal(t, want, string(out))
-			assert.Equal(t, []string{RemovalReasonCrossRecord}, OutputRecordRemovals(out))
-			require.NotEmpty(t, findings)
-			assert.Equal(t, "private_key", findings[len(findings)-1].Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != want {
+				t.Errorf("output = %q, want %q", out, want)
+			}
+			if reasons := OutputRecordRemovals(out); len(reasons) != 1 || reasons[0] != RemovalReasonCrossRecord {
+				t.Errorf("removal reasons = %v, want [%s]", reasons, RemovalReasonCrossRecord)
+			}
+			if len(findings) == 0 || findings[len(findings)-1].Name != "private_key" {
+				t.Errorf("last finding should report a private key; got %+v", findings)
+			}
 		})
 	}
 }
@@ -1047,10 +1054,15 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret(t *testing.T) {
 	}, "\n")
 
 	out, findings, err := SanitizeJSONLines([]byte(content), OutputPipeline())
-	require.NoError(t, err)
-	assert.Equal(t, want, string(out))
-	require.Len(t, findings, 2)
-	assert.Equal(t, "private_key", findings[1].Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != want {
+		t.Errorf("output = %q, want %q", out, want)
+	}
+	if len(findings) != 2 || findings[1].Name != "private_key" {
+		t.Errorf("want two findings ending with a private key; got %+v", findings)
+	}
 }
 
 // TestSanitizeJSONLines_RawMultilinePEMFailsClosed pins the same for a PEM

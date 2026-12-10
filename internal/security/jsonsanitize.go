@@ -194,13 +194,23 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	if !IsJSONDocument(doc) {
 		return doc, nil, nil
 	}
+	return sanitizeJSONDocument(doc, p, nil)
+}
+
+// sanitizeJSONDocument processes validated JSON. The JSONL caller can collect
+// the original decoded view without decoding and normalizing each record twice.
+func sanitizeJSONDocument(doc []byte, p *Pipeline, collectDecoded func(string)) ([]byte, []Finding, error) {
 	// A BOM is framing rather than content: the token walk cannot parse it, and
 	// every return below puts it back, so it is stripped once here.
 	body := bytes.TrimPrefix(doc, utf8BOM)
 	// A private-key block whose markers sit in different leaves fails the
 	// document closed before the walk rewrites anything: the walk would mask a
 	// marker under a sensitive key and leave the body for the backstop to miss.
-	if precheckSplitPEM(body) {
+	view, bounds := decodedLeafView(body)
+	if collectDecoded != nil {
+		collectDecoded(view)
+	}
+	if precheckSplitPEM(view, bounds) {
 		return restoreBOM(doc, []byte(failClosedSplitPEMJSON)), []Finding{{
 			Scanner:  "secret_redactor",
 			Name:     "private_key",
@@ -292,8 +302,7 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 // which the rebuilt-document backstop sees only the body, and a marker written
 // with a JSON escape or an invisible character only reads as a marker once
 // decoded and normalized. A block inside one leaf is left to the walk.
-func precheckSplitPEM(doc []byte) bool {
-	view, bounds := decodedLeafView(doc)
+func precheckSplitPEM(view string, bounds [][2]int) bool {
 	for _, match := range splitPEMBlockRe.FindAllStringIndex(view, -1) {
 		if first, last := matchLeafRange(match, bounds); first < 0 || first != last {
 			return true
@@ -385,10 +394,9 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 		case len(trimmed) == 0:
 			out.Write(line)
 		case IsJSONDocument(trimmed):
-			view, _ := decodedLeafView(bytes.TrimPrefix(trimmed, utf8BOM))
-			decoded.WriteString(view)
-			// SanitizeJSONDocument fails closed instead of returning an error.
-			record, recordFindings, _ := SanitizeJSONDocument(trimmed, p)
+			record, recordFindings, _ := sanitizeJSONDocument(trimmed, p, func(view string) {
+				decoded.WriteString(view)
+			})
 			findings = append(findings, recordFindings...)
 			if len(recordFindings) > 0 {
 				out.Write(record)
