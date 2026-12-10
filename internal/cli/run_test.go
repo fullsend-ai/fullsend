@@ -5,6 +5,7 @@ import (
 	"context"
 	"debug/elf"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -5916,6 +5917,180 @@ func TestPostScriptGate(t *testing.T) {
 		timedOut := runTerminalError(false, false, true, -1, "", 1, time.Hour, time.Hour)
 		got := postScriptGate(noLoop, false, false, timedOut, writeResult(t, "agent-result.json", `{}`))
 		assert.False(t, got.run)
+	})
+	t.Run("no loop, output scan failed, valid result", func(t *testing.T) {
+		t.Parallel()
+		// collectPostScanSecurityArtifacts wraps the scan error, so the gate
+		// must find it through the wrap and the post-scan join.
+		scanErr := &outputScanError{err: errors.New("could not write sanitized notes.md: no space left on device"), files: 1}
+		var buf bytes.Buffer
+		artifactsErr := collectPostScanSecurityArtifacts(t.TempDir(), "sandbox", ui.New(&buf), "",
+			scanErr, func(_, _, _ string) error { return errors.New("no findings") })
+		runErr := postScanRunError(nil, artifactsErr)
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.True(t, got.run, "an intact result must still be posted when the scan is the only failure")
+		assert.Zero(t, got.agentExitCode)
+		assert.Contains(t, got.message, "agent-result.json")
+		assert.Contains(t, got.message, "the run still fails")
+	})
+	t.Run("no loop, output scan and audit chain both failed", func(t *testing.T) {
+		t.Parallel()
+		// A broken chain skipped the post-script on main; a scan failure joined
+		// with it must not turn that into a posted result (#5705).
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not write sanitized notes.md"), files: 1})
+		runErr := postScanRunError(nil, &postScanArtifactsError{
+			scan:  scanErr,
+			chain: errors.New("audit log integrity check failed: hash mismatch"),
+		})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run, "a broken audit chain must still skip the post-script")
+		assert.Contains(t, got.message, "agent run failed")
+	})
+	t.Run("no loop, timeout and scan failed", func(t *testing.T) {
+		t.Parallel()
+		// A timeout alone skips with "agent run failed"; the scan must not
+		// override it just because an intact result file exists (#5705).
+		timedOut := runTerminalError(false, false, true, -1, "", 1, time.Hour, time.Hour)
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not read notes.md"), files: 1})
+		runErr := postScanRunError(timedOut, &postScanArtifactsError{scan: scanErr})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run)
+		assert.Contains(t, got.message, "agent run failed")
+	})
+	t.Run("no loop, transcript error override and scan failed", func(t *testing.T) {
+		t.Parallel()
+		// The transcript override alone skips the post-script; a scan failure
+		// joined with it must not post the result anyway (#5705).
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not read notes.md"), files: 1})
+		runErr := postScanRunError(nil, &postScanArtifactsError{scan: scanErr})
+		got := postScriptGate(noLoop, false, true, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run)
+	})
+	t.Run("no loop, failed agent and broken audit chain", func(t *testing.T) {
+		t.Parallel()
+		// The agent-failure branch reports a result, but a joined chain failure
+		// still skips it the way it did on main (#5705).
+		scanErr := fmt.Errorf("%s: %w", postAgentScanFailurePrefix,
+			&outputScanError{err: errors.New("could not read notes.md"), files: 1})
+		runErr := postScanRunError(agentFailed, &postScanArtifactsError{
+			scan:  scanErr,
+			chain: errors.New("audit log integrity check failed: hash mismatch"),
+		})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run)
+		assert.Contains(t, got.message, "agent run failed")
+	})
+	t.Run("no loop, failed agent and broken audit chain without a scan failure", func(t *testing.T) {
+		t.Parallel()
+		// The scan succeeded but the audit chain is broken. On main the chain
+		// error alone was the run error and skipped the post-script; the
+		// agent-failure branch must not post the result just because
+		// agent-result.json parses (#5705).
+		runErr := postScanRunError(agentFailed, &postScanArtifactsError{
+			chain: errors.New("audit log integrity check failed: hash mismatch"),
+		})
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.False(t, got.run, "a broken audit chain must skip the post-script even without a scan failure")
+		assert.Contains(t, got.message, "agent run failed")
+	})
+	t.Run("no loop, output scan failed, no result", func(t *testing.T) {
+		t.Parallel()
+		got := postScriptGate(noLoop, false, false, &outputScanError{err: errors.New("could not read notes.md"), files: 1}, t.TempDir())
+		assert.False(t, got.run)
+		assert.Contains(t, got.message, "left no result file that parses")
+	})
+	t.Run("no loop, output scan quarantined the result", func(t *testing.T) {
+		t.Parallel()
+		// The quarantine marker is valid JSON, so it would otherwise pass for a
+		// result and be posted as the review.
+		for _, marker := range []string{
+			unwritableOutputMarker,
+			`{"error":"output removed because redaction would invalidate JSON"}`,
+			`{"error":"output removed because a private key block spans JSON framing"}`,
+		} {
+			dir := writeResult(t, "agent-result.json", marker)
+			got := postScriptGate(noLoop, false, false, &outputScanError{err: errors.New("could not sanitize agent-result.json"), files: 1}, dir)
+			assert.False(t, got.run, marker)
+			assert.Contains(t, got.message, "left no result file that parses", marker)
+		}
+	})
+	t.Run("no loop, output scan could not redact the result", func(t *testing.T) {
+		t.Parallel()
+		// The scan's write or sanitize failed *and* the quarantine could not
+		// replace the file, so the unredacted bytes are still on disk and still
+		// parse. Posting them would publish exactly what the scan failed to redact.
+		for _, unredacted := range []string{
+			`{"action":"approve","body":"token ghp_FAKEtesttoken000000000000000000000000"}`,
+			`{"action":"approve","body":"secret"}`,
+		} {
+			dir := writeResult(t, "agent-result.json", unredacted)
+			resultPath := filepath.Join(dir, "agent-result.json")
+			scanErr := &outputScanError{
+				err:    errors.New("could not write sanitized agent-result.json: no space left on device"),
+				files:  1,
+				failed: []string{resultPath},
+			}
+			got := postScriptGate(noLoop, false, false, scanErr, dir)
+			assert.False(t, got.run, "a result file the scan could not redact must not be posted")
+			assert.Contains(t, got.message, "could not redact the result file")
+
+			// A failure on a directory above the result file hides it the same
+			// way: the walk never scanned what is under it.
+			parent := &outputScanError{err: errors.New("could not read iteration-1"), files: 1, failed: []string{dir}}
+			assert.False(t, postScriptGate(noLoop, false, false, parent, dir).run)
+		}
+	})
+	t.Run("no loop, failed agent and failed scan, valid result", func(t *testing.T) {
+		t.Parallel()
+		// Step 9f joins the terminal error with the scan error, so an agent that
+		// also failed keeps its agentFailedError through the join.
+		scanErr := &outputScanError{err: errors.New("could not write sanitized notes.md: no space left on device"), files: 1}
+		runErr := postScanRunError(agentFailed, fmt.Errorf("%s: %w", postAgentScanFailurePrefix, scanErr))
+		var agentErr *agentFailedError
+		var scanAsErr *outputScanError
+		require.ErrorAs(t, runErr, &agentErr, "the agent failure must survive the join")
+		require.ErrorAs(t, runErr, &scanAsErr, "the scan failure must survive the join")
+		assert.Contains(t, runErr.Error(), "agent failed with exit code 1")
+		assert.Contains(t, runErr.Error(), "post-agent output scan failed")
+
+		got := postScriptGate(noLoop, false, false, runErr, writeResult(t, "agent-result.json", `{"action":"approve"}`))
+		assert.True(t, got.run, "an intact result is still posted")
+		assert.Equal(t, 1, got.agentExitCode,
+			"the post-script runs with FULLSEND_AGENT_EXIT_CODE after an agent failure")
+	})
+	t.Run("no loop, failed agent and failed scan that could not redact the result", func(t *testing.T) {
+		t.Parallel()
+		// The agent-failure branch must not bypass the scan's failedOn check: a
+		// joined error holds both causes, and the result file whose redaction
+		// failed (and whose quarantine could not replace it) is still unredacted.
+		dir := writeResult(t, "agent-result.json", `{"action":"approve","body":"token ghp_FAKEtesttoken000000000000000000000000"}`)
+		resultPath := filepath.Join(dir, "agent-result.json")
+		scanErr := &outputScanError{
+			err:    errors.New("could not write sanitized agent-result.json: no space left on device"),
+			files:  1,
+			failed: []string{resultPath},
+		}
+		runErr := postScanRunError(agentFailed, fmt.Errorf("%s: %w", postAgentScanFailurePrefix, scanErr))
+
+		got := postScriptGate(noLoop, false, false, runErr, dir)
+		assert.False(t, got.run, "a joined agent+scan failure must still refuse the unredacted result")
+		assert.Contains(t, got.message, "could not redact the result file")
+	})
+	t.Run("no loop, failed agent, quarantined result", func(t *testing.T) {
+		t.Parallel()
+		dir := writeResult(t, "agent-result.json", unwritableOutputMarker)
+		assert.False(t, postScriptGate(noLoop, false, false, agentFailed, dir).run,
+			"a marker must never be posted as the agent's result")
+	})
+	t.Run("loop, output scan failed with a result present", func(t *testing.T) {
+		t.Parallel()
+		got := postScriptGate(withLoop, false, false, &outputScanError{err: errors.New("could not read notes.md"), files: 1},
+			writeResult(t, "agent-result.json", `{}`))
+		assert.False(t, got.run, "ADR 0022 still requires a validated result")
+		assert.Equal(t, "Skipping post-script: validation did not pass", got.message)
 	})
 	t.Run("loop, validation passed", func(t *testing.T) {
 		t.Parallel()
