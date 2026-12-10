@@ -1276,8 +1276,9 @@ single unsuffixed STAGE org use the same code path.
   retry](#failure-classification-and-infrastructure-retry) runs a second,
   sequential `go test` process after the first exits — each attempt keeps
   its own `-timeout`, and a job kill can only shorten a process, never
-  extend a slot repository past the per-attempt bound. A Godog context
-  deadline would not stop a step, so it is not the bound. The margin covers
+  extend a slot repository past the per-attempt bound. No godog deadline is
+  configured, and step work outside the guarded mutation path does not
+  observe one, so the `-timeout` is the bound. The margin covers
   requests still in flight when a job is killed, and clock skew.
   `TestSlotReclaimAgeCoversJobLimits` fails if the per-attempt `-timeout`
   rises above 45 minutes, or a job budget past the two attempts it may run.
@@ -2227,5 +2228,17 @@ entity properties named in the request's `properties` list that an issue
 has, in each row's `properties` object, as Jira does. The Jira poller reads
 each candidate's `lastCheck` from there, so the mock must serve it. A search
 that names no properties is served as before.
+
+**`steps` cleanup-helper signature change (breaking change):** the exported helpers
+`steps.CleanupScenario`, `steps.DeactivateKillSwitch`,
+`steps.DeactivateKillSwitchBase`, `steps.DisableReactionNotifications`,
+`steps.RestoreRuntime`, `steps.RestoreAllowedResources` and
+`steps.RestoreAgents` now take a `ctx context.Context` first parameter —
+the `(ctx, w)` shape. Guarded mutations verify lease ownership and issue
+their writes on that context, so a cancelled or expired caller fails
+before the commit is sent, and After-hook cleanup verifies and mutates on a
+context detached from a cancelled scenario context, bounded by its own
+timeout. The only non-test caller, `suite.afterScenario`, calls
+`steps.CleanupScenario` with the scenario's context unchanged.
 
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.
