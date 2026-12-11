@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -149,6 +151,7 @@ func newPollCmd() *cobra.Command {
 				DispatchSecret:        os.Getenv("FULLSEND_DISPATCH_SECRET"),
 				Mode:                  mode,
 				ChildDispatchJobToken: childJobToken,
+				FixBotIterationCap:    logGitLabFixBotIterationCap(fullsendDir),
 			}
 
 			poller := poll.New(pollClient, router, projectPath, opts)
@@ -281,6 +284,7 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 		PollJobURL:            os.Getenv("CI_JOB_URL"),
 		DispatchSecret:        os.Getenv("FULLSEND_DISPATCH_SECRET"),
 		ChildDispatchJobToken: childJobToken,
+		FixBotIterationCap:    logGitLabFixBotIterationCap(fullsendDir),
 	}
 
 	poller := poll.New(pollClient, router, projectPath, opts)
@@ -340,16 +344,22 @@ func gitlabChildDispatchJobToken(getenv func(string) string) (string, error) {
 
 // jiraPollSettings are the Jira connection and poll settings the jira-poll
 // driver reads from the canonical entity-source configuration
-// (config.ResolveEntityConfig): either the lookup scope translated from
-// tracker.jira, or explicit Jira entity sources bound to an agent's primary
-// source slot (#9884).
+// (config.ResolveEntityConfig): the Jira sources with discovery enabled,
+// whether translated from tracker.jira or declared under entity_sources.
+// Agent entity bindings do not select them (#9903).
 type jiraPollSettings struct {
 	baseURL  string   // the Jira connection's base_url: the Jira site URL
 	apiURL   string   // the Jira connection's api_url, or its default
 	projects []string // the selected sources' projects; the poller scopes the query to exactly this set
 	query    string   // the selected sources' query; for tracker.jira, poll.query or the default
-	enabled  bool     // a selected source permits discovery (tracker.jira.poll.enabled is true)
+	enabled  bool     // a selected source permits discovery (discovery: true, or tracker.jira.poll.enabled: true)
 	sources  []string // the selected entity source names, for diagnostics
+	// maxDispatches is tracker.jira.poll.max_dispatches_per_cycle, or its
+	// default. It is a setting of the poller, not of a source.
+	maxDispatches int
+	// backfillWindow is tracker.jira.poll.backfill_window_hours, or its
+	// default, as a duration. It is a setting of the poller too.
+	backfillWindow time.Duration
 }
 
 // loadJiraPollSettings resolves the Jira site, API gateway, project set, and
@@ -397,6 +407,14 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 			return jiraPollSettings{}, err
 		}
 	}
+	// The per-cycle limit and the backfill window are read from
+	// tracker.jira.poll only when tracker selects Jira alone. Only that block
+	// is translated and validated, and JiraDiscoveryScope above returns its
+	// error. Any other config gets the defaults.
+	var tracker *config.JiraTrackingConfig
+	if tracking := cfg.IssueTracking(); tracking.Provider() == config.TrackingProviderJira {
+		tracker = tracking.Jira
+	}
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -404,6 +422,9 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		query:    scope.Query,
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
+
+		maxDispatches:  tracker.PollMaxDispatchesPerCycle(),
+		backfillWindow: time.Duration(tracker.PollBackfillWindowHours()) * time.Hour,
 	}, nil
 }
 
@@ -415,9 +436,6 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 // other Jira connection needs its own credential binding, which the poller
 // does not select yet (#9904).
 func checkJiraPollScope(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
-	if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
-		return err
-	}
 	for _, name := range scope.Sources {
 		if c := ec.Sources[name].Connection; c.Name != config.ConnectionKindJira {
 			return fmt.Errorf("entity source %q uses Jira connection %q: the jira-poll driver uses the default Jira credentials (%s) only for the default connection named %s, and does not yet select credentials for other Jira connections; use connections.%s or tracker.jira",
@@ -435,12 +453,13 @@ func checkJiraPollScope(ec *config.EntityConfig, scope *config.JiraDiscoveryScop
 	return scope.Connection.ValidateJiraEndpoints()
 }
 
-// skipDisabledJiraPoll ends a jira-poll run without contacting Jira when
-// tracker.jira.poll.enabled is not true. When an output path is set it
-// writes an empty dispatch list, as a cycle with no dispatches does, so a
-// downstream dispatch step sees no work rather than a missing file.
+// skipDisabledJiraPoll ends a jira-poll run without contacting Jira when no
+// Jira source permits discovery (tracker.jira.poll.enabled is not true, or
+// every Jira entity source sets discovery: false). When an output path is
+// set it writes an empty dispatch list, as a cycle with no dispatches does,
+// so a downstream dispatch step sees no work rather than a missing file.
 func skipDisabledJiraPoll(cmd *cobra.Command, outputPath string) error {
-	fmt.Fprintln(cmd.ErrOrStderr(), "Jira polling is disabled (tracker.jira.poll.enabled is not true in config.yaml, and no Jira entity source with discovery is bound to an agent's source slot); skipping the poll cycle")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Jira polling is disabled (tracker.jira.poll.enabled is not true in config.yaml, and every Jira entity source sets discovery: false); skipping the poll cycle")
 	if outputPath == "" {
 		return nil
 	}
@@ -460,7 +479,7 @@ type jiraPollArgs struct {
 
 // validTargetRepo matches "owner/repo" slugs (subgroup segments allowed,
 // matching splitOwnerRepo). Validated up front because a slash-less value
-// would otherwise flow into a silently malformed Jira entity-property lock
+// would otherwise flow into a silently malformed Jira entity-property
 // namespace and into NormalizedEvent.Repo.
 var validTargetRepo = regexp.MustCompile(`^[^/\s]+(/[^/\s]+)+$`)
 
@@ -543,6 +562,42 @@ func buildRouter(fullsendDir string) (*dispatch.HarnessRouter, error) {
 	}
 
 	return dispatch.NewHarnessRouter(names), nil
+}
+
+// gitlabFixBotIterationCap returns the poll.Options.FixBotIterationCap the
+// GitLab poller checks before dispatching a bot-triggered fix pipeline. The
+// shipped fix harness sets ITERATION_CAP to poll.DefaultFixBotIterationCap,
+// so 0 (the default) is returned for an installation that uses it as-is.
+// A local harness/fix.yaml or harness/fix.yml, or a config.yaml fix entry
+// with a source or harness block, can change the cap the job enforces, so
+// the pre-dispatch check is disabled (-1) there and the in-job check alone
+// decides; the same applies when the config cannot be read.
+func gitlabFixBotIterationCap(fullsendDir string) (int, string) {
+	for _, name := range []string{"fix.yaml", "fix.yml"} {
+		if _, err := os.Stat(filepath.Join(fullsendDir, "harness", name)); err == nil {
+			return -1, "harness/" + name + " customizes the fix harness"
+		}
+	}
+	cfg, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
+	if err != nil {
+		return -1, fmt.Sprintf("config could not be loaded: %v", err)
+	}
+	if entry, ok := config.AgentSettingsFor(cfg.AgentEntries(), "fix"); ok {
+		if entry.Source != "" || len(entry.HarnessBlocks()) > 0 {
+			return -1, "config.yaml customizes the fix harness"
+		}
+	}
+	return 0, ""
+}
+
+// logGitLabFixBotIterationCap resolves gitlabFixBotIterationCap and logs
+// why the pre-dispatch check is disabled when it is.
+func logGitLabFixBotIterationCap(fullsendDir string) int {
+	limit, why := gitlabFixBotIterationCap(fullsendDir)
+	if why != "" {
+		log.Printf("Fix iteration cap is not checked before dispatch (%s); the fix job enforces it", why)
+	}
+	return limit
 }
 
 // celMatcher evaluates events against harness CEL triggers, replacing
@@ -707,6 +762,9 @@ func jiraPollOptions(args jiraPollArgs, matcher *celMatcher, getenv func(string)
 		JiraProjects: args.jira.projects,
 		JQL:          args.jira.query,
 		OutputPath:   args.outputPath,
+
+		MaxDispatchesPerCycle:   args.jira.maxDispatches,
+		FirstPollBackfillWindow: args.jira.backfillWindow,
 
 		Authorization: jiraPollAuthorization(matcher.jiraAuth, getenv),
 	}

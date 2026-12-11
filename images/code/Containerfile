@@ -34,9 +34,10 @@ ARG TARGETARCH
 # GIT_SSL_CAINFO env or http.sslCAInfo git config to find the CA bundle.
 #
 # The OpenShell sandbox does TLS termination for network policy and
-# injects its own CA at /etc/openshell-tls/ca-bundle.pem (NVIDIA/OpenShell#790).
-# The env file (code-agent.env) sets GIT_SSL_CAINFO dynamically at runtime.
-# The git system config below is a build-time fallback for the system bundle.
+# injects its own CA (NVIDIA/OpenShell#790). OpenShell sets
+# GIT_SSL_CAINFO to its runtime CA bundle for the sandbox process; the
+# base image deliberately does not pin a bundle path (NVIDIA/OpenShell#886).
+# The git system config below is a fallback to the system bundle.
 RUN if command -v apt-get >/dev/null 2>&1; then \
       apt-get update -qq && apt-get install -y -qq ca-certificates && rm -rf /var/lib/apt/lists/*; \
     elif command -v apk >/dev/null 2>&1; then \
@@ -45,8 +46,8 @@ RUN if command -v apt-get >/dev/null 2>&1; then \
       dnf install -y ca-certificates && dnf clean all; \
     fi \
     && update-ca-certificates 2>/dev/null || true
-# Set the system CA bundle as git's default sslCAInfo. At runtime, the
-# env file overrides this with the OpenShell bundle if present.
+# Set the system CA bundle as git's default sslCAInfo. At runtime,
+# GIT_SSL_CAINFO from OpenShell overrides this.
 RUN git config --system http.sslCAInfo /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true
 
 # Configure Git to use gitsign for commit signing (keyless signing via Sigstore).

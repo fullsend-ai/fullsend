@@ -41,7 +41,7 @@ fullsend github set "$OWNER/$REPO" FULLSEND_GCP_REGION global
 | `FULLSEND_GCP_WIF_PROVIDER` | Repo secret | Full WIF provider resource name for OIDC authentication | `projects/123456789/locations/global/...` |
 | `FULLSEND_OPENAI_API_KEY` | Repo secret | OpenAI API key for repos whose `inference.auth` is or includes `openai-api-key`, written by `repos install --openai-api-key` (exported as `OPENAI_API_KEY`; unused when the WIF trio is set) | `sk-...` |
 | `FULLSEND_INFERENCE_GATEWAY_API_KEY` | Repo secret | Inference gateway API key for repos whose `inference.gateway.auth` is `api-key`; set by the repository admin (`fullsend github set`), not by setup. `repos install` checks that it exists before any write and `repos status` reports drift when it is missing. A long-lived secret: prefer `auth: oidc` | — |
-| `FULLSEND_JIRA_TOKEN` | Repo secret | Jira API token for polling and Jira-originated agent status updates when effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a bound Jira entity source has `discovery` enabled), written by `repos install --jira-token` (required on the first install unless client credentials are supplied; an omitted flag keeps the existing secret; `repos uninstall` deletes it) | (Jira API token) |
+| `FULLSEND_JIRA_TOKEN` | Repo secret | Jira API token for polling and Jira-originated agent status updates when effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a Jira entity source has `discovery` enabled), written by `repos install --jira-token` (required on the first install unless client credentials are supplied; an omitted flag keeps the existing secret; `repos uninstall` deletes it) | (Jira API token) |
 | `FULLSEND_JIRA_EMAIL` | Repo secret | Optional Jira account email for the same poller and agent status calls, written by `repos install --jira-email`; an omitted flag keeps the existing secret; `repos uninstall` deletes it | `poller@example.com` |
 | `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | Repo secret | A service account's OAuth 2.0 credential, used instead of `FULLSEND_JIRA_TOKEN` (never both). GitHub poll and Jira-originated dispatch workflows forward them to the Jira client; `repos install` writes them on GitHub and GitLab. `repos uninstall` deletes them | (OAuth client credentials) |
 | `FULLSEND_JIRA_WRITE_GROUPS` / `FULLSEND_JIRA_WRITE_ACCOUNTS` / `FULLSEND_JIRA_TRIAGE_GROUPS` / `FULLSEND_JIRA_TRIAGE_ACCOUNTS` | Repo secret (optional) | Comma-separated Jira group IDs or account IDs that the `jira` authorization entry reads with `groups_from` or `accounts_from`, so the lists stay out of the repository. The managed poll workflow passes the ones the entry names to the poll job only. Set with `gh secret set`; `repos install` and `repos uninstall` never write or delete them. See [Keeping the lists out of the repository](../user/jira-integration.md#keeping-the-lists-out-of-the-repository) | `<group-id-1>,<group-id-2>` |
@@ -100,7 +100,7 @@ being written. See
 | `FULLSEND_GITLAB_POLLER_TOKEN` / `FULLSEND_GITLAB_ANALYST_TOKEN` / `FULLSEND_GITLAB_CODER_TOKEN` | CI/CD secret | Built-in role PATs provisioned by `repos install`; the selected role secret is required for every runtime job | (masked) |
 | `FULLSEND_OPENAI_API_KEY` | CI/CD variable (masked) | OpenAI API key for projects whose `inference.auth` is or includes `openai-api-key`, written by `repos install --openai-api-key`. The job maps it to `OPENAI_API_KEY`; an unprefixed `OPENAI_API_KEY` CI/CD variable is no longer used (see [upgrade steps](../../cli/repos.md#gitlab-fullsend_openai_api_key-replaces-openai_api_key-breaking)) | `sk-...` |
 | `FULLSEND_INFERENCE_GATEWAY_API_KEY` | CI/CD variable (masked) | Inference gateway API key for projects whose `inference.gateway.auth` is `api-key`; the job passes it to the runner under its own name. Set by the project admin, not by setup. `repos install` checks that it exists and is a masked, protected, non-file-type variable before any write, and `repos status` reports drift otherwise | — |
-| `FULLSEND_JIRA_TOKEN` | CI/CD secret (protected, masked) | Jira API token for polling and Jira-originated agent status updates for projects whose effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a bound Jira entity source has `discovery` enabled), written by `repos install --jira-token` (required on the first install unless client credentials are supplied; an omitted flag keeps the existing variable). The dispatcher job, and the poll job in slash and event mode, clear it; only the Jira poll job started by the `fullsend jira poll` schedule keeps it. `repos uninstall` deletes it | (masked) |
+| `FULLSEND_JIRA_TOKEN` | CI/CD secret (protected, masked) | Jira API token for polling and Jira-originated agent status updates for projects whose effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a Jira entity source has `discovery` enabled), written by `repos install --jira-token` (required on the first install unless client credentials are supplied; an omitted flag keeps the existing variable). The dispatcher job, and the poll job in slash and event mode, clear it; only the Jira poll job started by the `fullsend jira poll` schedule keeps it. `repos uninstall` deletes it | (masked) |
 | `FULLSEND_JIRA_EMAIL` | CI/CD secret (protected, masked) | Optional Jira account email for those poller and agent status calls, written by `repos install --jira-email`; an omitted flag keeps the existing variable. The dispatcher job, and the poll job in slash and event mode, clear it; only the Jira poll job started by the `fullsend jira poll` schedule keeps it. `repos uninstall` deletes it | (masked) |
 | `FULLSEND_JIRA_CLIENT_ID` / `FULLSEND_JIRA_CLIENT_SECRET` | CI/CD secret (protected; the secret is masked) | A service account's OAuth 2.0 credential, used instead of `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`, written by `repos install --jira-client-id --jira-client-secret`. Supplying them removes an existing token and email, and supplying `--jira-token` removes them. Cleared like the token outside the Jira poll job. `repos uninstall` deletes them | (masked) |
 | `FULLSEND_TRACE_SIGNING_KEY` | CI/CD secret | Reserved for the trace-context signing key ([ADR 0154](../../ADRs/0154-correlate-work-item-and-behaviour-scenario-traces.md)). Fullsend does not provision it yet. The poll, dispatcher, and agent jobs unset it on the first line of their `before_script`. `fullsend run` keeps it from harnesses. `repos uninstall` deletes it | — |
@@ -232,6 +232,55 @@ untouched — add that deny rule to those repos manually. Every repository's
 marker needs adoption and is left untouched (install skips that repository
 before any write, reports it as failed and exits non-zero, and converges the
 others).
+
+## Opt in to a recovery journal
+
+A recovery journal is a protected, conditionally updated record of operations
+that lets a workflow resume after interruption.
+
+### Prerequisites
+
+Provision a private control repository with a protected journal branch, a
+trusted `FULLSEND_JOURNAL_PROFILE` with `experimental_gitlab` set to `true`,
+and a separately registered GitLab role with its own `write_repository`
+credential and a GitLab user distinct from the other registered roles. The
+journal refuses a repository whose GitLab visibility is internal or public. It
+also rejects matching token values or user identities for other role
+credentials present on the host, and stops if their users cannot be verified.
+Restrict every matching branch rule's push and merge grants to the
+journal writer's user ID (or no access), and grant unprotect permission only
+to that user. Role-level, group and deploy-key grants are refused. A
+Maintainer or Owner of the control repository, direct or inherited, and any
+custom role that manages protected branches can still add a more permissive
+rule for the same branch. Give those roles only to people and tokens you trust
+with the journal. Limit use to
+a controlled trial and serialize all mutations with a shared lock per journal. Follow the
+[journal command reference](../../cli/journal.md#protected-host-profile) to
+configure these prerequisites.
+
+### Initialize and inspect
+
+1. Initialize a new journal:
+
+   ```sh
+   fullsend journal initialize
+   ```
+
+   Initialize only a new journal; never recreate or reset missing state to
+   release budgets or unresolved effects.
+
+2. Read an admitted operation:
+
+   ```sh
+   fullsend journal read --id OPERATION_ID
+   ```
+
+Workflow integration is explicit. The command neither adds a schedule nor
+changes normal poll/webhook dispatch. Keep writer credentials outside assessment
+runs, including their pre/post scripts. Trusted adapters remain responsible for
+fresh authorization, source binding, evidence retention and reconciliation.
+[ADR 0165](../../ADRs/0165-recover-work-through-repository-owned-operation-journals.md)
+defines that boundary.
 
 ## Uninstalling
 
@@ -494,6 +543,14 @@ Storage reclamation can be customized via the following environment variables:
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace window for stopped containers (`until` filter in `podman container prune`). Stopped containers younger than this duration are preserved during normal runs to allow post-mortem log retrieval. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the keep-images file listing warm cache container images and supervisor digests that must never be removed. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional container image references or digests protected from deletion during prune runs (e.g. passed dynamically by `prepare.sh`). |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images (`ghcr.io/fullsend-ai/fullsend-runner`) that a job used within this many hours, so the next job does not pull them again. `0` or a non-numeric value disables retention. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images. When free space stays below `FULLSEND_PODMAN_LOW_DISK_KIB`, kept images are removed least recently used first. `0` or a non-numeric value disables retention. |
+| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory where `prepare.sh` records each runner image's last use. |
+| `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` | `900` (15 minutes) | Time limit for the job image pull in `prepare.sh`. A pull that does not finish in time fails the job with GitLab's system-failure code. `0` disables the limit. |
+
+`setup.sh` sets the runner's `prepare_exec_timeout` to 1200 seconds (20 minutes) so GitLab Runner does not kill `prepare.sh` before the 900 s pull timeout can fire. Keep `prepare_exec_timeout` above `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` if you raise the pull limit.
+
+See [Disk / image prune](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md#disk--image-prune) in the runner VM README for the retention rule and advice for hubs serving many releases.
 
 ## See Also
 

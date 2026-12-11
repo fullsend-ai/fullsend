@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,10 +111,7 @@ func TestBuildRunCommand_ShadowedClaudeNotRun(t *testing.T) {
 				cmd := testRunCommand("agent", "", repoDir, nil, "")
 				cmd = strings.Replace(cmd, sandbox.SandboxWorkspace+"/.env", envFile, 1)
 
-				c := exec.Command(shell, "-c", protectedDirsShell(t, realDir)+cmd)
-				c.Env = []string{"PATH=" + realDir + ":/usr/bin:/bin", "HOME=" + tmp}
-				out, err := c.CombinedOutput()
-				got := string(out)
+				got, err := runShell(t, []string{"PATH=" + realDir + ":/usr/bin:/bin", "HOME=" + tmp}, shell, protectedDirsShell(t, realDir)+cmd)
 				assert.NotContains(t, got, "FAKE-BINARY")
 				assert.NotContains(t, got, "FAKE-FUNCTION")
 				if tc.wantExitZero {
@@ -166,13 +162,11 @@ func TestBuildRunCommand_ClearsLoaderEnv(t *testing.T) {
 	require.NoError(t, os.WriteFile(envFile, []byte(env.String()), 0o644))
 
 	cmd := strings.Replace(testRunCommand("agent", "", tmp, nil, ""), sandbox.SandboxWorkspace+"/.env", envFile, 1)
-	c := exec.Command("/bin/sh", "-c", protectedDirsShell(t, realDir)+cmd)
-	c.Env = []string{"PATH=" + realDir + ":/usr/bin:/bin", "HOME=" + tmp}
-	out, err := c.CombinedOutput()
-	require.NoError(t, err, string(out))
-	assert.Contains(t, string(out), "REAL-CLAUDE")
+	out, err := runShell(t, []string{"PATH=" + realDir + ":/usr/bin:/bin", "HOME=" + tmp}, "/bin/sh", protectedDirsShell(t, realDir)+cmd)
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "REAL-CLAUDE")
 	for _, n := range names {
-		assert.NotContains(t, string(out), n+"=", "%s reached claude", n)
+		assert.NotContains(t, out, n+"=", "%s reached claude", n)
 	}
 }
 
@@ -189,35 +183,26 @@ func TestBinaryPin(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\necho REAL\n"), 0o755))
 	}
 	protect := protectedDirsShell(t, binDir)
-	run := func(script string) (string, int) {
-		c := exec.Command("/bin/sh", "-c", protect+script)
-		c.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin"}
-		out, err := c.CombinedOutput()
-		code := 0
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			require.NoError(t, err)
-		}
-		return string(out), code
+	run := func(t *testing.T, script string) (string, int) {
+		t.Helper()
+		return runShellExitCode(t, []string{"PATH=" + binDir + ":/usr/bin:/bin"}, "/bin/sh", protect+script)
 	}
 	for _, c := range cliPins {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			launch := c.pin(true) + ` && ` + cliLaunch(c.binVar, c.nodeVar)
-			out, code := run(launch)
+			out, code := run(t, launch)
 			assert.Equal(t, 0, code, out)
 			assert.Contains(t, out, "REAL")
 
 			// The lookup reads directories, not the shell's command table,
 			// so a function of the same name neither is pinned nor runs.
-			out, code = run(c.name + `() { echo FAKE; }; ` + launch)
+			out, code = run(t, c.name+`() { echo FAKE; }; `+launch)
 			assert.Equal(t, 0, code, out)
 			assert.Contains(t, out, "REAL")
 			assert.NotContains(t, out, "FAKE")
 
-			out, code = run("cd " + filepath.Join(tmp, "missing") + " && " + launch)
+			out, code = run(t, "cd "+filepath.Join(tmp, "missing")+" && "+launch)
 			assert.NotEqual(t, 0, code, out)
 			assert.NotEqual(t, 127, code, out)
 			assert.NotContains(t, out, "not found in a PATH directory")

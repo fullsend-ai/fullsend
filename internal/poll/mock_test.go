@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +78,11 @@ type mockClient struct {
 	mrVersions    map[int][]MergeRequestDiffVersion // keyed by MR IID
 	mrVersionsErr map[int]error
 
+	mrCommits    map[int][]Commit // keyed by MR IID
+	mrCommitsErr map[int]error
+	// mrCommitCalls counts ListMergeRequestCommits invocations.
+	mrCommitCalls int
+
 	events    []ProjectEvent
 	eventsErr error
 
@@ -143,6 +149,15 @@ type mockClient struct {
 
 	emojis []emojiCall
 
+	// mrLabels holds labels applied by AddMergeRequestLabels, keyed by MR IID.
+	mrLabels     map[int][]string
+	mrLabelCalls int
+	mrLabelErr   error
+	// postedMRNotes holds note bodies posted by CreateMergeRequestNote,
+	// keyed by MR IID.
+	postedMRNotes   map[int][]string
+	postedMRNoteErr error
+
 	authenticatedUser string
 	authErr           error
 
@@ -196,6 +211,8 @@ func newMockClient() *mockClient {
 		userBotErr:     make(map[int]error),
 		projectPaths:   make(map[int]string),
 		branchGen:      make(map[string]int),
+		mrLabels:       make(map[int][]string),
+		postedMRNotes:  make(map[int][]string),
 	}
 }
 
@@ -256,6 +273,14 @@ func (m *mockClient) ListMergeRequestNotes(_ context.Context, _, _ string, mrIID
 		return nil, err
 	}
 	return m.mrNotes[mrIID], nil
+}
+
+func (m *mockClient) ListMergeRequestCommits(_ context.Context, _, _ string, mrIID int) ([]Commit, error) {
+	m.mrCommitCalls++
+	if err := m.mrCommitsErr[mrIID]; err != nil {
+		return nil, err
+	}
+	return m.mrCommits[mrIID], nil
 }
 
 func (m *mockClient) ListMergeRequestDiffVersions(_ context.Context, _, _ string, mrIID int) ([]MergeRequestDiffVersion, error) {
@@ -579,6 +604,49 @@ func (m *mockClient) CreateNoteAwardEmoji(_ context.Context, _, _, _ string, not
 		NoteID:      noteID,
 		Emoji:       emoji,
 	})
+	return nil
+}
+
+func (m *mockClient) AddMergeRequestLabels(_ context.Context, _, _ string, mrIID int, labels ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mrLabelErr != nil {
+		return m.mrLabelErr
+	}
+	m.mrLabelCalls++
+	for _, label := range labels {
+		if !slices.Contains(m.mrLabels[mrIID], label) {
+			m.mrLabels[mrIID] = append(m.mrLabels[mrIID], label)
+		}
+	}
+	// Mirror the label onto the stored merge request so a later poll cycle
+	// sees it in the MR state, as GitLab would.
+	addUnique := func(current []string) []string {
+		for _, label := range labels {
+			if !slices.Contains(current, label) {
+				current = append(current, label)
+			}
+		}
+		return current
+	}
+	if mr := m.mr[mrIID]; mr != nil {
+		mr.Labels = addUnique(mr.Labels)
+	}
+	for i := range m.mrs {
+		if m.mrs[i].IID == mrIID {
+			m.mrs[i].Labels = addUnique(m.mrs[i].Labels)
+		}
+	}
+	return nil
+}
+
+func (m *mockClient) CreateMergeRequestNote(_ context.Context, _, _ string, mrIID int, body string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.postedMRNoteErr != nil {
+		return m.postedMRNoteErr
+	}
+	m.postedMRNotes[mrIID] = append(m.postedMRNotes[mrIID], body)
 	return nil
 }
 

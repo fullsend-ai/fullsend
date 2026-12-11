@@ -9,18 +9,23 @@ step F.
 
 ## A. Wait for CI workflows
 
-Wait for the Release workflow and the Sandbox Images workflow, both
-triggered by the `v*` tag push, to complete. Sandbox Images also runs
-on `main` pushes, so scope both lists to the tag:
+Wait for the Release, Sandbox Images and Runner Image workflows, all
+triggered by the `v*` tag push, to complete. The image workflows also
+run on `main` pushes, so scope each list to the tag:
 
 ```
 gh run list --workflow=release.yml --branch <tag> --limit=1
 gh run list --workflow=sandbox-images.yml --branch <tag> --limit=1
+gh run list --workflow=runner-image.yml --branch <tag> --limit=1
 ```
 
-Both must pass before proceeding. If either fails, investigate and
-resolve before continuing — a broken release or sandbox image affects
-all downstream consumers.
+All three must pass before proceeding. If one fails, investigate and
+resolve before continuing — a broken release or image affects all
+downstream consumers. A Release failure follows B2 and "When a release
+run fails" in the SKILL.md Notes. For an image workflow, re-run a
+flake with `gh run rerun <run-id> --failed`; if a re-run cannot fix a
+published release's image, cut a new patch release. Never push a
+locally built image to the registry by hand.
 
 ## B. Verify the release artifacts
 
@@ -75,7 +80,7 @@ the repin merge:
 gh api repos/fullsend-ai/agents/compare/<repin-merge-sha>...<tag> --jq .status
 ```
 
-`<repin-merge-sha>` was recorded in SKILL.md step 8.4.
+`<repin-merge-sha>` was recorded in SKILL.md step 8.5.
 
 `identical` or `ahead` passes; anything else means the release shipped
 without the repinned images.
@@ -101,12 +106,33 @@ SKILL.md step 8, not a fresh `skopeo inspect` of `X.Y.Z` — the final's
 images are a separate, non-reproducible build with different digests:
 
 ```
-for f in $(gh api "repos/fullsend-ai/agents/contents/harness?ref=<tag>" --jq '.[].name'); do gh api "repos/fullsend-ai/agents/contents/harness/$f?ref=<tag>" --jq ".content|@base64d|split(\"\n\")[]|select(test(\"image:.*fullsend-(sandbox|code)\"))|\"$f: \"+."; done
+for f in $(gh api "repos/fullsend-ai/agents/contents/harness?ref=<tag>" --jq '.[] | select(.type == "file") | .name'); do gh api "repos/fullsend-ai/agents/contents/harness/$f?ref=<tag>" --jq ".content|@base64d|split(\"\n\")[]|select(test(\"image:.*fullsend-(sandbox|code)\"))|\"$f: \"+."; done
 ```
 
 Expect one line per harness that pins an image, each with an RC digest.
 Empty output or an error means the check did not run — treat it as a
 failure, not a pass.
+
+## B4. Verify the runner image
+
+GitLab installs render `ghcr.io/fullsend-ai/fullsend-runner:<version>`
+into their dispatcher, poll and agent jobs, so a release without it
+breaks every GitLab job. Check the final's version tag and `latest`
+on both architectures. Set `V` to the version without the `v` (for
+`v0.58.0`, `V=0.58.0`):
+
+```
+V=X.Y.Z
+for tag in "$V" latest; do for arch in amd64 arm64; do
+  skopeo inspect --override-os linux --override-arch $arch --no-tags docker://ghcr.io/fullsend-ai/fullsend-runner:$tag \
+    | jq -r --arg t "$tag" '"\($t) \(.Architecture) \(.Labels["org.opencontainers.image.revision"]) \(.Labels["org.opencontainers.image.version"])"'
+done; done
+```
+
+Expect four lines. Each must show the requested architecture and a
+`revision` equal to the tag's commit (`git rev-parse <tag>^{commit}`).
+A missing tag, a missing architecture or another revision is a
+blocker: fix it with a new patch release, not a hand-pushed image.
 
 ## C. Skip fullsend-ai repos
 
@@ -156,6 +182,47 @@ gh run rerun <run-id> --failed --repo <org/repo>
 If blank, skip this step — not all admins have access to every
 enrolled org.
 
+## D2. Rebuild the versioned docs
+
+The docs site builds a copy for the latest patch of each of the newest
+`MVB_MAX_MINORS` minors (`docs/.vitepress/config.ts`). It lists the git
+tags at build time, but a tag push does not trigger Build Site, so a
+final's docs appear only after the next site build. Build Site has no
+manual trigger: re-run its latest `main` run, which builds that
+commit's site and fetches the tags again. Its success triggers Deploy
+Site.
+
+```sh
+gh run list --workflow=site-build.yml --branch main --limit=1
+gh run rerun <build-run-id>
+gh run watch <build-run-id>
+```
+
+Re-run only the newest run. If it is still in progress, wait for it
+instead if it started after the tag push, since it already lists the new
+tag. If it failed, fix that first, since re-running an older run would
+deploy an older site.
+
+Deploy Site starts only after the build finishes, so look for it after
+the watch returns. PR preview deploys show up in the same list, because
+every `workflow_run` run is listed under `main`. Take the run that
+started just after your re-run finished, and watch it:
+
+```sh
+gh run list --workflow=site-deploy.yml --branch main --event workflow_run --limit=3
+gh run watch <deploy-run-id>
+```
+
+When Deploy Site succeeds, check the new version's docs:
+
+```
+curl -s -o /dev/null -w '%{http_code}\n' https://fullsend.sh/docs/v/vX.Y.Z/
+```
+
+Expect `200`. A new minor pushes the oldest minor out, so its
+`/docs/v/` URL starts returning `404`. That is expected, and it keeps
+the site under Cloudflare's per-deploy file limit.
+
 ## E. Present post-flight summary
 
 Summarize results to the user:
@@ -167,8 +234,10 @@ Summarize results to the user:
 Note: `fullsend-ai` repos are excluded from this table — they use
 `@main` and were checked during pre-flight.
 
-Also report B2 (repin included, `v0` moved on both repos) and B3
-(harness pins match the RC digests). A failure in either is a blocker.
+Also report B2 (repin included, `v0` moved on both repos), B3
+(harness pins match the RC digests) and B4 (runner image tags, both
+architectures, revision). A failure in any of them is a blocker. Report
+D2 (versioned docs return 200).
 
 Distinguish between:
 - **Release-related failures** — workflow resolution errors, missing

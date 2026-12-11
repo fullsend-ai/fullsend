@@ -98,6 +98,11 @@ type pinAPIState struct {
 	jobHits     atomic.Int32
 	sawPAT      atomic.Bool
 	jobAuth     atomic.Bool
+	// projectJobTokenHits/branchJobTokenHits count JOB-TOKEN requests to
+	// the project-detail / branch-protection endpoints, so a test can
+	// assert how many times curl retried them.
+	projectJobTokenHits atomic.Int32
+	branchJobTokenHits  atomic.Int32
 }
 
 func buildPinAPIMux(st *pinAPIState) *http.ServeMux {
@@ -136,6 +141,9 @@ func buildPinAPIMux(st *pinAPIState) *http.ServeMux {
 		body := ""
 		switch {
 		case strings.Contains(path, "/repository/branches/"):
+			if !isPAT {
+				st.branchJobTokenHits.Add(1)
+			}
 			if isPAT && st.branchPATStatus != 0 {
 				status = st.branchPATStatus
 				body = st.branchPATJSON
@@ -150,6 +158,9 @@ func buildPinAPIMux(st *pinAPIState) *http.ServeMux {
 				body = st.pipelinePATJSON
 			}
 		default:
+			if !isPAT {
+				st.projectJobTokenHits.Add(1)
+			}
 			if isPAT && st.projectPATStatus != 0 {
 				status = st.projectPATStatus
 				body = st.projectPATJSON
@@ -450,6 +461,69 @@ func TestPinCIJobIdentity_BranchLookupFallsBackToPollerPAT(t *testing.T) {
 	require.NoError(t, err, "stdout/stderr: %s", out)
 	assert.Contains(t, out, "PINNED_PROJECT=42")
 	assert.True(t, st.sawPAT.Load(), "branch lookup must retry with the Poller-role PAT after JOB-TOKEN 404s")
+}
+
+// TestPinCIJobIdentity_JobTokenLookupsDoNotRetry404 is a regression test
+// for #10218: on GitLab versions where JOB-TOKEN cannot read the project
+// or branch (#7965), the expected 404 on those two lookups must go
+// straight to the Poller-role PAT fallback instead of being retried with
+// --retry-all-errors (8 extra 404s and ~13s per job). Every other gate
+// call keeps --retry-all-errors. The curl shim below runs the real curl
+// with the gate's real retry flags, so a retried 404 shows up in the hit
+// counters.
+func TestPinCIJobIdentity_JobTokenLookupsDoNotRetry404(t *testing.T) {
+	realCurl, err := exec.LookPath("curl")
+	require.NoError(t, err)
+
+	root, script := writePinCIJobIdentityScripts(t)
+	st := &pinAPIState{
+		jobJSON:          pinJobJSON("42", "100", "main"),
+		projectStatus:    http.StatusNotFound,
+		projectJSON:      `{"message":"404 Project Not Found"}`,
+		projectPATStatus: http.StatusOK,
+		projectPATJSON:   `{"id":42,"default_branch":"main","path_with_namespace":"group/project"}`,
+		branchStatus:     http.StatusNotFound,
+		branchJSON:       `{"message":"404 Project Not Found"}`,
+		branchPATStatus:  http.StatusOK,
+		branchPATJSON:    `{"name":"main","protected":true}`,
+		pipelineJSON:     `{"id":100,"source":"api","user":{"id":7}}`,
+	}
+	srv := startPinAPI(t, st)
+	t.Cleanup(srv.Close)
+
+	argvLog := filepath.Join(t.TempDir(), "argv.log")
+	shimDir := t.TempDir()
+	shimScript := "#!/bin/sh\nprintf '%s ' \"$@\" >> " + argvLog + "\necho >> " + argvLog + "\nexec " + realCurl + " \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "curl"), []byte(shimScript), 0o755))
+
+	out, err := sourcePinScript(t, root, script, append(pinTLSEnv(t, srv),
+		"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FULLSEND_GITLAB_POLLER_TOKEN=poller-pat",
+	))
+	require.NoError(t, err, "stdout/stderr: %s", out)
+	assert.Contains(t, out, "PINNED_PROJECT=42")
+	assert.Equal(t, int32(1), st.projectJobTokenHits.Load(), "JOB-TOKEN project lookup 404 must not be retried")
+	assert.Equal(t, int32(1), st.branchJobTokenHits.Load(), "JOB-TOKEN branch lookup 404 must not be retried")
+
+	logged, readErr := os.ReadFile(argvLog)
+	require.NoError(t, readErr)
+	var transientOnly []string
+	calls := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(logged)), "\n") {
+		calls++
+		assert.Contains(t, line, "--retry 3", "every gate call keeps curl's transient-error retries: %s", line)
+		assert.NotContains(t, line, "--fs-retry-transient-only", "the wrapper option must not reach curl: %s", line)
+		if !strings.Contains(line, "--retry-all-errors") {
+			transientOnly = append(transientOnly, line)
+			assert.Contains(t, line, "--retry-connrefused", "transient-only calls must still retry a refused connection: %s", line)
+		} else {
+			assert.NotContains(t, line, "--retry-connrefused", "only the transient-only calls carry --retry-connrefused: %s", line)
+		}
+	}
+	assert.Greater(t, calls, 2, "expected the /job, PAT fallback, and pipeline calls too")
+	require.Len(t, transientOnly, 2, "only the two JOB-TOKEN lookups may drop --retry-all-errors")
+	assert.Contains(t, transientOnly[0], "/api/v4/projects/42 ")
+	assert.Contains(t, transientOnly[1], "/api/v4/projects/42/repository/branches/main ")
 }
 
 // TestPinCIJobIdentity_BranchLookupFailsClosedWithoutPollerPATConfigured

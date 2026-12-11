@@ -377,7 +377,7 @@ Install then converges the project:
   rollout — that requires manual cleanup.
 * Creates two pipeline schedules: `fullsend slash poll` (every 5 minutes)
   and `fullsend event poll` (at minutes 2, 17, 32, 47). When
-  Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a bound
+  Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a
   Jira entity source has `discovery` enabled) it also manages a third schedule,
   `fullsend jira poll` (cron `1-59/5 * * * *`), created only when Jira polling
   is enabled. Re-running install
@@ -1176,11 +1176,15 @@ reason and resource IDs.
   `GitLab trigger dispatch prerequisites verified`. When the trigger account
   defers instead, the gate is not reached, but install still warns, one line
   per finding, about every committed CI job or include that a trigger, agent
-  child (`source=pipeline`) or scheduled (`source=schedule`) pipeline would run
-  besides fullsend's own, because the managed polling schedules run on the
-  protected default branch whichever route dispatches. `repos status` lists
-  the same findings under `gitlab_unrelated_ci_work` whatever the trigger
-  account's state. They are a warning and add no drift. The check only reads:
+  child (`source=pipeline`), API-dispatched agent (`source=api`) or scheduled
+  (`source=schedule`) pipeline would run besides fullsend's own. Polling
+  dispatches each agent as a `source=api` pipeline, so a job admitted by a
+  default-branch rule alone runs inside every dispatched agent pipeline; add
+  `$CI_PIPELINE_SOURCE != "api"` (and the other reported sources) to its
+  rules. The managed polling schedules also run on the protected default
+  branch whichever route dispatches. `repos status` lists the same findings
+  under `gitlab_unrelated_ci_work` whatever the trigger account's state. They
+  are a warning and add no drift. The check only reads:
   every managed polling schedule (`fullsend slash poll`, `fullsend event poll`)
   must carry no pipeline variables (legacy schedules still set
   `FULLSEND_POLL_MODE`), and the live
@@ -1217,7 +1221,8 @@ reason and resource IDs.
   status, repair, rotation, or uninstall, even if schedules remain
   installer-owned. The gate also defers when a committed CI
   job, other than fullsend's own, would run in a trigger, agent child
-  (`source=pipeline`) or scheduled (`source=schedule`) pipeline, and while the
+  (`source=pipeline`), API-dispatched agent (`source=api`) or scheduled
+  (`source=schedule`) pipeline, and while the
   committed dispatch scripts, including helpers that run before authorization,
   do not match the shipped compatible scripts, or the managed poll, agent,
   and dispatcher jobs do not keep their shipped job configuration, including
@@ -2053,21 +2058,68 @@ cross-fallback. An unset `gitlab.control_runner_tags` renders `tags: []`
 (untagged), **not** the agent tags; an unset `gitlab.agent_runner_tags`
 likewise renders `tags: []`. If your runner fleet is entirely
 tag-restricted with no untagged pool, set `gitlab.control_runner_tags`
-explicitly or the poll job will sit pending indefinitely:
+explicitly or the poll job will sit pending indefinitely. Set it to the
+tag of your instance's general-purpose shared runners, and set both
+fields explicitly:
 
 ```bash
 fullsend repos set gitlab.agent_runner_tags '[fullsend-gitlab-runner]'
+fullsend repos set gitlab.control_runner_tags '[<shared-runner-tag>]'
 fullsend repos install <group/project> \
   --vertex-project "<gcp-project>"
 ```
 
-To route the poll job to a different fleet than the sandbox agents (for
-example, a cheaper high-concurrency runner without sandbox capacity),
-set `gitlab.control_runner_tags` explicitly:
+Replace `<shared-runner-tag>` with the tag that your GitLab administrator
+gives the instance's general-purpose shared runners.
+
+> **Keep control jobs off the sandbox runners.**
+> `gitlab.control_runner_tags` must **not** include
+> `fullsend-gitlab-runner` or any other `gitlab.agent_runner_tags` value
+> that targets the sandbox executor (the
+> [GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
+> custom executor, used by the fullsend runner hubs). Control jobs are the
+> event, slash, and Jira poll jobs and the webhook dispatcher. They only
+> call APIs, so they need no Podman sandbox and no OpenShell gateway. The
+> sandbox executor still runs its full setup for every job it receives,
+> which causes these problems:
+>
+> * **Agent jobs queue behind polls.** Every project runs its polls on a
+>   schedule. When control jobs share the sandbox runners, they can fill
+>   most of the job slots, and agent jobs from every project wait for a
+>   free slot.
+> * **Each control job pays the sandbox setup cost.** The executor's
+>   prepare step prunes Podman storage, checks the Podman secret store,
+>   pulls the runner image, and starts a per-job OpenShell gateway with
+>   image provenance checks. A poll that takes about two minutes on a
+>   general-purpose runner can take much longer there, and can fail.
+> * **Each prepare step calls the GitHub API.** The executor makes
+>   unauthenticated `api.github.com` requests to verify the job image.
+>   Runners that share one egress IP also share GitHub's unauthenticated
+>   rate limit, and a failed lookup fails the job (see
+>   [#10196](https://github.com/fullsend-ai/fullsend/issues/10196)).
+
+Some instances have no usable general-purpose runner pool. For example,
+on GitLab.com Free the shared runners' compute-minute quota can run out
+within days of polling, so projects fall back to the fullsend runner hub (see
+[#9592](https://github.com/fullsend-ai/fullsend/issues/9592) and
+[#9527](https://github.com/fullsend-ai/fullsend/issues/9527)). On those
+instances, run a separate lightweight control fleet without the sandbox
+executor, give it its own tag, and route control jobs to it.
+[ADR 0125](../../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md)
+treats the poller and dispatcher as API-only jobs, and
+[#7761](https://github.com/fullsend-ai/fullsend/issues/7761) proposes a
+`fullsend-api` tag for such a fleet:
 
 ```bash
 fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 ```
+
+Until such a fleet exists, the only way to run control jobs is on the
+sandbox fleet. Expect agent jobs to wait longer while they share it.
+`repos install` and `repos status` print an advisory warning when every
+`gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`. The
+warning doesn't change exit codes. See
+[GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
 
 > **Migration note.** Upgrading an existing install that only had the
 > legacy `gitlab.runner_tags` key changes the poll job's default: the
@@ -2202,7 +2254,12 @@ a runner with the tag you set in `gitlab.agent_runner_tags` (Settings → CI/CD
 → Runners). When `gitlab.control_runner_tags` differs from
 `gitlab.agent_runner_tags`, repeat this check for the control tag too —
 both tag sets need their own registered runner under Settings → CI/CD →
-Runners.
+Runners. The fullsend runner hubs run the sandbox executor and are meant
+for agent jobs, so assign them for `gitlab.agent_runner_tags` only. The
+runner for the control tag must be a general-purpose runner or a separate
+control fleet, not a sandbox hub runner. See
+[Runner Configuration](#runner-configuration) for the reasons and for
+instances with no other runner pool.
 
 ## Verifying the Installation
 

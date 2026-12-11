@@ -22,9 +22,8 @@ func EffectiveYAML(r PerRepoConfigReader) ([]byte, error) {
 		return nil, fmt.Errorf("configuration is required")
 	}
 	out := map[string]any{
-		"kill_switch":  r.IsKillSwitchActive(),
-		"keep_history": r.ConfigKeepHistory(),
-		"roles":        r.ConfigRoles(),
+		"kill_switch": r.IsKillSwitchActive(),
+		"roles":       r.ConfigRoles(),
 	}
 	for key, val := range map[string]string{
 		"version":  r.ConfigVersion(),
@@ -99,6 +98,12 @@ func EffectiveYAML(r PerRepoConfigReader) ([]byte, error) {
 	// are shown under normalized_tracker).
 	if sources := r.ConfigEntitySources(); len(sources) > 0 {
 		out["entity_sources"] = sources
+	}
+	// The layer that sets each explicit connections and entity_sources
+	// entry (0 is the most specific layer), so an inherited entry shows
+	// where it comes from, as normalized_tracker does for translated ones.
+	if layers := explicitEntryLayers(r); layers != nil {
+		out["provenance"] = layers
 	}
 	if tc := r.TraceContext(); tc != nil {
 		out["trace_context"] = tc

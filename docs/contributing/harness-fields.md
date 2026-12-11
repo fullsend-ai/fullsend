@@ -86,7 +86,7 @@ them under `forge:` or `overlays:` is ignored, not an error:
 | `allow_forge_write` | Opt-in for an `external` run to attach a forge-write provider (type `fullsend-github`, `fullsend-gitlab-rw` or `fullsend-gitlab-forge`) or a provider with no definition (#9509) |
 | `privilege_levels` | Mint privilege per run-stage (ADR-0073)            |
 | `schema_version`   | Schema contract version (ADR-0127); absent = `1`; malformed, zero, negative or unsupported values fail load |
-| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Planned, not yet implemented** ([#8722](https://github.com/fullsend-ai/fullsend/issues/8722)) |
+| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Top level only** |
 
 The config-level `allowed_remote_resources` (the `config.yaml` layer over
 `config.base.yaml`) bounds the harness-level field, and every command
@@ -115,7 +115,7 @@ references are scalar values, not shell commands.
 
 | Semantic type | Meaning | Fields |
 |---|---|---|
-| inline command | Executed via `sh -c` on the host against the allowlisted preflight environment (credential-safe), not resource-resolved | `validation_loop.preflight_check`; top-level `preflight_check` (planned) |
+| inline command | Executed via `sh -c` on the host against the allowlisted preflight environment (credential-safe), not resource-resolved | `validation_loop.preflight_check`; top-level `preflight_check` |
 | runtime local path | Path to a file or directory in the local configuration, not a command | `pre_script`, `post_script`, `validation_loop.script`, `validation_loop.schema`, `agent_input` (directory), `host_files[].src` (host path, optional `${VAR}` expansion), `api_servers[].script` (path resolved, server startup planned) |
 | resource reference | Local path or pinned URL resolved/fetched as applicable | `agent`, `base`, `policy`, `skills[].source`, `plugins[].path`, `openshell.profiles[]`; `providers[]` has additional identifier semantics below |
 | skill override | Key is a path within the skill; value is a local file, pinned URL, or `null` to remove the file | `skills[].overrides[<path>]` |
@@ -133,13 +133,12 @@ hash verifies the harness YAML, not the relative files fetched alongside it.
 Use an immutable commit ref for a URL base whose relative resources will run on
 the host. For URL `base:` layers,
 relative `pre_script`, `post_script`, `validation_loop.script`/`schema`,
-`host_files[].src` (except `${VAR}` sources), `agent`, `policy`, skills
-(including overrides), `plugins[].path`, `openshell.profiles[]`, and path-form
-`providers[]` are fetched from the base repository and rewritten to cache
-paths. An inherited URL-base `agent_input` is **cleared**, because it is a
-directory and is not fetched. `doc` is source metadata, not a runtime dependency;
-`api_servers[].script` resolves as a local
-path, not a URL-base fetch, and server startup is planned. See
+`api_servers[].script`, `host_files[].src` (except `${VAR}` sources), `agent`,
+`policy`, skills (including overrides), `plugins[].path`,
+`openshell.profiles[]`, and path-form `providers[]` are fetched from the base
+repository and rewritten to cache paths. An inherited URL-base `agent_input` is
+**cleared**, because it is a directory and is not fetched. `doc` is source
+metadata, not a runtime dependency. See
 [ADR 0038](../ADRs/0038-universal-harness-access.md)
 for remote delivery and the [current-field reference](../reference/harness-reference.md)
 for implementation status.
@@ -161,6 +160,24 @@ composition layer at parse time — a load failure, not a `Harness.Lint()`
 finding — and mixed-version `base:` composition is rejected before any merge
 runs. Older pinned consumers must be upgraded before harness content using a
 new version is published to them.
+
+`Harness.Lint()` flags path-unshaped values in path-typed fields at
+`SeverityError`, per
+[ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md)
+Decision 3. A value is path-unshaped when it contains whitespace, quotes,
+backticks, `$(`, or shell control characters (`;`, `&`, `|`, `<`, `>`): it
+cannot name a single-token file and is almost certainly an inlined command
+(`pre_script: "npm ci && npm test"`). Two declared types admit some of those
+characters. An `https://` URL may carry shell control characters in its query
+string (`?ref=main&raw=1`), and `host_files[].src` and `.dest` may contain
+spaces, as host and sandbox file names can. The diagnostic is non-fatal at
+load: `fullsend lock` and `fullsend run` print it and continue, and when
+`run` stops because the named file does not exist, it prints the diagnostic
+before the file-validation error. `fullsend lint` fails on it with no
+`--strict` required. A finding declared in a URL `base:` harness is a
+warning, because the consumer cannot edit upstream content. `base:` is exempt: composition clears it before `Lint()` runs, and
+its URL/pin shape is load-checked. See the [`fullsend lint` diagnostics
+table](../cli/lint.md#diagnostics) for the covered fields and the message.
 
 ## Merge and inheritance rules
 
@@ -192,6 +209,7 @@ Two independent precedence axes govern field resolution
 | `input_source`   | Child wins if set. Top level only (not in `ForgeConfig`, so a key under `overlays:`/`forge:` is silently ignored) | Absent = inherit `external` from base (a base `maintainer` is not inherited); absent at every layer = `fullsend run` reads `FULLSEND_INPUT_SOURCE`, else `maintainer` |
 | `allow_forge_write` | Not inherited, like `allow_runtime_fetch`: a base cannot grant a child a forge-write provider. Top level only (a key under `overlays:`/`forge:` is silently ignored) | Absent = `false` |
 | `privilege_levels` | Top-level/base map merged with child map; child keys win (not in `ForgeConfig`, so no forge/overlay override) | Absent (nil) = inherit from base; omitted entirely at every layer defaults every run-stage to `write` |
+| `preflight_check` | Scalar merge: child's non-blank value replaces the base's; never appends or combines (ADR-0129). Not in `ForgeConfig`, so no forge/overlay override (a `preflight_check:` key under `forge:`/`overlays:` is ignored) | Absent, empty, or whitespace-only = inherit from base; there is no way to disable an inherited check |
 | `validation_loop`| Field-level merge; forge/child non-zero values win, base/top-level fills gaps | Absent (nil) = inherit from top level / base; `validation_loop: {}` inherits all fields (zero-value-as-unset). Post-merge `Validate()` still requires `script`. There is no way to disable an inherited validation loop. |
 | `providers`      | Concatenated (top-level/base + forge/child)           | Absent (nil) = inherit; `providers: []` = no forge-specific additions (top-level providers still apply) |
 | `openshell`      | `profiles` concatenated (top-level/base + forge/child) | Absent (nil) = inherit; empty `profiles: []` = no forge-specific additions |

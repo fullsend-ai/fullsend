@@ -684,6 +684,30 @@ func TestListIssueComments(t *testing.T) {
 	assert.Equal(t, "bob", comments[1].Author)
 }
 
+func TestListIssueComments_PaginationLimit(t *testing.T) {
+	client, mux := setupTest(t)
+	pages := 0
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/3/notes", func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		notes := make([]map[string]any, 100)
+		for i := range notes {
+			notes[i] = map[string]any{
+				"id":         pages*100 + i,
+				"body":       "note",
+				"created_at": "2024-01-01T00:00:00Z",
+				"author":     map[string]string{"username": "alice"},
+			}
+		}
+		writeJSON(t, w, http.StatusOK, notes)
+	})
+
+	comments, err := client.ListIssueComments(context.Background(), "myorg", "myrepo", 3)
+	require.ErrorIs(t, err, forge.ErrPaginationLimit)
+	assert.Nil(t, comments)
+	assert.Equal(t, 100, pages)
+}
+
 func TestCreateIssueComment(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()
@@ -848,6 +872,14 @@ func TestMinimizeComment(t *testing.T) {
 	require.ErrorIs(t, err, forge.ErrNotSupported)
 }
 
+func TestListCommentMinimizedStates(t *testing.T) {
+	client, _ := setupTest(t)
+
+	states, err := client.ListCommentMinimizedStates(context.Background(), "myorg", "myrepo", 1)
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+	require.Nil(t, states)
+}
+
 func TestListPullRequestReviewThreads_APIError(t *testing.T) {
 	client, _ := setupTest(t)
 
@@ -1001,6 +1033,168 @@ func TestCloseChangeProposal(t *testing.T) {
 
 	err := client.CloseChangeProposal(ctx, "myorg", "myrepo", 5)
 	require.NoError(t, err)
+}
+
+func TestAddMergeRequestLabels(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method)
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "fullsend-no-fix", body["add_labels"])
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": []string{"fullsend-no-fix"}})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.NoError(t, err)
+}
+
+func TestAddMergeRequestLabels_EmptyLabels(t *testing.T) {
+	client, _ := setupTest(t)
+
+	// No labels means no API call, even with no handler registered.
+	require.NoError(t, client.AddMergeRequestLabels(context.Background(), "myorg", "myrepo", 5))
+}
+
+func TestAddMergeRequestLabels_MultipleLabels(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "bug,new", body["add_labels"])
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": []string{"bug", "new"}})
+	})
+
+	require.NoError(t, client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "bug", "new"))
+}
+
+func TestAddMergeRequestLabels_DroppedLabel(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// GitLab answers 200 but omits a label the credential may not create.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": []string{}})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `label "fullsend-no-fix" was not applied`)
+}
+
+func TestAddMergeRequestLabels_NoContent(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// A 204 leaves no body to verify against, so the apply cannot be
+	// confirmed and must not report success.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
+func TestAddMergeRequestLabels_MissingLabelsField(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// A 200 whose body omits labels cannot confirm the apply.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
+func TestAddMergeRequestLabels_NullLabels(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": nil})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
+func TestAddMergeRequestLabels_EmptyBody(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot verify label application")
+}
+
+func TestAddMergeRequestLabels_MalformedResponse(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not json"))
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "decode labels for merge request !5")
+}
+
+func TestAddIssueLabels_IgnoresUnreadableResponse(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// Issue-label adds do not inspect the body, so a non-JSON 2xx cannot
+	// turn an applied label into an error.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/5", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not json"))
+	})
+
+	require.NoError(t, client.AddIssueLabels(ctx, "myorg", "myrepo", 5, "ready-for-triage"))
+}
+
+func TestAddMergeRequestLabels_ObjectLabelFormat(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	// Older GitLab responses carry labels as objects with a title field.
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{
+			"iid":    5,
+			"labels": []map[string]string{{"title": "fullsend-no-fix"}},
+		})
+	})
+
+	require.NoError(t, client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix"))
+}
+
+func TestAddMergeRequestLabels_APIError(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"message": "403 Forbidden"})
+	})
+
+	err := client.AddMergeRequestLabels(ctx, "myorg", "myrepo", 5, "fullsend-no-fix")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "add labels to merge request !5")
 }
 
 func TestGetPullRequestHeadSHA(t *testing.T) {
@@ -3008,7 +3202,8 @@ func TestGetProtectedBranch_UnionAcrossExactAndWildcard(t *testing.T) {
 
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/protected_branches/main", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, http.StatusOK, map[string]any{
-			"name": "main",
+			"name":                    "main",
+			"unprotect_access_levels": []map[string]any{{"user_id": 42}},
 			"merge_access_levels": []map[string]any{
 				{"access_level": 40},
 			},
@@ -3020,7 +3215,8 @@ func TestGetProtectedBranch_UnionAcrossExactAndWildcard(t *testing.T) {
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/protected_branches", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(t, w, http.StatusOK, []map[string]any{
 			{
-				"name": "*",
+				"name":                    "*",
+				"unprotect_access_levels": []map[string]any{{"member_role_id": 17}},
 				"merge_access_levels": []map[string]any{
 					{"access_level": 30},
 				},
@@ -3037,6 +3233,7 @@ func TestGetProtectedBranch_UnionAcrossExactAndWildcard(t *testing.T) {
 	assert.Equal(t, "main", rule.Name, "the exact-name rule is present, so the PATCH target must remain the branch itself")
 	require.Len(t, rule.MergeAccessLevels, 2, "must include both the exact rule's and the wildcard rule's access levels")
 	require.Len(t, rule.PushAccessLevels, 2, "must include both the exact rule's and the wildcard rule's access levels")
+	require.Equal(t, []forge.ProtectedBranchAccess{{UserID: 42}, {MemberRoleID: 17}}, rule.UnprotectAccessLevels)
 	hasDeveloperMerge := false
 	for _, l := range rule.MergeAccessLevels {
 		if l.AccessLevel == 30 {
@@ -3710,11 +3907,62 @@ func TestErrNotSupported_E2EGateMethods(t *testing.T) {
 		_, err := client.ListIssueLabelEvents(ctx, "o", "r", 1)
 		require.ErrorIs(t, err, forge.ErrNotSupported)
 	})
+}
 
-	t.Run("RemoveIssueLabel", func(t *testing.T) {
-		err := client.RemoveIssueLabel(ctx, "o", "r", 1, "ok-to-test")
-		require.ErrorIs(t, err, forge.ErrNotSupported)
-	})
+func TestRemoveIssueLabel(t *testing.T) {
+	tests := []struct {
+		name      string
+		labels    []string
+		getStatus int
+		putStatus int
+		wantPut   bool
+		check     func(t *testing.T, err error)
+	}{
+		{"present", []string{"bug", "ok-to-test"}, http.StatusOK, http.StatusOK, true, func(t *testing.T, err error) {
+			require.NoError(t, err)
+		}},
+		{"absent", []string{"bug"}, http.StatusOK, http.StatusOK, false, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, forge.ErrNotFound)
+		}},
+		{"issue not found", nil, http.StatusNotFound, http.StatusOK, false, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, forge.ErrNotFound)
+		}},
+		{"write denied", []string{"ok-to-test"}, http.StatusOK, http.StatusForbidden, true, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, forge.ErrForbidden)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupTest(t)
+			puts, gets := 0, 0
+			mux.HandleFunc("/api/v4/projects/grp%2Fsub%2Fproj/issues/5", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					gets++
+					if tc.getStatus != http.StatusOK {
+						writeJSON(t, w, tc.getStatus, map[string]any{"message": "404 Not found"})
+						return
+					}
+					writeJSON(t, w, http.StatusOK, map[string]any{"iid": 5, "labels": tc.labels})
+					return
+				}
+				assert.Equal(t, http.MethodPut, r.Method)
+				puts++
+				var body map[string]string
+				readJSONBody(t, r, &body)
+				assert.Equal(t, map[string]string{"remove_labels": "ok-to-test"}, body)
+				writeJSON(t, w, tc.putStatus, map[string]any{"iid": 5})
+			})
+
+			err := client.RemoveIssueLabel(context.Background(), "grp/sub", "proj", 5, "ok-to-test")
+			tc.check(t, err)
+			assert.Equal(t, 1, gets, "the issue is read exactly once")
+			want := 0
+			if tc.wantPut {
+				want = 1
+			}
+			assert.Equal(t, want, puts)
+		})
+	}
 }
 
 func TestGetLatestWorkflowRun(t *testing.T) {
@@ -5881,7 +6129,7 @@ func TestListProtectedBranches_IncludesWildcardRules(t *testing.T) {
 		assert.Equal(t, http.MethodGet, r.Method)
 		writeJSON(t, w, http.StatusOK, []map[string]any{
 			{"name": "main", "push_access_levels": []map[string]int{{"access_level": 40}}, "merge_access_levels": []map[string]int{{"access_level": 30}}},
-			{"name": "release/*", "push_access_levels": []map[string]int{{"access_level": 0}}, "merge_access_levels": []map[string]int{{"access_level": 40}}},
+			{"name": "release/*", "unprotect_access_levels": []map[string]int{{"access_level": 40}}, "push_access_levels": []map[string]int{{"access_level": 0}}, "merge_access_levels": []map[string]int{{"access_level": 40}}},
 		})
 	})
 
@@ -5892,6 +6140,7 @@ func TestListProtectedBranches_IncludesWildcardRules(t *testing.T) {
 	assert.Equal(t, "main", rules[0].Name)
 	assert.Equal(t, "release/*", rules[1].Name)
 	assert.Equal(t, 40, rules[1].MergeAccessLevels[0].AccessLevel)
+	assert.Equal(t, []forge.ProtectedBranchAccess{{AccessLevel: 40}}, rules[1].UnprotectAccessLevels)
 }
 
 func TestListProtectedBranches_ErrorStatus(t *testing.T) {

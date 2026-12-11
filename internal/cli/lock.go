@@ -23,6 +23,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/lock"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
+	"github.com/fullsend-ai/fullsend/internal/skill"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -44,7 +45,10 @@ Use --all to lock every harness in the harness directory at once.
 
 When --forge is specified, the named platform's forge overrides are applied
 before locking. When --forge is omitted and the harness has a forge: section,
-all forge variants are resolved and the union of dependencies is locked.
+all forge variants are resolved and the union of dependencies is locked. When
+--forge is omitted, a harness with no forge: section of its own locks its
+platform-independent dependencies and every forge variant declared in the
+bases it inherits.
 
 The lock file should be committed to version control so all environments
 use the same pinned dependencies.
@@ -276,7 +280,7 @@ func lockOneAgent(ctx context.Context, agentName, fullsendDir, absFullsendDir, f
 		}
 	}
 
-	forgePlatforms, err := lockForgePlatforms(harnessPath, forgeFlag)
+	forgePlatforms, addBasePlatforms, err := lockForgePlatforms(harnessPath, forgeFlag)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +339,10 @@ func lockOneAgent(ctx context.Context, agentName, fullsendDir, absFullsendDir, f
 		resolvedKeys = make(map[string]bool)
 	}
 
-	for _, platform := range forgePlatforms {
+	// Indexed loop: composing the empty-platform variant may append the
+	// base chain's forge platforms to forgePlatforms.
+	for i := 0; i < len(forgePlatforms); i++ {
+		platform := forgePlatforms[i]
 		h, baseDeps, loadErr := harness.LoadWithBase(ctx, harnessPath, harness.ComposeOpts{
 			WorkspaceRoot: absFullsendDir,
 			FetchPolicy:   policy,
@@ -351,16 +358,21 @@ func lockOneAgent(ctx context.Context, agentName, fullsendDir, absFullsendDir, f
 			Agent:         agentName,
 			// --update re-resolves from the source, not the URL index, so an
 			// upstream change is recorded even on the cache that wrote the
-			// lock. Offline-miss errors advise the named command, which
-			// carries --forge when the user named a platform for a child
-			// with no forge: block (#8988).
+			// lock. Offline-miss errors advise the named command.
 			BypassURLIndex:    update,
 			ResolvedKeys:      resolvedKeys,
-			LockUpdateCommand: lockUpdateHint(agentName, fullsendDir, harnessPath, forgeFlag, true),
+			LockUpdateCommand: lockUpdateHint(agentName, fullsendDir, forgeFlag, true),
 		})
 		if loadErr != nil {
 			printer.StepFail(fmt.Sprintf("Failed to load harness (forge: %s)", platform))
 			return nil, fmt.Errorf("loading harness for forge %q: %w", platform, loadErr)
+		}
+
+		// A harness without its own forge block runs on every platform its
+		// base chain configures, composing that platform's base forge files.
+		// Lock each of those variants too (#8988).
+		if platform == "" && addBasePlatforms {
+			forgePlatforms = append(forgePlatforms, h.BaseForgePlatforms()...)
 		}
 
 		// Run lint diagnostics (non-fatal), deduplicating across forge variants
@@ -904,29 +916,36 @@ func lockHarnessHash(harnessData []byte, blocks []*config.AgentHarness) (string,
 // loads the raw harness to discover forge keys and returns all of them.
 // If the harness has no forge section, returns a single empty string
 // (lock the harness as-is).
-func lockForgePlatforms(harnessPath, forgePlatform string) ([]string, error) {
+//
+// addBasePlatforms reports that the harness declares no forge block at
+// all, so it runs on any platform with whatever the base chain configures
+// for it. Those platforms are only known once the chain is composed; the
+// caller adds them after composing the empty-platform variant. A harness
+// with its own forge block cannot run on a platform it does not list, so
+// its keys are the complete set.
+func lockForgePlatforms(harnessPath, forgePlatform string) (platforms []string, addBasePlatforms bool, err error) {
 	if forgePlatform != "" {
-		return []string{forgePlatform}, nil
+		return []string{forgePlatform}, false, nil
 	}
 
 	h, err := harness.LoadRaw(harnessPath)
 	if err != nil {
-		return nil, fmt.Errorf("loading harness for forge discovery: %w", err)
+		return nil, false, fmt.Errorf("loading harness for forge discovery: %w", err)
 	}
 
 	if len(h.Forge) == 0 {
-		return []string{""}, nil
+		return []string{""}, h.Forge == nil, nil
 	}
 
-	platforms := make([]string, 0, len(h.Forge))
+	platforms = make([]string, 0, len(h.Forge))
 	for key := range h.Forge {
 		if !harness.ValidForgePlatform(key) {
-			return nil, fmt.Errorf("forge: unrecognized key %q in harness (valid: %s)", key, harness.ForgeKeyList())
+			return nil, false, fmt.Errorf("forge: unrecognized key %q in harness (valid: %s)", key, harness.ForgeKeyList())
 		}
 		platforms = append(platforms, key)
 	}
 	sort.Strings(platforms)
-	return platforms, nil
+	return platforms, false, nil
 }
 
 // lockCleanURL strips a #sha256= fragment, the form lock and resolve key
@@ -1055,12 +1074,15 @@ func unpinnedDeps(deps []harness.Dependency, pins map[string]harness.LockedPin) 
 // an online run is already falling back to normal resolution, which re-fetches
 // the pinned content and verifies it against the lock.
 //
+// transitive is false when the run disables transitive resolution
+// (--max-depth 0); replay then adds no skill dependencies.
+//
 // All changes are made on a working copy of target (lockReplayCopy), which
 // replaces *target only when replay succeeds. Any error therefore leaves
 // target exactly as it was passed in, and the caller can safely fall back to
 // network-based resolution with it. Cache-side effects (named symlinks, file
 // permissions) may still have been applied.
-func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdateCommand, workspaceRoot string, orgAllowlist []string, offline bool, printer *ui.Printer) (resolve.ResolveResult, error) {
+func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdateCommand, workspaceRoot string, orgAllowlist []string, offline, transitive bool, printer *ui.Printer) (resolve.ResolveResult, error) {
 	h := lockReplayCopy(target)
 
 	// The cache-miss advice names what the run's mode can actually do: an
@@ -1191,6 +1213,16 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		if strings.HasPrefix(lockDep.Field, "openshell.profiles[") ||
 			(strings.HasPrefix(lockDep.Field, "forge.") && strings.Contains(lockDep.Field, ".openshell.profiles[")) ||
 			(strings.HasPrefix(lockDep.Field, "overlays[") && strings.Contains(lockDep.Field, ".openshell.profiles[")) {
+			// A lock entry for a platform other than the run's must not
+			// become an imported profile (#8988).
+			selected, err := lockForgeEntrySelected(lockDep, localPath, h.OpenShellProfiles())
+			if err != nil {
+				return resolve.ResolveResult{}, err
+			}
+			if !selected {
+				deps = append(deps, dep)
+				continue
+			}
 			id, err := resolve.ParseProfileID(cachedContent)
 			if err != nil {
 				return resolve.ResolveResult{}, fmt.Errorf("cached profile %s: %w", lockDep.Field, err)
@@ -1207,6 +1239,17 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		} else if strings.HasPrefix(lockDep.Field, "providers[") ||
 			(strings.HasPrefix(lockDep.Field, "forge.") && strings.Contains(lockDep.Field, ".providers[")) ||
 			(strings.HasPrefix(lockDep.Field, "overlays[") && strings.Contains(lockDep.Field, ".providers[")) {
+			// A lock entry for a platform other than the run's must not
+			// attach its provider, and the credential scope it carries, to
+			// this run's sandbox (#8988).
+			selected, err := lockForgeEntrySelected(lockDep, localPath, h.Providers)
+			if err != nil {
+				return resolve.ResolveResult{}, err
+			}
+			if !selected {
+				deps = append(deps, dep)
+				continue
+			}
 			var def harness.ProviderDef
 			if err := yaml.Unmarshal(cachedContent, &def); err != nil {
 				return resolve.ResolveResult{}, fmt.Errorf("parsing cached provider %s: %w", lockDep.Field, err)
@@ -1255,6 +1298,11 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				}
 			}
 		}
+	}
+
+	replayTransitive, declaredSkillURLs, err := selectedTransitiveSkillFields(h.Skills, deps, transitive)
+	if err != nil {
+		return resolve.ResolveResult{}, err
 	}
 
 	overrideReplay, err := planSkillOverrideReplay(h, deps)
@@ -1344,6 +1392,20 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 					return resolve.ResolveResult{}, fmt.Errorf("setting executable permission on cached validation_loop.script: %w", err)
 				}
 			}
+		case strings.HasPrefix(m.field, "api_servers[") && strings.HasSuffix(m.field, ".script"):
+			// A URL base's API server script, recorded by
+			// resolveBaseScripts: same treatment as pre_script. The merged
+			// list's slot N may be a different entry than the base's slot N
+			// the entry was recorded for, so match the URL.
+			var idx int
+			if _, err := fmt.Sscanf(m.field, "api_servers[%d]", &idx); err == nil &&
+				idx >= 0 && idx < len(h.APIServers) && m.field == fmt.Sprintf("api_servers[%d].script", idx) &&
+				lockFieldHolds(h.APIServers[idx].Script, m.url) {
+				h.APIServers[idx].Script = m.localPath
+				if err := os.Chmod(m.localPath, 0o755); err != nil {
+					return resolve.ResolveResult{}, fmt.Errorf("setting executable permission on cached %s: %w", m.field, err)
+				}
+			}
 		case strings.HasPrefix(m.field, "forge.") && strings.HasSuffix(m.field, ".pre_script"):
 			// Forge scripts are resolved before forge promotion; the field
 			// name is informational — the actual path was already set during
@@ -1421,15 +1483,56 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				// The merged list's slot N may be a different skill from
 				// the base's slot N the entry was recorded for.
 				if lockFieldHolds(h.Skills[idx].Source, m.url) {
+					// As for policy: variants of one URL collapse to the
+					// first pin the lock recorded.
+					if _, pin, _ := harness.ParseIntegrityHash(h.Skills[idx].Source); pin != "" && pin != m.sha256 {
+						return resolve.ResolveResult{}, fmt.Errorf("skill %s is pinned to another revision than the lock file records (the lock records sha256=%s); resolving without the lock", h.Skills[idx].Source, m.sha256)
+					}
 					h.Skills[idx].Source = m.localPath
 				}
-			} else if isTransitiveSkillLockField(m.field) {
-				// Transitive skill dependency — append as additional skill.
+			} else if replayTransitive[m.field] && !slices.ContainsFunc(h.Skills, func(s harness.SkillEntry) bool { return s.Source == m.localPath }) {
+				// Transitive skill dependency of a selected skill — append
+				// as additional skill unless the run already holds it. Those
+				// of a skill the run did not select (another forge variant's)
+				// stay verification-only.
 				h.Skills = append(h.Skills, harness.SkillEntry{Source: m.localPath})
 			}
 			// Any other field has no harness slot to update: its cache
 			// entry was verified above, and it must not become a skill.
 		}
+	}
+
+	// The lock keeps one field per URL, so a skill another forge variant
+	// recorded first sits at that variant's field: a skills[N] slot that holds
+	// another skill here, or a field with no slot. Place the run's own URL
+	// skills by URL, then append the dependencies its skills declare that no
+	// entry holds yet (#8988).
+	heldPaths := make(map[string]bool, len(h.Skills))
+	for _, s := range h.Skills {
+		heldPaths[s.Source] = true
+	}
+	skillPaths := make(map[string]string, len(deps))
+	for _, d := range deps {
+		if d.Type == "directory" && isTreeLockField(d.Field) && !strings.HasPrefix(d.Field, "plugins[") {
+			skillPaths[d.URL] = d.LocalPath
+		}
+	}
+	for i, s := range h.Skills {
+		if !harness.IsURL(s.Source) {
+			continue
+		}
+		clean, _, _ := harness.ParseIntegrityHash(s.Source)
+		if p, ok := skillPaths[clean]; ok && !heldPaths[p] {
+			h.Skills[i].Source = p
+			heldPaths[p] = true
+		}
+	}
+	for _, d := range deps {
+		if p, ok := skillPaths[d.URL]; !ok || p != d.LocalPath || !declaredSkillURLs[d.URL] || heldPaths[p] {
+			continue
+		}
+		heldPaths[d.LocalPath] = true
+		h.Skills = append(h.Skills, harness.SkillEntry{Source: d.LocalPath})
 	}
 
 	// Set skill file overrides. The loop above only appends to h.Skills,
@@ -1555,10 +1658,10 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 
 // lockReplayCopy returns a copy of h that resolveFromLock can change without
 // changing h. It shares nothing with h that the replay writes: the skills
-// slice and each skill's override map, the plugins and providers slices, and
-// the openshell and validation_loop structs are copied. Scalar fields are
-// copied by value. Anything else is shared, so a field the replay starts to
-// write must be copied here too.
+// slice and each skill's override map, the plugins, providers and api_servers
+// slices, and the openshell and validation_loop structs are copied. Scalar
+// fields are copied by value. Anything else is shared, so a field the replay
+// starts to write must be copied here too.
 func lockReplayCopy(h *harness.Harness) *harness.Harness {
 	c := *h
 	if h.Skills != nil {
@@ -1569,6 +1672,7 @@ func lockReplayCopy(h *harness.Harness) *harness.Harness {
 		}
 	}
 	c.Plugins = slices.Clone(h.Plugins)
+	c.APIServers = slices.Clone(h.APIServers)
 	c.Providers = slices.Clone(h.Providers)
 	if h.OpenShell != nil {
 		openShell := *h.OpenShell
@@ -1580,6 +1684,31 @@ func lockReplayCopy(h *harness.Harness) *harness.Harness {
 		c.ValidationLoop = &validationLoop
 	}
 	return &c
+}
+
+// lockForgeEntrySelected reports whether a provider or profile lock entry
+// belongs to the composed harness and may be rebuilt on replay. A lock without
+// --forge records every forge variant, and a base chain's absolute-URL
+// provider or profile is recorded as providers[N] or openshell.profiles[N]
+// with no platform prefix, so membership in selected (the run's provider or
+// profile list, by URL or cache path) is what tells the run's entries from
+// another platform's. Unselected entries are still verified against the cache.
+// A declared #sha256 pin that differs from the locked hash is an error.
+func lockForgeEntrySelected(lockDep lock.DependencyEntry, localPath string, selected []string) (bool, error) {
+	for _, s := range selected {
+		if s == localPath {
+			return true, nil
+		}
+		clean, pin, _ := harness.ParseIntegrityHash(s)
+		if lockDep.URL == "" || clean != lockDep.URL {
+			continue
+		}
+		if pin != "" && pin != lockDep.SHA256 {
+			return false, fmt.Errorf("%s %s is pinned to another revision than the lock file records (sha256=%s); resolving without the lock", lockDep.Field, s, lockDep.SHA256)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // lockFieldHolds reports whether a harness field value is the URL a lock
@@ -1600,24 +1729,149 @@ func lockFieldHolds(value, lockURL string) bool {
 // transitive skill dependency, recorded by resolveSkillTransitiveDeps in
 // internal/resolve as skills[<parentURL>:dep<N>].
 func isTransitiveSkillLockField(field string) bool {
+	_, ok := transitiveSkillParentURL(field)
+	return ok
+}
+
+// transitiveSkillParentURL returns the URL of the skill whose SKILL.md
+// declared the transitive dependency named by a skills[<parentURL>:dep<N>]
+// lock field.
+func transitiveSkillParentURL(field string) (string, bool) {
 	if !strings.HasPrefix(field, "skills[") || !strings.HasSuffix(field, "]") {
-		return false
+		return "", false
 	}
 	inner := field[len("skills[") : len(field)-1]
 	i := strings.LastIndex(inner, ":dep")
 	if i <= 0 {
-		return false
+		return "", false
 	}
 	n := inner[i+len(":dep"):]
 	if n == "" {
-		return false
+		return "", false
 	}
 	for _, c := range n {
 		if c < '0' || c > '9' {
-			return false
+			return "", false
 		}
 	}
-	return true
+	return inner[:i], true
+}
+
+// selectedTransitiveSkillFields returns the transitive skill lock fields
+// (skills[<parentURL>:dep<N>]) that belong to the composed harness's skill
+// graph, since a lock without --forge records every forge variant's. A skill
+// is selected when h.Skills holds its URL or cache path, or when a selected
+// skill's recorded parent field or cached SKILL.md names it. Only URL skills
+// and their dependencies are expanded, as resolve.ResolveHarness does; the
+// SKILL.md rule
+// matters because the lock keeps one field per URL, so a dependency two
+// variants share is recorded under the first variant's parent only.
+//
+// It also returns every URL a selected SKILL.md declares, so the caller can
+// replay one the lock recorded under another variant's direct skills[N]
+// field. A selected skill or dependency whose #sha256 pin differs from the
+// locked hash, or an unreadable SKILL.md, is an error: the caller resolves
+// without the lock. When transitive is false, nothing beyond the run's own
+// skills is selected.
+func selectedTransitiveSkillFields(skills []harness.SkillEntry, deps []resolve.Dependency, transitive bool) (map[string]bool, map[string]bool, error) {
+	// Only directory entries can hold a SKILL.md.
+	localPaths := make(map[string]string, len(deps))
+	lockedHashes := make(map[string]string, len(deps))
+	for _, d := range deps {
+		if d.Type == "directory" {
+			localPaths[d.URL] = d.LocalPath
+			lockedHashes[d.URL] = d.SHA256
+		}
+	}
+	selectedURLs := make(map[string]bool)
+	expanded := make(map[string]bool)
+	for _, sk := range skills {
+		if harness.IsURL(sk.Source) {
+			clean, pin, _ := harness.ParseIntegrityHash(sk.Source)
+			if clean == "" {
+				clean = sk.Source
+			}
+			// Expanding the locked SKILL.md of another revision would select
+			// that revision's dependencies.
+			if locked, ok := lockedHashes[clean]; ok && pin != "" && pin != locked {
+				return nil, nil, fmt.Errorf("skill %s is pinned to another revision than the lock file records (the lock records sha256=%s); resolving without the lock", sk.Source, locked)
+			}
+			selectedURLs[clean] = true
+			continue
+		}
+		// A skill composed to a cache path (from a base) had no dependencies
+		// resolved, so its SKILL.md is not expanded here either.
+		for _, d := range deps {
+			if d.LocalPath == sk.Source {
+				selectedURLs[d.URL] = true
+				expanded[d.URL] = true
+			}
+		}
+	}
+	replay := make(map[string]bool)
+	declared := make(map[string]bool)
+	// With transitive resolution off (--max-depth 0), resolve adds no
+	// dependencies, so replay adds none either.
+	if !transitive {
+		return replay, declared, nil
+	}
+	for changed := true; changed; {
+		changed = false
+		// Add the dependencies each selected skill's SKILL.md declares.
+		for _, u := range slices.Sorted(maps.Keys(selectedURLs)) {
+			if expanded[u] {
+				continue
+			}
+			expanded[u] = true
+			dir, ok := localPaths[u]
+			if !ok {
+				continue
+			}
+			content, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, nil, fmt.Errorf("reading SKILL.md of locked skill %s: %w", u, err)
+			}
+			meta, err := skill.ParseFrontmatter(content)
+			if err != nil {
+				return nil, nil, fmt.Errorf("locked skill %s: %w", u, err)
+			}
+			if meta == nil {
+				continue
+			}
+			for _, ref := range meta.Dependencies {
+				resolved, err := resolve.ResolveRelativeURL(u, ref)
+				if err != nil {
+					return nil, nil, fmt.Errorf("resolving dependency ref %q of locked skill %s: %w", ref, u, err)
+				}
+				if clean, pin, _ := harness.ParseIntegrityHash(resolved); clean != "" {
+					resolved = clean
+					if locked, ok := lockedHashes[clean]; ok && pin != "" && pin != locked {
+						return nil, nil, fmt.Errorf("skill %q of locked skill %s is pinned to another revision than the lock file records (the lock records sha256=%s; forge variants whose pins the lock collapsed by URL may have selected it); resolving without the lock", ref, u, locked)
+					}
+				}
+				declared[resolved] = true
+				if !selectedURLs[resolved] {
+					selectedURLs[resolved] = true
+					changed = true
+				}
+			}
+		}
+		for _, d := range deps {
+			parent, ok := transitiveSkillParentURL(d.Field)
+			if !ok || replay[d.Field] || (!selectedURLs[parent] && !selectedURLs[d.URL]) {
+				continue
+			}
+			replay[d.Field] = true
+			if !selectedURLs[d.URL] {
+				selectedURLs[d.URL] = true
+			}
+			changed = true
+		}
+	}
+	return replay, declared, nil
 }
 
 // isTreeLockField reports whether a lock dependency field names a cached
@@ -1667,6 +1921,8 @@ func lockTreeDirName(field, lockURL string) (string, error) {
 func isScriptLockField(field string) bool {
 	switch {
 	case field == "pre_script" || field == "post_script" || field == "validation_loop.script":
+		return true
+	case strings.HasPrefix(field, "api_servers[") && strings.HasSuffix(field, ".script"):
 		return true
 	case strings.HasPrefix(field, "forge.") &&
 		(strings.HasSuffix(field, ".pre_script") || strings.HasSuffix(field, ".post_script") || strings.HasSuffix(field, ".validation_loop.script")):

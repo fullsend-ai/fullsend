@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -269,7 +270,7 @@ allowed_remote_resources:
 	require.NoError(t, err)
 	require.NoError(t, h2.ResolveRelativeTo(dir))
 
-	lockResult, err := resolveFromLock(h2, entry, "fullsend lock --update", dir, nil, false, printer)
+	lockResult, err := resolveFromLock(h2, entry, "fullsend lock --update", dir, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// Verify the round-trip: agent resolved as file, skill resolved as directory.
@@ -609,7 +610,7 @@ func TestResolveFromLock_Success(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -636,7 +637,7 @@ func TestResolveFromLock_MissingCache(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", t.TempDir(), nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", t.TempDir(), nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not in cache")
 }
@@ -665,12 +666,36 @@ func TestResolveFromLock_SkillSlots(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 
 	assert.True(t, strings.HasSuffix(h.Skills[0].Source, "/content"))
 	assert.True(t, strings.HasSuffix(h.Skills[1].Source, "/content"))
+}
+
+// TestResolveFromLock_SkillPinMismatch checks that a skill whose #sha256 pin
+// differs from the locked hash fails replay instead of running the locked
+// revision: the lock keeps one pin per URL across forge variants (#8988).
+func TestResolveFromLock_SkillPinMismatch(t *testing.T) {
+	const skillURL = "https://example.com/skills/a"
+	content := []byte("skill A content")
+	root := t.TempDir()
+	require.NoError(t, fetch.CachePut(root, skillURL, content))
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "skills[0]", URL: skillURL, SHA256: fetch.ComputeSHA256(content)},
+	}}
+	otherSource := skillURL + "#sha256=" + fetch.ComputeSHA256([]byte("another revision"))
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: otherSource}},
+		AllowedRemoteResources: []string{"https://example.com/"},
+	}
+
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "pinned to another revision than the lock file records")
+	assert.Equal(t, otherSource, h.Skills[0].Source, "the run must keep its pinned URL to resolve without the lock")
 }
 
 func TestResolveFromLock_TransitiveDeps(t *testing.T) {
@@ -687,13 +712,14 @@ func TestResolveFromLock_TransitiveDeps(t *testing.T) {
 	}
 
 	h := &harness.Harness{
-		Agent:                  "agents/code.md",
-		Skills:                 []harness.SkillEntry{},
+		Agent: "agents/code.md",
+		// The transitive dependency's parent skill is part of the harness.
+		Skills:                 []harness.SkillEntry{{Source: "https://example.com/main"}},
 		AllowedRemoteResources: []string{"https://example.com/", "https://github.com/"},
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -721,13 +747,14 @@ func TestResolveFromLock_DiamondDependency(t *testing.T) {
 	h := &harness.Harness{
 		Agent: "agents/code.md",
 		Skills: []harness.SkillEntry{
+			{Source: "https://example.com/parent"},
 			{Source: "https://example.com/skills/shared.md#sha256=" + sharedHash},
 		},
 		AllowedRemoteResources: []string{"https://example.com/", "https://github.com/"},
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -764,7 +791,7 @@ func TestResolveFromLock_OverrideSlots(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -805,7 +832,7 @@ func TestResolveFromLock_OverrideSlotsPreservesExisting(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 
@@ -844,7 +871,7 @@ func TestResolveFromLock_OverrideURLRecordedUnderOtherField(t *testing.T) {
 		}},
 		AllowedRemoteResources: []string{"https://example.com/"},
 	}
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.NoError(t, err)
 
 	for key, want := range map[string][]byte{"sub-agents/x.md": agentContent, "sub-agents/y.md": forgeX} {
@@ -883,7 +910,7 @@ func TestResolveFromLock_OverrideURLMissingFromLock(t *testing.T) {
 	h := newHarness()
 	// An independent copy: no slice, map or pointer is shared with h.
 	want := newHarness()
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `skills[0]: override "sub-agents/x.md" URL `+missing+" has no entry in the lock file (it may come from an overlay that did not match at lock time); resolving without the lock")
 	assert.Equal(t, want, h, "the harness is unchanged")
@@ -909,7 +936,7 @@ func TestResolveFromLock_OverrideDoesNotCorruptSource(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	assert.Equal(t, "skills/pr-review", h.Skills[0].Source)
@@ -1042,7 +1069,7 @@ allowed_remote_resources:
 				})
 				require.NoError(t, err, e.name)
 				require.NoError(t, h.ResolveRelativeTo(dir), e.name)
-				_, err = resolveFromLock(h, e.entry, "fullsend lock --update", dir, nil, false, printer)
+				_, err = resolveFromLock(h, e.entry, "fullsend lock --update", dir, nil, false, true, printer)
 				require.NoError(t, err, e.name)
 
 				require.Len(t, h.Skills, 1, e.name)
@@ -1097,7 +1124,7 @@ func TestResolveFromLock_DirectoryType(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -1142,7 +1169,7 @@ func TestResolveFromLock_DirectoryTypeScript(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -1185,7 +1212,7 @@ func TestResolveFromLock_EmptyTypeDefaultsToFile(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.Equal(t, "file", lockResult.Deps[0].Type, "empty Type should default to file for backward compatibility")
@@ -1211,7 +1238,7 @@ func TestResolveFromLock_TransitivePolicySkipped(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -1244,7 +1271,7 @@ func TestResolveFromLock_NoPartialMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 
 	// Harness should be unchanged — no partial mutations.
@@ -1274,6 +1301,7 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 	scriptFiles := map[string][]byte{"other.sh": []byte("#!/bin/sh\n")}
 	scriptHash := fetch.ComputeTreeHash(scriptFiles)
 	scriptURL := scriptsURL + "/missing.sh"
+	apiScriptURL := scriptsURL + "/other.sh"
 
 	pluginFiles := map[string][]byte{"plugin.json": []byte(`{"name": "broken"}`)}
 	pluginHash := fetch.ComputeTreeHash(pluginFiles)
@@ -1292,6 +1320,9 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 	tests := []struct {
 		name    string
 		failing lock.DependencyEntry
+		// extra entries are applied before the failing one; each must
+		// succeed, so the failure lands mid-replay, after a write.
+		extra   []lock.DependencyEntry
 		set     func(h *harness.Harness)
 		wantErr string
 	}{
@@ -1312,6 +1343,24 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 			failing: scriptDep("validation_loop.script"),
 			set:     func(h *harness.Harness) { h.ValidationLoop.Script = scriptURL },
 			wantErr: "cached validation_loop.script",
+		},
+		{
+			name:    "api_servers script write then pre_script chmod",
+			failing: scriptDep("pre_script"),
+			extra:   []lock.DependencyEntry{{Field: "api_servers[0].script", URL: apiScriptURL, SHA256: scriptHash, Type: "directory"}},
+			set: func(h *harness.Harness) {
+				h.APIServers = append(h.APIServers, harness.APIServer{Name: "api", Script: apiScriptURL})
+				h.PreScript = scriptURL
+			},
+			wantErr: "cached pre_script",
+		},
+		{
+			name:    "api_servers script chmod",
+			failing: scriptDep("api_servers[0].script"),
+			set: func(h *harness.Harness) {
+				h.APIServers = append(h.APIServers, harness.APIServer{Name: "api", Script: scriptURL})
+			},
+			wantErr: "cached api_servers[0].script",
 		},
 		{
 			name:    "plugin chmodDirFiles",
@@ -1357,9 +1406,9 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 				return h
 			}
 
-			entry := &lock.HarnessLock{Dependencies: append(slices.Clone(commonDeps), tt.failing)}
+			entry := &lock.HarnessLock{Dependencies: append(append(slices.Clone(commonDeps), tt.extra...), tt.failing)}
 			h := newHarness()
-			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.ErrorContains(t, err, tt.wantErr)
 			assert.Equal(t, newHarness(), h, "harness must equal its input after a lock replay error")
 		})
@@ -1433,7 +1482,7 @@ func TestResolveFromLock_BaseFieldNoOp(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// All three deps should be returned (base, agent, skill).
@@ -1497,7 +1546,7 @@ func TestResolveFromLock_AgentSourceNoOp(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// All three deps should be returned.
@@ -1536,7 +1585,7 @@ func TestResolveFromLock_ValidationLoopSchema(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 
@@ -1637,6 +1686,257 @@ func TestRunLock_URLBaseOnlyDepsWithPlatform(t *testing.T) {
 	require.NotNil(t, entry)
 	require.Len(t, entry.Dependencies, 2)
 	assert.Equal(t, "base", entry.Dependencies[0].Field)
+}
+
+// setupThinChildOverForgeBase writes a thin child harness (no forge: block)
+// over a URL base that declares forge.github and forge.gitlab files, the
+// setup from docs/guides/user/customizing-with-skills.md (#8988).
+func setupThinChildOverForgeBase(t *testing.T) (dir, harnessPath, srvURL string) {
+	t.Helper()
+	baseContent := []byte(`agent: agents/shared.md
+role: test
+forge:
+  github:
+    policy: policies/github.yaml
+    host_files:
+      - src: files/gh.conf
+        dest: /tmp/gh.conf
+  gitlab:
+    policy: policies/gitlab.yaml
+`)
+	baseHash := fetch.ComputeSHA256(baseContent)
+
+	srv, policy := newLockTestServer(t, map[string][]byte{
+		"/base.yaml":            baseContent,
+		"/agents/shared.md":     []byte("# shared agent"),
+		"/policies/github.yaml": []byte("github: policy\n"),
+		"/policies/gitlab.yaml": []byte("gitlab: policy\n"),
+		"/files/gh.conf":        []byte("gh conf\n"),
+	})
+
+	dir = t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	harnessPath = filepath.Join(dir, "harness", "thin.yaml")
+	childContent := fmt.Sprintf("base: \"%s/base.yaml#sha256=%s\"\n", srv.URL, baseHash)
+	require.NoError(t, os.WriteFile(harnessPath, []byte(childContent), 0o644))
+
+	orgConfig := fmt.Sprintf("allowed_remote_resources:\n  - \"%s/\"\n", srv.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(orgConfig), 0o644))
+
+	fetch.DefaultPolicy = policy
+	t.Cleanup(func() { fetch.DefaultPolicy = fetch.FetchPolicy{} })
+	return dir, harnessPath, srv.URL
+}
+
+// lockedFields returns the lock entry's dependency fields keyed by URL.
+func lockedFields(t *testing.T, dir, agentName string) map[string]string {
+	t.Helper()
+	lf, err := lock.Load(filepath.Join(dir, "lock.yaml"))
+	require.NoError(t, err)
+	require.NotNil(t, lf)
+	entry := lf.Lookup(agentName)
+	require.NotNil(t, entry)
+	fields := make(map[string]string, len(entry.Dependencies))
+	for _, dep := range entry.Dependencies {
+		fields[dep.URL] = dep.Field
+	}
+	return fields
+}
+
+// loadThinChildOffline composes the harness as fullsend run --forge github
+// does with no network access, so base files must come from the cache.
+func loadThinChildOffline(dir, harnessPath, srvURL string) (*harness.Harness, error) {
+	policy := fetch.DefaultPolicy
+	policy.Offline = true
+	h, _, err := harness.LoadWithBase(context.Background(), harnessPath, harness.ComposeOpts{
+		WorkspaceRoot: dir,
+		FetchPolicy:   policy,
+		ForgePlatform: "github",
+		OrgAllowlist:  []string{srvURL + "/"},
+	})
+	return h, err
+}
+
+func TestRunLock_ThinChildLocksBaseForgeVariants(t *testing.T) {
+	dir, harnessPath, srvURL := setupThinChildOverForgeBase(t)
+	printer := ui.New(io.Discard)
+
+	require.NoError(t, runLock(context.Background(), "thin", dir, "", false, resolveFlags{}, printer))
+
+	assert.Equal(t, map[string]string{
+		srvURL + "/base.yaml":            "base",
+		srvURL + "/agents/shared.md":     "agent",
+		srvURL + "/policies/github.yaml": "forge.github.policy",
+		srvURL + "/files/gh.conf":        "forge.github.host_files[0].src",
+		srvURL + "/policies/gitlab.yaml": "forge.gitlab.policy",
+	}, lockedFields(t, dir, "thin"))
+
+	h, err := loadThinChildOffline(dir, harnessPath, srvURL)
+	require.NoError(t, err)
+	policyData, err := os.ReadFile(h.Policy)
+	require.NoError(t, err)
+	assert.Equal(t, "github: policy\n", string(policyData))
+	require.Len(t, h.HostFiles, 1)
+	hostData, err := os.ReadFile(h.HostFiles[0].Src)
+	require.NoError(t, err)
+	assert.Equal(t, "gh conf\n", string(hostData))
+}
+
+// TestRunLock_ThinChildLockHintsPinBaseForgeFiles checks that the lock hints
+// (the stale-entry hint in fullsend run, which suggests fullsend lock, and the
+// offline "not in cache" errors, which suggest fullsend lock first) pin a
+// base forge file when followed without --forge. A --forge gitlab lock stands
+// in for an entry that is missing the github variant.
+func TestRunLock_ThinChildLockHintsPinBaseForgeFiles(t *testing.T) {
+	githubFields := []string{"forge.github.policy", "forge.github.host_files[0].src"}
+
+	t.Run("lock after stale entry", func(t *testing.T) {
+		dir, harnessPath, srvURL := setupThinChildOverForgeBase(t)
+		printer := ui.New(io.Discard)
+		require.NoError(t, runLock(context.Background(), "thin", dir, "gitlab", false, resolveFlags{}, printer))
+
+		data, err := os.ReadFile(harnessPath)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(harnessPath, append(data, []byte("# edited\n")...), 0o644))
+
+		require.NoError(t, runLock(context.Background(), "thin", dir, "", false, resolveFlags{}, printer))
+		fields := lockedFields(t, dir, "thin")
+		for _, field := range githubFields {
+			assert.Contains(t, slices.Collect(maps.Values(fields)), field)
+		}
+		_, err = loadThinChildOffline(dir, harnessPath, srvURL)
+		require.NoError(t, err)
+	})
+
+	t.Run("lock --update after offline cache miss", func(t *testing.T) {
+		dir, harnessPath, srvURL := setupThinChildOverForgeBase(t)
+		printer := ui.New(io.Discard)
+		require.NoError(t, runLock(context.Background(), "thin", dir, "gitlab", false, resolveFlags{}, printer))
+
+		_, err := loadThinChildOffline(dir, harnessPath, srvURL)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "forge.github.policy")
+		assert.Contains(t, err.Error(), "run fullsend lock --update first")
+
+		require.NoError(t, runLock(context.Background(), "thin", dir, "", true, resolveFlags{}, printer))
+		fields := lockedFields(t, dir, "thin")
+		for _, field := range githubFields {
+			assert.Contains(t, slices.Collect(maps.Values(fields)), field)
+		}
+		_, err = loadThinChildOffline(dir, harnessPath, srvURL)
+		require.NoError(t, err)
+	})
+}
+
+// TestRunLock_ChildForgeKeysLimitBaseVariants checks that a child with its
+// own forge block locks only its own platforms: a run on a platform the child
+// does not list fails in ResolveForge, so the base's other platforms are not
+// locked (and locking them would fail).
+func TestRunLock_ChildForgeKeysLimitBaseVariants(t *testing.T) {
+	dir, harnessPath, srvURL := setupThinChildOverForgeBase(t)
+	data, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(harnessPath, append(data, []byte("forge:\n  gitlab:\n    model: opus\n")...), 0o644))
+
+	require.NoError(t, runLock(context.Background(), "thin", dir, "", false, resolveFlags{}, ui.New(io.Discard)))
+
+	fields := lockedFields(t, dir, "thin")
+	assert.Equal(t, "forge.gitlab.policy", fields[srvURL+"/policies/gitlab.yaml"])
+	assert.NotContains(t, fields, srvURL+"/policies/github.yaml")
+}
+
+// TestRunLock_ThinChildReplaysOnlySelectedPlatformURLResources locks a thin
+// child over a base whose forge.github and forge.gitlab variants declare
+// distinct absolute-URL providers and profiles. Composition promotes those URLs
+// into the top-level lists, so the lock records them with no forge prefix; a
+// GitHub replay must still attach and import only the GitHub resources (#8988).
+func TestRunLock_ThinChildReplaysOnlySelectedPlatformURLResources(t *testing.T) {
+	ghProvider := []byte("name: gh-provider\ntype: github\n")
+	glProvider := []byte("name: gl-provider\ntype: gitlab\n")
+	ghProfile := []byte("id: gh-profile\nshell: bash\n")
+	glProfile := []byte("id: gl-profile\nshell: bash\n")
+
+	// The map is read per request, so the base can be added once srv.URL is
+	// known and can name the provider and profile URLs.
+	contents := map[string][]byte{
+		"/agents/shared.md":     []byte("# shared agent"),
+		"/providers/gh.yaml":    ghProvider,
+		"/providers/gl.yaml":    glProvider,
+		"/profiles/gh.yaml":     ghProfile,
+		"/profiles/gl.yaml":     glProfile,
+		"/policies/github.yaml": []byte("github: policy\n"),
+		"/policies/gitlab.yaml": []byte("gitlab: policy\n"),
+	}
+	srv, policy := newLockTestServer(t, contents)
+	baseContent := []byte(fmt.Sprintf(`agent: agents/shared.md
+role: test
+forge:
+  github:
+    policy: policies/github.yaml
+    providers:
+      - %[1]s/providers/gh.yaml#sha256=%[2]s
+    openshell:
+      profiles:
+        - %[1]s/profiles/gh.yaml#sha256=%[4]s
+  gitlab:
+    policy: policies/gitlab.yaml
+    providers:
+      - %[1]s/providers/gl.yaml#sha256=%[3]s
+    openshell:
+      profiles:
+        - %[1]s/profiles/gl.yaml#sha256=%[5]s
+`, srv.URL, fetch.ComputeSHA256(ghProvider), fetch.ComputeSHA256(glProvider), fetch.ComputeSHA256(ghProfile), fetch.ComputeSHA256(glProfile)))
+	contents["/base.yaml"] = baseContent
+
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	harnessPath := filepath.Join(dir, "harness", "thin.yaml")
+	childContent := fmt.Sprintf("base: \"%s/base.yaml#sha256=%s\"\n", srv.URL, fetch.ComputeSHA256(baseContent))
+	require.NoError(t, os.WriteFile(harnessPath, []byte(childContent), 0o644))
+	orgConfig := fmt.Sprintf("allowed_remote_resources:\n  - \"%s/\"\n", srv.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(orgConfig), 0o644))
+	fetch.DefaultPolicy = policy
+	t.Cleanup(func() { fetch.DefaultPolicy = fetch.FetchPolicy{} })
+
+	printer := ui.New(io.Discard)
+	for _, update := range []bool{false, true} {
+		t.Run(fmt.Sprintf("update=%v", update), func(t *testing.T) {
+			require.NoError(t, runLock(context.Background(), "thin", dir, "", update, resolveFlags{}, printer))
+
+			lf, err := lock.Load(filepath.Join(dir, "lock.yaml"))
+			require.NoError(t, err)
+			require.NotNil(t, lf)
+			entry := lf.Lookup("thin")
+			require.NotNil(t, entry)
+			// Both platforms' resources are locked.
+			for _, path := range []string{"/providers/gh.yaml", "/providers/gl.yaml", "/profiles/gh.yaml", "/profiles/gl.yaml"} {
+				require.NotNil(t, entry.LookupDep(srv.URL+path), path)
+			}
+
+			h, err := loadThinChildOffline(dir, harnessPath, srv.URL)
+			require.NoError(t, err)
+			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", dir, []string{srv.URL + "/"}, true, true, printer)
+			require.NoError(t, err)
+
+			// Every entry is still verified against the cache.
+			for _, path := range []string{"/providers/gh.yaml", "/providers/gl.yaml", "/profiles/gh.yaml", "/profiles/gl.yaml"} {
+				var found bool
+				for _, d := range lockResult.Deps {
+					found = found || d.URL == srv.URL+path
+				}
+				assert.True(t, found, path)
+			}
+			var providerNames, profileIDs []string
+			for _, p := range lockResult.Providers {
+				providerNames = append(providerNames, p.Def.Name)
+			}
+			for _, p := range lockResult.Profiles {
+				profileIDs = append(profileIDs, p.ID)
+			}
+			assert.Equal(t, []string{"gh-provider"}, providerNames)
+			assert.Equal(t, []string{"gh-profile"}, profileIDs)
+		})
+	}
 }
 
 func TestRunLock_URLRefsNoOrgConfigError(t *testing.T) {
@@ -1881,7 +2181,7 @@ func TestResolveFromLock_ProfileReconstruction(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	require.Len(t, lockResult.Profiles, 1)
@@ -1942,7 +2242,7 @@ func TestResolveFromLock_ProfileSymlinkError(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "naming cached profile")
 }
@@ -1973,7 +2273,7 @@ func TestResolveFromLock_ProfileEmptyID(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no id")
 }
@@ -2002,7 +2302,7 @@ func TestResolveFromLock_ProviderReconstruction(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Providers, 1)
 	assert.Equal(t, "my-provider", lockResult.Providers[0].Def.Name)
@@ -2034,7 +2334,7 @@ func TestResolveFromLock_ProviderMissingName(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no name")
 }
@@ -2063,7 +2363,7 @@ func TestResolveFromLock_ProviderMissingType(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no type")
 }
@@ -2092,7 +2392,7 @@ func TestResolveFromLock_ProviderLiteralCredentialWarning(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.NotEmpty(t, lockResult.Deps[0].Warning)
@@ -2124,7 +2424,7 @@ func TestResolveFromLock_RejectsDisallowedURL(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no longer in allowed_remote_resources")
 	assert.Contains(t, err.Error(), "example.com")
@@ -2157,7 +2457,7 @@ func TestResolveFromLock_OrgAllowlistFallback(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, []string{"https://example.com/"}, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, []string{"https://example.com/"}, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.Equal(t, "agent", lockResult.Deps[0].Field)
@@ -2190,7 +2490,7 @@ func TestResolveFromLock_EmptyAllowlistDeniesURLs(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no longer in allowed_remote_resources")
 }
@@ -2228,7 +2528,7 @@ func TestResolveFromLock_PluginMalformedFieldError(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot parse plugin index")
 }
@@ -2265,7 +2565,7 @@ func TestResolveFromLock_PluginOutOfRangeError(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "out of range")
 }
@@ -2307,7 +2607,7 @@ func TestResolveFromLock_PluginExecutablePermissions(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2354,7 +2654,7 @@ func TestResolveFromLock_PluginSlots(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2398,7 +2698,7 @@ func TestResolveFromLock_PluginSharedURLWithSkill(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2446,7 +2746,7 @@ func TestResolveFromLock_PluginRawContentURL(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2500,7 +2800,7 @@ func TestResolveFromLock_SkillRawContentURL(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 2)
 	assert.Equal(t, []harness.SkillEntry{{Source: "skills/pr-review"}, {Source: "skills/code-review"}}, h.Skills)
@@ -2556,7 +2856,7 @@ func TestResolveFromLock_ForgeScopedSkillNoMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2606,7 +2906,7 @@ func TestResolveFromLock_OverlayScopedSkillNoMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2647,7 +2947,7 @@ func TestResolveFromLock_OverlayScriptNoMutation(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2689,7 +2989,7 @@ func TestResolveFromLock_OverlayProviderParsed(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2733,7 +3033,7 @@ func TestResolveFromLock_OverlayProfileParsed(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 
@@ -2744,6 +3044,526 @@ func TestResolveFromLock_OverlayProfileParsed(t *testing.T) {
 
 	// Should not be appended to Skills
 	assert.Len(t, h.Skills, 0)
+}
+
+// A lock that records per-forge providers and profiles (a thin child over a
+// base declaring forge.github and forge.gitlab variants, #8988) must replay
+// only the variant the composed harness selects: a GitHub run must not attach
+// or import the GitLab-only provider or profile. The selected variant is
+// covered in both forms the harness can hold: the pinned URL, and the cache
+// content path LoadWithBase leaves for base-composed files.
+func TestResolveFromLock_ForgeVariantsReplayOnlySelectedPlatform(t *testing.T) {
+	const prefix = "https://raw.githubusercontent.com/fullsend-ai/agents/abc123/"
+	ghProvider := []byte("name: gh-provider\ntype: github\n")
+	glProvider := []byte("name: gl-provider\ntype: gitlab\n")
+	ghProfile := []byte("id: gh-profile\nshell: bash\n")
+	glProfile := []byte("id: gl-profile\nshell: bash\n")
+
+	root := t.TempDir()
+	type locked struct {
+		field, url string
+		content    []byte
+	}
+	items := []locked{
+		{"forge.github.providers[0]", prefix + "providers/gh.yaml", ghProvider},
+		{"forge.gitlab.providers[0]", prefix + "providers/gl.yaml", glProvider},
+		{"forge.github.openshell.profiles[0]", prefix + "profiles/gh.yaml", ghProfile},
+		{"forge.gitlab.openshell.profiles[0]", prefix + "profiles/gl.yaml", glProfile},
+	}
+	entry := &lock.HarnessLock{}
+	for _, it := range items {
+		require.NoError(t, fetch.CachePut(root, it.url, it.content))
+		entry.Dependencies = append(entry.Dependencies, lock.DependencyEntry{
+			Field: it.field, URL: it.url, SHA256: fetch.ComputeSHA256(it.content), Type: "file",
+		})
+	}
+	contentPath := func(content []byte) string {
+		p, err := fetch.CachePath(root, fetch.ComputeSHA256(content))
+		require.NoError(t, err)
+		return filepath.Join(p, "content")
+	}
+
+	tests := []struct {
+		name      string
+		providers []string
+		profiles  []string
+	}{
+		{
+			name:      "selected by URL",
+			providers: []string{prefix + "providers/gh.yaml#sha256=" + fetch.ComputeSHA256(ghProvider)},
+			profiles:  []string{prefix + "profiles/gh.yaml"},
+		},
+		{
+			name:      "selected by cache path",
+			providers: []string{contentPath(ghProvider)},
+			profiles:  []string{contentPath(ghProfile)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &harness.Harness{
+				Agent:                  "agents/code.md",
+				Providers:              tt.providers,
+				OpenShell:              &harness.OpenShellConfig{Profiles: tt.profiles},
+				AllowedRemoteResources: []string{"https://raw.githubusercontent.com/fullsend-ai/"},
+			}
+			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+			require.NoError(t, err)
+
+			// Every entry is still verified against the cache.
+			assert.Len(t, lockResult.Deps, len(items))
+
+			var providerNames []string
+			for _, p := range lockResult.Providers {
+				providerNames = append(providerNames, p.Def.Name)
+			}
+			var profileIDs []string
+			for _, p := range lockResult.Profiles {
+				profileIDs = append(profileIDs, p.ID)
+			}
+			assert.NotContains(t, providerNames, "gl-provider")
+			assert.NotContains(t, profileIDs, "gl-profile")
+			if tt.name == "selected by URL" {
+				assert.Equal(t, []string{"gh-provider"}, providerNames)
+				assert.Equal(t, []string{"gh-profile"}, profileIDs)
+			}
+		})
+	}
+}
+
+// TestResolveFromLock_ForgeVariantsReplayOnlySelectedTransitiveSkills checks
+// that the transitive skills the lock records for a platform the run did not
+// select are verified but not added to the run's skills (#8988). Nested
+// dependencies are recorded before their parent, as resolve does.
+func TestResolveFromLock_ForgeVariantsReplayOnlySelectedTransitiveSkills(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+
+	type skill struct{ name, field string }
+	urlOf := func(name string) string { return prefix + name }
+	hashes := make(map[string]string)
+	files := make(map[string]map[string][]byte)
+	for _, name := range []string{"gh-skill", "gh-dep", "gh-nested", "gl-skill", "gl-dep"} {
+		files[name] = map[string][]byte{"SKILL.md": []byte("---\nname: " + name + "\n---\n")}
+		hashes[name] = fetch.ComputeTreeHash(files[name])
+		_, err := fetch.CachePutDir(root, urlOf(name), files[name])
+		require.NoError(t, err)
+	}
+	var deps []lock.DependencyEntry
+	for _, s := range []skill{
+		{"gh-skill", "skills[0]"},
+		{"gh-nested", "skills[" + urlOf("gh-dep") + ":dep0]"},
+		{"gh-dep", "skills[" + urlOf("gh-skill") + ":dep0]"},
+		{"gl-skill", "skills[0]"},
+		{"gl-dep", "skills[" + urlOf("gl-skill") + ":dep0]"},
+	} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	treePath, _, err := fetch.CacheGetDir(root, hashes["gh-skill"])
+	require.NoError(t, err)
+	namedPath, err := fetch.CacheNamedSymlink(treePath, "gh-skill")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		source string
+		want   []string
+	}{
+		{"selected by URL", urlOf("gh-skill"), []string{"gh-skill", "gh-dep", "gh-nested"}},
+		{"selected by cache path", namedPath, []string{"gh-skill", "gh-dep", "gh-nested"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := &harness.Harness{
+				Agent:                  "agents/code.md",
+				Skills:                 []harness.SkillEntry{{Source: tt.source}},
+				AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+			}
+			lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+			require.NoError(t, err)
+			// Every entry is still verified against the cache.
+			assert.Len(t, lockResult.Deps, len(deps))
+
+			var names []string
+			for _, s := range h.Skills {
+				names = append(names, filepath.Base(s.Source))
+			}
+			assert.ElementsMatch(t, tt.want, names)
+		})
+	}
+}
+
+// TestResolveFromLock_ForgeVariantsSharedTransitiveSkill checks that a
+// transitive skill shared by two forge variants' skills is replayed for the
+// later variant although the lock, which deduplicates dependencies by URL,
+// records it under the first variant's parent only (#8988). Its nested
+// dependencies follow, and a dependency only the other variant declares stays
+// verification-only.
+func TestResolveFromLock_ForgeVariantsSharedTransitiveSkill(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+
+	urlOf := func(name string) string { return prefix + name }
+	frontmatter := map[string]string{
+		"gh-skill": "---\nname: gh-skill\ndependencies:\n  - ../skills/shared\n  - ../skills/gh-only\n---\n",
+		"gl-skill": "---\nname: gl-skill\ndependencies:\n  - ../skills/shared\n---\n",
+		"shared":   "---\nname: shared\ndependencies:\n  - ../skills/nested\n---\n",
+		"nested":   "---\nname: nested\n---\n",
+		"gh-only":  "---\nname: gh-only\n---\n",
+	}
+	hashes := make(map[string]string)
+	files := make(map[string]map[string][]byte)
+	for name, md := range frontmatter {
+		files[name] = map[string][]byte{"SKILL.md": []byte(md)}
+		hashes[name] = fetch.ComputeTreeHash(files[name])
+		_, err := fetch.CachePutDir(root, urlOf(name), files[name])
+		require.NoError(t, err)
+	}
+	// The shared skill is recorded under the github parent only, and its
+	// nested dependency before it, as resolve does.
+	var deps []lock.DependencyEntry
+	for _, s := range []struct{ name, field string }{
+		{"gh-skill", "skills[0]"},
+		{"nested", "skills[" + urlOf("shared") + ":dep0]"},
+		{"shared", "skills[" + urlOf("gh-skill") + ":dep0]"},
+		{"gh-only", "skills[" + urlOf("gh-skill") + ":dep1]"},
+		{"gl-skill", "skills[0]"},
+	} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	assert.Len(t, lockResult.Deps, len(deps))
+
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.ElementsMatch(t, []string{"gl-skill", "shared", "nested"}, names)
+}
+
+// lockSkillTreeFixture caches SKILL.md-only skill trees under prefix+name and
+// returns their lock entries' content hashes and file lists.
+func lockSkillTreeFixture(t *testing.T, root, prefix string, frontmatter map[string]string) (hashes map[string]string, files map[string]map[string][]byte) {
+	t.Helper()
+	hashes = make(map[string]string)
+	files = make(map[string]map[string][]byte)
+	for name, md := range frontmatter {
+		files[name] = map[string][]byte{"SKILL.md": []byte(md)}
+		hashes[name] = fetch.ComputeTreeHash(files[name])
+		_, err := fetch.CachePutDir(root, prefix+name, files[name])
+		require.NoError(t, err)
+	}
+	return hashes, files
+}
+
+// TestResolveFromLock_ForgeVariantsDependencyListedDirectlyByOtherVariant
+// checks that a skill one forge variant lists directly and another variant's
+// skill depends on is replayed for the second variant although the lock
+// records it under the first variant's direct field only (#8988).
+func TestResolveFromLock_ForgeVariantsDependencyListedDirectlyByOtherVariant(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	urlOf := func(name string) string { return prefix + name }
+	hashes, files := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"a":        "---\nname: a\n---\n",
+		"gl-skill": "---\nname: gl-skill\ndependencies:\n  - ../skills/a\n---\n",
+	})
+	var deps []lock.DependencyEntry
+	for _, s := range []struct{ name, field string }{
+		{"a", "skills[0]"},
+		{"gl-skill", "skills[0]"},
+	} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"gl-skill", "a"}, names)
+}
+
+// TestResolveFromLock_NoTransitiveSkipsSkillDependencies replays the same lock
+// with transitive resolution off (--max-depth 0): resolve would not expand
+// gl-skill's SKILL.md, so replay must not add a, which only another forge
+// variant lists directly.
+func TestResolveFromLock_NoTransitiveSkipsSkillDependencies(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	urlOf := func(name string) string { return prefix + name }
+	hashes, files := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"a":        "---\nname: a\n---\n",
+		"b":        "---\nname: b\n---\n",
+		"gl-skill": "---\nname: gl-skill\ndependencies:\n  - ../skills/a\n  - ../skills/b\n---\n",
+	})
+	// a is another variant's direct skill; b is recorded as gl-skill's own
+	// dependency. Neither is resolved at --max-depth 0.
+	fields := map[string]string{"a": "skills[0]", "gl-skill": "skills[0]", "b": "skills[" + urlOf("gl-skill") + ":dep1]"}
+	var deps []lock.DependencyEntry
+	for _, name := range []string{"a", "gl-skill", "b"} {
+		deps = append(deps, lock.DependencyEntry{
+			Field: fields[name], URL: urlOf(name), SHA256: hashes[name], Type: "directory",
+			Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[name]["SKILL.md"])}},
+		})
+	}
+	entry := &lock.HarnessLock{Dependencies: deps}
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, false, ui.New(io.Discard))
+	require.NoError(t, err)
+
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"gl-skill"}, names)
+}
+
+// TestResolveFromLock_URLSkillAtAnotherVariantsSlot checks that a URL skill the
+// lock recorded at another forge variant's skills[N] index is still replayed
+// from its cached path rather than dropped (#8985).
+func TestResolveFromLock_URLSkillAtAnotherVariantsSlot(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"xskill": "---\nname: xskill\n---\n",
+		"yskill": "---\nname: yskill\n---\n",
+	})
+	// github lists [yskill] and gitlab [xskill, yskill]; github is locked first.
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "skills[0]", URL: prefix + "yskill", SHA256: hashes["yskill"], Type: "directory"},
+		{Field: "skills[0]", URL: prefix + "xskill", SHA256: hashes["xskill"], Type: "directory"},
+	}}
+	h := &harness.Harness{
+		Agent: "agents/code.md",
+		Skills: []harness.SkillEntry{
+			{Source: prefix + "xskill#sha256=" + hashes["xskill"]},
+			{Source: prefix + "yskill#sha256=" + hashes["yskill"]},
+		},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"xskill", "yskill"}, names)
+}
+
+// TestResolveFromLock_TransitiveSkillAlreadyHeldNotDuplicated checks that a
+// transitive skill the run already holds by cache path is not appended again.
+func TestResolveFromLock_TransitiveSkillAlreadyHeldNotDuplicated(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"parent": "---\nname: parent\ndependencies:\n  - ../skills/dep\n---\n",
+		"dep":    "---\nname: dep\n---\n",
+	})
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "skills[" + prefix + "parent:dep0]", URL: prefix + "dep", SHA256: hashes["dep"], Type: "directory"},
+		{Field: "skills[0]", URL: prefix + "parent", SHA256: hashes["parent"], Type: "directory"},
+	}}
+	treePath, _, err := fetch.CacheGetDir(root, hashes["dep"])
+	require.NoError(t, err)
+	depPath, err := fetch.CacheNamedSymlink(treePath, "dep")
+	require.NoError(t, err)
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: prefix + "parent"}, {Source: depPath}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	var names []string
+	for _, s := range h.Skills {
+		names = append(names, filepath.Base(s.Source))
+	}
+	assert.Equal(t, []string{"parent", "dep"}, names)
+}
+
+// TestResolveFromLock_CachePathSkillDependenciesNotExpanded checks that a
+// skill composed to a cache path (from a base) does not pull in the
+// dependencies its SKILL.md declares, which resolve never expands for it,
+// even when another variant's entry holds one of them.
+func TestResolveFromLock_CachePathSkillDependenciesNotExpanded(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+		"base-skill": "---\nname: base-skill\ndependencies:\n  - ../skills/other\n---\n",
+		"other":      "---\nname: other\n---\n",
+	})
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "forge.github.skills[0]", URL: prefix + "base-skill", SHA256: hashes["base-skill"], Type: "directory"},
+		{Field: "skills[0]", URL: prefix + "other", SHA256: hashes["other"], Type: "directory"},
+	}}
+	treePath, _, err := fetch.CacheGetDir(root, hashes["base-skill"])
+	require.NoError(t, err)
+	namedPath, err := fetch.CacheNamedSymlink(treePath, "base-skill")
+	require.NoError(t, err)
+
+	h := &harness.Harness{
+		Agent:                  "agents/code.md",
+		Skills:                 []harness.SkillEntry{{Source: namedPath}},
+		AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+	}
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	require.Len(t, h.Skills, 1)
+	assert.Equal(t, namedPath, h.Skills[0].Source)
+}
+
+// TestResolveFromLock_TransitiveSkillPinMismatch checks that a selected skill
+// whose SKILL.md pins a dependency to another revision than the lock records
+// fails replay, because the lock collapses variants naming one URL to the
+// first pin recorded (#8988).
+func TestResolveFromLock_TransitiveSkillPinMismatch(t *testing.T) {
+	const prefix = "https://github.com/fullsend-ai/agents/tree/main/skills/"
+	root := t.TempDir()
+	urlOf := func(name string) string { return prefix + name }
+	otherPin := fetch.ComputeSHA256([]byte("another revision"))
+	sharedPin := fetch.ComputeTreeHash(map[string][]byte{"SKILL.md": []byte("---\nname: shared\n---\n")})
+
+	run := func(t *testing.T, glPin string) (*harness.Harness, error) {
+		t.Helper()
+		hashes, files := lockSkillTreeFixture(t, root, prefix, map[string]string{
+			"gh-skill": "---\nname: gh-skill\ndependencies:\n  - \"../skills/shared\"\n---\n",
+			"gl-skill": "---\nname: gl-skill\ndependencies:\n  - \"../skills/shared#sha256=" + glPin + "\"\n---\n",
+			"shared":   "---\nname: shared\n---\n",
+		})
+		var deps []lock.DependencyEntry
+		for _, s := range []struct{ name, field string }{
+			{"gh-skill", "skills[0]"},
+			{"shared", "skills[" + urlOf("gh-skill") + ":dep0]"},
+			{"gl-skill", "skills[0]"},
+		} {
+			deps = append(deps, lock.DependencyEntry{
+				Field: s.field, URL: urlOf(s.name), SHA256: hashes[s.name], Type: "directory",
+				Files: []lock.FileEntry{{Path: "SKILL.md", SHA256: fetch.ComputeSHA256(files[s.name]["SKILL.md"])}},
+			})
+		}
+		h := &harness.Harness{
+			Agent:                  "agents/code.md",
+			Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill")}},
+			AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+		}
+		_, err := resolveFromLock(h, &lock.HarnessLock{Dependencies: deps}, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+		return h, err
+	}
+
+	t.Run("mismatched pin", func(t *testing.T) {
+		_, err := run(t, otherPin)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pinned to another revision")
+	})
+	t.Run("matching pin", func(t *testing.T) {
+		h, err := run(t, sharedPin)
+		require.NoError(t, err)
+		require.Len(t, h.Skills, 2)
+		assert.Equal(t, "gl-skill", filepath.Base(h.Skills[0].Source))
+		assert.Equal(t, "shared", filepath.Base(h.Skills[1].Source))
+	})
+	t.Run("selected skill pinned to another revision", func(t *testing.T) {
+		// The run's own skill pins a revision the lock did not record, so
+		// expanding the locked SKILL.md would select another revision's
+		// dependencies.
+		hashes, _ := lockSkillTreeFixture(t, root, prefix, map[string]string{
+			"gl-skill": "---\nname: gl-skill\n---\n",
+		})
+		entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+			{Field: "skills[0]", URL: urlOf("gl-skill"), SHA256: hashes["gl-skill"], Type: "directory"},
+		}}
+		h := &harness.Harness{
+			Agent:                  "agents/code.md",
+			Skills:                 []harness.SkillEntry{{Source: urlOf("gl-skill") + "#sha256=" + otherPin}},
+			AllowedRemoteResources: []string{"https://github.com/fullsend-ai/"},
+		}
+		_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pinned to another revision")
+	})
+}
+
+// TestResolveFromLock_ForgeEntryPinMismatch checks that a provider or profile
+// whose declared #sha256 pin differs from the locked hash fails replay: the
+// lock collapses forge variants naming one URL to the first pin recorded, so
+// replaying it would run another revision's bytes (#8988).
+func TestResolveFromLock_ForgeEntryPinMismatch(t *testing.T) {
+	const prefix = "https://raw.githubusercontent.com/fullsend-ai/agents/abc123/"
+	provider := []byte("name: shared-provider\ntype: github\n")
+	profile := []byte("id: shared-profile\nshell: bash\n")
+	otherPin := fetch.ComputeSHA256([]byte("another revision"))
+
+	root := t.TempDir()
+	items := []struct {
+		field, url string
+		content    []byte
+	}{
+		{"forge.github.providers[0]", prefix + "providers/shared.yaml", provider},
+		{"forge.github.openshell.profiles[0]", prefix + "profiles/shared.yaml", profile},
+	}
+	entry := &lock.HarnessLock{}
+	for _, it := range items {
+		require.NoError(t, fetch.CachePut(root, it.url, it.content))
+		entry.Dependencies = append(entry.Dependencies, lock.DependencyEntry{
+			Field: it.field, URL: it.url, SHA256: fetch.ComputeSHA256(it.content), Type: "file",
+		})
+	}
+
+	newHarness := func(providerPin, profilePin string) *harness.Harness {
+		return &harness.Harness{
+			Agent:                  "agents/code.md",
+			Providers:              []string{items[0].url + "#sha256=" + providerPin},
+			OpenShell:              &harness.OpenShellConfig{Profiles: []string{items[1].url + "#sha256=" + profilePin}},
+			AllowedRemoteResources: []string{"https://raw.githubusercontent.com/fullsend-ai/"},
+		}
+	}
+	locked := []string{fetch.ComputeSHA256(provider), fetch.ComputeSHA256(profile)}
+
+	_, err := resolveFromLock(newHarness(locked[0], locked[1]), entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+
+	_, err = resolveFromLock(newHarness(otherPin, locked[1]), entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "forge.github.providers[0]")
+	assert.Contains(t, err.Error(), "pinned to another revision")
+
+	_, err = resolveFromLock(newHarness(locked[0], otherPin), entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "forge.github.openshell.profiles[0]")
 }
 
 func TestResolveFromLock_SkillRepoRootURLRejected(t *testing.T) {
@@ -2779,7 +3599,7 @@ func TestResolveFromLock_SkillRepoRootURLRejected(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "skills[0]: URL must point to a directory inside the repo, not the repo root")
 }
@@ -2817,7 +3637,7 @@ func TestResolveFromLock_PluginInvalidBasenameRejected(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "contains invalid characters")
 }
@@ -2949,7 +3769,7 @@ func TestResolveFromLock_LocalPathsSurviveStrip(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 
 	// Local-path profile must survive the strip.
@@ -2998,7 +3818,7 @@ func TestResolveFromLock_ProfileAndProviderReconstruction(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, printer)
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
 	require.Len(t, lockResult.Profiles, 1)
 	assert.Equal(t, "anthropic", lockResult.Profiles[0].ID)
@@ -3102,7 +3922,7 @@ func testURLBaseHostFileReplay(t *testing.T, hostFilesBlock, wantField string) {
 	hostFilesBefore := append([]harness.HostFile(nil), h.HostFiles...)
 	skillsBefore := append([]harness.SkillEntry(nil), h.Skills...)
 
-	_, err = resolveFromLock(h, entry, "fullsend lock --update", dir, orgAllowlist, false, printer)
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", dir, orgAllowlist, false, true, printer)
 	require.NoError(t, err)
 
 	assert.Equal(t, skillsBefore, h.Skills, "host_files lock entries must not be appended as skills")
@@ -3129,7 +3949,7 @@ func TestResolveFromLock_UnknownFieldNotSkill(t *testing.T) {
 		AllowedRemoteResources: []string{"https://example.com/"},
 	}
 
-	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, ui.New(os.Stdout))
+	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(os.Stdout))
 	require.NoError(t, err)
 	require.Len(t, lockResult.Deps, 1)
 	assert.Empty(t, h.Skills)
@@ -3149,4 +3969,40 @@ func TestIsTransitiveSkillLockField(t *testing.T) {
 	} {
 		assert.Equal(t, want, isTransitiveSkillLockField(field), field)
 	}
+}
+
+// An api_servers[N].script lock entry replaces a harness field that still
+// holds its URL with the cached, executable copy, and leaves any other value
+// alone (the replay write path itself — the LoadWithBase-based
+// replay tests resolve the script to a cache path before replay, so they never
+// reach the write).
+func TestResolveFromLock_APIServerScriptEntryReplacesURLHolder(t *testing.T) {
+	content := []byte("#!/bin/sh\necho base api\n")
+	hash := fetch.ComputeSHA256(content)
+	root := t.TempDir()
+	require.NoError(t, fetch.CachePut(root, "https://example.com/scripts/api.sh", content))
+
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "api_servers[0].script", URL: "https://example.com/scripts/api.sh", SHA256: hash},
+	}}
+	newHarness := func(script string) *harness.Harness {
+		return &harness.Harness{
+			APIServers:             []harness.APIServer{{Name: "api", Script: script}},
+			AllowedRemoteResources: []string{"https://example.com/"},
+		}
+	}
+
+	h := newHarness("https://example.com/scripts/api.sh#sha256=" + hash)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	assert.False(t, harness.IsURL(h.APIServers[0].Script), "the URL holder is replaced by the cached copy")
+	info, err := os.Stat(h.APIServers[0].Script)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&0o111, "a replaced api server script is executable")
+
+	h = newHarness("/work/scripts/api.sh")
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	assert.Equal(t, "/work/scripts/api.sh", h.APIServers[0].Script,
+		"a local path the lock entry does not name is left alone")
 }

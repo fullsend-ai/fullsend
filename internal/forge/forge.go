@@ -162,7 +162,9 @@ const (
 
 	// Jira credentials (#9076). `fullsend repos install` writes them on
 	// GitHub and GitLab from --jira-token and --jira-email for
-	// repositories whose effective tracker.jira.poll.enabled is true. An
+	// repositories whose effective Jira discovery is enabled (a Jira
+	// entity source with discovery enabled, including
+	// tracker.jira.poll.enabled: true normalized in memory). An
 	// omitted flag preserves the existing secret. Disabling polling does
 	// not delete them, since other Jira consumers may still need them.
 	// The token is a bearer credential and is never stored unmasked; the
@@ -565,6 +567,12 @@ type Repository struct {
 	Private       bool
 	Archived      bool
 	Fork          bool
+	// Visibility is the forge's own visibility level. GitLab reports
+	// "private", "internal" or "public", and its adapter sets Private for
+	// internal projects too, so a caller that needs members-only access must
+	// check Visibility. Populated by the GitLab adapter; other forges leave
+	// it empty.
+	Visibility string
 	// Description is the repository description. Populated by CreateRepo
 	// and GetRepo; list operations may leave it empty.
 	Description string
@@ -692,16 +700,73 @@ type Issue struct {
 	Body   string
 	URL    string
 	Labels []string
-	// State is "open" or "closed". It is only populated by GetIssue;
-	// other issue reads leave it empty.
+	// State is "open" or "closed". It is only populated by GetIssue and
+	// SearchIssuesByTitle; other issue reads leave it empty.
 	State string
 	// StateReason is GitHub's state_reason: "completed", "not_planned"
 	// or "duplicate" for a closed issue, "reopened" or empty otherwise.
 	// GitLab does not report one. Only populated by GetIssue.
 	StateReason string
 	// CreatedAt is the issue's creation time as the forge reports it
-	// (RFC 3339). Only populated by GitHub's GetIssue.
+	// (RFC 3339). Only populated by GetIssue.
 	CreatedAt string
+	// UpdatedAt is the issue's last update time as the forge reports it
+	// (RFC 3339). Only populated by GetIssue.
+	UpdatedAt string
+	// Author is the login (GitHub) or username (GitLab) of the account
+	// that opened the issue; empty when the forge did not report one.
+	// Only populated by GetIssue.
+	Author string
+	// Assignees are the logins (GitHub) or usernames (GitLab) of the
+	// issue's assignees. Only populated by GetIssue.
+	Assignees []string
+}
+
+// Issue states accepted by IssueTitleQuery.State.
+const (
+	IssueStateOpen   = "open"
+	IssueStateClosed = "closed"
+	IssueStateAll    = "all"
+)
+
+// IssueTitleQuery describes a bounded issue search by title words (see
+// Client.SearchIssuesByTitle). It carries plain words, never provider
+// query syntax: implementations build, quote, and escape the provider
+// query themselves.
+type IssueTitleQuery struct {
+	// Terms are words every candidate's title must contain. Callers pass
+	// lowercase words made only of letters and digits, so no provider
+	// tokenizes them differently from the title it indexed. An empty
+	// Terms lists every issue in State.
+	Terms []string
+	// State is IssueStateOpen, IssueStateClosed, or IssueStateAll.
+	State string
+	// MaxResults bounds the candidates read. It must be positive.
+	MaxResults int
+}
+
+// IssueSearchResult is the outcome of Client.SearchIssuesByTitle.
+type IssueSearchResult struct {
+	// Issues are the candidates read, excluding pull and merge requests,
+	// with Number, ID, Title, URL, and State populated. They are
+	// candidates, not matches: callers compare titles themselves.
+	Issues []Issue
+	// Complete is true only when the forge reported that no candidate
+	// exists beyond Issues. A search stopped by MaxResults, by a
+	// provider result cap, or reported incomplete by the provider is not
+	// complete, and its Issues cannot prove that a title is absent.
+	Complete bool
+}
+
+// LabelDefinition describes a repository (GitHub) or project (GitLab) label
+// for CreateLabel.
+type LabelDefinition struct {
+	Name string
+	// Color is six hexadecimal digits without a leading "#" (e.g.
+	// "0e8a16"). Empty uses the forge's default label color.
+	Color string
+	// Description is the label's description. Empty sets none.
+	Description string
 }
 
 // PullRequestAuthorizationContext carries PR fields used by the e2e CI
@@ -1199,6 +1264,26 @@ type Client interface {
 	// Returns forge.ErrNotFound if the file or ref does not exist.
 	GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
 
+	// ReadVersionedFile reads a file and the revision of its last modification.
+	// The revision binds the complete file, not the repository's current head.
+	// GitLab supports this contract; other backends may return ErrNotSupported.
+	ReadVersionedFile(ctx context.Context, owner, repo, branch, path string) (content []byte, revision string, err error)
+
+	// WriteFileIfRevision replaces the whole file once, guarded by the
+	// supplied revision. An empty revision creates only if absent; otherwise
+	// the revision must match the file's last modification. Conflicts wrap
+	// ErrConflict. The request is never retried after an ambiguous result.
+	// Callers authorize the control repository and path before invoking this
+	// operation.
+	//
+	// The guard is only as strong as the backend's own check: this method
+	// does not promise an atomic compare-and-swap. GitLab compares the
+	// revision before, and separately from, the branch update, so a
+	// concurrent write that lands between the two can be overwritten
+	// without a conflict. Callers must serialize every writer of a file
+	// outside the forge, under one lock per file.
+	WriteFileIfRevision(ctx context.Context, owner, repo, branch, path, revision, message string, content []byte) error
+
 	// CommitFiles atomically commits multiple files to the repository's
 	// default branch in a single commit. It is idempotent: if all files
 	// already have the expected content and mode, no commit is created
@@ -1392,13 +1477,35 @@ type Client interface {
 	// Issue operations
 	CreateIssue(ctx context.Context, owner, repo, title, body string, labels ...string) (*Issue, error)
 	AddIssueLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
+	// AddMergeRequestLabels appends labels to a change proposal (PR/MR).
+	// It exists separately from AddIssueLabels because a forge's issue
+	// label endpoint may not address change proposals: on GitLab, MR
+	// labels are a different API resource from issue labels.
+	AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
 	// EnsureLabel creates a repository label with the given name. It
 	// returns nil when a label with that name already exists. Unlike
 	// creating an issue that carries the label, it fires no issue event.
 	EnsureLabel(ctx context.Context, owner, repo, name string) error
+	// LabelExists reports whether the repository (GitHub) or project
+	// (GitLab, including labels inherited from its groups) has a label
+	// named name. GitHub matches the name without regard to case; GitLab
+	// matches it exactly.
+	LabelExists(ctx context.Context, owner, repo, name string) (bool, error)
+	// CreateLabel creates a repository (GitHub) or project (GitLab) label
+	// with def's name, color, and description. When a label with that
+	// name already exists it returns an error wrapping ErrAlreadyExists
+	// and leaves the existing label unchanged.
+	CreateLabel(ctx context.Context, owner, repo string, def LabelDefinition) error
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)
+	// SearchIssuesByTitle returns the issues (never pull or merge
+	// requests) in owner/repo whose titles contain every word in q.Terms
+	// and whose state matches q.State, reading at most q.MaxResults
+	// candidates. The forge's search index can lag recent writes, so a
+	// just-created issue may be missing. Returns an error wrapping
+	// ErrNotSupported when the forge has no issue search.
+	SearchIssuesByTitle(ctx context.Context, owner, repo string, q IssueTitleQuery) (*IssueSearchResult, error)
 	// ListIssueComments returns all comments, or an error wrapping
 	// ErrPaginationLimit if the implementation reaches its pagination safety
 	// cap before the listing is complete. Callers that require a complete
@@ -1412,6 +1519,12 @@ type Client interface {
 	UpdateIssueComment(ctx context.Context, owner, repo string, commentID int, body string) error
 	DeleteIssueComment(ctx context.Context, owner, repo string, commentID int) error
 	MinimizeComment(ctx context.Context, nodeID, reason string) error
+	// ListCommentMinimizedStates reports, for every conversation comment
+	// on an issue or pull request, whether it is minimized (folded),
+	// keyed by IssueComment.NodeID. A missing issue or pull request
+	// returns an error. Forges that cannot minimize comments return an
+	// error wrapping ErrNotSupported.
+	ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error)
 
 	// AddIssueReaction adds an emoji reaction to an issue or pull request.
 	// content must be one of the values accepted by the forge: on GitHub,
@@ -1791,19 +1904,21 @@ func (v PipelineInputValue) MarshalJSON() ([]byte, error) {
 // GitLab access levels: 0 (No one), 30 (Developer), 40 (Maintainer),
 // 60 (Admin). A role-based grant of N allows identities at N or above.
 type ProtectedBranchAccess struct {
-	ID          int
-	AccessLevel int
-	UserID      int
-	GroupID     int
-	DeployKeyID int
+	ID           int
+	AccessLevel  int
+	UserID       int
+	GroupID      int
+	DeployKeyID  int
+	MemberRoleID int
 }
 
 // ProtectedBranchRule is the protection configuration for a branch.
 // A nil value from GetProtectedBranch means the branch is not protected.
 type ProtectedBranchRule struct {
-	Name              string
-	PushAccessLevels  []ProtectedBranchAccess
-	MergeAccessLevels []ProtectedBranchAccess
+	Name                  string
+	PushAccessLevels      []ProtectedBranchAccess
+	MergeAccessLevels     []ProtectedBranchAccess
+	UnprotectAccessLevels []ProtectedBranchAccess
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.

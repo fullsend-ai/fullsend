@@ -162,6 +162,11 @@ repo baseline and overrides)
 
 **Decided:**
 
+- Static peer context: harnesses may declare concise guidance about their
+  capabilities and limits for recipients whose effective entity slots match.
+  Fullsend selects notes after harness composition and repository bindings are
+  resolved. These notes do not affect authorization or dispatch
+  ([ADR 0178](ADRs/0178-give-agents-context-about-enabled-peers.md)).
 - Output schema enforcement: a harness post-script validates every agent's
   output against a declared JSON schema on the host. Non-compliant output
   triggers a retry (capped); exhaustion is a hard failure — no unvalidated
@@ -319,10 +324,13 @@ repo baseline and overrides)
   classified by semantic type — inline command (`sh -c`), local file path,
   resource reference, scalar value, or structural container — published in the
   [Harness Field Reference](contributing/harness-fields.md). Type-flagging in
-  `Harness.Lint()` remains planned
-  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)), not yet
-  implemented (Lint diagnostics non-fatal, with fail-fast as a tracked
-  follow-up). Incompatible field-type changes require a version bump;
+  `Harness.Lint()` is implemented for path-typed fields
+  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)): values that
+  are not path-shaped are flagged at error severity, so `fullsend lint` fails
+  on them, while `fullsend lock` and `fullsend run` print the diagnostic and
+  continue (fail-fast remains a tracked follow-up). Findings declared in a
+  URL `base:` harness are warnings, since consumers cannot edit them. Incompatible field-type
+  changes require a version bump;
   compatible additions do not require one. Version-aware loaders reject
   malformed, zero, negative, and unsupported versions at parse time as load
   failures, and mixed-version `base:` layers are rejected before any merge
@@ -330,9 +338,8 @@ repo baseline and overrides)
   harnesses ([ADR 0127](ADRs/0127-harness-schema-versioning-and-field-types.md)).
 - `preflight_check` is a literal host command, not a script resource: it runs
   via `sh -c` without setting a working directory and is not resource-resolved;
-  `Harness.Lint()` flags path-like values at error severity, so `fullsend
-  lint` fails on them; `fullsend lock` and `fullsend run` print the diagnostic
-  and continue
+  `Harness.Lint()` fails on path-like values at error severity, while
+  `fullsend lock` and `run` stay non-fatal (print and continue)
   ([ADR 0128](ADRs/0128-preflight-check-literal-command.md)). The nested
   `validation_loop.preflight_check` runs in a minimal allowlisted environment —
   host `PATH`, `HOME`, and `TMPDIR`, runner-forced `FULLSEND_DIR` and
@@ -343,17 +350,26 @@ repo baseline and overrides)
   diagnostics carry only redacted command text and output.
 - Preflight coverage for all scripts: a top-level `preflight_check` field is a
   single host-dependency gate for `pre_script`, `post_script`, and
-  `validation_loop`, running before `pre_script` and before sandbox creation.
-  The field is planned but not yet implemented. Once it is usable, the nested
-  `validation_loop.preflight_check` is deprecated, but existing nested checks
-  continue running during migration. A separately named resource-delivered
-  preflight script for complex probes remains future work
+  `validation_loop`, running exactly once per run — before `pre_script` and
+  before sandbox creation — with the same literal-command semantics,
+  path-like lint guard, and credential-safe environment as the nested check.
+  In `base:` composition the field merges as a scalar: a child's non-blank
+  value replaces the base's, an absent, empty, or whitespace-only child
+  inherits the base's, and values never append or combine. The nested `validation_loop.preflight_check` is
+  deprecated — `Harness.Lint()` warns and names the top-level replacement, and
+  removal is separately gated — but existing nested checks continue to run
+  after the top-level check during migration. A separately named
+  resource-delivered preflight script for complex probes remains future work
   ([ADR 0129](ADRs/0129-extend-preflight-coverage-to-pre-and-post-scripts.md)).
 
 **Open questions:**
 
 - Does the harness live inside the sandbox (configuring the agent from within its isolation boundary) or outside it (preparing the environment before the agent starts)? (Security hooks are injected as a runner-owned `hooks.json` loaded via `--settings`; see [ADR 0027](ADRs/0027-allowed-and-disallowed-tools-for-agents.md). General harness placement remains open.)
-- How is codebase context assembled? (See [codebase-context.md](problems/codebase-context.md).)
+- How is codebase context assembled? (Static peer context is selected by
+  effective entity slots in
+  [ADR 0178](ADRs/0178-give-agents-context-about-enabled-peers.md); broader
+  repository and organization context remains open; see
+  [codebase-context.md](problems/codebase-context.md).)
 - How do we version and test harness configurations? (See [testing-agents.md](problems/testing-agents.md).) (Functional tests in fullsend-ai/agents test the full pipeline including harness-assembled configuration — [ADR 0052](ADRs/0052-functional-tests-for-agent-pipelines.md), [ADR 0139](ADRs/0139-agent-functional-test-suite-lives-in-agents-repo.md). Harness versioning is decided in [ADR 0127](ADRs/0127-harness-schema-versioning-and-field-types.md); per-version field-value schemas remain open.)
 
 ## Agent Runtime
@@ -563,10 +579,10 @@ The existing design principle is that [the repo is the coordinator](problems/age
   input drivers to discover work from remote systems (Jira first), coordinates
   via source-native write-then-verify locks, and feeds the same dispatch pipeline
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
-  scope is per-repo mode only. In the target state the `jira-poll` driver no
-  longer uses those locks (see the next item).
-- Jira poll candidate selection (target state): one poller per repository
-  reads every issue that changed within the backfill window
+  scope is per-repo mode only. The `jira-poll` driver no longer uses those
+  locks (see the next item).
+- Jira poll candidate selection: one poller per repository reads every issue
+  that changed within the backfill window
   (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
   first unless the configured query sets its own order, skips issues whose
   Jira `updated` is not newer than their
@@ -699,10 +715,27 @@ The existing design principle is that [the repo is the coordinator](problems/age
   human events; explicit or overlay minima remain target behavior. Non-GitHub
   event paths map source-native roles to normalized roles without cross-system
   identity verification. Bot actors are migrating to provider-backed exact role
-  resolution: adapters classify actors from source-native metadata; recognized bots receive a
-  canonical `actor.bot_role` such as `review`, and bot actors retain
-  `actor.role: none` with `actor.role_verified` reflecting completion of the
-  bot-role lookup; unknown or unresolved bots fail closed on non-label paths.
+  resolution: adapters classify actors from source-native metadata; recognized
+  bots receive a canonical `actor.bot_role` such as `review`, and bot actors
+  retain `actor.role: none` with `actor.role_verified` reflecting completion of
+  the bot-role lookup; unknown or unresolved bots fail closed on non-label
+  paths ([ADR 0107](ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)).
+  Under ADR 0168's target state, Fullsend-authored non-label contributions use
+  repository-scoped Sigstore keyless attestations based on workflow OIDC in
+  preference to provider lookup. Implementations must continue to follow the
+  current Authorization v1 and NormalizedEvent v1 contracts until a versioned
+  contract update defines how verified attestations populate normalized actor
+  fields and how each source transitions to signed identity. During migration,
+  provider lookup remains a fallback for legacy objects and sources without a
+  carrier; a present but invalid attestation fails closed. Under this target
+  behavior, a create event whose stable object identity is not yet attested
+  does not dispatch under ADR 0107; the writer must attach the finalized
+  signature and cause a follow-up dispatch. The target protocol's initial
+  carriers cover comments, reviews, and issue or pull-request content across
+  forges and Jira where the platform OIDC issuer and metadata carrier are
+  supported. Signatures bind role and run context to source content, but do not
+  make that content trustworthy or grant platform permissions.
+  Cross-repo verification remains open ([ADR 0168](ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md)).
   A verified human label addition separately grants `triage`-equivalent
   authority for its exact accepted transition and proven projection without
   synthesizing a verified actor role; a higher harness minimum also requires
@@ -787,7 +820,7 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [#8418](https://github.com/fullsend-ai/fullsend/issues/8418) and
   [#8421](https://github.com/fullsend-ai/fullsend/issues/8421).
 
-- Decided, not yet implemented: a saga journal stores versioned JSON in the
+- Decided, partly implemented: a saga journal stores versioned JSON in the
   control repository, initially on GitLab, independently of the source forge
   and tracker. Workflow-supplied trusted host adapters claim work and reconcile
   it on subsequent invocations. They retain separate dispatch, execution and
@@ -796,6 +829,11 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+  Implemented so far: the storage and host-operation primitives, as the
+  experimental [`fullsend journal`](cli/journal.md) command. No existing agent
+  run, poller or dispatch uses them yet; workflow integration and hosted
+  conformance are tracked in
+  [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
 - Repository resolution for implementation epics: a two-phase resolution
   skill (optional component-mapping hints, then LLM-verified resolution
   against architecture context with cited evidence) resolves the set of
@@ -805,6 +843,25 @@ The existing design principle is that [the repo is the coordinator](problems/age
   group-configured Jira URL field, which polling agents use as a
   discovery signal
   ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
+- Descriptor-driven planning workloads: a decomposition pipeline's stages
+  (fetch, decompose, review, revise, submit) resolve workload behavior from
+  a validated, versioned descriptor selected once at entry, instead of
+  hard-coding one workload's planning policy in shared code. Adding a
+  workload means adding a descriptor and its policies; the legacy
+  single-workload behavior is preserved as a compatibility path, and
+  each workload is to own its own discovery query (decided; the caller
+  supplies it today)
+  ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- Default-agent label naming convention (target state): default-agent-owned
+  labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
+  parameter, up to 50 characters, no whitespace, commas, or `::`) with one
+  semantic owner per label and consumer-owned queue triggers
+  (`fs:triage:ready`, `fs:code:ready`, `fs:review:ready`). Deterministic host
+  code enforces reserved-label filtering and preserves a finite control set
+  under transport limits without exempting arbitrary `fs:*` labels. Existing
+  control semantics stay unchanged, rollout is consumer-first with dual-read
+  compatibility, and platform-owned labels remain outside this convention
+  ([ADR 0103](ADRs/0103-default-agent-label-naming-convention.md)).
 
 **Open questions:**
 
@@ -823,8 +880,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   protocol.
 - Is GitHub's event system sufficient for forge-native duplicate protection, or
   do we need additional coordination beyond label/state conventions and agent
-  idempotency? (Jira polling per ADR 0063 uses entity-property locks and runner
-  lock refresh, which ADR 0085 removes for the `jira-poll` driver in favor of
+  idempotency? (Jira polling per ADR 0063 used entity-property locks and runner
+  lock refresh, which ADR 0085 removed for the `jira-poll` driver in favor of
   one poller per repository; ADR 0165 chooses an operation journal for
   recoverable effects, while adapter implementation and external-system
   guarantees remain open.)
@@ -1377,7 +1434,7 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ║ │   SafeDownload repo: sanitized, host settings restored    │ ║
                  ║ │   hooks, symlinks and ancestry overrides removed          │ ║
                  ║ │   downloaded Git config rebuilt from declared format      │ ║
-                 ║ │   shallow state restored from pre-upload snapshot         │ ║
+                 ║ │   shallow state restored, or verified deepen kept         │ ║
                  ║ │ Post-agent secret scan (redact from extracted output).    │ ║
                  ║ │                                                           │ ║
                  ║ │ Post-script (scripts/post-code.sh, with PUSH_TOKEN):      │ ║

@@ -45,16 +45,48 @@ func resourceKey(event RoutableEvent) string {
 	return fmt.Sprintf("%s-%d", prefix, event.IID)
 }
 
-// dispatch builds an event payload, base64-encodes it, and creates a
-// pipeline via the GitLab API using typed CI/CD pipeline inputs rather
-// than user-defined pipeline variables (#7850): inputs are not governed
+// dispatch executes one routed stage. Agent stages build an event
+// payload, base64-encode it, and create a pipeline via the GitLab API
+// using typed CI/CD pipeline inputs rather than user-defined pipeline
+// variables (#7850): inputs are not governed
 // by a project's ci_pipeline_variables_minimum_override_role, so the
 // agent launch path keeps working with a Developer-level poller/
 // dispatcher credential even when that setting is
 // forge.PipelineVarOverrideNoOneAllowed. It logs a clickable URL to the
 // created pipeline and appends a Dispatch record for tracking.
+//
+// The /fs-fix-stop control stage returns early: the router has already
+// authorized the actor, and applyFixStop applies the fullsend-no-fix
+// label and posts a confirmation note instead of creating a pipeline.
+// A bot-triggered fix stage whose merge request has reached the bot
+// iteration cap also returns early, without a pipeline (see
+// fixBotCapReached).
 func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event RoutableEvent, ne *dispatch.NormalizedEvent) error {
-	payload, err := buildEventPayload(event, ne)
+	// /fs-fix-stop routes to a control stage, not an agent. Applying the
+	// label here (rather than launching a pipeline) is what gives GitLab
+	// the command's effect; the router has already authorized the actor.
+	if stage == dispatch.FixStopStage {
+		return p.applyFixStop(ctx, owner, repo, event)
+	}
+
+	// A bot-triggered fix run past the bot iteration cap would only start a
+	// job that pre-fix.sh stops before the agent runs. Skip the pipeline,
+	// tell a human once, and return nil so the caller records the event as
+	// handled and does not replay it. pre-fix.sh stays the final guard.
+	if stage == fixStage {
+		if reached, limit, fixCommits := p.fixBotCapReached(ctx, owner, repo, event); reached {
+			log.Printf("  → skipping fix for !%d: %d fix-agent commit(s) reach the bot iteration cap of %d", event.IID, fixCommits, limit)
+			p.noteFixCapReached(ctx, owner, repo, event, limit, fixCommits)
+			return nil
+		}
+	}
+
+	// The payload's is_bot decides bot vs human trigger in the fix job. Use
+	// the same resolved classification as the cap gate above (isBotEvent),
+	// not the raw API flag, which the GitLab Notes API omits.
+	payloadEvent := event
+	payloadEvent.IsBot = p.isBotEvent(event)
+	payload, err := buildEventPayload(payloadEvent, ne)
 	if err != nil {
 		return fmt.Errorf("build event payload: %w", err)
 	}
@@ -151,6 +183,37 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 		IsFork:          isFork,
 		IID:             event.IID,
 	})
+	return nil
+}
+
+// fixStopConfirmation tells the user the kill switch took effect and how
+// to re-engage, matching GitHub's stop-fix job comment.
+const fixStopConfirmation = "Fix agent disabled for this merge request. Remove the `" +
+	dispatch.NoFixLabel + "` label or use `/fs-fix` to re-engage."
+
+// applyFixStop implements the /fs-fix-stop control command: add the
+// project label to the merge request. GitLab creates the label if it does
+// not exist and the credential may create labels; AddMergeRequestLabels
+// fails when the label did not land, so no confirmation is posted on a
+// silent drop. Future bot-triggered fix dispatch for the MR is suppressed
+// by the router's NoFixLabel gate. Human /fs-fix commands are unaffected,
+// matching the GitHub stop-fix job (docs/agents/fix.md).
+func (p *Poller) applyFixStop(ctx context.Context, owner, repo string, event RoutableEvent) error {
+	if !strings.HasPrefix(event.Type, "mr_") {
+		// The router already refuses non-MR entities; keep the dispatch
+		// layer fail-closed in case a future caller routes one here.
+		return fmt.Errorf("fix-stop on non-merge-request event %q", event.Type)
+	}
+	if err := p.client.AddMergeRequestLabels(ctx, owner, repo, event.IID, dispatch.NoFixLabel); err != nil {
+		return fmt.Errorf("apply %s to merge request !%d: %w", dispatch.NoFixLabel, event.IID, err)
+	}
+	// The label is the command's effect; the note only tells the user it
+	// worked. A failed note must not fail the dispatch and trigger a retry
+	// that re-applies a label the user may have removed since.
+	if err := p.client.CreateMergeRequestNote(ctx, owner, repo, event.IID, fixStopConfirmation); err != nil {
+		log.Printf("  ⚠ %s label applied to !%d but confirmation note failed: %v", dispatch.NoFixLabel, event.IID, err)
+	}
+	log.Printf("  → applied %s label to !%d (%s)", dispatch.NoFixLabel, event.IID, dispatch.FixStopStage)
 	return nil
 }
 

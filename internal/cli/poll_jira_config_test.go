@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -56,6 +57,8 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
     poll:
       enabled: true
       query: 'labels = "fullsend" ORDER BY updated DESC'
+      max_dispatches_per_cycle: 40
+      backfill_window_hours: 72
 `)
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
@@ -66,6 +69,9 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 		query:    `labels = "fullsend" ORDER BY updated DESC`,
 		enabled:  true,
 		sources:  []string{config.ConnectionKindJira},
+
+		maxDispatches:  40,
+		backfillWindow: 72 * time.Hour,
 	}, got)
 
 	// The poller gets the project as a one-item set and the query before
@@ -74,6 +80,8 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 	assert.Equal(t, []string{"PROJ"}, opts.JiraProjects)
 	assert.Equal(t, `project = "PROJ" AND (labels = "fullsend") ORDER BY updated DESC`,
 		config.ScopeJQLToProjects(opts.JiraProjects, opts.JQL))
+	assert.Equal(t, 40, opts.MaxDispatchesPerCycle, "the configured limit reaches the poller")
+	assert.Equal(t, 72*time.Hour, opts.FirstPollBackfillWindow, "and so does the window")
 }
 
 func TestLoadJiraPollSettings_Defaults(t *testing.T) {
@@ -82,9 +90,11 @@ func TestLoadJiraPollSettings_Defaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, config.DefaultJiraAPIURL, got.apiURL)
 	assert.Equal(t, config.DefaultJiraPollQuery, got.query)
-	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`,
+	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done)`,
 		config.ScopeJQLToProjects(got.projects, got.query))
 	assert.False(t, got.enabled, "an omitted poll mapping leaves polling disabled")
+	assert.Equal(t, 100, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
 }
 
 func TestLoadJiraPollSettings_QueryWithoutOrderBy(t *testing.T) {
@@ -143,6 +153,8 @@ func TestLoadJiraPollSettings_InvalidConfig(t *testing.T) {
 		"missing project":  {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n", "project is required"},
 		"missing base_url": {"tracker:\n  jira:\n    project: PROJ\n", "base_url is required"},
 		"unbalanced query": {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      query: 'a = b)'\n", "unbalanced parentheses"},
+		"limit too high":   {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      max_dispatches_per_cycle: 9999\n", "poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)"},
+		"negative window":  {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      backfill_window_hours: -3\n", "poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got -3)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
@@ -264,6 +276,9 @@ func TestRunJiraPoll_DisabledSkipsCycle(t *testing.T) {
 	for name, body := range map[string]string{
 		"poll omitted":  "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n",
 		"enabled false": "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      enabled: false\n",
+		"explicit discovery false": "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
+			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n    discovery: false\n" +
+			"agents:\n  - name: triage\n    entities:\n      source: [jira]\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			clearPollEnv(t)
@@ -379,15 +394,13 @@ agents:
     entities:
       source: [sa]
 `
-	differingBindings := namedConnection + `  - name: code
-    entities:
-      source: []
-`
+	// Without bindings, the same sources are selected.
+	unboundNamedConnection, _, _ := strings.Cut(namedConnection, "agents:")
 	for name, tc := range map[string]struct{ body, wantErr string }{
-		"unknown binding":    {"agents:\n  - name: triage\n    entities:\n      source: [missing]\n", "invalid entity-source configuration"},
-		"two connections":    {twoConnections, "one Jira connection per cycle"},
-		"named connection":   {namedConnection, `entity source "sa" uses Jira connection "ja"`},
-		"differing bindings": {differingBindings, "does not yet apply per-agent source bindings"},
+		"unknown binding":          {"agents:\n  - name: triage\n    entities:\n      source: [missing]\n", "invalid entity-source configuration"},
+		"two connections":          {twoConnections, "one Jira connection per cycle"},
+		"named connection":         {namedConnection, `entity source "sa" uses Jira connection "ja"`},
+		"unbound named connection": {unboundNamedConnection, `entity source "sa" uses Jira connection "ja"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
@@ -397,9 +410,41 @@ agents:
 	}
 }
 
+// With no tracker block at all, the per-cycle limit and the backfill window
+// are their defaults: a config that declares connections.jira and its
+// source directly has no tracker.jira.poll block to set them in.
+func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t,
+		explicitDefaultJiraConnection("https://example.atlassian.net", "")), "", "", "")
+	require.NoError(t, err)
+	assert.True(t, got.enabled)
+	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
+}
+
+// A tracker block with two provider mappings selects no provider, so it is
+// neither translated nor validated. Its poll limits must not reach the
+// poller: the config polls with the defaults, even when the values are out
+// of range.
+func TestLoadJiraPollSettings_IgnoresAnUntranslatedTrackerBlock(t *testing.T) {
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t,
+		explicitDefaultJiraConnection("https://example.atlassian.net", "")+`tracker:
+  github: {}
+  jira:
+    poll:
+      max_dispatches_per_cycle: 1000
+      backfill_window_hours: 6000000
+`), "", "", "")
+	require.NoError(t, err)
+	assert.True(t, got.enabled)
+	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
+}
+
 // explicitDefaultJiraConnection is the canonical equivalent of a
 // tracker.jira block with polling enabled: connections.jira and a Jira
-// entity source bound in an enabled agent's source slot.
+// entity source with discovery enabled (the default), without any agent
+// binding, as a migrated configuration has.
 func explicitDefaultJiraConnection(baseURL, apiURL string) string {
 	body := "connections:\n  jira:\n    kind: jira\n    base_url: " + baseURL + "\n"
 	if apiURL != "" {
@@ -409,11 +454,39 @@ func explicitDefaultJiraConnection(baseURL, apiURL string) string {
   jira:
     projects: [PROJ]
     query: 'labels = "fullsend" ORDER BY updated DESC'
-agents:
-  - name: triage
-    entities:
-      source: [jira]
 `
+}
+
+// TestLoadJiraPollSettings_IgnoresAgentBindings checks that the jira-poll
+// event driver's scope does not depend on agents[].entities: unbound,
+// partly bound, and differently bound configurations poll the same
+// discovery-enabled sources.
+func TestLoadJiraPollSettings_IgnoresAgentBindings(t *testing.T) {
+	base := explicitDefaultJiraConnection("https://example.atlassian.net", "") + `  other:
+    connection: jira
+    projects: [OTHER, MORE]
+    query: 'labels = "fullsend" ORDER BY updated DESC'
+  lookup:
+    connection: jira
+    projects: [LOOKUP]
+    query: ''
+    discovery: false
+`
+	for name, agents := range map[string]string{
+		"no agents":               "",
+		"agents without bindings": "agents:\n  - name: triage\n    runtime: claude\n",
+		"mixed bound and unbound": "agents:\n  - name: triage\n    entities:\n      source: [jira]\n",
+		"differing bindings":      "agents:\n  - name: triage\n    entities:\n      source: [jira]\n  - name: code\n    entities:\n      source: []\n",
+		"lookup source bound":     "agents:\n  - name: triage\n    entities:\n      source: [lookup]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := loadJiraPollSettings(writeJiraPollConfig(t, base+agents), "", "", "")
+			require.NoError(t, err)
+			assert.True(t, got.enabled)
+			assert.Equal(t, []string{"jira", "other"}, got.sources)
+			assert.Equal(t, []string{"PROJ", "OTHER", "MORE"}, got.projects)
+		})
+	}
 }
 
 func TestLoadJiraPollSettings_ExplicitDefaultConnection(t *testing.T) {

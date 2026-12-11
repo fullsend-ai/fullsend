@@ -568,7 +568,9 @@ func (b *openBao) request(ctx context.Context, method, path, token string, body 
 // best-effort and occasionally stalls, so an attempt that times out is
 // logged with the container's output, removed, and replaced by a new
 // tunnel, up to tunnelAttempts times. Any other failure, such as an
-// unexpected hostname, is returned at once.
+// unexpected hostname or a quick tunnel that Cloudflare rate-limited
+// (an infrastructure error), is logged with the container's output and
+// returned at once.
 func (b *openBao) startTunnel(ctx context.Context, metricsPort int) (string, error) {
 	metricsURL := fmt.Sprintf("http://127.0.0.1:%d", metricsPort)
 	attempts := max(b.tunnelAttempts, 1)
@@ -620,20 +622,21 @@ func (b *openBao) logTunnelOutput(attempt, attempts int) {
 }
 
 // awaitTunnel waits until cloudflared has registered a connection and
-// reports its quick-tunnel hostname.
+// reports its quick-tunnel hostname. Until a hostname is reported, it
+// also checks the tunnel output and fails at once with an
+// infrastructure error when Cloudflare rate-limited the quick tunnel;
+// startTunnel logs the output.
 func (b *openBao) awaitTunnel(ctx context.Context, metricsURL string) (string, error) {
 	var host string
 	err := b.poll(ctx, "cloudflared quick tunnel", b.tunnelTimeout, func() (bool, error) {
 		if host == "" {
 			body, status, err := b.get(ctx, metricsURL+"/quicktunnel")
-			if err != nil || status != http.StatusOK {
-				return false, nil
-			}
 			var qt struct {
 				Hostname string `json:"hostname"`
 			}
-			if json.Unmarshal(body, &qt) != nil || qt.Hostname == "" {
-				return false, nil
+			if err != nil || status != http.StatusOK || json.Unmarshal(body, &qt) != nil || qt.Hostname == "" {
+				_, rlErr := quickTunnelRateLimited(ctx, b.run, b.tunnelName)
+				return false, rlErr
 			}
 			if !quickTunnelHostRe.MatchString(qt.Hostname) {
 				return false, fmt.Errorf("cloudflared reported an unexpected tunnel hostname")
