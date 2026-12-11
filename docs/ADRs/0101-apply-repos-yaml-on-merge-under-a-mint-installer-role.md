@@ -178,8 +178,12 @@ repository to other repositories.
   change to `repos.yaml`, to the managed caller workflows and to the code
   owners file, and it blocks direct pushes and bypasses. `repos install`
   verifies these prerequisites and refuses to enable privileged apply when
-  one of them is missing. Pull requests from forks do not get a dry run,
-  because the mint gives no token to fork contexts.
+  one of them is missing. Pull requests from forks do not get a dry run.
+  GitHub gives no OIDC token to a `pull_request` run from a fork, thus the
+  run cannot get a token from the mint. The managed workflow skips the dry
+  run when the head repository of the pull request is not the repository.
+  Without this check, the job fails and the pull request shows a failed
+  check with no reason that a reviewer can read.
 - **The ruleset also stops the installer token.** Without the ruleset, the
   `installer`/`write` token can merge a pull request with no review, also its
   own pull request, and it can push to the default branch. A push with an App
