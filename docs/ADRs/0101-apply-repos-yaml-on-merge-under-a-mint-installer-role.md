@@ -126,10 +126,12 @@ repository to other repositories.
     `GITHUB_TOKEN`. It does not use the mint token for these writes.
 - **Installer role.** The mint adds an `installer` role with two levels. The
   `read` level is for dry runs and status checks. It has read access to
-  Metadata, Contents, Pull requests, Workflows, Variables and Secrets. The
-  dry run and `repos status` examine which secrets the repository has. Without
-  Secrets read access, both commands fail with an HTTP 403 error. This access
-  shows the names and dates of secrets, not their values. The `write` level is
+  Metadata, Contents, Pull requests, Variables and Secrets. It does not have
+  the Workflows permission: GitHub Apps have that permission only at write.
+  Contents read is sufficient to read the workflow files. The dry run and
+  `repos status` examine which secrets the repository has. Without Secrets
+  read access, both commands fail with an HTTP 403 error. This access shows
+  the names and dates of secrets, not their values. The `write` level is
   for apply, with the Contents, Pull requests, Workflows, Variables and Secrets
   permissions. The mint gives `write` only to the reusable apply workflow from
   `fullsend-ai/fullsend`. That workflow must run on a push to the default
