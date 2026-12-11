@@ -219,7 +219,14 @@ account whose GitLab bot flag is omitted classifies as `human`, erring
 toward the side the gate already restricts), a human as `human`, and an
 author that cannot be resolved is unknown and fails closed. Human
 `/fs-fix` commands are not gated: the label only controls automatic
-(bot-triggered) runs. Repos installed before this release must re-run
+(bot-triggered) runs. The label is read when the marker is evaluated —
+a label present on the MR at that evaluation counts, even when it was
+added after the note arrived and a later poll collects it. Once the
+poller's discovery watermark has moved past the note — later activity
+the poller observes moves it, and a merge-request label change does
+not itself trigger a run — adding the label no longer re-evaluates
+that review, so use `/fs-fix` for a review that has already aged out.
+Repos installed before this release must re-run
 `fullsend repos install` so the poll and dispatcher job scripts export
 the Coder ID; until then the coder exemption is inert and bot-triggered
 fix on coder-authored MRs stays label-gated (the poll job warns).
