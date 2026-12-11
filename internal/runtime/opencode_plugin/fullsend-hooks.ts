@@ -450,7 +450,7 @@ async function activeHooks({ directory, worktree }) {
   // down before activation.
   const plainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
   const restore = cfg.restore;
-  if (!plainObject(restore) || !plainObject(restore.permission) ||
+  if (!plainObject(restore) || !plainObject(restore.permission) || Object.keys(restore.permission).length === 0 ||
       !(restore.enabled_providers == null || Array.isArray(restore.enabled_providers))) {
     deny("startup barrier restore is missing or invalid");
   }
@@ -461,7 +461,7 @@ async function activeHooks({ directory, worktree }) {
   return {
     // Only this hook lifts the barrier, so lockdown and a module that never
     // loads keep it. OpenCode reads this live config afterwards (verified on
-    // OpenCode 1.19.1 by the native load-failure probe).
+    // OpenCode 1.19.1 by the native hook probe's healthy scenarios).
     config: async (config) => {
       config.permission = structuredClone(restore.permission);
       if (restore.enabled_providers == null) delete config.enabled_providers;

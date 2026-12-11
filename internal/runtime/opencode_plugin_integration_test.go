@@ -559,9 +559,10 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	}
 	mu.Unlock()
 	if barrierStays {
-		// Without the adapter's config hook the startup barrier stays: no
-		// provider resolves, so neither the title request nor the main loop
-		// is sent.
+		// Without the adapter's config hook the startup barrier stays: every
+		// provider is removed, so the title request and the main loop have no
+		// endpoint to send to. The provider captures for the whole process
+		// lifetime; without the barrier this scenario captures both requests.
 		assert.Empty(t, string(captured), "no model request may reach the provider; output: %s", output)
 		assert.Contains(t, string(output), "Model not found: "+model, "the barrier must leave no usable provider")
 		if !loadFailure {

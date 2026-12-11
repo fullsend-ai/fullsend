@@ -39,7 +39,7 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"google-vertex-anthropic":{"id":"google-ve
 
 Allow every tool the agent needs. OpenCode runs without a TTY here, so it rejects any tool call
 the policy does not allow. The agent's own `tools:` list can narrow this policy but never widen it.
-Put every rule in `permission`: with sandbox hooks on, a top-level `tools` map (`"tools":{"webfetch":false}`) is rejected.
+Put every rule in `permission`: the runner rejects a top-level `tools` map (`"tools":{"webfetch":false}`).
 
 **2. Set up the harness.** In the agent's harness (`harness/triage.yaml`), keep security enabled and
 add the variable to the existing `env.sandbox` block:
@@ -180,11 +180,12 @@ example above.
   Each iteration also requires the loaded plugin to return a runner-held activation challenge.
   If the adapter fails to set up, it locks down: it blocks every model request and tool call,
   logs `[fullsend-hooks] adapter setup failed:` to the agent's stderr, and the iteration exits 99.
-  OpenCode starts behind a barrier: the runner's config enables no provider and also sets a deny-all permission,
-  and only the loaded adapter's `config` hook restores the trusted permission and provider settings.
-  If the plugin fails to load at all, the run sends no model request, runs no tool and exits 99.
-  That OpenCode reads its config after plugin `config` hooks is verified on OpenCode 1.19.1 by the
-  native load-failure probe; re-verify on an OpenCode upgrade.
+  OpenCode starts behind a barrier: the runner's config enables no provider, with a deny-all
+  permission as defence in depth. Only the loaded adapter's `config` hook restores the trusted
+  permission and provider settings. If the plugin fails to load at all, the barrier blocks every
+  model request, so the agent can issue no tool call, and the iteration exits 99.
+  The native hook probe verifies this on OpenCode 1.19.1: its healthy scenarios show the restore
+  takes effect, and its `load-failure` scenario shows the barrier holds. Re-run it on every OpenCode upgrade.
   Exit 99 takes precedence over transcript or exit-status persistence errors. Trusted adapter
   storage is tracked in [#9022](https://github.com/fullsend-ai/fullsend/issues/9022).
   Each intercepted tool call rechecks the script directory. Native
@@ -221,13 +222,13 @@ rejected; use the harness provider/environment credential route. Shell-startup i
 variables are cleared for tool subprocesses.
 At launch, the runner drops every `OPENCODE_*` assignment from agent-writable
 environment files and clears inherited variables with that prefix. It then
-restores its own config directory and isolation settings and pins the startup
+restores its own config directory and isolation settings and applies the startup
 barrier; the loaded adapter's `config` hook restores the trusted `permission`
 and `enabled_providers`. There are no exceptions for agent-supplied names.
 The runner sets its isolation controls directly at launch. The harness
 `env.sandbox` entry for `OPENCODE_CONFIG_CONTENT` is also written to the workspace
-`.env`; the launch loader warns that this copy is not taken from `.env` and uses
-the trusted value captured at bootstrap instead.
+`.env`; the launch loader warns that this copy is not taken from `.env` and
+instead applies the startup barrier built from the value captured at bootstrap.
 Initial trusted `OPENCODE_CONFIG_CONTENT` configuration still follows steps 1
 and 2 above. Experimental modes, including background subagents, are disabled;
 ordinary foreground Tasks still follow the configured permissions.

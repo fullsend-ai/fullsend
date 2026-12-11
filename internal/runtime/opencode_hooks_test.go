@@ -500,7 +500,7 @@ func TestOpenCodeBarrierConfig(t *testing.T) {
 		_, _, err := openCodeBarrierConfig(invalid)
 		assert.ErrorContains(t, err, "building the OpenCode startup barrier", invalid)
 	}
-	for _, noPermission := range []string{`{}`, `{"permission":null}`, `{"permission":[]}`, `{"permission":"allow"}`} {
+	for _, noPermission := range []string{`{}`, `{"permission":null}`, `{"permission":[]}`, `{"permission":"allow"}`, `{"permission":{}}`} {
 		_, _, err := openCodeBarrierConfig(noPermission)
 		assert.ErrorContains(t, err, "has no permission object", noPermission)
 	}

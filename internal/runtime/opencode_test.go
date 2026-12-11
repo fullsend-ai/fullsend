@@ -760,7 +760,8 @@ func TestOpenCodeValidateTrustedEnv(t *testing.T) {
 			require.ErrorContains(t, validateOpenCodeTrustedEnv(tt.env, true), tt.want)
 		})
 	}
-	// Without hooks there is no barrier, so OpenCode applies `tools` itself.
+	// Bootstrap validation without hooks accepts `tools`; Run still rejects it in
+	// openCodeBarrierConfig, since every OpenCode run carries a hook policy.
 	unhooked := openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"allow"},"tools":{"webfetch":false}}`, CredentialsPath: valid.CredentialsPath}
 	require.NoError(t, validateOpenCodeTrustedEnv(unhooked, false))
 }

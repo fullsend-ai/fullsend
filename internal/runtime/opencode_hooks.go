@@ -61,14 +61,14 @@ const openCodeBarrierProvider = "fullsend-hook-barrier"
 // holds). Only the adapter's config hook restores the trusted values, so a run
 // whose adapter never loads cannot reach a model: provider/provider.ts reads
 // config after plugin config hooks (verified on OpenCode 1.19.1 by the native
-// load-failure probe; re-verify on an OpenCode upgrade).
+// hook probe's healthy and load-failure scenarios; re-verify on an upgrade).
 func openCodeBarrierConfig(content string) (string, *openCodeConfigRestore, error) {
 	var config map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(content), &config); err != nil || config == nil {
 		return "", nil, fmt.Errorf("building the OpenCode startup barrier: invalid OPENCODE_CONFIG_CONTENT")
 	}
 	var permission map[string]json.RawMessage
-	if err := json.Unmarshal(config["permission"], &permission); err != nil || permission == nil {
+	if err := json.Unmarshal(config["permission"], &permission); err != nil || len(permission) == 0 {
 		return "", nil, fmt.Errorf("building the OpenCode startup barrier: OPENCODE_CONFIG_CONTENT has no permission object")
 	}
 	// OpenCode folds `tools` into the permission it loads, which the restore

@@ -683,6 +683,7 @@ test("a missing or invalid barrier restore locks down before activation", async 
     { ...base, restore: { enabled_providers: null } },
     { ...base, restore: { permission: null, enabled_providers: null } },
     { ...base, restore: { permission: [], enabled_providers: null } },
+    { ...base, restore: { permission: {}, enabled_providers: null } },
     { ...base, restore: { permission: "allow", enabled_providers: null } },
     { ...base, restore: { permission: { "*": "allow" }, enabled_providers: "all" } },
   ]) {
