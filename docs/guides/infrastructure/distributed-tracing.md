@@ -1154,6 +1154,18 @@ paths supplied by callers never reach the collector.
 `fullsend.mint.workflow_ref`, `fullsend.mint.target_org`,
 `fullsend.mint.cross_org`, and on success `fullsend.mint.app_id`,
 `fullsend.mint.installation_id`, and `fullsend.mint.repository_selection`.
+A 401 response also records `fullsend.mint.auth_failure_reason`, the
+reason category the mint logs with the rejection: `missing_bearer`,
+`malformed_token`, `issuer_mismatch`, `audience_mismatch`,
+`token_expired`, `token_not_yet_valid` (`iat` in the future beyond the
+clock skew), `key_fetch` (OIDC discovery or JWKS fetch failed, or
+unknown `kid`), `signature_invalid`, `sts_exchange`, `not_enrolled`,
+`workflow_ref_denied`, `status_validator_rejected`, or `unknown`. A
+token missing a required claim, such as `repository_owner` or
+`job_workflow_ref`, is `malformed_token`. The response body never
+includes the category: `POST /v1/token` returns `"missing or invalid
+Authorization header"` when the `Bearer` header is absent, and every
+other 401 returns `"authentication failed"`.
 The `mint.foreign_grant_check` span also records
 `fullsend.mint.foreign_grant_scope` (`repo` or `org`). Server spans get error status only for 5xx responses. Stage spans get
 error status plus an `exception` event when their stage fails.
