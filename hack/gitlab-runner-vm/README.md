@@ -789,6 +789,12 @@ a job's failure reason, so `health-check.sh` reads it from each recent failed
 job (at most 20) and warns when it cannot. See the header of
 [`health-check.sh`](health-check.sh) for every variable.
 
+For GCE runners, keep `GCP_USE_IAP=true` (the default) when you run the check
+on a schedule. A direct connection (`GCP_USE_IAP=false`) trusts each VM's host
+key on first use in every run, as `create-gcp-vm.sh` and `delete-gcp-vm.sh`
+do, so it cannot tell a VM from something answering in its place, and a
+health check should not report healthy on an unauthenticated answer.
+
 ### Abandoned image pulls
 
 Podman stages each image pull in a `container_images*` directory under
