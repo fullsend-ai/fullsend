@@ -18,7 +18,8 @@
 #      runner's jobs outside the `agent` stage (polls, the dispatcher and
 #      other control jobs) in the last FULLSEND_HEALTH_CONTROL_WINDOW_MIN
 #      minutes, per project: those belong on general-purpose runners
-#      (gitlab.control_runner_tags), not on the agent runners.
+#      (gitlab.control_runner_tags), not on the agent runners. GitLab lists
+#      only jobs from projects GL_TOKEN's user can see.
 #
 # It changes nothing on the VMs or in GitLab. Run it on a schedule and alert
 # on a non-zero exit to find a broken runner before users do.
@@ -51,6 +52,9 @@
 #                  serves every VM. Without it, each VM's own runner is found
 #                  by its description (<namespace>/<vm>).
 #   FULLSEND_HEALTH_JOB_WINDOW_MIN — minutes of failed jobs to look at (60)
+#   FULLSEND_HEALTH_JOB_MAX_RUN_MIN — the longest a job can run, in minutes
+#                  (360): a full page of failed jobs that reaches a job
+#                  created this long before the window is complete
 #   FULLSEND_HEALTH_CONTROL_WINDOW_MIN — minutes of jobs to scan for
 #                  non-agent jobs (60)
 #   FULLSEND_HEALTH_CONTROL_WARN — non-agent jobs in that window that warn
@@ -76,6 +80,7 @@ GITLAB_URL="${GITLAB_URL:-}"
 RUNNER_IDS="${RUNNER_IDS:-}"
 VM_USER="${VM_USER:-fedora}"
 JOB_WINDOW_MIN="${FULLSEND_HEALTH_JOB_WINDOW_MIN:-60}"
+JOB_MAX_RUN_MIN="${FULLSEND_HEALTH_JOB_MAX_RUN_MIN:-360}"
 CONTROL_WINDOW_MIN="${FULLSEND_HEALTH_CONTROL_WINDOW_MIN:-60}"
 CONTROL_WARN="${FULLSEND_HEALTH_CONTROL_WARN:-1}"
 MAX_CONTROL_PAGES=20
@@ -120,7 +125,7 @@ done
 if ! [[ "${CONTROL_WARN}" =~ ^[0-9]+$ ]]; then
   config_error "FULLSEND_HEALTH_CONTROL_WARN must be a non-negative integer (got: ${CONTROL_WARN})"
 fi
-for v in JOB_WINDOW_MIN SSH_TIMEOUT_SEC CONTROL_WINDOW_MIN; do
+for v in JOB_WINDOW_MIN SSH_TIMEOUT_SEC CONTROL_WINDOW_MIN JOB_MAX_RUN_MIN; do
   if ! [[ "${!v}" =~ ^[1-9][0-9]*$ ]]; then
     config_error "${v} must be a positive integer (got: ${!v})"
   fi
@@ -254,7 +259,7 @@ else:
   if ! recent=$(printf '%s' "${jobs_json}" | python3 -c '
 import json, sys
 from datetime import datetime, timedelta, timezone
-window, limit = int(sys.argv[1]), int(sys.argv[2])
+window, limit, max_run = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 cutoff = datetime.now(timezone.utc) - timedelta(minutes=window)
 jobs = json.load(sys.stdin)
 in_window = []
@@ -266,14 +271,21 @@ for j in jobs:
         continue
     in_window.append(j)
 # The list is sorted by job ID, not finish time, so a job that started
-# earlier but failed inside the window can sit on the next page even when
-# this page also holds older jobs: treat any full page as incomplete.
-page_full = len(jobs) >= 100
+# earlier but failed inside the window can sit on the next page. It cannot
+# if this page reaches a job created more than max_run minutes before the
+# window: every job on later pages was created even earlier, and no job
+# runs that long. Otherwise a full page counts as incomplete.
+def when(j):
+    t = j.get("created_at") or j.get("finished_at")
+    return datetime.fromisoformat(t.replace("Z", "+00:00")) if t else None
+created = [w for w in map(when, jobs) if w]
+reaches_past = bool(created) and min(created) < cutoff - timedelta(minutes=max_run)
+page_full = len(jobs) >= 100 and not reaches_past
 print("COVERAGE", len(in_window), 1 if page_full else 0)
 for j in in_window[:limit]:
     pid = (j.get("project") or {}).get("id") or "-"
     print(pid, j["id"], j.get("failure_reason") or "-", j.get("web_url") or "-")
-' "${JOB_WINDOW_MIN}" "${MAX_JOB_LOOKUPS}" 2>/dev/null); then
+' "${JOB_WINDOW_MIN}" "${MAX_JOB_LOOKUPS}" "${JOB_MAX_RUN_MIN}" 2>/dev/null); then
     report "${target}" system_failures FAIL "GitLab returned an unreadable job list for runner ${id}"
     return
   fi

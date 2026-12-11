@@ -345,11 +345,26 @@ reset_fixture
 python3 - "${recent}" >"${STUB}/api/runners_42_jobs" <<'PY'
 import json, sys
 t = sys.argv[1]
-jobs = [{"id": 300 - i, "finished_at": t if i < 5 else "2000-01-01T00:00:00.000Z", "failure_reason": "script_failure", "project": {"id": 5}} for i in range(100)]
+from datetime import datetime, timedelta, timezone
+before = (datetime.now(timezone.utc) - timedelta(minutes=120)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+jobs = [{"id": 300 - i, "created_at": t if i < 5 else before, "finished_at": t if i < 5 else before, "failure_reason": "script_failure", "project": {"id": 5}} for i in range(100)]
 print(json.dumps(jobs))
 PY
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
-expect runner/42 system_failures WARN "checked 5 of 5+" "a full job page is not reported as clear even when it reaches past the window"
+expect runner/42 system_failures WARN "checked 5 of 5+" "a full job page whose oldest job could still have finished in the window is not reported as clear"
+
+# A full page that reaches a job created long before the window (more than
+# FULLSEND_HEALTH_JOB_MAX_RUN_MIN) is complete: later pages hold only older
+# jobs, which cannot have finished inside the window.
+reset_fixture
+python3 - "${recent}" >"${STUB}/api/runners_42_jobs" <<'PY'
+import json, sys
+t = sys.argv[1]
+jobs = [{"id": 300 - i, "created_at": t if i < 5 else "2000-01-01T00:00:00.000Z", "finished_at": t if i < 5 else "2000-01-01T00:00:00.000Z", "failure_reason": "script_failure", "project": {"id": 5}} for i in range(100)]
+print(json.dumps(jobs))
+PY
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 system_failures OK "5 failed job(s)" "a full job page reaching long before the window is complete"
 
 reset_fixture
 rm "${STUB}/api/runners_42"
