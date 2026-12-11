@@ -4866,7 +4866,17 @@ func TestCreatePullRequestReview_RequestChanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "Please fix")
-	assert.Contains(t, notes[0], requestChangesMarker)
+	// The marker must lead the note body — marker, blank line, then the
+	// review body — which the empty-body test below pins as the marker
+	// alone. The router reads only the leading 4096-rune truncated comment
+	// body (internal/poll/convert.go) and recognizes the changes-requested
+	// marker there, so a construction that moved the marker into the
+	// truncated tail of a long body would let a note whose body leads with
+	// a /fs- command token route as a command instead of a marker. A
+	// Contains check stays green through that regression; the prefix check
+	// does not.
+	assert.True(t, strings.HasPrefix(notes[0], requestChangesMarker+"\n\n"),
+		"note must start with the marker: %q", notes[0])
 	assert.Equal(t, forge.ChangesRequestedMarker, requestChangesMarker)
 }
 
