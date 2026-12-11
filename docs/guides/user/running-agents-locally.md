@@ -475,10 +475,17 @@ unpinned.
 An overlay whose `when` matches only with an event is invisible to
 `fullsend lock`, which composes the harness without one. When such an overlay
 re-pins a `skills`, `providers` or `openshell.profiles` URL the lock holds to
-another revision, or adds a URL the lock has no entry for, lock replay fails
-naming the field and URL, and `fullsend run` falls back to normal network
-resolution so the revisions the overlay picked are what run. Skill file
-override URLs the lock does not hold fail the same way.
+another revision, adds a URL the lock has no entry for, or reuses under one
+list a URL the lock records only under another, lock replay fails naming the
+field and URL, and `fullsend run` falls back to normal resolution. That
+resolution runs the composed harness, so it succeeds only when it selects one
+revision per URL: the overlay merge appends `providers` and
+`openshell.profiles` entries, so an overlay that adds a second pin for a URL
+the base still holds does not replace the base reference, and the run fails
+on the conflicting integrity hashes instead of running either revision. With
+`--offline` the fallback resolves from the cache, so the revision the overlay
+picked must already be cached or the run fails. Skill file override URLs the
+lock does not hold fail the same way.
 
 Use `--update` to force re-resolution even if the lock entry appears current.
 It re-resolves the URLs the lock entry records, and the files the base names
