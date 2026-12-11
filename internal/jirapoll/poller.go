@@ -42,6 +42,12 @@ type DispatchRecord struct {
 	TriggerSource string          `json:"trigger_source,omitempty"`
 	StatusRepo    string          `json:"status_repo"`
 	StatusNumber  string          `json:"status_number"`
+
+	// SourceCommentID is the Jira comment that produced the record, empty
+	// for events that are not comments. It stays in memory (never written
+	// to dispatches.json) so the poller can reply to the comment of a
+	// refused /fs-* command by identity rather than by payload.
+	SourceCommentID string `json:"-"`
 }
 
 // maxEventsPerIssue bounds how many routable events one issue can dispatch
@@ -871,6 +877,7 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
 			for _, record := range matched {
+				record.SourceCommentID = event.CommentID
 				records = append(records, issueRecord{record: record, at: event.UpdatedAt})
 			}
 		}

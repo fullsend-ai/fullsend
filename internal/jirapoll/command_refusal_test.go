@@ -58,7 +58,8 @@ func commandPayload(t *testing.T, command, body string) json.RawMessage {
 func TestReplyCommandRefused(t *testing.T) {
 	const self = "poller-service-account"
 	cmd := commandPayload(t, "/fs-fix", "/fs-fix do the thing")
-	ref := commandTooLongRef(cmd)
+	rec := DispatchRecord{Agent: "fix", EventPayload: cmd, SourceCommentID: "100"}
+	ref := commandTooLongRef("PROJ-1", rec)
 	tests := []struct {
 		name    string
 		payload json.RawMessage
@@ -89,7 +90,7 @@ func TestReplyCommandRefused(t *testing.T) {
 			name:    "reply for another command does not count",
 			payload: cmd,
 			setup: func(mc *mockClient) {
-				other := commandTooLongRef(commandPayload(t, "/fs-fix", "/fs-fix other"))
+				other := commandTooLongRef("PROJ-1", DispatchRecord{EventPayload: cmd, SourceCommentID: "101"})
 				mc.comments["PROJ-1"] = []jira.Comment{{ID: "1", Body: commandTooLongComment(other), Author: jira.User{AccountID: self}}}
 			},
 			want: 1,
@@ -117,7 +118,7 @@ func TestReplyCommandRefused(t *testing.T) {
 			if replied == nil {
 				replied = make(map[string]bool)
 			}
-			p.replyCommandRefused(context.Background(), "PROJ-1", DispatchRecord{Agent: "fix", EventPayload: tt.payload}, replied)
+			p.replyCommandRefused(context.Background(), "PROJ-1", DispatchRecord{Agent: "fix", EventPayload: tt.payload, SourceCommentID: "100"}, replied)
 			got := mc.createdComments["PROJ-1"]
 			if len(got) != tt.want {
 				t.Fatalf("comments = %q, want %d", got, tt.want)
@@ -132,14 +133,67 @@ func TestReplyCommandRefused(t *testing.T) {
 }
 
 func TestCommandTooLongRef(t *testing.T) {
-	a := commandTooLongRef(json.RawMessage(`{"a":1}`))
-	if a != commandTooLongRef(json.RawMessage(`{"a":1}`)) {
-		t.Error("reference is not stable for the same payload")
-	}
-	if a == commandTooLongRef(json.RawMessage(`{"a":2}`)) {
-		t.Error("reference does not distinguish different payloads")
-	}
+	payload := json.RawMessage(`{"a":1}`)
+	a := commandTooLongRef("PROJ-1", DispatchRecord{EventPayload: payload, SourceCommentID: "100"})
 	if !strings.HasPrefix(a, commandTooLongRefPrefix) || len(a) != len(commandTooLongRefPrefix)+12 {
 		t.Errorf("reference = %q, want the prefix and 12 hex digits", a)
+	}
+	tests := []struct {
+		name  string
+		issue string
+		rec   DispatchRecord
+		same  bool
+	}{
+		{"same comment, changed payload", "PROJ-1", DispatchRecord{EventPayload: json.RawMessage(`{"a":2}`), SourceCommentID: "100"}, true},
+		{"distinct comment, identical payload", "PROJ-1", DispatchRecord{EventPayload: payload, SourceCommentID: "101"}, false},
+		{"same comment ID on another issue", "PROJ-2", DispatchRecord{EventPayload: payload, SourceCommentID: "100"}, false},
+		{"no comment ID", "PROJ-1", DispatchRecord{EventPayload: payload}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := commandTooLongRef(tt.issue, tt.rec) == a; got != tt.same {
+				t.Errorf("same reference = %v, want %v", got, tt.same)
+			}
+		})
+	}
+	noID := DispatchRecord{EventPayload: payload}
+	if commandTooLongRef("PROJ-1", noID) != commandTooLongRef("PROJ-1", noID) {
+		t.Error("payload fallback reference is not stable")
+	}
+}
+
+// TestReplyCommandRefused_RediscoveryAfterPayloadChange verifies the same
+// refused comment, rediscovered with a changed payload (a label change),
+// gets no second reply, while a distinct comment with an identical payload
+// does get its own.
+func TestReplyCommandRefused_RediscoveryAfterPayloadChange(t *testing.T) {
+	const self = "poller-service-account"
+	mc := newMockClient()
+	p := newTestPoller(mc, nil, Options{})
+	p.selfAccountID = self
+	// The mock does not store created comments for later listing, so feed
+	// the poller's reply back the way Jira would on the next cycle.
+	reply := func(rec DispatchRecord) {
+		p.replyCommandRefused(context.Background(), "PROJ-1", rec, make(map[string]bool))
+	}
+	first := DispatchRecord{Agent: "fix", EventPayload: commandPayload(t, "/fs-fix", "/fs-fix x"), SourceCommentID: "100"}
+	reply(first)
+	if got := mc.createdComments["PROJ-1"]; len(got) != 1 {
+		t.Fatalf("comments = %q, want one reply", got)
+	}
+	mc.comments["PROJ-1"] = []jira.Comment{{ID: "9", Body: mc.createdComments["PROJ-1"][0], Author: jira.User{AccountID: self}}}
+
+	changed := first
+	changed.EventPayload = commandPayload(t, "/fs-fix", "/fs-fix x with a new label")
+	reply(changed)
+	if got := mc.createdComments["PROJ-1"]; len(got) != 1 {
+		t.Errorf("comments after rediscovery = %q, want still one reply", got)
+	}
+
+	second := first
+	second.SourceCommentID = "101"
+	reply(second)
+	if got := mc.createdComments["PROJ-1"]; len(got) != 2 {
+		t.Errorf("comments after a distinct identical command = %q, want two replies", got)
 	}
 }

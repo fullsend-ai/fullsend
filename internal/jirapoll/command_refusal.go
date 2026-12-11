@@ -13,15 +13,25 @@ import (
 
 // commandTooLongRefPrefix starts the reference that identifies the
 // poller's "command too long" comment. The rest of the reference is
-// derived from the refused event payload, which re-marshals identically
-// when a later cycle re-detects the same comment, so each refused command
-// gets one reply. It is plain visible text because a Jira comment has no
-// hidden markup that survives the Markdown-to-ADF conversion.
+// derived from the issue key and the source comment's ID, which stay the
+// same when a later cycle re-detects the same comment, so each refused
+// command gets one reply. It is plain visible text because a Jira comment
+// has no hidden markup that survives the Markdown-to-ADF conversion.
 const commandTooLongRefPrefix = "fullsend-ref: command-too-long-"
 
-// commandTooLongRef returns the reference for a refused event payload.
-func commandTooLongRef(payload json.RawMessage) string {
-	sum := sha256.Sum256(payload)
+// commandTooLongRef returns the reference for a refused command comment. It
+// is keyed on the issue and comment identity, not the dispatch payload: the
+// payload carries mutable state (labels, actor role, assignee flag) that
+// would change the reference for the same comment, and two separate
+// identical commands share a payload but not a comment ID. A record with no
+// comment ID falls back to the payload, which is the best identity left.
+func commandTooLongRef(issueKey string, record DispatchRecord) string {
+	var sum [32]byte
+	if record.SourceCommentID != "" {
+		sum = sha256.Sum256([]byte("comment\x00" + issueKey + "\x00" + record.SourceCommentID))
+	} else {
+		sum = sha256.Sum256(append([]byte("payload\x00"), record.EventPayload...))
+	}
 	return commandTooLongRefPrefix + hex.EncodeToString(sum[:6])
 }
 
@@ -63,7 +73,7 @@ func (p *Poller) replyCommandRefused(ctx context.Context, issueKey string, recor
 	if !isCommandPayload(record.EventPayload) {
 		return
 	}
-	ref := commandTooLongRef(record.EventPayload)
+	ref := commandTooLongRef(issueKey, record)
 	if replied[ref] {
 		return
 	}
