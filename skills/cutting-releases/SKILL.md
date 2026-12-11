@@ -4,7 +4,7 @@ description: >
   Use when the user wants to tag a release, cut a release candidate, or ship a
   new version. Also use when asking about release process, versioning, or how
   GoReleaser is configured.
-allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(gh issue:*), Bash(git checkout:*), Bash(git fetch:*), Bash(git merge-base:*), Bash(skopeo inspect:*), Bash(grep:*), Bash(curl:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*), Bash(bash skills/merge-queue/scripts/enqueue-pr.sh:*)
+allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(command -v:*), Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(gh issue:*), Bash(git checkout:*), Bash(git fetch:*), Bash(git merge-base:*), Bash(skopeo inspect:*), Bash(grep:*), Bash(curl:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*), Bash(bash skills/merge-queue/scripts/enqueue-pr.sh:*)
 ---
 
 # Cutting Releases
@@ -15,11 +15,64 @@ changelog, and create the GitHub release.
 
 ## Process
 
-Before starting step 1, read
-[pre-flight.md](pre-flight.md) in this skill's directory and complete
-the pre-flight audit. Do not proceed until the user confirms GO.
+Follow these steps in order. Step 0 comes first, before pre-flight.
 
-Follow these steps in order.
+### 0. Check the required tools
+
+Check that every tool the release needs is installed before anything
+else, including pre-flight, which itself runs `git` and `gh`. A tool
+found missing later can stop the release after the RC is already
+published: `skopeo` once turned up missing only at step 8.
+
+| Tool | Used by |
+|---|---|
+| `git` | pre-flight, steps 1, 2, 5, 6, 7 and 9 |
+| `gh` | pre-flight, steps 7, 8, 11 and 12, post-flight |
+| `skopeo` | step 8, post-flight B4 |
+| `jq` | step 8 (merge-queue script), post-flight B4 |
+| `curl` | step 13, post-flight D2 |
+| `tar` | step 12 (install script) |
+| `sha256sum` or `shasum` | step 12 (install script); either one is enough |
+
+Check them all with one command:
+
+```
+command -v git gh skopeo jq curl tar sha256sum shasum
+```
+
+`command -v` prints a path for each tool it finds and nothing for a
+missing one. Report every tool in the table to the user as found or
+missing. Report `sha256sum`/`shasum` as missing only if both are.
+
+If every tool is found, say so and go on to pre-flight. If any is
+missing, stop and use `AskUserQuestion` for each missing tool, with
+these three options:
+
+1. **The agent installs it.** Put the exact install command for this
+   machine in the option, so choosing it approves that command; for
+   example `brew install skopeo` on macOS or `sudo dnf install skopeo`
+   on Fedora. Package names can differ from the tool name (for example
+   `sha256sum` is in `coreutils`). Install commands are not in this
+   skill's `allowed-tools`, so the harness may also ask before running
+   it.
+2. **The user installs it.** Show the same command and wait until the
+   user says it is installed.
+3. **Continue without it.** Put the workaround in the option: what you
+   will run instead and which steps it replaces. At each of those
+   steps, say before running it that you are using the agreed
+   workaround instead of the written command.
+
+After option 1 or 2, run the `command -v` check again and confirm the
+tool is found; if it is still missing, ask again. Never switch to a
+workaround the user has not chosen with option 3. That leaves the user
+unsure whether a written step was followed.
+
+When a step starts using a new tool, add it to the table, the
+`command -v` line and `allowed-tools`.
+
+Once every tool is found or has an agreed workaround, read
+[pre-flight.md](pre-flight.md) in this skill's directory and complete
+the pre-flight audit. Do not start step 1 until the user confirms GO.
 
 ### 1. Confirm the branch
 
