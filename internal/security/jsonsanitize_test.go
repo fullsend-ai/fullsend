@@ -1216,9 +1216,37 @@ func TestSanitizeJSONLines_UnterminatedKeyBodyFailsClosed(t *testing.T) {
 		records []string
 		removed []bool
 	}{
+		"second key after a crossing key's END, body in text records": {
+			records: []string{
+				`{"a":"\u002d` + pemBegin[1:] + `\n` + body + `"}`,
+				`{"b":"` + body + `\n\u002d` + pemEnd[1:] + `","c":"` + pemBegin + `"}`,
+				body, body, `{"keep":1}`,
+			},
+			removed: []bool{true, true, true, true, false},
+		},
+		"second key after a crossing key's END, body in object records": {
+			records: []string{
+				`{"a":"\u002d` + pemBegin[1:] + `\n` + body + `"}`,
+				`{"b":"` + body + `\n\u002d` + pemEnd[1:] + `","c":"` + pemBegin + `\n` + body + `"}`,
+				`{"payload":"` + body + `"}`, `{"keep":1}`,
+			},
+			removed: []bool{true, true, true, false},
+		},
+		"joined key body right after BEGIN": {
+			records: []string{`{"a":"` + pemBegin + `\n` + strings.Repeat(body, 4) + `"}`, decoyJSON, `{"keep":1}`},
+			removed: []bool{true, false, false},
+		},
 		"key body in a JSON leaf": {
 			records: []string{`{"a":"` + pemBegin + `\n` + body + `\n` + body + `"}`, decoyJSON, `{"keep":1}`},
 			removed: []bool{true, false, false},
+		},
+		"escaped BEGIN, body in object records, then a decoy": {
+			records: []string{`{"header":"\u002d` + pemBegin[1:] + `"}`, `{"payload":"` + body + `"}`, `{"payload":"` + body + `"}`, decoyJSON, `{"keep":1}`},
+			removed: []bool{true, true, true, false, false},
+		},
+		"BEGIN with other fields, body in object records, no END": {
+			records: []string{`{"header":"` + pemBegin + `","seq":1}`, `{"seq":2,"payload":"` + body + `"}`, `{"keep":1}`},
+			removed: []bool{true, true, false},
 		},
 		"key body in text records": {
 			records: []string{pemBegin, body, body, pemBegin + " foo " + pemEnd, `{"keep":1}`},
@@ -1270,9 +1298,30 @@ func TestSanitizeJSONLines_UnterminatedKeyCheckSparesOtherCases(t *testing.T) {
 			assert.NotContains(t, f.Detail, "Unterminated")
 		}
 	})
+	// signature stands in for long opaque base64 in tool records: signatures,
+	// encrypted content, image data.
+	signature := strings.Repeat("QWJj", 75)
+	t.Run("crossing key, then a clean signature record", func(t *testing.T) {
+		begin := `{"a":"\u002d` + pemBegin[1:] + `\n` + body + `"}`
+		end := `{"b":"` + body + `\n\u002d` + pemEnd[1:] + `"}`
+		clean := `{"signature":"` + signature + `"}`
+		out, _, err := SanitizeJSONLines([]byte(strings.Join([]string{begin, end, clean}, "\n")), OutputPipeline())
+		require.NoError(t, err)
+		assert.Equal(t, strings.Join([]string{failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean}, "\n"), string(out))
+	})
 	cases := map[string][]string{
 		"hash in the next JSON leaf":   {`{"args":["--expect","` + pemBegin + `","` + sha256 + `"]}`, `{"keep":1}`},
 		"hash in the next text record": {"expected header " + pemBegin, sha256, `{"keep":1}`},
+		"quoted BEGIN, then signature records": {
+			`{"type":"tool_use","input":{"pattern":"` + pemBegin + `"}}`,
+			`{"type":"thinking","signature":"` + signature + `"}`,
+			`{"type":"thinking","signature":"` + signature + `"}`,
+			`{"keep":1}`,
+		},
+		"quoted BEGIN and a signature in one record": {
+			`{"text":"grep for ` + pemBegin + `","signature":"` + signature + `"}`,
+			`{"keep":1}`,
+		},
 	}
 	for name, records := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -361,23 +361,79 @@ var (
 // outside a-f, so such a line is not counted as key body.
 var hexOnlyLineRe = regexp.MustCompile(`\A[0-9A-Fa-f]+\z`)
 
-// minUnterminatedKeyBodyLine is the shortest line that counts as private-key
-// body after an unpaired BEGIN. PEM wraps the body at 64 characters, so a real
-// key has at least one line this long, while a word or identifier in prose
-// after a quoted BEGIN line almost never is.
-const minUnterminatedKeyBodyLine = 40
+// minUnterminatedKeyBodyLine and maxUnterminatedKeyBodyLine bound a line that
+// counts as private-key body after an unpaired BEGIN. PEM wraps the body at 64
+// characters (some tools at 76), so a real key has at least one line in this
+// range. A word in prose is shorter, and a signature, encrypted blob or image
+// in a tool record is longer, so neither counts.
+const (
+	minUnterminatedKeyBodyLine = 40
+	maxUnterminatedKeyBodyLine = 76
+)
 
-// unterminatedKeyRecords returns, for each BEGIN marker left unpaired in the
-// masked view (no END after it pairs, and no contained block absorbed it),
-// the range of records from the marker to the last key body line that follows
-// it. Such a block is not redacted by any record's own scan, which needs both
-// markers, so its body would otherwise ship. A BEGIN with no body lines after
-// it, such as a quoted marker line, returns nothing, so clean records stay.
+// isKeyBodyLine reports whether line, already trimmed, reads as PEM body:
+// base64 only, not hex only, and at least minUnterminatedKeyBodyLine long.
+// Unless joined is set, it must also be at most maxUnterminatedKeyBodyLine
+// long; joined allows a body whose line breaks were removed.
+func isKeyBodyLine(line []byte, joined bool) bool {
+	if len(line) < minUnterminatedKeyBodyLine || (!joined && len(line) > maxUnterminatedKeyBodyLine) {
+		return false
+	}
+	return keyBodyLineRe.Match(line) && !hexOnlyLineRe.Match(line)
+}
+
+// hasKeyBodyLine reports whether segment holds a PEM-shaped body line. With
+// afterBegin set, segment starts right after a BEGIN marker, and its first
+// non-blank line may also be a joined body of any length.
+func hasKeyBodyLine(segment []byte, afterBegin bool) bool {
+	first := true
+	for len(segment) > 0 {
+		end := bytes.IndexByte(segment, '\n')
+		if end < 0 {
+			end = len(segment)
+		}
+		line := bytes.TrimSpace(segment[:end])
+		if end < len(segment) {
+			segment = segment[end+1:]
+		} else {
+			segment = nil
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if isKeyBodyLine(line, afterBegin && first) {
+			return true
+		}
+		first = false
+	}
+	return false
+}
+
+// unterminatedKeyRecords returns, for each record holding a BEGIN marker left
+// unpaired in the masked view (no END after it pairs, and no contained block
+// absorbed it), the range of records from that record through the run of
+// consecutive records that carry key body. Such a block is not redacted by any
+// record's own scan, which needs both markers, so its body would otherwise
+// ship. The text after the BEGIN in its own record counts too. The scan goes
+// record by record, so object keys and other short fields around a body value
+// do not stop it, and it stops at the first record with no body line, which
+// bounds the records it can remove. A BEGIN with no body after it, such as a
+// quoted marker line, returns nothing, so clean records stay.
 //
-// A BEGIN whose next visible END is in the same record is skipped: with
-// leaf-scope masking that END is in another leaf, so the record's own check has
-// already failed it closed with the split-key reason.
-func unterminatedKeyRecords(view []byte, records [][2]int) [][2]int {
+// A BEGIN inside a crossing match (crossing holds their spans, in order) is
+// skipped, since its END paired and those records are handled. The check is by
+// position, not by record, so a second key that starts after a crossing key's
+// END in the same record is still scanned. So is a BEGIN whose next
+// visible END is in the same record: with leaf-scope masking that END is in
+// another leaf, so the record's own check has already failed it closed with
+// the split-key reason. The run also stops before the record holding the next
+// visible END. Each record is scanned at most once.
+//
+// Out of scope: output shaped on purpose to slip past a pattern match, such as
+// a key cut into chunks shorter than minUnterminatedKeyBodyLine, records of
+// noise between body records, or a re-encoded key. main does not catch these
+// either, and widening the scan to do so would remove clean records again.
+func unterminatedKeyRecords(view []byte, records [][2]int, crossing [][2]int) [][2]int {
 	recordAt := func(pos int) int {
 		return sort.Search(len(records), func(i int) bool { return records[i][1] > pos })
 	}
@@ -385,36 +441,34 @@ func unterminatedKeyRecords(view []byte, records [][2]int) [][2]int {
 	// on input with many markers.
 	ends := pemEndRe.FindAllIndex(view, -1)
 	var ranges [][2]int
+	scanned := -1
 	for _, m := range pemBeginRe.FindAllIndex(view, -1) {
-		if rec := recordAt(m[0]); rec < len(records) {
-			next := sort.Search(len(ends), func(i int) bool { return ends[i][0] >= m[1] })
-			if next < len(ends) && ends[next][0] < records[rec][1] {
-				continue
-			}
-		}
-		lastBody, bodyLines := -1, 0
-		for pos := m[1]; pos < len(view) && bodyLines < maxKeyBodyLines; {
-			end := bytes.IndexByte(view[pos:], '\n')
-			if end < 0 {
-				end = len(view)
-			} else {
-				end += pos
-			}
-			line := bytes.TrimSpace(view[pos:end])
-			pos = end + 1
-			if len(line) == 0 {
-				continue
-			}
-			if len(line) < minUnterminatedKeyBodyLine || !keyBodyLineRe.Match(line) || hexOnlyLineRe.Match(line) {
-				break
-			}
-			lastBody, bodyLines = end, bodyLines+1
-		}
-		if lastBody < 0 {
+		first := recordAt(m[0])
+		if first >= len(records) || first <= scanned {
 			continue
 		}
-		first, last := recordAt(m[0]), recordAt(lastBody-1)
-		if first < len(records) && last < len(records) {
+		if c := sort.Search(len(crossing), func(i int) bool { return crossing[i][1] > m[0] }); c < len(crossing) && crossing[c][0] <= m[0] {
+			continue
+		}
+		stop := len(records)
+		if next := sort.Search(len(ends), func(i int) bool { return ends[i][0] >= m[1] }); next < len(ends) {
+			if ends[next][0] < records[first][1] {
+				continue
+			}
+			stop = recordAt(ends[next][0])
+		}
+		last := -1
+		if hasKeyBodyLine(view[m[1]:records[first][1]], true) {
+			last = first
+		}
+		scanned = first
+		for r := first + 1; r < stop && r-first <= maxKeyBodyLines; r++ {
+			if !hasKeyBodyLine(view[records[r][0]:records[r][1]], false) {
+				break
+			}
+			scanned, last = r, r
+		}
+		if last >= 0 {
 			ranges = append(ranges, [2]int{first, last})
 		}
 	}
@@ -568,11 +622,13 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// already cover the same records, and the private key must still be
 	// reported then.
 	found, unterminated, added := false, false, false
+	var crossing [][2]int
 	view := maskContainedPEMBlocks(decoded.String(), maskBounds)
 	for _, match := range splitPEMBlockRe.FindAllIndex(view, -1) {
 		first := sort.Search(len(decodedBounds), func(i int) bool { return decodedBounds[i][1] > match[0] })
 		last := sort.Search(len(decodedBounds), func(i int) bool { return decodedBounds[i][0] >= match[1] }) - 1
 		if first < last {
+			crossing = append(crossing, [2]int{match[0], match[1]})
 			found = true
 			for i := first; i <= last; i++ {
 				added = added || !affected[i]
@@ -582,7 +638,7 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	}
 	// A BEGIN left unpaired, for example because a later record's decoy
 	// block absorbed its END, still fails its body's records closed.
-	for _, r := range unterminatedKeyRecords(view, decodedBounds) {
+	for _, r := range unterminatedKeyRecords(view, decodedBounds, crossing) {
 		for i := r[0]; i <= r[1]; i++ {
 			if !affected[i] {
 				unterminated, added = true, true
