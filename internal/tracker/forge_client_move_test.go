@@ -676,6 +676,72 @@ func TestForgeClient_MoveIssue_UpdateSourceBodyError(t *testing.T) {
 	}
 }
 
+// srcRenamedForge makes GetRepo for the source resolve to the destination's
+// canonical name, as when the source was renamed or redirected into it.
+type srcRenamedForge struct {
+	*forge.FakeClient
+	requested string
+	canonical string
+}
+
+func (r *srcRenamedForge) GetRepo(ctx context.Context, owner, repo string) (*forge.Repository, error) {
+	if owner+"/"+repo == r.requested {
+		return &forge.Repository{FullName: r.canonical, Private: true}, nil
+	}
+	return r.FakeClient.GetRepo(ctx, owner, repo)
+}
+
+func TestForgeClient_MoveIssue_SameRepositoryAfterRenameRefused(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&srcRenamedForge{FakeClient: fc, requested: "acme/widgets", canonical: "acme/gadgets"})
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "same repository") {
+		t.Fatalf("error = %v, want same-repository refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {
+		t.Fatalf("mutations on refusal: created=%d closed=%d comments=%d bodies=%d",
+			len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments), len(fc.UpdatedIssueBodies))
+	}
+}
+
+// editSourceOnCreateForge edits the source issue body right after the
+// destination is created, i.e. after MoveIssue's first read of the source
+// and before it records the destination in the source body.
+type editSourceOnCreateForge struct {
+	*forge.FakeClient
+	editedBody string
+}
+
+func (e *editSourceOnCreateForge) CreateIssue(ctx context.Context, owner, repo, title, body string, labels ...string) (*forge.Issue, error) {
+	issue, err := e.FakeClient.CreateIssue(ctx, owner, repo, title, body, labels...)
+	if err != nil {
+		return nil, err
+	}
+	e.FakeClient.OpenIssues["acme/widgets"][0].Body = e.editedBody
+	return issue, nil
+}
+
+func TestForgeClient_MoveIssue_PreservesConcurrentSourceBodyEdit(t *testing.T) {
+	fc := newMoveFake(true, true)
+	edited := "steps to reproduce\n\nEDIT: added a workaround"
+	c := NewForgeClient(&editSourceOnCreateForge{FakeClient: fc, editedBody: edited})
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if len(fc.UpdatedIssueBodies) != 1 {
+		t.Fatalf("UpdatedIssueBodies = %d, want 1", len(fc.UpdatedIssueBodies))
+	}
+	got := fc.UpdatedIssueBodies[0].Body
+	if !strings.Contains(got, "EDIT: added a workaround") {
+		t.Fatalf("source body edit lost: %q", got)
+	}
+	if !strings.Contains(got, `<!-- fullsend:move:{"dest":"acme/gadgets#1"} -->`) {
+		t.Fatalf("dest marker missing: %q", got)
+	}
+}
+
 func TestForgeClient_Helpers(t *testing.T) {
 	if _, err := NewForgeClient(newMoveFake(true, true)).repo(context.Background(), "nowner"); err == nil {
 		t.Fatal("repo(invalid) want error")

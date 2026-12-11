@@ -93,6 +93,11 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	if !strings.EqualFold(dstRepo.FullName, targetProject) {
 		return nil, fmt.Errorf("destination %s resolves to %q; pass the canonical repository name", targetProject, dstRepo.FullName)
 	}
+	// Two typed names can resolve to one repository after a rename or
+	// redirect; refuse before any mutation.
+	if strings.EqualFold(srcRepo.FullName, dstRepo.FullName) {
+		return nil, fmt.Errorf("source %s and destination %s resolve to the same repository %q", sourceProject, targetProject, srcRepo.FullName)
+	}
 	if repoRestriction(srcRepo) > repoRestriction(dstRepo) {
 		return nil, fmt.Errorf("refusing to move a %s issue from %s into the %s repository %s",
 			repoVisibilityLabel(srcRepo), sourceProject, repoVisibilityLabel(dstRepo), targetProject)
@@ -193,16 +198,23 @@ func (c *ForgeClient) resolveDestination(ctx context.Context, sourceProject stri
 	// Record the destination on the source before any comment, so a later
 	// call finds it even if the source comment fails.
 	destRef := issueRef(targetProject, filed.Number)
-	recorded := strings.TrimRight(string(src.Body), "\n")
-	if strings.TrimSpace(recorded) != "" {
-		recorded += "\n\n"
-	}
-	recorded += formatMoveMarker(moveMarker{Dest: destRef})
 	owner, repo, err := splitProject(sourceProject)
 	if err != nil {
 		return filed, true, err
 	}
-	if err := wrapNotFound(c.forge.UpdateIssueBody(ctx, owner, repo, number, recorded)); err != nil {
+	// Re-read the body right before the write: the snapshot taken at the
+	// start of the move may be stale, and a human edit made since must not
+	// be overwritten. The marker is appended to whatever the body is now.
+	current, err := c.GetIssue(ctx, sourceProject, number)
+	if err == nil {
+		recorded := strings.TrimRight(string(current.Body), "\n")
+		if strings.TrimSpace(recorded) != "" {
+			recorded += "\n\n"
+		}
+		recorded += formatMoveMarker(moveMarker{Dest: destRef})
+		err = wrapNotFound(c.forge.UpdateIssueBody(ctx, owner, repo, number, recorded))
+	}
+	if err != nil {
 		srcMarker := moveMarker{Dest: destRef}
 		srcComment := "Moved to " + destRef + ".\n\n" + formatMoveMarker(srcMarker)
 		if cerr := c.ensureOwnComment(ctx, sourceProject, number, srcComment, srcMarker, self); cerr != nil {
