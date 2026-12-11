@@ -128,14 +128,18 @@ func (f *fakeGitLabAPI) GetMemberAccessLevel(ctx context.Context, owner, repo st
 	return 0, forge.ErrNotFound
 }
 
-// AddMergeRequestLabels and CreateMergeRequestNote are no-ops: the Jira
-// transport scenarios exercise dispatch, not the /fs-fix-stop control
-// action.
+// AddMergeRequestLabels, CreateMergeRequestNote and CreateIssueNote are
+// no-ops: the Jira transport scenarios exercise dispatch, not the
+// /fs-fix-stop control action or the poller's command-refusal note.
 func (f *fakeGitLabAPI) AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error {
 	return nil
 }
 
 func (f *fakeGitLabAPI) CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error {
+	return nil
+}
+
+func (f *fakeGitLabAPI) CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error {
 	return nil
 }
 

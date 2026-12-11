@@ -1273,8 +1273,12 @@ WARNING): the refusal is deterministic — the same record re-marshals to the
 same oversized payload — so the refused record never holds the checkpoint
 back; the checkpoint advances past it once the issue's other records have
 dispatched. That event's activity is lost, not repeated: an
-oversized `/fs-*` command, for example, never runs and leaves only the
-WARNING log line. The largest one-line `/fs-*` command that still dispatches
+oversized `/fs-*` command, for example, never runs. The poller posts one Jira
+comment on the issue saying the command was too long and was not run, so the
+commenter can post a shorter one. The comment does not repeat the command
+text, and ends with a `fullsend-ref: command-too-long-…` reference that stops
+a later cycle from posting it again. Posting needs the Jira permission to add
+comments; without it, the WARNING log line is the only trace. The largest one-line `/fs-*` command that still dispatches
 is about 3,000 ASCII characters — fewer when the text is escape-heavy, since
 JSON encoding expands `<`, `>`, and `&` sixfold — because the event carries a
 one-line command's text twice (as `comment.body` and as the re-derived

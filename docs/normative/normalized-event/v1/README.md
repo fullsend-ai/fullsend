@@ -225,7 +225,9 @@ For `comment_added`, adapters extract `command` and `instruction` from the
 Jira source carries it whole past the cap there so the dispatch door can
 measure and refuse it, while the GitHub target keeps the cap for command
 bodies too — its transport has no chunk budget; JSON Schema `maxLength` counts
-Unicode code points). This keeps slash-command routing and
+Unicode code points). When the Jira source cuts a command body or an
+instruction at the cap, it ends the cut text with a ` […truncated]` marker,
+counted within the cap. This keeps slash-command routing and
 fix instructions intact even when the stored body is truncated for transport.
 
 This moves instruction extraction from downstream workflow steps (e.g.

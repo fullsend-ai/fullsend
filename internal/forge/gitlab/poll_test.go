@@ -544,6 +544,38 @@ func TestCreateMergeRequestNote_APIError(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// CreateIssueNote
+// ---------------------------------------------------------------------------
+
+func TestCreateIssueNote(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "command too long", body["body"])
+		writeJSON(t, w, http.StatusCreated, map[string]any{"id": 99, "body": body["body"]})
+	})
+
+	require.NoError(t, pc.CreateIssueNote(ctx, "myorg", "myrepo", 7, "command too long"))
+}
+
+func TestCreateIssueNote_APIError(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"message": "403 Forbidden"})
+	})
+
+	err := pc.CreateIssueNote(ctx, "myorg", "myrepo", 7, "command too long")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "create note on issue #7")
+}
+
+// ---------------------------------------------------------------------------
 // GetIssue (poll version)
 // ---------------------------------------------------------------------------
 

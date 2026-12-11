@@ -149,7 +149,10 @@ than depending on either.
   body; the GitHub target's transport has no fail-closed budget door
   (its records travel whole through the dispatch file into the poll
   job's matrix output), so there every body, command or not, keeps the
-  schema's 4096-code-point cap at normalization. A raw non-command body
+  schema's 4096-code-point cap at normalization. A command body or
+  `comment.instruction` cut by that cap ends in a ` […truncated]` marker,
+  counted within the cap, so the agent can tell the command is
+  incomplete. A raw non-command body
   past that cap is cut at normalization on both targets, before the
   dispatch door sees it, so that guarantee covers what the schema
   carries. Body-keyed triggers see the

@@ -439,7 +439,10 @@ func (p *Poller) Run(ctx context.Context) error {
 					// exhausted budget is dropped above, instead
 					// of wedging it behind three retries (plus a
 					// webhook handoff) of a permanent refusal.
+					// A refused /fs-* command gets a reply, so
+					// the commenter learns it was not run.
 					log.Printf("WARNING: dropping %s for %s: %v (transport-budget refusal is permanent)", stage, eventKey, err)
+					p.noteCommandRefused(ctx, p.owner, p.repo, event)
 					observe(event)
 					resolvedPending[eventKey] = true
 					break

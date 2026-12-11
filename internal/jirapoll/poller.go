@@ -303,6 +303,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	var dispatchErrors int
 	var firstDispatchErr error
 	if p.opts.Dispatcher != nil {
+		replied := make(map[string]bool)
 		for i := range pending {
 			for _, record := range pending[i].records {
 				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
@@ -317,8 +318,11 @@ func (p *Poller) Run(ctx context.Context) error {
 						// checkpoint (see dispatchFailed below), and
 						// the next cycle re-detects — and re-refuses —
 						// the refused record until that sibling
-						// succeeds.
+						// succeeds. A refused /fs-* command gets
+						// a reply, so the commenter learns it was
+						// not run.
 						log.Printf("WARNING: dispatching %s for %s: %v (the refused record never holds back lastCheck, which advances once the issue's other records dispatch; the transport-budget refusal is permanent)", record.Agent, pending[i].issueKey, err)
+						p.replyCommandRefused(ctx, pending[i].issueKey, record, replied)
 						continue
 					}
 					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)

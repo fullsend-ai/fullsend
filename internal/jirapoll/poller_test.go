@@ -73,6 +73,11 @@ type mockClient struct {
 	listChangelogCalls map[string]int // issueKey -> ListChangelog calls
 	propertySetCalls   map[string]int // issueKey -> SetEntityProperty calls
 
+	// createdComments holds comment bodies posted by CreateComment, keyed
+	// by issue key; createCommentErr, if set, fails every post.
+	createdComments  map[string][]string
+	createCommentErr error
+
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
 	// to simulate a concurrent writer changing the stored property
@@ -98,6 +103,7 @@ func newMockClient() *mockClient {
 		listCommentsCalls:  make(map[string]int),
 		listChangelogCalls: make(map[string]int),
 		propertySetCalls:   make(map[string]int),
+		createdComments:    make(map[string][]string),
 	}
 }
 
@@ -156,6 +162,16 @@ func (m *mockClient) ListComments(_ context.Context, key string) ([]jira.Comment
 		return nil, err
 	}
 	return m.comments[key], nil
+}
+
+func (m *mockClient) CreateComment(_ context.Context, key, body string) (*jira.Comment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.createCommentErr != nil {
+		return nil, m.createCommentErr
+	}
+	m.createdComments[key] = append(m.createdComments[key], body)
+	return &jira.Comment{ID: "created", Body: body}, nil
 }
 
 func (m *mockClient) ListChangelog(_ context.Context, key string) ([]jira.ChangelogEntry, error) {

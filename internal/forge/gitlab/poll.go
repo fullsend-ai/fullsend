@@ -373,6 +373,15 @@ func (pc *PollClient) CreateMergeRequestNote(ctx context.Context, owner, repo st
 	return nil
 }
 
+// CreateIssueNote posts a note on an issue, independent of the client's
+// WithNoteTarget configuration.
+func (pc *PollClient) CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error {
+	if _, err := pc.createNote(ctx, owner, repo, "issues", issueIID, body); err != nil {
+		return fmt.Errorf("create note on issue #%d: %w", issueIID, err)
+	}
+	return nil
+}
+
 // GetIssue returns a single issue by its project-scoped IID.
 // This method shadows LiveClient.GetIssue to return *poll.Issue
 // instead of *forge.Issue.

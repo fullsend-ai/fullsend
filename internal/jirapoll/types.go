@@ -26,6 +26,10 @@ type JiraClient interface {
 	// locale/workflow-specific status name substrings.
 	GetStatus(ctx context.Context, idOrName string) (*jira.Status, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
+	// CreateComment posts a comment on an issue. The poller uses it only to
+	// tell the commenter that a /fs-* command too long to dispatch to a
+	// GitLab target was not run.
+	CreateComment(ctx context.Context, issueIDOrKey, body string) (*jira.Comment, error)
 	ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error)
 	GetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) (json.RawMessage, error)
 	SetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string, value any) error

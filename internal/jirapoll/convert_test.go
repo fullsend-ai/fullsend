@@ -1173,8 +1173,62 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 	if ne.Transition.Comment.Command != "/fs-triage" {
 		t.Errorf("command = %q, want %q", ne.Transition.Comment.Command, "/fs-triage")
 	}
-	if got, want := ne.Transition.Comment.Body, truncate(commandBody, 4096); got != want {
-		t.Errorf("GitHub-target command body carried as %d runes, want the %d-rune adapter cap",
-			len([]rune(got)), len([]rune(want)))
+	got := ne.Transition.Comment.Body
+	if n := len([]rune(got)); n != 4096 {
+		t.Errorf("GitHub-target command body carried as %d runes, want the 4096-rune adapter cap", n)
+	}
+	// The cut is visible, so the agent can tell the command is incomplete
+	// instead of acting on a fragment (#10345).
+	if !strings.HasSuffix(got, commandTruncationNotice) {
+		t.Errorf("GitHub-target command body ends %q, want the %q marker", got[len(got)-20:], commandTruncationNotice)
+	}
+}
+
+// TestToNormalizedEvent_LongInstructionMarked verifies an instruction past
+// the 4096-code-point cap ends in the truncation marker, on either target,
+// while one within the cap is carried unchanged.
+func TestToNormalizedEvent_LongInstructionMarked(t *testing.T) {
+	for _, target := range []string{TargetForgeGitHub, TargetForgeGitLab} {
+		p := &Poller{
+			opts: Options{TargetRepo: "acme/platform", TargetForge: target, JiraBaseURL: "https://acme.atlassian.net"},
+			rosters: testRosters("PROJ", map[string]string{
+				"dev-user": "Developers",
+			}),
+		}
+		convert := func(body string) string {
+			ne := p.toNormalizedEvent(JiraEvent{
+				Type:          "comment_added",
+				IssueID:       "10042",
+				IssueKey:      "PROJ-123",
+				CommentBody:   body,
+				CommentAuthor: jira.User{AccountID: "dev-user", AccountType: "atlassian"},
+			})
+			return ne.Transition.Comment.Instruction
+		}
+		long := convert("/fs-fix " + strings.Repeat("a", 5000))
+		if n := len([]rune(long)); n != 4096 || !strings.HasSuffix(long, commandTruncationNotice) {
+			t.Errorf("%s: long instruction is %d runes ending %q, want 4096 ending in the marker", target, n, long[len(long)-20:])
+		}
+		if short := convert("/fs-fix do the thing"); short != "do the thing" {
+			t.Errorf("%s: short instruction = %q, want it unchanged", target, short)
+		}
+	}
+}
+
+func TestTruncateMarked(t *testing.T) {
+	tests := []struct {
+		in     string
+		maxLen int
+		want   string
+	}{
+		{"short", 10, "short"},
+		{"exactly10!", 10, "exactly10!"},
+		{strings.Repeat("é", 20), 16, "ééé" + commandTruncationNotice},
+		{"abcdefghij", 5, " […tr"},
+	}
+	for _, tt := range tests {
+		if got := truncateMarked(tt.in, tt.maxLen); got != tt.want {
+			t.Errorf("truncateMarked(%q, %d) = %q, want %q", tt.in, tt.maxLen, got, tt.want)
+		}
 	}
 }

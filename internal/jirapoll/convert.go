@@ -77,15 +77,20 @@ func (p *Poller) toNormalizedEvent(event JiraEvent) normevent.Event {
 		// command or not — keeps the schema's 4096-code-point adapter
 		// cap there, keeping the transported event inside the schema's
 		// machine-readable comment.body maxLength and the matrix
-		// output bounded as before this bound existed.
+		// output bounded as before this bound existed. A command
+		// body or instruction cut there ends in commandTruncationNotice
+		// so the agent can tell it is incomplete (#10345).
 		body := event.CommentBody
-		if cmd == "" || p.opts.TargetForge != TargetForgeGitLab {
+		switch {
+		case cmd == "":
 			body = truncate(event.CommentBody, 4096)
+		case p.opts.TargetForge != TargetForgeGitLab:
+			body = truncateMarked(event.CommentBody, 4096)
 		}
 		ne.Transition.Comment = &normevent.Comment{
 			Body:        body,
 			Command:     cmd,
-			Instruction: truncate(instruction, 4096),
+			Instruction: truncateMarked(instruction, 4096),
 		}
 	case "label_changed":
 		ne.Transition.Label = &normevent.LabelChange{
@@ -326,4 +331,23 @@ func truncate(s string, maxLen int) string {
 		return s
 	}
 	return string(r[:maxLen])
+}
+
+// commandTruncationNotice ends a /fs-* command body or instruction that
+// truncateMarked had to cut, the same marker the GitLab dispatch door
+// appends to a cut note body.
+const commandTruncationNotice = " […truncated]"
+
+// truncateMarked truncates s to at most maxLen runes like truncate, but
+// when s is actually cut it ends the result with commandTruncationNotice,
+// counted against maxLen, so a consumer reading a cut command can tell it
+// is incomplete instead of acting on a fragment.
+func truncateMarked(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
+	}
+	notice := []rune(commandTruncationNotice)
+	keep := max(maxLen-len(notice), 0)
+	return string(r[:keep]) + string(notice[:min(len(notice), maxLen-keep)])
 }
