@@ -119,7 +119,9 @@ func ValidateSlotClean(w *world.World) error {
 // in the leased repo goes with that repo, which the next lease recreates
 // (a sibling repo the sweep did not reach — the harness-hosting repo —
 // stays; the next scenario adopts it as-is).
-const cleanupContextTimeout = 10 * time.Minute
+// A value, not a const, so the truncation test can shrink the bound and
+// observe the cut (cleanup_truncation_test.go).
+var cleanupContextTimeout = 10 * time.Minute
 
 // CleanupScenario undoes the scenario's changes to the leased repository
 // and the repositories named after it. It runs on ctx, the scenario's

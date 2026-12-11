@@ -70,6 +70,14 @@ func TestRunnerSecretStep_CancelWhileOwnershipCheckInFlight_CheckCompletesOnItsO
 		return world.WithWorld(ctx, w)
 	})
 
+	// The scenario's result is asserted before the receive: a scenario
+	// that fails before any ownership consult fails as its own error
+	// instead of hanging on an empty channel, and a completed scenario
+	// guarantees the consult reported (the step's only paths reach the
+	// guard consult or fail with an error of their own), so the receive
+	// never waits.
+	require.NoError(t, res.scenarioErr,
+		"the step completes: the check reported the lease verdict on its own bound, so the send that already went out stands")
 	checkCtx := <-checkReport
 	require.NoError(t, checkCtx.Err(),
 		"the in-flight check's own context stays live: it must not observe the caller's cancellation")
@@ -77,8 +85,6 @@ func TestRunnerSecretStep_CancelWhileOwnershipCheckInFlight_CheckCompletesOnItsO
 	require.True(t, hasDeadline, "the check context must carry its own bound")
 	assert.LessOrEqual(t, time.Until(deadline), leaseVerifyTimeout,
 		"the check runs on its own leaseVerifyTimeout bound, not the caller's deadline")
-	require.NoError(t, res.scenarioErr,
-		"the step completes: the check reported the lease verdict on its own bound, so the send that already went out stands")
 	assert.Equal(t, 1, client.sendsMade(), "the mutation was sent exactly once")
 	assert.Zero(t, client.resendsMade(), "the mutation is not replayed after the caller's cancellation")
 }
