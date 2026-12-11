@@ -166,11 +166,18 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 	var err error
 	switch inDriver {
 	case "gha-event":
+		// An over-long /fs-* command is refused below, so its triggers are
+		// matched against the whole command: a trigger that needs text past
+		// the cap must still be seen to match, or the commenter gets no
+		// reply. The event is only used to find the agents to refuse.
+		// Unreadable event files surface from LoadGHAEvent just below.
+		chars, _ := input.GHACommandCommentLength("")
 		event, err = input.LoadGHAEvent(ctx, input.GHAEventOptions{
 			Repository:  opts.repository,
 			EventName:   opts.eventName,
 			EventAction: opts.eventAction,
 			Forge:       client,
+			Untruncated: chars > input.CommandCommentLimit,
 		})
 	case "forgejo-event":
 		// No verified Forgejo permission lookup is wired yet, so the actor

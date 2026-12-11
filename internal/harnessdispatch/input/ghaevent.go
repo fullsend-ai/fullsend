@@ -22,6 +22,12 @@ type GHAEventOptions struct {
 	Repository  string
 	GitHubActor string
 	Forge       forge.Client
+	// Untruncated keeps an issue_comment's body and instruction whole
+	// instead of cutting them to commentTextLimit. It is for matching
+	// triggers against what the commenter wrote, in the dispatch command's
+	// refusal of an over-long /fs-* command (#10345); never run an agent on
+	// such an event.
+	Untruncated bool
 }
 
 // LoadGHAEvent reads GITHUB_EVENT_PATH and maps to NormalizedEvent.
@@ -355,7 +361,10 @@ func mapIssueCommentEvent(ctx context.Context, opts GHAEventOptions, raw map[str
 		Body:        truncateRunes(body, commentTextLimit),
 		Instruction: truncateRunes(instr, commentTextLimit),
 	}
-	if strings.HasPrefix(cmd, "/fs-") {
+	if opts.Untruncated {
+		ev.Transition.Comment.Body = body
+		ev.Transition.Comment.Instruction = instr
+	} else if strings.HasPrefix(cmd, "/fs-") {
 		// A command is an instruction to an agent, so a cut one is marked.
 		ev.Transition.Comment.Body = truncateRunesMarked(body, commentTextLimit)
 		ev.Transition.Comment.Instruction = truncateRunesMarked(instr, commentTextLimit)

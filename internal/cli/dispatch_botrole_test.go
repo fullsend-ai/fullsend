@@ -611,3 +611,76 @@ func TestRunDispatch_GHAEventBotRoleMatrix_ConfigLoadFailure(t *testing.T) {
 		assert.Equal(t, int32(1), hits.Load())
 	})
 }
+
+// tailTriggerHarness matches a comment command only when its instruction
+// carries a marker. The test places the marker after the 4096-code-point cut,
+// so the trigger matches only against the untruncated command (#10345).
+const tailTriggerHarness = `agent: agents/triage.md
+role: triage
+slug: fullsend-ai-tail-probe
+model: opus
+image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
+trigger: |
+  event.transition.kind == "comment_added"
+  && event.transition.comment.instruction.contains("TAILMARK")
+`
+
+// TestRunDispatch_GHAEventOverLongCommandTailTrigger checks that a /fs-*
+// command whose custom-agent trigger needs text past the 4096 cap is refused
+// and reported, rather than silently not matching (#10345).
+func TestRunDispatch_GHAEventOverLongCommandTailTrigger(t *testing.T) {
+	run := func(t *testing.T, body string) (string, string) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), ".fullsend")
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "tail-probe.yaml"), []byte(tailTriggerHarness), 0o644))
+		cfg := config.NewPerRepoConfig(nil, "fullsend-ai/demo")
+		cfg.SetAgents([]config.AgentEntry{{Name: "tail-probe", Source: "harness/tail-probe.yaml"}})
+		data, err := yaml.Marshal(cfg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), data, 0o644))
+
+		payload, err := json.Marshal(map[string]any{
+			"action": "created",
+			"sender": map[string]any{"login": "fullsend-ai-coder[bot]", "type": "Bot"},
+			"issue": map[string]any{
+				"number":   7,
+				"html_url": "https://github.com/fullsend-ai/demo/issues/7",
+				"user":     map[string]any{"login": "alice"},
+				"labels":   []any{},
+			},
+			"comment": map[string]any{"id": 1, "body": body},
+		})
+		require.NoError(t, err)
+		eventPath := filepath.Join(t.TempDir(), "event.json")
+		require.NoError(t, os.WriteFile(eventPath, payload, 0o644))
+		outputPath := filepath.Join(t.TempDir(), "github_output")
+		t.Setenv("GITHUB_EVENT_PATH", eventPath)
+		t.Setenv("GITHUB_OUTPUT", outputPath)
+		t.Setenv("GITHUB_REPOSITORY", "fullsend-ai/demo")
+		t.Setenv("GITHUB_EVENT_NAME", "issue_comment")
+		t.Setenv("GITHUB_ACTOR", "")
+		t.Setenv("GH_TOKEN", "")
+		t.Setenv("GITHUB_TOKEN", "")
+		t.Setenv("PATH", "/nonexistent")
+		useBotRoleResolver(t, &fakeBotRoleResolver{role: "coder"})
+
+		out, err := captureDispatch(t, dispatchOpts{inputDriver: "gha-event", outputDriver: "gha-matrix", configDir: dir})
+		require.NoError(t, err)
+		reported, _ := os.ReadFile(outputPath)
+		return out, string(reported)
+	}
+
+	t.Run("trigger text past the cap is refused and reported", func(t *testing.T) {
+		out, reported := run(t, "/fs-probe "+strings.Repeat("y", 5000)+" TAILMARK")
+		assert.NotContains(t, out, "tail-probe", "no agent may run on the cut command")
+		assert.Contains(t, reported, "command_too_long=true\n")
+		assert.Contains(t, reported, "command_agents=tail-probe\n")
+	})
+
+	t.Run("the same trigger text within the cap dispatches", func(t *testing.T) {
+		out, reported := run(t, "/fs-probe TAILMARK")
+		assert.Contains(t, out, "tail-probe")
+		assert.Empty(t, reported)
+	})
+}

@@ -972,3 +972,36 @@ func TestGHACommandCommentLength(t *testing.T) {
 		require.ErrorContains(t, err, "parsing event JSON")
 	})
 }
+
+// Untruncated keeps a /fs-* command whole, with no cut and no marker, so the
+// dispatch command can match triggers against all of it before refusing it
+// (#10345).
+func TestLoadGHAEvent_UntruncatedKeepsLongCommand(t *testing.T) {
+	body := "/fs-fix " + strings.Repeat("é", 5000) + " TAILMARK"
+	raw := map[string]any{
+		"action": "created",
+		"issue": map[string]any{
+			"number":       float64(42),
+			"html_url":     "https://github.com/o/r/pull/42",
+			"user":         map[string]any{"login": "alice"},
+			"labels":       []any{},
+			"pull_request": map[string]any{},
+		},
+		"comment": map[string]any{"body": body},
+		"sender":  map[string]any{"login": "alice", "type": "User"},
+	}
+	client := forge.NewFakeClient()
+	client.CollaboratorPermissions = map[string]string{"o/r/alice": "write"}
+	ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+		EventPath:   writeEventFile(t, raw),
+		EventName:   "issue_comment",
+		Repository:  "o/r",
+		Forge:       client,
+		Untruncated: true,
+	})
+	require.NoError(t, err)
+	c := ev.Transition.Comment
+	assert.Equal(t, body, c.Body)
+	assert.True(t, strings.HasSuffix(c.Instruction, "TAILMARK"))
+	assert.NotContains(t, c.Body, "truncated")
+}
