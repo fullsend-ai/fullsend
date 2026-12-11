@@ -1,0 +1,62 @@
+# Seed config for pre-commit hook environment pre-population at image-build time.
+#
+# Includes:
+#   - every external repo+rev from .pre-commit-config.yaml (git clones)
+#   - a local language:python hook that only exists to bake the shared
+#     pyyaml>=6.0 env used by lint-adr-frontmatter / check-gateway-doc-configs /
+#     lint-precommit-seed-sync (same additional_dependencies hash)
+#
+# Other local hooks (gofmt, go vet, lychee, custom scripts, uvx ty, pinact)
+# need the checked-out workspace or system binaries; ty's PyPI package is
+# warmed separately via `uvx ty@…` in the Containerfile.
+#
+# At image build time pre-commit install-hooks clones each repo and builds its
+# virtualenv/Go binary here. At runtime the sandbox egress policy blocks raw
+# git-over-HTTPS fetches (HTTP 403), so without this pre-population every
+# agent run would fall back to per-hook manual reimplementation (#7298).
+#
+# Keep external revs in sync with the root .pre-commit-config.yaml.
+# A mismatch causes pre-commit to re-clone at runtime — defeating the purpose.
+# Enforced by hack/lint-precommit-seed-sync (pre-commit hook
+# lint-precommit-seed-sync). Renovate's pre-commit manager also watches this
+# file (see renovate.json managerFilePatterns).
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks: [{id: end-of-file-fixer}]
+
+  - repo: https://github.com/jorisroovers/gitlint
+    rev: v0.19.1
+    hooks: [{id: gitlint}]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.7
+    hooks: [{id: ruff}]
+
+  - repo: https://github.com/PyCQA/bandit
+    rev: "1.9.4"
+    hooks: [{id: bandit}]
+
+  - repo: https://github.com/zricethezav/gitleaks
+    rev: v8.30.0
+    hooks: [{id: gitleaks}]
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.10.0.1
+    hooks: [{id: shellcheck}]
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks: [{id: actionlint}]
+
+  # Bake the language:python env shared by local hooks that declare
+  # additional_dependencies: ["pyyaml>=6.0"]. entry is unused at install-hooks
+  # time; keep the dependency list identical to the root config hooks.
+  - repo: local
+    hooks:
+      - id: seed-pyyaml-env
+        name: seed pyyaml env
+        entry: "true"
+        language: python
+        additional_dependencies: ["pyyaml>=6.0"]
+        pass_filenames: false
