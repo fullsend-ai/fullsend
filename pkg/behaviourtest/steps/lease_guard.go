@@ -79,11 +79,11 @@ const leaseVerifyTimeout = 2 * time.Minute
 // After hook's cleanup — cancels its own context as soon as it returns,
 // which must not relabel a check that ran live and bounded as a
 // cancelled one for anyone who inspects the check context afterwards
-// (the locked acceptance tests hold the check context past the
-// scenario's end — the scenario context is torn down — and assert it is
-// live and bounded: steps/lease_context_test.go's probeLeaseOwner holds
-// it past the run and asserts it live, and suite/lease_context_test.go's
-// detachedCleanupDriver asserts its deadline). The
+// (a check that ran live and bounded must still read that way past the
+// caller's teardown: the two identically-named lease_context_test.go
+// files — pkg/behaviourtest/steps and pkg/behaviourtest/suite — pin
+// it, one holding the check context past the run, the other asserting
+// its deadline). The
 // deadline itself releases the context; holding the cancel costs one
 // timer per check, for at most leaseVerifyTimeout. Once a check has
 // started, this bound replaces the caller's own deadline, so a check
