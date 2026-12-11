@@ -130,6 +130,11 @@ func TestMatcher_MatchDropsUnauthorizedEventSilently(t *testing.T) {
 	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleNone))
 	require.NoError(t, err)
 	assert.Empty(t, records)
+
+	// The gate refuses a nil event too, before any check reads it.
+	records, err = m.Match(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Empty(t, records)
 }
 
 func TestMatcher_MatchJiraCommentStartsNothing(t *testing.T) {

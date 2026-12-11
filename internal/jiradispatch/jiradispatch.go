@@ -30,19 +30,20 @@ type Matcher struct {
 }
 
 // Match evaluates the event against all CEL trigger candidates and
-// returns dispatch records for each matching harness: a Jira comment
-// starts nothing, events the gate policy refuses are dropped silently,
-// and each matching harness is projected into a jirapoll.DispatchRecord
-// carrying its execution ref and the normalized event as the record's
-// event payload.
+// returns dispatch records for each matching harness: events the gate
+// policy refuses, a nil event included, are dropped silently, a Jira
+// comment starts nothing, and each matching harness is projected into a
+// jirapoll.DispatchRecord carrying its execution ref and the normalized
+// event as the record's event payload.
 func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.DispatchRecord, error) {
+	// The gate refuses a nil event, so the checks below can read it.
+	if !harnessdispatch.IsEventAuthorizedWith(event, m.Auth) {
+		return nil, nil
+	}
 	// On Jira a person asks for an agent by adding a label (ADR 0096), so
 	// no trigger is evaluated for a comment there: not a typed command
 	// such as /fs-code, and not a custom rule that reads comment text.
 	if event.Source.System == normevent.SystemJira && event.Transition.Kind == normevent.TransitionCommentAdded {
-		return nil, nil
-	}
-	if !harnessdispatch.IsEventAuthorizedWith(event, m.Auth) {
 		return nil, nil
 	}
 	candidates := harnessdispatch.FilterAuthorizedHarnessesWith(m.Candidates, event, m.Auth)
