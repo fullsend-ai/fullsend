@@ -1783,6 +1783,20 @@ GitHub's repository-name uniqueness constraint can lag `DeleteRepo`. `GetRepo` m
 
 Reference: [`createFork`](../../../pkg/behaviourtest/steps/fork.go) — retries name-collision errors from `CreateFork`.
 
+### Actor forks share one account's rate limit
+
+Every `owned by the outsider` fork scenario creates its fork under the same personal account, `fstest-outsider`. The fullsend-ai/agents behaviour suite also uses that account, with its own token. GitHub does not document how it keys its secondary rate limits; this section assumes they apply per account, so every shard and merge group in fullsend and fullsend-ai/agents shares one limit for content creation.
+
+GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. In #10370 that 403 carried no `Retry-After` and was still there when the infrastructure retry ran about 15 minutes later. GitHub warns that "continuing to make requests while you are rate limited may result in the banning of your integration", so the step sends few, widely spaced requests:
+
+- The fork request does not retry a rate limit itself (`forge.WithoutRateLimitWait`).
+- After a rate-limited request, the step waits 2, 4, 8 and then 14 minutes before each repeat: at most 5 rate-limited requests per fork. Setup runs before any fork, so the deadline below usually cuts the last wait. When `Retry-After`, or the reset of an exhausted core quota, is further off than the scheduled wait, the step waits that long instead.
+- No wait may end more than 28 minutes after the test binary started. CI refuses the infrastructure retry once attempt 1 has run 40 minutes (`INFRA_RETRY_MAX_ATTEMPT1_SECONDS`), counted from before `go test` builds the binary, and `go test` stops at 45 minutes. The 28 minutes leave room for the build (about 1 to 3 minutes), up to 2 minutes of "already being forked" polling, and about 5 minutes for the rest of the scenario. The step does not start a wait that would end later. A fork that is first rate limited after the deadline makes one request and fails; the client's old 5 retries over about 4 minutes did not outlast this limit either.
+
+When the schedule runs out or the deadline is near, the step fails with `fork creation still rate limited after N attempts over ...`, wrapping the client's `rate limit: not waiting to retry POST .../forks` error. That error is classified `infrastructure` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
+
+Reference: [`awaitForkRateLimit`](../../../pkg/behaviourtest/steps/fork.go) — waits out rate limits on actor fork creation.
+
 ### Actions workflow readiness after repo creation
 
 After creating a repo and committing workflow files via `fullsend github setup`, GitHub Actions needs time to index the workflow before it can receive dispatch events. Events dispatched before the workflow is indexed are **silently dropped** — no error is returned, but the workflow never runs.

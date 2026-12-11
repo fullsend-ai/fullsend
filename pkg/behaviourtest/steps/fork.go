@@ -87,6 +87,32 @@ const forkInProgressPoll = 5 * time.Second
 // already in progress.
 const forkInProgressMessage = "Repository is already being forked"
 
+// forkRateLimitWaits is the pause awaitForkRateLimit takes before each
+// repeat of an actor's fork creation while it fails on a GitHub rate
+// limit. It grows about exponentially, as GitHub's REST guidance asks of
+// retries after a rate limit, and sums to forkRateLimitWaitsEndBy. The fork
+// request itself does not wait (forge.WithoutRateLimitWait): the
+// client's 5 retries about a minute apart did not outlast a secondary
+// limit that was still there about 15 minutes later (#10370), and
+// GitHub warns that requests sent while rate limited may get an
+// integration banned.
+var forkRateLimitWaits = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 14 * time.Minute}
+
+// forkRateLimitWaitsEndBy bounds those waits by the time since the test
+// binary started: no wait may end later than this. CI refuses the
+// infrastructure retry once attempt 1 has run 40 minutes
+// (INFRA_RETRY_MAX_ATTEMPT1_SECONDS), counted from before the test
+// binary is built, and go test stops the attempt at 45 minutes. After
+// the last wait come building the binary (about 1-3 minutes, before
+// processStart), up to 2 minutes of awaitForkInProgress, and about 5
+// minutes for the rest of the scenario. Scenarios run concurrently, so
+// every actor fork in the process shares this one deadline.
+const forkRateLimitWaitsEndBy = 28 * time.Minute
+
+// processStart is when the test process started, near enough: package
+// variables are set before any test runs.
+var processStart = time.Now()
+
 // givenFork creates a fork of the enrolled test repository if absent, or
 // reuses it if it already exists. The fork is created within the same
 // organization as the source repository.
@@ -147,7 +173,8 @@ func givenFork(w *world.World, forkName string) error {
 // commit, and cleanup operations on the fork act as that actor: the e2e
 // installation token has no access to a personal account's
 // repositories. A 403 "Repository is already being forked" is retried
-// for a bounded time (see awaitForkInProgress).
+// for a bounded time (see awaitForkInProgress), and so is a rate limit
+// that outlasts the client's own retries (see awaitForkRateLimit).
 func givenActorFork(w *world.World, actor string) error {
 	if w.RepoOwner == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before fork operations")
@@ -159,11 +186,16 @@ func givenActorFork(w *world.World, actor string) error {
 
 	ctx := context.Background()
 	var forkOwner, forkRepo string
-	err = awaitForkInProgress(ctx, func() error {
-		var err error
-		forkOwner, forkRepo, err = actorSCM.CreateUserFork(ctx, w.RepoOwner, w.RepoName)
-		return err
-	}, forkInProgressMaxAttempts, forkInProgressPoll)
+	// The fork request reports a rate limit at once instead of retrying
+	// it; awaitForkRateLimit paces the repeats.
+	forkCtx := forge.WithoutRateLimitWait(ctx)
+	err = awaitForkRateLimit(ctx, func() error {
+		return awaitForkInProgress(ctx, func() error {
+			var err error
+			forkOwner, forkRepo, err = actorSCM.CreateUserFork(forkCtx, w.RepoOwner, w.RepoName)
+			return err
+		}, forkInProgressMaxAttempts, forkInProgressPoll)
+	}, forkRateLimitWaits, processStart.Add(forkRateLimitWaitsEndBy))
 	if err != nil {
 		return fmt.Errorf("creating fork of %s/%s as the %s: %w", w.RepoOwner, w.RepoName, actor, err)
 	}
@@ -384,6 +416,45 @@ func awaitForkInProgress(ctx context.Context, create func() error, maxAttempts i
 	return fmt.Errorf("fork still reported in progress after %d attempts: %w", maxAttempts, lastErr)
 }
 
+// awaitForkRateLimit calls create, the fork-creation request, and
+// while it fails with a GitHub rate limit (gh.IsRateLimitError) waits
+// and calls it again. Before repeat i it waits waits[i], or the error's
+// Retry-After when that is longer. Every outsider fork scenario forks
+// as the same personal account, and the fullsend-ai/agents behaviour
+// suite acts as that account too (#10370). Few, widely spaced requests
+// give a limit on that account time to clear instead of adding to it.
+//
+// No wait starts that would end after deadline. When the schedule is
+// used up, or the next wait would end after deadline, the error
+// returned wraps the last rate-limit error unchanged, so failclass
+// still classifies it infrastructure. Any other error, or success,
+// returns at once. waits and deadline are explicit parameters so that
+// unit tests can pass small values to avoid real sleeps.
+func awaitForkRateLimit(ctx context.Context, create func() error, waits []time.Duration, deadline time.Time) error {
+	start := time.Now()
+	for attempt := 0; ; attempt++ {
+		err := create()
+		if !gh.IsRateLimitError(err) || ctx.Err() != nil {
+			return err
+		}
+		if attempt == len(waits) {
+			return fmt.Errorf("fork creation still rate limited after %s over %s: %w", attemptCount(attempt+1), time.Since(start).Round(time.Second), err)
+		}
+		wait := waits[attempt]
+		if retryAfter, ok := gh.RetryAfterFromError(err); ok && retryAfter > wait {
+			wait = retryAfter
+		}
+		if time.Now().Add(wait).After(deadline) {
+			return fmt.Errorf("fork creation still rate limited after %s over %s; another %s wait would end after the rate-limit deadline: %w", attemptCount(attempt+1), time.Since(start).Round(time.Second), wait, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("context cancelled waiting out a rate limit on fork creation (%v): %w", ctx.Err(), err)
+		case <-time.After(wait):
+		}
+	}
+}
+
 // isReplicationError reports whether err looks like a GitHub fork
 // replication race — a 409 "Git Repository is empty" or a 422
 // "Object does not exist" / "Tree SHA does not exist". These are
@@ -521,4 +592,12 @@ func whenCommitPushedToForkPR(w *world.World) error {
 		return fmt.Errorf("pushing commit to fork PR: %w", err)
 	}
 	return nil
+}
+
+// attemptCount renders n as "1 attempt" or "n attempts".
+func attemptCount(n int) string {
+	if n == 1 {
+		return "1 attempt"
+	}
+	return fmt.Sprintf("%d attempts", n)
 }

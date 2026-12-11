@@ -13,6 +13,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -864,6 +865,198 @@ func TestGivenActorFork_OtherForbiddenKeepsTodaysHandling(t *testing.T) {
 	assert.Nil(t, w.ForkSCM)
 }
 
+// forkRateLimitErr is the forge client's error for a rate-limited POST
+// /forks under forge.WithoutRateLimitWait, wrapped the way CreateFork
+// wraps it. retryAfter is the
+// Retry-After the final response carried, zero for none.
+func forkRateLimitErr(retryAfter time.Duration) error {
+	return fmt.Errorf("create fork of org/repo: %w", &gh.APIError{
+		StatusCode: http.StatusForbidden,
+		Message:    `rate limit: not waiting to retry POST /repos/org/repo/forks (Retry-After: "") [remaining=4832/5000 resource=core]`,
+		RetryAfter: retryAfter,
+	})
+}
+
+// The actor's fork creation, as givenActorFork nests it: a rate limit
+// is waited out, then an in-progress 403 is waited out, then the fork
+// is created.
+func TestAwaitForkRateLimit_SucceedsAfterRateLimit(t *testing.T) {
+	outsider := &fakeForkSCM{
+		userForkOwner:          "fstest-outsider",
+		createUserForkErr:      forkRateLimitErr(0),
+		createUserForkFailures: 2,
+	}
+	inProgressReturned := false
+	var owner, repo string
+	err := awaitForkRateLimit(context.Background(), func() error {
+		return awaitForkInProgress(context.Background(), func() error {
+			var err error
+			owner, repo, err = outsider.CreateUserFork(context.Background(), "org", "repo")
+			if err == nil && !inProgressReturned {
+				inProgressReturned = true
+				return forkInProgressErr()
+			}
+			return err
+		}, 5, 0)
+	}, []time.Duration{time.Millisecond, time.Millisecond}, time.Now().Add(time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, "fstest-outsider", owner)
+	assert.Equal(t, "repo", repo)
+	assert.Equal(t, 4, outsider.createUserForkCalls,
+		"2 rate-limited calls, an in-progress answer, then a successful call")
+}
+
+// Each repeat waits its own step of the schedule.
+func TestAwaitForkRateLimit_FollowsSchedule(t *testing.T) {
+	waits := []time.Duration{10 * time.Millisecond, 30 * time.Millisecond}
+	calls := 0
+	start := time.Now()
+	err := awaitForkRateLimit(context.Background(), func() error {
+		calls++
+		if calls <= 2 {
+			return forkRateLimitErr(0)
+		}
+		return nil
+	}, waits, time.Now().Add(time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, 3, calls)
+	assert.GreaterOrEqual(t, time.Since(start), 40*time.Millisecond, "both scheduled waits are taken")
+}
+
+// A Retry-After longer than the scheduled wait replaces it; a shorter
+// one does not shorten it.
+func TestAwaitForkRateLimit_HonoursLongerRetryAfter(t *testing.T) {
+	tests := map[string]struct {
+		retryAfter, scheduled, wantAtLeast time.Duration
+	}{
+		"longer Retry-After wins": {retryAfter: 40 * time.Millisecond, scheduled: time.Millisecond, wantAtLeast: 40 * time.Millisecond},
+		"shorter Retry-After":     {retryAfter: time.Millisecond, scheduled: 40 * time.Millisecond, wantAtLeast: 40 * time.Millisecond},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			start := time.Now()
+			err := awaitForkRateLimit(context.Background(), func() error {
+				calls++
+				if calls == 1 {
+					return forkRateLimitErr(tc.retryAfter)
+				}
+				return nil
+			}, []time.Duration{tc.scheduled}, time.Now().Add(time.Second))
+			require.NoError(t, err)
+			assert.Equal(t, 2, calls)
+			assert.GreaterOrEqual(t, time.Since(start), tc.wantAtLeast)
+		})
+	}
+}
+
+// A limit that never clears ends when the schedule is used up: one call
+// per scheduled wait plus the first. The error wraps the client's
+// rate-limit error and stays classified infrastructure.
+func TestAwaitForkRateLimit_ExhaustedStaysInfrastructure(t *testing.T) {
+	outsider := &fakeForkSCM{createUserForkErr: forkRateLimitErr(0)}
+	err := awaitForkRateLimit(context.Background(), func() error {
+		_, _, err := outsider.CreateUserFork(context.Background(), "org", "repo")
+		return err
+	}, []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}, time.Now().Add(time.Second))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fork creation still rate limited after 4 attempts over")
+	assert.Contains(t, err.Error(), "rate limit: not waiting to retry POST /repos/org/repo/forks")
+	assert.True(t, gh.IsRateLimitError(err))
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	assert.Equal(t, 4, outsider.createUserForkCalls)
+}
+
+// A wait that would end after the deadline is not started.
+func TestAwaitForkRateLimit_StopsBeforeDeadline(t *testing.T) {
+	calls := 0
+	start := time.Now()
+	err := awaitForkRateLimit(context.Background(), func() error {
+		calls++
+		return forkRateLimitErr(time.Hour)
+	}, []time.Duration{time.Millisecond}, time.Now().Add(time.Second))
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Less(t, time.Since(start), time.Second, "must not sleep toward a wait that ends after the deadline")
+	assert.Contains(t, err.Error(), "another 1h0m0s wait would end after the rate-limit deadline")
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+}
+
+// Forks share the deadline: a fork rate limited once it has passed
+// makes one request and fails without waiting.
+func TestAwaitForkRateLimit_DeadlinePassedMakesOneRequest(t *testing.T) {
+	calls := 0
+	err := awaitForkRateLimit(context.Background(), func() error {
+		calls++
+		return forkRateLimitErr(0)
+	}, forkRateLimitWaits, time.Now().Add(-time.Minute))
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.True(t, gh.IsRateLimitError(err))
+}
+
+// The production schedule and deadline: the waits grow, the schedule
+// never outlasts the deadline (setup runs before any fork, so the
+// deadline usually cuts the last wait), and the deadline leaves room for
+// the build, the in-progress poll and the rest of the scenario inside
+// the 40-minute attempt cap.
+func TestForkRateLimitSchedule(t *testing.T) {
+	var total time.Duration
+	for i, wait := range forkRateLimitWaits {
+		if i > 0 {
+			assert.Greater(t, wait, forkRateLimitWaits[i-1], "each wait is longer than the one before")
+		}
+		total += wait
+	}
+	assert.LessOrEqual(t, total, forkRateLimitWaitsEndBy)
+	assert.LessOrEqual(t, forkRateLimitWaitsEndBy+3*time.Minute+forkInProgressMaxAttempts*forkInProgressPoll+5*time.Minute, 40*time.Minute)
+}
+
+func TestAwaitForkRateLimit_ContextCancelledDuringWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	start := time.Now()
+	err := awaitForkRateLimit(ctx, func() error {
+		calls++
+		time.AfterFunc(10*time.Millisecond, cancel)
+		return forkRateLimitErr(0)
+	}, []time.Duration{time.Hour}, time.Now().Add(2*time.Hour))
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Less(t, time.Since(start), 10*time.Second, "cancellation must end the wait promptly")
+	assert.Contains(t, err.Error(), "context cancelled waiting out a rate limit on fork creation")
+	assert.True(t, gh.IsRateLimitError(err), "the rate-limit cause stays reachable")
+}
+
+func TestAwaitForkRateLimit_OtherErrorsNotRetried(t *testing.T) {
+	tests := map[string]error{
+		"success":                nil,
+		"403 with other message": &gh.APIError{StatusCode: http.StatusForbidden, Message: "Must have admin rights to Repository."},
+		"fork still in progress": fmt.Errorf("fork still reported in progress after 2m0s: %w", forkInProgressErr()),
+		"untyped rate limit":     fmt.Errorf("rate limit: something"),
+	}
+	for name, want := range tests {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			err := awaitForkRateLimit(context.Background(), func() error {
+				calls++
+				return want
+			}, []time.Duration{time.Hour}, time.Now().Add(time.Hour))
+			assert.Equal(t, want, err)
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+// givenActorFork asks the client not to wait out a rate limit itself,
+// so awaitForkRateLimit alone paces the fork requests.
+func TestGivenActorFork_ForkRequestDoesNotWaitOutRateLimits(t *testing.T) {
+	outsider := &fakeForkSCM{userForkOwner: "fstest-outsider"}
+	w := &world.World{RepoOwner: "org", RepoName: "repo", OutsiderSCM: outsider}
+	require.NoError(t, givenActorFork(w, actorOutsider))
+	assert.True(t, outsider.createUserForkNoWait)
+}
+
 // fakeForkSCM implements scm.Driver for fork step unit tests.
 type fakeForkSCM struct {
 	forkRepo           string
@@ -916,6 +1109,7 @@ type fakeForkSCM struct {
 	userForkOwner        string
 	createUserForkCalled bool
 	createUserForkCalls  int
+	createUserForkNoWait bool
 	createUserForkErr    error
 	// createUserForkFailures, when positive, limits createUserForkErr
 	// to that many calls; later calls succeed. Zero means every call
@@ -923,8 +1117,9 @@ type fakeForkSCM struct {
 	createUserForkFailures int
 }
 
-func (f *fakeForkSCM) CreateUserFork(_ context.Context, _, repo string) (string, string, error) {
+func (f *fakeForkSCM) CreateUserFork(ctx context.Context, _, repo string) (string, string, error) {
 	f.createUserForkCalled = true
+	f.createUserForkNoWait = forge.RateLimitWaitDisabled(ctx)
 	f.createUserForkCalls++
 	if f.createUserForkErr != nil &&
 		(f.createUserForkFailures == 0 || f.createUserForkCalls <= f.createUserForkFailures) {
@@ -1114,4 +1309,24 @@ func (f *fakeForkSCM) GetBranchRef(context.Context, string, string, string) (str
 }
 func (f *fakeForkSCM) ListIssueReactions(context.Context, string, string, int) ([]forge.Reaction, error) {
 	return nil, nil
+}
+
+// givenActorFork passes the process deadline: once it has passed, a
+// rate-limited fork makes one request and fails as infrastructure.
+// Not parallel: it rewrites the package-level processStart.
+func TestGivenActorFork_RateLimitedPastDeadlineFailsOnce(t *testing.T) {
+	saved := processStart
+	t.Cleanup(func() { processStart = saved })
+	processStart = time.Now().Add(-forkRateLimitWaitsEndBy)
+
+	outsider := &fakeForkSCM{createUserForkErr: forkRateLimitErr(0)}
+	w := &world.World{RepoOwner: "org", RepoName: "repo", OutsiderSCM: outsider}
+	start := time.Now()
+	err := givenActorFork(w, actorOutsider)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 10*time.Second, "no wait past the deadline")
+	assert.Equal(t, 1, outsider.createUserForkCalls)
+	assert.Contains(t, err.Error(), "fork creation still rate limited after 1 attempt over")
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	assert.Nil(t, w.ForkSCM)
 }
