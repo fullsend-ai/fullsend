@@ -323,6 +323,25 @@ func ensureGitLabPipelineVariableOverrideRole(ctx context.Context, client forge.
 	return nil
 }
 
+// convergeGitLabBotUserIDs converges FULLSEND_GITLAB_BOT_USER_IDS, the hint
+// the dispatcher job reads to end early for notes the driver ignores as
+// bot-authored (#10174). It is a performance hint, not a safety control: a
+// failure is reported as a warning and never fails the install, because a
+// missing or stale value only costs the early exit (the driver still ignores
+// those notes after the CLI install). It runs after the dispatch route stage so
+// a Poller generation settled by this install is the one recorded.
+func convergeGitLabBotUserIDs(ctx context.Context, client forge.Client, printer *ui.Printer, owner, repo string, dryRun bool) {
+	repoFullName := owner + "/" + repo
+	res, err := repos.EnsureGitLabBotUserIDs(ctx, client, owner, repo, dryRun)
+	if err != nil {
+		printer.StepWarn(fmt.Sprintf("[%s] GitLab dispatcher bot-note hint (%s) not converged: %v", repoFullName, forge.VarGitLabBotUserIDs, err))
+		return
+	}
+	if res.Action != "none" {
+		printer.StepDone(fmt.Sprintf("[%s] %s", repoFullName, res.Detail))
+	}
+}
+
 // setupGitLabWebhookFastPath provisions or repairs the GitLab webhook
 // fast-path (ADR 0125): the pipeline trigger token stored as
 // FULLSEND_TRIGGER_TOKEN, the webhook secret stored as
