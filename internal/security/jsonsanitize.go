@@ -2,6 +2,7 @@ package security
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -371,39 +372,64 @@ const (
 	maxUnterminatedKeyBodyLine = 76
 )
 
-// keyBodyPrefixes are the base64 openings of private-key bodies: a DER
-// SEQUENCE (MII for RSA and most PKCS#8 keys, MHc and MIG for EC, MC4 for
-// Ed25519) or the OpenSSH key magic. A signature, encrypted blob or image
-// almost never starts with one, so an unwrapped body longer than
-// maxUnterminatedKeyBodyLine still counts when it does.
-var keyBodyPrefixes = [][]byte{
-	[]byte("MII"), []byte("MHc"), []byte("MIG"), []byte("MC4"), []byte("b3BlbnNzaC1rZXktdjE"),
+// opensshKeyMagic is the base64 opening of an OpenSSH private key body
+// ("openssh-key-v1").
+var opensshKeyMagic = []byte("b3BlbnNzaC1rZXktdjE")
+
+// maxDERKeyLength bounds the DER length looksLikeDERKey accepts; real private
+// keys are well under it.
+const maxDERKeyLength = 16 << 10
+
+// looksLikeDERKey reports whether a long base64 line opens like a private-key
+// body: the OpenSSH magic, or a DER SEQUENCE header whose declared length
+// covers the whole line. That covers every DER key form (RSA, EC of any curve,
+// PKCS#8, Ed25519) without a list of prefixes. A signature, encrypted blob or
+// image rarely decodes to such a header with a matching length, so it is not
+// counted.
+func looksLikeDERKey(line []byte) bool {
+	if bytes.HasPrefix(line, opensshKeyMagic) {
+		return true
+	}
+	var hdr [6]byte
+	if _, err := base64.StdEncoding.Decode(hdr[:], line[:8]); err != nil || hdr[0] != 0x30 {
+		return false
+	}
+	var total int
+	switch l := hdr[1]; {
+	case l < 0x80:
+		total = 2 + int(l)
+	case l == 0x81 && hdr[2] >= 0x80:
+		total = 3 + int(hdr[2])
+	case l == 0x82 && hdr[2] != 0:
+		total = 4 + (int(hdr[2])<<8 | int(hdr[3]))
+	default:
+		return false
+	}
+	// An unwrapped body decodes to the whole SEQUENCE; a first chunk of a body
+	// split across records decodes to less. Either way the declared length is
+	// at least what the line holds.
+	return total >= len(line)*3/4-2 && total <= maxDERKeyLength
 }
 
 // isKeyBodyLine reports whether line, already trimmed, reads as PEM body:
 // base64 only, not hex only, and at least minUnterminatedKeyBodyLine long.
-// A longer line than maxUnterminatedKeyBodyLine counts only when joined is
-// set (a body right after BEGIN whose line breaks were removed) or when it
-// opens like a key body (keyBodyPrefixes).
-func isKeyBodyLine(line []byte, joined bool) bool {
+// A longer line than maxUnterminatedKeyBodyLine counts only when long is set
+// (a body right after BEGIN whose line breaks were removed, or a chunk that
+// continues a body already found) or when it opens like a key body
+// (looksLikeDERKey).
+func isKeyBodyLine(line []byte, long bool) bool {
 	if len(line) < minUnterminatedKeyBodyLine || !keyBodyLineRe.Match(line) || hexOnlyLineRe.Match(line) {
 		return false
 	}
-	if len(line) <= maxUnterminatedKeyBodyLine || joined {
-		return true
-	}
-	for _, prefix := range keyBodyPrefixes {
-		if bytes.HasPrefix(line, prefix) {
-			return true
-		}
-	}
-	return false
+	return len(line) <= maxUnterminatedKeyBodyLine || long || looksLikeDERKey(line)
 }
 
 // hasKeyBodyLine reports whether segment holds a PEM-shaped body line. With
 // afterBegin set, segment starts right after a BEGIN marker, and its first
-// non-blank line may also be a joined body of any length.
-func hasKeyBodyLine(segment []byte, afterBegin bool) bool {
+// non-blank line may also be a joined body of any length. With continuing set,
+// a body was already found in an earlier record of the run, so any line of
+// body characters at least minUnterminatedKeyBodyLine long counts.
+func hasKeyBodyLine(segment []byte, afterBegin, continuing bool) bool {
 	first := true
 	for len(segment) > 0 {
 		end := bytes.IndexByte(segment, '\n')
@@ -419,7 +445,7 @@ func hasKeyBodyLine(segment []byte, afterBegin bool) bool {
 		if len(line) == 0 {
 			continue
 		}
-		if isKeyBodyLine(line, afterBegin && first) {
+		if isKeyBodyLine(line, continuing || (afterBegin && first)) {
 			return true
 		}
 		first = false
@@ -476,12 +502,12 @@ func unterminatedKeyRecords(view []byte, records [][2]int, crossing [][2]int) []
 			stop = recordAt(ends[next][0])
 		}
 		last := -1
-		if hasKeyBodyLine(view[m[1]:records[first][1]], true) {
+		if hasKeyBodyLine(view[m[1]:records[first][1]], true, false) {
 			last = first
 		}
 		scanned = first
 		for r := first + 1; r < stop && r-first <= maxKeyBodyLines; r++ {
-			if !hasKeyBodyLine(view[records[r][0]:records[r][1]], false) {
+			if !hasKeyBodyLine(view[records[r][0]:records[r][1]], false, last >= 0) {
 				break
 			}
 			scanned, last = r, r
