@@ -41,8 +41,9 @@
 #   prepare, leaves its directory behind, and Fedora's tmpfiles rule for
 #   them (R! /var/tmp/container_images*) runs only at boot. Only this
 #   user's directories in which no file changed for
-#   FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN minutes are removed, so a pull
-#   still downloading is left alone, and so is one find cannot fully check.
+#   FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN minutes (at least 30, longer than
+#   any pull timeout) are removed, so a pull still downloading or stalled is
+#   left alone, and so is one find cannot fully check.
 #   This runs before the in-flight skip:
 #   the age test, not the container state, keeps it safe, and a busy runner
 #   almost always has a job in flight.
@@ -84,6 +85,11 @@ RETAINED_REF_ID=""
 # Default only when unset (like the other knobs here): an empty value is
 # invalid and skips abandoned-pull removal, as documented.
 PULL_TMP_MAX_AGE_MIN="${FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN-60}"
+# Lower ages are raised to this. A pull the gateway runs does not hold the
+# prune lock, and one that stalls writes nothing; 30 minutes is longer than
+# prepare.sh's pull timeout (15 minutes) and the gateway's (10 minutes), so
+# a pull that has written nothing for that long is dead, not paused.
+PULL_TMP_MIN_AGE_MIN=30
 
 log() { echo "==> $*"; }
 
@@ -333,10 +339,14 @@ forget_unretained_markers() {
 # abandoned only when no file anywhere in it changed in the last
 # PULL_TMP_MAX_AGE_MIN minutes.
 prune_abandoned_pulls() {
-  local tmp_dir dir recent find_rc
+  local tmp_dir dir recent find_rc list_file err_file list_rc
   if ! [[ "${PULL_TMP_MAX_AGE_MIN}" =~ ^[1-9][0-9]*$ ]]; then
     log "FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN must be a positive integer (got: ${PULL_TMP_MAX_AGE_MIN}) — skipping abandoned-pull removal"
     return 0
+  fi
+  if [ "$((10#${PULL_TMP_MAX_AGE_MIN}))" -lt "${PULL_TMP_MIN_AGE_MIN}" ]; then
+    log "FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=${PULL_TMP_MAX_AGE_MIN} is below ${PULL_TMP_MIN_AGE_MIN} — using ${PULL_TMP_MIN_AGE_MIN} so a stalled pull is not removed"
+    PULL_TMP_MAX_AGE_MIN="${PULL_TMP_MIN_AGE_MIN}"
   fi
   tmp_dir="${FULLSEND_PODMAN_PULL_TMP_DIR:-}"
   if [ -z "${tmp_dir}" ]; then
@@ -344,6 +354,17 @@ prune_abandoned_pulls() {
   fi
   tmp_dir="${tmp_dir:-/var/tmp}"
   [ -d "${tmp_dir}" ] || return 0
+  # List the candidates into a file first, so a scan that fails (an
+  # unreadable staging root, say) is reported instead of looking like a scan
+  # that found nothing. Entries listed before the failure are still checked.
+  list_file=$(mktemp) || return 0
+  err_file=$(mktemp) || { rm -f "${list_file}"; return 0; }
+  list_rc=0
+  find "${tmp_dir}" -mindepth 1 -maxdepth 1 -type d -name 'container_images*' \
+    -user "$(id -u)" -print0 >"${list_file}" 2>"${err_file}" || list_rc=$?
+  if [ "${list_rc}" -ne 0 ]; then
+    log "could not fully list ${tmp_dir} for abandoned pulls (find exit ${list_rc}): $(head -c 200 "${err_file}" | tr '\n' ' ')"
+  fi
   while IFS= read -r -d '' dir; do
     # A find that fails part-way (an unreadable subdirectory, say) may have
     # missed a recent file, so its empty answer proves nothing: keep the
@@ -360,7 +381,8 @@ prune_abandoned_pulls() {
     fi
     log "removing abandoned image pull ${dir}"
     rm -rf -- "${dir}" || log "could not fully remove ${dir}"
-  done < <(find "${tmp_dir}" -mindepth 1 -maxdepth 1 -type d -name 'container_images*' -user "$(id -u)" -print0 2>/dev/null)
+  done <"${list_file}"
+  rm -f "${list_file}" "${err_file}"
 }
 
 if ! command -v podman >/dev/null 2>&1; then

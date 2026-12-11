@@ -976,6 +976,48 @@ else
   pass "a pull dir find cannot fully check is kept, and the run says why"
 fi
 
+# An age below the floor is raised to it: a pull silent for 5 minutes (a
+# stall, not abandonment) survives FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=1.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+mkdir -p "${PULL_TMP_DIR}/container_images_storage999/layers"
+printf 'layer' > "${PULL_TMP_DIR}/container_images_storage999/layers/blob"
+touch -d '5 minutes ago' "${PULL_TMP_DIR}/container_images_storage999/layers/blob" \
+  "${PULL_TMP_DIR}/container_images_storage999/layers" "${PULL_TMP_DIR}/container_images_storage999"
+RUN_PRUNE_RC=0
+RUN_PRUNE_OUT=$(FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
+  FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=1 \
+  bash "${PRUNE}") || RUN_PRUNE_RC=$?
+if [ ! -e "${PULL_TMP_DIR}/container_images_storage999" ]; then
+  fail "a pull silent for 5 minutes was removed with a 1-minute max age: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'is below 30'; then
+  fail "raising a too-short max age was not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "a max age below 30 minutes is raised to 30, so a stalled pull is kept"
+fi
+
+# A staging root that cannot be listed is reported, and the prune goes on.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+REAL_FIND=$(command -v find)
+cat > "${SHIM_DIR}/find" <<STUB
+#!/bin/sh
+if [ "\$1" = "${PULL_TMP_DIR}" ]; then echo "find: '${PULL_TMP_DIR}': Permission denied" >&2; exit 1; fi
+exec "${REAL_FIND}" "\$@"
+STUB
+chmod +x "${SHIM_DIR}/find"
+run_prune
+rm -f "${SHIM_DIR}/find"
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "a failed staging scan failed the prune (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "could not fully list ${PULL_TMP_DIR}"; then
+  fail "a failed staging scan was not reported: ${RUN_PRUNE_OUT}"
+elif ! logged 'image prune'; then
+  fail "a failed staging scan stopped the image prune: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "a staging root that cannot be listed is reported, and the prune continues"
+fi
+
 # Without the override the directory comes from podman info's
 # ImageCopyTmpDir (the stub answers with PULL_TMP_INFO).
 reset_prune_fixtures
