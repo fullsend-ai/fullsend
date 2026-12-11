@@ -736,6 +736,77 @@ else
   pass "a recently used digest-only runner image is retained; others are removed"
 fi
 
+echo "== recently used sandbox images are retained with runner images =="
+SANDBOX="ghcr.io/fullsend-ai/fullsend-sandbox"
+CODE="ghcr.io/fullsend-ai/fullsend-code"
+ID_SBX=$(printf '2%.0s' $(seq 1 64))
+ID_CODE=$(printf '3%.0s' $(seq 1 64))
+ID_SBX_OLD=$(printf '4%.0s' $(seq 1 64))
+ID_FOREIGN=$(printf '5%.0s' $(seq 1 64))
+
+# sandbox_fixture: one recent runner image and sandbox images pulled by
+# digest (the gateway pulls them that way), as cleanup.sh records them.
+sandbox_fixture() {
+  reset_prune_fixtures
+  rm -rf "${LAST_USED_DIR}"
+  : > "${PS_A_FILE}"
+  cat > "${IMAGES_FILE}" <<IMAGES
+${RUNNER}:v1
+${RUNNER}:0.59.0
+ghcr.io/nvidia/openshell/supervisor:0.1.1
+IMAGES
+  cat > "${DIGEST_IMAGES_FILE}" <<IMAGES
+<none>|${SANDBOX}@sha256:sbx,
+<none>|${CODE}@sha256:code,
+<none>|${SANDBOX}@sha256:oldsbx,
+<none>|registry.example.com/sandbox@sha256:foreign,
+IMAGES
+  cat > "${IMAGE_IDS_FILE}" <<IDS
+${RUNNER}:0.59.0 ${ID_NEW}
+${SANDBOX}@sha256:sbx ${ID_SBX}
+${CODE}@sha256:code ${ID_CODE}
+${SANDBOX}@sha256:oldsbx ${ID_SBX_OLD}
+registry.example.com/sandbox@sha256:foreign ${ID_FOREIGN}
+IDS
+  mark_used "${ID_NEW}" '30 minutes ago'
+  mark_used "${ID_SBX}" '10 minutes ago'
+  mark_used "${ID_CODE}" '20 minutes ago'
+  mark_used "${ID_FOREIGN}" '5 minutes ago'
+}
+
+sandbox_fixture
+run_prune_env
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "sandbox retention prune should succeed (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif logged "rmi -- ${SANDBOX}@sha256:sbx" || logged "rmi -- ${CODE}@sha256:code" \
+  || logged "rmi -- ${RUNNER}:0.59.0"; then
+  fail "a recently used runner or sandbox image was removed: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "keeping recently used ${SANDBOX}@sha256:sbx"; then
+  fail "the kept sandbox image was not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "recently used fullsend-sandbox and fullsend-code images survive the prune"
+fi
+if ! logged "rmi -- ${SANDBOX}@sha256:oldsbx"; then
+  fail "a sandbox image with no recorded use was kept: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif ! logged 'rmi -- registry.example.com/sandbox@sha256:foreign'; then
+  fail "a recently used image outside Fullsend's repositories was retained: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "unrecorded sandbox images and non-Fullsend images are still removed"
+fi
+
+# One limit for all kinds: with RETAIN_MAX=2 the two most recent win,
+# whichever repository they come from.
+sandbox_fixture
+drop_marker "${ID_FOREIGN}"
+run_prune_env FULLSEND_PODMAN_RETAIN_MAX=2
+if logged "rmi -- ${SANDBOX}@sha256:sbx" || logged "rmi -- ${CODE}@sha256:code"; then
+  fail "RETAIN_MAX=2 removed one of the 2 most recently used images: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif ! logged "rmi -- ${RUNNER}:0.59.0"; then
+  fail "RETAIN_MAX=2 kept a third image (the runner image): $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "runner and sandbox images share FULLSEND_PODMAN_RETAIN_MAX, most recent first"
+fi
+
 echo "== low disk evicts retained images least recently used first =="
 cat > "${SHIM_DIR}/df" <<'DF'
 #!/bin/sh

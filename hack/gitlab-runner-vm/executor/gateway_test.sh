@@ -219,6 +219,205 @@ else
   fail "reap_openshell_sandboxes podman log: $(tr '\n' '|' < "${PODMAN_LOG}")"
 fi
 
+echo "== record_sandbox_images_last_used records only Fullsend sandbox images =="
+reset_logs
+# ps lists the sandbox containers' images; image inspect maps a ref to an ID.
+cat > "${SHIM_DIR}/podman" <<'PODMAN'
+#!/bin/sh
+echo "$@" >> "${PODMAN_LOG}"
+case "$1" in
+  ps)
+    for a in "$@"; do
+      case "$a" in
+        label=openshell.managed=true)
+          echo "ghcr.io/fullsend-ai/fullsend-sandbox@sha256:1111"
+          echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
+          echo "ghcr.io/fullsend-ai/fullsend-sandbox@sha256:1111"
+          echo "registry.example.com/evil/fullsend-sandbox@sha256:3333"
+          echo "ghcr.io/fullsend-ai/fullsend-sandbox-fork@sha256:4444"
+          exit 0 ;;
+      esac
+    done ;;
+  image)
+    for a in "$@"; do last="$a"; done
+    case "$last" in
+      *@sha256:1111) echo "sha256:$(printf 'a%.0s' $(seq 1 64))" ;;
+      *@sha256:2222) echo "sha256:$(printf 'b%.0s' $(seq 1 64))" ;;
+      *@sha256:3333) echo "sha256:$(printf 'c%.0s' $(seq 1 64))" ;;
+      *@sha256:4444) echo "sha256:$(printf 'd%.0s' $(seq 1 64))" ;;
+      *) exit 125 ;;
+    esac ;;
+esac
+exit 0
+PODMAN
+sed -i "s|\${PODMAN_LOG}|${PODMAN_LOG}|" "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
+# gateway.sh was sourced before HOME pointed at FAKE_HOME, so pin the marker
+# directory into the test's own temp dir before touching it.
+IMAGE_LAST_USED_DIR="${FAKE_HOME}/image-last-used"
+rm -rf "${IMAGE_LAST_USED_DIR:?}"
+record_sandbox_images_last_used
+ID_A=$(printf 'a%.0s' $(seq 1 64))
+ID_B=$(printf 'b%.0s' $(seq 1 64))
+recorded=$({ find "${IMAGE_LAST_USED_DIR}" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' 2>/dev/null || true; } | sort | tr '\n' ' ')
+if [ "${recorded}" = "${ID_A} ${ID_B} " ]; then
+  pass "sandbox images from fullsend-sandbox and fullsend-code are recorded by image ID, once each"
+else
+  fail "recorded markers: '${recorded}' (want the fullsend-sandbox and fullsend-code IDs only)"
+fi
+if grep -q 'label=openshell.managed=true' "${PODMAN_LOG}"; then
+  pass "sandbox images are read from the openshell.managed containers reap_openshell_sandboxes removes"
+else
+  fail "record_sandbox_images_last_used did not filter on openshell.managed: $(tr '\n' '|' < "${PODMAN_LOG}")"
+fi
+
+# Regression: `fullsend run` has normally deleted its sandbox before
+# cleanup.sh runs, so `ps` finds none; the images must come from the create
+# events since the job started, read from the stored log (--stream=false).
+cat > "${SHIM_DIR}/podman" <<'PODMAN'
+#!/bin/sh
+echo "$@" >> "${PODMAN_LOG}"
+case "$1" in
+  ps) exit 0 ;;
+  events)
+    case "$*" in
+      *"--stream=false "*"label=openshell.managed=true"*)
+        echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
+        echo "ghcr.io/nvidia/openshell/supervisor:0.1.4"
+        echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
+        ;;
+    esac
+    exit 0 ;;
+  image)
+    for a in "$@"; do last="$a"; done
+    case "$last" in
+      *@sha256:2222) echo "sha256:$(printf 'b%.0s' $(seq 1 64))" ;;
+      *) exit 125 ;;
+    esac ;;
+esac
+exit 0
+PODMAN
+sed -i "s|\${PODMAN_LOG}|${PODMAN_LOG}|" "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
+reset_logs
+rm -rf "${IMAGE_LAST_USED_DIR:?}"
+record_sandbox_images_last_used "$(date -u -d '2026-12-11T13:00:00Z' +%s)"
+recorded=$({ find "${IMAGE_LAST_USED_DIR}" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' 2>/dev/null || true; } | tr '\n' ' ')
+if [ "${recorded}" = "${ID_B} " ]; then
+  pass "a sandbox already deleted before cleanup is still recorded from its create event"
+else
+  fail "markers after an already-deleted sandbox: '${recorded}' (want the fullsend-code ID only)"
+fi
+if grep -q -- 'events --stream=false --since 2026-12-11T13:00:00Z ' "${PODMAN_LOG}" \
+  && ! grep -q -- '--until' "${PODMAN_LOG}"; then
+  pass "the event query reads stored events since the job's start time, with no whole-second --until"
+else
+  fail "unexpected events query: $(grep events "${PODMAN_LOG}" | tr '\n' '|')"
+fi
+reset_logs
+rm -rf "${IMAGE_LAST_USED_DIR:?}"
+record_sandbox_images_last_used ""
+if grep -q '^events' "${PODMAN_LOG}"; then
+  fail "the event log was queried without a job start time: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "without a job start time only live sandbox containers are read"
+fi
+
+# A bounded wait gives up on a held lock instead of blocking, and leaves no
+# lock state behind; without a wait it still blocks (prepare.sh).
+held_by_other=$(mktemp -d)
+# exec: the holder is a single process, so killing it frees the lock (a
+# `flock file sleep` child would keep holding it after flock is killed).
+bash -c 'exec 9>"$1"; flock -x 9; exec sleep 30' _ "${held_by_other}/prune.lock" &
+holder_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "${held_by_other}/prune.lock" ] && break; sleep 0.2; done
+sleep 0.5
+saved_lock_file="${PODMAN_PRUNE_LOCK_FILE}"
+PODMAN_PRUNE_LOCK_FILE="${held_by_other}/prune.lock"
+unset FULLSEND_PODMAN_PRUNE_LOCK_HELD PODMAN_PRUNE_LOCK_FD
+start=$(date +%s)
+if acquire_podman_prune_lock 1; then
+  fail "a bounded wait acquired a lock another process holds"
+  release_podman_prune_lock
+elif [ $(( $(date +%s) - start )) -le 5 ] && [ -z "${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}" ] \
+  && [ -z "${PODMAN_PRUNE_LOCK_FD:-}" ]; then
+  pass "a bounded lock wait gives up on a held lock without claiming it"
+else
+  fail "bounded lock wait: took $(( $(date +%s) - start ))s, HELD='${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}', FD='${PODMAN_PRUNE_LOCK_FD:-}'"
+fi
+kill "${holder_pid}" 2>/dev/null || true
+wait "${holder_pid}" 2>/dev/null || true
+if acquire_podman_prune_lock 1 && [ "${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}" = "1" ]; then
+  pass "a bounded lock wait takes a free lock"
+else
+  fail "a bounded lock wait did not take a free lock"
+fi
+release_podman_prune_lock
+PODMAN_PRUNE_LOCK_FILE="${saved_lock_file}"
+rm -rf "${held_by_other}"
+
+# The repositories whose images cleanup.sh and prepare.sh record must be the
+# ones podman-prune.sh retains: a repository in only one list would either
+# never be retained or hold a FULLSEND_PODMAN_RETAIN_MAX slot that no marker
+# refreshes.
+prune_repos=$({ sed -n '/^RETAIN_REPOS=(/,/^)/p' "${SCRIPT_DIR}/../podman-prune.sh" | grep -o '"[^"]*"' | tr -d '"' | sort; } || true)
+gateway_repos=$(for r in "${FULLSEND_RETAINED_IMAGE_REPOS[@]}"; do printf 'ghcr.io/%s\n' "${r}"; done | sort)
+if [ -n "${prune_repos}" ] && [ "${prune_repos}" = "${gateway_repos}" ]; then
+  pass "gateway.sh records images from the same repositories podman-prune.sh retains"
+else
+  fail "FULLSEND_RETAINED_IMAGE_REPOS and podman-prune.sh's RETAIN_REPOS differ: gateway [$(printf "%s" "${gateway_repos}" | tr "\n" " ")] vs prune [$(printf "%s" "${prune_repos}" | tr "\n" " ")]"
+fi
+
+CLEANUP_SH="${SCRIPT_DIR}/cleanup.sh"
+# || true: a missing call must reach fail(), not trip set -e/pipefail.
+record_line=$({ grep -n '^record_sandbox_images_last_used' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+teardown_line=$({ grep -n 'teardown_openshell_gateway' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${record_line}" ] && [ -n "${teardown_line}" ] && [ "${record_line}" -lt "${teardown_line}" ]; then
+  pass "cleanup.sh records sandbox images before the gateway teardown removes them"
+else
+  fail "cleanup.sh must call record_sandbox_images_last_used before teardown_openshell_gateway (lines ${record_line:-none} / ${teardown_line:-none})"
+fi
+# The record must also come before the job container is removed: while
+# runner-<job> exists, the prune timer's in-flight check skips its run, so
+# a prune cannot remove a sandbox image before its use is recorded.
+jobrm_line=$({ grep -n 'podman rm -f -t 0 -- "${CONTAINER_NAME}"' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${record_line}" ] && [ -n "${jobrm_line}" ] && [ "${record_line}" -lt "${jobrm_line}" ]; then
+  pass "cleanup.sh records sandbox images before it removes the job container"
+else
+  fail "cleanup.sh must record sandbox images before removing the job container (lines ${record_line:-none} / ${jobrm_line:-none})"
+fi
+# A second pass after the teardown and before the prune catches a sandbox
+# created between the first pass and the gateway stopping.
+last_record=$({ grep -n '^record_sandbox_images_last_used "${JOB_STARTED_EPOCH}"' "${CLEANUP_SH}" || true; } | tail -1 | cut -d: -f1)
+prune_line=$({ grep -n '^prune_unused_podman_storage' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${last_record}" ] && [ -n "${teardown_line}" ] && [ -n "${prune_line}" ] \
+  && [ "${last_record}" -gt "${teardown_line}" ] && [ "${last_record}" -lt "${prune_line}" ]; then
+  pass "cleanup.sh records sandbox images again after the teardown, before the prune"
+else
+  fail "cleanup.sh must record sandbox images again between the teardown and the prune (lines ${last_record:-none} / ${teardown_line:-none} / ${prune_line:-none})"
+fi
+# The prune lock is taken before the first recording pass and released only
+# on exit, so the hourly timer skips its run for the whole cleanup.
+lock_line=$({ grep -n '^acquire_podman_prune_lock' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${lock_line}" ] && [ -n "${record_line}" ] && [ "${lock_line}" -lt "${record_line}" ] \
+  && grep -Eq '^acquire_podman_prune_lock [0-9]+ ' "${CLEANUP_SH}" \
+  && grep -q '^trap release_podman_prune_lock EXIT' "${CLEANUP_SH}" \
+  && ! grep -q '^release_podman_prune_lock' "${CLEANUP_SH}"; then
+  pass "cleanup.sh holds the prune lock, with a bounded wait, from before the first recording pass until exit"
+else
+  fail "cleanup.sh must take the prune lock before recording and release it only on exit (lock line ${lock_line:-none}, record line ${record_line:-none})"
+fi
+stat_line=$({ grep -n 'JOB_STARTED_EPOCH=$(stat' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+rm_line=$({ grep -n 'rm -f "${STATE_FILE}"' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${stat_line}" ] && [ -n "${rm_line}" ] && [ "${stat_line}" -lt "${rm_line}" ] \
+  && grep -q '^record_sandbox_images_last_used "${JOB_STARTED_EPOCH}"' "${CLEANUP_SH}"; then
+  pass "cleanup.sh reads the job start time before removing the state file and passes it on"
+else
+  fail "cleanup.sh must read JOB_STARTED_EPOCH from the state file before removing it and pass it (lines ${stat_line:-none} / ${rm_line:-none})"
+fi
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${PODMAN_LOG}" > "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
+
 echo "== reap orphaned runner containers =="
 reset_logs
 cat > "${SHIM_DIR}/podman" <<'PODMAN'
@@ -437,7 +636,7 @@ else
 fi
 if start_fresh_openshell_gateway >/dev/null \
   && [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 0 ] \
-  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 0 ] \
+  && [ "$(count_lines "${PODMAN_LOG}" 'ps -aq --filter label=openshell.managed=true')" = 0 ] \
   && grep -q 'start openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
   pass "start_fresh skips its own stop/reap/wipe when the state is known clean"
 else
@@ -457,7 +656,7 @@ reap_orphaned_openshell >/dev/null
 start_fresh_openshell_gateway >/dev/null || true
 if [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 1 ] \
   && [ "$(count_lines "${SYSTEMCTL_LOG}" 'disable openshell-gateway.service')" = 1 ] \
-  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 2 ]; then
+  && [ "$(count_lines "${PODMAN_LOG}" 'ps -aq --filter label=openshell.managed=true')" = 2 ]; then
   # Two listings: teardown reaps before and after the stop; prepare's reap and
   # start_fresh add none.
   pass "cleanup -> prepare reap -> start_fresh tears the gateway down once"
