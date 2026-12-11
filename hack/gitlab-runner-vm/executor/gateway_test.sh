@@ -350,6 +350,16 @@ if [ -n "${last_record}" ] && [ -n "${teardown_line}" ] && [ -n "${prune_line}" 
 else
   fail "cleanup.sh must record sandbox images again between the teardown and the prune (lines ${last_record:-none} / ${teardown_line:-none} / ${prune_line:-none})"
 fi
+# The prune lock is taken before the first recording pass and released only
+# on exit, so the hourly timer skips its run for the whole cleanup.
+lock_line=$({ grep -n '^acquire_podman_prune_lock' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${lock_line}" ] && [ -n "${record_line}" ] && [ "${lock_line}" -lt "${record_line}" ] \
+  && grep -q '^trap release_podman_prune_lock EXIT' "${CLEANUP_SH}" \
+  && ! grep -q '^release_podman_prune_lock' "${CLEANUP_SH}"; then
+  pass "cleanup.sh holds the prune lock from before the first recording pass until exit"
+else
+  fail "cleanup.sh must take the prune lock before recording and release it only on exit (lock line ${lock_line:-none}, record line ${record_line:-none})"
+fi
 stat_line=$({ grep -n 'JOB_STARTED_EPOCH=$(stat' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
 rm_line=$({ grep -n 'rm -f "${STATE_FILE}"' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
 if [ -n "${stat_line}" ] && [ -n "${rm_line}" ] && [ "${stat_line}" -lt "${rm_line}" ] \

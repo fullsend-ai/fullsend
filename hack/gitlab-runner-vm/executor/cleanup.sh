@@ -20,6 +20,15 @@ if [ -n "${JOB_ID}" ] && [ -f "${STATE_DIR}/container-${JOB_ID}" ]; then
   JOB_STARTED_EPOCH=$(stat -c %Y -- "${STATE_DIR}/container-${JOB_ID}" 2>/dev/null) || JOB_STARTED_EPOCH=""
 fi
 
+# Hold the shared prune lock for the rest of cleanup, as prepare.sh does.
+# The hourly prune timer takes it non-blocking and skips its run while it is
+# held, so it cannot remove a sandbox image between the job container's
+# removal, the gateway teardown and the recording passes below. The prune
+# at the end runs inside it (FULLSEND_PODMAN_PRUNE_LOCK_HELD). The kernel
+# releases the fd-backed lock even if this script dies.
+acquire_podman_prune_lock 2>/dev/null || true
+trap release_podman_prune_lock EXIT
+
 # Record the job's sandbox images first: podman-prune.sh keeps only images
 # with a recent use. `fullsend run` has usually deleted its sandbox already,
 # so the job's start time lets the record read them from Podman's event log.
