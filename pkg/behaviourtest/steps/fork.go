@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cucumber/godog"
@@ -87,15 +88,46 @@ const forkInProgressPoll = 5 * time.Second
 // already in progress.
 const forkInProgressMessage = "Repository is already being forked"
 
-// forkRateLimitWindow bounds how long awaitForkRateLimit keeps
-// repeating an actor's fork creation while it fails on a GitHub rate
-// limit. No new call starts once another wait would end past it.
-const forkRateLimitWindow = 10 * time.Minute
+// forkRateLimitWaits is the pause awaitForkRateLimit takes before each
+// repeat of an actor's fork creation while it fails on a GitHub rate
+// limit: 4 repeats over 20 minutes, so at most 5 requests per fork.
+// The fork request itself does not wait (forge.WithoutRateLimitWait),
+// because the client's 5 retries about a minute apart add requests to
+// a secondary limit that lasted at least 15 minutes (#10370).
+var forkRateLimitWaits = []time.Duration{2 * time.Minute, 4 * time.Minute, 6 * time.Minute, 8 * time.Minute}
 
-// forkRateLimitWait is the pause awaitForkRateLimit takes, on top of
-// the client's own backoff, when a rate-limited fork-creation error
-// carries no Retry-After.
-const forkRateLimitWait = 2 * time.Minute
+// forkRateLimitBudget caps the time all actor fork creations in one
+// test process spend waiting out rate limits. Each go test attempt has
+// a 45-minute timeout, so two rate-limited fork scenarios must not
+// both wait the full schedule.
+const forkRateLimitBudget = 20 * time.Minute
+
+// actorForkRateLimitBudget is the process-wide budget givenActorFork
+// draws on.
+var actorForkRateLimitBudget = newWaitBudget(forkRateLimitBudget)
+
+// waitBudget is a total wait time shared by concurrent callers.
+type waitBudget struct {
+	mu   sync.Mutex
+	left time.Duration
+}
+
+func newWaitBudget(total time.Duration) *waitBudget {
+	return &waitBudget{left: total}
+}
+
+// take reserves d from the budget. It reserves nothing and returns
+// false when less than d is left, so no wait starts that the budget
+// cannot cover.
+func (b *waitBudget) take(d time.Duration) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if d > b.left {
+		return false
+	}
+	b.left -= d
+	return true
+}
 
 // givenFork creates a fork of the enrolled test repository if absent, or
 // reuses it if it already exists. The fork is created within the same
@@ -170,13 +202,16 @@ func givenActorFork(w *world.World, actor string) error {
 
 	ctx := context.Background()
 	var forkOwner, forkRepo string
+	// The fork request reports a rate limit at once instead of retrying
+	// it; awaitForkRateLimit paces the repeats.
+	forkCtx := forge.WithoutRateLimitWait(ctx)
 	err = awaitForkRateLimit(ctx, func() error {
 		return awaitForkInProgress(ctx, func() error {
 			var err error
-			forkOwner, forkRepo, err = actorSCM.CreateUserFork(ctx, w.RepoOwner, w.RepoName)
+			forkOwner, forkRepo, err = actorSCM.CreateUserFork(forkCtx, w.RepoOwner, w.RepoName)
 			return err
 		}, forkInProgressMaxAttempts, forkInProgressPoll)
-	}, forkRateLimitWindow, forkRateLimitWait)
+	}, forkRateLimitWaits, actorForkRateLimitBudget)
 	if err != nil {
 		return fmt.Errorf("creating fork of %s/%s as the %s: %w", w.RepoOwner, w.RepoName, actor, err)
 	}
@@ -399,33 +434,35 @@ func awaitForkInProgress(ctx context.Context, create func() error, maxAttempts i
 
 // awaitForkRateLimit calls create, the fork-creation request, and
 // while it fails with a GitHub rate limit (gh.IsRateLimitError) waits
-// and calls it again. The wait is the error's Retry-After when it
-// carries one, otherwise fallback. These waits come on top of the
-// client's own backoff (maxRetries attempts about a minute apart),
-// which a secondary limit on the actor's account can outlast: every
-// fork scenario forks as the same personal account, so concurrent
-// shards share its content-creation limit (#10370).
+// and calls it again. Before repeat i it waits waits[i], or the error's
+// Retry-After when that is longer. Every fork scenario forks as the
+// same personal account, and the fullsend-ai/agents behaviour suite
+// uses that account too, so all of them share its secondary limit for
+// content creation (#10370). Few, widely spaced requests give that
+// limit time to clear instead of adding to it.
 //
-// No new call starts once another wait would end past window from the
-// start; a call already in flight may still finish later. The error
-// then returned wraps the last rate-limit error unchanged, so its
-// message keeps the client's give-up wording and failclass still
-// classifies it infrastructure. Any other error, or success, returns
-// at once. window and fallback are explicit parameters so that unit
-// tests can pass small values to avoid real sleeps.
-func awaitForkRateLimit(ctx context.Context, create func() error, window, fallback time.Duration) error {
+// Each wait is first reserved from budget. When the schedule is used
+// up, or budget cannot cover the next wait, the error returned wraps
+// the last rate-limit error unchanged, so failclass still classifies
+// it infrastructure. Any other error, or success, returns at once.
+// waits and budget are explicit parameters so that unit tests can pass
+// small values to avoid real sleeps.
+func awaitForkRateLimit(ctx context.Context, create func() error, waits []time.Duration, budget *waitBudget) error {
 	start := time.Now()
-	for {
+	for attempt := 0; ; attempt++ {
 		err := create()
 		if !gh.IsRateLimitError(err) || ctx.Err() != nil {
 			return err
 		}
-		wait := fallback
-		if retryAfter, ok := gh.RetryAfterFromError(err); ok {
+		if attempt == len(waits) {
+			return fmt.Errorf("fork creation still rate limited after %d attempts over %s: %w", attempt+1, time.Since(start).Round(time.Second), err)
+		}
+		wait := waits[attempt]
+		if retryAfter, ok := gh.RetryAfterFromError(err); ok && retryAfter > wait {
 			wait = retryAfter
 		}
-		if !time.Now().Add(wait).Before(start.Add(window)) {
-			return fmt.Errorf("fork creation still rate limited after %s: %w", time.Since(start).Round(time.Second), err)
+		if !budget.take(wait) {
+			return fmt.Errorf("fork creation still rate limited after %d attempts over %s; the rate-limit wait budget cannot cover another %s: %w", attempt+1, time.Since(start).Round(time.Second), wait, err)
 		}
 		select {
 		case <-ctx.Done():
