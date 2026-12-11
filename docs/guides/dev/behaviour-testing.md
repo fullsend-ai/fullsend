@@ -2236,9 +2236,13 @@ that names no properties is served as before.
 `steps.RestoreAgents` now take a `ctx context.Context` first parameter —
 the `(ctx, w)` shape. Guarded mutations verify lease ownership and issue
 their writes on that context, so a cancelled or expired caller fails
-before the commit is sent, and After-hook cleanup verifies and mutates on a
-context detached from a cancelled scenario context, bounded by its own
-timeout. The only non-test caller, `suite.afterScenario`, calls
+before the commit is sent, and After-hook cleanup mutates on a
+context detached from a cancelled scenario context, bounded by
+`cleanupContextTimeout` (ten minutes). Each ownership check is gated by
+that deadline at entry — a cleanup with no time left does not verify —
+and then bounded on its own by `leaseVerifyTimeout` (two minutes), so a
+check begun just before the cleanup deadline can finish up to that bound
+past it. The only non-test caller, `suite.afterScenario`, calls
 `steps.CleanupScenario` with the scenario's context unchanged.
 
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.
