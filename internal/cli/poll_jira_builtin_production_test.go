@@ -75,6 +75,11 @@ func newJiraProdGitHub(t *testing.T, refs map[string]string, files map[string]ma
 	}))
 	t.Cleanup(s.Close)
 	useConfiguredGitHubHost(t, s.URL)
+	// With a token the ref is looked up through the REST API first, as these
+	// tests assert; without one it goes through git's protocol first, which
+	// this fixture does not serve. A fixed token keeps that independent of
+	// the credentials of the machine running the tests.
+	t.Setenv("GH_TOKEN", "test-token")
 	useProductionFetchPolicy(t)
 	return s
 }

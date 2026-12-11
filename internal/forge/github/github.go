@@ -710,6 +710,21 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		delay := retryDelay(resp, attempt)
 		retryAfter := resp.Header.Get("Retry-After")
 
+		// The caller asked not to wait out rate limits: report the
+		// rejection now, whatever its Retry-After or reset time.
+		if forge.RateLimitWaitDisabled(ctx) &&
+			(resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
+			apiErr := &APIError{
+				StatusCode: resp.StatusCode,
+				Message: fmt.Sprintf("rate limit: not waiting to retry %s %s (Retry-After: %q)", method, path, retryAfter) +
+					c.rateBudgetSuffix(resp),
+			}
+			if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
+				apiErr.RetryAfter = time.Duration(secs) * time.Second
+			}
+			return nil, apiErr
+		}
+
 		// An exhausted primary quota only recovers at X-RateLimit-Reset,
 		// so wait for that instead of spending the retries on short
 		// backoffs inside the same window. When the caller's deadline

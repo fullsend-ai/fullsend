@@ -8615,23 +8615,91 @@ type agentsRepoPin struct {
 	sha        string
 }
 
+// agentsRepoPinTimeout is the total budget for the agents ref lookup in
+// resolveAgentsRepoPin, covering every lookup method it tries. Without a
+// deadline the GitHub client waits out an exhausted primary rate limit
+// until X-RateLimit-Reset (up to about an hour), which an unauthenticated
+// lookup behind shared egress can hit easily (#10214). With the deadline
+// the client fails at once when the reset is further away.
+// A variable so tests can shorten it.
+var agentsRepoPinTimeout = 30 * time.Second
+
+// agentsRefLookup is one way of resolving the agents ref to a commit SHA.
+type agentsRefLookup struct {
+	name string
+	run  func(ctx context.Context) (string, error)
+}
+
+// agentsRefLookups returns the lookups resolveAgentsRepoPin tries for
+// gitRef, in order. The GitHub REST API (GetRef) is subject to a request
+// quota; for an unauthenticated client that quota is 60 per hour per egress
+// IP address, shared with every other job there (#10196, #10214). Git's
+// smart-HTTP protocol is not, so a client without a token tries it first,
+// to leave the quota alone, and a client with a token uses it only as the
+// fallback. A client the git protocol cannot reach has the API lookup only.
+func agentsRefLookups(forgeClient forge.Client, gitRef string) []agentsRefLookup {
+	// The REST lookup fails at once on a rate limit instead of waiting it
+	// out, so the wait cannot spend the budget the git lookup needs.
+	api := agentsRefLookup{name: "GitHub API", run: func(ctx context.Context) (string, error) {
+		return forgeClient.GetRef(forge.WithoutRateLimitWait(ctx), defaultAgentsRepoOwner, defaultAgentsRepoName, gitRef)
+	}}
+	client, ok := forgeClient.(gitProtocolRefResolver)
+	if !ok || agentsRepoGitHostURL(forgeClient) == "" {
+		return []agentsRefLookup{api}
+	}
+	git := agentsRefLookup{name: "git protocol", run: func(ctx context.Context) (string, error) {
+		return resolveAgentsRefViaGitProtocol(ctx, forgeClient, gitRef)
+	}}
+	if client.PrefersGitProtocolRefLookup() {
+		return []agentsRefLookup{git, api}
+	}
+	return []agentsRefLookup{api, git}
+}
+
 // resolveAgentsRepoPin resolves the agents ref (resolveAgentsRef: the
 // release tag of a release build, main otherwise) to a commit SHA. A caller
 // that fetches several files resolves the pin once and passes it to
-// fetchAgentsRepoFileAtPin for each. Errors are non-fatal and reported as
-// warnings.
+// fetchAgentsRepoFileAtPin for each. The lookups (agentsRefLookups) share
+// one agentsRepoPinTimeout budget; when the first fails, the next is tried
+// unless the caller's context is done or the budget is spent. Errors are
+// non-fatal and reported as warnings.
 func resolveAgentsRepoPin(ctx context.Context, forgeClient forge.Client, printer *ui.Printer) (agentsRepoPin, bool) {
 	displayRef, gitRef := resolveAgentsRef()
-	resolvedSHA, err := forgeClient.GetRef(ctx, defaultAgentsRepoOwner, defaultAgentsRepoName, gitRef)
-	if err != nil {
-		printer.StepWarn(fmt.Sprintf("Could not resolve %s/%s@%s: %v", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, err))
-		return agentsRepoPin{}, false
+	lookupCtx, cancel := context.WithTimeout(ctx, agentsRepoPinTimeout)
+	defer cancel()
+	lookups := agentsRefLookups(forgeClient, gitRef)
+	var failures []string
+	var firstFailure string
+	for i, lookup := range lookups {
+		if i > 0 && lookupCtx.Err() != nil {
+			break
+		}
+		sha, err := lookup.run(lookupCtx)
+		if err == nil && !commitSHAPattern.MatchString(sha) {
+			err = fmt.Errorf("invalid SHA %q", sha)
+		}
+		if err == nil {
+			if i > 0 {
+				printer.StepWarn(fmt.Sprintf("%s lookup of %s/%s@%s failed (%s); resolved via %s",
+					lookups[0].name, defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, firstFailure, lookup.name))
+			}
+			return agentsRepoPin{displayRef: displayRef, sha: sha}, true
+		}
+		if i == 0 {
+			firstFailure = err.Error()
+		}
+		if len(lookups) > 1 {
+			failures = append(failures, fmt.Sprintf("%s: %v", lookup.name, err))
+		} else {
+			failures = append(failures, err.Error())
+		}
 	}
-	if !commitSHAPattern.MatchString(resolvedSHA) {
-		printer.StepWarn(fmt.Sprintf("Invalid SHA from %s/%s@%s: %q", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, resolvedSHA))
-		return agentsRepoPin{}, false
+	reason := strings.Join(failures, "; ")
+	if ctx.Err() == nil && lookupCtx.Err() != nil {
+		reason = fmt.Sprintf("lookup did not finish within %s: %s", agentsRepoPinTimeout, reason)
 	}
-	return agentsRepoPin{displayRef: displayRef, sha: resolvedSHA}, true
+	printer.StepWarn(fmt.Sprintf("Could not resolve %s/%s@%s: %s", defaultAgentsRepoOwner, defaultAgentsRepoName, displayRef, reason))
+	return agentsRepoPin{}, false
 }
 
 // fetchAgentsRepoFileAtPin fetches relPath from fullsend-ai/agents at the
