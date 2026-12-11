@@ -1070,6 +1070,7 @@ func marshalGitLabDocuments(docs []*yaml.Node) ([]byte, error) {
 	encoder := yaml.NewEncoder(&out)
 	encoder.SetIndent(2)
 	for _, doc := range docs {
+		stabilizeFoldedScalars(doc)
 		if err := encoder.Encode(doc); err != nil {
 			return nil, fmt.Errorf("encoding .gitlab-ci.yml document: %w", err)
 		}
