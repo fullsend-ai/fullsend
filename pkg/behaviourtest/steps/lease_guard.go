@@ -85,7 +85,10 @@ const leaseVerifyTimeout = 2 * time.Minute
 // it past the run and asserts it live, and suite/lease_context_test.go's
 // detachedCleanupDriver asserts its deadline). The
 // deadline itself releases the context; holding the cancel costs one
-// timer per check, for at most leaseVerifyTimeout.
+// timer per check, for at most leaseVerifyTimeout. Once a check has
+// started, this bound replaces the caller's own deadline, so a check
+// begun just under a caller deadline — the After hook's ten-minute
+// cleanup ceiling — can finish up to leaseVerifyTimeout past it.
 func verifyLeaseCtx(ctx context.Context) context.Context {
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseVerifyTimeout)
 	_ = cancel // released by the deadline; see above
