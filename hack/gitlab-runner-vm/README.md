@@ -658,9 +658,9 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `os-update_test.sh` — unit tests for the update script and timer install, and setup.sh's restore of a leftover drain `shutdown_timeout`
 - `grow-root-fs.sh` — grows the root partition and Btrfs filesystem to fill the disk and verifies capacity; run by create-gcp-vm.sh and used to repair existing GCE runners (see [GCE boot disk size and repair](#gce-boot-disk-size-and-repair))
 - `grow-root-fs_test.sh` — unit tests for grow-root-fs.sh (unexpanded, already-expanded, failed growth, unsupported layouts)
-- `health-check.sh` — read-only health check for every runner VM: VM state, the on-VM probe and, with a GitLab token, runner status and recent runner system failures (see [Monitoring runner health](#monitoring-runner-health))
+- `health-check.sh` — read-only health check for every OpenShift runner VM: VM state, the on-VM probe and, with a GitLab token, runner status and recent runner system failures (see [Monitoring runner health](#monitoring-runner-health))
 - `health-probe.sh` — the read-only probe `health-check.sh` streams to each VM and runs with sudo
-- `health-check_test.sh` / `health-probe_test.sh` — unit tests for both against stubbed `oc`/`virtctl`/`gcloud`/GitLab API and stubbed system commands
+- `health-check_test.sh` / `health-probe_test.sh` — unit tests for both against stubbed `oc`/`virtctl`/GitLab API and stubbed system commands
 - `gitlab-runner-version.sh` — central pin for the gitlab-runner version
 - `vm.yaml` — KubeVirt VirtualMachine template (OpenShift only)
 - `vm_test.sh` — tests that vm.yaml's `bootcmd` leaves Fedora repo files usable (HTTPS `baseurl=`) before cloud-init installs packages
@@ -741,9 +741,9 @@ or setup exits non-zero.
 ## Monitoring runner health
 
 `health-check.sh` checks every runner VM without changing anything, so you
-can run it on a schedule and fix a runner before users hit it. Run it from
-the repo root, with the same `oc` login (or `gcloud` project) you use for
-the other scripts. It also needs GNU `timeout` and `base64` (coreutils) on
+can run it on a schedule and fix a runner before users hit it. It supports
+runners on OpenShift Virtualization. Run it from the repo root, with the
+same `oc` login you use for the other scripts. It also needs GNU `timeout` and `base64` (coreutils) on
 the machine that runs it, and stops with a configuration error if either is
 missing:
 
@@ -754,9 +754,13 @@ NAMESPACE=my-ns hack/gitlab-runner-vm/health-check.sh
 # it out when each VM has its own registration.
 GL_TOKEN=glpat-xxx GITLAB_URL=https://gitlab.example.com RUNNER_IDS=42 \
   NAMESPACE=my-ns hack/gitlab-runner-vm/health-check.sh
-
-GCP_PROJECT=my-project GCP_ZONE=us-central1-a hack/gitlab-runner-vm/health-check.sh
 ```
+
+GCE runners are not supported yet, and `GCP_PROJECT` is refused with a
+configuration error. Connecting with `gcloud compute ssh` can add SSH keys to
+project or instance metadata, which a scheduled read-only check must not do;
+GCE support needs a connection that uses an existing key and a known host
+key instead.
 
 It prints one tab-separated line per check (`<target> <check> <status>
 <detail>`), a summary on stderr, and exits `1` when any check is `FAIL`
@@ -766,7 +770,7 @@ code; the `FAIL` lines say which VM and what to do.
 | Check | Fails or warns when | Fix |
 |---|---|---|
 | `vm` | the VM is not running | start or recreate the VM |
-| `probe` | the probe could not run over SSH | check `virtctl ssh` / `gcloud compute ssh` to the VM |
+| `probe` | the probe could not run over SSH | check `virtctl ssh` to the VM |
 | `gitlab_runner` | gitlab-runner is not active (FAIL), or is drained by an OS update that is no longer running or has held it longer than `FULLSEND_HEALTH_HOLD_MAX_SEC` (FAIL); a drain stalled because gitlab-runner restarted after it began, which an `os-update.sh` from before the restart fix allows, warns, as does an update in progress | [Daily Fedora package updates](#daily-fedora-package-updates) |
 | `os_update` | an update unit failed or the timer is inactive (FAIL); the timer is not installed (WARN) | [Daily Fedora package updates](#daily-fedora-package-updates) |
 | `podman_prune` | the prune timer is inactive or its last run failed (WARN) | [Disk / image prune](#disk--image-prune) |
@@ -790,12 +794,6 @@ access to the runner's projects: GitLab's runner jobs list does not include
 a job's failure reason, so `health-check.sh` reads it from each recent failed
 job (at most 20) and warns when it cannot. See the header of
 [`health-check.sh`](health-check.sh) for every variable.
-
-For GCE runners, keep `GCP_USE_IAP=true` (the default) when you run the check
-on a schedule. A direct connection (`GCP_USE_IAP=false`) trusts each VM's host
-key on first use in every run, as `create-gcp-vm.sh` and `delete-gcp-vm.sh`
-do, so it cannot tell a VM from something answering in its place, and a
-health check should not report healthy on an unauthenticated answer.
 
 ### Abandoned image pulls
 

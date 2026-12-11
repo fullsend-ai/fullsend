@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # health-check_test.sh — Tests for health-check.sh against stubbed oc,
-# virtctl, gcloud and curl (the GitLab API).
+# virtctl, curl (the GitLab API) and a gcloud that must never be called.
 #
 # Run from the repo root:
 #   bash hack/gitlab-runner-vm/health-check_test.sh
@@ -51,13 +51,12 @@ echo "Warning: Permanently added 'vm' to the list of known hosts."
 cat "${STUB}/probe-${target}"
 EOF
 
+# GCE is not supported: the script must refuse GCP_PROJECT before any gcloud
+# call, since `gcloud compute ssh` can add SSH keys to metadata.
 cat >"${SHIM}/gcloud" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"${STUB}/gcloud.log"
-case "$1 $2" in
-  "compute instances") cat "${STUB}/vms" ;;
-  "compute ssh") cat "${STUB}/probe-$3" ;;
-esac
+exit 0
 EOF
 
 # curl (behind gl_curl) maps the request path to ${STUB}/api/<path with / as _>.
@@ -285,35 +284,26 @@ run_check NAMESPACE=ns "${GL[@]}"
 expect fullsend-gitlab-runner-01 gitlab_status OK "per-VM runner is found by description"
 expect fullsend-gitlab-runner-02 gitlab_status SKIP "RUNNER_IDS" "VM without its own runner points at RUNNER_IDS"
 
-# --- GCE ---
+# --- GCE is refused ---
 
 reset_fixture
-printf 'fullsend-gitlab-runner-01\tRUNNING\n' >"${STUB}/vms"
 run_check GCP_PROJECT=proj GCP_ZONE=us-central1-a
-expect_rc 0 "healthy GCE VM exits 0"
-expect fullsend-gitlab-runner-01 gitlab_runner OK "GCE probe lines are relayed"
-if grep -q -- '--tunnel-through-iap' "${STUB}/gcloud.log"; then pass "GCE SSH uses IAP by default"; else fail "gcloud args: $(cat "${STUB}/gcloud.log")"; fi
-
-reset_fixture
-printf 'fullsend-gitlab-runner-01\tRUNNING\n' >"${STUB}/vms"
-run_check GCP_PROJECT=proj GCP_ZONE=us-central1-a GCP_USE_IAP=false
-if grep -q 'StrictHostKeyChecking=accept-new' "${STUB}/gcloud.log" &&
-  grep -q 'UserKnownHostsFile=/' "${STUB}/gcloud.log" &&
-  ! grep -q 'tunnel-through-iap' "${STUB}/gcloud.log"; then
-  pass "direct GCE SSH trusts on first use in a per-run known-hosts file"
+expect_rc 2 "GCP_PROJECT is refused with a configuration error"
+if [ -s "${STUB}/gcloud.log" ]; then
+  fail "gcloud was called although GCE is not supported: $(cat "${STUB}/gcloud.log")"
+elif ! grep -q 'GCE runners are not supported' <<<"${ERR}"; then
+  fail "the GCE refusal does not say why: ${ERR}"
 else
-  fail "direct GCE ssh args: $(cat "${STUB}/gcloud.log")"
+  pass "GCE is refused before any gcloud call, with the reason"
 fi
 
 # --- configuration errors ---
 
 reset_fixture
 run_check
-expect_rc 2 "no platform exits 2"
+expect_rc 2 "no NAMESPACE exits 2"
 run_check NAMESPACE=ns GCP_PROJECT=proj
-expect_rc 2 "both platforms exit 2"
-run_check GCP_PROJECT=proj
-expect_rc 2 "GCE without a zone exits 2"
+expect_rc 2 "NAMESPACE with GCP_PROJECT still exits 2"
 run_check NAMESPACE=ns GL_TOKEN=glpat-test
 expect_rc 2 "GL_TOKEN without GITLAB_URL exits 2"
 run_check NAMESPACE=ns GL_TOKEN=glpat-test GITLAB_URL=http://gitlab.example.com

@@ -4,7 +4,7 @@
 #
 # For each runner VM (all fullsend-gitlab-runner-NN VMs, or the ones named),
 # this script:
-#   1. Checks the VM is running (oc for OpenShift, gcloud for GCE).
+#   1. Checks the VM is running (oc).
 #   2. Streams health-probe.sh to the VM over SSH and runs it with sudo. The
 #      probe checks gitlab-runner, the OS update and Podman prune timers,
 #      free disk, rootless Podman, the Podman secret store, the executor
@@ -28,9 +28,13 @@
 # Exit status: 0 when no check failed (WARN and SKIP do not fail), 1 when
 # any check failed, 2 on a usage or configuration error.
 #
-# Platform (set exactly one):
-#   NAMESPACE    — OpenShift namespace (uses oc and virtctl)
-#   GCP_PROJECT  — GCE project (uses gcloud); GCP_ZONE is then required
+# Required:
+#   NAMESPACE    — OpenShift namespace of the runner VMs (uses oc and virtctl)
+#
+# Only OpenShift Virtualization runners are supported. GCE runners are not
+# yet: connecting with `gcloud compute ssh` can add SSH keys to project or
+# instance metadata, which a scheduled read-only check must not do, so the
+# script refuses GCP_PROJECT instead.
 #
 # Optional environment variables:
 #   GL_TOKEN     — GitLab token with the manage_runner scope (GitLab requires
@@ -41,12 +45,10 @@
 #   RUNNER_IDS   — space-separated runner IDs to check in GitLab. Set this
 #                  for a shared (runner-hub) runner, whose one registration
 #                  serves every VM. Without it, each VM's own runner is found
-#                  by its description (<namespace>/<vm> or <project>/<vm>).
+#                  by its description (<namespace>/<vm>).
 #   FULLSEND_HEALTH_JOB_WINDOW_MIN — minutes of failed jobs to look at (60)
 #   FULLSEND_HEALTH_SSH_TIMEOUT_SEC — seconds allowed per VM probe (180)
 #   VM_USER      — OpenShift VM login user (default: fedora)
-#   GCP_ZONE     — GCE zone (required with GCP_PROJECT)
-#   GCP_USE_IAP  — GCE: tunnel SSH through IAP (default: true)
 #   FULLSEND_HEALTH_DISK_WARN_GIB, FULLSEND_HEALTH_DISK_FAIL_GIB,
 #   FULLSEND_HEALTH_HOLD_MAX_SEC — passed to health-probe.sh (see its header)
 #
@@ -59,14 +61,9 @@
 #   GL_TOKEN=glpat-xxx GITLAB_URL=https://gitlab.example.com RUNNER_IDS=42 \
 #     NAMESPACE=my-ns ./health-check.sh fullsend-gitlab-runner-01
 #
-#   GCP_PROJECT=my-project GCP_ZONE=us-central1-a ./health-check.sh
-#
 set -uo pipefail
 
 NAMESPACE="${NAMESPACE:-}"
-GCP_PROJECT="${GCP_PROJECT:-}"
-GCP_ZONE="${GCP_ZONE:-}"
-GCP_USE_IAP="${GCP_USE_IAP:-true}"
 GITLAB_URL="${GITLAB_URL:-}"
 RUNNER_IDS="${RUNNER_IDS:-}"
 VM_USER="${VM_USER:-fedora}"
@@ -90,23 +87,13 @@ config_error() {
   exit 2
 }
 
-if [ -n "${NAMESPACE}" ] && [ -n "${GCP_PROJECT}" ]; then
-  config_error "NAMESPACE and GCP_PROJECT are mutually exclusive — set one, not both"
-elif [ -n "${NAMESPACE}" ]; then
-  platform=openshift
-  owner="${NAMESPACE}"
-  if ! [[ "${VM_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
-    config_error "VM_USER must be a plain Unix user name (got: ${VM_USER})"
-  fi
-elif [ -n "${GCP_PROJECT}" ]; then
-  platform=gcp
-  owner="${GCP_PROJECT}"
-  [ -n "${GCP_ZONE}" ] || config_error "GCP_ZONE is required with GCP_PROJECT"
-  if [ "${GCP_USE_IAP}" != "true" ] && [ "${GCP_USE_IAP}" != "false" ]; then
-    config_error "GCP_USE_IAP must be 'true' or 'false' (got: ${GCP_USE_IAP})"
-  fi
-else
-  config_error "set NAMESPACE (OpenShift) or GCP_PROJECT and GCP_ZONE (GCE)"
+if [ -n "${GCP_PROJECT:-}" ]; then
+  config_error "GCE runners are not supported by health-check.sh yet (gcloud compute ssh can add SSH keys to metadata); unset GCP_PROJECT"
+fi
+[ -n "${NAMESPACE}" ] || config_error "NAMESPACE is required (the OpenShift namespace of the runner VMs)"
+owner="${NAMESPACE}"
+if ! [[ "${VM_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+  config_error "VM_USER must be a plain Unix user name (got: ${VM_USER})"
 fi
 
 for v in FULLSEND_HEALTH_DISK_WARN_GIB FULLSEND_HEALTH_DISK_FAIL_GIB FULLSEND_HEALTH_HOLD_MAX_SEC; do
@@ -158,43 +145,19 @@ report() {
 
 # list_vms — print "<name> <status>" for every runner VM.
 list_vms() {
-  if [ "${platform}" = "openshift" ]; then
-    oc -n "${NAMESPACE}" get vm --no-headers \
-      -o custom-columns=NAME:.metadata.name,STATUS:.status.printableStatus
-  else
-    gcloud compute instances list --project="${GCP_PROJECT}" \
-      --filter="name~'^${PREFIX}-' AND zone:${GCP_ZONE}" \
-      --format="value(name,status)"
-  fi
+  oc -n "${NAMESPACE}" get vm --no-headers \
+    -o custom-columns=NAME:.metadata.name,STATUS:.status.printableStatus
 }
 
-# remote_exec <vm> <command> — run <command> on <vm> as VM_USER (OpenShift)
-# or the gcloud login user (GCE). Both have passwordless sudo.
+# remote_exec <vm> <command> — run <command> on <vm> as VM_USER, who has
+# passwordless sudo.
 remote_exec() {
-  if [ "${platform}" = "openshift" ]; then
-    virtctl -n "${NAMESPACE}" ssh "${VM_USER}@vm/$1" \
-      -t "-o StrictHostKeyChecking=no" \
-      -t "-o UserKnownHostsFile=/dev/null" \
-      -t "-o ConnectTimeout=10" \
-      -t "-o LogLevel=ERROR" \
-      -c "$2"
-  else
-    local ssh_flags=(--ssh-flag="-o ConnectTimeout=10" --ssh-flag="-o LogLevel=ERROR")
-    if [ "${GCP_USE_IAP}" = "true" ]; then
-      ssh_flags+=(
-        --tunnel-through-iap
-        --ssh-flag="-o StrictHostKeyChecking=no"
-        --ssh-flag="-o UserKnownHostsFile=/dev/null"
-      )
-    else
-      ssh_flags+=(
-        --ssh-flag="-o StrictHostKeyChecking=accept-new"
-        --ssh-flag="-o UserKnownHostsFile=${GCP_KNOWN_HOSTS}"
-      )
-    fi
-    gcloud compute ssh "$1" --project="${GCP_PROJECT}" --zone="${GCP_ZONE}" \
-      "${ssh_flags[@]}" --command="$2"
-  fi
+  virtctl -n "${NAMESPACE}" ssh "${VM_USER}@vm/$1" \
+    -t "-o StrictHostKeyChecking=no" \
+    -t "-o UserKnownHostsFile=/dev/null" \
+    -t "-o ConnectTimeout=10" \
+    -t "-o LogLevel=ERROR" \
+    -c "$2"
 }
 
 # probe_command — the remote command. The probe travels base64-encoded, so
@@ -337,7 +300,7 @@ if ! vm_list=$(list_vms 2>&1); then
 fi
 vm_list=$(printf '%s\n' "${vm_list}" | awk -v re="^${PREFIX}-[0-9]+$" '$1 ~ re {print $1, $2}')
 
-# vm_state <name> — the VM's platform status, empty when it is not listed.
+# vm_state <name> — the VM's status, empty when it is not listed.
 vm_state() {
   printf '%s\n' "${vm_list}" | awk -v n="$1" '$1 == n {print $2; exit}'
 }
@@ -353,17 +316,8 @@ fi
 
 PROBE_CMD=$(probe_command)
 
-# Direct (non-IAP) GCE connections trust a VM's host key on first use and
-# reject a changed key for the rest of the run, in a known-hosts file of
-# their own (as delete-gcp-vm.sh does).
-GCP_KNOWN_HOSTS=""
-if [ "${platform}" = "gcp" ] && [ "${GCP_USE_IAP}" = "false" ]; then
-  GCP_KNOWN_HOSTS=$(mktemp)
-  trap 'rm -f "${GCP_KNOWN_HOSTS}"' EXIT
-fi
-
 export -f remote_exec
-export platform NAMESPACE VM_USER GCP_PROJECT GCP_ZONE GCP_USE_IAP GCP_KNOWN_HOSTS
+export NAMESPACE VM_USER
 
 for vm in "${vm_names[@]+"${vm_names[@]}"}"; do
   state=$(vm_state "${vm}")
