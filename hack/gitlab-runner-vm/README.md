@@ -832,7 +832,7 @@ for the user unit and in the `gitlab-runner` service's environment.
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
 | `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` | `60` | Minutes without a change to any file in a `container_images*` pull staging directory before the prune removes it as abandoned. Values below 30 are raised to 30. Must be a positive integer; any other value skips abandoned-pull removal for that run. |
-| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. |
+| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. Resolved with `realpath` before it is scanned. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
 | `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
 | `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |

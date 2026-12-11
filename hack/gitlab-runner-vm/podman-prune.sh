@@ -10,7 +10,10 @@
 # - Skips container and image pruning when a job-related container is
 #   in-flight (running, created, paused, restarting) so we cannot race
 #   prepare.sh's create→start window or contend with an active job.
-#   Abandoned image-pull removal (below) still runs.
+#   Abandoned image-pull removal (below) still runs. A run that finds the
+#   prune lock held (see below) skips everything, that removal included;
+#   prepare.sh and cleanup.sh run this script inside the lock, so their
+#   runs remove abandoned pulls then.
 # - Does not pass -f to podman rmi, so an image that becomes in-use
 #   between listing and removal is left alone.
 # - Tagged images listed in the keep-file (the warm cache setup.sh
@@ -348,12 +351,28 @@ prune_abandoned_pulls() {
     log "FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=${PULL_TMP_MAX_AGE_MIN} is below ${PULL_TMP_MIN_AGE_MIN} — using ${PULL_TMP_MIN_AGE_MIN} so a stalled pull is not removed"
     PULL_TMP_MAX_AGE_MIN="${PULL_TMP_MIN_AGE_MIN}"
   fi
+  # FULLSEND_PODMAN_PULL_TMP_DIR comes only from the runner user's own
+  # environment (the timer unit, or the executor hooks' shell), the same
+  # trust as any other setting here.
   tmp_dir="${FULLSEND_PODMAN_PULL_TMP_DIR:-}"
   if [ -z "${tmp_dir}" ]; then
+    # Discarding stderr is safe: a failed `podman info` leaves tmp_dir
+    # empty, which falls back to /var/tmp just below.
     tmp_dir=$(podman info --format '{{.Store.ImageCopyTmpDir}}' 2>/dev/null || true)
   fi
   tmp_dir="${tmp_dir:-/var/tmp}"
   [ -d "${tmp_dir}" ] || return 0
+  # Scan and remove under the resolved path, so a value with .. or a
+  # symlink in it is logged as the directory it really names.
+  local resolved
+  if ! resolved=$(realpath -e -- "${tmp_dir}" 2>&1); then
+    log "could not resolve ${tmp_dir} (${resolved}) — skipping abandoned-pull removal"
+    return 0
+  fi
+  if [ "${resolved}" != "${tmp_dir}" ]; then
+    log "abandoned-pull directory ${tmp_dir} resolves to ${resolved}"
+  fi
+  tmp_dir="${resolved}"
   # List the candidates into a file first, so a scan that fails (an
   # unreadable staging root, say) is reported instead of looking like a scan
   # that found nothing. Entries listed before the failure are still checked.
@@ -368,7 +387,8 @@ prune_abandoned_pulls() {
   while IFS= read -r -d '' dir; do
     # A find that fails part-way (an unreadable subdirectory, say) may have
     # missed a recent file, so its empty answer proves nothing: keep the
-    # directory rather than treat it as abandoned.
+    # directory rather than treat it as abandoned. Its stderr is discarded
+    # because that failure is acted on through find_rc, not its message.
     find_rc=0
     recent=$(find "${dir}" -mmin "-${PULL_TMP_MAX_AGE_MIN}" -print -quit 2>/dev/null) || find_rc=$?
     if [ "${find_rc}" -ne 0 ]; then

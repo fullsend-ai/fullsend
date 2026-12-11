@@ -879,6 +879,25 @@ else
   fail "no keep log for the pull in progress: ${RUN_PRUNE_OUT}"
 fi
 
+# A configured directory containing .. is scanned and removed under the
+# path it resolves to, and the resolution is logged.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage555 old
+mkdir -p "${PULL_TMP_DIR}/sub"
+run_prune_env FULLSEND_PODMAN_PULL_TMP_DIR="${PULL_TMP_DIR}/sub/.."
+resolved_pull_tmp=$(realpath -e -- "${PULL_TMP_DIR}")
+if [ -e "${PULL_TMP_DIR}/container_images_storage555" ]; then
+  fail "abandoned pull under a .. path was not removed: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "removing abandoned image pull ${resolved_pull_tmp}/container_images_storage555"; then
+  fail "removal was not logged under the resolved path ${resolved_pull_tmp}: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "resolves to ${resolved_pull_tmp}"; then
+  fail "the resolution of a .. path was not logged: ${RUN_PRUNE_OUT}"
+else
+  pass "a configured pull directory with .. is resolved before scanning, and logged"
+fi
+rmdir "${PULL_TMP_DIR}/sub"
+
 reset_prune_fixtures
 rm -rf "${PULL_TMP_DIR:?}"/*
 make_pull container_images_storage333 old

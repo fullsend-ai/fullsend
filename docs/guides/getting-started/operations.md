@@ -559,7 +559,7 @@ run (see the runner VM README's configuration section).
 | `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images. When free space stays below `FULLSEND_PODMAN_LOW_DISK_KIB`, kept images are removed least recently used first. `0` or a non-numeric value disables retention. |
 | `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory where `prepare.sh` records each runner image's last use. |
 | `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` | `60` | Minutes without a change to any file in a `container_images*` pull staging directory before the prune removes it as abandoned. Values below 30 are raised to 30. Must be a positive integer; any other value skips abandoned-pull removal for that run. |
-| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. |
+| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. Resolved with `realpath` before it is scanned. |
 | `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` | `900` (15 minutes) | Time limit for the job image pull in `prepare.sh`. A pull that does not finish in time fails the job with GitLab's system-failure code. `0` disables the limit. |
 
 `setup.sh` sets the runner's `prepare_exec_timeout` to 1200 seconds (20 minutes) so GitLab Runner does not kill `prepare.sh` before the 900 s pull timeout can fire. Keep `prepare_exec_timeout` above `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` if you raise the pull limit.
