@@ -180,11 +180,20 @@ repository to other repositories.
   verifies these prerequisites and refuses to enable privileged apply when
   one of them is missing. Pull requests from forks do not get a dry run,
   because the mint gives no token to fork contexts.
+- **The ruleset also stops the installer token.** Without the ruleset, the
+  `installer`/`write` token can merge a pull request with no review, also its
+  own pull request, and it can push to the default branch. A push with an App
+  token starts workflows. Thus the token could change `repos.yaml` and start
+  an apply of its own change. The `installer` App must not be in the bypass
+  list of the rule. The `installer` levels do not have the Administration
+  permission. Thus the token cannot delete the rule, and install cannot make
+  it. The token can read rulesets. Thus install, the dry run and
+  `repos status` can examine the rule and report when it is missing.
 - **Install does not write to the default branch.** Sometimes apply must change
   `repos.yaml` itself, for example `fullsend_ref` or generated defaults. Then
   apply opens a pull request with that change. It does not push the change.
-  Thus apply cannot start itself again, and a person reviews each manifest
-  change.
+  With the ruleset, the token also cannot push or merge the change. Thus
+  apply cannot start itself again, and a person reviews each manifest change.
 - **The write-back pull request is necessary.** On a first install, install
   writes `fullsend_ref`, `config.trace_context` and generated defaults into
   `repos.yaml`. `trace_context` records the trace signing key that install
@@ -247,6 +256,10 @@ then shows each difference from `repos.yaml`.
   a code owners rule for `repos.yaml`, for the managed workflow files and for
   the code owners file. Privileged apply stays disabled until these
   prerequisites are in place.
+  Experiment 0033 found that a code owners rule without a ruleset does not
+  stop the `installer` App: the App merged pull requests with no review and
+  pushed to the default branch. With a ruleset that requires code owner
+  review, each of these attempts failed.
 - Apply with an App token has two dependencies: a sign-off identity
   ([#8514](https://github.com/fullsend-ai/fullsend/issues/8514)) and
   organization-level inference secrets
