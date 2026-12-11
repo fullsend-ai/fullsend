@@ -356,13 +356,219 @@ echo "== teardown stops gateway and wipes =="
 reset_logs
 mkdir -p "${HOME}/.local/state/openshell/gateway"
 echo db > "${HOME}/.local/state/openshell/gateway/state.db"
-teardown_openshell_gateway
+# The default systemctl stub reports no unit state, so teardown reports itself
+# incomplete; the clean-marker cases below cover its status.
+teardown_openshell_gateway 2>/dev/null || true
 if [ ! -e "${HOME}/.local/state/openshell/gateway" ] \
   && grep -q 'stop openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
   pass "teardown_openshell_gateway stops the unit and wipes the store"
 else
   fail "teardown did not stop+wipe"
 fi
+
+echo "== clean marker: one teardown per job, full reap when missing =="
+# systemctl reports the unit state from GW_STATE_FILE for `is-active` and
+# says active for `is-active --quiet` (wait_for_openshell_gateway). podman
+# lists SANDBOX_IDS_FILE / CONTAINER_NAMES_FILE and fails `rm` while
+# PODMAN_RM_FAIL_FILE exists.
+GW_STATE_FILE="${SHIM_DIR}/gw-state"
+SANDBOX_IDS_FILE="${SHIM_DIR}/sandbox-ids"
+CONTAINER_NAMES_FILE="${SHIM_DIR}/container-names"
+PODMAN_RM_FAIL_FILE="${SHIM_DIR}/podman-rm-fail"
+# When present, `systemctl stop` appends its lines to SANDBOX_IDS_FILE: a
+# sandbox the still-running gateway created after the first listing.
+STOP_SANDBOX_FILE="${SHIM_DIR}/stop-sandbox"
+CLEAN_MARKER="$(openshell_gateway_clean_marker)"
+cat > "${SHIM_DIR}/systemctl" <<SYS
+#!/bin/sh
+echo "\$@" >> "${SYSTEMCTL_LOG}"
+case "\$*" in
+  *is-active*--quiet*) exit 0 ;;
+  *is-active*) cat "${GW_STATE_FILE}"; exit 3 ;;
+  *' stop '*) [ ! -e "${STOP_SANDBOX_FILE}" ] || cat "${STOP_SANDBOX_FILE}" >> "${SANDBOX_IDS_FILE}" ;;
+esac
+exit 0
+SYS
+cat > "${SHIM_DIR}/podman" <<PODMAN
+#!/bin/sh
+echo "\$@" >> "${PODMAN_LOG}"
+case "\$*" in
+  *label=openshell.managed=true*) cat "${SANDBOX_IDS_FILE}" 2>/dev/null; exit 0 ;;
+  *'{{.Names}}'*) cat "${CONTAINER_NAMES_FILE}" 2>/dev/null; exit 0 ;;
+  rm*) [ ! -e "${PODMAN_RM_FAIL_FILE}" ] || exit 1 ;;
+esac
+exit 0
+PODMAN
+chmod +x "${SHIM_DIR}/systemctl" "${SHIM_DIR}/podman"
+# count_lines <file> <fixed-string>: matching lines (0 when none).
+count_lines() { { grep -F -- "$2" "$1" || true; } | wc -l | tr -d ' '; }
+# run_cleanup: run cleanup.sh like the runner does; sets CLEANUP_RC/CLEANUP_OUT.
+run_cleanup() {
+  CLEANUP_RC=0
+  CLEANUP_OUT=$(env -u JOB_RESPONSE_FILE bash "${CLEANUP}" 2>&1) || CLEANUP_RC=$?
+}
+
+# 1. Normal sequence: cleanup -> prepare's reap -> start_fresh.
+reset_logs
+rm -f "${CLEAN_MARKER}" "${PODMAN_RM_FAIL_FILE}"
+echo inactive > "${GW_STATE_FILE}"
+echo ctr-managed > "${SANDBOX_IDS_FILE}"
+printf 'openshell-ws---abc\nrunner-1\n' > "${CONTAINER_NAMES_FILE}"
+mkdir -p "${HOME}/.local/state/openshell/gateway"
+echo db > "${HOME}/.local/state/openshell/gateway/state.db"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ -f "${CLEAN_MARKER}" ] \
+  && [ ! -e "${HOME}/.local/state/openshell/gateway" ]; then
+  pass "cleanup.sh tears the gateway down and writes the clean marker"
+else
+  fail "cleanup.sh rc=${CLEANUP_RC}, marker present=$([ -f "${CLEAN_MARKER}" ] && echo yes || echo no): ${CLEANUP_OUT}"
+fi
+: > "${SANDBOX_IDS_FILE}"
+: > "${CONTAINER_NAMES_FILE}"
+reset_logs
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+reap_orphaned_openshell > "${SHIM_DIR}/reap.out"
+if grep -q 'skipping the leftover reap' "${SHIM_DIR}/reap.out" \
+  && [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN}" = 1 ] && [ ! -e "${CLEAN_MARKER}" ] \
+  && [ ! -s "${SYSTEMCTL_LOG}" ] && [ ! -s "${PODMAN_LOG}" ]; then
+  pass "prepare's reap skips the teardown and consumes the marker after a clean cleanup"
+else
+  fail "prepare's reap with a marker (flag=${OPENSHELL_GATEWAY_KNOWN_CLEAN}): $(tr '\n' '|' < "${SHIM_DIR}/reap.out")"
+fi
+if start_fresh_openshell_gateway >/dev/null \
+  && [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 0 ] \
+  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 0 ] \
+  && grep -q 'start openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
+  pass "start_fresh skips its own stop/reap/wipe when the state is known clean"
+else
+  fail "start_fresh after a clean reap: systemctl $(tr '\n' '|' < "${SYSTEMCTL_LOG}") podman $(tr '\n' '|' < "${PODMAN_LOG}")"
+fi
+if [ ! -e "${CLEAN_MARKER}" ] && [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN}" = 0 ]; then
+  pass "starting a gateway leaves no clean marker or known-clean flag behind"
+else
+  fail "marker or flag survived start_fresh (flag=${OPENSHELL_GATEWAY_KNOWN_CLEAN})"
+fi
+
+# Whole job sequence in one count: one stop, one sandbox listing.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+run_cleanup
+reap_orphaned_openshell >/dev/null
+start_fresh_openshell_gateway >/dev/null || true
+if [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 1 ] \
+  && [ "$(count_lines "${SYSTEMCTL_LOG}" 'disable openshell-gateway.service')" = 1 ] \
+  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 2 ]; then
+  # Two listings: teardown reaps before and after the stop; prepare's reap and
+  # start_fresh add none.
+  pass "cleanup -> prepare reap -> start_fresh tears the gateway down once"
+else
+  fail "normal sequence did more than one teardown: systemctl $(tr '\n' '|' < "${SYSTEMCTL_LOG}") podman $(tr '\n' '|' < "${PODMAN_LOG}")"
+fi
+
+# 2. Marker missing (crash, killed job, first job on a VM): full reap.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+printf 'openshell-leftover\n' > "${CONTAINER_NAMES_FILE}"
+mkdir -p "${HOME}/.local/state/openshell/tls"
+echo cert > "${HOME}/.local/state/openshell/tls/ca.crt"
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+reap_orphaned_openshell >/dev/null
+if grep -q 'rm -f -- openshell-leftover' "${PODMAN_LOG}" \
+  && grep -q 'stop openshell-gateway.service' "${SYSTEMCTL_LOG}" \
+  && [ ! -e "${HOME}/.local/state/openshell/tls" ]; then
+  pass "a missing marker makes prepare's reap do the full teardown"
+else
+  fail "missing-marker reap: podman $(tr '\n' '|' < "${PODMAN_LOG}") systemctl $(tr '\n' '|' < "${SYSTEMCTL_LOG}")"
+fi
+: > "${CONTAINER_NAMES_FILE}"
+
+# 2b. A sandbox the running gateway creates after the first listing is reaped
+# after the stop, before the clean marker is written.
+reset_logs
+rm -f "${CLEAN_MARKER}" "${PODMAN_RM_FAIL_FILE}"
+echo inactive > "${GW_STATE_FILE}"
+: > "${SANDBOX_IDS_FILE}"
+echo ctr-late > "${STOP_SANDBOX_FILE}"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ -f "${CLEAN_MARKER}" ] \
+  && grep -q 'rm -f -- ctr-late' "${PODMAN_LOG}"; then
+  pass "cleanup.sh reaps a sandbox created before the gateway stopped, then writes the marker"
+else
+  fail "late sandbox: rc=${CLEANUP_RC}, podman $(tr '\n' '|' < "${PODMAN_LOG}"): ${CLEANUP_OUT}"
+fi
+# The same late sandbox that cannot be removed must leave no marker.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+: > "${SANDBOX_IDS_FILE}"
+: > "${PODMAN_RM_FAIL_FILE}"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ ! -e "${CLEAN_MARKER}" ]; then
+  pass "cleanup.sh writes no marker when the post-stop reap cannot remove a sandbox"
+else
+  fail "late sandbox stuck: rc=${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+rm -f "${STOP_SANDBOX_FILE}" "${PODMAN_RM_FAIL_FILE}"
+: > "${SANDBOX_IDS_FILE}"
+
+# 3. A failed teardown writes no marker, and cleanup.sh still succeeds.
+reset_logs
+rm -f "${CLEAN_MARKER}"
+echo active > "${GW_STATE_FILE}"
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ ! -e "${CLEAN_MARKER}" ] \
+  && printf '%s' "${CLEANUP_OUT}" | grep -q 'teardown was incomplete'; then
+  pass "cleanup.sh exits 0 and writes no marker when the unit stays active"
+else
+  fail "cleanup.sh with an active unit: rc=${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+echo inactive > "${GW_STATE_FILE}"
+echo ctr-stuck > "${SANDBOX_IDS_FILE}"
+: > "${PODMAN_RM_FAIL_FILE}"
+mark_openshell_gateway_clean_marker
+run_cleanup
+if [ "${CLEANUP_RC}" -eq 0 ] && [ ! -e "${CLEAN_MARKER}" ]; then
+  pass "cleanup.sh drops a stale marker and writes none when a sandbox cannot be removed"
+else
+  fail "cleanup.sh with a stuck sandbox: rc=${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+rm -f "${PODMAN_RM_FAIL_FILE}"
+: > "${SANDBOX_IDS_FILE}"
+
+# 4. cleanup.sh is idempotent.
+run_cleanup
+first_rc="${CLEANUP_RC}"
+run_cleanup
+if [ "${first_rc}" -eq 0 ] && [ "${CLEANUP_RC}" -eq 0 ] && [ -f "${CLEAN_MARKER}" ]; then
+  pass "cleanup.sh exits 0 when run twice and leaves the marker"
+else
+  fail "cleanup.sh re-run: rc=${first_rc}/${CLEANUP_RC}: ${CLEANUP_OUT}"
+fi
+
+# 5. Anything that may start a gateway drops the marker and the flag.
+mark_openshell_gateway_clean_marker
+OPENSHELL_GATEWAY_KNOWN_CLEAN=1
+prepare_openshell_upgrade 0.1.1 >/dev/null 2>&1
+if [ ! -e "${CLEAN_MARKER}" ] && [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN}" = 0 ]; then
+  pass "prepare_openshell_upgrade drops the marker before the installer starts a gateway"
+else
+  fail "prepare_openshell_upgrade left marker or flag (flag=${OPENSHELL_GATEWAY_KNOWN_CLEAN})"
+fi
+rm -rf "${HOME}/.config/openshell"
+mark_openshell_gateway_clean_marker
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+reset_logs
+start_fresh_openshell_gateway >/dev/null || true
+if [ ! -e "${CLEAN_MARKER}" ] && grep -q 'stop openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
+  pass "start_fresh without a clean reap in this process still does its full stop/reap/wipe"
+else
+  fail "start_fresh without known-clean state: $(tr '\n' '|' < "${SYSTEMCTL_LOG}")"
+fi
+
+# Restore the default stubs for the cases below.
+rm -f "${CLEAN_MARKER}"
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${PODMAN_LOG}" > "${SHIM_DIR}/podman"
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SYSTEMCTL_LOG}" > "${SHIM_DIR}/systemctl"
+chmod +x "${SHIM_DIR}/podman" "${SHIM_DIR}/systemctl"
 
 echo "== pin_supervisor_image writes a schema-v2 gateway.toml =="
 GW_TOML="${HOME}/.config/openshell/gateway.toml"

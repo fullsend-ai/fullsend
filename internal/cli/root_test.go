@@ -25,6 +25,26 @@ func TestRootCommand_HasAdminSubcommand(t *testing.T) {
 	assert.True(t, found, "expected admin subcommand")
 }
 
+// installerCommandNames are the commands addInstallerCommands registers;
+// fullsend_runner builds leave them out (#10287).
+var installerCommandNames = []string{"admin", "github", "mint", "repos", "self-update"}
+
+// runtimeCommandNames are commands that workflows and agents invoke from
+// the vendored binary; every build must register them.
+var runtimeCommandNames = []string{
+	"run", "dispatch", "poll", "prepare", "prepare-artifacts", "scan",
+	"post-review", "post-comment", "issues", "reconcile-status", "review-dedup",
+	"eval-measure", "resolve-mr-source", "check-protected-branch",
+}
+
+func rootSubcommandNames() map[string]bool {
+	names := map[string]bool{}
+	for _, sub := range newRootCmd().Commands() {
+		names[sub.Name()] = true
+	}
+	return names
+}
+
 func TestRootCommand_SilencesUsageOnError(t *testing.T) {
 	cmd := newRootCmd()
 	assert.True(t, cmd.SilenceUsage)
