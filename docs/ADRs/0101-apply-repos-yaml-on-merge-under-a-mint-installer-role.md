@@ -107,7 +107,10 @@ repository to other repositories.
 
 - **Managed workflow.** `repos install` adds a thin caller workflow next to the
   shim. The caller calls a reusable workflow in `fullsend-ai/fullsend` at the
-  `fullsend_ref` of the repository. The workflow does these tasks:
+  `fullsend_ref` of the repository. `fullsend_ref` must resolve to an immutable
+  commit. GitHub resolves the `uses` reference when the job starts, so a moving
+  branch or tag name can run a commit that no review approved. The workflow
+  does these tasks:
   - On a pull request that changes `repos.yaml`, it runs
     `repos install --dry-run`. It writes the result in a comment. The result
     also shows missing prerequisites.
@@ -115,13 +118,21 @@ repository to other repositories.
     `repos install`.
   - On a schedule, it runs `repos status`. When drift occurs, it opens one
     issue or updates that issue.
-  - It installs the CLI release that agrees with `fullsend_ref`.
+  - It installs the CLI release that agrees with `fullsend_ref`, and it
+    verifies the CLI asset against the same immutable commit.
   - Apply and the two checks are in different reusable workflows. GitHub
     examines the permissions of each job in a called workflow, also of a job
     that does not run. If one reusable workflow holds all the jobs, each caller
     must give the permissions of all the jobs.
   - The status check has a concurrency group. Without it, two runs at the same
     time can open two drift issues.
+  - Apply has a concurrency group of its own, one group per repository, with
+    cancel-in-progress set to false. Only one apply runs at a time for a
+    repository, and no run cancels a write in progress.
+  - Before the first write of a run, apply re-reads the default branch and
+    rejects a superseded snapshot of `repos.yaml`. When a newer commit already
+    changed the file, the run stops, and the newer merge starts the next
+    apply.
   - The job writes the dry-run comment and the drift issue with its own
     `GITHUB_TOKEN`. It does not use the mint token for these writes.
 - **Installer role.** The mint adds an `installer` role with two levels. The
@@ -155,6 +166,16 @@ repository to other repositories.
   - The policy can require that the `ref` claim is the default branch of the
     calling repository. The OIDC token does not contain the default branch.
     Thus the mint reads it from the GitHub API with the role's App.
+  - For `installer`/`write`, the policy resolves the reusable workflow to an
+    immutable commit and rejects the issuance when the revision is unresolved,
+    unapproved, or mutable. A branch or tag name in `fullsend_ref` authorizes
+    only the commit that the repository reviewed, not a commit that arrives
+    later.
+  - Every `installer`/`write` issuance re-verifies the branch protection
+    prerequisites of the calling repository before the mint releases the
+    token. The check at enable time is a report; the check at issuance is a
+    gate. When a protection rule is missing, unenforced, bypassable, or
+    unverifiable, the mint rejects the issuance.
   - The `installer`/`write` policy is mandatory. When the policy is missing,
     empty, or malformed, or when the mint cannot validate a claim or resolve
     the default branch, the mint rejects the issuance or refuses to start.
@@ -186,14 +207,26 @@ repository to other repositories.
   protection rule or ruleset that an administrator of the repository
   establishes. The rule requires an approval from a code owner for each
   change to `repos.yaml`, to the managed caller workflows and to the code
-  owners file, and it blocks direct pushes and bypasses. `repos install`
-  verifies these prerequisites and refuses to enable privileged apply when
-  one of them is missing. Pull requests from forks do not get a dry run.
+  owners file, and it blocks direct pushes and bypasses. The rule also
+  dismisses stale approvals when a change adds new commits: a classic rule
+  sets `dismiss_stale_reviews`, and a ruleset sets its dismiss-stale-approvals
+  option. An approval of one commit then does not authorize the next commit.
+  `repos install` verifies these prerequisites and refuses to enable
+  privileged apply when one of them is missing. Pull requests from forks do
+  not get a dry run.
   GitHub gives no OIDC token to a `pull_request` run from a fork, thus the
   run cannot get a token from the mint. The managed workflow skips the dry
   run when the head repository of the pull request is not the repository.
   Without this check, the job fails and the pull request shows a failed
   check with no reason that a reviewer can read.
+- **Preset content is inside the approval boundary.** Apply resolves a
+  `config_base` preset only from sources that the repository review covers. A
+  remote preset must be digest-pinned, and apply verifies the digest before
+  any privileged write. A local preset must come from the reviewed checkout,
+  under the same code owners rule and branch protection as `repos.yaml`. When
+  a preset fetch fails, or when the digest does not match, apply fails closed
+  with an error that a person can read. It does not retry by itself; a new
+  merge of `repos.yaml` starts the next apply.
 - **The ruleset also stops the installer token.** Without the ruleset, the
   `installer`/`write` token can merge a pull request with no review, also its
   own pull request, and it can push to the default branch. A push with an App
@@ -201,13 +234,23 @@ repository to other repositories.
   an apply of its own change. The `installer` App must not be in the bypass
   list of the rule. The `installer` levels do not have the Administration
   permission. Thus the token cannot delete the rule, and install cannot make
-  it. The token can read rulesets. Thus install, the dry run and
-  `repos status` can examine the rule and report when it is missing.
+  it. The token cannot verify the bypass list by itself. GitHub hides the
+  bypass actors of a ruleset from a caller without ruleset write access, so a
+  read cannot tell an empty list from a hidden one. A trusted verifier outside
+  the installer job checks the effective bypass state, also the org and
+  enterprise inherited rules, from a context that can read them. The
+  `installer` token keeps no ruleset write permission. The verifier repeats
+  this check for every issuance of the `installer`/`write` token, and apply
+  fails closed when the verifier cannot establish the state. The dry run and
+  `repos status` report the rule; apply does not run without it.
 - **Install does not write to the default branch.** Sometimes apply must change
   `repos.yaml` itself, for example `fullsend_ref` or generated defaults. Then
   apply opens a pull request with that change. It does not push the change.
   With the ruleset, the token also cannot push or merge the change. Thus
   apply cannot start itself again, and a person reviews each manifest change.
+  Before apply opens the write-back pull request, it reconciles the change
+  against the current default branch, so the pull request shows the change
+  against the latest state of the repository.
 - **The write-back pull request is necessary.** On a first install, install
   writes `fullsend_ref`, `config.trace_context` and generated defaults into
   `repos.yaml`. `trace_context` records the trace signing key that install
