@@ -743,7 +743,9 @@ or setup exits non-zero.
 `health-check.sh` checks every runner VM without changing anything, so you
 can run it on a schedule and fix a runner before users hit it. Run it from
 the repo root, with the same `oc` login (or `gcloud` project) you use for
-the other scripts:
+the other scripts. It also needs GNU `timeout` and `base64` (coreutils) on
+the machine that runs it, and stops with a configuration error if either is
+missing:
 
 ```bash
 NAMESPACE=my-ns hack/gitlab-runner-vm/health-check.sh
@@ -770,7 +772,7 @@ code; the `FAIL` lines say which VM and what to do.
 | `podman_prune` | the prune timer is inactive or its last run failed (WARN) | [Disk / image prune](#disk--image-prune) |
 | `disk` | free space on `/` is below `FULLSEND_HEALTH_DISK_WARN_GIB` (12, WARN) or `FULLSEND_HEALTH_DISK_FAIL_GIB` (5, FAIL) | [Disk / image prune](#disk--image-prune) |
 | `podman` | rootless Podman does not work as the runner user | re-run `setup.sh` |
-| `secret_store` | `secrets.json` or `filedriver/secretsdata.json` is empty or not valid JSON | [Repairing the Podman secret store](#repairing-the-podman-secret-store) |
+| `secret_store` | `secrets.json` or `filedriver/secretsdata.json` is empty, not valid JSON, not a JSON object, or not readable by the runner user (a bad read is retried twice first) | [Repairing the Podman secret store](#repairing-the-podman-secret-store) |
 | `executor_paths` | `config.toml` is missing, has more than one runner, is not a custom executor, or points at scripts the runner user cannot execute | [Repairing stale executor paths](#repairing-stale-executor-paths) |
 | `pull_tmp` | the runner user's abandoned Podman image pulls in `/var/tmp` (no file changed for an hour) use at least `FULLSEND_HEALTH_PULL_TMP_WARN_GIB` (2, WARN) | see [Abandoned image pulls](#abandoned-image-pulls) |
 | `leftovers` | `runner-*`, `openshell-*` or `fs-*` containers exist while no job runs, or are older than `FULLSEND_HEALTH_LEFTOVER_MAX_SEC` (a day) while one does (WARN) | `systemctl --user start fullsend-podman-prune.service` as the runner user |
@@ -804,17 +806,22 @@ the runner image. `podman-prune.sh` does not remove these directories, and
 Fedora's tmpfiles rule for them (`R! /var/tmp/container_images*`) runs only
 at boot, so they pile up on a VM that rarely reboots.
 
-`pull_tmp` counts a directory as abandoned when it belongs to the runner
-user, is a real directory (not a symlink), and no file in it changed for an
-hour. The newest file decides, not the directory's own timestamp, because a
+`pull_tmp` looks in the directory the runner user's Podman reports as its
+`ImageCopyTmpDir` (`/var/tmp` unless configured otherwise). It counts a
+directory as abandoned when it belongs to the runner user, is a real
+directory (not a symlink), and no file in it changed for an hour. The newest file decides, not the directory's own timestamp, because a
 long download of one layer adds no new files but keeps writing the one it
 downloads. To reclaim the space, run this as the runner user on the VM; it
-applies the same test:
+applies the same test, and leaves alone any directory it cannot fully check:
 
 ```bash
 for d in /var/tmp/container_images*; do
   [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || continue
-  [ -z "$(find "$d" -mmin -60 -print -quit)" ] && rm -rf -- "$d"
+  if ! recent=$(find "$d" -mmin -60 -print -quit); then
+    echo "skipping $d: could not check it" >&2
+    continue
+  fi
+  [ -z "$recent" ] && rm -rf -- "$d"
 done
 ```
 

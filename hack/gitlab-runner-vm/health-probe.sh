@@ -52,7 +52,8 @@
 #   FULLSEND_HEALTH_LEFTOVER_MAX_SEC — while a job runs, warn about job
 #                                    containers older than this (86400, the
 #                                    os-update default for the longest job)
-#   FULLSEND_HEALTH_PULL_TMP_DIR   — where Podman stages pulls (/var/tmp)
+#   FULLSEND_HEALTH_PULL_TMP_DIR   — where Podman stages pulls (default: the
+#                                    runner user's podman info ImageCopyTmpDir)
 #   FULLSEND_HEALTH_PULL_TMP_MIN_AGE_SEC — a pull directory in which no file
 #                                    changed for this long is abandoned
 #                                    (3600, podman-prune.sh's default)
@@ -67,7 +68,8 @@ STATE_DIR="${FULLSEND_HEALTH_STATE_DIR:-/var/lib/fullsend-gitlab-runner}"
 CONFIG_TOML="${FULLSEND_HEALTH_CONFIG:-/etc/gitlab-runner/config.toml}"
 CMD_TIMEOUT="${FULLSEND_HEALTH_CMD_TIMEOUT:-60}"
 LEFTOVER_MAX_SEC="${FULLSEND_HEALTH_LEFTOVER_MAX_SEC:-86400}"
-PULL_TMP_DIR="${FULLSEND_HEALTH_PULL_TMP_DIR:-/var/tmp}"
+# Empty: use rootless Podman's ImageCopyTmpDir (check_podman reads it).
+PULL_TMP_DIR="${FULLSEND_HEALTH_PULL_TMP_DIR:-}"
 PULL_TMP_MIN_AGE_SEC="${FULLSEND_HEALTH_PULL_TMP_MIN_AGE_SEC:-3600}"
 PULL_TMP_WARN_GIB="${FULLSEND_HEALTH_PULL_TMP_WARN_GIB:-2}"
 HOLD_FILE="${STATE_DIR}/os-update.hold"
@@ -215,28 +217,74 @@ check_disk() {
 GRAPH_ROOT=""
 
 check_podman() {
-  local out
-  if ! out=$(as_runner podman info --format '{{.Store.GraphRoot}}' 2>&1) || [ -z "${out}" ]; then
-    report podman FAIL "podman info failed as ${RUNNER_USER}: $(printf '%s' "${out}" | tail -n 2)"
+  local out err_file rc=0 graph copy_tmp
+  err_file=$(mktemp) || err_file=/dev/null
+  # stdout only: a warning podman prints on stderr must not end up in the
+  # paths the other checks read.
+  out=$(as_runner podman info --format '{{.Store.GraphRoot}}|{{.Store.ImageCopyTmpDir}}' 2>"${err_file}") || rc=$?
+  graph="${out%%|*}"
+  copy_tmp="${out#*|}"
+  if [ "${rc}" -ne 0 ] || [[ "${graph}" != /* ]] || [ "${out}" = "${graph}" ]; then
+    report podman FAIL "podman info failed as ${RUNNER_USER}: $(tail -n 2 "${err_file}" 2>/dev/null | tr '\n' ' ')${out:+ (output: ${out})}"
+    [ "${err_file}" = /dev/null ] || rm -f "${err_file}"
     return 1
   fi
-  GRAPH_ROOT="${out}"
+  [ "${err_file}" = /dev/null ] || rm -f "${err_file}"
+  GRAPH_ROOT="${graph}"
+  if [ -z "${PULL_TMP_DIR}" ]; then
+    case "${copy_tmp}" in
+      /*) PULL_TMP_DIR="${copy_tmp}" ;;
+      *) PULL_TMP_DIR="/var/tmp" ;; # Podman's default when it reports none
+    esac
+  fi
   report podman OK "storage at ${GRAPH_ROOT}"
 }
 
 # check_secret_store — a zero-byte or unparsable secrets.json breaks every
 # `podman secret` command; the same in filedriver/secretsdata.json breaks
 # only `podman secret create`, which every sandbox needs (#9675). Reading
-# both files finds either without writing a probe secret.
+# both files finds either without writing a probe secret. They are read as
+# the runner user, as rootless Podman reads them, so a file only root can
+# read is reported too, and each must be a JSON object, which is what
+# Podman decodes them into. Podman rewrites them in place under its own
+# lock, so a bad read is retried and reported only if it persists.
 check_secret_store() {
-  local dir f bad=()
+  local dir f rc attempt bad=()
+  local -a why=([2]="is not readable by ${RUNNER_USER}" [3]="is empty" [4]="is not valid JSON" [5]="is not a JSON object" [6]="is a symlink")
   dir="${GRAPH_ROOT}/secrets"
   for f in "${dir}/secrets.json" "${dir}/filedriver/secretsdata.json"; do
-    [ -e "${f}" ] || continue
-    if [ ! -s "${f}" ]; then
-      bad+=("${f} is empty")
-    elif ! python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "${f}" >/dev/null 2>&1; then
-      bad+=("${f} is not valid JSON")
+    for attempt in 1 2 3; do
+      rc=0
+      as_runner python3 -c '
+import json, os, sys
+p = sys.argv[1]
+try:
+    st = os.lstat(p)
+except FileNotFoundError:
+    sys.exit(0)  # not created yet: Podman creates it on first use
+except PermissionError:
+    sys.exit(2)
+if os.path.islink(p):
+    sys.exit(6)
+if st.st_size == 0:
+    sys.exit(3)
+try:
+    with open(p, "rb") as fh:
+        data = json.load(fh)
+except PermissionError:
+    sys.exit(2)
+except (ValueError, UnicodeDecodeError):
+    sys.exit(4)
+if not isinstance(data, dict):
+    sys.exit(5)
+' "${f}" >/dev/null 2>&1 || rc=$?
+      case "${rc}" in
+        0 | 2 | 6) break ;;
+      esac
+      [ "${attempt}" -lt 3 ] && sleep 1
+    done
+    if [ "${rc}" -ne 0 ]; then
+      bad+=("${f} ${why[${rc}]:-could not be checked (exit ${rc})}")
     fi
   done
   if [ "${#bad[@]}" -eq 0 ]; then
@@ -277,12 +325,14 @@ for key in ("prepare_exec", "run_exec", "cleanup_exec"):
   fi
   while IFS= read -r p; do
     [ -n "${p}" ] || continue
-    as_runner test -x "${p}" || missing+=("${p}")
+    # A regular, readable, executable file, as setup.sh's verify requires:
+    # `test -x` alone also accepts a searchable directory.
+    as_runner test -f "${p}" -a -r "${p}" -a -x "${p}" || missing+=("${p}")
   done <<<"${paths}"
   if [ "${#missing[@]}" -eq 0 ]; then
     report executor_paths OK "executor scripts present"
   else
-    report executor_paths FAIL "not executable by ${RUNNER_USER}: ${missing[*]} — see README 'Repairing stale executor paths'"
+    report executor_paths FAIL "not an executable file for ${RUNNER_USER}: ${missing[*]} — see README 'Repairing stale executor paths'"
   fi
 }
 
@@ -401,15 +451,16 @@ check_gitlab_verify() {
 check_disk
 check_os_update
 if check_runner_user; then
-  check_pull_tmp
   check_gitlab_runner
   check_podman_prune
   if check_podman; then
+    check_pull_tmp
     check_secret_store
     check_leftovers
   else
-    report secret_store SKIP "podman is not usable"
-    report leftovers SKIP "podman is not usable"
+    for c in pull_tmp secret_store leftovers; do
+      report "${c}" SKIP "podman is not usable"
+    done
   fi
   check_executor_paths
   check_gitlab_verify

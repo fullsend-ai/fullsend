@@ -97,7 +97,11 @@ cat >"${SHIM}/podman" <<'EOF'
 #!/usr/bin/env bash
 [ -f "${STUB}/podman-broken" ] && { echo "Error: cannot set up namespace" >&2; exit 125; }
 case "$1" in
-  info) cat "${STUB}/graphroot" ;;
+  info)
+    # GraphRoot|ImageCopyTmpDir on stdout; an optional warning on stderr.
+    [ -f "${STUB}/podman-warn" ] && echo 'WARN[0000] some podman warning' >&2
+    printf '%s|%s\n' "$(cat "${STUB}/graphroot")" "$(cat "${STUB}/copytmp" 2>/dev/null)"
+    ;;
   ps)
     # Running containers only, unless asked for --all: then the stopped
     # ones in ps-stopped too, as podman does.
@@ -140,6 +144,7 @@ reset_fixture() {
   echo active >"${STUB}/units/user-fullsend-podman-prune.timer.active"
   echo $((20 * 1048576)) >"${STUB}/avail_kib"
   echo "${WORK}/graph" >"${STUB}/graphroot"
+  echo "${WORK}/vartmp" >"${STUB}/copytmp"
   : >"${STUB}/ps"
   echo '{"nameToID":{},"idToName":{},"secrets":{}}' >"${WORK}/graph/secrets/secrets.json"
   echo '{}' >"${WORK}/graph/secrets/filedriver/secretsdata.json"
@@ -176,7 +181,6 @@ run_probe() {
   OUT=$(PATH="${SHIM}:${PATH}" \
     FULLSEND_HEALTH_STATE_DIR="${WORK}/state" \
     FULLSEND_HEALTH_CONFIG="${WORK}/config.toml" \
-    FULLSEND_HEALTH_PULL_TMP_DIR="${WORK}/vartmp" \
     bash "${PROBE}" 2>&1) || RC=$?
 }
 
@@ -369,6 +373,11 @@ ln -s "${WORK}/vartmp/keep-target" "${WORK}/vartmp/container_images_storage321"
 run_probe
 expect pull_tmp OK "no abandoned image pulls" "a symlink named container_images* is not counted"
 
+# chmod 000 denies nothing to root, so this case only means something when
+# the suite runs as an ordinary user.
+if [ "$(id -u)" -eq 0 ]; then
+  pass "a pull directory the probe cannot fully read is not counted (skipped: running as root)"
+else
 reset_fixture
 make_pull container_images_storage987 old
 mkdir -p "${WORK}/vartmp/container_images_storage987/locked"
@@ -378,11 +387,82 @@ touch -t 202001010000 "${WORK}/vartmp/container_images_storage987"
 run_probe
 chmod 755 "${WORK}/vartmp/container_images_storage987/locked"
 expect pull_tmp OK "no abandoned image pulls" "a pull directory the probe cannot fully read is not counted"
+fi
 
 reset_fixture
 make_pull container_images_storage654 old
 RUNNER_UID_STUB=99999 run_probe
 expect pull_tmp OK "no abandoned image pulls" "another user's pull directory is not counted"
+
+# The pull directory comes from Podman's ImageCopyTmpDir, not a fixed path.
+reset_fixture
+mkdir -p "${WORK}/othertmp"
+echo "${WORK}/othertmp" >"${STUB}/copytmp"
+mkdir -p "${WORK}/othertmp/container_images_storage111/blobs"
+printf 'layer' >"${WORK}/othertmp/container_images_storage111/blobs/b"
+touch -t 202001010000 "${WORK}/othertmp/container_images_storage111/blobs/b" \
+  "${WORK}/othertmp/container_images_storage111/blobs" "${WORK}/othertmp/container_images_storage111"
+run_probe
+expect pull_tmp OK "1 abandoned image pull dir(s)" "abandoned pulls are found in Podman's ImageCopyTmpDir, not only /var/tmp"
+
+# A podman warning on stderr must not corrupt the storage path: a broken
+# secret file is still found.
+reset_fixture
+: >"${STUB}/podman-warn"
+: >"${WORK}/graph/secrets/filedriver/secretsdata.json"
+run_probe
+expect secret_store FAIL "secretsdata.json is empty" "a podman stderr warning does not hide a broken secret file"
+expect podman OK "${WORK}/graph" "a podman stderr warning is not part of the storage path"
+
+# Valid JSON that is not an object is still a store Podman cannot use.
+reset_fixture
+echo '[]' >"${WORK}/graph/secrets/filedriver/secretsdata.json"
+run_probe
+expect secret_store FAIL "is not a JSON object" "a secretsdata.json holding a JSON array fails"
+
+# A file only root can read is unusable by rootless Podman.
+if [ "$(id -u)" -eq 0 ]; then
+  pass "a secret file the runner cannot read fails (skipped: running as root)"
+else
+  reset_fixture
+  chmod 000 "${WORK}/graph/secrets/secrets.json"
+  run_probe
+  chmod 644 "${WORK}/graph/secrets/secrets.json"
+  expect secret_store FAIL "is not readable by" "a secret file the runner cannot read fails"
+fi
+
+# A rewrite caught half-way recovers on a retry and is not reported. The
+# python3 wrapper repairs the file right after the first failed read, as a
+# Podman write finishing between two reads would.
+reset_fixture
+printf '{"nameToID":' >"${WORK}/graph/secrets/secrets.json"
+: >"${STUB}/heal-once"
+REAL_PY=$(command -v python3)
+cat >"${SHIM}/python3" <<PY
+#!/bin/sh
+"${REAL_PY}" "\$@"; rc=\$?
+if [ "\$rc" -ne 0 ] && [ -f "${STUB}/heal-once" ]; then
+  rm -f "${STUB}/heal-once"
+  echo '{"nameToID":{},"idToName":{},"secrets":{}}' >"${WORK}/graph/secrets/secrets.json"
+fi
+exit "\$rc"
+PY
+chmod +x "${SHIM}/python3"
+run_probe
+rm -f "${SHIM}/python3"
+expect secret_store OK "a secret file fixed between retries is not reported"
+if [ -f "${STUB}/heal-once" ]; then
+  fail "the transient-write case never hit a failed read, so it did not test the retry"
+else
+  pass "the transient-write case exercised a failed first read"
+fi
+
+# A configured executor path that is a directory cannot be run.
+reset_fixture
+rm "${WORK}/exec/run.sh"
+mkdir "${WORK}/exec/run.sh"
+run_probe
+expect executor_paths FAIL "run.sh" "an executor path that is a directory fails"
 
 reset_fixture
 rm "${WORK}/exec/run.sh"

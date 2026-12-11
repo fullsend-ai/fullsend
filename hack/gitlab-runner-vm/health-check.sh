@@ -115,6 +115,10 @@ for v in FULLSEND_HEALTH_DISK_WARN_GIB FULLSEND_HEALTH_DISK_FAIL_GIB FULLSEND_HE
   fi
 done
 
+for tool in timeout base64; do
+  command -v "${tool}" >/dev/null 2>&1 || config_error "${tool} is required on this machine (GNU coreutils) but is not on PATH"
+done
+
 for v in JOB_WINDOW_MIN SSH_TIMEOUT_SEC; do
   if ! [[ "${!v}" =~ ^[1-9][0-9]*$ ]]; then
     config_error "${v} must be a positive integer (got: ${!v})"
@@ -257,29 +261,40 @@ else:
   # GitLab does not document failure_reason in the runner jobs list, so
   # each failed job in the window is looked up in the project jobs API,
   # which does. Prints "<project_id> <job_id> <reason or -> <web_url or ->"
-  # for at most MAX_JOB_LOOKUPS jobs, newest first.
+  # for at most MAX_JOB_LOOKUPS jobs, newest first, after a first line
+  # "COVERAGE <failed jobs in the window> <1 if the page was full>", so a
+  # window with more failures than were looked up is not reported as clear.
   if ! recent=$(printf '%s' "${jobs_json}" | python3 -c '
 import json, sys
 from datetime import datetime, timedelta, timezone
 window, limit = int(sys.argv[1]), int(sys.argv[2])
 cutoff = datetime.now(timezone.utc) - timedelta(minutes=window)
-n = 0
-for j in json.load(sys.stdin):
+jobs = json.load(sys.stdin)
+in_window = []
+for j in jobs:
     finished = j.get("finished_at") or j.get("created_at")
     if not finished:
         continue
     if datetime.fromisoformat(finished.replace("Z", "+00:00")) < cutoff:
         continue
+    in_window.append(j)
+# A full page whose every job is in the window may have more on the next.
+page_full = len(jobs) >= 100 and len(in_window) == len(jobs)
+print("COVERAGE", len(in_window), 1 if page_full else 0)
+for j in in_window[:limit]:
     pid = (j.get("project") or {}).get("id") or "-"
     print(pid, j["id"], j.get("failure_reason") or "-", j.get("web_url") or "-")
-    n += 1
-    if n >= limit:
-        break
 ' "${JOB_WINDOW_MIN}" "${MAX_JOB_LOOKUPS}" 2>/dev/null); then
     report "${target}" system_failures FAIL "GitLab returned an unreadable job list for runner ${id}"
     return
   fi
-  local pid jid reason url job_json hits=0 unknown=0 total=0 latest=""
+  local pid jid reason url job_json hits=0 unknown=0 total=0 latest="" in_window=0 page_full=0 cov
+  read -r cov in_window page_full <<<"$(printf '%s\n' "${recent}" | head -n 1)"
+  if [ "${cov}" != "COVERAGE" ] || ! [[ "${in_window}" =~ ^[0-9]+$ ]]; then
+    report "${target}" system_failures FAIL "GitLab returned an unreadable job list for runner ${id}"
+    return
+  fi
+  recent=$(printf '%s\n' "${recent}" | tail -n +2)
   while read -r pid jid reason url; do
     [ -n "${jid}" ] || continue
     total=$((total + 1))
@@ -301,6 +316,8 @@ for j in json.load(sys.stdin):
     report "${target}" system_failures FAIL "${hits} job(s) failed with a runner system failure in the last ${JOB_WINDOW_MIN}m; latest: ${latest}"
   elif [ "${unknown}" -gt 0 ]; then
     report "${target}" system_failures WARN "could not read the failure reason of ${unknown} of ${total} failed job(s) in the last ${JOB_WINDOW_MIN}m (does GL_TOKEN have access to their projects?)"
+  elif [ "${in_window}" -gt "${total}" ] || [ "${page_full}" = "1" ]; then
+    report "${target}" system_failures WARN "checked ${total} of ${in_window}$([ "${page_full}" = "1" ] && echo '+') failed job(s) in the last ${JOB_WINDOW_MIN}m: none a runner system failure, the rest not checked (shorten FULLSEND_HEALTH_JOB_WINDOW_MIN to cover them)"
   else
     report "${target}" system_failures OK "${total} failed job(s) in the last ${JOB_WINDOW_MIN}m, none a runner system failure"
   fi

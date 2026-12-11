@@ -258,6 +258,20 @@ echo '{"id": 8, "failure_reason": "script_failure"}' >"${STUB}/api/projects_5_jo
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
 expect runner/42 system_failures OK "none a runner system failure" "script failures alone are OK"
 
+# More failed jobs in the window than are looked up: a runner system failure
+# among the unchecked ones must not let the window report OK.
+reset_fixture
+recent=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z"))')
+python3 - "${recent}" >"${STUB}/api/runners_42_jobs" <<'PY'
+import json, sys
+t = sys.argv[1]
+jobs = [{"id": 100 + i, "finished_at": t, "failure_reason": "script_failure", "project": {"id": 5}} for i in range(25)]
+jobs[22]["failure_reason"] = "runner_system_failure"
+print(json.dumps(jobs))
+PY
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 system_failures WARN "checked 20 of 25" "a window with more failed jobs than the lookup budget is not reported as clear"
+
 reset_fixture
 rm "${STUB}/api/runners_42"
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
