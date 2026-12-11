@@ -43,11 +43,12 @@ func runnerSecretsBundle(name string) (bundle, value string, err error) {
 // givenRepositoryRunnerSecret sets the enrolled repo's
 // FULLSEND_GITHUB_RUNNER_SECRETS secret to an object holding name with a
 // random value, registered for redaction, under the step's own context,
-// so cancellation and its deadline reach the in-flight request; lease
-// ownership is tracked only from the After hook's cleanup. The channel
-// exists on GitHub only. CleanupScenario deletes the secret. A second
-// call in one scenario is an error: the write replaces the whole object,
-// so it would drop the first name.
+// so cancellation and its deadline reach the in-flight request; the
+// lease guard is installed at repository acquisition and re-installed
+// by the suite's After hook for cleanup, so step-time writes are
+// guarded too. The channel exists on GitHub only. CleanupScenario
+// deletes the secret. A second call in one scenario is an error: the
+// write replaces the whole object, so it would drop the first name.
 func givenRepositoryRunnerSecret(ctx context.Context, w *world.World, name string) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before setting a runner secret")
