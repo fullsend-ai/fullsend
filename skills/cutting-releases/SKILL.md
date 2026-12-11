@@ -33,11 +33,15 @@ published: `skopeo` once turned up missing only at step 8.
 | `curl` | step 13, post-flight D2 |
 | `tar` | step 12 (install script) |
 | `sha256sum` or `shasum` | step 12 (install script); either one is enough |
+| `cmp` | step 11 (prepend-release-highlights.sh) |
+
+Base POSIX/coreutils tools (`mktemp`, `cat`, `head`, `sed` and the
+like) are assumed present on any machine that runs `git` and `gh`.
 
 Check them all with one command:
 
 ```
-command -v git gh skopeo jq curl tar sha256sum shasum
+command -v git gh skopeo jq curl tar sha256sum shasum cmp
 ```
 
 `command -v` prints a path for each tool it finds and nothing for a
