@@ -25,8 +25,12 @@ fi
 # held, so it cannot remove a sandbox image between the job container's
 # removal, the gateway teardown and the recording passes below. The prune
 # at the end runs inside it (FULLSEND_PODMAN_PRUNE_LOCK_HELD). The kernel
-# releases the fd-backed lock even if this script dies.
-acquire_podman_prune_lock 2>/dev/null || true
+# releases the fd-backed lock even if this script dies. The wait is bounded
+# so a long timer prune cannot use up the stage's deadline before the job's
+# resources are removed; without the lock, cleanup still tears down and
+# its own prune skips the run, as the timer would.
+acquire_podman_prune_lock 20 2>/dev/null \
+  || echo "WARN: prune lock still held after 20s — cleaning up without it; this cleanup's prune will skip"
 trap release_podman_prune_lock EXIT
 
 # Record the job's sandbox images first: podman-prune.sh keeps only images

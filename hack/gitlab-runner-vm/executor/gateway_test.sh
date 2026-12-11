@@ -273,7 +273,7 @@ fi
 
 # Regression: `fullsend run` has normally deleted its sandbox before
 # cleanup.sh runs, so `ps` finds none; the images must come from the create
-# events since the job started, read with a bounded --until.
+# events since the job started, read from the stored log (--stream=false).
 cat > "${SHIM_DIR}/podman" <<'PODMAN'
 #!/bin/sh
 echo "$@" >> "${PODMAN_LOG}"
@@ -281,7 +281,7 @@ case "$1" in
   ps) exit 0 ;;
   events)
     case "$*" in
-      *"--until "*"label=openshell.managed=true"*)
+      *"--stream=false "*"label=openshell.managed=true"*)
         echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
         echo "ghcr.io/nvidia/openshell/supervisor:0.1.4"
         echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
@@ -308,8 +308,9 @@ if [ "${recorded}" = "${ID_B} " ]; then
 else
   fail "markers after an already-deleted sandbox: '${recorded}' (want the fullsend-code ID only)"
 fi
-if grep -q -- 'events --since 2026-12-11T13:00:00Z --until ' "${PODMAN_LOG}"; then
-  pass "the event query starts at the job's start time and is bounded by --until"
+if grep -q -- 'events --stream=false --since 2026-12-11T13:00:00Z ' "${PODMAN_LOG}" \
+  && ! grep -q -- '--until' "${PODMAN_LOG}"; then
+  pass "the event query reads stored events since the job's start time, with no whole-second --until"
 else
   fail "unexpected events query: $(grep events "${PODMAN_LOG}" | tr '\n' '|')"
 fi
@@ -321,6 +322,39 @@ if grep -q '^events' "${PODMAN_LOG}"; then
 else
   pass "without a job start time only live sandbox containers are read"
 fi
+
+# A bounded wait gives up on a held lock instead of blocking, and leaves no
+# lock state behind; without a wait it still blocks (prepare.sh).
+held_by_other=$(mktemp -d)
+# exec: the holder is a single process, so killing it frees the lock (a
+# `flock file sleep` child would keep holding it after flock is killed).
+bash -c 'exec 9>"$1"; flock -x 9; exec sleep 30' _ "${held_by_other}/prune.lock" &
+holder_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "${held_by_other}/prune.lock" ] && break; sleep 0.2; done
+sleep 0.5
+saved_lock_file="${PODMAN_PRUNE_LOCK_FILE}"
+PODMAN_PRUNE_LOCK_FILE="${held_by_other}/prune.lock"
+unset FULLSEND_PODMAN_PRUNE_LOCK_HELD PODMAN_PRUNE_LOCK_FD
+start=$(date +%s)
+if acquire_podman_prune_lock 1; then
+  fail "a bounded wait acquired a lock another process holds"
+  release_podman_prune_lock
+elif [ $(( $(date +%s) - start )) -le 5 ] && [ -z "${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}" ] \
+  && [ -z "${PODMAN_PRUNE_LOCK_FD:-}" ]; then
+  pass "a bounded lock wait gives up on a held lock without claiming it"
+else
+  fail "bounded lock wait: took $(( $(date +%s) - start ))s, HELD='${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}', FD='${PODMAN_PRUNE_LOCK_FD:-}'"
+fi
+kill "${holder_pid}" 2>/dev/null || true
+wait "${holder_pid}" 2>/dev/null || true
+if acquire_podman_prune_lock 1 && [ "${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}" = "1" ]; then
+  pass "a bounded lock wait takes a free lock"
+else
+  fail "a bounded lock wait did not take a free lock"
+fi
+release_podman_prune_lock
+PODMAN_PRUNE_LOCK_FILE="${saved_lock_file}"
+rm -rf "${held_by_other}"
 
 CLEANUP_SH="${SCRIPT_DIR}/cleanup.sh"
 # || true: a missing call must reach fail(), not trip set -e/pipefail.
@@ -354,9 +388,10 @@ fi
 # on exit, so the hourly timer skips its run for the whole cleanup.
 lock_line=$({ grep -n '^acquire_podman_prune_lock' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
 if [ -n "${lock_line}" ] && [ -n "${record_line}" ] && [ "${lock_line}" -lt "${record_line}" ] \
+  && grep -Eq '^acquire_podman_prune_lock [0-9]+ ' "${CLEANUP_SH}" \
   && grep -q '^trap release_podman_prune_lock EXIT' "${CLEANUP_SH}" \
   && ! grep -q '^release_podman_prune_lock' "${CLEANUP_SH}"; then
-  pass "cleanup.sh holds the prune lock from before the first recording pass until exit"
+  pass "cleanup.sh holds the prune lock, with a bounded wait, from before the first recording pass until exit"
 else
   fail "cleanup.sh must take the prune lock before recording and release it only on exit (lock line ${lock_line:-none}, record line ${record_line:-none})"
 fi

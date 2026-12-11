@@ -157,17 +157,17 @@ record_image_last_used() {
 # job. With $1, the Unix time the job started (prepare.sh's state file),
 # the images also come from Podman's event log: the create event of each
 # sandbox container keeps its image after the container is gone. The query
-# is bounded by --until and a timeout, since `podman events` without --until
-# waits for new events forever. Best effort.
+# reads the stored events with --stream=false and exits, rather than
+# waiting for new ones; --until would round down to a whole second and drop
+# a create in the current second. timeout bounds it. Best effort.
 record_sandbox_images_last_used() {
   command -v podman >/dev/null 2>&1 || return 0
-  local since_epoch="${1:-}" since now image
+  local since_epoch="${1:-}" since image
   {
     podman ps -a --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
     if [[ "${since_epoch}" =~ ^[0-9]+$ ]] \
-      && since=$(date -u -d "@${since_epoch}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
-      && now=$(date -u +%Y-%m-%dT%H:%M:%SZ); then
-      timeout 30 podman events --since "${since}" --until "${now}" \
+      && since=$(date -u -d "@${since_epoch}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null); then
+      timeout 30 podman events --stream=false --since "${since}" \
         --filter type=container --filter event=create \
         --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
     fi
@@ -204,10 +204,23 @@ PODMAN_PRUNE_LOCK_FILE="${FULLSEND_PODMAN_PRUNE_LOCK_FILE:-${HOME}/.local/state/
 # `set -e`, or a signal — even if release_podman_prune_lock below is never
 # reached. That is why cleanup.sh needs no matching unlock call for
 # prepare.sh's failure paths.
+#
+# With $1, waits at most that many seconds and returns 1 without the lock
+# (and without FULLSEND_PODMAN_PRUNE_LOCK_HELD) if it is still held, for a
+# caller such as cleanup.sh that has a stage deadline to meet.
 acquire_podman_prune_lock() {
+  local wait="${1:-}"
   mkdir -p "$(dirname "${PODMAN_PRUNE_LOCK_FILE}")"
   exec {PODMAN_PRUNE_LOCK_FD}>"${PODMAN_PRUNE_LOCK_FILE}"
-  flock -x "${PODMAN_PRUNE_LOCK_FD}"
+  if [ -n "${wait}" ]; then
+    if ! flock -x -w "${wait}" "${PODMAN_PRUNE_LOCK_FD}"; then
+      exec {PODMAN_PRUNE_LOCK_FD}>&-
+      unset PODMAN_PRUNE_LOCK_FD
+      return 1
+    fi
+  else
+    flock -x "${PODMAN_PRUNE_LOCK_FD}"
+  fi
   export FULLSEND_PODMAN_PRUNE_LOCK_HELD=1
 }
 
