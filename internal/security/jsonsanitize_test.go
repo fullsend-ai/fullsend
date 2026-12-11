@@ -1066,18 +1066,11 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords(t *testing.T) {
 			}, tc.sep) + tc.trailer
 
 			out, findings, err := SanitizeJSONLines([]byte(content), OutputPipeline())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(out) != want {
-				t.Errorf("output = %q, want %q", out, want)
-			}
-			if reasons := OutputRecordRemovals(out); len(reasons) != 1 || reasons[0] != RemovalReasonCrossRecord {
-				t.Errorf("removal reasons = %v, want [%s]", reasons, RemovalReasonCrossRecord)
-			}
-			if len(findings) == 0 || findings[len(findings)-1].Name != "private_key" {
-				t.Errorf("last finding should report a private key; got %+v", findings)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, want, string(out))
+			assert.Equal(t, []string{RemovalReasonCrossRecord}, OutputRecordRemovals(out))
+			require.NotEmpty(t, findings)
+			assert.Equal(t, "private_key", findings[len(findings)-1].Name, "last finding should report a private key")
 		})
 	}
 }
@@ -1098,25 +1091,216 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret(t *testing.T) {
 	}, "\n")
 
 	out, findings, err := SanitizeJSONLines([]byte(content), p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(out) != want {
-		t.Errorf("output = %q, want %q", out, want)
-	}
-	if reasons := OutputRecordRemovals(out); len(reasons) != 1 || reasons[0] != RemovalReasonCrossRecord {
-		t.Errorf("removal reasons = %v, want [%s]", reasons, RemovalReasonCrossRecord)
-	}
-	wantNames := map[string]int{"runtime_secret": 1, "private_key": 1}
+	require.NoError(t, err)
+	assert.Equal(t, want, string(out))
+	assert.Equal(t, []string{RemovalReasonCrossRecord}, OutputRecordRemovals(out))
+	assertCriticalFindingNames(t, findings, "private_key", "runtime_secret")
+}
+
+// assertCriticalFindingNames checks that findings are exactly the named
+// critical secret_redactor findings, in any order.
+func assertCriticalFindingNames(t *testing.T, findings []Finding, names ...string) {
+	t.Helper()
+	got := make([]string, 0, len(findings))
 	for _, f := range findings {
-		if f.Scanner != "secret_redactor" || f.Severity != "critical" || wantNames[f.Name] == 0 {
-			t.Errorf("unexpected finding: %+v", f)
-			continue
-		}
-		delete(wantNames, f.Name)
+		assert.Equal(t, "secret_redactor", f.Scanner, "finding %+v", f)
+		assert.Equal(t, "critical", f.Severity, "finding %+v", f)
+		got = append(got, f.Name)
 	}
-	if len(wantNames) != 0 {
-		t.Errorf("missing expected findings: %v", wantNames)
+	assert.ElementsMatch(t, names, got)
+}
+
+// TestSanitizeJSONLines_PrivateKeyAndRuntimeSecretSameRecords pins that a
+// private key found only in the decoded view is still reported when an encoded
+// runtime-secret match already covers exactly the same records.
+func TestSanitizeJSONLines_PrivateKeyAndRuntimeSecretSameRecords(t *testing.T) {
+	first := `["\u002d` + pemBegin[1:] + `"]`
+	last := `["` + pemEnd + `"]`
+	redactor := NewSecretRedactor()
+	redactor.runtimeSecrets = func() []string { return []string{first + "\n" + last} }
+	p := NewPipeline(NewUnicodeNormalizer(), redactor)
+	const clean = `["keep"]`
+	content := strings.Join([]string{clean, first, last, clean}, "\n")
+	want := strings.Join([]string{clean, failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean}, "\n")
+
+	out, findings, err := SanitizeJSONLines([]byte(content), p)
+	require.NoError(t, err)
+	assert.Equal(t, want, string(out))
+	assertCriticalFindingNames(t, findings, "private_key", "runtime_secret")
+}
+
+// TestSanitizeJSONLines_ContainedKeyDoesNotPairAcrossRecords pins the class
+// where a marker in one record could pair with a key block another record
+// fully contains. The contained block is that record's own to redact, so clean
+// records before it survive; markers that really cross records still fail
+// closed, including around or after a contained block.
+func TestSanitizeJSONLines_ContainedKeyDoesNotPairAcrossRecords(t *testing.T) {
+	completeJSON := `{"data":"` + pemBegin + `\nMIIfixturebody\n` + pemEnd + `"}`
+	const removed = "<removed>"
+	cases := map[string]struct {
+		records []string
+		// want lists each output record; removed marks a cross-record removal.
+		want []string
+		// contained is the index of the record whose own scan redacts its key,
+		// or -1.
+		contained int
+	}{
+		"stray BEGIN in a JSON record": {
+			records:   []string{`{"text":"` + pemBegin + `"}`, `{"keep":1}`, `{"msg":"hello"}`, completeJSON},
+			want:      []string{`{"text":"` + pemBegin + `"}`, `{"keep":1}`, `{"msg":"hello"}`, ""},
+			contained: 3,
+		},
+		"stray BEGIN in a text record": {
+			records:   []string{pemBegin, `{"keep":1}`, "plain prose", completeJSON},
+			want:      []string{pemBegin, `{"keep":1}`, "plain prose", ""},
+			contained: 3,
+		},
+		"block crossing records around a contained block": {
+			records:   []string{`{"a":"` + pemBegin + `"}`, completeJSON, `{"c":"` + pemEnd + `"}`, `{"keep":1}`},
+			want:      []string{removed, removed, removed, `{"keep":1}`},
+			contained: -1,
+		},
+		"BEGIN leaf before a contained block in the same record": {
+			records:   []string{`{"a":"\u002d` + pemBegin[1:] + `\nMIIfixture","b":"` + pemBegin + `\nfoo\n` + pemEnd + `"}`, `{"c":"tail\n\u002d` + pemEnd[1:] + `"}`, `{"keep":1}`},
+			want:      []string{removed, removed, `{"keep":1}`},
+			contained: -1,
+		},
+		"END closing a crossing block before a contained block": {
+			records:   []string{`{"a":"` + pemBegin + `\nMIIfixture"}`, `{"b":"` + pemEnd + ` then ` + pemBegin + `\nbody\n` + pemEnd + `"}`, `{"keep":1}`},
+			want:      []string{removed, removed, `{"keep":1}`},
+			contained: -1,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONLines([]byte(strings.Join(tc.records, "\n")+"\n"), OutputPipeline())
+			require.NoError(t, err)
+			lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			require.Len(t, lines, len(tc.want))
+			for i, want := range tc.want {
+				switch {
+				case want == removed:
+					assert.Equal(t, failClosedCrossRecordJSON, lines[i], "record %d", i)
+				case i == tc.contained:
+					assert.True(t, json.Valid([]byte(lines[i])), "record %d", i)
+					assert.NotContains(t, lines[i], "MIIfixturebody", "record %d", i)
+					assert.NotEqual(t, failClosedCrossRecordJSON, lines[i], "record %d", i)
+				default:
+					assert.Equal(t, want, lines[i], "record %d", i)
+				}
+			}
+			if tc.contained < 0 {
+				assert.Equal(t, []string{RemovalReasonCrossRecord}, OutputRecordRemovals(out))
+			} else {
+				assert.Empty(t, OutputRecordRemovals(out))
+			}
+			// Every case holds at least one private key, contained or crossing.
+			names := make([]string, 0, len(findings))
+			for _, f := range findings {
+				names = append(names, f.Name)
+			}
+			assert.Contains(t, names, "private_key")
+		})
+	}
+}
+
+// TestSanitizeJSONLines_UnterminatedKeyBodyFailsClosed pins the decoy case: a
+// later record's complete block absorbs the END of a key that started earlier,
+// leaving that BEGIN unpaired. Its body records still fail closed, while the
+// decoy record is redacted by its own scan and clean records survive. A BEGIN
+// followed by prose rather than key body lines keeps its record.
+func TestSanitizeJSONLines_UnterminatedKeyBodyFailsClosed(t *testing.T) {
+	body := strings.Repeat("QUFB", 16) // one 64-character base64 body line
+	decoyJSON := `{"b":"` + pemBegin + `\nfoo\n` + pemEnd + `"}`
+	cases := map[string]struct {
+		records []string
+		removed []bool
+	}{
+		"key body in a JSON leaf": {
+			records: []string{`{"a":"` + pemBegin + `\n` + body + `\n` + body + `"}`, decoyJSON, `{"keep":1}`},
+			removed: []bool{true, false, false},
+		},
+		"key body in text records": {
+			records: []string{pemBegin, body, body, pemBegin + " foo " + pemEnd, `{"keep":1}`},
+			removed: []bool{true, true, true, false, false},
+		},
+		"BEGIN followed by prose": {
+			records: []string{`{"a":"` + pemBegin + `\nsee the setup guide"}`, decoyJSON, `{"keep":1}`},
+			removed: []bool{false, false, false},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONLines([]byte(strings.Join(tc.records, "\n")), OutputPipeline())
+			require.NoError(t, err)
+			assert.NotContains(t, string(out), body)
+			lines := strings.Split(string(out), "\n")
+			require.Len(t, lines, len(tc.records))
+			for i, removed := range tc.removed {
+				if removed {
+					assert.Equal(t, failClosedCrossRecordJSON, lines[i], "record %d", i)
+				} else {
+					assert.NotEqual(t, failClosedCrossRecordJSON, lines[i], "record %d", i)
+				}
+			}
+			assert.Equal(t, `{"keep":1}`, lines[len(lines)-1])
+			names := make([]string, 0, len(findings))
+			for _, f := range findings {
+				names = append(names, f.Name)
+			}
+			assert.Contains(t, names, "private_key")
+		})
+	}
+}
+
+// TestSanitizeJSONLines_UnterminatedKeyCheckSparesOtherCases pins what the
+// unterminated-key pass leaves alone: a key split across leaves of one record
+// keeps its split-key removal reason, and a hash after a quoted BEGIN is not
+// key body, so those records survive.
+func TestSanitizeJSONLines_UnterminatedKeyCheckSparesOtherCases(t *testing.T) {
+	body := strings.Repeat("QUFB", 16)
+	sha256 := strings.Repeat("e3b0c442", 8)
+
+	t.Run("key split across leaves of one record", func(t *testing.T) {
+		content := strings.Join([]string{`{"keep":0}`, `{"a":"` + pemBegin + `\n` + body + `","b":"` + pemEnd + `"}`, `{"keep":1}`}, "\n")
+		out, findings, err := SanitizeJSONLines([]byte(content), OutputPipeline())
+		require.NoError(t, err)
+		assert.Equal(t, []string{RemovalReasonSplitPrivateKey}, OutputRecordRemovals(out))
+		for _, f := range findings {
+			assert.NotContains(t, f.Detail, "Unterminated")
+		}
+	})
+	cases := map[string][]string{
+		"hash in the next JSON leaf":   {`{"args":["--expect","` + pemBegin + `","` + sha256 + `"]}`, `{"keep":1}`},
+		"hash in the next text record": {"expected header " + pemBegin, sha256, `{"keep":1}`},
+	}
+	for name, records := range cases {
+		t.Run(name, func(t *testing.T) {
+			content := strings.Join(records, "\n")
+			out, _, err := SanitizeJSONLines([]byte(content), OutputPipeline())
+			require.NoError(t, err)
+			assert.Equal(t, content, string(out))
+		})
+	}
+}
+
+// TestSanitizeJSONDocument_SplitPEMAcrossLeavesFailsClosed pins that a single
+// document still pairs markers across leaves without masking contained
+// blocks: a decoy BEGIN and END in one leaf must not hide the END that closes
+// a key started in another leaf, and a stray BEGIN leaf before a complete key
+// fails the document closed as on main.
+func TestSanitizeJSONDocument_SplitPEMAcrossLeavesFailsClosed(t *testing.T) {
+	cases := map[string]string{
+		"decoy block after a real BEGIN":       `{"a":"` + pemBegin + `\nMIIfixturebody","b":"` + pemBegin + `\n` + pemEnd + `"}`,
+		"stray BEGIN leaf then a complete key": `{"note":"` + pemBegin + `","data":"` + pemBegin + `\nMIIfixturebody\n` + pemEnd + `"}`,
+	}
+	for name, doc := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, findings, err := SanitizeJSONDocument([]byte(doc), OutputPipeline())
+			require.NoError(t, err)
+			assert.Equal(t, failClosedSplitPEMJSON, string(out))
+			require.NotEmpty(t, findings)
+		})
 	}
 }
 
