@@ -56,7 +56,8 @@ func seedOptInMarker(mc *mockClient, author UserRef, labels []string, now time.T
 // TestFixOptIn_HumanAuthoredMRRequiresLabel: the poller
 // carries enough MR-author identity for the router to classify the
 // author, and a human author requires the fullsend-fix opt-in label —
-// without it the marker dispatches fix; with it, it does.
+// without the label the marker dispatches nothing; with it, it
+// dispatches fix.
 func TestFixOptIn_HumanAuthoredMRRequiresLabel(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -184,5 +185,58 @@ func TestFixOptIn_WebhookHumanFixCommandNotGated(t *testing.T) {
 	}
 	if calls := fixStageCalls(mc); len(calls) != 1 {
 		t.Fatalf("fix dispatches = %d (pipeline calls %+v), want 1: human /fs-fix must not be gated", len(calls), mc.pipelineCalls)
+	}
+}
+
+// TestFixOptIn_LabelAddedAfterFirstSightingOptsIn pins the evaluation-time
+// label reading the GitLab scope note promises (docs/agents/fix.md): a
+// `fullsend-fix` label present on the MR when the marker is evaluated
+// counts, even when it was added after the note arrived. Cycle 1 collects
+// the Analyst's marker on an unlabelled human-authored MR and dispatches
+// nothing; the label then lands; cycle 2, with the discovery watermark
+// still trailing the note, collects the same note again and dispatches fix
+// against the MR's current labels. The timestamps are staggered (the note,
+// then the label at a later MR updated_at) and the same note is re-collected
+// by both cycles, so evaluation-time reading stays distinguishable from a
+// snapshot at first sighting — the recovery guidance the router's opt-in
+// skip reason gives operators is covered here rather than resting untested.
+func TestFixOptIn_LabelAddedAfterFirstSightingOptsIn(t *testing.T) {
+	noteAt := time.Now().Truncate(time.Second)
+	labelAt := noteAt.Add(5 * time.Minute)
+	mc := newMockClient()
+	seedOptInMarker(mc, humanMRAuthor, nil, noteAt)
+
+	if err := optInEventsPoller(mc).Run(context.Background()); err != nil {
+		t.Fatalf("cycle 1 Run: %v", err)
+	}
+	if calls := fixStageCalls(mc); len(calls) != 0 {
+		t.Fatalf("cycle 1 fix dispatches = %d (pipeline calls %+v), want none without the label", len(calls), mc.pipelineCalls)
+	}
+
+	// Cycle 1 must have advanced the watermark only past the note minus the
+	// 30s discovery overlap, so the next poll still collects the note.
+	state, ok := mc.getPollState()
+	if !ok || state.LastPollAtFull == "" {
+		t.Fatalf("poll state after cycle 1 = %+v (ok=%v), want a persisted watermark", state, ok)
+	}
+	watermark, err := time.Parse(time.RFC3339, state.LastPollAtFull)
+	if err != nil {
+		t.Fatalf("parse cycle-1 watermark %q: %v", state.LastPollAtFull, err)
+	}
+	if !watermark.Before(noteAt) {
+		t.Fatalf("cycle-1 watermark = %s, want it still trailing the note at %s so a later poll re-collects it", watermark, noteAt)
+	}
+
+	// The label lands after the note was first sighted; the MR's updated_at
+	// moves with it, but the note does not — cycle 2 re-collects the very
+	// same note and reads the MR's current labels at evaluation time.
+	mc.mrs[0].Labels = []string{"fullsend-fix"}
+	mc.mrs[0].UpdatedAt = labelAt
+
+	if err := optInEventsPoller(mc).Run(context.Background()); err != nil {
+		t.Fatalf("cycle 2 Run: %v", err)
+	}
+	if calls := fixStageCalls(mc); len(calls) != 1 {
+		t.Fatalf("cycle 2 fix dispatches = %d (pipeline calls %+v), want 1: the fullsend-fix label added after the first sighting must count when the marker is evaluated", len(calls), mc.pipelineCalls)
 	}
 }

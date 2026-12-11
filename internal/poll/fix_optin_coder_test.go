@@ -3,6 +3,7 @@ package poll
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -68,12 +69,14 @@ func TestFixOptInCoderAuthoredMRDispatchesLabelFree(t *testing.T) {
 
 // TestFixOptInClassifiesAuthorKindOnTheWire pins the classification the
 // poller writes into state.change_proposal.author_kind (#7421): the
-// bot/human values the gate itself treats alike, asserted on the
-// dispatched pipeline payload's _normalized_event — the complete form
-// fullsend run parses with the same validation — so the wire enum the
-// normative spec documents cannot regress silently (the frozen gate
-// tests read only dispatch counts, which are identical for bot and
-// human authors).
+// bot/human values the gate treats alike plus the coder value exempt
+// from the label gate, asserted on the dispatched pipeline payload's
+// _normalized_event — the complete form fullsend run parses with the
+// same validation — so the wire enum the normative spec documents
+// cannot regress silently (the frozen gate tests read only dispatch
+// counts, which are identical for bot, human and unknown authors). The
+// fourth class — unknown, carried by the omitempty wire form as an
+// absent key — is pinned by the unknown-author test below.
 func TestFixOptInClassifiesAuthorKindOnTheWire(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -82,6 +85,7 @@ func TestFixOptInClassifiesAuthorKindOnTheWire(t *testing.T) {
 	}{
 		{name: "non-coder bot author", author: unrelatedBot, want: "bot"},
 		{name: "human author", author: humanMRAuthor, want: "human"},
+		{name: "coder author", author: distinctCoder, want: "coder"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now().Truncate(time.Second)
@@ -141,5 +145,76 @@ func TestFixOptInUnknownCoderConfigFailsClosed(t *testing.T) {
 	}
 	if calls := fixStageCalls(mc); len(calls) != 0 {
 		t.Fatalf("fix dispatches = %d (pipeline calls %+v), want 0: an unconfigured Coder ID must fail closed", len(calls), mc.pipelineCalls)
+	}
+}
+
+// TestFixOptInUnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire drives the
+// producer side of mrAuthorKind's unknown branch end to end: every other
+// fixture seeds a nonzero author ID, so nothing exercises the poller through
+// the mrAuthorID == 0 return the router fails closed on. An MR whose author
+// identity is omitted dispatches nothing without the fullsend-fix label and
+// opts in with it, and the dispatched payload's state.change_proposal
+// carries no author_kind key at all — the omitempty wire form the normative
+// schema documents for unknown, asserted on the raw payload because the
+// decoded string is indistinguishable from a validation that zeroed it.
+// Count-based coverage could not see a poller drift here: dispatch counts
+// match for bot, human and unknown authors alike, so the absent key is what
+// pins the producer.
+func TestFixOptInUnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		labels []string
+		want   int
+	}{
+		{name: "no label fails closed", labels: nil, want: 0},
+		{name: "fullsend-fix label opts in", labels: []string{"fullsend-fix"}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			seedOptInMarker(mc, UserRef{}, tc.labels, now)
+
+			if err := optInEventsPoller(mc).Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			calls := fixStageCalls(mc)
+			if len(calls) != tc.want {
+				t.Fatalf("fix dispatches = %d (pipeline calls %+v), want %d for an MR with no resolvable author", len(calls), mc.pipelineCalls, tc.want)
+			}
+			if tc.want == 0 {
+				return
+			}
+			raw, err := base64.StdEncoding.DecodeString(calls[0].Variables["EVENT_PAYLOAD_B64"])
+			if err != nil {
+				t.Fatalf("decode EVENT_PAYLOAD_B64: %v", err)
+			}
+			var payload struct {
+				Norm map[string]any `json:"_normalized_event"`
+			}
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				t.Fatalf("unmarshal payload: %v", err)
+			}
+			state, ok := payload.Norm["state"].(map[string]any)
+			if !ok {
+				t.Fatalf("payload _normalized_event carries no state object: %s", raw)
+			}
+			cp, ok := state["change_proposal"].(map[string]any)
+			if !ok {
+				t.Fatalf("payload _normalized_event carries no state.change_proposal: %s", raw)
+			}
+			if _, ok := cp["author_kind"]; ok {
+				t.Fatalf("payload state.change_proposal carries author_kind = %v, want the key absent (omitempty unknown wire form): %s", cp["author_kind"], raw)
+			}
+			// The validated parse fullsend run applies must see the same
+			// thing: a change_proposal with no classification, not an
+			// empty-string one a validator could have zeroed.
+			ev := payloadEvent(t, raw)
+			if ev.State.ChangeProposal == nil {
+				t.Fatalf("payload _normalized_event carries no state.change_proposal: %s", raw)
+			}
+			if ev.State.ChangeProposal.AuthorKind != "" {
+				t.Fatalf("payload state.change_proposal.author_kind = %q, want empty (unknown, omitted on the wire)", ev.State.ChangeProposal.AuthorKind)
+			}
+		})
 	}
 }
