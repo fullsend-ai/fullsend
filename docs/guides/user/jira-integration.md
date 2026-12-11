@@ -104,10 +104,15 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
      `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth`. The shipped GitHub workflow
      passes its read-only job token to the poll step as `GH_TOKEN`. On GitLab,
      supply `GITHUB_TOKEN` as a CI/CD variable (see
-     [GitLab requirements](#requirements)). With no token, the lookup is
-     anonymous and shares GitHub's unauthenticated API rate limit with other
-     jobs using the same public IP address. A refused lookup fails the poll
-     before checkpoints advance.
+     [GitLab requirements](#requirements)). With no token, the ref is resolved
+     through git's smart-HTTP protocol (the ref advertisement `git ls-remote`
+     reads), which is not subject to GitHub's unauthenticated API rate limit
+     shared with other jobs using the same public IP address; the REST API is
+     tried only if that fails. With a token, the REST API is tried first and
+     git's protocol is the fallback, for example when the rate limit is
+     exhausted. Both lookups share a 30-second budget and never wait for a
+     rate limit to reset. If neither resolves the ref in that time, the poll
+     fails before checkpoints advance.
    - Every agent registered under `agents:` with a `source:` harness. An
      entry with a `source:` that has a built-in agent's name replaces that
      built-in.
@@ -1153,12 +1158,13 @@ for issues and merge requests.
   the CLI uses it for the ref lookup. GitLab does not supply a GitHub token
   automatically. `GH_TOKEN`, if also set, takes precedence for the poller.
   GitLab job/role tokens and Jira credentials cannot replace this token.
-  Without a GitHub token or `gh auth`, the lookup is anonymous: GitHub allows
+  Without a GitHub token or `gh auth`, the lookup is anonymous. It tries
+  git's smart-HTTP protocol first, which is not subject to the
   [60 unauthenticated API requests per hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users)
-  per public IP address, shared by every repository polling from that address.
-  Five repositories polling every five minutes can consume all 60 requests
-  with one ref lookup per cycle, before retries or other API calls. A
-  rate-limited lookup fails the poll without advancing checkpoints.
+  per public IP address that GitHub applies to the REST API, shared by every
+  repository polling from that address. The REST API is tried only if the git
+  protocol lookup fails, so a token is still recommended. If both lookups
+  fail, the poll fails without advancing checkpoints.
 - The poll job receives `FULLSEND_JIRA_TOKEN` and, for a bot user,
   `FULLSEND_JIRA_EMAIL`. A service account can use
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` instead (see
