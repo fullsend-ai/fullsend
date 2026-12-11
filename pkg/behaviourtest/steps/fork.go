@@ -87,6 +87,16 @@ const forkInProgressPoll = 5 * time.Second
 // already in progress.
 const forkInProgressMessage = "Repository is already being forked"
 
+// forkRateLimitWindow bounds how long awaitForkRateLimit keeps
+// repeating an actor's fork creation while it fails on a GitHub rate
+// limit. No new call starts once another wait would end past it.
+const forkRateLimitWindow = 10 * time.Minute
+
+// forkRateLimitWait is the pause awaitForkRateLimit takes, on top of
+// the client's own backoff, when a rate-limited fork-creation error
+// carries no Retry-After.
+const forkRateLimitWait = 2 * time.Minute
+
 // givenFork creates a fork of the enrolled test repository if absent, or
 // reuses it if it already exists. The fork is created within the same
 // organization as the source repository.
@@ -147,7 +157,8 @@ func givenFork(w *world.World, forkName string) error {
 // commit, and cleanup operations on the fork act as that actor: the e2e
 // installation token has no access to a personal account's
 // repositories. A 403 "Repository is already being forked" is retried
-// for a bounded time (see awaitForkInProgress).
+// for a bounded time (see awaitForkInProgress), and so is a rate limit
+// that outlasts the client's own retries (see awaitForkRateLimit).
 func givenActorFork(w *world.World, actor string) error {
 	if w.RepoOwner == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before fork operations")
@@ -159,11 +170,13 @@ func givenActorFork(w *world.World, actor string) error {
 
 	ctx := context.Background()
 	var forkOwner, forkRepo string
-	err = awaitForkInProgress(ctx, func() error {
-		var err error
-		forkOwner, forkRepo, err = actorSCM.CreateUserFork(ctx, w.RepoOwner, w.RepoName)
-		return err
-	}, forkInProgressMaxAttempts, forkInProgressPoll)
+	err = awaitForkRateLimit(ctx, func() error {
+		return awaitForkInProgress(ctx, func() error {
+			var err error
+			forkOwner, forkRepo, err = actorSCM.CreateUserFork(ctx, w.RepoOwner, w.RepoName)
+			return err
+		}, forkInProgressMaxAttempts, forkInProgressPoll)
+	}, forkRateLimitWindow, forkRateLimitWait)
 	if err != nil {
 		return fmt.Errorf("creating fork of %s/%s as the %s: %w", w.RepoOwner, w.RepoName, actor, err)
 	}
@@ -382,6 +395,44 @@ func awaitForkInProgress(ctx context.Context, create func() error, maxAttempts i
 		}
 	}
 	return fmt.Errorf("fork still reported in progress after %d attempts: %w", maxAttempts, lastErr)
+}
+
+// awaitForkRateLimit calls create, the fork-creation request, and
+// while it fails with a GitHub rate limit (gh.IsRateLimitError) waits
+// and calls it again. The wait is the error's Retry-After when it
+// carries one, otherwise fallback. These waits come on top of the
+// client's own backoff (maxRetries attempts about a minute apart),
+// which a secondary limit on the actor's account can outlast: every
+// fork scenario forks as the same personal account, so concurrent
+// shards share its content-creation limit (#10370).
+//
+// No new call starts once another wait would end past window from the
+// start; a call already in flight may still finish later. The error
+// then returned wraps the last rate-limit error unchanged, so its
+// message keeps the client's give-up wording and failclass still
+// classifies it infrastructure. Any other error, or success, returns
+// at once. window and fallback are explicit parameters so that unit
+// tests can pass small values to avoid real sleeps.
+func awaitForkRateLimit(ctx context.Context, create func() error, window, fallback time.Duration) error {
+	start := time.Now()
+	for {
+		err := create()
+		if !gh.IsRateLimitError(err) || ctx.Err() != nil {
+			return err
+		}
+		wait := fallback
+		if retryAfter, ok := gh.RetryAfterFromError(err); ok {
+			wait = retryAfter
+		}
+		if !time.Now().Add(wait).Before(start.Add(window)) {
+			return fmt.Errorf("fork creation still rate limited after %s: %w", time.Since(start).Round(time.Second), err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("context cancelled waiting out a rate limit on fork creation (%v): %w", ctx.Err(), err)
+		case <-time.After(wait):
+		}
+	}
 }
 
 // isReplicationError reports whether err looks like a GitHub fork

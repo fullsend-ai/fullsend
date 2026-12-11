@@ -13,6 +13,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -862,6 +863,147 @@ func TestGivenActorFork_OtherForbiddenKeepsTodaysHandling(t *testing.T) {
 	assert.False(t, behaviourfail.Is(err), "a 403 with another message must stay scenario-classified")
 	assert.Equal(t, 1, outsider.createUserForkCalls, "a 403 with another message must not wait or retry")
 	assert.Nil(t, w.ForkSCM)
+}
+
+// forkRateLimitErr is the forge client's give-up error for a rate-limited
+// POST /forks, wrapped the way CreateFork wraps it. retryAfter is the
+// Retry-After the final response carried, zero for none.
+func forkRateLimitErr(retryAfter time.Duration) error {
+	return fmt.Errorf("create fork of org/repo: %w", &gh.APIError{
+		StatusCode: http.StatusForbidden,
+		Message:    "rate limit: retryable error after 5 attempts on POST /repos/org/repo/forks (last delay: 1m0s) [remaining=4832/5000 resource=core]",
+		RetryAfter: retryAfter,
+	})
+}
+
+// The actor's fork creation, as givenActorFork nests it: a rate limit
+// that outlasts the client's retries is waited out, then an in-progress
+// 403 is waited out, then the fork is created.
+func TestAwaitForkRateLimit_SucceedsAfterRateLimit(t *testing.T) {
+	outsider := &fakeForkSCM{
+		userForkOwner:          "fstest-outsider",
+		createUserForkErr:      forkRateLimitErr(0),
+		createUserForkFailures: 2,
+	}
+	inProgressReturned := false
+	var owner, repo string
+	err := awaitForkRateLimit(context.Background(), func() error {
+		return awaitForkInProgress(context.Background(), func() error {
+			var err error
+			owner, repo, err = outsider.CreateUserFork(context.Background(), "org", "repo")
+			if err == nil && !inProgressReturned {
+				inProgressReturned = true
+				return forkInProgressErr()
+			}
+			return err
+		}, 5, 0)
+	}, time.Second, time.Millisecond)
+	require.NoError(t, err)
+	assert.Equal(t, "fstest-outsider", owner)
+	assert.Equal(t, "repo", repo)
+	assert.Equal(t, 4, outsider.createUserForkCalls,
+		"2 rate-limited calls, an in-progress answer, then a successful call")
+}
+
+func TestAwaitForkRateLimit_HonoursRetryAfter(t *testing.T) {
+	const retryAfter = 30 * time.Millisecond
+	calls := 0
+	start := time.Now()
+	err := awaitForkRateLimit(context.Background(), func() error {
+		calls++
+		if calls == 1 {
+			return forkRateLimitErr(retryAfter)
+		}
+		return nil
+	}, 10*time.Second, time.Hour)
+	require.NoError(t, err, "Retry-After replaces the fallback wait")
+	assert.Equal(t, 2, calls)
+	assert.GreaterOrEqual(t, time.Since(start), retryAfter)
+}
+
+func TestAwaitForkRateLimit_FallbackWithoutRetryAfter(t *testing.T) {
+	const fallback = 20 * time.Millisecond
+	calls := 0
+	start := time.Now()
+	err := awaitForkRateLimit(context.Background(), func() error {
+		calls++
+		if calls == 1 {
+			return forkRateLimitErr(0)
+		}
+		return nil
+	}, 10*time.Second, fallback)
+	require.NoError(t, err)
+	assert.Equal(t, 2, calls)
+	assert.GreaterOrEqual(t, time.Since(start), fallback)
+}
+
+// A limit that never clears ends at the window. The error keeps the
+// client's give-up wording and stays classified infrastructure.
+func TestAwaitForkRateLimit_ExhaustedStaysInfrastructure(t *testing.T) {
+	outsider := &fakeForkSCM{createUserForkErr: forkRateLimitErr(0)}
+	err := awaitForkRateLimit(context.Background(), func() error {
+		_, _, err := outsider.CreateUserFork(context.Background(), "org", "repo")
+		return err
+	}, 50*time.Millisecond, 20*time.Millisecond)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fork creation still rate limited after")
+	assert.Contains(t, err.Error(), "rate limit: "+gh.RetryGiveUpPrefix+"5 attempts on POST /repos/org/repo/forks")
+	assert.True(t, gh.IsRateLimitError(err))
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	// Calls at about 0, 20 and 40ms; a wait ending at 60ms would pass
+	// the 50ms window. A late timer can end it one call earlier.
+	assert.GreaterOrEqual(t, outsider.createUserForkCalls, 2, "the rate limit must be retried")
+	assert.LessOrEqual(t, outsider.createUserForkCalls, 3, "no call may start past the window")
+}
+
+// A Retry-After that would end past the window is not waited out.
+func TestAwaitForkRateLimit_RetryAfterBeyondWindow(t *testing.T) {
+	calls := 0
+	start := time.Now()
+	err := awaitForkRateLimit(context.Background(), func() error {
+		calls++
+		return forkRateLimitErr(time.Hour)
+	}, time.Second, time.Millisecond)
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Less(t, time.Since(start), time.Second, "must not sleep toward an unreachable Retry-After")
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+}
+
+func TestAwaitForkRateLimit_ContextCancelledDuringWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	start := time.Now()
+	err := awaitForkRateLimit(ctx, func() error {
+		calls++
+		time.AfterFunc(10*time.Millisecond, cancel)
+		return forkRateLimitErr(0)
+	}, 2*time.Hour, time.Hour)
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Less(t, time.Since(start), 10*time.Second, "cancellation must end the wait promptly")
+	assert.Contains(t, err.Error(), "context cancelled waiting out a rate limit on fork creation")
+	assert.True(t, gh.IsRateLimitError(err), "the rate-limit cause stays reachable")
+}
+
+func TestAwaitForkRateLimit_OtherErrorsNotRetried(t *testing.T) {
+	tests := map[string]error{
+		"success":                nil,
+		"403 with other message": &gh.APIError{StatusCode: http.StatusForbidden, Message: "Must have admin rights to Repository."},
+		"fork still in progress": fmt.Errorf("fork still reported in progress after 2m0s: %w", forkInProgressErr()),
+		"untyped rate limit":     fmt.Errorf("rate limit: something"),
+	}
+	for name, want := range tests {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			err := awaitForkRateLimit(context.Background(), func() error {
+				calls++
+				return want
+			}, time.Hour, time.Hour)
+			assert.Equal(t, want, err)
+			assert.Equal(t, 1, calls)
+		})
+	}
 }
 
 // fakeForkSCM implements scm.Driver for fork step unit tests.
