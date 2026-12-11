@@ -38,7 +38,8 @@ type noRateLimitWaitKey struct{}
 // out or retrying a rate-limit rejection (a 429, or a 403 for a secondary
 // limit): the request fails at once with the rate-limit error. Use it for
 // a lookup that has another way to get the same answer and so should not
-// spend its time budget on a wait the other way could skip.
+// spend its time budget on a wait the other way could skip, or for a
+// request whose caller paces its own, slower retries.
 func WithoutRateLimitWait(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noRateLimitWaitKey{}, true)
 }

@@ -1785,7 +1785,15 @@ Reference: [`createFork`](../../../pkg/behaviourtest/steps/fork.go) — retries 
 
 ### Actor forks share one account's rate limit
 
-Every `owned by the <actor>` fork scenario forks as the same personal account, so concurrent shards and merge groups share that account's secondary limit for content creation. GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. The forge client retries that 403 5 times, about a minute apart. If it is still rate limited after that, the step waits again (the error's `Retry-After`, or 2 minutes when there is none) and repeats the request. It starts no new request once another wait would end more than 10 minutes after the first one began. When the window runs out, the step fails with the client's `rate limit: retryable error after …` error. That error is still classified `infrastructure`.
+Every `owned by the <actor>` fork scenario forks as the same personal account, `fstest-outsider`. The fullsend-ai/agents behaviour suite acts as that account too, with its own token. Secondary limits apply per account, so every shard and merge group in both repositories shares its limit for content creation.
+
+GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. In #10370 the limit lasted at least 15 minutes and the 403 carried no `Retry-After`. Each extra request can keep such a limit in place, so the step sends few, widely spaced requests:
+
+- The fork request does not retry a rate limit itself (`forge.WithoutRateLimitWait`).
+- After a rate-limited request, the step waits 2, 4, 6 and then 8 minutes before each repeat. That is at most 5 requests over 20 minutes. A longer `Retry-After` replaces the scheduled wait.
+- All actor fork creations in one `go test` process share 20 minutes of waiting. Each attempt has a 45-minute timeout, so two rate-limited fork scenarios can't both wait the full schedule. A wait the remaining budget can't cover is not started.
+
+When the schedule or the budget runs out, the step fails with `fork creation still rate limited after N attempts over ...`, wrapping the client's `rate limit: not waiting to retry POST .../forks` error. That error is classified `infrastructure`.
 
 Reference: [`awaitForkRateLimit`](../../../pkg/behaviourtest/steps/fork.go) — waits out rate limits on actor fork creation.
 
