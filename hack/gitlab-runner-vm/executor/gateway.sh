@@ -111,24 +111,53 @@ IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state
 # them.
 FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
 
+# Fullsend's image repositories on GHCR whose recently used images
+# podman-prune.sh retains (#10202): the runner image, and the sandbox images
+# the OpenShell gateway pulls for a job's agent (fullsend-sandbox and the
+# fullsend-code image built on it, ~5 GB). Only Fullsend's release workflows
+# (runner-image.yml, sandbox-images.yml) push to them. Must match
+# podman-prune.sh's RETAIN_REPOS.
+FULLSEND_RETAINED_IMAGE_REPOS=(
+  "${FULLSEND_RUNNER_IMAGE_REPO}"
+  "fullsend-ai/fullsend-sandbox"
+  "fullsend-ai/fullsend-code"
+)
+
 # Record that a job just used image $1, so podman-prune.sh keeps it for the
-# next job instead of removing it once this job's container is gone (each
-# runner image is ~2 GB to re-pull). prepare.sh calls this after the pull and
-# the image's provenance check, inside the prune lock. Only images named in
-# Fullsend's runner repository are recorded, the only ones podman-prune.sh
+# next job instead of removing it once this job's containers are gone (a
+# runner image is ~2 GB to re-pull, a sandbox image ~5 GB). prepare.sh calls
+# this for the job image after its pull and provenance check, inside the
+# prune lock; cleanup.sh calls it for the job's sandbox images through
+# record_sandbox_images_last_used. Only images named in one of
+# FULLSEND_RETAINED_IMAGE_REPOS are recorded, the only ones podman-prune.sh
 # retains, so other images cannot take one of its FULLSEND_PODMAN_RETAIN_MAX
 # slots. Best effort: never fails the job stage.
 record_image_last_used() {
-  local image="$1" id
-  case "${image}" in
-    "ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}:"*|"ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}@"*) ;;
-    *) return 0 ;;
-  esac
+  local image="$1" id repo allowed=false
+  for repo in "${FULLSEND_RETAINED_IMAGE_REPOS[@]}"; do
+    case "${image}" in
+      "ghcr.io/${repo}:"* | "ghcr.io/${repo}@"*) allowed=true ;;
+    esac
+  done
+  [ "${allowed}" = "true" ] || return 0
   id=$(podman image inspect --format '{{.Id}}' -- "${image}" 2>/dev/null) || return 0
   id="${id#sha256:}"
   [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 0
   mkdir -p "${IMAGE_LAST_USED_DIR}" 2>/dev/null || return 0
   touch -- "${IMAGE_LAST_USED_DIR}/${id}" 2>/dev/null || true
+}
+
+# Record the images of this job's sandbox containers (labeled
+# openshell.managed=true by the OpenShell Podman driver, the same selection
+# reap_openshell_sandboxes uses) before teardown removes them. The gateway
+# pulls these itself, so prepare.sh never sees them. Best effort.
+record_sandbox_images_last_used() {
+  command -v podman >/dev/null 2>&1 || return 0
+  local image
+  while IFS= read -r image; do
+    [ -n "${image}" ] || continue
+    record_image_last_used "${image}"
+  done < <(podman ps -a --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null | sort -u)
 }
 
 # Well-known lock serializing the hourly podman-prune.sh timer against

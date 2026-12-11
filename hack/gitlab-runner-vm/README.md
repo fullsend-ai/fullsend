@@ -36,8 +36,8 @@ Each runner VM runs:
   cannot fill with superseded job layers (#7663). In-flight `runner-*` /
   `openshell-*` containers are never stopped; the warm-cache runner and
   supervisor images listed in `~/.config/fullsend-gitlab-runner/keep-images`
-  are never removed, and recently used runner images are kept for the next
-  job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
+  are never removed, and recently used runner and sandbox images are kept
+  for the next job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
 - **OpenShell gateway** — started per job in `prepare.sh`, torn down in
   `cleanup.sh`. The VM does **not** keep a long-lived `systemd --user`
   gateway: that accumulated a stale profile registry, a baked-in OpenShell
@@ -752,22 +752,33 @@ accumulate until `podman pull` fails with `no space left on device`.
    still reclaims space between jobs. Both calls protect the job's own
    image (`CUSTOM_ENV_CI_JOB_IMAGE`) for that run.
 
-### Recently used runner images
+### Recently used Fullsend images
 
-Each runner image is about 2 GB. Projects usually pin a release image
-(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), which is not in the
-keep-file. If the prune removed it after every job, the next job on the
-VM would pull it again (#10202). So the prune keeps recently used runner
-images:
+Each runner image is about 2 GB and each sandbox image about 5 GB. Projects
+usually pin a release runner image
+(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), and the OpenShell gateway
+pulls the matching sandbox image by digest
+(`ghcr.io/fullsend-ai/fullsend-sandbox@sha256:...` or
+`ghcr.io/fullsend-ai/fullsend-code@sha256:...`). Neither is in the
+keep-file. If the prune removed them after every job, the next job on the
+VM would pull them again (#10202), and a sandbox image pull alone can take
+longer than the sandbox ready timeout. So the prune keeps recently used
+images from these three repositories:
 
 - After the job image is pulled and its provenance is verified,
   `prepare.sh` records its last use in
-  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`. Only
-  images named `ghcr.io/fullsend-ai/fullsend-runner:<tag>` or
-  `ghcr.io/fullsend-ai/fullsend-runner@<digest>` are recorded and kept.
+  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`.
+- Before the gateway teardown removes the job's sandbox containers
+  (labeled `openshell.managed=true`), `cleanup.sh` records the last use of
+  their images the same way.
+- Only images named `ghcr.io/fullsend-ai/fullsend-runner`,
+  `ghcr.io/fullsend-ai/fullsend-sandbox` or `ghcr.io/fullsend-ai/fullsend-code`
+  (by tag or digest) are recorded and kept. Only Fullsend's release
+  workflows push to these repositories.
 - The prune keeps the `FULLSEND_PODMAN_RETAIN_MAX` most recently used of
-  these images, as long as their last use is within
-  `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use records are deleted.
+  these images, runner and sandbox images counted together, as long as
+  their last use is within `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use
+  records are deleted.
 - If free space on `/` is still below `FULLSEND_PODMAN_LOW_DISK_KIB` after
   the other images are removed, the prune removes kept images least
   recently used first. It checks free space again after each removal and
@@ -814,8 +825,8 @@ the runner reads the new value.
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
-| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
-| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner and sandbox images used within this many hours (see [Recently used Fullsend images](#recently-used-fullsend-images)). `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner and sandbox images together, the most recently used first. `0` disables retention, and so does a non-numeric value. |
 | `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
 
 The pull timeout applies to `prepare.sh` only:

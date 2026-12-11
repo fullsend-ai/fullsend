@@ -44,6 +44,9 @@ fi
 # even when the job id is missing. Only a complete teardown writes the clean
 # marker; without it the next job's prepare.sh reaps leftovers itself.
 clear_openshell_gateway_clean_marker 2>/dev/null || true
+# Record the sandbox images first: teardown removes the containers that
+# name them, and podman-prune.sh keeps only images with a recent use.
+record_sandbox_images_last_used 2>/dev/null || true
 if teardown_openshell_gateway; then
   mark_openshell_gateway_clean_marker 2>/dev/null || true
 else
@@ -54,5 +57,5 @@ fi
 # best-effort so cleanup still succeeds if prune is slow (#7663). Protect the
 # job's own image, as prepare.sh does: the next job on this VM most likely
 # needs it, and reclaiming it is left to podman-prune.sh's retention rule for
-# recently used runner images (#10202).
+# recently used Fullsend images (#10202).
 prune_unused_podman_storage "${CUSTOM_ENV_CI_JOB_IMAGE:-}"

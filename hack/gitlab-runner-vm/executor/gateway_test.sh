@@ -219,6 +219,70 @@ else
   fail "reap_openshell_sandboxes podman log: $(tr '\n' '|' < "${PODMAN_LOG}")"
 fi
 
+echo "== record_sandbox_images_last_used records only Fullsend sandbox images =="
+reset_logs
+# ps lists the sandbox containers' images; image inspect maps a ref to an ID.
+cat > "${SHIM_DIR}/podman" <<'PODMAN'
+#!/bin/sh
+echo "$@" >> "${PODMAN_LOG}"
+case "$1" in
+  ps)
+    for a in "$@"; do
+      case "$a" in
+        label=openshell.managed=true)
+          echo "ghcr.io/fullsend-ai/fullsend-sandbox@sha256:1111"
+          echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
+          echo "ghcr.io/fullsend-ai/fullsend-sandbox@sha256:1111"
+          echo "registry.example.com/evil/fullsend-sandbox@sha256:3333"
+          echo "ghcr.io/fullsend-ai/fullsend-sandbox-fork@sha256:4444"
+          exit 0 ;;
+      esac
+    done ;;
+  image)
+    for a in "$@"; do last="$a"; done
+    case "$last" in
+      *@sha256:1111) echo "sha256:$(printf 'a%.0s' $(seq 1 64))" ;;
+      *@sha256:2222) echo "sha256:$(printf 'b%.0s' $(seq 1 64))" ;;
+      *@sha256:3333) echo "sha256:$(printf 'c%.0s' $(seq 1 64))" ;;
+      *@sha256:4444) echo "sha256:$(printf 'd%.0s' $(seq 1 64))" ;;
+      *) exit 125 ;;
+    esac ;;
+esac
+exit 0
+PODMAN
+sed -i "s|\${PODMAN_LOG}|${PODMAN_LOG}|" "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
+# gateway.sh was sourced before HOME pointed at FAKE_HOME, so pin the marker
+# directory into the test's own temp dir before touching it.
+IMAGE_LAST_USED_DIR="${FAKE_HOME}/image-last-used"
+rm -rf "${IMAGE_LAST_USED_DIR:?}"
+record_sandbox_images_last_used
+ID_A=$(printf 'a%.0s' $(seq 1 64))
+ID_B=$(printf 'b%.0s' $(seq 1 64))
+recorded=$({ find "${IMAGE_LAST_USED_DIR}" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' 2>/dev/null || true; } | sort | tr '\n' ' ')
+if [ "${recorded}" = "${ID_A} ${ID_B} " ]; then
+  pass "sandbox images from fullsend-sandbox and fullsend-code are recorded by image ID, once each"
+else
+  fail "recorded markers: '${recorded}' (want the fullsend-sandbox and fullsend-code IDs only)"
+fi
+if grep -q 'label=openshell.managed=true' "${PODMAN_LOG}"; then
+  pass "sandbox images are read from the openshell.managed containers reap_openshell_sandboxes removes"
+else
+  fail "record_sandbox_images_last_used did not filter on openshell.managed: $(tr '\n' '|' < "${PODMAN_LOG}")"
+fi
+
+CLEANUP_SH="${SCRIPT_DIR}/cleanup.sh"
+# || true: a missing call must reach fail(), not trip set -e/pipefail.
+record_line=$({ grep -n '^record_sandbox_images_last_used' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+teardown_line=$({ grep -n 'teardown_openshell_gateway' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${record_line}" ] && [ -n "${teardown_line}" ] && [ "${record_line}" -lt "${teardown_line}" ]; then
+  pass "cleanup.sh records sandbox images before the gateway teardown removes them"
+else
+  fail "cleanup.sh must call record_sandbox_images_last_used before teardown_openshell_gateway (lines ${record_line:-none} / ${teardown_line:-none})"
+fi
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${PODMAN_LOG}" > "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
+
 echo "== reap orphaned runner containers =="
 reset_logs
 cat > "${SHIM_DIR}/podman" <<'PODMAN'
@@ -437,7 +501,7 @@ else
 fi
 if start_fresh_openshell_gateway >/dev/null \
   && [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 0 ] \
-  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 0 ] \
+  && [ "$(count_lines "${PODMAN_LOG}" 'ps -aq --filter label=openshell.managed=true')" = 0 ] \
   && grep -q 'start openshell-gateway.service' "${SYSTEMCTL_LOG}"; then
   pass "start_fresh skips its own stop/reap/wipe when the state is known clean"
 else
@@ -457,7 +521,7 @@ reap_orphaned_openshell >/dev/null
 start_fresh_openshell_gateway >/dev/null || true
 if [ "$(count_lines "${SYSTEMCTL_LOG}" 'stop openshell-gateway.service')" = 1 ] \
   && [ "$(count_lines "${SYSTEMCTL_LOG}" 'disable openshell-gateway.service')" = 1 ] \
-  && [ "$(count_lines "${PODMAN_LOG}" 'label=openshell.managed=true')" = 2 ]; then
+  && [ "$(count_lines "${PODMAN_LOG}" 'ps -aq --filter label=openshell.managed=true')" = 2 ]; then
   # Two listings: teardown reaps before and after the stop; prepare's reap and
   # start_fresh add none.
   pass "cleanup -> prepare reap -> start_fresh tears the gateway down once"
