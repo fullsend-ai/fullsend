@@ -137,6 +137,12 @@ repository to other repositories.
   `fullsend-ai/fullsend`. That workflow must run on a push to the default
   branch. The token is only for the calling repository. When a manifest lists
   other repositories, this workflow does not apply the manifest to them.
+  [ADR 0124](0124-criteria-for-adding-a-built-in-agent-role.md) gives agent
+  roles no write access to control-plane scopes, for example workflows,
+  secrets and variables. The `installer` role is not an agent role. It is an
+  infrastructure role for the apply workflow, and an agent run cannot receive
+  `installer`/`write` (see the next bullet). Thus the limit of ADR 0124 does
+  not apply to it.
 - **Bind `installer`/`write` to one workflow run.** Today the mint has one list
   of allowed workflow files for all roles. It does not read the event or the
   ref of a run. Thus any allowed workflow, on any event and any branch, can
@@ -159,8 +165,10 @@ repository to other repositories.
   A deployment environment with a branch policy is not sufficient as the only
   check. GitHub makes an environment with no protection rules when a job names
   an environment that does not exist. An admin can also remove the branch
-  policy. The mint cannot see these settings. An environment check can be an
-  added check.
+  policy. The OIDC token does not contain the protection rules or the branch
+  policy of the environment. The mint can read them from the GitHub API, but
+  that needs more permissions and API calls, and an admin can change them
+  after the check. An environment check can be an added check.
 - **No foreign grants for `installer`.** Today a repository can let another
   repository receive tokens for it. It lists that repository in a
   `FULLSEND_FOREIGN_<ROLE>_REPOS` variable
@@ -221,10 +229,15 @@ repository to other repositories.
   file in place and keep the comments and the format. Until it does, the
   description is the record of the change.
 - **Secrets are not in git.** The workflow writes only secret values that it
-  can calculate or that it already has. It does not make credentials. The dry
-  run and `repos status` show missing secrets. An admin supplies each missing
-  secret one time. Apply does not need the inference key. When the secret
-  exists, install uses it again and does not change it.
+  can calculate or that it already has. Install makes one credential: on a
+  first install, it makes the trace signing key pair, puts the private key
+  in the `FULLSEND_TRACE_SIGNING_KEY` secret and writes `trace_context` into
+  `repos.yaml` (see the write-back pull request). The workflow does not make
+  other credentials, for example the inference key or a cloud credential. The
+  dry run and `repos status` show the missing secrets that install cannot
+  make. An admin supplies each of them one time. Apply does not need the
+  inference key. When the secret exists, install uses it again and does not
+  change it.
 - **Declare each value that the check must protect.** `repos status` compares
   the repository only with the values that `repos.yaml` declares. When
   `repos.yaml` does not declare a value, status does not show a manual change
