@@ -155,6 +155,10 @@ func TestLoadJiraPollSettings_InvalidConfig(t *testing.T) {
 		"unbalanced query": {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      query: 'a = b)'\n", "unbalanced parentheses"},
 		"limit too high":   {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      max_dispatches_per_cycle: 9999\n", "poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)"},
 		"negative window":  {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      backfill_window_hours: -3\n", "poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got -3)"},
+		"connection limit too high": {"connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    poll:\n      max_dispatches_per_cycle: 9999\nentity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n",
+			"connections.jira: poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)"},
+		"connection negative window": {"connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    poll:\n      backfill_window_hours: -3\nentity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n",
+			"connections.jira: poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got -3)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
@@ -410,9 +414,8 @@ agents:
 	}
 }
 
-// With no tracker block at all, the per-cycle limit and the backfill window
-// are their defaults: a config that declares connections.jira and its
-// source directly has no tracker.jira.poll block to set them in.
+// A connections.jira without a poll mapping polls with the default
+// per-cycle limit and backfill window.
 func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
 	got, err := loadJiraPollSettings(writeJiraPollConfig(t,
 		explicitDefaultJiraConnection("https://example.atlassian.net", "")), "", "", "")
@@ -420,6 +423,31 @@ func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
 	assert.True(t, got.enabled)
 	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
 	assert.Equal(t, 24*time.Hour, got.backfillWindow)
+}
+
+// connections.jira.poll sets the per-cycle limit and the backfill window
+// the way tracker.jira.poll does (#10192).
+func TestLoadJiraPollSettings_ExplicitConnectionLimits(t *testing.T) {
+	legacy, err := loadJiraPollSettings(writeJiraPollConfig(t,
+		enabledJiraPollConfig+"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"), "", "", "")
+	require.NoError(t, err)
+
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t, `connections:
+  jira:
+    kind: jira
+    base_url: https://example.atlassian.net
+    poll:
+      max_dispatches_per_cycle: 40
+      backfill_window_hours: 72
+entity_sources:
+  jira:
+    projects: [PROJ]
+    query: 'statusCategory != Done'
+`), "", "", "")
+	require.NoError(t, err)
+	assert.Equal(t, legacy, got)
+	assert.Equal(t, 40, got.maxDispatches)
+	assert.Equal(t, 72*time.Hour, got.backfillWindow)
 }
 
 // A tracker block with two provider mappings selects no provider, so it is

@@ -623,8 +623,9 @@ tracker:
   New after fullsend v0.58.0: a CLI or reusable workflow of that release or
   an older one can't load a config that sets it, so polling and every other
   command that reads the config stop. Set it after the upgrade. A config
-  that declares `connections.jira` directly has no `tracker.jira.poll`
-  block, so it polls with the default. See
+  that declares `connections.jira` directly sets it as
+  [`connections.jira.poll.max_dispatches_per_cycle`](#connections), on a
+  release after v0.59.0. See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 - **`tracker.jira.poll.backfill_window_hours`** — The length of the poller's
   backfill window in whole hours, from 1 to 2,562,047; it defaults to 24.
@@ -641,8 +642,8 @@ tracker:
   a WARNING in the run log. New after fullsend v0.59.0: a CLI or reusable
   workflow of that release or an older one can't load a config that sets it,
   so polling and every other command that reads the config stop. Set it after
-  the upgrade. A config that declares `connections.jira` directly polls with
-  the default window too. See
+  the upgrade. A config that declares `connections.jira` directly sets it as
+  [`connections.jira.poll.backfill_window_hours`](#connections). See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
@@ -1309,6 +1310,16 @@ of the `vault_*` fields:
   the work item before sandbox setup, on a best-effort basis, from
   `connections.jira` (declared explicitly or translated from
   `tracker.jira.run_label`).
+- **`poll`** — Jira only. The `jira-poll` driver's limits, the replacement
+  for the same keys under `tracker.jira.poll`, with the same bounds and
+  defaults: `max_dispatches_per_cycle`, a whole number from 1 to 250 (default
+  100), and `backfill_window_hours`, a whole number of hours from 1 to
+  2,562,047 (default 24). [`tracker.jira`](#trackerjira-connection-and-polling-settings)
+  says what each one does. Any other key is rejected. The driver reads them
+  from `connections.jira` (declared explicitly or translated from
+  `tracker.jira.poll`). New after fullsend v0.59.0: a CLI or reusable
+  workflow of that release ignores `poll` and polls with the defaults, and
+  `fullsend repos` of that release rejects a `repos.yaml` that sets it.
 
 Each Jira connection has its own set of credential secret names. Credential
 values are repository secrets and are never written to `config.yaml`:
@@ -1398,7 +1409,9 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   (`github`, `gitlab`, or `jira`), carrying the block's `allowed_targets`.
   GitHub and GitLab blocks create no entity source. A Jira block also carries
   its `base_url` and `api_url`, its primary `project` stays an implicit
-  creation grant, and its `run_label` becomes `jira_agent_start_label`. A
+  creation grant, its `run_label` becomes `jira_agent_start_label`, and its
+  `poll.max_dispatches_per_cycle` and `poll.backfill_window_hours` become the
+  connection's `poll` keys of the same names. A
   Jira `base_url` or `api_url` that is not an https URL without credentials
   fails translation.
 - A complete `tracker.jira` block also becomes the `jira` source on

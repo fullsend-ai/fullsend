@@ -458,6 +458,7 @@ func cloneSecretConnections(in map[string]SecretConnection) map[string]SecretCon
 	out := make(map[string]SecretConnection, len(in))
 	for k, v := range in {
 		v.AllowedTargets = v.AllowedTargets.clone()
+		v.Poll = v.Poll.clone()
 		out[k] = v
 	}
 	return out

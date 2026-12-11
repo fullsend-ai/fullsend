@@ -582,12 +582,12 @@ The existing design principle is that [the repo is the coordinator](problems/age
   scope is per-repo mode only. The `jira-poll` driver no longer uses those
   locks (see the next item).
 - Jira poll candidate selection: one poller per repository reads every issue
-  that changed within the backfill window
-  (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
+  that changed within the backfill window (`poll.backfill_window_hours` on
+  `connections.jira` or `tracker.jira`, default 24), oldest change
   first unless the configured query sets its own order, skips issues whose
   Jira `updated` is not newer than their
   per-repository checkpoint, and dispatches up to
-  `tracker.jira.poll.max_dispatches_per_cycle` records per cycle (default 100,
+  `poll.max_dispatches_per_cycle` records per cycle (default 100,
   at most 250) within a five-minute cycle limit, with no row limit on the
   candidate pool, no random pick, and no per-issue lock
   ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially

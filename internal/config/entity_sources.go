@@ -111,6 +111,71 @@ func (t *ConnectionAllowedTargets) clone() *ConnectionAllowedTargets {
 	}
 }
 
+// JiraConnectionPoll holds a Jira connection's poller limits
+// (connections.<name>.poll), with the defaults and bounds of
+// tracker.jira.poll (ADR 0085). The jira-poll driver reads them from the
+// connection named jira.
+type JiraConnectionPoll struct {
+	// MaxDispatchesPerCycle is the number of dispatch records at which a
+	// poll cycle stops reading issues; nil means
+	// DefaultJiraPollMaxDispatchesPerCycle.
+	MaxDispatchesPerCycle *int `yaml:"max_dispatches_per_cycle,omitempty"`
+	// BackfillWindowHours is the length of the poller's backfill window in
+	// hours; nil means DefaultJiraPollBackfillWindowHours.
+	BackfillWindowHours *int `yaml:"backfill_window_hours,omitempty"`
+}
+
+// jiraConnectionPollKeys are the keys accepted in connections.<name>.poll.
+var jiraConnectionPollKeys = map[string]bool{"max_dispatches_per_cycle": true, "backfill_window_hours": true}
+
+// jiraConnectionPollPlain has JiraConnectionPoll's fields but not its
+// UnmarshalYAML, so it can be decoded without recursion.
+type jiraConnectionPollPlain JiraConnectionPoll
+
+// UnmarshalYAML implements yaml.Unmarshaler. It rejects a limit that is not
+// a whole number, and because a custom unmarshaler drops yaml.v3's
+// strict-field option for everything below it, it checks the keys too.
+func (p *JiraConnectionPoll) UnmarshalYAML(n *yaml.Node) error {
+	if r := resolveAlias(n); r.Kind == yaml.MappingNode {
+		if err := checkMappingKeys(r, jiraConnectionPollKeys, "connections: poll"); err != nil {
+			return err
+		}
+		if err := checkJiraPollWholeNumbers(r, "connections: poll"); err != nil {
+			return err
+		}
+	}
+	return n.Decode((*jiraConnectionPollPlain)(p))
+}
+
+// limits returns the per-cycle limit and the backfill window in hours, each
+// defaulted when unset.
+func (p *JiraConnectionPoll) limits() (maxDispatches, backfillHours int) {
+	maxDispatches, backfillHours = DefaultJiraPollMaxDispatchesPerCycle, DefaultJiraPollBackfillWindowHours
+	if p != nil && p.MaxDispatchesPerCycle != nil {
+		maxDispatches = *p.MaxDispatchesPerCycle
+	}
+	if p != nil && p.BackfillWindowHours != nil {
+		backfillHours = *p.BackfillWindowHours
+	}
+	return maxDispatches, backfillHours
+}
+
+func (p *JiraConnectionPoll) clone() *JiraConnectionPoll {
+	if p == nil {
+		return nil
+	}
+	out := &JiraConnectionPoll{}
+	if p.MaxDispatchesPerCycle != nil {
+		limit := *p.MaxDispatchesPerCycle
+		out.MaxDispatchesPerCycle = &limit
+	}
+	if p.BackfillWindowHours != nil {
+		hours := *p.BackfillWindowHours
+		out.BackfillWindowHours = &hours
+	}
+	return out
+}
+
 // EntitySource is one entry of the top-level entity_sources mapping: a
 // named scope on a connection. It has no kind: each consuming harness slot
 // supplies the kind.
@@ -312,6 +377,15 @@ func validateEntityConnection(name, kind string, c SecretConnection) error {
 		}
 		if strings.ContainsFunc(c.JiraAgentStartLabel, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 			return fmt.Errorf("connections.%s: jira_agent_start_label must not contain whitespace or control characters", name)
+		}
+	}
+	if c.Poll != nil {
+		if kind != ConnectionKindJira {
+			return fmt.Errorf("connections.%s: poll is valid only with kind: jira", name)
+		}
+		limit, hours := c.Poll.limits()
+		if err := validateJiraPollLimits("connections."+name+": poll", limit, hours); err != nil {
+			return err
 		}
 	}
 	return validateConnectionAllowedTargets(name, kind, c.AllowedTargets)
@@ -699,7 +773,10 @@ type ResolvedConnection struct {
 	// of Jira-sourced runs (translated from tracker.jira.run_label). Empty
 	// disables it.
 	JiraAgentStartLabel string
-	Origin              EntryOrigin
+	// Poll holds a Jira connection's poller limits (translated from
+	// tracker.jira.poll), or nil for the defaults.
+	Poll   *JiraConnectionPoll
+	Origin EntryOrigin
 }
 
 // EffectiveAPIURL returns a Jira connection's API gateway, or
@@ -709,6 +786,12 @@ func (c ResolvedConnection) EffectiveAPIURL() string {
 		return DefaultJiraAPIURL
 	}
 	return c.APIURL
+}
+
+// JiraPollLimits returns a Jira connection's poll.max_dispatches_per_cycle
+// and poll.backfill_window_hours, each defaulted when unset.
+func (c ResolvedConnection) JiraPollLimits() (maxDispatches, backfillHours int) {
+	return c.Poll.limits()
 }
 
 // ResolvedEntitySource is an effective entity source.
@@ -818,7 +901,7 @@ func ResolveEntityConfig(r PerRepoConfigReader, origin *ConfigOrigin) (*EntityCo
 		ec.Connections[name] = ResolvedConnection{
 			Name: name, Kind: kind, BaseURL: c.BaseURL, APIURL: c.APIURL,
 			AllowedTargets: derefTargets(c.AllowedTargets), JiraAgentStartLabel: c.JiraAgentStartLabel,
-			Origin: EntryExplicit,
+			Poll: c.Poll.clone(), Origin: EntryExplicit,
 		}
 	}
 	if err := validateJiraCredentialNamespaces(ec.Connections); err != nil {
@@ -984,6 +1067,9 @@ func (ec *EntityConfig) translateLegacyTracker(t *TrackingConfig) error {
 			return fmt.Errorf("cannot translate tracker.jira to connections.%s without changing its endpoint: %w", ConnectionKindJira, err)
 		}
 		conn.BaseURL, conn.APIURL, conn.JiraAgentStartLabel = j.BaseURL, j.APIURL, j.RunLabel
+		if p := j.Poll; p != nil && (p.MaxDispatchesPerCycle != nil || p.BackfillWindowHours != nil) {
+			conn.Poll = (&JiraConnectionPoll{MaxDispatchesPerCycle: p.MaxDispatchesPerCycle, BackfillWindowHours: p.BackfillWindowHours}).clone()
+		}
 		ec.LegacyCommandDefault.Project = j.Project
 		projects := cloneStringSlice(j.AllowedTargets.Projects)
 		if j.Project != "" && !slices.Contains(projects, j.Project) {
@@ -1073,6 +1159,7 @@ type normalizedConnectionView struct {
 	APIURL              string                    `yaml:"api_url,omitempty"`
 	AllowedTargets      *ConnectionAllowedTargets `yaml:"allowed_targets,omitempty"`
 	JiraAgentStartLabel string                    `yaml:"jira_agent_start_label,omitempty"`
+	Poll                *JiraConnectionPoll       `yaml:"poll,omitempty"`
 	Origin              EntryOrigin               `yaml:"origin"`
 }
 
@@ -1103,7 +1190,7 @@ func (ec *EntityConfig) normalizedTracker() *normalizedTrackerView {
 		}
 		cv := normalizedConnectionView{
 			Kind: c.Kind, BaseURL: c.BaseURL, APIURL: c.APIURL,
-			JiraAgentStartLabel: c.JiraAgentStartLabel, Origin: c.Origin,
+			JiraAgentStartLabel: c.JiraAgentStartLabel, Poll: c.Poll.clone(), Origin: c.Origin,
 		}
 		if t := c.AllowedTargets; len(t.Orgs)+len(t.Groups)+len(t.Repos)+len(t.Projects) > 0 {
 			cv.AllowedTargets = t.clone()

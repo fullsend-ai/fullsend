@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 // parseEntityConfig parses one config.yaml layer.
@@ -347,6 +348,13 @@ func TestValidateSecretConnection_EntityKinds(t *testing.T) {
 		"start label with space":  {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", JiraAgentStartLabel: "my label"}, connKey: "jira", wantErr: "jira_agent_start_label must not contain whitespace"},
 		"start label only jira":   {conn: SecretConnection{Kind: "github", JiraAgentStartLabel: "x"}, connKey: "github", wantErr: "jira_agent_start_label is valid only with kind: jira"},
 		"start label on vault":    {conn: SecretConnection{Kind: "vault", VaultAddress: "https://vault.example.com", JiraAgentStartLabel: "x"}, connKey: "v", wantErr: "valid only with an entity connection kind"},
+		"jira poll limits":        {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(250), BackfillWindowHours: intPtr(MaxJiraPollBackfillWindowHours)}}, connKey: "jira"},
+		"poll limit too low":      {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(0)}}, connKey: "jira", wantErr: "connections.jira: poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 0)"},
+		"poll limit too high":     {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(251)}}, connKey: "jira", wantErr: "(got 251)"},
+		"poll window too short":   {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{BackfillWindowHours: intPtr(0)}}, connKey: "jira", wantErr: "connections.jira: poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got 0)"},
+		"poll window too long":    {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{BackfillWindowHours: intPtr(MaxJiraPollBackfillWindowHours + 1)}}, connKey: "jira", wantErr: "(got 2562048)"},
+		"poll only jira":          {conn: SecretConnection{Kind: "github", Poll: &JiraConnectionPoll{}}, connKey: "github", wantErr: "connections.github: poll is valid only with kind: jira"},
+		"poll on vault":           {conn: SecretConnection{Kind: "vault", VaultAddress: "https://vault.example.com", Poll: &JiraConnectionPoll{}}, connKey: "v", wantErr: "valid only with an entity connection kind"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := validateSecretConnection(tc.connKey, tc.conn)
@@ -362,6 +370,67 @@ func TestValidateSecretConnection_EntityKinds(t *testing.T) {
 		map[string]SecretSource{"JIRA_TOKEN": {Connection: "j"}}, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a secret service")
+}
+
+func intPtr(v int) *int { return &v }
+
+// connections.<name>.poll sets the Jira poller's per-cycle limit and
+// backfill window, with the defaults and bounds of tracker.jira.poll (ADR
+// 0085, Decision items 2 to 4).
+func TestJiraConnectionPoll(t *testing.T) {
+	const jira = "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n"
+	t.Run("set and default", func(t *testing.T) {
+		ec, err := ResolveEntityConfig(parseEntityConfig(t, jira+"    poll:\n      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"), nil)
+		require.NoError(t, err)
+		limit, hours := ec.Connections[ConnectionKindJira].JiraPollLimits()
+		assert.Equal(t, [2]int{40, 72}, [2]int{limit, hours})
+
+		ec, err = ResolveEntityConfig(parseEntityConfig(t, jira), nil)
+		require.NoError(t, err)
+		limit, hours = ec.Connections[ConnectionKindJira].JiraPollLimits()
+		assert.Equal(t, [2]int{DefaultJiraPollMaxDispatchesPerCycle, DefaultJiraPollBackfillWindowHours}, [2]int{limit, hours})
+
+		for _, empty := range []string{"~", ""} {
+			ec, err = ResolveEntityConfig(parseEntityConfig(t, jira+"    poll:\n      max_dispatches_per_cycle: "+empty+"\n      backfill_window_hours: "+empty+"\n"), nil)
+			require.NoError(t, err, empty)
+			limit, hours = ec.Connections[ConnectionKindJira].JiraPollLimits()
+			assert.Equal(t, [2]int{DefaultJiraPollMaxDispatchesPerCycle, DefaultJiraPollBackfillWindowHours}, [2]int{limit, hours}, empty)
+		}
+	})
+	t.Run("out of range", func(t *testing.T) {
+		cfg, err := ParsePerRepoConfigWriter([]byte(jira + "    poll:\n      max_dispatches_per_cycle: 251\n"))
+		require.NoError(t, err)
+		const want = "connections.jira: poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 251)"
+		require.ErrorContains(t, cfg.Validate(), want)
+		require.ErrorContains(t, ValidateManagedLayer(cfg), want)
+		require.ErrorContains(t, ValidateRuntimeSecretSources(cfg), want)
+		_, err = ResolveEntityConfig(cfg, nil)
+		require.ErrorContains(t, err, want)
+	})
+	t.Run("whole numbers only", func(t *testing.T) {
+		for _, key := range []string{"max_dispatches_per_cycle", "backfill_window_hours"} {
+			for _, value := range []string{"2.5", "3.0", "1e2", "many", `"7"`} {
+				_, err := ParsePerRepoConfig([]byte(jira + "    poll:\n      " + key + ": " + value + "\n"))
+				require.Error(t, err, value)
+				assert.Contains(t, err.Error(), "connections: poll."+key+" must be a whole number", value)
+			}
+		}
+	})
+	t.Run("unknown key", func(t *testing.T) {
+		body := jira + "    poll:\n      enabled: true\n"
+		_, err := ParsePerRepoConfig([]byte(body))
+		require.ErrorContains(t, err, `connections: poll: unknown field "enabled"`)
+		var managed ManagedConfig
+		require.ErrorContains(t, yaml.Unmarshal([]byte(body), &managed), `connections: poll: unknown field "enabled"`)
+	})
+	t.Run("clone", func(t *testing.T) {
+		in := map[string]SecretConnection{"jira": {Kind: "jira", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(40), BackfillWindowHours: intPtr(72)}}}
+		out := cloneSecretConnections(in)
+		require.Equal(t, in, out)
+		*out["jira"].Poll.MaxDispatchesPerCycle, *out["jira"].Poll.BackfillWindowHours = 1, 1
+		assert.Equal(t, 40, *in["jira"].Poll.MaxDispatchesPerCycle)
+		assert.Equal(t, 72, *in["jira"].Poll.BackfillWindowHours)
+	})
 }
 
 func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
@@ -416,6 +485,14 @@ func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
 		assert.False(t, scope.Enabled)
 		assert.Equal(t, []string{"PROJ"}, scope.Projects)
 		assert.Equal(t, DefaultJiraPollQuery, scope.Query)
+	})
+	t.Run("poll limits move to the connection", func(t *testing.T) {
+		ec, err := ResolveEntityConfig(parseEntityConfig(t, enabledLegacyJira+"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"), nil)
+		require.NoError(t, err)
+		scope, err := ec.JiraDiscoveryScope()
+		require.NoError(t, err)
+		limit, hours := scope.Connection.JiraPollLimits()
+		assert.Equal(t, [2]int{40, 72}, [2]int{limit, hours})
 	})
 	t.Run("run_label becomes jira_agent_start_label", func(t *testing.T) {
 		r := parseEntityConfig(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    run_label: fullsend-run\n")
@@ -605,6 +682,16 @@ func TestEffectiveYAML_NormalizedTracker(t *testing.T) {
         project: PROJ
 `)
 
+	t.Run("poll limits", func(t *testing.T) {
+		out, err := EffectiveYAML(parseEntityConfig(t, enabledLegacyJira+"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"))
+		require.NoError(t, err)
+		assert.Contains(t, string(out), `
+            poll:
+                max_dispatches_per_cycle: 40
+                backfill_window_hours: 72
+            origin: translated
+`)
+	})
 	t.Run("policy-only github", func(t *testing.T) {
 		out, err := EffectiveYAML(parseEntityConfig(t, "tracker:\n  github:\n    allowed_targets:\n      repos: [a/b]\n"))
 		require.NoError(t, err)

@@ -1769,7 +1769,10 @@ needs no change before the upgrade: both already run one cycle at a time.
   and every other command that reads the configuration stop. For the same
   reason, remove each setting before you go back to a version that can't
   load it.
-  A configuration that declares `connections.jira` directly can't set them.
+  A configuration that declares `connections.jira` directly sets them under
+  `connections.jira.poll` instead. Fullsend v0.59.0 ignores them in
+  `.fullsend/config.yaml` and polls with the defaults, and its
+  `fullsend repos` rejects a `repos.yaml` that sets them.
 
 **After you upgrade:**
 
@@ -1780,8 +1783,8 @@ needs no change before the upgrade: both already run one cycle at a time.
   `tracker.jira.poll.max_dispatches_per_cycle` to a lower number, from 1 to
   250. Requests then wait longer, and one that waits longer than the
   backfill window is lost. A configuration that declares `connections.jira`
-  directly keeps the limit at 100, because adding a `tracker.jira` block to
-  it fails validation.
+  directly sets `connections.jira.poll.max_dispatches_per_cycle` instead, on
+  a release after v0.59.0.
 - **A lost batch.** On GitHub the poller moves each issue's `lastCheck`
   before the dispatch jobs start. A batch that does not reach them fails the
   run. "Re-run failed jobs" can still deliver it for a day, while the poll
@@ -1798,8 +1801,8 @@ needs no change before the upgrade: both already run one cycle at a time.
   `tracker.jira.poll.backfill_window_hours` to let requests wait longer, or
   to survive a longer stop of the poller; [Poll coordination](#poll-coordination)
   says what a longer window costs. A configuration that declares
-  `connections.jira` directly keeps the 24-hour window, because adding a
-  `tracker.jira` block to it fails validation.
+  `connections.jira` directly sets `connections.jira.poll.backfill_window_hours`
+  instead.
 - **`ORDER BY updated DESC`.** If `poll.query` ends in that clause, or in
   `ORDER BY updated` with no direction, which Jira sorts the same way, remove
   it. The query still runs, and the poller logs a WARNING every cycle: under
@@ -1871,9 +1874,10 @@ issue: 250 is GitHub's limit of 256 jobs in a matrix less a small margin, and
 limit does not apply on GitLab, which starts each pipeline separately.
 
 **Per-cycle limit.** The poller reads the issues with new activity one by one,
-in the search's order, and stops when the cycle holds
-`tracker.jira.poll.max_dispatches_per_cycle` dispatch records (default 100, from
-1 to 250). All of an issue's records go out in the same cycle: an issue whose
+in the search's order, and stops when the cycle holds the number of dispatch
+records that `connections.jira.poll.max_dispatches_per_cycle` or
+`tracker.jira.poll.max_dispatches_per_cycle` sets (default 100, from 1 to
+250). All of an issue's records go out in the same cycle: an issue whose
 records do not fit in the room left waits for the next cycle, and so do the
 issues behind it, because the poller does not skip ahead to a smaller one. An
 issue is always taken when the cycle holds no records yet, so an issue with more
@@ -1884,11 +1888,10 @@ would take the `matrix` output past 768 KB. An issue that waits keeps its
 backfill window first. The run log says how many issues wait:
 `the cycle holds <N> dispatch records, at its limit of <M>; <K> active issue(s) wait for the next cycle`.
 The limit sets how fast a backlog drains: raise it if requests wait too long,
-and lower it to start fewer agent runs per cycle. A configuration that
-declares `connections.jira` directly keeps the limit at 100, because adding a
-`tracker.jira` block to it fails validation.
+and lower it to start fewer agent runs per cycle.
 
 **Backfill window.** The window is 24 hours long unless
+`connections.jira.poll.backfill_window_hours` or
 `tracker.jira.poll.backfill_window_hours` sets another length (whole hours,
 1 to 2,562,047). One length serves three purposes: the search reads the issues
 that changed within the window, the first poll of an issue reads only the
@@ -1901,15 +1904,13 @@ cannot write to, or cannot read in time, is retried every cycle for as long as
 the window. And every cycle lists every issue that changed within the window
 (see **Every cycle lists the whole backfill window** below), so a window that
 holds more issues than a cycle can list makes the poller fall behind while its
-runs still succeed. A configuration that declares `connections.jira` directly
-keeps the 24-hour window, because adding a `tracker.jira` block to it fails
-validation.
+runs still succeed.
 
 > **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old comments. Per-issue dispatch is capped, and so is the number of dispatch records in one cycle, to bound the blast radius. A rewind does not move an issue in the line, so an editor who keeps rewinding issues near the front can hold back the requests behind them. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that the authorization gate keys on the *comment's* Jira role, so who can edit issues (and comments) matters as much as who holds `write`.
 
 Three edge cases of checkpoint tracking are worth knowing:
 
-- **First enable on an existing backlog.** Every issue starts with an unset `lastCheck`, so on the first poll of an issue the poller has no checkpoint to filter by. Activity is instead bounded by the backfill window (24 hours unless `tracker.jira.poll.backfill_window_hours` sets another length): an `opened` event is emitted only for issues created within the window, and only comments and changelog entries from within the window produce events. Backlog issues with no activity (including comment edits) inside the window are not returned by the search, so nothing is dispatched for them. If you want the initial rollout scoped even tighter, narrow `tracker.jira.poll.query`.
+- **First enable on an existing backlog.** Every issue starts with an unset `lastCheck`, so on the first poll of an issue the poller has no checkpoint to filter by. Activity is instead bounded by the backfill window (24 hours unless `connections.jira.poll.backfill_window_hours` or `tracker.jira.poll.backfill_window_hours` sets another length): an `opened` event is emitted only for issues created within the window, and only comments and changelog entries from within the window produce events. Backlog issues with no activity (including comment edits) inside the window are not returned by the search, so nothing is dispatched for them. If you want the initial rollout scoped even tighter, narrow `tracker.jira.poll.query` or the Jira entity source's `query`.
 - **Resuming after a gap longer than the backfill window permanently drops
   events in the gap.** The same window that bounds a first poll also bounds
   resumption. When the poller reads a stored `lastCheck` older than the
@@ -1934,8 +1935,8 @@ Three edge cases of checkpoint tracking are worth knowing:
   with no error anywhere. After a long gap many issues may have new activity
   at once; the poller serves them oldest change first, up to the per-cycle
   limit, so the newest requests wait for later cycles. If
-  your deployment cannot tolerate the 24-hour default and its configuration
-  has a `tracker.jira` block, set a longer window with
+  your deployment cannot tolerate the 24-hour default, set a longer window
+  with `connections.jira.poll.backfill_window_hours` or
   `tracker.jira.poll.backfill_window_hours`. The
   scheduler is also pluggable: an external cron or Kubernetes CronJob that runs
   independently of GitHub Actions avoids the auto-disable risk.
@@ -1948,7 +1949,7 @@ Two more scaling limits:
 - **Every cycle lists the whole backfill window.** The search reads every issue
   that matches the query and changed within the window (the last 24 hours by
   default), 50 rows per call, including issues already handled. A longer
-  `tracker.jira.poll.backfill_window_hours` lists more issues. A project where
+  window lists more issues. A project where
   many issues change each day pays for that listing every cycle, and it counts
   against the cycle's five-minute time limit. The search stops after 200 calls
   (10,000 issues at 50 per call) and logs

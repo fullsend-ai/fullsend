@@ -235,7 +235,12 @@ event polling MUST set `discovery: false`. The selected sources MUST share one
 connection endpoint and one query, with their projects unioned; a
 discovery-enabled source with a different endpoint or query, or a scope the
 poller or installer cannot support, is refused with a diagnostic rather than
-ignored. The binding rules for
+ignored. The poller's per-cycle dispatch limit and backfill window are
+`connections.jira.poll.max_dispatches_per_cycle`, a whole number from 1 to 250
+(default 100), and `connections.jira.poll.backfill_window_hours`, a whole
+number of hours from 1 to 2,562,047 (default 24);
+[ADR 0085](../../../ADRs/0085-serve-every-changed-jira-issue.md) describes
+both. `poll` is valid only on a `jira` connection. The binding rules for
 entity-driven discovery and execution are unchanged.
 
 ### Native sources and reserved names
@@ -695,8 +700,10 @@ and credential-resolution rules. It attaches that block's `allowed_targets` to
 this connection, including for GitHub and GitLab blocks that contain only
 creation policy; they MUST NOT be copied to another provider-default
 connection. GitHub and GitLab blocks create no entity source. A complete Jira
-block also creates the `jira` entity source on `connections.jira`, and its
-`run_label` becomes `connections.jira.jira_agent_start_label`. A provider-only
+block also creates the `jira` entity source on `connections.jira`, its
+`run_label` becomes `connections.jira.jira_agent_start_label`, and its
+`poll.max_dispatches_per_cycle` and `poll.backfill_window_hours` become the
+same keys under `connections.jira.poll`. A provider-only
 block does not create a discovery scope. Effective-config inspection MUST
 distinguish translated entries from explicit ones, report the layer that set
 the effective `tracker` block, show compatibility-only command defaults, and
@@ -882,8 +889,11 @@ Implementations MUST cover at least these observable cases:
   `allowed_targets` attaches to the translated `github` or `gitlab`
   connection; it is not lost, copied to another provider-default connection,
   or turned into an entity source. Provider-only Jira entries follow the same
-  rule, and `tracker.jira.run_label` becomes
-  `connections.jira.jira_agent_start_label`. Legacy `tracker` combined with
+  rule, `tracker.jira.run_label` becomes
+  `connections.jira.jira_agent_start_label`, and
+  `tracker.jira.poll.max_dispatches_per_cycle` and
+  `tracker.jira.poll.backfill_window_hours` become the same keys under
+  `connections.jira.poll`. Legacy `tracker` combined with
   entity connections or `entity_sources` fails validation, including across
   layers; Vault-only connections may coexist. Standalone invocations without
   legacy defaults or agent/entity context require explicit scope selection.
