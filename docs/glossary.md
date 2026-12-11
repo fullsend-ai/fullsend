@@ -175,7 +175,8 @@ as confidence grows. Automerge is opt-in and off by default. When
 `CODE_AUTO_MERGE` is `"true"`, the code agent turns on the forge's native
 auto-merge for the PRs and merge requests it opens, so the forge merges them
 when its merge requirements are met. A dedicated auto-merge agent for a narrow
-class of low-risk work is on the [roadmap](roadmap.md).
+class of low-risk work was planned in the
+[September 2026 roadmap](archived-roadmaps/2026-09.md#auto-merge).
 See [autonomy-spectrum.md](problems/autonomy-spectrum.md) and
 [Progressive auto-merge](guides/user/adoption.md#progressive-auto-merge).
 
