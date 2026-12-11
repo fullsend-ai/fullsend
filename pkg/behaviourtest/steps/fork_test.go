@@ -898,7 +898,7 @@ func TestAwaitForkRateLimit_SucceedsAfterRateLimit(t *testing.T) {
 			}
 			return err
 		}, 5, 0)
-	}, []time.Duration{time.Millisecond, time.Millisecond}, newWaitBudget(time.Second))
+	}, []time.Duration{time.Millisecond, time.Millisecond}, time.Now().Add(time.Second))
 	require.NoError(t, err)
 	assert.Equal(t, "fstest-outsider", owner)
 	assert.Equal(t, "repo", repo)
@@ -917,7 +917,7 @@ func TestAwaitForkRateLimit_FollowsSchedule(t *testing.T) {
 			return forkRateLimitErr(0)
 		}
 		return nil
-	}, waits, newWaitBudget(time.Second))
+	}, waits, time.Now().Add(time.Second))
 	require.NoError(t, err)
 	assert.Equal(t, 3, calls)
 	assert.GreaterOrEqual(t, time.Since(start), 40*time.Millisecond, "both scheduled waits are taken")
@@ -942,7 +942,7 @@ func TestAwaitForkRateLimit_HonoursLongerRetryAfter(t *testing.T) {
 					return forkRateLimitErr(tc.retryAfter)
 				}
 				return nil
-			}, []time.Duration{tc.scheduled}, newWaitBudget(time.Second))
+			}, []time.Duration{tc.scheduled}, time.Now().Add(time.Second))
 			require.NoError(t, err)
 			assert.Equal(t, 2, calls)
 			assert.GreaterOrEqual(t, time.Since(start), tc.wantAtLeast)
@@ -958,7 +958,7 @@ func TestAwaitForkRateLimit_ExhaustedStaysInfrastructure(t *testing.T) {
 	err := awaitForkRateLimit(context.Background(), func() error {
 		_, _, err := outsider.CreateUserFork(context.Background(), "org", "repo")
 		return err
-	}, []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}, newWaitBudget(time.Second))
+	}, []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}, time.Now().Add(time.Second))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fork creation still rate limited after 4 attempts over")
 	assert.Contains(t, err.Error(), "rate limit: not waiting to retry POST /repos/org/repo/forks")
@@ -967,40 +967,47 @@ func TestAwaitForkRateLimit_ExhaustedStaysInfrastructure(t *testing.T) {
 	assert.Equal(t, 4, outsider.createUserForkCalls)
 }
 
-// A wait the budget cannot cover is not started, and the budget is left
-// as it was.
-func TestAwaitForkRateLimit_StopsWhenBudgetCannotCoverWait(t *testing.T) {
-	budget := newWaitBudget(50 * time.Millisecond)
+// A wait that would end after the deadline is not started.
+func TestAwaitForkRateLimit_StopsBeforeDeadline(t *testing.T) {
 	calls := 0
 	start := time.Now()
 	err := awaitForkRateLimit(context.Background(), func() error {
 		calls++
 		return forkRateLimitErr(time.Hour)
-	}, []time.Duration{time.Millisecond}, budget)
+	}, []time.Duration{time.Millisecond}, time.Now().Add(time.Second))
 	require.Error(t, err)
 	assert.Equal(t, 1, calls)
-	assert.Less(t, time.Since(start), time.Second, "must not sleep toward a wait the budget cannot cover")
-	assert.Contains(t, err.Error(), "the rate-limit wait budget cannot cover another 1h0m0s")
+	assert.Less(t, time.Since(start), time.Second, "must not sleep toward a wait that ends after the deadline")
+	assert.Contains(t, err.Error(), "another 1h0m0s wait would end after the rate-limit deadline")
 	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
-	assert.True(t, budget.take(50*time.Millisecond), "a refused wait reserves nothing")
 }
 
-// Fork creations share one budget: once an earlier fork has spent it, a
-// later rate-limited fork makes one request and fails.
-func TestAwaitForkRateLimit_BudgetSharedAcrossForks(t *testing.T) {
-	budget := newWaitBudget(20 * time.Millisecond)
-	waits := []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
-	rateLimited := func(calls *int) func() error {
-		return func() error {
-			*calls++
-			return forkRateLimitErr(0)
+// Forks share the deadline: a fork rate limited once it has passed
+// makes one request and fails without waiting.
+func TestAwaitForkRateLimit_DeadlinePassedMakesOneRequest(t *testing.T) {
+	calls := 0
+	err := awaitForkRateLimit(context.Background(), func() error {
+		calls++
+		return forkRateLimitErr(0)
+	}, forkRateLimitWaits, time.Now().Add(-time.Minute))
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.True(t, gh.IsRateLimitError(err))
+}
+
+// The production schedule and deadline: the waits double, and a fork
+// rate limited at the start of the process can still use the whole
+// schedule before the deadline.
+func TestForkRateLimitSchedule(t *testing.T) {
+	var total time.Duration
+	for i, wait := range forkRateLimitWaits {
+		if i > 0 {
+			assert.Equal(t, 2*forkRateLimitWaits[i-1], wait, "each wait doubles the one before")
 		}
+		total += wait
 	}
-	var first, second int
-	require.Error(t, awaitForkRateLimit(context.Background(), rateLimited(&first), waits, budget))
-	assert.Equal(t, 3, first, "two waits fit the budget, the third does not")
-	require.Error(t, awaitForkRateLimit(context.Background(), rateLimited(&second), waits, budget))
-	assert.Equal(t, 1, second, "the spent budget allows no wait")
+	assert.Equal(t, 30*time.Minute, total)
+	assert.LessOrEqual(t, total, forkRateLimitWaitsEndBy)
 }
 
 func TestAwaitForkRateLimit_ContextCancelledDuringWait(t *testing.T) {
@@ -1011,7 +1018,7 @@ func TestAwaitForkRateLimit_ContextCancelledDuringWait(t *testing.T) {
 		calls++
 		time.AfterFunc(10*time.Millisecond, cancel)
 		return forkRateLimitErr(0)
-	}, []time.Duration{time.Hour}, newWaitBudget(2*time.Hour))
+	}, []time.Duration{time.Hour}, time.Now().Add(2*time.Hour))
 	require.Error(t, err)
 	assert.Equal(t, 1, calls)
 	assert.Less(t, time.Since(start), 10*time.Second, "cancellation must end the wait promptly")
@@ -1032,7 +1039,7 @@ func TestAwaitForkRateLimit_OtherErrorsNotRetried(t *testing.T) {
 			err := awaitForkRateLimit(context.Background(), func() error {
 				calls++
 				return want
-			}, []time.Duration{time.Hour}, newWaitBudget(time.Hour))
+			}, []time.Duration{time.Hour}, time.Now().Add(time.Hour))
 			assert.Equal(t, want, err)
 			assert.Equal(t, 1, calls)
 		})
