@@ -544,15 +544,16 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		cmd.Env = append(cmd.Env, "SHELL=/bin/bash", "BASH_ENV=/nonexistent/fullsend-startup-sentinel", "ENV=/nonexistent/fullsend-env-sentinel", "PS4=FULLSEND_PS4_SENTINEL", "BASH_FUNC_fullsend_probe_function%%=() { printf IMPORTED_FUNCTION_SENTINEL; }")
 	}
 	output, err := cmd.CombinedOutput()
-	// The pinned runtime's Bun sometimes segfaults while loading a plugin
-	// that fails, then hangs until the deadline kills it. A crashed runtime
-	// sends nothing, so the barrier checks below still apply; any other hang
-	// still fails here. Remove this allowance on the next OpenCode or Bun
-	// bump if the crash is gone (#10385).
-	bunCrashed := barrierStays && bytes.Contains(output, []byte("Bun has crashed")) &&
+	// On OpenCode 1.19.1 (Bun 1.3.14), load-failure sometimes ends in a Bun
+	// segfault during startup (seen about 0.7 s in, after config load), and
+	// the process then hangs until the deadline kills it. The barrier checks
+	// below still verify that nothing was sent; any other hang still fails
+	// here. The allowance is tied to that version, so a runtime bump turns it
+	// off (#10385).
+	bunCrashed := loadFailure && version == "1.19.1" && ctx.Err() != nil &&
+		bytes.Contains(output, []byte("Bun has crashed")) &&
 		bytes.Contains(output, []byte("panic(main thread)"))
 	if bunCrashed {
-		require.Error(t, err, "a crashed runtime must not exit 0")
 		t.Logf("%s: the OpenCode runtime crashed (Bun panic) instead of exiting; checking the barrier held", scenario)
 	}
 	if ctx.Err() != nil && !bunCrashed {
@@ -578,7 +579,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		if !bunCrashed {
 			assert.Contains(t, string(output), "Model not found: "+model, "the barrier must leave no usable provider")
 		}
-		if !loadFailure && !bunCrashed {
+		if !loadFailure {
 			assert.Contains(t, string(output), "adapter setup failed: setup error ENOENT")
 		}
 		assert.NoFileExists(t, filepath.Join(work, scenario+"-side-effect"))
