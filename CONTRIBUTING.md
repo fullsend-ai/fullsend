@@ -4,12 +4,12 @@ Thank you for your interest in contributing! This document covers the social nor
 
 ## First-Time Contributors
 
-This project uses a **vouch system**. AI tools make it trivial to generate plausible-looking but low-quality contributions, so we require first-time contributors to be vouched by a maintainer before submitting pull requests.
+This project uses a **vouch system**. AI tools make it trivial to generate plausible-looking but low-quality contributions, so we require first-time contributors to be vouched by a writer or a maintainer before submitting pull requests.
 
 1. Open a [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request) discussion.
 2. Describe what you want to change and why.
 3. Write in your own words — do not have an AI generate the request. Requests that read like LLM output will be denied.
-4. A maintainer will comment `/vouch` if approved.
+4. A writer or a maintainer will comment `/vouch` if approved.
 5. Once vouched, you can submit pull requests.
 
 **If you are not vouched, any pull request you open will be automatically closed.** Org members and collaborators with write access bypass this check.
@@ -61,14 +61,19 @@ contribution.
 
 ### Review etiquette
 
-- **The approving maintainer merges the pull request** after requested reviewers
-  have responded and the PR has all required approvals. ADRs require two
-  maintainer approvals; see [Working with ADRs](#working-with-adrs).
-  - If another maintainer authored or drove the change, that maintainer merges
-    it after a different maintainer approves. For an agent-authored PR, treat
-    the maintainer who triggered or drove the work as its originator.
-  - The approving maintainer merges code-agent-authored PRs and PRs from
-    contributors with Write access, unless another maintainer drove the change.
+- **The person driving a pull request gets it merged**, once requested
+  reviewers have responded, review threads are resolved and the PR has all
+  required approvals. ADRs require two maintainer approvals; see
+  [Working with ADRs](#working-with-adrs).
+  - If you can merge (you hold the Write or Maintainer role), add the PR to
+    the merge queue yourself. It still needs an approval from someone else
+    first.
+  - If you cannot merge, ask the person who approved it to merge it. If you do
+    not know who to ask, mention `@fullsend-ai/maintainers` on the pull
+    request.
+  - For an agent-authored PR, the person who triggered or steered the agent is
+    driving it. An agent-authored PR that nobody is driving is merged by its
+    approver.
 - **The PR author resolves review comments.** The author can address feedback
   and resolve the conversation themselves.
 - **If you need to block a PR on your feedback, use "Request changes."** A
@@ -217,12 +222,14 @@ The [`filing-issues`](skills/filing-issues/SKILL.md) skill encodes this split fo
 
 ## Contributor ladder
 
-This project defines five contributor roles — Vouched, Triage, Write,
-Maintainer, and Admin — each granting additional capabilities. See
-[LADDER.md](LADDER.md) for the full ladder and how to request each role.
+This project defines five contributor roles. Vouched, Triage, Write,
+and Maintainer form a ladder, and each one grants additional
+capabilities. Admin is a separate role for administrative work. See
+[LADDER.md](LADDER.md) for the criteria for every role and how to
+request each one.
 
-For the Maintainer role specifically, see
-[MAINTAINERS.md](MAINTAINERS.md).
+[MAINTAINERS.md](MAINTAINERS.md) describes what maintainers do and the
+time commitment.
 
 ## License
 

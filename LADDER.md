@@ -1,9 +1,12 @@
 # Contributor Ladder
 
-This document defines the path from first-time contributor to admin.
-Each role grants additional capabilities and carries additional
-expectations. Advancement is not automatic — it requires a request, a
-track record, and maintainer approval.
+This document defines the contributor roles in the fullsend-ai
+organization and how to request each one. Vouched, Triage, Write, and
+Maintainer form a ladder. Each role grants additional capabilities and
+carries additional expectations. Admin is a separate role that sits
+beside the ladder (see [Admin](#admin)). No role is granted
+automatically. Each one requires a request, a track record, and
+approval.
 
 The ladder is organization-wide. Merged PRs and substantive reviews in
 any public repository under the
@@ -16,9 +19,9 @@ discussion, admits you to every fullsend-ai repository that runs the
 vouch gate. See [CONTRIBUTING.md](CONTRIBUTING.md) for the request
 process.
 
-For the Maintainer role specifically — including eligibility, the
-nomination process, and what maintainers do — see
-[MAINTAINERS.md](MAINTAINERS.md).
+This document holds the criteria and the request process for every
+role. [MAINTAINERS.md](MAINTAINERS.md) describes what maintainers do,
+the time commitment, and how inactive maintainers are removed.
 
 **A good place to start is reviewing existing pull requests.** Reviewing
 teaches you the codebase, the project's direction, and its conventions,
@@ -52,12 +55,12 @@ on the `vouched` branch.
 
 **How to request:** Open a
 [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request)
-discussion. A maintainer will review and comment `/vouch` if approved.
-The `vouch-command` workflow then adds you to
+discussion. A writer or a maintainer will review and comment `/vouch`
+if approved. The `vouch-command` workflow then adds you to
 [`VOUCHED.td`](https://github.com/fullsend-ai/fullsend/blob/vouched/.github/VOUCHED.td)
 and closes the request discussion automatically.
 
-**Who approves:** Any single maintainer.
+**Who approves:** Any single writer or maintainer.
 
 ### Triage
 
@@ -91,15 +94,16 @@ repository.
 - Responsive to feedback on your contributions — on changes you drove
   and in review discussions you took part in
 
-**How to check:** Your GitHub username is listed under `triagers`
-in the `teams:` section of
+**How to check:** Your GitHub username is listed under `triagers` or
+`fullsend-triagers` (a new grant adds you to both) in the `teams:`
+section of
 [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
 
 **How to request:** Open a
 [Triage Request](https://github.com/fullsend-ai/org/issues/new?template=triage-request.yml)
-issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). A maintainer
-approves by adding your username to the `triagers` team in `peribolos.yaml`.
+issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
+[Requesting a role](#requesting-a-role) for what happens next.
 
 You do not need to be an expert in the codebase or community conventions
 to request Triage. If you think your contributions demonstrate
@@ -111,10 +115,18 @@ assess the evidence and explain any additional experience needed.
 ### Write
 
 **What it means:** You have GitHub `write` collaborator access on the
-repository.
+repository. You can do everything needed to land a change, including
+approving and merging other people's pull requests. This document calls
+people with the Write role writers.
 
 **What it unlocks:**
 
+- Approving pull requests. Your approval counts as the code owner
+  approval that a merge requires, except on the
+  [files reserved for maintainers](#files-reserved-for-maintainers).
+  You do not approve [changes you drove](#changes-you-drove).
+- Merging approved pull requests
+- Vouching for new contributors by commenting `/vouch`
 - `/fs-code` and `/fs-fix` slash commands (mutation agents)
 - `/fs-retro` and `/fs-prioritize` slash commands (analysis agents
   that require write-level trust)
@@ -134,45 +146,80 @@ repository.
 **Criteria:**
 
 - Already at the Triage role
-- Sustained contribution history: multiple merged PRs across different
-  areas of the codebase, or
-  [deep expertise in a specific subsystem](#subsystem-expertise)
+- A contribution history that meets one of the two paths below. A
+  contribution is a merged change you authored or
+  [drove](#agent-authored-prs-and-assignment), or a
+  [substantive review](#substantive-reviews).
+  - **Breadth:** at least 12 contributions across at least 3
+    [subsystems](#subsystems), with at least 2 in each of those three.
+  - **Depth:** [deep expertise in one subsystem](#subsystem-expertise),
+    plus at least 4 contributions outside it. Those contributions cover
+    at least 2 other subsystems, with at least 2 in each.
+- On either path, at least 4 of your contributions are substantive
+  reviews of changes you did not drive. Writers approve other people's
+  work, so your request must show how you review.
 - Demonstrated understanding of project conventions (commit messages,
   PR workflow, review etiquette)
 - Trusted not to push directly to protected branches or bypass review
 
-**How to check:** Your GitHub username is listed under `writers`
-in the `teams:` section of
+**How to check:** Your GitHub username is listed under both `writers`
+and `fullsend-writers` in the `teams:` section of
 [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
 
 **How to request:** Open a
 [Write Request](https://github.com/fullsend-ai/org/issues/new?template=write-request.yml)
-issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). Two maintainers
-must approve by commenting on that issue; only after both approvals should
-a `peribolos.yaml` PR be opened. The maintainer opening the PR links the
-approved issue in the PR description, and adds your username to the `writers`
-team in `peribolos.yaml`.
+issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
+[Requesting a role](#requesting-a-role) for what happens next.
 
-**Who approves:** Two maintainers must approve on the request issue before
-the `peribolos.yaml` PR is opened. A single maintainer
-can request more discussion but cannot unilaterally grant write access.
+**Who approves:** Two maintainers, after the request has been open for
+at least 48 hours. A maintainer's objection blocks the request unless a
+majority of the maintainers approve it. See
+[Objections](#objections).
 
 ### Maintainer
 
-**What it means:** You have merge and approval rights and are a member
-of the [@fullsend-ai/maintainers](https://github.com/orgs/fullsend-ai/teams/maintainers)
-team. You are expected to be an active regular participant in the
-project and to help review contributions you are not driving.
+**What it means:** You are a member of the
+[@fullsend-ai/maintainers](https://github.com/orgs/fullsend-ai/teams/maintainers)
+team. Maintainers are the stewards of the project as a whole. Together
+they decide who holds each role, including who the admins are, and they
+approve changes to how the project is governed. See
+[MAINTAINERS.md](MAINTAINERS.md) for the full list of responsibilities
+and the time commitment.
 
 **What it unlocks:**
 
-- CODEOWNERS approval required to merge PRs
-- Issue triage and backlog management
-- All capabilities from previous roles
+- Approving and objecting to role requests for every role above
+  Vouched
+- Approving changes to the
+  [files reserved for maintainers](#files-reserved-for-maintainers)
+- Approving and merging pull requests in
+  [fullsend-ai/org](https://github.com/fullsend-ai/org), including the
+  `peribolos.yaml` pull requests that grant or remove roles
+- All capabilities of the Write role
 
-**Criteria and process:** See [MAINTAINERS.md](MAINTAINERS.md) for the
-full eligibility criteria, nomination process, and time commitment.
+**Criteria:**
+
+- You have held the Write role for at least 2 months
+- At least one of your merged changes or substantive reviews is in
+  [the fullsend platform repository](https://github.com/fullsend-ai/fullsend)
+- **Review across the project.** You have given at least 12
+  [substantive reviews](#substantive-reviews) since you became a
+  writer, across at least 3 [subsystems](#subsystems), with at least 2
+  in each of those three. They include changes outside the area you
+  know best.
+- **Sound approvals.** Your approvals show that you check whether a
+  change fits the project's direction and conventions, and not only
+  whether it works. You have requested changes when a change needed it.
+- **Part in the project's direction.** You have taken a substantive
+  part in at least 1 architecture decision or design discussion: as an
+  [ADR](docs/ADRs/) author, as an ADR reviewer, or in a problem
+  document or design thread.
+- **Helping others contribute.** You have helped other contributors
+  land their work. Examples: reviewing newcomers' pull requests,
+  answering questions, and unblocking stuck reviews.
+- **Reliability.** You respond to review requests and mentions in
+  reasonable time, and you follow things through.
 
 **How to check:** Your GitHub username is listed in the `maintainers`
 team in
@@ -180,10 +227,13 @@ team in
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
 
 **How to request:** Open a
-[Maintainer Nomination](https://github.com/fullsend-ai/org/issues/new?template=maintainer-request.yml)
-issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). Existing
-maintainers discuss and reach consensus; if approved, your username is
-added to the `maintainers` team in `peribolos.yaml`.
+[Maintainer Request](https://github.com/fullsend-ai/org/issues/new?template=maintainer-request.yml)
+issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
+[Requesting a role](#requesting-a-role) for what happens next.
+
+**Who approves:** Three maintainers, after the request has been open
+for at least 48 hours. A maintainer's objection blocks the request
+until that maintainer withdraws it. See [Objections](#objections).
 
 ### Admin
 
@@ -191,30 +241,108 @@ added to the `maintainers` team in `peribolos.yaml`.
 member of the
 [@fullsend-ai/admins](https://github.com/orgs/fullsend-ai/teams/admins)
 team. Admins are typically also owners of the fullsend-ai GitHub
-organization. You are expected to perform all of the activities of the
-Maintainer role and also to perform repository-level administrative
-tasks as needed.
+organization. You perform administrative tasks for the project, such as
+changing repository and organization settings.
+
+Admin is a separate role, not a step above Maintainer. Some people hold
+both roles and some hold only one. An admin who is not a maintainer
+does not approve or object to role requests.
 
 **What it unlocks:**
 
 - GitHub `admin` access on the fullsend-ai repositories
-- Approving and merging the `peribolos.yaml` pull requests in
-  [fullsend-ai/org](https://github.com/fullsend-ai/org) that grant or
-  revoke roles (see [Requesting a role](#requesting-a-role) and
-  [Revoking access](#revoking-access))
-- All capabilities from previous roles
+- Approving and merging pull requests in
+  [fullsend-ai/org](https://github.com/fullsend-ai/org)
 
-**Criteria and process:** This role has no formal request process
-yet. The project does not anticipate needing to add admins anytime
-soon. If and when someone needs this role, the admins will define the
-request process, the track record expected, and the approval
-threshold, and document them here. Until then, if you believe you need
-administrator access, reach out to one or more admins and explain why.
+**Criteria:**
+
+- You hold the Write role or the Maintainer role
+- **A stated purpose.** Your request says which administrative tasks
+  you intend to take on. Admin rights are broad. The project grants
+  them for a reason, not as recognition.
+- **Demonstrated capability.** You have done administrative work that
+  did not need admin rights, with at least 3 merged changes of this
+  kind. Examples: changes to the configuration in
+  [fullsend-ai/org](https://github.com/fullsend-ai/org), CI and
+  workflow changes, onboarding a repository, and writing or following
+  operational runbooks.
+- **Reliability.** You have followed operational tasks through
+  promptly, including routine ones.
+- **Care with access.** Your work shows sound handling of secrets,
+  tokens, and permissions.
 
 **How to check:** Your GitHub username is listed in the `admins` team
 in
 [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
+
+**How to request:** Open an
+[Admin Request](https://github.com/fullsend-ai/org/issues/new?template=admin-request.yml)
+issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
+[Requesting a role](#requesting-a-role) for what happens next.
+
+**Who approves:** Three maintainers, after the request has been open
+for at least 48 hours. A maintainer's objection blocks the request
+until that maintainer withdraws it. See [Objections](#objections).
+Maintainers decide admin requests, and admins do not, because
+maintainers are the stewards of the project as a whole.
+
+## Approving pull requests
+
+The Write and Maintainer roles both carry approval rights. Three rules
+apply to them.
+
+### Changes you drove
+
+The approval that allows a merge comes from someone who did not author
+or drive the change. For an agent-authored pull request, the person who
+triggered or steered the agent counts as its author. See
+[Agent-authored PRs and assignment](#agent-authored-prs-and-assignment)
+for what driving a change means.
+
+GitHub blocks you from approving a pull request that you opened. It
+cannot tell who drove a pull request that an agent opened, so this rule
+is a project norm that writers and maintainers follow.
+
+One exception: the `peribolos.yaml` pull requests in
+[fullsend-ai/org](https://github.com/fullsend-ai/org) that grant or
+remove a role. The independent approvals for those happen on the
+request issue or the removal issue, so the maintainer who commented
+`/fs-code` may also approve the pull request.
+
+### Files reserved for maintainers
+
+A writer's approval allows a merge on every file except a short list:
+the files that set out the roles and the code owners, and the
+architecture decision records. These need a maintainer's approval:
+
+- In this repository: `CODEOWNERS` (in each location GitHub reads it
+  from), the test that guards these entries
+  (`internal/owners/codeowners_repo_test.go`), `LADDER.md`,
+  `MAINTAINERS.md`, `.gitmodules` (which sets where submodules are
+  fetched from), and every file under `docs/ADRs/`
+- In [fullsend-ai/org](https://github.com/fullsend-ai/org): every file.
+  There, an admin's approval also allows a merge.
+
+An ADR needs approval from two maintainers, as
+[Working with ADRs](CONTRIBUTING.md#working-with-adrs) says. GitHub
+requires one of them. The second is a project norm, and a writer's
+approval does not count toward the two.
+
+Workflow files under `.github/` and the agent configuration under
+`.fullsend/` are not on the list, so a writer's approval allows a merge
+on them. They change often, and reserving them would make routine work
+wait for a maintainer.
+
+### Dismissing a blocking review
+
+A reviewer blocks a pull request by submitting a "Request changes"
+review, and clears the block by approving. If that reviewer is
+unavailable, only a maintainer dismisses the review, with the reason in
+the dismissal comment. A writer does not dismiss another person's
+blocking review. This is a project norm.
+[Review etiquette](CONTRIBUTING.md#review-etiquette) describes how
+blocking reviews work.
 
 ## Demonstrating readiness
 
@@ -269,12 +397,36 @@ Distinguish between driving a change and independently reviewing it:
   not drive. Your review of a change you drove is not an independent
   review.
 
+### Subsystems
+
+The Write and Maintainer criteria count contributions by subsystem. A
+subsystem is a part of the system with its own responsibilities and
+design, large enough that one person could be its usual reviewer.
+Examples:
+
+- The token mint
+- Jira polling
+- The sandbox and the runtimes
+- The forge integrations (GitHub, GitLab, Forgejo)
+- Installation and scaffolding
+- Telemetry
+- The agent definitions in
+  [fullsend-ai/agents](https://github.com/fullsend-ai/agents)
+- The eval harness in
+  [fullsend-ai/agent-eval-harness](https://github.com/fullsend-ai/agent-eval-harness)
+
+This list is not complete, and the project keeps no fixed list. A
+separate repository usually counts as its own subsystem. In your
+request, name the subsystems your contributions belong to. Maintainers
+judge whether the subsystems you name are distinct.
+
 ### Subsystem expertise
 
-Deep expertise in a specific subsystem means understanding its
+Deep expertise in a specific subsystem means that you understand its
 responsibilities, design, interactions with other parts of the system,
-tradeoffs, and security boundaries — well enough to evaluate changes to
-it and explain why it works the way it does. Evidence can include:
+tradeoffs, and security boundaries. You understand them well enough to
+evaluate changes to the subsystem and to explain why it works the way
+it does. Evidence can include:
 
 - Substantive reviews of changes to that subsystem
 - Design discussions in issues, PRs, or problem documents
@@ -308,36 +460,146 @@ code and documentation, and follow feedback through to resolution.
 
 ## Requesting a role
 
-Role changes use the following request mechanisms:
+Maintainers decide every role request above Vouched. A writer or a
+maintainer can vouch. The table shows how you request
+each role and what an approval needs.
 
-| Role | Request mechanism | Approval |
-|------|-------------------|----------|
-| Vouched | [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request) | 1 Maintainer |
-| Triage | [Triage Request](https://github.com/fullsend-ai/org/issues/new?template=triage-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 1 Maintainer |
-| Write | [Write Request](https://github.com/fullsend-ai/org/issues/new?template=write-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 2 Maintainers |
-| Maintainer | [Maintainer Nomination](https://github.com/fullsend-ai/org/issues/new?template=maintainer-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) (see [MAINTAINERS.md](MAINTAINERS.md)) | Maintainer consensus |
-| Admin | None yet; ask a member of the [@fullsend-ai/admins](https://github.com/orgs/fullsend-ai/teams/admins) team (see [Admin](#admin)) | Admins; formal process to be defined when needed |
+| Role | Request | Maintainer approvals | A maintainer's objection | Minimum time open |
+|------|---------|----------------------|--------------------------|-------------------|
+| Vouched | [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request) discussion | 1, from a writer or a maintainer | No formal objection step | None |
+| Triage | [Triage Request](https://github.com/fullsend-ai/org/issues/new?template=triage-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 1 | No formal objection step | None |
+| Write | [Write Request](https://github.com/fullsend-ai/org/issues/new?template=write-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 2 | Blocks the request unless a majority of the maintainers approve | 48 hours |
+| Maintainer | [Maintainer Request](https://github.com/fullsend-ai/org/issues/new?template=maintainer-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 3 | Blocks the request until withdrawn | 48 hours |
+| Admin | [Admin Request](https://github.com/fullsend-ai/org/issues/new?template=admin-request.yml) issue in [fullsend-ai/org](https://github.com/fullsend-ai/org) | 3 | Blocks the request until withdrawn | 48 hours |
 
-Approving a request and merging it are separate steps. Maintainers
-approve Triage, Write, and Maintainer requests as the table shows, but
-each of those roles is granted by a pull request against
-[peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
-in [fullsend-ai/org](https://github.com/fullsend-ai/org), and merging
-there needs an admin's review. A maintainer can open that pull request
-once the request is approved; an admin then approves and merges it.
+You request a role for yourself. Anyone is welcome to encourage someone
+else to apply.
+
+### The request process
+
+Write, Maintainer, and Admin requests follow the same steps:
+
+1. You open the request issue from its template. The 48 hours start
+   when you open the issue.
+2. Maintainers approve or object by commenting on the issue. An
+   approval posted during the 48 hours counts. The wait gives every
+   maintainer time to object.
+3. The request is ready when three things are true: it has the number
+   of approvals in the table, no objection blocks it (a Write request
+   can pass over one, as [Objections](#objections) describes), and it
+   has been open for 48 hours.
+4. A maintainer comments `/fs-code` on the issue. The request is
+   approved at that moment, if the three conditions hold then. The code
+   agent checks them and opens a pull request against
+   [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
+   in [fullsend-ai/org](https://github.com/fullsend-ai/org) that adds
+   you to the role's teams.
+5. A maintainer or an admin confirms the three conditions on the issue,
+   then approves and merges the pull request.
+
+An objection counts when a maintainer posts it before the `/fs-code`
+comment. Once a request is approved, it is finished. A concern raised
+after that goes through [Revoking access](#revoking-access).
+
+Your own approval does not count toward your request. You do not
+comment `/fs-code` on your own request, and you do not approve its pull
+request.
+
+A Triage request has no 48-hour wait and no objection step. Once one
+maintainer has approved it on the issue, a maintainer comments
+`/fs-code`, and steps 4 and 5 apply with that one approval as the only
+condition.
+
+Maintainers aim to respond to a request within one week. The `/fs-code`
+comment must come within 30 days of the day you opened the request. A
+request that has not been approved by then is closed as not approved.
+You may apply again when you can show what has changed.
+
+### Objections
+
+- A maintainer objects by commenting on the request issue.
+- An objection stands until the same maintainer withdraws it in a later
+  comment, for example after you answer the concern.
+- A Maintainer or Admin request cannot be approved while an objection
+  stands, however many approvals it has.
+- A Write request with a standing objection needs approval from a
+  majority of the current maintainers, in place of the usual two.
+- A request that is still blocked by an objection 30 days after you
+  opened it is closed as not approved, like any other request that has
+  not been approved by then.
+
+### Reasons for approvals and objections
+
+A maintainer who approves or objects to a request, for any role, posts
+the reasons with the approval or objection. A maintainer may choose not
+to post reasons that are sensitive or private.
+
+Anyone may contact a maintainer privately to ask for the reasons behind
+an approval or objection that was posted without them. That maintainer
+decides whether to share the reasons, based on who is asking and how
+sensitive the reasons are.
 
 ## Revoking access
 
-Any admin may revoke a collaborator's access at any role level. Common
-reasons include:
+Maintainers decide when a role is removed, as they decide when it is
+granted. A removal follows the same steps as a grant:
 
-- Extended inactivity (no contributions or reviews for 6+ months)
-- Misuse of granted permissions
-- Violation of project norms or [contributing guidelines](CONTRIBUTING.md)
+1. Someone opens an issue in
+   [fullsend-ai/org](https://github.com/fullsend-ai/org) that names the
+   person and the roles to remove.
+2. Maintainers approve by commenting on the issue.
+3. A maintainer comments `/fs-code`. The code agent checks the
+   approvals and opens a pull request against
+   [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml).
+4. A maintainer or an admin confirms the approvals on the issue, then
+   approves and merges the pull request.
 
-Revocation is not punitive — it reflects current activity level. A
-contributor whose access is revoked for inactivity can re-request it
-through the normal process.
+| Case | Who opens the issue | Maintainer approvals |
+|------|---------------------|----------------------|
+| Stepping down | You, or a maintainer you asked | None |
+| Inactivity | Any maintainer | 2 |
+| Removal for cause | Any maintainer | 3 |
+
+The maintainer who opened the issue may be one of the approvals. A
+maintainer whose own role is in question does not count.
+
+- **Stepping down.** You can give up a role at any time. Open the issue
+  yourself, or ask a maintainer to open it and confirm in a comment.
+  Stepping down removes only the roles you name. You keep any other
+  role you are listed under in
+  [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml).
+  If you want a lower role that you are not listed under, request it as
+  [Requesting a role](#requesting-a-role) describes.
+- **Inactivity.** Any maintainer may open the issue for someone with no
+  contributions or reviews for 6 months or more. The issue mentions the
+  person by GitHub username, so that they are notified and can respond.
+  Removal for inactivity covers every role the person holds above
+  Vouched, and the Admin role if they hold it. An inactive maintainer
+  gets notice and a grace period first, as described below.
+- **Removal for cause.** Causes include misuse of granted permissions
+  and violation of project norms or the
+  [contributing guidelines](CONTRIBUTING.md). The three maintainers who
+  approve also decide which of the person's roles are removed. As with
+  any approval, they may choose not to post reasons that are sensitive
+  or private (see
+  [Reasons for approvals and objections](#reasons-for-approvals-and-objections)).
+- **Emergency.** Access can be removed at once for a security reason,
+  such as a compromised account. It takes two steps:
+  1. An admin removes the access directly in GitHub. A maintainer who
+     is not an admin asks an admin to do it, and tells the other
+     maintainers straight away.
+  2. A maintainer or an admin opens a pull request by hand that removes
+     the person from `peribolos.yaml`. The file is applied again every
+     day, so without this step the access comes back. This pull request
+     does not wait for a removal issue. Another maintainer or admin
+     approves and merges it.
+
+  The maintainers then confirm or reverse the removal under the rule
+  for removal for cause.
+
+Removal for inactivity is not punitive. It reflects your current
+activity level. If your role is removed for inactivity, you can request
+it again through the normal process.
 
 For maintainers, removal for inactivity follows the notification and
 grace-period process in
