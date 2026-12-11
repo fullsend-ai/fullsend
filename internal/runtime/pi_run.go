@@ -457,6 +457,12 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	provider := piModelProvider(model, params.ModelAliases)
 	vertex := provider == piDefaultProvider
 	xaiVertex := provider == piXaiVertexProvider
+	// Gemini on Vertex is reachable from the parent's own model or from an
+	// Agent-tool child: children spawn pi from this process's environment,
+	// so a manifest that admits google-vertex children needs the same
+	// project mirror as a google-vertex parent.
+	googleVertex := provider == piGoogleVertexProvider ||
+		(agentEnabled && len(m.Agent.ProviderModels[piGoogleVertexProvider]) > 0)
 	// The openai safeguards below (config-dir guard, placeholder seed,
 	// OPENAI_* cleanup) cover the children too: children spawn pi from this
 	// process's environment and config dir, so a run whose manifest admits
@@ -553,10 +559,19 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 		// pi's built-in google-vertex (Gemini) provider resolves credentials
 		// from GOOGLE_APPLICATION_CREDENTIALS + GOOGLE_CLOUD_PROJECT +
 		// GOOGLE_CLOUD_LOCATION, all required; the fleet exports the region
-		// as CLOUD_ML_REGION (what the Anthropic-on-Vertex extension reads),
-		// so mirror it and Gemini on Vertex is just a model name.
+		// as CLOUD_ML_REGION (what the Anthropic-on-Vertex extension reads)
+		// and the project as ANTHROPIC_VERTEX_PROJECT_ID, so mirror them and
+		// Gemini on Vertex is just a model name.
 		`&& export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-$CLOUD_ML_REGION}"`,
 	)
+	if googleVertex && !vertex {
+		// The project mirror is gated on google-vertex so a direct provider
+		// keeps an environment free of GCP settings. An explicit
+		// GOOGLE_CLOUD_PROJECT still wins. The anthropic-vertex block below
+		// already pins GOOGLE_CLOUD_PROJECT for its children, so it is not
+		// repeated there.
+		parts = append(parts, `&& export GOOGLE_CLOUD_PROJECT="${GOOGLE_CLOUD_PROJECT:-$ANTHROPIC_VERTEX_PROJECT_ID}"`)
+	}
 	if vertex {
 		// Claude-on-Vertex: the vendored extension reads none of these -- it
 		// builds its endpoint from the region and takes its credential from

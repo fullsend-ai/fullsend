@@ -528,6 +528,41 @@ func TestBuildPiRunCommand_XaiVertex(t *testing.T) {
 		"XAI_API_KEY is unset after .env is sourced")
 }
 
+func TestBuildPiRunCommand_GoogleVertexProject(t *testing.T) {
+	t.Setenv("FULLSEND_PI_MODEL", "")
+	t.Setenv(piProviderEnv, "")
+	const mirror = `&& export GOOGLE_CLOUD_PROJECT="${GOOGLE_CLOUD_PROJECT:-$ANTHROPIC_VERTEX_PROJECT_ID}"`
+	m := &piManifest{AgentName: "triage", Model: "opus", Tools: []string{"bash"}}
+	params := piTestParams()
+
+	// Gemini parent: the project is mirrored from the fleet's Vertex
+	// project, after .env is read and before pi launches.
+	params.Model = "google-vertex/gemini-3.8-flash"
+	cmd := buildPiRunCommand(params, m, nil, "")
+	assert.Contains(t, cmd, "--model 'google-vertex/gemini-3.8-flash'")
+	assert.Equal(t, 1, strings.Count(cmd, mirror), "project mirrored once for google-vertex")
+	assert.Less(t, strings.Index(cmd, piEnvLoad), strings.Index(cmd, mirror), "mirror runs after .env is read")
+	assert.Less(t, strings.Index(cmd, mirror), strings.Index(cmd, "--print"), "mirror runs before pi launches")
+	assert.NotContains(t, cmd, "unset ANTHROPIC_API_KEY", "anthropic-vertex hygiene does not fire for google-vertex")
+
+	// Gemini children under a Grok parent inherit the parent's environment.
+	params.Model = "xai/grok-4.6"
+	withChildren := &piManifest{AgentName: "review", Model: "opus", Tools: []string{"bash"},
+		Agent: &piAgentManifest{Enabled: true, ProviderModels: map[string][]string{"google-vertex": {"gemini-3.8-flash"}}}}
+	cmd = buildPiRunCommand(params, withChildren, nil, "")
+	assert.Contains(t, cmd, mirror, "project mirrored for google-vertex children")
+
+	// No google-vertex anywhere: no mirror.
+	cmd = buildPiRunCommand(params, m, nil, "")
+	assert.NotContains(t, cmd, mirror, "xai-vertex parent without children")
+
+	// anthropic-vertex keeps its own pin, which takes ANTHROPIC_VERTEX_PROJECT_ID first.
+	params.Model = "opus"
+	cmd = buildPiRunCommand(params, withChildren, nil, "")
+	assert.NotContains(t, cmd, mirror, "anthropic-vertex pins the project itself")
+	assert.Contains(t, cmd, `&& export GOOGLE_CLOUD_PROJECT="${ANTHROPIC_VERTEX_PROJECT_ID:-$GOOGLE_CLOUD_PROJECT}"`)
+}
+
 // TestTranslatePiModel_XaiVertexBareIDFromHarness covers the legacy harness
 // path: a bare id plus FULLSEND_PI_PROVIDER, which predates harness `model:`
 // accepting "/" (#6570) and must keep working.

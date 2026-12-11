@@ -146,7 +146,7 @@ well be enabled somewhere other than Claude.
 flowchart LR
   ADC["Application Default Credentials<br/>one identity, from WIF"] --> AV & GV & XV
   AV["anthropic-vertex"] --> PA["ANTHROPIC_VERTEX_PROJECT_ID"]
-  GV["google-vertex"] --> PB["GOOGLE_CLOUD_PROJECT<br/>+ GOOGLE_CLOUD_LOCATION"]
+  GV["google-vertex"] --> PB["GOOGLE_CLOUD_PROJECT<br/>then ANTHROPIC_VERTEX_PROJECT_ID<br/>+ GOOGLE_CLOUD_LOCATION"]
   XV["xai-vertex"] --> PC["XAI_VERTEX_PROJECT_ID<br/>then GOOGLE_CLOUD_PROJECT<br/>then ANTHROPIC_VERTEX_PROJECT_ID"]
   classDef p fill:#e3e9fb,stroke:#2d5be3,color:#1b2230;
   classDef v fill:#fff8ea,stroke:#d98e04,color:#1b2230;
@@ -156,7 +156,12 @@ flowchart LR
 
 ADC supplies the identity for all three — only the *project* differs, so one credential covers them.
 A pi run leaves an explicitly-set `XAI_VERTEX_PROJECT_ID` alone and only defaults it to the fleet's
-Vertex project, so Grok can be pointed at a project where it is actually enabled.
+Vertex project, so Grok can be pointed at a project where it is actually enabled. In the same way,
+when the parent or an Agent-tool child can run on `google-vertex`, an unset `GOOGLE_CLOUD_PROJECT`
+defaults to `ANTHROPIC_VERTEX_PROJECT_ID` and an explicitly-set one is left alone. The exception is
+an `anthropic-vertex` parent, which pins it to `ANTHROPIC_VERTEX_PROJECT_ID` first.
+`GOOGLE_CLOUD_LOCATION` defaults to `CLOUD_ML_REGION` on every run. Gemini on Vertex then needs
+only a model name.
 
 **Endpoints and regions.** `anthropic-vertex` uses `CLOUD_ML_REGION` (then `GOOGLE_CLOUD_LOCATION`).
 `xai-vertex` is fixed to the **global** endpoint — Vertex serves Grok only there, and regional
