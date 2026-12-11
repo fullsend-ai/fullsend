@@ -218,6 +218,13 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 		return err
 	}
 
+	if inDriver == "gha-event" {
+		refs, err = refuseOverLongCommand(refs, "", os.Getenv("GITHUB_OUTPUT"), printer)
+		if err != nil {
+			return err
+		}
+	}
+
 	switch strings.ToLower(opts.outputDriver) {
 	case "gha-matrix", "":
 		data, err := output.WriteGHAMatrix(refs)
@@ -238,4 +245,44 @@ func runDispatch(ctx context.Context, opts dispatchOpts) error {
 		return fmt.Errorf("unknown output driver %q", opts.outputDriver)
 	}
 	return nil
+}
+
+// refuseOverLongCommand drops every execution ref when the triggering GitHub
+// comment is a /fs-* command longer than input.CommandCommentLimit, so no
+// agent runs on a cut instruction (#10345). It reports the refusal through
+// the step outputs command_too_long, command_chars, command_limit and
+// command_agents in outputFile (GITHUB_OUTPUT; skipped when empty), which
+// reusable-dispatch.yml's command-too-long job turns into a reply on the
+// issue or pull request. Nothing is reported when no agent matched: the
+// comment was then not a command for any agent dispatched here.
+func refuseOverLongCommand(refs []harnessdispatch.ExecutionRef, eventPath, outputFile string, printer *ui.Printer) ([]harnessdispatch.ExecutionRef, error) {
+	if len(refs) == 0 {
+		return refs, nil
+	}
+	chars, err := input.GHACommandCommentLength(eventPath)
+	if err != nil {
+		return nil, err
+	}
+	if chars <= input.CommandCommentLimit {
+		return refs, nil
+	}
+	agents := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		agents = append(agents, ref.Agent)
+	}
+	printer.StepWarn(fmt.Sprintf("/fs-* command comment is %d characters (limit %d): not dispatching %s",
+		chars, input.CommandCommentLimit, strings.Join(agents, ", ")))
+	if outputFile != "" {
+		for _, kv := range [][2]string{
+			{"command_too_long", "true"},
+			{"command_chars", fmt.Sprint(chars)},
+			{"command_limit", fmt.Sprint(input.CommandCommentLimit)},
+			{"command_agents", strings.Join(agents, ",")},
+		} {
+			if err := writeGitHubOutput(outputFile, kv[0], kv[1]); err != nil {
+				return nil, fmt.Errorf("reporting the refused command: %w", err)
+			}
+		}
+	}
+	return nil, nil
 }

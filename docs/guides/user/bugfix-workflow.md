@@ -205,6 +205,16 @@ actor has Developer access.
 - `/fs-review` — enqueues a new review round.
 - `/fs-fix [instruction]` — triggers the fix agent with an optional human directive.
 
+On GitHub, a `/fs-*` command comment can be up to 8,192 characters for the
+built-in agents and 4,096 for a custom agent. A longer one is not run: fullsend
+replies on the issue or pull request naming the agents that did not run and
+their limit. A command posted on GitHub is never cut and run on the first
+part. Post a shorter command, and put any extra detail in the issue or pull
+request and point to it. Commands posted on GitLab or Jira have their own,
+lower limits; see
+[Configuring GitLab](../getting-started/configuring-gitlab.md) and
+[Jira integration](jira-integration.md).
+
 ### Taking over manually
 
 At any point you can:
