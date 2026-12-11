@@ -1244,6 +1244,14 @@ func TestSanitizeJSONLines_UnterminatedKeyBodyFailsClosed(t *testing.T) {
 			records: []string{`{"header":"\u002d` + pemBegin[1:] + `"}`, `{"payload":"` + body + `"}`, `{"payload":"` + body + `"}`, decoyJSON, `{"keep":1}`},
 			removed: []bool{true, true, true, false, false},
 		},
+		"unwrapped body in another member of the BEGIN record": {
+			records: []string{`{"header":"` + pemBegin + `","payload":"MIIE` + strings.Repeat(body, 4) + `"}`, `{"keep":1}`},
+			removed: []bool{true, false},
+		},
+		"unwrapped body in the next record, no END": {
+			records: []string{`{"header":"` + pemBegin + `"}`, `{"payload":"MIIE` + strings.Repeat(body, 4) + `"}`, `{"keep":1}`},
+			removed: []bool{true, true, false},
+		},
 		"BEGIN with other fields, body in object records, no END": {
 			records: []string{`{"header":"` + pemBegin + `","seq":1}`, `{"seq":2,"payload":"` + body + `"}`, `{"keep":1}`},
 			removed: []bool{true, true, false},

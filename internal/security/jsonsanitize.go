@@ -371,15 +371,33 @@ const (
 	maxUnterminatedKeyBodyLine = 76
 )
 
+// keyBodyPrefixes are the base64 openings of private-key bodies: a DER
+// SEQUENCE (MII for RSA and most PKCS#8 keys, MHc and MIG for EC, MC4 for
+// Ed25519) or the OpenSSH key magic. A signature, encrypted blob or image
+// almost never starts with one, so an unwrapped body longer than
+// maxUnterminatedKeyBodyLine still counts when it does.
+var keyBodyPrefixes = [][]byte{
+	[]byte("MII"), []byte("MHc"), []byte("MIG"), []byte("MC4"), []byte("b3BlbnNzaC1rZXktdjE"),
+}
+
 // isKeyBodyLine reports whether line, already trimmed, reads as PEM body:
 // base64 only, not hex only, and at least minUnterminatedKeyBodyLine long.
-// Unless joined is set, it must also be at most maxUnterminatedKeyBodyLine
-// long; joined allows a body whose line breaks were removed.
+// A longer line than maxUnterminatedKeyBodyLine counts only when joined is
+// set (a body right after BEGIN whose line breaks were removed) or when it
+// opens like a key body (keyBodyPrefixes).
 func isKeyBodyLine(line []byte, joined bool) bool {
-	if len(line) < minUnterminatedKeyBodyLine || (!joined && len(line) > maxUnterminatedKeyBodyLine) {
+	if len(line) < minUnterminatedKeyBodyLine || !keyBodyLineRe.Match(line) || hexOnlyLineRe.Match(line) {
 		return false
 	}
-	return keyBodyLineRe.Match(line) && !hexOnlyLineRe.Match(line)
+	if len(line) <= maxUnterminatedKeyBodyLine || joined {
+		return true
+	}
+	for _, prefix := range keyBodyPrefixes {
+		if bytes.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasKeyBodyLine reports whether segment holds a PEM-shaped body line. With
