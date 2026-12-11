@@ -702,11 +702,16 @@ func TestResolveFromLock_TransitiveDeps(t *testing.T) {
 	skillContent := []byte("transitive skill")
 	skillHash := fetch.ComputeSHA256(skillContent)
 
+	mainContent := []byte("main skill")
+	mainHash := fetch.ComputeSHA256(mainContent)
+
 	root := t.TempDir()
 	require.NoError(t, fetch.CachePut(root, "https://example.com/skills/transitive", skillContent))
+	require.NoError(t, fetch.CachePut(root, "https://example.com/main", mainContent))
 
 	entry := &lock.HarnessLock{
 		Dependencies: []lock.DependencyEntry{
+			{Field: "skills[0]", URL: "https://example.com/main", SHA256: mainHash},
 			{Field: "skills[https://example.com/main:dep0]", URL: "https://example.com/skills/transitive", SHA256: skillHash},
 		},
 	}
@@ -721,11 +726,13 @@ func TestResolveFromLock_TransitiveDeps(t *testing.T) {
 	printer := ui.New(os.Stdout)
 	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
-	require.Len(t, lockResult.Deps, 1)
+	require.Len(t, lockResult.Deps, 2)
 
-	// Transitive deps are appended as new skill entries.
-	require.Len(t, h.Skills, 1)
+	// The parent is replaced by its cached path; transitive deps are
+	// appended as new skill entries.
+	require.Len(t, h.Skills, 2)
 	assert.True(t, strings.HasSuffix(h.Skills[0].Source, "/content"))
+	assert.True(t, strings.HasSuffix(h.Skills[1].Source, "/content"))
 }
 
 func TestResolveFromLock_DiamondDependency(t *testing.T) {
@@ -735,11 +742,16 @@ func TestResolveFromLock_DiamondDependency(t *testing.T) {
 	sharedContent := []byte("shared skill content")
 	sharedHash := fetch.ComputeSHA256(sharedContent)
 
+	parentContent := []byte("parent skill content")
+	parentHash := fetch.ComputeSHA256(parentContent)
+
 	root := t.TempDir()
 	require.NoError(t, fetch.CachePut(root, "https://example.com/skills/shared.md", sharedContent))
+	require.NoError(t, fetch.CachePut(root, "https://example.com/parent", parentContent))
 
 	entry := &lock.HarnessLock{
 		Dependencies: []lock.DependencyEntry{
+			{Field: "skills[0]", URL: "https://example.com/parent", SHA256: parentHash},
 			{Field: "skills[https://example.com/parent:dep0]", URL: "https://example.com/skills/shared.md", SHA256: sharedHash},
 		},
 	}
@@ -756,12 +768,14 @@ func TestResolveFromLock_DiamondDependency(t *testing.T) {
 	printer := ui.New(os.Stdout)
 	lockResult, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, printer)
 	require.NoError(t, err)
-	require.Len(t, lockResult.Deps, 1)
+	require.Len(t, lockResult.Deps, 2)
 
 	// The direct URL reference should be filtered out.
-	// Only the transitive dep (appended) should remain.
-	require.Len(t, h.Skills, 1)
+	// Only the parent and the transitive dep (appended) should remain.
+	require.Len(t, h.Skills, 2)
+	sharedPath := lockResult.Deps[1].LocalPath
 	assert.True(t, strings.HasSuffix(h.Skills[0].Source, "/content"))
+	assert.Equal(t, sharedPath, h.Skills[1].Source)
 }
 
 func TestResolveFromLock_OverrideSlots(t *testing.T) {
@@ -1289,10 +1303,14 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 		overrideURL = "https://example.com/overrides/x.md"
 		scriptsURL  = "https://raw.githubusercontent.com/org/repo/main/scripts"
 		pluginURL   = "https://github.com/org/repo/tree/main/plugins/broken"
+		providerURL = "https://example.com/providers/p.yaml"
+		profileURL  = "https://example.com/profiles/p.yaml"
 	)
 	agentContent := []byte("agent content")
 	sharedContent := []byte("shared skill content")
 	overrideContent := []byte("override content")
+	providerContent := []byte("name: p\ntype: openai\n")
+	profileContent := []byte("id: p\nshell: bash\n")
 	agentHash := fetch.ComputeSHA256(agentContent)
 	sharedHash := fetch.ComputeSHA256(sharedContent)
 	overrideHash := fetch.ComputeSHA256(overrideContent)
@@ -1312,6 +1330,8 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 		{Field: "agent", URL: agentURL, SHA256: agentHash},
 		{Field: "skills[https://example.com/parent:dep0]", URL: sharedURL, SHA256: sharedHash},
 		{Field: "skills[0].overrides[x.md]", URL: overrideURL, SHA256: overrideHash},
+		{Field: "providers[0]", URL: providerURL, SHA256: fetch.ComputeSHA256(providerContent)},
+		{Field: "openshell.profiles[0]", URL: profileURL, SHA256: fetch.ComputeSHA256(profileContent)},
 	}
 	scriptDep := func(field string) lock.DependencyEntry {
 		return lock.DependencyEntry{Field: field, URL: scriptURL, SHA256: scriptHash, Type: "directory"}
@@ -1378,6 +1398,8 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 			require.NoError(t, fetch.CachePut(root, agentURL, agentContent))
 			require.NoError(t, fetch.CachePut(root, sharedURL, sharedContent))
 			require.NoError(t, fetch.CachePut(root, overrideURL, overrideContent))
+			require.NoError(t, fetch.CachePut(root, providerURL, providerContent))
+			require.NoError(t, fetch.CachePut(root, profileURL, profileContent))
 			_, err := fetch.CachePutDir(root, scriptsURL, scriptFiles)
 			require.NoError(t, err)
 			_, err = fetch.CachePutDir(root, pluginURL, pluginFiles)
@@ -1397,8 +1419,8 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 						{Source: sharedURL + "#sha256=" + sharedHash},
 					},
 					Plugins:                []harness.PluginSpec{{Path: "plugins/local", Env: map[string]string{"A": "1"}}},
-					Providers:              []string{"https://example.com/providers/p.yaml", "bare"},
-					OpenShell:              &harness.OpenShellConfig{Profiles: []string{"https://example.com/profiles/p.yaml", "profiles/local.yaml"}},
+					Providers:              []string{providerURL, "bare"},
+					OpenShell:              &harness.OpenShellConfig{Profiles: []string{profileURL, "profiles/local.yaml"}},
 					ValidationLoop:         &harness.ValidationLoop{Script: "scripts/validate.sh", MaxIterations: 2},
 					AllowedRemoteResources: []string{"https://example.com/", "https://github.com/", "https://raw.githubusercontent.com/"},
 				}

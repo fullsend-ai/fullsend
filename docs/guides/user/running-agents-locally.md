@@ -456,6 +456,15 @@ it no longer matches the lock; the error names `fullsend lock <agent> --update`
 only as the way to re-pin to what the source now serves, and rerunning without
 `--offline` fetches the pinned content and checks it against the lock.
 
+`fullsend lock` composes the harness without an event, so an overlay that
+matches only with an event is not locked. If such an overlay pins a `policy`
+URL, or a `skills`, `providers` or `openshell.profiles` URL entry, to another
+`#sha256=` than the lock records, or adds a list URL the lock has no entry
+for, `fullsend run` reports the field and URL and falls back to normal
+resolution. It never runs the locked revision or silently drops the entry. A
+URL entry the lock records under another field, such as a skill that is also
+a transitive dependency of another skill, still resolves from the lock.
+
 A current lock entry also pins the files a URL `base:` (or an agent fetched from
 a URL) names by relative path: agent, policy, skills, skill file overrides,
 scripts, plugins and the rest. They resolve to the locked content even when the

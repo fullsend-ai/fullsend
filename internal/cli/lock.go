@@ -1300,6 +1300,36 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		}
 	}
 
+	// Every URL entry of skills, providers and openshell.profiles must have a
+	// lock entry under its own pin before replay strips the URL entries below.
+	// `fullsend lock` composes the harness without an event, so an overlay
+	// that matches only with one may re-pin a URL the lock holds or add one
+	// the lock lacks; replaying would run the locked revision or silently drop
+	// the entry. A URL the lock recorded under another field (a diamond
+	// dependency) still matches.
+	skillSources := make([]string, len(h.Skills))
+	for i, s := range h.Skills {
+		skillSources[i] = s.Source
+	}
+	listURLFields := []struct {
+		name   string
+		values []string
+	}{
+		{"skills", skillSources},
+		{"providers", h.Providers},
+		{"openshell.profiles", h.OpenShellProfiles()},
+	}
+	for _, f := range listURLFields {
+		for i, v := range f.values {
+			if !harness.IsURL(v) {
+				continue
+			}
+			if _, err := lockedURLEntry(deps, fmt.Sprintf("%s[%d]", f.name, i), v); err != nil {
+				return resolve.ResolveResult{}, err
+			}
+		}
+	}
+
 	replayTransitive, declaredSkillURLs, err := selectedTransitiveSkillFields(h.Skills, deps, transitive)
 	if err != nil {
 		return resolve.ResolveResult{}, err
@@ -1709,6 +1739,33 @@ func lockForgeEntrySelected(lockDep lock.DependencyEntry, localPath string, sele
 		return true, nil
 	}
 	return false, nil
+}
+
+// lockedURLEntry returns the lock dependency for value, a URL that the harness
+// field names, compared with the "#sha256=" pin dropped. The lock keeps one
+// entry per URL, so the entry may sit under any field. It is an error when
+// the lock has no entry for the URL, or when value declares a pin and no entry
+// for the URL records that hash: replaying would drop the entry or run
+// another revision's content, so the caller resolves without the lock.
+func lockedURLEntry(deps []resolve.Dependency, field, value string) (resolve.Dependency, error) {
+	clean := lockCleanURL(value)
+	_, pin, _ := harness.ParseIntegrityHash(value)
+	var found *resolve.Dependency
+	for i := range deps {
+		if lockCleanURL(deps[i].URL) != clean {
+			continue
+		}
+		if pin == "" || pin == deps[i].SHA256 {
+			return deps[i], nil
+		}
+		if found == nil {
+			found = &deps[i]
+		}
+	}
+	if found != nil {
+		return resolve.Dependency{}, fmt.Errorf("%s %s is pinned to another revision than the lock file records (the lock records sha256=%s; an overlay that did not match at lock time, or forge/overlay variants whose pins the lock collapsed by URL, may have selected it); resolving without the lock", field, value, found.SHA256)
+	}
+	return resolve.Dependency{}, fmt.Errorf("%s %s has no entry in the lock file (it may come from an overlay that did not match at lock time); resolving without the lock", field, value)
 }
 
 // lockFieldHolds reports whether a harness field value is the URL a lock
