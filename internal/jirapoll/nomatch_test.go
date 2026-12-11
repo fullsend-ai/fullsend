@@ -98,7 +98,7 @@ func TestRun_WarnsWhenSelectedWorkMatchesNoAgent(t *testing.T) {
 				t.Fatalf("Run() error: %v", err)
 			}
 			got := out.String()
-			if !strings.HasPrefix(got, "::warning::jira-poll: selected 1 issue(s) but no agent matched") {
+			if !strings.HasPrefix(got, "::warning::jira-poll: served 1 issue(s) but no agent matched") {
 				t.Fatalf("expected a no-match warning annotation, got %q", got)
 			}
 			for _, want := range []string{

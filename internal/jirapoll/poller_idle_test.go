@@ -733,7 +733,7 @@ func TestRunTimedOutIssueStaysOutOfNoMatchWarning(t *testing.T) {
 	if strings.Contains(got, "PROJ-1") {
 		t.Errorf("warning names the timed-out issue:\n%s", got)
 	}
-	if want := "selected 1 issue(s)"; !strings.Contains(got, want) {
+	if want := "served 1 issue(s)"; !strings.Contains(got, want) {
 		t.Errorf("warning counts an issue whose events were not all tried, want %q:\n%s", want, got)
 	}
 }
