@@ -25,7 +25,7 @@
 #   #10202): the runner image (ghcr.io/fullsend-ai/fullsend-runner), whose
 #   last use prepare.sh records, and the sandbox images
 #   (ghcr.io/fullsend-ai/fullsend-sandbox and fullsend-code), whose last use
-#   cleanup.sh records before the gateway teardown removes the sandboxes
+#   cleanup.sh records from the job's sandbox containers and their create events
 #   (record_image_last_used and record_sandbox_images_last_used in
 #   gateway.sh). This script keeps the FULLSEND_PODMAN_RETAIN_MAX most
 #   recently used of them, of any of the three kinds, that were used within

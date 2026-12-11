@@ -768,9 +768,11 @@ images from these three repositories:
 - After the job image is pulled and its provenance is verified,
   `prepare.sh` records its last use in
   `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`.
-- Before the gateway teardown removes the job's sandbox containers
-  (labeled `openshell.managed=true`), `cleanup.sh` records the last use of
-  their images the same way.
+- `cleanup.sh` records the last use of the job's sandbox images the same
+  way. `fullsend run` has normally deleted its sandbox by then, so it reads
+  them from Podman's event log: the create events, since the job started,
+  of containers labeled `openshell.managed=true`. Any sandbox container
+  still present is included too.
 - Only images named `ghcr.io/fullsend-ai/fullsend-runner`,
   `ghcr.io/fullsend-ai/fullsend-sandbox` or `ghcr.io/fullsend-ai/fullsend-code`
   (by tag or digest) are recorded and kept. Only Fullsend's release
