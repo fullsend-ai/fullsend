@@ -1880,6 +1880,9 @@ echo "== label_job_dirs: SELinux labels at provisioning (#10225) =="
 # the real tool does.
 FCONTEXT_RULES="${WORK_DIR}/fcontext.rules"
 : > "${FCONTEXT_RULES}"
+# The level each rule carries, one "<range> <spec>" line per rule.
+FCONTEXT_RANGES="${WORK_DIR}/fcontext.ranges"
+: > "${FCONTEXT_RANGES}"
 # The expected rule path: regex metacharacters escaped, as label_job_dirs does.
 # The mktemp dirs carry a dot, so every rule below needs the escaping.
 fcontext_path() {
@@ -1888,13 +1891,24 @@ fcontext_path() {
 cat > "${SHIM_DIR}/sudo" <<STUB
 #!/bin/sh
 echo "\$@" >> "${SUDO_LOG}"
-for a in "\$@"; do spec="\$a"; done
+spec=""; rng=""; prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-r" ]; then rng="\$a"; fi
+  prev="\$a"; spec="\$a"
+done
 case "\$1 \$2 \$3" in
   "semanage fcontext -a")
     if grep -qxF "\${spec}" "${FCONTEXT_RULES}"; then exit 1; fi
-    echo "\${spec}" >> "${FCONTEXT_RULES}" ;;
+    echo "\${spec}" >> "${FCONTEXT_RULES}"
+    echo "\${rng:-s0} \${spec}" >> "${FCONTEXT_RANGES}" ;;
   "semanage fcontext -m")
-    grep -qxF "\${spec}" "${FCONTEXT_RULES}" || exit 1 ;;
+    grep -qxF "\${spec}" "${FCONTEXT_RULES}" || exit 1
+    # -m without -r keeps the rule's existing range, as the real tool does.
+    if [ -n "\${rng}" ]; then
+      grep -vF -- " \${spec}" "${FCONTEXT_RANGES}" > "${FCONTEXT_RANGES}.new"
+      echo "\${rng} \${spec}" >> "${FCONTEXT_RANGES}.new"
+      mv "${FCONTEXT_RANGES}.new" "${FCONTEXT_RANGES}"
+    fi ;;
 esac
 exit 0
 STUB
@@ -1927,7 +1941,7 @@ for run in first second; do
   problem=""
   [ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT}"
   for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
-    grep -qxF "semanage fcontext ${want_op} -t container_file_t $(fcontext_path "${dir}")(/.*)?" "${SUDO_LOG}" \
+    grep -qxF "semanage fcontext ${want_op} -t container_file_t -r s0 $(fcontext_path "${dir}")(/.*)?" "${SUDO_LOG}" \
       || problem="${problem} no semanage ${want_op} for ${dir};"
     grep -qxF "restorecon -RF ${dir}" "${SUDO_LOG}" \
       || problem="${problem} no restorecon -RF for ${dir};"
@@ -1945,6 +1959,29 @@ for run in first second; do
   fi
 done
 
+# A hand-made rule with another level must be converged to s0: -m alone keeps
+# the old range, and restorecon would then apply it to the whole tree.
+: > "${FCONTEXT_RANGES}"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  echo "s0:c1,c2 $(fcontext_path "${dir}")(/.*)?" >> "${FCONTEXT_RANGES}"
+done
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  grep -qxF "s0 $(fcontext_path "${dir}")(/.*)?" "${FCONTEXT_RANGES}" \
+    || problem="${problem} rule for ${dir} not converged to s0;"
+done
+if [ "$(wc -l < "${FCONTEXT_RANGES}" | tr -d ' ')" -ne 2 ]; then
+  problem="${problem} want 2 range entries, got $(tr '\n' '|' < "${FCONTEXT_RANGES}");"
+fi
+if [ -z "${problem}" ]; then
+  pass "semanage present, existing rule at another level: converged to s0"
+else
+  fail "existing rule level:${problem} ranges: $(tr '\n' '|' < "${FCONTEXT_RANGES}")"
+fi
+
 # A home path with regex metacharacters must be escaped in the fcontext rule,
 # so it matches only that literal tree.
 ORIG_BUILDS_DIR="${BUILDS_DIR}"
@@ -1959,7 +1996,7 @@ ESC_HOME="$(fcontext_path "${WORK_DIR}")/ci\\.runner\\+1"
 problem=""
 [ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
 for name in builds cache; do
-  grep -qxF "semanage fcontext -a -t container_file_t ${ESC_HOME}/${name}(/.*)?" "${SUDO_LOG}" \
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 ${ESC_HOME}/${name}(/.*)?" "${SUDO_LOG}" \
     || problem="${problem} no escaped rule for ${name};"
   grep -qxF "restorecon -RF ${DOT_HOME}/${name}" "${SUDO_LOG}" \
     || problem="${problem} restorecon not run on the literal ${name} path;"
@@ -1986,7 +2023,7 @@ run_setup label_job_dirs
 problem=""
 [ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
 for name in builds cache; do
-  grep -qxF "semanage fcontext -a -t container_file_t $(fcontext_path "${REAL_HOME_DIR}/${name}")(/.*)?" "${SUDO_LOG}" \
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 $(fcontext_path "${REAL_HOME_DIR}/${name}")(/.*)?" "${SUDO_LOG}" \
     || problem="${problem} no rule for the resolved ${name} path;"
   grep -qxF "restorecon -RF ${REAL_HOME_DIR}/${name}" "${SUDO_LOG}" \
     || problem="${problem} restorecon not run on the resolved ${name} path;"

@@ -1379,8 +1379,10 @@ label_job_dirs() {
     if command -v semanage >/dev/null 2>&1; then
       spec="$(escape_fcontext_regex "${dir}")(/.*)?"
       # -a fails when the rule already exists (a re-run); -m then updates it.
-      sudo semanage fcontext -a -t container_file_t "${spec}" 2>/dev/null \
-        || sudo semanage fcontext -m -t container_file_t "${spec}" \
+      # -r s0 sets the level explicitly: -m keeps an existing rule's range
+      # otherwise, and restorecon would apply it to the whole tree.
+      sudo semanage fcontext -a -t container_file_t -r s0 "${spec}" 2>/dev/null \
+        || sudo semanage fcontext -m -t container_file_t -r s0 "${spec}" \
         || fail "could not add an SELinux file-context rule for ${dir}"
       # -F also resets the level that a job running at another level set.
       sudo restorecon -RF "${dir}" || fail "restorecon failed on ${dir}"

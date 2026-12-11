@@ -750,7 +750,7 @@ SELinux stays enforcing. Instead, `setup.sh` labels both trees
   `realpath -m`, as `prepare.sh` does, so a `HOME` that is a symlink still
   labels the paths the container mounts. When `semanage` is installed
   (`policycoreutils-python-utils`), it adds a persistent file-context rule
-  for the resolved path and runs `restorecon -RF`. Without `semanage`, it
+  for the resolved path at level `s0` and runs `restorecon -RF`. Without `semanage`, it
   falls back to `chcon`. A full filesystem relabel undoes `chcon` labels, so
   re-run `setup.sh` after one.
 - Job containers run with `--security-opt=label=level:s0`. Files they create
