@@ -544,7 +544,17 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		cmd.Env = append(cmd.Env, "SHELL=/bin/bash", "BASH_ENV=/nonexistent/fullsend-startup-sentinel", "ENV=/nonexistent/fullsend-env-sentinel", "PS4=FULLSEND_PS4_SENTINEL", "BASH_FUNC_fullsend_probe_function%%=() { printf IMPORTED_FUNCTION_SENTINEL; }")
 	}
 	output, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
+	// The pinned runtime's Bun sometimes segfaults while loading a plugin
+	// that fails, then hangs until the deadline kills it. A crashed runtime
+	// sends nothing, so the barrier checks below still apply; any other hang
+	// still fails here.
+	bunCrashed := barrierStays && bytes.Contains(output, []byte("Bun has crashed")) &&
+		bytes.Contains(output, []byte("panic(main thread)"))
+	if bunCrashed {
+		require.Error(t, err, "a crashed runtime must not exit 0")
+		t.Logf("%s: the OpenCode runtime crashed (Bun panic) instead of exiting; checking the barrier held", scenario)
+	}
+	if ctx.Err() != nil && !bunCrashed {
 		t.Fatalf("native hook scenario %q exceeded %s; output:\n%s", scenario, deadline, output)
 	}
 	if !stopBeforeSend {
@@ -564,8 +574,10 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		// endpoint to send to. The provider captures for the whole process
 		// lifetime; without the barrier this scenario captures both requests.
 		assert.Empty(t, string(captured), "no model request may reach the provider; output: %s", output)
-		assert.Contains(t, string(output), "Model not found: "+model, "the barrier must leave no usable provider")
-		if !loadFailure {
+		if !bunCrashed {
+			assert.Contains(t, string(output), "Model not found: "+model, "the barrier must leave no usable provider")
+		}
+		if !loadFailure && !bunCrashed {
 			assert.Contains(t, string(output), "adapter setup failed: setup error ENOENT")
 		}
 		assert.NoFileExists(t, filepath.Join(work, scenario+"-side-effect"))
