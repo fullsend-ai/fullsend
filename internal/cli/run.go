@@ -6025,7 +6025,7 @@ func setupActionsVertexCredentials(ctx context.Context, provider string, printer
 			printer.StepWarn("Vertex credentials for sub-agents skipped: " + partialErr.Error())
 			failed = true
 		case inputsSet:
-			cleanup, err := prepareActionsWIF(ctx, projectID, wifProvider, setEnv)
+			cleanup, err := prepareActionsWIF(ctx, projectID, wifProvider, printer, setEnv)
 			if err == nil {
 				printer.StepDone("Vertex credentials: prepared GitHub WIF (for Vertex sub-agents)")
 				return cleanup, false, nil
@@ -6054,7 +6054,7 @@ func setupActionsVertexCredentials(ctx context.Context, provider string, printer
 		printer.StepDone("Vertex credentials: existing GOOGLE_APPLICATION_CREDENTIALS file")
 		return noop, false, nil
 	}
-	cleanup, err = prepareActionsWIF(ctx, projectID, wifProvider, setEnv)
+	cleanup, err = prepareActionsWIF(ctx, projectID, wifProvider, printer, setEnv)
 	if err != nil {
 		return nil, false, err
 	}
@@ -6063,8 +6063,9 @@ func setupActionsVertexCredentials(ctx context.Context, provider string, printer
 }
 
 // prepareActionsWIF exchanges the job's OIDC token for Google credentials
-// and exports the resulting environment for the rest of the run.
-func prepareActionsWIF(ctx context.Context, projectID, wifProvider string, setEnv func(key, value string)) (func(), error) {
+// and exports the resulting environment for the rest of the run. Each retry
+// of a transient GitHub OIDC failure is logged as a warning (#9317).
+func prepareActionsWIF(ctx context.Context, projectID, wifProvider string, printer *ui.Printer, setEnv func(key, value string)) (func(), error) {
 	env, cleanup, err := prepareGitHubWIF(ctx, vertexauth.Config{
 		ProjectID:                projectID,
 		WorkloadIdentityProvider: wifProvider,
@@ -6072,6 +6073,9 @@ func prepareActionsWIF(ctx context.Context, projectID, wifProvider string, setEn
 		OIDCRequestToken:         os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
 		TempDir:                  os.Getenv("RUNNER_TEMP"),
 		OnSubjectToken:           maskActionsValue,
+		OnRetry: func(attempt int, err error, delay time.Duration) {
+			printer.StepWarn(fmt.Sprintf("GitHub OIDC token request attempt %d failed (%v); retrying in %s", attempt, err, delay))
+		},
 	})
 	if err != nil {
 		return nil, err
