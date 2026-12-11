@@ -745,8 +745,9 @@ accumulate until `podman pull` fails with `no space left on device`.
    pre-pulled `RUNNER_IMAGE` and OpenShell supervisor tag.
 2. Installs `~/.local/lib/fullsend/podman-prune.sh` and a user systemd
    timer (`fullsend-podman-prune.timer`, hourly, Nice=19) that skips
-   the run when a `runner-*`, `openshell-*`, or `openshell.managed` agent sandbox
-   container (`fs-*`) is in-flight.
+   container and image pruning when a `runner-*`, `openshell-*`, or
+   `openshell.managed` agent sandbox container (`fs-*`) is in-flight.
+   Abandoned image pulls are still removed (see below).
 3. Invokes the same helper from `prepare.sh` (before the job image pull)
    and `cleanup.sh` (after the job container is gone) so a busy runner
    still reclaims space between jobs. Both calls protect the job's own

@@ -923,6 +923,22 @@ else
   pass "an invalid max age skips abandoned-pull removal and says why"
 fi
 
+# Empty is invalid too: the default applies only when the variable is unset.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage556 old
+RUN_PRUNE_RC=0
+RUN_PRUNE_OUT=$(FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
+  FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN='' \
+  bash "${PRUNE}") || RUN_PRUNE_RC=$?
+if [ ! -e "${PULL_TMP_DIR}/container_images_storage556" ]; then
+  fail "an empty max age fell back to the default and removed a pull dir"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'must be a positive integer (got: )'; then
+  fail "an empty max age was not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "an empty max age skips abandoned-pull removal, like any invalid value"
+fi
+
 # A direct invocation, with no per-call override, still uses the exported
 # fixture directory: the suite must never fall back to the real /var/tmp.
 reset_prune_fixtures

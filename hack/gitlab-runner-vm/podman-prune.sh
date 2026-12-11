@@ -7,9 +7,10 @@
 #
 # Safety:
 # - Never stops or force-removes a running container.
-# - Skips the whole run when a job-related container is in-flight
-#   (running, created, paused, restarting) so we cannot race prepare.sh's
-#   create→start window or contend with an active job.
+# - Skips container and image pruning when a job-related container is
+#   in-flight (running, created, paused, restarting) so we cannot race
+#   prepare.sh's create→start window or contend with an active job.
+#   Abandoned image-pull removal (below) still runs.
 # - Does not pass -f to podman rmi, so an image that becomes in-use
 #   between listing and removal is left alone.
 # - Tagged images listed in the keep-file (the warm cache setup.sh
@@ -80,7 +81,9 @@ RETAINED_REFS=()
 RETAINED_REF_ID=""
 # A pull staging directory in which no file changed for this many minutes
 # is abandoned. A pull in progress keeps writing the layer it downloads.
-PULL_TMP_MAX_AGE_MIN="${FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN:-60}"
+# Default only when unset (like the other knobs here): an empty value is
+# invalid and skips abandoned-pull removal, as documented.
+PULL_TMP_MAX_AGE_MIN="${FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN-60}"
 
 log() { echo "==> $*"; }
 
