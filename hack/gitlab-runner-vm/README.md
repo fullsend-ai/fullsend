@@ -800,7 +800,11 @@ paths but never prints the runner token. `GL_TOKEN` needs the
 `api` + `manage_runner` token the create and delete scripts use works), and
 access to the runner's projects: GitLab's runner jobs list does not include
 a job's failure reason, so `health-check.sh` reads it from each recent failed
-job (at most 20) and warns when it cannot. See the header of
+job (at most 20) and warns when it cannot. **Known limitation:** it reads
+failed jobs back to those created `FULLSEND_HEALTH_JOB_MAX_RUN_MIN` (360)
+minutes plus a day before the window, so a manual or delayed job played
+long after it was created can fail unseen; a broken runner also fails the
+jobs created since, which the check does see. See the header of
 [`health-check.sh`](health-check.sh) for every variable.
 
 ### Abandoned image pulls

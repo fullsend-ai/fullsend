@@ -55,7 +55,8 @@
 #   FULLSEND_HEALTH_JOB_MAX_RUN_MIN — the longest a job can run, in minutes
 #                  (360). Failed jobs are read page by page back to a job
 #                  created this long, plus a day of queue wait, before the
-#                  window
+#                  window. Known limitation: a manual or delayed job played
+#                  long after it was created can be missed.
 #   FULLSEND_HEALTH_CONTROL_WINDOW_MIN — minutes of jobs to scan for
 #                  non-agent jobs (60)
 #   FULLSEND_HEALTH_CONTROL_WARN — non-agent jobs in that window that warn
@@ -256,6 +257,13 @@ else:
   # hold no failure inside the window. At most MAX_FAILED_PAGES pages are
   # read; if the last one still has not reached the horizon, the result is
   # reported as incomplete.
+  #
+  # Known limitation: a manual or delayed job keeps its original created_at
+  # until it is played, with no bound on the wait, so one played long after
+  # it was created can fail inside the window from a page beyond the
+  # horizon and be missed. Paging to the end instead would hit the page cap
+  # on any busy runner and warn on every run. A broken runner also fails
+  # the jobs created since, which this check does see.
   local jobs_json="" page=1 page_json more
   while [ "${page}" -le "${MAX_FAILED_PAGES}" ]; do
     # As above: the failure is reported below, without gl_curl's stderr.
