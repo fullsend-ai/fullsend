@@ -32,11 +32,11 @@ its place in the test pyramid
 
 Since then, agent definitions moved to
 [fullsend-ai/agents](https://github.com/fullsend-ai/agents), which grew its
-own functional-test suite for every agent: `release: true` smoke cases
-(the release tier) and the full case set (the full tier). The `eval/triage`
-suite here duplicated cases that agents already holds, ran up to three times
-per change, and failed mostly on infrastructure rather than on regressions
-([#8035](https://github.com/fullsend-ai/fullsend/issues/8035)).
+own functional-test suite, with an eval suite for most agents: `release: true`
+smoke cases (the release tier) and the full case set (the full tier). The
+`eval/triage` suite here duplicated cases that agents already holds, ran up to
+three times per change, and failed mostly on infrastructure rather than on
+regressions ([#8035](https://github.com/fullsend-ai/fullsend/issues/8035)).
 
 ## Decision
 
@@ -44,8 +44,8 @@ Agent functional tests live in fullsend-ai/agents. This repo keeps no
 functional-test suite of its own.
 
 The fullsend release gate calls the agents functional-test workflow and runs
-the release tier: each agent's `release: true` case(s). The full tier runs
-nightly in the agents repo against fullsend `main`
+the release tier: the `release: true` case(s) of each agent with an eval
+suite. The full tier runs nightly in the agents repo against fullsend `main`
 (`functional-tests-nightly.yml`) and in the agents merge queue.
 
 ## Consequences
@@ -53,8 +53,8 @@ nightly in the agents repo against fullsend `main`
 - A change to `internal/scaffold/` or `fullsend run` no longer gets a
   functional-test run on its PR; the agents nightly catches a regression it
   causes within a day.
-- Releases still exercise every agent end to end, through one release-tier
-  case per agent.
+- Releases still exercise every agent with an eval suite end to end, through
+  one release-tier case per agent.
 - Adding or changing a functional-test case is an agents-repo PR; `make test`
   here no longer lints eval cases.
 - The `EVAL_GH_TOKEN` and `E2E_GCP_*` secrets stay in this repo, for the
