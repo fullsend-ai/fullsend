@@ -1027,8 +1027,13 @@ For GitLab repos, `repos install` also provisions the
 [ADR 0125](../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md) webhook fast
 path: a pipeline trigger token (`FULLSEND_TRIGGER_TOKEN`) and webhook secret
 (`FULLSEND_WEBHOOK_SECRET`), both stored as protected, masked CI/CD variables,
-plus a project webhook for issue, merge request, and comment events that
-triggers a pipeline on the protected default branch. The step is deferred (and
+plus a project webhook for merge request and comment events, and for issue
+events unless both triage and code are explicitly disabled
+([Which events the webhook subscribes to](../guides/getting-started/configuring-gitlab.md#which-events-the-webhook-subscribes-to)),
+that triggers a pipeline on the protected default branch. Install also writes
+the Poller and Analyst user IDs to the protected `FULLSEND_GITLAB_BOT_USER_IDS`
+variable on every run, which lets the dispatcher job end early for comments
+those accounts wrote. The step is deferred (and
 reported) until the dispatcher is on the default branch, that branch is
 protected, and `ci_pipeline_variables_minimum_override_role=no_one_allowed` is
 verified. The polling schedules stay in place as the backstop: they keep

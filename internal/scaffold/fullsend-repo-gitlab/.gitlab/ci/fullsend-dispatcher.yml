@@ -23,7 +23,10 @@
 # every referenced resource through the project-pinned API.
 #
 # Job behavior lives in .gitlab/ci/scripts/run-dispatcher-job.sh so the
-# shell can be linted and tested independently of this YAML.
+# shell can be linted and tested independently of this YAML. That script
+# also installs the CLI (install-fullsend-cli.sh), after a drop-only check
+# that ends the job early for webhook events the dispatcher never routes
+# (#10174), so those events do not pay for the CLI install.
 
 "fullsend webhook dispatcher":
   stage: dispatch
@@ -61,6 +64,5 @@
     # protected, wildcard-scoped variable to every job on a protected ref;
     # no fullsend job reads this one.
     - unset FULLSEND_TRACE_SIGNING_KEY
-    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/install-fullsend-cli.sh"
   script:
     - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/run-dispatcher-job.sh"

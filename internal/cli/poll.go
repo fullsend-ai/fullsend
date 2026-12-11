@@ -539,27 +539,7 @@ func buildRouter(fullsendDir string) (*dispatch.HarnessRouter, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	seen := make(map[string]bool)
-	var names []string
-
-	entries := cfg.AgentEntries()
-	for i := len(entries) - 1; i >= 0; i-- {
-		name := entries[i].DerivedName()
-		lower := strings.ToLower(name)
-		if !seen[lower] {
-			seen[lower] = true
-			if entries[i].IsEnabled() {
-				names = append(names, name)
-			}
-		}
-	}
-
-	for name := range defaultAgentsRepoKnownAgents {
-		if !seen[name] && !config.IsAgentExplicitlyDisabled(entries, name) {
-			seen[name] = true
-			names = append(names, name)
-		}
-	}
+	names := config.RoutedAgentNames(cfg.AgentEntries())
 
 	return dispatch.NewHarnessRouter(names), nil
 }

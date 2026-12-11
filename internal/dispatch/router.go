@@ -44,6 +44,19 @@ func IsControlLabel(label string) bool {
 	return label == NoFixLabel || label == fixOptInLabel
 }
 
+// IssueEventStages lists the built-in stages that a GitLab issue webhook event
+// (issue opened, or a label added to an issue) can route to through
+// HarnessRouter: triage for a newly opened issue and code for the
+// ready-to-code label. `repos install` subscribes the project webhook to issue
+// events only while one of these stages is enabled (#10174). An issue close and
+// an issue label other than these map to no stage, and the review and fix
+// stages act on merge requests. The ready-for-review label would also route to
+// review on an issue, but that stage only acts on merge requests, so it does
+// not keep issue events subscribed; the poller's schedule is the backstop for
+// every issue event either way. Keep this in sync with routeOpened and
+// routeLabel; TestIssueEventStages pins it.
+func IssueEventStages() []string { return []string{"triage", "code"} }
+
 // HarnessRouter implements EventRouter by applying the default routing
 // rules from ADR 0067's event routing table. Slash commands (/fs-X)
 // dispatch to any agent in the valid set; label, merge, MR-open, and

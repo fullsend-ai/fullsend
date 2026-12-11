@@ -286,6 +286,12 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   role-selected built-in triage and code agents without an `agents:`
   registration, so `- name: <agent>` with `enabled: false` is how you opt one
   of them out of Jira dispatch (see [`roles`](#roles) for role selection).
+  On GitLab, the poller and the webhook dispatcher route every built-in agent
+  unless an `agents:` entry sets `enabled: false`, whatever `roles:` says (the
+  shared `config.RoutedAgentNames` rule). The managed project webhook's
+  `issues_events` subscription is turned off only when both `triage` and
+  `code` are explicitly disabled, and `repos install` re-syncs it. See
+  [Which events the webhook subscribes to](../guides/getting-started/configuring-gitlab.md#which-events-the-webhook-subscribes-to).
 - **`runtime`**, **`model`**, **`effort`** — Per-agent overrides. An
   override-only entry (no source, at least one setting) tunes a built-in
   agent by name.

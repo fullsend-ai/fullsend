@@ -415,8 +415,10 @@ Install creates three resources:
   `FULLSEND_TRIGGER_TOKEN` CI/CD variable.
 * A generated webhook secret, stored in the protected, masked
   `FULLSEND_WEBHOOK_SECRET` CI/CD variable.
-* A project webhook for issue, merge request, and comment events. It triggers
-  a pipeline on the protected default branch.
+* A project webhook for merge request and comment events, and for issue
+  events while an enabled agent needs them (see
+  [Which events the webhook subscribes to](#which-events-the-webhook-subscribes-to)).
+  It triggers a pipeline on the protected default branch.
 
 Opening an issue dispatches triage through the webhook. The agent job runs
 triage only when the issue author has Developer access or higher. For a
@@ -431,6 +433,41 @@ secret values.
 Re-runs change nothing when everything is in place, and repair a missing or
 drifted webhook or token. Pass `--rotate-gitlab-trigger-token` to rotate the
 token. Install revokes the old token after it updates the webhook.
+
+#### Which events the webhook subscribes to
+
+Every GitLab event the webhook sends starts a dispatcher job, so install
+subscribes only to the events the enabled agents can act on:
+
+* **Comment (`note_events`) and merge request (`merge_requests_events`)
+  events are always on.** Slash commands, review, fix and retro need them.
+* **Issue events (`issues_events`) are on unless both triage and code are
+  explicitly disabled.** Those are the two agents an issue event can start:
+  triage when an issue is opened, and code when `ready-to-code` is added.
+  Only when both have an `agents:` entry with `enabled: false` does install
+  turn issue events off, so issue opens, closes, edits and label changes no
+  longer create dispatcher pipelines. Confidential issue events are never
+  subscribed.
+
+Install derives this from the `.fullsend/config.yaml` and
+`.fullsend/config.base.yaml` committed on the default branch, using the same
+rule as the poller's router: triage and code are routable unless an `agents:`
+entry sets `enabled: false`, and an enabled `agents:` entry also routes. The
+`roles:` key does not matter here, because the router never reads it, so a
+`roles: [review, fix]` install with no disabled entries keeps issue events on.
+When no configuration is committed yet, or it cannot be read, issue events stay
+on. Install re-converges the flags on every run, so enabling triage or code
+later and re-running install turns issue events back on. `repos status` reports
+a webhook whose flags no longer match as drifted until then. The polling
+schedules still discover every issue event, so a turned-off event is picked up
+at the next poll instead of immediately.
+
+**Upgrade note.** After you upgrade, the next `repos install` on a repository
+that disables both triage and code re-syncs its existing webhook with issue
+events off. Until CLI versions match, running `repos status` with an older CLI
+against such a repository reports that webhook as drifted. If config cannot be
+read, the check fails open and keeps issue events on, and the poller remains
+the backstop. To keep issue events, don't disable both agents.
 
 #### Who owns the trigger token
 
@@ -2200,7 +2237,9 @@ that predates this rendering hardcode `fullsend-runner:dev`. Install replaces
 that with the pinned release's image too.
 
 For a release pin or an unset pin, the image already contains the CLI the jobs
-need. The jobs' `before_script` (`.gitlab/ci/scripts/install-fullsend-cli.sh`)
+need. The poll and agent jobs' `before_script` runs
+`.gitlab/ci/scripts/install-fullsend-cli.sh`. The webhook dispatcher job runs
+it from `run-dispatcher-job.sh`, after the early-drop checks. The script
 checks `fullsend --version` and skips the download when the CLI in the image
 reports exactly the pinned release. For an unset pin, the script still looks
 up the latest release tag first, so a cached `latest` image that predates the
@@ -2291,24 +2330,56 @@ Confirm:
   from `gitlab.agent_runner_tags`, both need their own registered runner
   (see [Assigning runners](#assigning-runners)).
 * **Dispatcher pipelines** — With the webhook fast path enabled, every
-  issue, merge request, and comment event creates a `trigger` pipeline
-  that runs the dispatcher job. GitLab creates that pipeline before
-  fullsend can read `TRIGGER_PAYLOAD`, so the pipeline appears even for
-  events that dispatch nothing. An issue edit that does not change labels
-  (title, description, assignee) is ignored: the job logs
-  `ignoring issue #N update without changes.labels` and succeeds without
-  starting an agent pipeline. An edited comment on an issue or merge
-  request is ignored the same way: the job logs
-  `webhook: ignoring note edit on ...` and succeeds without dispatching.
-  A merge request update is ignored too. An edit or push logs
-  `ignoring merge request !N update without changes.labels`, and a label
-  change logs `ignoring merge request !N label change`, because merge
-  request labels do not dispatch agents. A failed dispatcher job means the
-  payload was rejected, not ignored. Typical causes are a label change the
-  API re-fetch contradicts or cannot tie to the acting user, a malformed
-  label change, a stale or replayed event, or an unsupported action such
-  as an issue or merge request reopen. Nothing is dispatched for a
-  rejected payload, and the job log names the check that failed.
+  subscribed event creates a `trigger` pipeline that runs the dispatcher job
+  (issue events stay on unless both triage and code are explicitly disabled; see
+  [Which events the webhook subscribes to](#which-events-the-webhook-subscribes-to)).
+  GitLab creates that pipeline before fullsend can read `TRIGGER_PAYLOAD`, so
+  the pipeline appears even for events that dispatch nothing. An issue edit
+  that does not change labels (title, description, assignee) is ignored: the
+  job logs `ignoring issue #N update without changes.labels` and succeeds
+  without starting an agent pipeline.
+
+  Three kinds of event never dispatch anything, and the job ends them
+  early, before it installs the fullsend CLI, so each takes about a second.
+  The job logs `webhook: ... before the CLI install`, shows the
+  `nothing dispatched` marker, and succeeds:
+
+  * An edited comment on an issue or merge request
+    (`webhook: ignoring note edit before the CLI install`).
+  * A merge request update that changes no labels, such as a push or a title
+    edit (`webhook: ignoring merge request update without changes.labels
+    before the CLI install`). A merge request label change is not ended
+    early. It runs the full job, which logs
+    `ignoring merge request !N label change`, because merge request labels do
+    not dispatch agents.
+  * A new comment written by one of fullsend's own accounts, the Poller or the
+    Analyst (`webhook: ignoring a note by a managed bot account before the CLI
+    install`). Install records those accounts' numeric user IDs in the
+    protected, unmasked `FULLSEND_GITLAB_BOT_USER_IDS` CI/CD variable, a
+    comma-separated list, and rewrites it on every run, so a Poller generation
+    change updates it. A comment that carries the changes-requested marker
+    (`<!-- fullsend:changes-requested -->`) is never ended early, because the
+    full dispatcher routes the Analyst's marker to the fix agent.
+
+  The early exits only ever end a job. They never start, admit or route
+  anything. A payload the job cannot fully read, a missing or malformed
+  `FULLSEND_GITLAB_BOT_USER_IDS` (any entry that is not a positive integer), a
+  missing `jq`, or anything else unexpected runs the full dispatcher instead.
+  The variable is only a hint, and a pipeline or trigger variable can override
+  it. Other managed accounts, such as the Coder, are not listed: the driver
+  treats a note as bot-authored when its author is the job's Poller or the
+  Analyst, or when GitLab reports `bot: true`, so it only ignores other
+  managed accounts when GitLab reports `bot: true`, which nested author
+  objects can omit. Their comments therefore still reach the full dispatcher.
+
+  Each event that is not ended early still takes a job on a runner carrying
+  `gitlab.control_runner_tags`, so size that runner pool for your comment and
+  merge request traffic. A failed dispatcher job means the payload was
+  rejected, not ignored. Typical causes are a label change the API re-fetch
+  contradicts or cannot tie to the acting user, a malformed label change, a
+  stale or replayed event, or an unsupported action such as an issue or merge
+  request reopen. Nothing is dispatched for a rejected payload, and the job
+  log names the check that failed.
 * **Role identities** — On instances with project service accounts, a fresh
   install shows `fullsend-poller`, `fullsend-analyst`, and `fullsend-coder`
   (plus any `fullsend-role-*` accounts) under Project information → Members
