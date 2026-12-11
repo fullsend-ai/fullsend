@@ -7,17 +7,17 @@ import (
 	"log"
 	"slices"
 	"time"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
 )
 
 // Limits on the dispatch records one issue contributes to a cycle (ADR 0085,
 // Decision items 3 and 4).
 const (
 	// maxRecordsPerIssue is GitHub's 256-job matrix limit less a small
-	// margin. It applies on both targets, so that there is one rule.
-	// config.MaxJiraPollMaxDispatchesPerCycle, the largest per-cycle limit
-	// a config may set, is the same number for the same reason;
-	// TestRecordLimitsAgree keeps the two equal.
-	maxRecordsPerIssue = 250
+	// margin, the largest per-cycle limit a config may set. It applies on
+	// both targets, so that there is one rule.
+	maxRecordsPerIssue = config.MaxJiraPollMaxDispatchesPerCycle
 	// maxMatrixOutputBytes is three quarters of GitHub's 1 MB limit on a
 	// job's outputs, measured as matrixOutputSize measures it. It applies on
 	// the GitHub target only: GitLab starts each pipeline separately and
@@ -81,13 +81,15 @@ type issueRecord struct {
 
 // capIssueRecords applies the per-issue limits to the records one issue
 // produced this cycle: at most maxRecordsPerIssue records and, on the
-// GitHub target, maxMatrixOutputBytes of matrix output. It keeps the oldest
-// records that fit, by the time of the event that produced them, and drops
-// the rest with a WARNING that names the issue. The records it keeps stay in
-// the order given. The drop is deliberate, like the event cap in
-// processIssue: one issue does not honestly produce that many records in a
-// cycle, so the limits bound the runs that a rewound lastCheck or a bulk
-// change can start. The caller still advances the checkpoint.
+// GitHub target, maxMatrixOutputBytes of matrix output. Ranking the records
+// by the time of the event that produced them, it keeps the oldest up to the
+// first one that does not fit and drops the rest with a WARNING that names
+// the issue, so a newer record never goes out while an older one is dropped.
+// The records it keeps stay in the order given. The drop is deliberate, like
+// the event cap in processIssue: one issue does not honestly produce that
+// many records in a cycle, so the limits bound the runs that a rewound
+// lastCheck or a bulk change can start. The caller still advances the
+// checkpoint.
 func (p *Poller) capIssueRecords(issueKey string, records []issueRecord) []DispatchRecord {
 	if len(records) == 0 {
 		return nil

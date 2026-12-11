@@ -403,6 +403,9 @@ fullsend_registry_has_digest() {
 
 # Succeed only when the already-pulled image $1 is byte-for-byte an image
 # Fullsend's workflow published, which names commit $2 in its revision label.
+# $3 is the image's digests from job_image_digests, one per line. On success,
+# print the digest the repository confirmed (resolve_fullsend_openshell_pin
+# caches the result under it).
 # The label and `openshell --version` are written by whoever built the image,
 # so on their own they prove nothing about where it came from. Only Fullsend
 # can push to its runner image repository, so an image whose content digest
@@ -417,8 +420,7 @@ fullsend_registry_has_digest() {
 # (rather than answering "not found") is reported as unverifiable, not as an
 # unpublished image, so the operator retries instead of replacing the image.
 verify_image_published_by_fullsend() {
-  local image="$1" rev="$2" local_digests digest token rc lookup_failed=0
-  local_digests="$(job_image_digests "${image}")" || return 1
+  local image="$1" rev="$2" local_digests="$3" digest token rc lookup_failed=0
   if [ -n "${local_digests}" ]; then
     token="$(fullsend_ghcr_pull_token)" || return 1
     while IFS= read -r digest; do
@@ -426,7 +428,10 @@ verify_image_published_by_fullsend() {
       rc=0
       fullsend_registry_has_digest "${token}" "${digest}" || rc=$?
       case "${rc}" in
-        0) return 0 ;;
+        0)
+          printf '%s' "${digest}"
+          return 0
+          ;;
         1) ;;
         *) lookup_failed=1 ;;
       esac
@@ -459,6 +464,54 @@ fetch_fullsend_openshell_pin() {
   printf '%s %s' "${ver}" "${sha}"
 }
 
+# Successful provenance results (registry publish check plus the pin fetched
+# at the image's commit), keyed by the content digest Fullsend's registry
+# confirmed. A digest names exact image content, and so its revision label,
+# and the pin at a commit never changes, so a cached success for a digest
+# stays true. Only successes are written, so a failure or a lookup error is
+# retried in full on the next job. Spares the GHCR token, manifest HEAD and
+# raw.githubusercontent requests on every job that reuses an image.
+fullsend_pin_cache_dir() {
+  printf '%s' "${HOME}/.local/state/fullsend/verified-image-pins"
+}
+
+# Print the cached "VERSION SHA" for any digest in $2 (one per line) whose
+# entry names revision $1, and fail when there is none. Entries that do not
+# parse are ignored, never trusted.
+cached_fullsend_openshell_pin() {
+  local rev="$1" digests="$2" cache_dir digest entry c_rev c_ver c_sha
+  cache_dir="$(fullsend_pin_cache_dir)"
+  while IFS= read -r digest; do
+    printf '%s' "${digest}" | grep -Eq '^sha256:[0-9a-f]{64}$' || continue
+    [ -f "${cache_dir}/${digest#sha256:}" ] || continue
+    entry="$(head -n 1 -- "${cache_dir}/${digest#sha256:}" 2>/dev/null)" || continue
+    read -r c_rev c_ver c_sha <<< "${entry}"
+    [ "${c_rev}" = "${rev}" ] || continue
+    printf '%s' "${c_ver}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || continue
+    printf '%s' "${c_sha}" | grep -Eq '^[0-9a-f]{40}$' || continue
+    printf '%s %s' "${c_ver}" "${c_sha}"
+    return 0
+  done <<< "${digests}"
+  return 1
+}
+
+# Record that digest $1 (confirmed by Fullsend's registry) has revision $2
+# and pin $3 ("VERSION SHA"). Best effort: a cache that cannot be written
+# only costs the next job a full verification.
+cache_fullsend_openshell_pin() {
+  local digest="$1" rev="$2" pin="$3" cache_dir tmp
+  printf '%s' "${digest}" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 0
+  cache_dir="$(fullsend_pin_cache_dir)"
+  mkdir -p "${cache_dir}" 2>/dev/null || return 0
+  tmp="$(mktemp "${cache_dir}/.tmp.XXXXXX" 2>/dev/null)" || return 0
+  if printf '%s %s\n' "${rev}" "${pin}" > "${tmp}" 2>/dev/null \
+    && mv -f -- "${tmp}" "${cache_dir}/${digest#sha256:}" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "${tmp}" 2>/dev/null || true
+  return 0
+}
+
 # Resolve the OpenShell "VERSION SHA" a job image requires from its Fullsend
 # build provenance: the image's OCI revision label, verified against the
 # Fullsend repository (release images: the version's Git tag must resolve to
@@ -468,16 +521,27 @@ fetch_fullsend_openshell_pin() {
 # the pin at that commit. Fails closed for images without verifiable
 # provenance, so a job cannot authorize a host install, including a downgrade
 # to an older pin, by merely printing a version or copying a label.
+# The publish check and pin fetch are skipped when one of the image's digests
+# already has a cached success for the same commit (see fullsend_pin_cache_dir).
+# The commit checks above them still run first, and the caller still compares
+# the pin with the image's version.
 resolve_fullsend_openshell_pin() {
-  local image="$1" rev release
+  local image="$1" rev release digests digest pin
   rev="$(job_image_revision "${image}")" || return 1
   if release="$(job_image_release_version "${image}")"; then
     verify_fullsend_release_tag "${release}" "${rev}" || return 1
   else
     verify_fullsend_commit_on_default_branch "${rev}" || return 1
   fi
-  verify_image_published_by_fullsend "${image}" "${rev}" || return 1
-  fetch_fullsend_openshell_pin "${rev}"
+  digests="$(job_image_digests "${image}")" || return 1
+  if pin="$(cached_fullsend_openshell_pin "${rev}" "${digests}")"; then
+    printf '%s' "${pin}"
+    return 0
+  fi
+  digest="$(verify_image_published_by_fullsend "${image}" "${rev}" "${digests}")" || return 1
+  pin="$(fetch_fullsend_openshell_pin "${rev}")" || return 1
+  cache_fullsend_openshell_pin "${digest}" "${rev}" "${pin}"
+  printf '%s' "${pin}"
 }
 
 stop_openshell_gateway() {
@@ -556,38 +620,111 @@ stage_openshell_config() {
 # Sandboxes are Podman containers labeled openshell.managed=true (OpenShell
 # Podman driver) and named openshell-*. A killed job leaves them behind;
 # the leaked sandbox is what pinned the stale profile on runner-01.
+# Returns non-zero when a listing or a removal failed, so the caller knows a
+# sandbox may still be left behind.
 reap_openshell_sandboxes() {
   command -v podman >/dev/null 2>&1 || return 0
-  local id name
+  local id name ids names rc=0
+  ids=$(podman ps -aq --filter label=openshell.managed=true 2>/dev/null) || rc=1
   while IFS= read -r id; do
     [ -n "${id}" ] || continue
     echo "Removing leftover OpenShell sandbox: ${id}"
-    podman rm -f -- "${id}" 2>/dev/null || true
-  done < <(podman ps -aq --filter label=openshell.managed=true 2>/dev/null || true)
+    podman rm -f -- "${id}" 2>/dev/null || rc=1
+  done <<< "${ids}"
 
+  names=$(podman ps -a --format '{{.Names}}' 2>/dev/null) || rc=1
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     case "${name}" in
       openshell-*)
         echo "Removing leftover OpenShell container: ${name}"
-        podman rm -f -- "${name}" 2>/dev/null || true
+        podman rm -f -- "${name}" 2>/dev/null || rc=1
         ;;
     esac
-  done < <(podman ps -a --format '{{.Names}}' 2>/dev/null || true)
+  done <<< "${names}"
+  return "${rc}"
 }
 
+# Reap its sandboxes, stop the gateway, reap again and wipe its store. The
+# first reap clears sandboxes before the stop; the running gateway can create
+# another after that listing, so the final reap runs only once the unit is
+# stopped and its status alone decides the result. Returns non-zero when any
+# of that may not have happened (the post-stop sandbox listing or removal
+# failed, the unit is not confirmed inactive, or the wipe failed), so only a
+# complete teardown is recorded as a clean state. Callers that must always
+# succeed ignore the status.
 teardown_openshell_gateway() {
-  reap_openshell_sandboxes
+  local rc=0 state
+  reap_openshell_sandboxes || true
   stop_openshell_gateway
-  wipe_openshell_gateway_store
+  state="$(openshell_gateway_state)"
+  case "${state}" in
+    inactive | failed) ;;
+    *)
+      echo "WARN: openshell-gateway.service is ${state} after stop" >&2
+      rc=1
+      ;;
+  esac
+  reap_openshell_sandboxes || rc=1
+  wipe_openshell_gateway_store || rc=1
   openshell gateway remove openshell >/dev/null 2>&1 || true
+  return "${rc}"
 }
+
+# Marker that cleanup.sh writes after a complete teardown_openshell_gateway,
+# so the next prepare.sh can skip its own orphan reap and start_fresh can skip
+# its stop/reap/wipe. It is removed before anything can start a gateway
+# (prepare.sh's reap, start_fresh, an OpenShell install, setup.sh's seed
+# start), so it is only present while no gateway, sandbox or store exists. A
+# job that crashed or was killed before cleanup leaves it missing, and the
+# next prepare.sh does the full reap.
+openshell_gateway_clean_marker() {
+  printf '%s' "${HOME}/.local/state/fullsend-gitlab-runner/openshell-gateway-clean"
+}
+
+mark_openshell_gateway_clean_marker() {
+  local marker
+  marker="$(openshell_gateway_clean_marker)"
+  mkdir -p "$(dirname "${marker}")" && : > "${marker}"
+}
+
+clear_openshell_gateway_clean_marker() {
+  rm -f -- "$(openshell_gateway_clean_marker)"
+}
+
+# Succeed (and remove the marker) only when the marker was present and could
+# be removed: a marker that cannot be removed would outlive the gateway this
+# job is about to start.
+consume_openshell_gateway_clean_marker() {
+  local marker
+  marker="$(openshell_gateway_clean_marker)"
+  [ -f "${marker}" ] || return 1
+  rm -f -- "${marker}"
+}
+
+# Set by reap_orphaned_openshell when this process knows the host holds no
+# gateway, sandbox or store; start_fresh_openshell_gateway then skips its own
+# stop/reap/wipe. Reset whenever a gateway may have been started since.
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
 
 # prepare.sh calls this first so a prior job that skipped cleanup (runner
-# crash, timeout kill) cannot leak a gateway or sandbox into this job.
+# crash, timeout kill) cannot leak a gateway or sandbox into this job. When
+# the prior job's cleanup.sh recorded a complete teardown, the reap is
+# skipped. The marker is removed either way, before any gateway can start.
 reap_orphaned_openshell() {
+  OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+  if consume_openshell_gateway_clean_marker; then
+    echo "Previous job's cleanup tore the OpenShell gateway down; skipping the leftover reap"
+    OPENSHELL_GATEWAY_KNOWN_CLEAN=1
+    return 0
+  fi
+  if ! clear_openshell_gateway_clean_marker; then
+    echo "WARN: could not remove $(openshell_gateway_clean_marker)" >&2
+  fi
   echo "Reaping leftover OpenShell gateway/sandboxes from a previous job"
-  teardown_openshell_gateway
+  if teardown_openshell_gateway; then
+    OPENSHELL_GATEWAY_KNOWN_CLEAN=1
+  fi
 }
 
 # Reap a leftover job container from an abruptly killed prior job (runner
@@ -650,11 +787,26 @@ register_openshell_gateway() {
 }
 
 # Recreate the gateway process AND its store. A restart without the wipe
-# keeps the stale profile registry — the original bug.
+# keeps the stale profile registry — the original bug. The stop/reap/wipe is
+# skipped only when reap_orphaned_openshell already established in this
+# process that the host is clean and nothing has started a gateway since.
 start_fresh_openshell_gateway() {
-  stop_openshell_gateway
-  reap_openshell_sandboxes
-  wipe_openshell_gateway_store
+  # A gateway is about to run, so the clean marker must not outlive it.
+  if ! clear_openshell_gateway_clean_marker; then
+    echo "ERROR: could not remove $(openshell_gateway_clean_marker) before starting the gateway" >&2
+    return 1
+  fi
+  if [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN:-0}" = 1 ]; then
+    echo "OpenShell gateway state is already clean; skipping the stop/reap/wipe"
+  else
+    stop_openshell_gateway
+    reap_openshell_sandboxes || true
+    if ! wipe_openshell_gateway_store; then
+      echo "ERROR: could not wipe the OpenShell gateway store in $(openshell_state_root)" >&2
+      return 1
+    fi
+  fi
+  OPENSHELL_GATEWAY_KNOWN_CLEAN=0
 
   user_systemctl daemon-reload
   # start, not enable: the unit must not come back on reboot/linger.
@@ -712,8 +864,13 @@ pin_supervisor_image() {
 # Run before any OpenShell install: install.sh (re)starts the gateway unit,
 # and 0.1 refuses a v1 gateway.toml and cannot use 0.0.x state. Tear the
 # old gateway down with the still-installed CLI and write the v2 config.
+# Because the installer starts a gateway, the host is no longer known to be
+# clean afterwards: drop the clean marker and the in-process flag so
+# start_fresh_openshell_gateway does its full stop/reap/wipe.
 prepare_openshell_upgrade() {
-  teardown_openshell_gateway
+  OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+  clear_openshell_gateway_clean_marker || true
+  teardown_openshell_gateway || true
   pin_supervisor_image "$1"
 }
 

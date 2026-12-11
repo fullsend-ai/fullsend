@@ -305,6 +305,11 @@ if grep -qx "GITLAB_URL='${SELF_HOSTED}'" "${STATE}/env.0" \
 else
   fail "setup.sh env does not target ${SELF_HOSTED} with the shared token: $(tr '\n' '|' < "${STATE}/env.0")"
 fi
+if grep -Eqx "FULLSEND_COMMIT='([0-9a-f]{40}(-dirty)?|unknown)'" "${STATE}/env.0"; then
+  pass "create passes the checkout's fullsend commit to setup.sh"
+else
+  fail "setup.sh env has no FULLSEND_COMMIT: $(grep -v TOKEN "${STATE}/env.0" | tr '\n' '|')"
+fi
 if grep -rFq 'gitlab.com' "${STATE}" || grep -Fq 'gitlab.com' <<< "${RUN_OUT}"; then
   fail "gitlab.com appears in a self-hosted-only run"
 else

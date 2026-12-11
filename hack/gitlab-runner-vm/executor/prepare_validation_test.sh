@@ -397,6 +397,29 @@ run_marker_case "official runner image -> last-use marker written" \
 run_marker_case "other image -> no last-use marker" \
   "registry.example.com/img:latest" absent
 
+echo "== executor version marker (#10211) =="
+# prepare.sh logs the fullsend-version marker setup.sh writes beside it before
+# any validation, so even a job rejected for a missing image shows it.
+VERSION_DIR="${FAKE_HOME}/versioned-executor"
+mkdir -p "${VERSION_DIR}"
+cp "${PREPARE}" "${VERSION_DIR}/prepare.sh"
+# check_version_log <label> <expected line>
+check_version_log() {
+  local output
+  output=$(cd "${FAKE_HOME}" && env -u CUSTOM_ENV_CI_JOB_IMAGE bash "${VERSION_DIR}/prepare.sh" 2>&1)
+  if [ "$(printf '%s\n' "${output}" | head -n 1)" = "$2" ]; then
+    printf 'ok       %s\n' "$1"
+  else
+    printf 'FAIL     %s: got %s\n' "$1" "$(printf '%s' "${output}" | head -n 1)"
+    failures=$((failures + 1))
+  fi
+}
+check_version_log "missing marker logs unknown" "fullsend executor version: unknown"
+printf '%s\n' "${REV}" > "${VERSION_DIR}/fullsend-version"
+check_version_log "recorded commit is logged" "fullsend executor version: ${REV}"
+printf 'not a commit; rm -rf /\n' > "${VERSION_DIR}/fullsend-version"
+check_version_log "a malformed marker logs unknown" "fullsend executor version: unknown"
+
 if [ "${failures}" -ne 0 ]; then
   echo "${failures} case(s) failed" >&2
   exit 1
