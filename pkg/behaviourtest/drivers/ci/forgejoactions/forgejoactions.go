@@ -13,9 +13,10 @@
 // every artifact is read from the run that uploaded it, by the existing
 // Fullsend artifact names ("fullsend-<agent>", with an optional
 // ".matrix-<n>" suffix). Agent jobs are recognised by the same job names
-// as on GitHub Actions ("Harness run (<agent>)" for a custom harness and
-// the stage name, e.g. "Triage", for a built-in stage), matched by
-// suffix so a reusable-workflow caller prefix does not matter.
+// as on GitHub Actions ("Harness run (<agent>)" for a custom harness,
+// matched by suffix, and "Agent (<stage>)", "Coder (<stage>)" or the legacy
+// stage name such as "Triage" for a built-in stage, matched on the job's own
+// name), so a reusable-workflow caller prefix does not matter.
 //
 // The driver implements ci.RunLister, ci.EmptyMatrixWaiter, and
 // ci.AgentArtifactDownloader. It never delegates to the GitHub Actions or
@@ -496,23 +497,39 @@ func harnessJobSuffix(agent string) string {
 	return "Harness run (" + agent + ")"
 }
 
-// builtinRoleJobName returns the job name of a built-in stage ("Triage"
-// for "triage"), or "" when agent is not one.
-func builtinRoleJobName(agent string) string {
-	if agent != "" && slices.Contains(config.ValidAgentNames(), agent) {
-		return strings.ToUpper(agent[:1]) + agent[1:]
+// builtinRoleJobNames returns the job names of a run of a built-in stage:
+// the stage-matrix name ("Agent (triage)" for "triage", "Coder (code)" for
+// "code" and "fix") and the legacy static name ("Triage") that workflows
+// pinned to an older commit still use. It returns nil when agent is not a
+// built-in stage. See the githubactions driver for the naming.
+func builtinRoleJobNames(agent string) []string {
+	if agent == "" || !slices.Contains(config.ValidAgentNames(), agent) {
+		return nil
 	}
-	return ""
+	legacy := strings.ToUpper(agent[:1]) + agent[1:]
+	if agent == "code" || agent == "fix" {
+		return []string{"Coder (" + agent + ")", legacy}
+	}
+	return []string{"Agent (" + agent + ")", legacy}
+}
+
+// jobOwnName returns a job name without a reusable-workflow caller prefix
+// ("dispatch / Agent (triage)" → "Agent (triage)").
+func jobOwnName(name string) string {
+	if i := strings.LastIndex(name, " / "); i >= 0 {
+		return name[i+len(" / "):]
+	}
+	return name
 }
 
 // matchingAgentJobs returns every job of agent: its custom-harness matrix
 // job or its built-in stage job.
 func matchingAgentJobs(jobs []forge.WorkflowJob, agent string) []forge.WorkflowJob {
 	suffix := harnessJobSuffix(agent)
-	builtin := builtinRoleJobName(agent)
+	builtin := builtinRoleJobNames(agent)
 	var out []forge.WorkflowJob
 	for _, j := range jobs {
-		if strings.HasSuffix(j.Name, suffix) || (builtin != "" && strings.HasSuffix(j.Name, builtin)) {
+		if strings.HasSuffix(j.Name, suffix) || slices.Contains(builtin, jobOwnName(j.Name)) {
 			out = append(out, j)
 		}
 	}

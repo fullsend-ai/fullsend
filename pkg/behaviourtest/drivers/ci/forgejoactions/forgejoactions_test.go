@@ -523,6 +523,43 @@ func TestAgentArtifactNameMatches(t *testing.T) {
 	assert.False(t, agentArtifactNameMatches("fullsend-a.b", "fullsend-a.b"))
 }
 
+func TestBuiltinRoleJobNames(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, []string{"Agent (triage)", "Triage"}, builtinRoleJobNames("triage"))
+	assert.Equal(t, []string{"Coder (fix)", "Fix"}, builtinRoleJobNames("fix"))
+	assert.Nil(t, builtinRoleJobNames("pr-ping"))
+	assert.Nil(t, builtinRoleJobNames(""))
+
+	jobs := []forge.WorkflowJob{
+		{Name: "dispatch / Agent (triage)"}, {Name: "Triage"}, {Name: "dispatch / Agent (review)"},
+		{Name: "dispatch / Agent (${{ matrix.stage }})"}, {Name: "dispatch / Retriage"}, {Name: "Harness run (triage)"},
+	}
+	var names []string
+	for _, j := range matchingAgentJobs(jobs, "triage") {
+		names = append(names, j.Name)
+	}
+	assert.Equal(t, []string{"dispatch / Agent (triage)", "Triage", "Harness run (triage)"}, names)
+}
+
+// TestLegacyBuiltinJobIsAgentEvidence checks the failure and negative
+// paths against a workflow pinned to an older commit, whose built-in jobs
+// are named after the stage.
+func TestLegacyBuiltinJobIsAgentEvidence(t *testing.T) {
+	t.Parallel()
+	d, f := newDriver(t)
+	f.runs = []fakeRun{harnessRun(2, "failure", trigger)}
+	f.jobs[2] = []fakeJob{{Name: "Code", Status: "failure"}}
+	run, err := d.WaitForFailedHarnessAgent(ctx, "o", "r", "code", trigger)
+	require.NoError(t, err)
+	assert.Equal(t, 2, run.ID)
+
+	f.update(func(f *fakeForgejo) {
+		f.runs[0].Status = "success"
+		f.jobs[2] = []fakeJob{{Name: "Triage", Status: "success"}}
+	})
+	require.ErrorContains(t, d.AssertNoHarnessAgentArtifact(ctx, "o", "r", "triage", trigger), `job "Triage" found in workflow run 2`)
+}
+
 func harnessRun(id int, status string, created time.Time) fakeRun {
 	return fakeRun{ID: id, Workflow: "fullsend.yaml", Event: "issues", Status: status, Created: created}
 }
@@ -534,7 +571,7 @@ func TestWaitForHarnessAgent(t *testing.T) {
 		t.Parallel()
 		d, f := newDriver(t)
 		f.runs = []fakeRun{harnessRun(1, "success", trigger.Add(-time.Hour)), harnessRun(2, "success", trigger), harnessRun(3, "success", trigger)}
-		f.jobs[2] = []fakeJob{{Name: "dispatch / Triage", Status: "success"}}
+		f.jobs[2] = []fakeJob{{Name: "dispatch / Agent (triage)", Status: "success"}}
 		f.jobs[3] = []fakeJob{{Name: "dispatch / Harness run (other)", Status: "success"}}
 		run, err := d.WaitForHarnessAgent(ctx, "o", "r", "triage", trigger)
 		require.NoError(t, err)
@@ -617,7 +654,7 @@ func TestWaitForFailedHarnessAgent(t *testing.T) {
 	t.Parallel()
 	d, f := newDriver(t)
 	f.runs = []fakeRun{harnessRun(2, "failure", trigger)}
-	f.jobs[2] = []fakeJob{{Name: "Code", Status: "failure"}}
+	f.jobs[2] = []fakeJob{{Name: "Coder (code)", Status: "failure"}}
 
 	run, err := d.WaitForFailedHarnessAgent(ctx, "o", "r", "code", trigger)
 	require.NoError(t, err)
@@ -636,8 +673,8 @@ func TestAssertNoHarnessAgentArtifact(t *testing.T) {
 	t.Parallel()
 	d, f := newDriver(t)
 	f.runs = []fakeRun{harnessRun(1, "success", trigger.Add(-time.Hour)), harnessRun(2, "success", trigger), harnessRun(3, "skipped", trigger)}
-	f.jobs[1] = []fakeJob{{Name: "Triage", Status: "success"}}
-	f.jobs[2] = []fakeJob{{Name: "Triage", Status: "skipped"}, {Name: "Harness run (other)", Status: "success"}}
+	f.jobs[1] = []fakeJob{{Name: "Agent (triage)", Status: "success"}}
+	f.jobs[2] = []fakeJob{{Name: "Agent (triage)", Status: "skipped"}, {Name: "Harness run (other)", Status: "success"}}
 	require.NoError(t, d.AssertNoHarnessAgentArtifact(ctx, "o", "r", "triage", trigger))
 
 	f.update(func(f *fakeForgejo) {

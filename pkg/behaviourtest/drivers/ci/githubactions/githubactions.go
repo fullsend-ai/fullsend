@@ -1204,35 +1204,119 @@ func harnessJobSuffix(agent string) string {
 // dispatch job is still computing the matrix, where no such job exists yet.
 const harnessJobNameMarker = "Harness run ("
 
-// builtinRoleJobName returns the static job name reusable-dispatch.yml
-// assigns to one of fullsend's built-in stages (e.g. "Triage", "Code"),
-// or "" if agent is not one of config.ValidAgentNames(). Built-in stages
-// run as fixed per-role jobs, unlike a user-registered custom harness,
-// which runs as a single matrix job named "Harness run (<agent>)"
-// (harnessJobSuffix). Both forms are prefixed by the caller job id when
-// surfaced through the Jobs API (e.g. "dispatch / Triage", "dispatch /
-// Harness run (pr-ping)"), so matching uses HasSuffix either way.
+// builtinRoleJobName returns the job name reusable-dispatch.yml gives a
+// run of one of fullsend's built-in stages, or "" if agent is not one of
+// config.ValidAgentNames(). Built-in stages run in two stage-matrix jobs
+// named after the stage that ran: "Coder (<stage>)" for code and fix,
+// "Agent (<stage>)" for the others. When no stage is routed the job is
+// skipped under its unexpanded placeholder name ("Agent (${{ matrix.stage
+// }})"), which never matches. A user-registered custom harness runs as
+// "Harness run (<agent>)" (harnessJobSuffix). Both forms are prefixed by the
+// caller job id when surfaced through the Jobs API (e.g. "dispatch / Agent
+// (triage)", "dispatch / Harness run (pr-ping)"). Built-in jobs are matched
+// on the job's own name (isBuiltinRoleJob), which also accepts the legacy
+// static name (legacyBuiltinRoleJobName).
 func builtinRoleJobName(agent string) string {
 	for _, name := range config.ValidAgentNames() {
 		if name == agent && agent != "" {
-			return strings.ToUpper(agent[:1]) + agent[1:]
+			if agent == "code" || agent == "fix" {
+				return "Coder (" + agent + ")"
+			}
+			return "Agent (" + agent + ")"
 		}
 	}
 	return ""
 }
 
+// legacyBuiltinRoleJobName returns the static per-stage job name that
+// reusable-dispatch.yml used before the stage-matrix jobs (e.g. "Triage"),
+// or "" if agent is not a built-in stage. Workflows pinned to an older
+// commit still produce these jobs, and every run listed all six of them.
+func legacyBuiltinRoleJobName(agent string) string {
+	if builtinRoleJobName(agent) == "" {
+		return ""
+	}
+	return strings.ToUpper(agent[:1]) + agent[1:]
+}
+
+// builtinStageJobPrefix returns the name prefix of the stage-matrix job that
+// runs agent ("Agent (" or "Coder ("), or "" if agent is not a built-in.
+func builtinStageJobPrefix(agent string) string {
+	name := builtinRoleJobName(agent)
+	if name == "" {
+		return ""
+	}
+	return name[:strings.Index(name, "(")+1]
+}
+
+// jobOwnName returns a job name without the reusable-workflow caller
+// prefix the Jobs API adds ("dispatch / Agent (triage)" → "Agent (triage)").
+func jobOwnName(name string) string {
+	if i := strings.LastIndex(name, " / "); i >= 0 {
+		return name[i+len(" / "):]
+	}
+	return name
+}
+
+// isBuiltinRoleJob reports whether j is agent's built-in stage job under
+// its current name or its legacy static name. The job's own name must match
+// exactly, so a placeholder or another stage's job never does.
+func isBuiltinRoleJob(j forge.WorkflowJob, agent string) bool {
+	own := jobOwnName(j.Name)
+	return own != "" && (own == builtinRoleJobName(agent) || own == legacyBuiltinRoleJobName(agent))
+}
+
+// builtinStageUnresolved reports whether jobs does not yet show whether
+// built-in agent was scheduled. Route picks the stage, and only then does
+// the stage-matrix job appear: as agent's concrete job, or as the skipped
+// placeholder ("Agent (${{ matrix.stage }})") when another or no stage was
+// routed. A run of an older workflow lists every legacy static stage job
+// from the start, so seeing agent's legacy job settles it as well. For a
+// custom harness agent this is always false.
+func builtinStageUnresolved(jobs []forge.WorkflowJob, agent string) bool {
+	prefix := builtinStageJobPrefix(agent)
+	if prefix == "" {
+		return false
+	}
+	for _, j := range jobs {
+		own := jobOwnName(j.Name)
+		switch {
+		case isBuiltinRoleJob(j, agent):
+			return false
+		case strings.HasPrefix(own, prefix) && !strings.Contains(own, "${{"):
+			// The stage-matrix job expanded into another stage's job.
+			return false
+		case strings.HasPrefix(own, prefix) && j.Status == "completed":
+			// The unexpanded placeholder ended (skipped): Route routed no
+			// stage of this job. A placeholder that has not completed may
+			// still be waiting for Route.
+			return false
+		}
+	}
+	return true
+}
+
+// agentMatrixUnresolved reports whether a run's job list cannot yet show
+// whether agent runs in it: its custom-harness matrix has not resolved
+// (harnessMatrixUnresolved) or, for a built-in agent, its stage-matrix job
+// has not appeared (builtinStageUnresolved). Route and Harness dispatch
+// finish independently, so a visible harness row says nothing about the
+// built-in stage job, which only appears after Route completes.
+func agentMatrixUnresolved(jobs []forge.WorkflowJob, agent string) bool {
+	return harnessMatrixUnresolved(jobs) || builtinStageUnresolved(jobs, agent)
+}
+
 // matchAgentJob reports whether jobs contains the harness job for agent,
 // returning the matched job when found. agent may name either a
 // user-registered custom harness (job "Harness run (<agent>)") or one of
-// the built-in stages (job named after the stage, e.g. "Triage"); both
+// the built-in stages (job "Agent (<stage>)" or "Coder (<stage>)", e.g.
+// "Agent (triage)"; builtinRoleJobName); both
 // forms are checked (#7957).
 //
 // A single job list can contain both forms for the same agent name: a
-// built-in stage's static job exists on every run but is skipped (or, on
-// a concurrency-group cancellation unrelated to whether a same-named
-// custom harness matrix job actually ran, cancelled) when that trigger
-// did not schedule the stage, while a same-named user-registered custom
-// harness runs as a separate matrix job that can actually execute.
+// built-in stage's job can end weak (cancelled by its concurrency group,
+// for example) independently of a same-named user-registered custom
+// harness, which runs as a separate matrix job that can actually execute.
 // Scanning stops at the first match regardless of its state would let
 // job-list order alone decide the outcome: a built-in job that already
 // succeeded could shadow a same-named custom job that is still running or
@@ -1291,18 +1375,17 @@ func jobMatchTier(j forge.WorkflowJob) int {
 
 // matchingAgentJobs returns every job in jobs whose name matches the
 // harness job for agent — either a user-registered custom harness job
-// ("Harness run (<agent>)") or a built-in stage's static job (e.g.
-// "Triage") — per matchAgentJob's doc. Unlike matchAgentJob, which
+// ("Harness run (<agent>)") or a built-in stage's job (e.g.
+// "Agent (triage)") — per matchAgentJob's doc. Unlike matchAgentJob, which
 // collapses the list down to a single representative job for callers
 // that need one "best" match, this returns every match so a caller that
 // must not let one weak match (skipped or cancelled) shadow another can
 // inspect them independently (AssertNoHarnessAgentArtifact, #7996 review).
 func matchingAgentJobs(jobs []forge.WorkflowJob, agent string) []forge.WorkflowJob {
 	suffix := harnessJobSuffix(agent)
-	builtinSuffix := builtinRoleJobName(agent)
 	var matches []forge.WorkflowJob
 	for _, j := range jobs {
-		if strings.HasSuffix(j.Name, suffix) || (builtinSuffix != "" && strings.HasSuffix(j.Name, builtinSuffix)) {
+		if strings.HasSuffix(j.Name, suffix) || isBuiltinRoleJob(j, agent) {
 			matches = append(matches, j)
 		}
 	}
@@ -1311,8 +1394,8 @@ func matchingAgentJobs(jobs []forge.WorkflowJob, agent string) []forge.WorkflowJ
 
 // isWeakJobMatch reports whether j is a completed job that was either
 // skipped (the built-in stage wasn't scheduled for this trigger) or
-// cancelled. A built-in static job and a same-named custom harness
-// matrix job run in distinct concurrency groups, so the static job's
+// cancelled. A built-in stage job and a same-named custom harness
+// matrix job run in distinct concurrency groups, so the stage job's
 // cancellation says nothing about whether the matrix job executed
 // (#7957 review, fifth pass): matchAgentJob must let a stronger
 // (pending, successful, or genuinely failed) match found elsewhere in
@@ -1323,11 +1406,11 @@ func isWeakJobMatch(j forge.WorkflowJob) bool {
 }
 
 // isBuiltinRoleMatch reports whether job matched agent through its
-// built-in stage name (e.g. "Triage", builtinRoleJobName) rather than
+// built-in stage job name (e.g. "Agent (triage)", builtinRoleJobName) rather than
 // through the user-registered custom-harness matrix job name
 // ("Harness run (<agent>)", harnessJobSuffix). The built-in stage and a
-// same-named custom harness run in distinct jobs — one static, one a
-// matrix entry computed by the independent Harness dispatch job — so the
+// same-named custom harness run in distinct jobs — one routed by the route
+// job, one a matrix entry computed by the independent Harness dispatch job — so the
 // built-in job's own conclusion, whatever it is (success, a genuine
 // failure, or a weak skip/cancel), says nothing about whether a custom
 // harness job will also appear for this run until the matrix itself
@@ -1527,9 +1610,9 @@ func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, o
 		hasJob, job, err := d.runHasAgentJob(ctx, owner, repo, r.ID, agent)
 		lookupErrs.record(ctx, err)
 		// builtinRoleJobName (#7957) means hasJob is also true for a
-		// built-in stage's job that exists on every run but was skipped
-		// for this particular trigger (e.g. the workflow schedules a
-		// "Fix" job that only runs conditionally). The run's overall
+		// built-in stage's job that did not run to completion for this
+		// trigger (e.g. a "Coder (fix)" job cancelled by its concurrency
+		// group). The run's overall
 		// failure can come entirely from a sibling job in that case, so
 		// only attribute it to agent when agent's own job actually ran
 		// and concluded a real failure.
@@ -1597,8 +1680,8 @@ func (d *Driver) WaitForHarnessAgentRound(ctx context.Context, owner, repo, agen
 // absence from its current job list does not yet rule out scheduling, so a
 // later, already-resolved run must not be allowed to win selection instead
 // (#7957 review). The same unresolved-matrix interval also applies when
-// matchAgentJob reports a match on a built-in stage job (e.g. "Triage"):
-// that static job exists on every run regardless of whether a same-named
+// matchAgentJob reports a match on a built-in stage job (e.g. "Agent
+// (triage)"): that job is routed independently of whether a same-named
 // custom harness matrix job will later run on this candidate, so its
 // conclusion — skipped, cancelled, a success, or a genuine failure — does
 // not rule out scheduling until either the run terminates or its matrix
@@ -1639,7 +1722,7 @@ func (d *Driver) harnessRoundPollOnce(ctx context.Context, remaining time.Durati
 			return nil, false, nil
 		}
 		hasJob, job := matchAgentJob(jobs, agent)
-		matrixUnresolved := r.Status != "completed" && harnessMatrixUnresolved(jobs)
+		matrixUnresolved := r.Status != "completed" && agentMatrixUnresolved(jobs, agent)
 		if !hasJob {
 			if matrixUnresolved {
 				// The dispatch job that computes this run's matrix has
@@ -1654,8 +1737,8 @@ func (d *Driver) harnessRoundPollOnce(ctx context.Context, remaining time.Durati
 			continue
 		}
 		if matrixUnresolved && (isWeakJobMatch(job) || isBuiltinRoleMatch(job, agent)) {
-			// matchAgentJob matched a built-in stage's static job — e.g.
-			// "Triage" — which exists on every run independent of whether
+			// matchAgentJob matched a built-in stage's job — e.g.
+			// "Agent (triage)" — which is routed independently of whether
 			// a same-named custom harness matrix job will run on this
 			// candidate. Until the matrix resolves or the run terminates,
 			// that job's conclusion does not rule out scheduling here,
@@ -1753,7 +1836,7 @@ func workflowRunNewer(a, b forge.WorkflowRun) bool {
 // as inconclusive (return true) so the caller keeps polling instead of
 // fail-fasting on incomplete information. The same inconclusive treatment
 // applies when the only match is a skipped or cancelled built-in stage job
-// (e.g. "Triage") on a still-executing candidate whose matrix has not
+// (e.g. "Agent (triage)") on a still-executing candidate whose matrix has not
 // resolved: a same-named custom harness matrix job can still appear on it
 // (matchAgentJob doc), so that conclusion alone does not yet rule the
 // candidate out as superseding (#7957 review, third pass — mirrors
@@ -1780,12 +1863,12 @@ func (d *Driver) hasSupersedingAgentRun(ctx context.Context, owner, repo, agent 
 			if job.Status != "completed" || job.Conclusion == "success" {
 				return true
 			}
-			if (isWeakJobMatch(job) || isBuiltinRoleMatch(job, agent)) && other.Status != "completed" && harnessMatrixUnresolved(jobs) {
+			if (isWeakJobMatch(job) || isBuiltinRoleMatch(job, agent)) && other.Status != "completed" && agentMatrixUnresolved(jobs, agent) {
 				return true
 			}
 			continue
 		}
-		if other.Status != "completed" && harnessMatrixUnresolved(jobs) {
+		if other.Status != "completed" && agentMatrixUnresolved(jobs, agent) {
 			return true
 		}
 	}
@@ -1800,7 +1883,7 @@ func (d *Driver) hasSupersedingAgentRun(ctx context.Context, owner, repo, agent 
 // Detection is artifact-first: the fullsend action uploads the agent's
 // artifact with `if: always()`, so it exists for failed
 // runs too, and it is the only signal that works for both standard stage
-// jobs (named e.g. "Code"/"Fix") and custom-harness matrix jobs (named
+// jobs (named e.g. "Coder (code)"/"Coder (fix)") and custom-harness matrix jobs (named
 // "Harness run (<agent>)"). The job-name scan is a fallback for
 // custom-harness runs that failed before uploading the artifact.
 //
@@ -2008,7 +2091,7 @@ func classifyJobsError(status string, err error) jobsReadOutcome {
 // trigger time into counted dispatches and pending runs. A run is pending
 // when its agent job exists but has not completed, or when the run itself
 // is still executing and the agent's job has not appeared yet. It is also
-// pending when the only match is a built-in stage job (e.g. "Triage") on a
+// pending when the only match is a built-in stage job (e.g. "Agent (triage)") on a
 // still-executing run whose matrix has not resolved yet, regardless of
 // that job's conclusion (skipped, cancelled, a success, or a genuine
 // failure): a same-named custom harness matrix job can still appear on
@@ -2069,7 +2152,7 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 		switch {
 		case hasJob && job.Status != "completed":
 			pending++
-		case hasJob && r.Status != "completed" && harnessMatrixUnresolved(jobs) && (isWeakJobMatch(job) || isBuiltinRoleMatch(job, agent)):
+		case hasJob && r.Status != "completed" && agentMatrixUnresolved(jobs, agent) && (isWeakJobMatch(job) || isBuiltinRoleMatch(job, agent)):
 			pending++
 		case hasJob && !isConcurrencySuperseded(job.Conclusion):
 			count++
@@ -2254,7 +2337,7 @@ func (d *Driver) AssertNoHarnessAgentArtifact(ctx context.Context, owner, repo, 
 		}
 		// Every matching job is inspected independently here, rather than
 		// through matchAgentJob's single "best" match: a job list can
-		// contain both a skipped built-in stage job (e.g. "Triage") and a
+		// contain both a skipped built-in stage job (e.g. "Agent (triage)") and a
 		// cancelled same-named custom harness matrix job for the same
 		// agent, and matchAgentJob's tie-break — which treats skipped and
 		// cancelled as equally "weak" for the fail-fast/superseding paths

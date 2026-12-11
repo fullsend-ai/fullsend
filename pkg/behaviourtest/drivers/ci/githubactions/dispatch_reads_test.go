@@ -266,7 +266,7 @@ func TestCountHarnessDispatches_WaitingRunHoldsCompletedAgentJob(t *testing.T) {
 func TestCountHarnessDispatches_CompletedRunJobsBecomeVisible(t *testing.T) {
 	t.Parallel()
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for _, firstJob := range []string{"dispatch / Route", "dispatch / Harness run (${{ matrix.agent }})", "dispatch / Fix", "dispatch / Harness run (fix)"} {
+	for _, firstJob := range []string{"dispatch / Route", "dispatch / Harness run (${{ matrix.agent }})", "dispatch / Coder (fix)", "dispatch / Fix", "dispatch / Harness run (fix)"} {
 		t.Run(firstJob, func(t *testing.T) {
 			client := newDispatchReadsClient(after)
 			run := client.WorkflowRunsList["org/repo/fullsend.yaml"][31]
