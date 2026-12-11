@@ -35,7 +35,8 @@ import (
 //     final error is a GitHub 5xx the client gave up on or an HTTP/2
 //     CANCEL stream reset — the subprocess counterpart of the
 //     gh.IsServerError rule below, since the typed error does not
-//     cross the process boundary (#9497)), a not-dispatched
+//     cross the process boundary (#9497) — or a 404 on the fresh
+//     repo's git data or secrets public key (#10324)), a not-dispatched
 //     timeout whose workflow never ran in a repo installed fresh for
 //     the scenario (steps.CollectFailureLogs, #9779), a Cloudflare
 //     preview-mint deploy that still hit a transient Cloudflare API
