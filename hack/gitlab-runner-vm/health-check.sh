@@ -14,7 +14,11 @@
 #      status and paused flag, and for jobs that failed with a runner system
 #      failure in the last FULLSEND_HEALTH_JOB_WINDOW_MIN minutes, looking up
 #      at most 20 of them in the project jobs API (a broken
-#      secret store or executor shows up there first).
+#      secret store or executor shows up there first). Also counts the
+#      runner's jobs outside the `agent` stage (polls, the dispatcher and
+#      other control jobs) in the last FULLSEND_HEALTH_CONTROL_WINDOW_MIN
+#      minutes, per project: those belong on general-purpose runners
+#      (gitlab.control_runner_tags), not on the agent runners.
 #
 # It changes nothing on the VMs or in GitLab. Run it on a schedule and alert
 # on a non-zero exit to find a broken runner before users do.
@@ -47,6 +51,10 @@
 #                  serves every VM. Without it, each VM's own runner is found
 #                  by its description (<namespace>/<vm>).
 #   FULLSEND_HEALTH_JOB_WINDOW_MIN — minutes of failed jobs to look at (60)
+#   FULLSEND_HEALTH_CONTROL_WINDOW_MIN — minutes of jobs to scan for
+#                  non-agent jobs (60)
+#   FULLSEND_HEALTH_CONTROL_WARN — non-agent jobs in that window that warn
+#                  (1; 0 never warns)
 #   FULLSEND_HEALTH_SSH_TIMEOUT_SEC — seconds allowed per VM probe (180)
 #   VM_USER      — OpenShift VM login user (default: fedora)
 #   FULLSEND_HEALTH_DISK_WARN_GIB, FULLSEND_HEALTH_DISK_FAIL_GIB,
@@ -68,6 +76,9 @@ GITLAB_URL="${GITLAB_URL:-}"
 RUNNER_IDS="${RUNNER_IDS:-}"
 VM_USER="${VM_USER:-fedora}"
 JOB_WINDOW_MIN="${FULLSEND_HEALTH_JOB_WINDOW_MIN:-60}"
+CONTROL_WINDOW_MIN="${FULLSEND_HEALTH_CONTROL_WINDOW_MIN:-60}"
+CONTROL_WARN="${FULLSEND_HEALTH_CONTROL_WARN:-1}"
+MAX_CONTROL_PAGES=20
 SSH_TIMEOUT_SEC="${FULLSEND_HEALTH_SSH_TIMEOUT_SEC:-180}"
 PREFIX="fullsend-gitlab-runner"
 MAX_JOB_LOOKUPS=20
@@ -106,7 +117,10 @@ for tool in timeout base64; do
   command -v "${tool}" >/dev/null 2>&1 || config_error "${tool} is required on this machine (GNU coreutils) but is not on PATH"
 done
 
-for v in JOB_WINDOW_MIN SSH_TIMEOUT_SEC; do
+if ! [[ "${CONTROL_WARN}" =~ ^[0-9]+$ ]]; then
+  config_error "FULLSEND_HEALTH_CONTROL_WARN must be a non-negative integer (got: ${CONTROL_WARN})"
+fi
+for v in JOB_WINDOW_MIN SSH_TIMEOUT_SEC CONTROL_WINDOW_MIN; do
   if ! [[ "${!v}" =~ ^[1-9][0-9]*$ ]]; then
     config_error "${v} must be a positive integer (got: ${!v})"
   fi
@@ -297,6 +311,96 @@ for j in in_window[:limit]:
     report "${target}" system_failures WARN "checked ${total} of ${in_window}$([ "${page_full}" = "1" ] && echo '+') failed job(s) in the last ${JOB_WINDOW_MIN}m: none a runner system failure, the rest not checked (shorten FULLSEND_HEALTH_JOB_WINDOW_MIN to cover them)"
   else
     report "${target}" system_failures OK "${total} failed job(s) in the last ${JOB_WINDOW_MIN}m, none a runner system failure"
+  fi
+  check_control_jobs "${target}" "${id}"
+}
+
+# check_control_jobs <target> <runner_id> — jobs on this runner outside the
+# `agent` stage in the last CONTROL_WINDOW_MIN minutes, by project. Only
+# agent jobs (triage, review, fix and the rest) need these runners; polls,
+# the dispatcher and other control jobs take a job slot and the full sandbox
+# setup here, and belong on general-purpose runners: set
+# gitlab.control_runner_tags in repos.yaml and re-run `fullsend repos install`.
+# Pages through the runner's jobs, newest first, until one was created
+# before the window or MAX_CONTROL_PAGES pages of 100 are read.
+check_control_jobs() {
+  local target="$1" id="$2" page=1 page_json pages="" summary total more
+  while [ "${page}" -le "${MAX_CONTROL_PAGES}" ]; do
+    # A failed request is reported below without gl_curl's stderr, so
+    # nothing about the request reaches the output.
+    if ! page_json=$(gl_curl "${GITLAB_URL}/api/v4/runners/${id}/jobs?order_by=id&sort=desc&per_page=100&page=${page}" 2>/dev/null); then
+      report "${target}" control_jobs FAIL "could not list runner ${id}'s jobs from GitLab"
+      return
+    fi
+    pages+="${page_json}"$'\n'
+    # Stop at a short page or at the first job created before the window.
+    # A Python traceback on bad JSON counts as "stop"; the parse below
+    # reports the unreadable list.
+    more=$(printf '%s' "${page_json}" | python3 -c '
+import json, sys
+from datetime import datetime, timedelta, timezone
+cutoff = datetime.now(timezone.utc) - timedelta(minutes=int(sys.argv[1]))
+jobs = json.load(sys.stdin)
+old = any(j.get("created_at") and datetime.fromisoformat(j["created_at"].replace("Z", "+00:00")) < cutoff for j in jobs)
+print("yes" if len(jobs) >= 100 and not old else "no")
+' "${CONTROL_WINDOW_MIN}" 2>/dev/null) || more=no
+    [ "${more}" = "yes" ] || break
+    page=$((page + 1))
+  done
+  # In: the pages' JSON, one after another; out: "TOTAL <n> <1 if the page cap was hit>",
+  # then "<count>\t<project>\t<stage:name count, ...>" for each project,
+  # busiest first. A Python traceback on bad JSON is replaced by the FAIL
+  # just below.
+  if ! summary=$(printf '%s' "${pages}" | python3 -c '
+import json, sys
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+window, capped = int(sys.argv[1]), sys.argv[2] == "1"
+cutoff = datetime.now(timezone.utc) - timedelta(minutes=window)
+by_project, kinds = Counter(), defaultdict(Counter)
+data, pos, pages = sys.stdin.read(), 0, []
+dec = json.JSONDecoder()
+while True:
+    while pos < len(data) and data[pos].isspace():
+        pos += 1
+    if pos >= len(data):
+        break
+    page, pos = dec.raw_decode(data, pos)
+    pages.append(page)
+for page in pages:
+    for j in page:
+        created = j.get("created_at")
+        if not created or datetime.fromisoformat(created.replace("Z", "+00:00")) < cutoff:
+            continue
+        if (j.get("stage") or "") == "agent":
+            continue
+        p = (j.get("project") or {}).get("path_with_namespace") or "project %s" % ((j.get("project") or {}).get("id") or "?")
+        by_project[p] += 1
+        kinds[p]["%s:%s" % (j.get("stage") or "?", j.get("name") or "?")] += 1
+print("TOTAL", sum(by_project.values()), 1 if capped else 0)
+for p, n in by_project.most_common():
+    detail = ", ".join("%s %d" % (k, c) for k, c in kinds[p].most_common(3))
+    print("%d\t%s\t%s" % (n, p, detail))
+' "${CONTROL_WINDOW_MIN}" "$([ "${page}" -gt "${MAX_CONTROL_PAGES}" ] && echo 1 || echo 0)" 2>/dev/null); then
+    report "${target}" control_jobs FAIL "GitLab returned an unreadable job list for runner ${id}"
+    return
+  fi
+  local tag count capped projects="" n p kinds nproj=0
+  read -r tag count capped <<<"$(printf '%s\n' "${summary}" | head -n 1)"
+  if [ "${tag}" != "TOTAL" ] || ! [[ "${count}" =~ ^[0-9]+$ ]]; then
+    report "${target}" control_jobs FAIL "GitLab returned an unreadable job list for runner ${id}"
+    return
+  fi
+  while IFS=$'\t' read -r n p kinds; do
+    [ -n "${p}" ] || continue
+    nproj=$((nproj + 1))
+    projects+="${projects:+; }${p} ${n} (${kinds})"
+  done <<<"$(printf '%s\n' "${summary}" | tail -n +2)"
+  total="${count}$([ "${capped}" = "1" ] && echo '+')"
+  if [ "${CONTROL_WARN}" -gt 0 ] && [ "${count}" -ge "${CONTROL_WARN}" ]; then
+    report "${target}" control_jobs WARN "${total} non-agent job(s) from ${nproj} project(s) in the last ${CONTROL_WINDOW_MIN}m; move them with gitlab.control_runner_tags: ${projects}"
+  else
+    report "${target}" control_jobs OK "${total} non-agent job(s) in the last ${CONTROL_WINDOW_MIN}m${projects:+: ${projects}}"
   fi
 }
 

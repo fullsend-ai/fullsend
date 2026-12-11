@@ -66,6 +66,10 @@ url="${*: -1}"
 path="${url#*/api/v4/}"
 path="${path%%\?*}"
 f="${STUB}/api/${path//\//_}"
+# A paged request reads <file>.page<N> when that exists.
+if [[ "${url}" =~ [?\&]page=([0-9]+) ]] && [ -f "${f}.page${BASH_REMATCH[1]}" ]; then
+  f="${f}.page${BASH_REMATCH[1]}"
+fi
 [ -f "${f}" ] || exit 22
 cat "${f}"
 EOF
@@ -205,6 +209,59 @@ if grep -q 'could not list VMs' <<<"${ERR}"; then pass "oc failure is explained"
 # --- GitLab checks ---
 
 GL=(GL_TOKEN=glpat-test GITLAB_URL=https://gitlab.example.com)
+
+# --- control_jobs: jobs outside the agent stage on the agent runners ---
+reset_fixture
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 control_jobs OK "0 non-agent job(s)" "no jobs on the runner is OK"
+
+reset_fixture
+python3 - >"${STUB}/api/runners_42_jobs" <<'PY'
+import json
+from datetime import datetime, timedelta, timezone
+now = datetime.now(timezone.utc)
+t = lambda m: (now - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+def job(i, stage, name, project, age):
+    return {"id": i, "stage": stage, "name": name, "created_at": t(age), "project": {"id": i, "path_with_namespace": project}}
+print(json.dumps([
+    job(10, "poll", "fullsend event poll", "group/alpha", 5),
+    job(9, "poll", "fullsend slash poll", "group/alpha", 10),
+    job(8, "poll", "fullsend event poll", "group/alpha", 15),
+    job(7, "dispatch", "fullsend-dispatcher", "group/beta", 20),
+    job(6, "agent", "review", "group/alpha", 25),
+    job(5, "agent", "fix", "group/gamma", 30),
+    job(4, "poll", "fullsend event poll", "group/delta", 120),
+]))
+PY
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect_rc 0 "non-agent jobs warn but exit 0"
+expect runner/42 control_jobs WARN "4 non-agent job(s) from 2 project(s)" "poll and dispatch jobs on the agent runner warn"
+expect runner/42 control_jobs WARN "group/alpha 3 (poll:fullsend event poll 2, poll:fullsend slash poll 1)" "the busiest project is listed first with its job kinds"
+if printf '%s\n' "${OUT}" | grep -q 'group/delta\|group/gamma'; then
+  fail "a job outside the window or an agent job was counted: ${OUT}"
+else
+  pass "agent jobs and jobs before the window are not counted"
+fi
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42 FULLSEND_HEALTH_CONTROL_WARN=0
+expect runner/42 control_jobs OK "group/beta 1" "FULLSEND_HEALTH_CONTROL_WARN=0 reports without warning"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42 FULLSEND_HEALTH_CONTROL_WARN=x
+expect_rc 2 "a non-numeric FULLSEND_HEALTH_CONTROL_WARN is a config error"
+
+# More than one page of jobs in the window: every page up to the first job
+# before the window is read.
+reset_fixture
+python3 - "${STUB}/api/runners_42_jobs" <<'PY'
+import json, sys
+from datetime import datetime, timedelta, timezone
+now = datetime.now(timezone.utc)
+t = lambda m: (now - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+p1 = [{"id": 1000 - i, "stage": "poll", "name": "fullsend event poll", "created_at": t(1), "project": {"id": 1, "path_with_namespace": "group/busy"}} for i in range(100)]
+p2 = [{"id": 800 - i, "stage": "poll", "name": "fullsend event poll", "created_at": t(2 if i < 5 else 500), "project": {"id": 1, "path_with_namespace": "group/busy"}} for i in range(100)]
+open(sys.argv[1] + ".page1", "w").write(json.dumps(p1))
+open(sys.argv[1] + ".page2", "w").write(json.dumps(p2, indent=1))
+PY
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 control_jobs WARN "105 non-agent job(s)" "jobs on later pages of the window are counted"
 
 # Tabs and newlines in text from GitLab must not break the TSV line format.
 reset_fixture

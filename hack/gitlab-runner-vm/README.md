@@ -783,6 +783,7 @@ code; the `FAIL` lines say which VM and what to do.
 | `gitlab_verify` | `gitlab-runner verify` does not report the runner valid | check the registration in GitLab; recreate the VM if it was removed |
 | `gitlab_status` | GitLab reports the runner offline or stale (FAIL), or paused or never contacted (WARN) | unpause it after maintenance, or check the VMs |
 | `system_failures` | a job failed with `runner_system_failure` in the last `FULLSEND_HEALTH_JOB_WINDOW_MIN` minutes (60) | look at the linked job, then at that runner's `secret_store` and `executor_paths` |
+| `control_jobs` | at least `FULLSEND_HEALTH_CONTROL_WARN` (1) jobs outside the `agent` stage (polls, the dispatcher and other control jobs) ran on the runner in the last `FULLSEND_HEALTH_CONTROL_WINDOW_MIN` minutes (60, WARN); the detail lists each project with its job count and kinds, busiest first | ask the project to set `gitlab.control_runner_tags` to a general-purpose runner tag in `repos.yaml`, keep `gitlab.agent_runner_tags` on this runner, and re-run `fullsend repos install`; see [GitLab runner tag overlap](../../docs/cli/repos.md#gitlab-runner-tag-overlap) |
 
 The probe never writes a Podman secret: it parses the two secret files
 instead of running the create/rm probe `prepare.sh` uses, so it is safe to
