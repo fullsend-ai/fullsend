@@ -164,10 +164,24 @@ func RunGitHubSetupWithOpts(
 //     peer". Observed: on create blob, while committing scaffold files.
 //     Other reset codes, connection resets and unexpected EOFs have not
 //     been observed here and stay scenario.
+//   - "setup: github not found on fresh repo" — GitHub answered 404 on
+//     the just-created repo, which the suite had already confirmed
+//     visible, while setup wrote git data or read the Actions secrets
+//     public key. The line must end in the client's "github api: 404
+//     Not Found" directly after one of the step prefixes the forge
+//     client prints for those calls: "create blob for <path>: " (with
+//     or without the inner "create blob: "), "create tree: ",
+//     "create commit: ", "update ref: " or "get public key: ".
+//     Observed: 404s on create blob, create commit and get public key
+//     in four orgs at once (#10324). A 404 that persists, such as an
+//     App not installed on the repo, fails the infrastructure retry
+//     too, so it is still reported, labelled infrastructure.
 //
-// A GitHub 4xx, a validation error, a panic, or any other message
-// matches neither pattern and stays scenario, so a real `github setup`
-// regression still fails the run without the automatic retry.
+// Any other GitHub 4xx — including a 404 on another step, such as a
+// repo lookup or an App installation — a validation error, a panic, or
+// any other message matches no pattern and stays scenario, so a real
+// `github setup` regression still fails the run without the automatic
+// retry.
 var githubSetupTransientSignatures = []struct {
 	re     *regexp.Regexp
 	reason string
@@ -181,6 +195,12 @@ var githubSetupTransientSignatures = []struct {
 	{
 		re:     regexp.MustCompile(`\bstream error: stream ID \d+; CANCEL; received from peer\b`),
 		reason: "setup: github stream reset",
+	},
+	{
+		re: regexp.MustCompile(`(?:^|: )(?:create blob for [^:]+: (?:create blob: )?|` +
+			`create tree: |create commit: |update ref: |get public key: )` +
+			`github api: 404 Not Found$`),
+		reason: "setup: github not found on fresh repo",
 	},
 }
 

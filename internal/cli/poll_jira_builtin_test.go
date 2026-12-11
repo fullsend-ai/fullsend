@@ -606,7 +606,11 @@ func TestNewJiraBuiltinResolver_TokenAuth(t *testing.T) {
 	var requests atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		auth.Store(r.Header.Get("Authorization"))
+		// Only the REST lookup carries the token; the git-protocol
+		// fallback that follows its failure is anonymous.
+		if strings.HasPrefix(r.URL.Path, "/api/v3/") {
+			auth.Store(r.Header.Get("Authorization"))
+		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	t.Cleanup(srv.Close)

@@ -37,7 +37,7 @@ CONTAINER_NAME="runner-${JOB_ID}"
 # job-controlled and must be treated as untrusted. Resolve each path before
 # comparing: a plain prefix test accepts "${HOME}/builds-evil" and lets
 # "${HOME}/builds/../.config/openshell" escape the intended root, and the
-# resolved path is what podman bind-mounts (and relabels, via :z).
+# resolved path is what podman bind-mounts.
 # Roots are derived from ${HOME} so the executor works on any cloud image
 # whose default user is not "fedora".
 BUILDS_ROOT="${HOME}/builds"
@@ -206,6 +206,14 @@ if [ -x /usr/local/bin/gitlab-runner ]; then
   GITLAB_RUNNER_MOUNT=(-v /usr/local/bin/gitlab-runner:/usr/local/bin/gitlab-runner:ro)
 fi
 
+# The builds and cache trees are mounted without :z. On every container start,
+# :z made podman walk and relabel the whole tree, about 2.2 s per job on a
+# tree of about 188k files (#10225). Instead, label_job_dirs in setup.sh labels
+# both roots container_file_t:s0 once at provisioning, and new entries inherit
+# that label. label=level:s0 runs the container at the same level as that
+# shared label. Under the default per-container MCS level, files a job
+# creates would carry that job's categories, and the next job could not read
+# them.
 echo "Creating container: ${CONTAINER_NAME}"
 # Record the name before creating it: if prepare.sh dies between create and
 # the write, cleanup.sh has no way to find the container and it leaks.
@@ -216,10 +224,11 @@ podman create \
   --pids-limit 4096 \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
+  --security-opt=label=level:s0 \
   --env XDG_CACHE_HOME=/tmp/cache \
   --entrypoint "" \
-  -v "${BUILDS_DIR}:${BUILDS_DIR}:z" \
-  -v "${CACHE_DIR}:${CACHE_DIR}:z" \
+  -v "${BUILDS_DIR}:${BUILDS_DIR}" \
+  -v "${CACHE_DIR}:${CACHE_DIR}" \
   "${OPENSHELL_MOUNT[@]}" \
   "${GITLAB_RUNNER_MOUNT[@]}" \
   -- "${IMAGE}" \

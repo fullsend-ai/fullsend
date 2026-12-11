@@ -402,7 +402,10 @@ the checked-out ref and keeps its registration:
   the value to `os-update.sh` and warns. Release
   the runner first (see
   [Daily Fedora package updates](#daily-fedora-package-updates)), then
-  re-run.
+  re-run;
+- the SELinux labels on `~/builds` and `~/cache`, set once instead of `:z`
+  per job (see [SELinux labels on the builds and cache
+  trees](#selinux-labels-on-the-builds-and-cache-trees)).
 
 Upgrade one VM at a time so the rest of the fleet keeps taking jobs:
 
@@ -578,6 +581,10 @@ keeps its current OpenShell version and gateway config.
   (outage, rate limit, or egress policy). Retry the job; no VM change is
   needed. Commits on `main` that were verified once are cached under
   `~/.local/state/fullsend/verified-revisions` to avoid repeat API calls.
+  Images verified once (the GHCR digest lookup and the pin fetched at their
+  commit) are cached by content digest under
+  `~/.local/state/fullsend/verified-image-pins`, so a job that reuses an
+  image skips those requests. Only successes are cached.
 - `reports OpenShell X, but the Fullsend commit it was built from pins Y`:
   the image's CLI does not match its source commit. Rebuild the image.
 - `pins OpenShell X, but this runner supports OpenShell 0.1.0 or newer`: the
@@ -822,6 +829,37 @@ for d in /var/tmp/container_images*; do
   fi
   [ -z "$recent" ] && rm -rf -- "$d"
 done
+```
+
+## SELinux labels on the builds and cache trees
+
+`prepare.sh` bind-mounts `~/builds` and `~/cache` into the job container
+without `:z`. With `:z`, podman walked and relabelled the whole tree on every
+container start, about 2.2 s per job on a large builds tree (#10225).
+SELinux stays enforcing. Instead, `setup.sh` labels both trees
+`container_file_t:s0` once:
+
+- `label_job_dirs` in [`setup.sh`](setup.sh) resolves each root with
+  `realpath -m`, as `prepare.sh` does, so a `HOME` that is a symlink still
+  labels the paths the container mounts. When `semanage` is installed
+  (`policycoreutils-python-utils`), it adds a persistent file-context rule
+  for the resolved path at level `s0` and runs `restorecon -RF`. Without `semanage`, it
+  falls back to `chcon`. A full filesystem relabel undoes `chcon` labels, so
+  re-run `setup.sh` after one.
+- Job containers run with `--security-opt=label=level:s0`. Files they create
+  inherit `container_file_t` at level `s0`, so the next job can read them.
+  With the default per-container MCS level, they would carry that
+  job's categories instead.
+- The credentials mount (`:ro,z`) keeps `:z`. It is a small staging
+  directory, so relabelling it per job is cheap.
+
+Existing VMs converge when `setup.sh` is re-run per
+[Upgrading an existing fleet](#upgrading-an-existing-fleet). That re-run
+labels the trees and installs the `prepare.sh` without `:z`. The recursive
+relabel resets files left by earlier jobs. To check a VM:
+
+```bash
+ls -dZ ~/builds ~/cache   # expect ...:container_file_t:s0
 ```
 
 ## Disk / image prune

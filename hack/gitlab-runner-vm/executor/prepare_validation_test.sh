@@ -2,9 +2,9 @@
 # Fixture test for prepare.sh's bind-mount path validation.
 #
 # CUSTOM_ENV_CI_BUILDS_DIR and CUSTOM_ENV_CI_CACHE_DIR are job-controlled, and
-# their values are passed to `podman create -v` (which also relabels the host
-# tree via :z). A plain prefix test accepts "<root>-evil" and lets "<root>/.."
-# escape, so these cases are asserted directly.
+# their values are passed to `podman create -v`. A plain prefix test accepts
+# "<root>-evil" and lets "<root>/.." escape, so these cases are asserted
+# directly.
 #
 # Usage: hack/gitlab-runner-vm/executor/prepare_validation_test.sh
 set -uo pipefail
@@ -324,6 +324,40 @@ if [ -n "${prune_line}" ] && [ -n "${probe_line}" ] && [ -n "${pull_line}" ] &&
 else
   printf 'FAIL     call order: prune=%s probe=%s pull=%s, want prune < probe < pull\n' \
     "${prune_line:-none}" "${probe_line:-none}" "${pull_line:-none}"
+  failures=$((failures + 1))
+fi
+
+echo "== podman create mounts =="
+# The builds and cache trees are labelled once by setup.sh (#10225): :z on
+# these mounts would relabel the whole tree on every start. The container
+# runs at level s0 so files it writes stay readable by the next job.
+real_home=$(realpath -m -- "${FAKE_HOME}")
+create_call=" $(grep '^podman create ' "${CALL_LOG}" | head -n 1) "
+create_problem=""
+for root in builds cache; do
+  mount="-v ${real_home}/${root}:${real_home}/${root}"
+  if [[ "${create_call}" != *" ${mount} "* ]]; then
+    create_problem="${create_problem} no unlabelled ${root} mount;"
+  fi
+  if [[ "${create_call}" == *" ${mount}:"* ]]; then
+    create_problem="${create_problem} ${root} mount has options;"
+  fi
+done
+if [[ "${create_call}" != *" --security-opt=label=level:s0 "* ]]; then
+  create_problem="${create_problem} no --security-opt=label=level:s0;"
+fi
+if [ -z "${create_problem}" ]; then
+  printf 'ok       builds/cache mounted without :z, container at level s0\n'
+else
+  printf 'FAIL     podman create:%s call: %s\n' "${create_problem}" "${create_call}"
+  failures=$((failures + 1))
+fi
+# The credentials mount is not covered by the one-time labelling: it keeps :z.
+# The test home has no openshell config, so check the source.
+if grep -qF ':/root/.config/openshell:ro,z"' "${PREPARE}"; then
+  printf 'ok       credentials mount keeps :ro,z\n'
+else
+  printf 'FAIL     credentials mount no longer ends in :ro,z in prepare.sh\n'
   failures=$((failures + 1))
 fi
 

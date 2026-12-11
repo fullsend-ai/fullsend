@@ -3,13 +3,16 @@ package steps
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -731,6 +734,136 @@ func TestCreateFork_ContextCancelled(t *testing.T) {
 	assert.Contains(t, err.Error(), "context cancelled")
 }
 
+// forkInProgressErr is the forge client's error for GitHub's 403
+// "Repository is already being forked", wrapped the way CreateFork
+// wraps it.
+func forkInProgressErr() error {
+	return fmt.Errorf("create fork of org/repo: %w",
+		&gh.APIError{StatusCode: http.StatusForbidden, Message: "Repository is already being forked."})
+}
+
+func TestIsForkInProgressError(t *testing.T) {
+	tests := map[string]struct {
+		err  error
+		want bool
+	}{
+		"wrapped 403 already being forked": {err: forkInProgressErr(), want: true},
+		"403 with another message": {
+			err:  &gh.APIError{StatusCode: http.StatusForbidden, Message: "Must have admin rights to Repository."},
+			want: false,
+		},
+		"same message on another status": {
+			err:  &gh.APIError{StatusCode: http.StatusUnprocessableEntity, Message: "Repository is already being forked."},
+			want: false,
+		},
+		"untyped error with the message": {err: fmt.Errorf("403 Repository is already being forked."), want: false},
+		"nil":                            {err: nil, want: false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isForkInProgressError(tt.err))
+		})
+	}
+}
+
+func TestAwaitForkInProgress_UserForkSucceedsAfterInProgress(t *testing.T) {
+	outsider := &fakeForkSCM{
+		userForkOwner:          "fstest-outsider",
+		createUserForkErr:      forkInProgressErr(),
+		createUserForkFailures: 2,
+	}
+	var owner, repo string
+	err := awaitForkInProgress(context.Background(), func() error {
+		var err error
+		owner, repo, err = outsider.CreateUserFork(context.Background(), "org", "repo")
+		return err
+	}, 5, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "fstest-outsider", owner)
+	assert.Equal(t, "repo", repo)
+	assert.Equal(t, 3, outsider.createUserForkCalls,
+		"2 in-progress answers, then a successful call")
+}
+
+func TestAwaitForkInProgress_OrgForkSucceedsAfterInProgress(t *testing.T) {
+	scmDriver := &fakeForkSCM{
+		forkRepo:               "repo-fork",
+		createForkFailures:     1,
+		createForkCollisionErr: forkInProgressErr(),
+	}
+	w := &world.World{SCM: scmDriver}
+	var got string
+	err := awaitForkInProgress(context.Background(), func() error {
+		var err error
+		got, err = createFork(context.Background(), w, "org", "repo", "repo-fork", 5, 0)
+		return err
+	}, 5, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "repo-fork", got)
+	assert.Equal(t, 2, scmDriver.createForkCalls,
+		"createFork must not treat the in-progress 403 as a name collision")
+}
+
+// An exhausted wait stays scenario-classified: the cause of this 403 is
+// not established, so it must not be masked behind the suite's
+// infrastructure retry (#10346).
+func TestAwaitForkInProgress_ExhaustedStaysScenario(t *testing.T) {
+	outsider := &fakeForkSCM{createUserForkErr: forkInProgressErr()}
+	err := awaitForkInProgress(context.Background(), func() error {
+		_, _, err := outsider.CreateUserFork(context.Background(), "org", "repo")
+		return err
+	}, 3, 0)
+	require.Error(t, err)
+	assert.False(t, behaviourfail.Is(err), "an exhausted wait must stay scenario-classified: %v", err)
+	assert.Contains(t, err.Error(), "fork still reported in progress after 3 attempts")
+	var apiErr *gh.APIError
+	require.ErrorAs(t, err, &apiErr, "the GitHub error stays reachable")
+	assert.Contains(t, apiErr.Message, "Repository is already being forked")
+	assert.Equal(t, 3, outsider.createUserForkCalls)
+}
+
+// The wait also stops at its time budget (maxAttempts*poll), even when
+// single calls are slow and attempts remain.
+func TestAwaitForkInProgress_StopsAtTimeBudget(t *testing.T) {
+	calls := 0
+	err := awaitForkInProgress(context.Background(), func() error {
+		calls++
+		time.Sleep(15 * time.Millisecond)
+		return forkInProgressErr()
+	}, 3, 10*time.Millisecond)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fork still reported in progress after 30ms")
+	assert.False(t, behaviourfail.Is(err))
+	assert.Less(t, calls, 3, "slow calls must end the wait before all attempts are used")
+}
+
+func TestAwaitForkInProgress_ContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls := 0
+	err := awaitForkInProgress(ctx, func() error {
+		calls++
+		return forkInProgressErr()
+	}, 30, 2*time.Second)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "context cancelled")
+	assert.False(t, behaviourfail.Is(err))
+	assert.Equal(t, 1, calls)
+}
+
+func TestGivenActorFork_OtherForbiddenKeepsTodaysHandling(t *testing.T) {
+	forbidden := fmt.Errorf("create fork of org/repo: %w",
+		&gh.APIError{StatusCode: http.StatusForbidden, Message: "Must have admin rights to Repository."})
+	outsider := &fakeForkSCM{createUserForkErr: forbidden}
+	w := &world.World{RepoOwner: "org", RepoName: "repo", OutsiderSCM: outsider}
+	err := givenActorFork(w, actorOutsider)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, forbidden)
+	assert.False(t, behaviourfail.Is(err), "a 403 with another message must stay scenario-classified")
+	assert.Equal(t, 1, outsider.createUserForkCalls, "a 403 with another message must not wait or retry")
+	assert.Nil(t, w.ForkSCM)
+}
+
 // fakeForkSCM implements scm.Driver for fork step unit tests.
 type fakeForkSCM struct {
 	forkRepo           string
@@ -782,12 +915,19 @@ type fakeForkSCM struct {
 	// authenticated user's login) and an optional error.
 	userForkOwner        string
 	createUserForkCalled bool
+	createUserForkCalls  int
 	createUserForkErr    error
+	// createUserForkFailures, when positive, limits createUserForkErr
+	// to that many calls; later calls succeed. Zero means every call
+	// returns createUserForkErr.
+	createUserForkFailures int
 }
 
 func (f *fakeForkSCM) CreateUserFork(_ context.Context, _, repo string) (string, string, error) {
 	f.createUserForkCalled = true
-	if f.createUserForkErr != nil {
+	f.createUserForkCalls++
+	if f.createUserForkErr != nil &&
+		(f.createUserForkFailures == 0 || f.createUserForkCalls <= f.createUserForkFailures) {
 		return "", "", f.createUserForkErr
 	}
 	return f.userForkOwner, repo, nil

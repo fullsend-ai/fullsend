@@ -53,7 +53,8 @@ All commands that interact with GitHub resolve authentication via `GH_TOKEN`, `G
 For built-in agent lookup during Jira polling, the shipped GitHub workflow
 passes its read-only job token as `GH_TOKEN`. On GitLab, configure a masked,
 protected `GITHUB_TOKEN` CI/CD variable. Without a GitHub token, the lookup
-shares the anonymous API rate limit with other jobs using the same public IP
-address. See [GitLab Jira polling requirements](../guides/user/jira-integration.md#requirements).
+tries git's smart-HTTP protocol first, which is not subject to the anonymous
+API rate limit shared with other jobs using the same public IP address; the
+REST API is only the fallback. A token is still recommended. See [GitLab Jira polling requirements](../guides/user/jira-integration.md#requirements).
 
 For the complete command tree with implementation details, see [CLI internals](../guides/dev/cli-internals.md).
