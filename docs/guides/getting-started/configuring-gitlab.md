@@ -2099,7 +2099,7 @@ gives the instance's general-purpose shared runners.
 >   are cached across jobs, so lookups happen mainly for an image that is
 >   not verified yet or whose cache entry has expired. Transient errors and
 >   rate limits are retried within a bounded wait
->   (`FULLSEND_GITHUB_MAX_RETRY_WAIT`, 60 seconds by default), but runners
+>   (a fixed 60 seconds in total per request), but runners
 >   that share one egress IP still share GitHub's unauthenticated rate
 >   limit. A lookup that still fails is reported as a retryable system
 >   failure ("retry the job"), not as an untrusted image. See

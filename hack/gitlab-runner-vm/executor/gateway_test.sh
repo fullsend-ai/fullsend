@@ -788,6 +788,8 @@ case "\${url}" in
   https://api.github.com/*)
     if [ -f "${NET_DIR}/github-net-error" ]; then
       echo "curl: (6) Could not resolve host: api.github.com" >&2
+      # Any text in the marker file is added to curl's stderr verbatim.
+      cat "${NET_DIR}/github-net-error" >&2
       exit 6
     fi
     for g in "${NET_DIR}/github-fail-once" "${NET_DIR}/github-fail"; do
@@ -1537,6 +1539,22 @@ else
   fail "retry-after over budget: err=${JOB_ERR} sleep=$(tr '\n' '|' < "${SLEEP_LOG}") curl=$(tr '\n' '|' < "${CURL_LOG}")"
 fi
 
+# A rate-limit header that is not a number is not echoed into the log, and the
+# control characters in it (ESC, CR) never reach the diagnostic.
+rm -rf "${TAG_CACHE}"
+printf '429\nx-ratelimit-remaining: \033[31mboom\nretry-after: 3600\n' > "${NET_DIR}/github-fail"
+: > "${SLEEP_LOG}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/github-fail"
+refused "GitHub API rate limit (429) with a non-numeric x-ratelimit-remaining"
+if [[ "${JOB_ERR}" == *"rate limit exceeded (HTTP 429, retry-after: 3600s"* ]] \
+  && [[ "${JOB_ERR}" != *"x-ratelimit-remaining"* ]] \
+  && [[ "${JOB_ERR}" != *$'\033'* ]] && [[ "${JOB_ERR}" != *$'\r'* ]]; then
+  pass "a non-numeric x-ratelimit-remaining is left out of the diagnostic"
+else
+  fail "non-numeric x-ratelimit-remaining: err=${JOB_ERR}"
+fi
+
 # Transient server errors are retried by the wrapper, within its budget.
 printf '503\n' > "${NET_DIR}/github-fail-once"
 : > "${SLEEP_LOG}"
@@ -1563,6 +1581,20 @@ if [[ "${JOB_ERR}" == *"network error (curl exit 6: curl: (6) Could not resolve 
 else
   fail "network error: err=${JOB_ERR} sleep=$(tr '\n' '|' < "${SLEEP_LOG}") curl=$(tr '\n' '|' < "${CURL_LOG}")"
 fi
+# Control characters in curl's own error text are replaced before logging.
+rm -rf "${TAG_CACHE}"
+printf 'curl: \033[31mfake\r\nline two\n' > "${NET_DIR}/github-net-error"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/github-net-error"
+refused "network error whose curl text has control characters"
+if [[ "${JOB_ERR}" == *"network error (curl exit 6"* ]] \
+  && [[ "${JOB_ERR}" == *"[31mfake"* ]] \
+  && [[ "${JOB_ERR}" != *$'\033'* ]] && [[ "${JOB_ERR}" != *$'\r'* ]]; then
+  pass "control characters in curl's error text are stripped from the diagnostic"
+else
+  fail "curl error control characters: err=$(printf '%s' "${JOB_ERR}" | cat -v)"
+fi
+
 run_job "ghcr.io/fullsend-ai/fullsend-runner:1.4.0" "${REV_NEW}" 7.0.2 7.0.2
 refused "release image whose Git tag does not exist (with a cache)"
 if [[ "${JOB_ERR}" == *"HTTP 422 (not found)"* ]] \

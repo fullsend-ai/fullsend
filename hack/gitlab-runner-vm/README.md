@@ -543,9 +543,9 @@ pre-pulls a warm cache; it does not choose the job image.
    including one with an older OpenShell pin, and so steer the host to an
    older version. This check needs `ghcr.io` (token and manifest
    endpoints) during job preparation. A success is cached by the image's
-   content digest (see "When version resolution fails" below), so only the first job that uses an
-   image asks the registry; the commit checks in step 2 still run on every
-   job. A registry lookup that fails is reported as retryable, not as an
+   content digest (see "When version resolution fails" below), so only the
+   first job that uses an image asks the registry; the commit checks in step 2
+   still run on every job. A registry lookup that fails is reported as retryable, not as an
    untrusted image, and is never cached.
 4. Reads `OPENSHELL_VERSION` and `OPENSHELL_SHA` from
    `.github/scripts/openshell-version.sh` at that exact commit.

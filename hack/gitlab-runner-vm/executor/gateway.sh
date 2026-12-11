@@ -296,7 +296,9 @@ fullsend_github_get() {
       -H "Accept: ${accept}" "${url}" 2>"${tmp}/err")" || curl_rc=$?
     wait=""
     if [ "${curl_rc}" -ne 0 ]; then
-      reason="$(tr '\n' ' ' < "${tmp}/err" 2>/dev/null | sed 's/[[:space:]]*$//')" || true
+      # curl's text comes from the network side: drop control characters
+      # (newlines, ESC, CR) before it reaches the log.
+      reason="$(tr '[:cntrl:]' ' ' < "${tmp}/err" 2>/dev/null | sed 's/[[:space:]]*$//')" || true
       reason="network error (curl exit ${curl_rc}${reason:+: ${reason}})"
       wait=$((attempt * 2))
     else
@@ -321,7 +323,9 @@ fullsend_github_get() {
       if { [ "${code}" = 403 ] || [ "${code}" = 429 ]; } \
         && { [ "${code}" = 429 ] || [ "${remaining}" = 0 ] || [ -n "${retry_after}" ]; }; then
         reason="GitHub API rate limit exceeded (HTTP ${code}"
-        [ -z "${remaining}" ] || reason="${reason}, x-ratelimit-remaining: ${remaining}"
+        if printf '%s' "${remaining}" | grep -Eq '^[0-9]+$'; then
+          reason="${reason}, x-ratelimit-remaining: ${remaining}"
+        fi
         if printf '%s' "${reset}" | grep -Eq '^[0-9]+$'; then
           reset_at="$(date -u -d "@${reset}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)" || reset_at="${reset}"
           reason="${reason}, resets at ${reset_at}"
