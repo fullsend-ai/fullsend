@@ -47,10 +47,13 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/oidcfetch"
 	"github.com/fullsend-ai/fullsend/internal/pluginformat"
 	"github.com/fullsend-ai/fullsend/internal/prescript"
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
+	"github.com/fullsend-ai/fullsend/internal/retry"
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
@@ -3158,10 +3161,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepWarn("OIDC token refresh disabled: " + err.Error())
 		} else {
 			// GHA OIDC tokens expire after 5 min; sandbox setup can exceed that.
-			if err := refreshOIDCToken(oidcCtx, sandboxName, oidcURL, oidcAuth); err != nil {
+			if attempts, err := refreshOIDCTokenWithRetry(oidcCtx, sandboxName, oidcURL, oidcAuth, printer); err != nil {
 				printer.StepWarn("Initial OIDC refresh failed (will retry): " + err.Error())
 			} else {
-				printer.StepDone("OIDC token refreshed, background refresh enabled (WIF mode)")
+				reportOIDCRefresh(printer, attempts, "OIDC token refreshed, background refresh enabled (WIF mode)")
 			}
 			oidcWg.Add(1)
 			go func() {
@@ -7332,49 +7335,115 @@ func acquireSandboxLock(ctx context.Context, notify func(waited time.Duration)) 
 	}
 }
 
-func runOIDCRefresh(ctx context.Context, sandboxName, oidcURL, oidcAuth string, printer *ui.Printer) {
-	ticker := time.NewTicker(oidcRefreshInterval)
-	defer ticker.Stop()
+// oidcRefreshJitter is the most each background refresh is pulled ahead of
+// oidcRefreshInterval, so runs dispatched in the same minute do not refresh
+// in lockstep and all hit the same endpoint outage (#9274). The wait only
+// ever gets shorter, never longer, so the margin before the 5-minute token
+// expires is never reduced.
+var oidcRefreshJitter = 30 * time.Second
 
+// oidcRefreshJitterFn returns a random duration in [0, limit]. It spreads the
+// background refresh timing (nextOIDCRefreshWait); the retry backoff is
+// jittered by retry.HalfJitter through oidcRefreshRetry.Jitter. Override in
+// tests to make the schedule deterministic.
+var oidcRefreshJitterFn = func(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+	return time.Duration(randutil.Int64N(int64(limit) + 1))
+}
+
+// nextOIDCRefreshWait returns how long runOIDCRefresh waits before the next
+// refresh: oidcRefreshInterval less up to oidcRefreshJitter. The jitter is
+// capped at half the interval so the wait always stays positive.
+func nextOIDCRefreshWait() time.Duration {
+	jitter := min(oidcRefreshJitter, oidcRefreshInterval/2)
+	return oidcRefreshInterval - oidcRefreshJitterFn(jitter)
+}
+
+// oidcRefreshRetry is the retry policy for refreshOIDCTokenWithRetry. A
+// refresh starts with at most a minute left on the current token (4-minute
+// tick, 5-minute token), and the OIDC endpoint has been seen returning
+// 5xx for about a minute at a time (#8276, #9274), so retries span roughly
+// that long instead of leaving the token stale until the next tick. With
+// fast failures and maximum jitter, attempts start at about 0, 2, 6, 14,
+// 30 and 60s (backoff 2s, 4s, 8s, 16s, then shortened to the window). With
+// minimum jitter the backoffs halve (1s, 2s, 4s, 8s, 16s, 16s, 16s, ...),
+// so attempts start at about 0, 1, 3, 7, 15, 31, 47 and 60s. MaxAttempts is
+// only a backstop above that eight-attempt worst case, so the window, not
+// the cap, ends retries at every jitter. Each attempt is bounded by
+// oidcHTTPClient's timeout. Jitter is retry.HalfJitter, shared with
+// mintclient's OIDC retry; Notify is supplied per call by
+// refreshOIDCTokenWithRetry. A variable so tests can shorten it and swap
+// the jitter for a deterministic one.
+var oidcRefreshRetry = retry.Policy{
+	MaxAttempts: 10,
+	BaseDelay:   2 * time.Second,
+	MaxDelay:    32 * time.Second,
+	Window:      60 * time.Second,
+	Jitter:      retry.HalfJitter,
+}
+
+// refreshOIDCTokenWithRetry calls refreshOIDCToken, retrying retryable
+// failures under oidcRefreshRetry, and returns how many attempts were made.
+// Each failed attempt that will be retried is logged. A cancelled ctx
+// returns promptly, including during a backoff.
+func refreshOIDCTokenWithRetry(ctx context.Context, sandboxName, oidcURL, oidcAuth string, printer *ui.Printer) (int, error) {
+	p := oidcRefreshRetry
+	failed := 0
+	p.Notify = func(err error, delay time.Duration) {
+		failed++
+		printer.StepWarn(fmt.Sprintf("OIDC token refresh attempt %d failed, retrying in %s: %v",
+			failed, delay.Round(100*time.Millisecond), err))
+	}
+	return retry.Do(ctx, p, func() error {
+		return refreshOIDCToken(ctx, sandboxName, oidcURL, oidcAuth)
+	})
+}
+
+// reportOIDCRefresh prints the outcome of a successful refresh, saying how
+// many attempts it took when retries were needed.
+func reportOIDCRefresh(printer *ui.Printer, attempts int, msg string) {
+	if attempts > 1 {
+		msg = fmt.Sprintf("%s (refresh recovered after %d attempts)", msg, attempts)
+	}
+	printer.StepDone(msg)
+}
+
+func runOIDCRefresh(ctx context.Context, sandboxName, oidcURL, oidcAuth string, printer *ui.Printer) {
 	for {
+		timer := time.NewTimer(nextOIDCRefreshWait())
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			if err := refreshOIDCToken(ctx, sandboxName, oidcURL, oidcAuth); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				printer.StepWarn("OIDC token refresh failed: " + err.Error())
-			} else {
-				printer.StepDone("OIDC token refreshed")
+		case <-timer.C:
+		}
+		attempts, err := refreshOIDCTokenWithRetry(ctx, sandboxName, oidcURL, oidcAuth, printer)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
 			}
+			printer.StepWarn("OIDC token refresh failed: " + err.Error())
+		} else {
+			reportOIDCRefresh(printer, attempts, "OIDC token refreshed")
 		}
 	}
 }
 
-var oidcHTTPClient = &http.Client{Timeout: 120 * time.Second} // matches pre-refactor shared httpClient timeout
+// oidcHTTPClient bounds each refresh request. 30s (down from 120s) lets a
+// hung request be retried within oidcRefreshRetry's window, before the
+// current token expires.
+var oidcHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
+// refreshOIDCToken fetches a fresh OIDC token and uploads it to the sandbox.
+// A failure a later attempt may not hit (a transport error or timeout, a 5xx,
+// a 429) is marked retry.Retryable; other failures (4xx, malformed
+// responses, sandbox upload errors) are returned plain and are not retried.
 func refreshOIDCToken(ctx context.Context, sandboxName, oidcURL, oidcAuth string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", oidcURL, nil)
+	body, err := oidcfetch.Get(ctx, oidcHTTPClient, oidcURL, oidcAuth, 0)
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
-	}
-	req.Header.Set("Authorization", oidcAuth)
-
-	resp, err := oidcHTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("fetching OIDC token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("OIDC endpoint returned HTTP %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return fmt.Errorf("reading OIDC token response: %w", err)
+		return err
 	}
 	if len(body) == 0 {
 		return fmt.Errorf("OIDC endpoint returned empty token")
