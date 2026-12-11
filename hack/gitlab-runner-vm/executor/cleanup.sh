@@ -64,6 +64,11 @@ else
   echo "WARN: OpenShell gateway teardown was incomplete — the next job's prepare.sh will reap leftovers"
 fi
 
+# Record again now that the gateway is stopped: a sandbox created after the
+# first pass, before the teardown, is only in the event log. Markers are
+# idempotent, so recording an image twice is harmless.
+record_sandbox_images_last_used "${JOB_STARTED_EPOCH}" 2>/dev/null || true
+
 # Reclaim unused images now that this job's container is gone. Bounded and
 # best-effort so cleanup still succeeds if prune is slow (#7663). Protect the
 # job's own image, as prepare.sh does: the next job on this VM most likely

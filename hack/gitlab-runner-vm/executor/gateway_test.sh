@@ -340,6 +340,16 @@ if [ -n "${record_line}" ] && [ -n "${jobrm_line}" ] && [ "${record_line}" -lt "
 else
   fail "cleanup.sh must record sandbox images before removing the job container (lines ${record_line:-none} / ${jobrm_line:-none})"
 fi
+# A second pass after the teardown and before the prune catches a sandbox
+# created between the first pass and the gateway stopping.
+last_record=$({ grep -n '^record_sandbox_images_last_used "${JOB_STARTED_EPOCH}"' "${CLEANUP_SH}" || true; } | tail -1 | cut -d: -f1)
+prune_line=$({ grep -n '^prune_unused_podman_storage' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${last_record}" ] && [ -n "${teardown_line}" ] && [ -n "${prune_line}" ] \
+  && [ "${last_record}" -gt "${teardown_line}" ] && [ "${last_record}" -lt "${prune_line}" ]; then
+  pass "cleanup.sh records sandbox images again after the teardown, before the prune"
+else
+  fail "cleanup.sh must record sandbox images again between the teardown and the prune (lines ${last_record:-none} / ${teardown_line:-none} / ${prune_line:-none})"
+fi
 stat_line=$({ grep -n 'JOB_STARTED_EPOCH=$(stat' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
 rm_line=$({ grep -n 'rm -f "${STATE_FILE}"' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
 if [ -n "${stat_line}" ] && [ -n "${rm_line}" ] && [ "${stat_line}" -lt "${rm_line}" ] \
