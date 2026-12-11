@@ -103,7 +103,11 @@ func ValidateSlotClean(w *world.World) error {
 	return nil
 }
 
-// cleanupContextTimeout bounds the whole After-hook cleanup. Cleanup
+// cleanupContextTimeout bounds the guarded cleanup mutations and gates
+// each ownership check at entry (a check is refused before it starts
+// once the cleanup context is done); the cleanup-time preparatory reads
+// — the reaction notifications probe, the owners-auth and dispatch
+// config reads — still run unbounded, a declared follow-up. Cleanup
 // detaches from the scenario's context (see CleanupScenario), so it
 // needs its own ceiling: a normal scenario's cleanup finishes in
 // seconds, and the bound — well under the behaviour suite's per-attempt
