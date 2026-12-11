@@ -121,8 +121,8 @@ overlays:
   env:
     runner:
       GH_TOKEN: "${GH_TOKEN}"
-      FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
-      FULLSEND_JIRA_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+      JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+      JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
 - when: 'runtime.forge == "github"'
   pre_script: scripts/pre-gh.sh
   post_script: scripts/post-gh.sh
@@ -286,7 +286,7 @@ environment.) These names are **not** inherited from that environment:
 
 A script receives the Jira secrets, the reserved Jira names and the OTLP headers only when the
 harness declares them under `env.runner`, for example
-`FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The bot-role helper names are the exception: an
+`JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The bot-role helper names are the exception: an
 `env.runner` entry with a literal value for one is dropped, and `fullsend run` injects the names
 itself when it starts the helper, so declaring one delivers nothing. A `${...}` reference to
 `FULLSEND_BOT_ROLE_URL` or `FULLSEND_BOT_ROLE_TOKEN` also fails run validation (and
@@ -300,8 +300,32 @@ own Jira client and trace export. Earlier releases passed them to every script. 
 when the variable is unset, and an `env.runner` entry for it that resolves empty is omitted, so
 the script sees no variable rather than an empty one. `FULLSEND_JIRA_CLIENT_ID` and
 `FULLSEND_JIRA_CLIENT_SECRET` (a service account's OAuth 2.0 credential) are optional the same
-way, and `FULLSEND_JIRA_TOKEN` is optional too while the client credentials are set. A harness can
-therefore declare both credential types. Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
+way, and `FULLSEND_JIRA_TOKEN` is optional too while the complete client-credential pair is
+mapped under `env.runner`: a pair present only in the `fullsend run` process environment never
+reaches the pre-script and does not count. A harness can
+therefore declare both credential types. On a run that did not originate from
+Jira (GitHub, GitLab, Forgejo, or an unknown source), `FULLSEND_JIRA_TOKEN`
+is optional even without client credentials unless the harness opts in to filing results in Jira
+or the run is a retro run with a Jira issue `ORIGINATING_URL`. A Jira issue URL alone does not
+require credentials for other roles. The opt-in is either a `FULLSEND_TRACKER: jira` declared in
+`env.runner` (or the deprecated top-level `runner_env`), which always counts, or one inherited
+from the environment the scripts receive, such as a GitLab project CI/CD variable. An inherited
+opt-in counts only when the harness also maps a Jira credential under `env.runner`: an entry for
+`JIRA_TOKEN`, `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness that maps no
+Jira credential is not gated by an inherited `FULLSEND_TRACKER=jira`, so a workflow- or
+GitLab-project-level variable does not make the token required for an unrelated agent. Where
+the token is optional, an absent reference resolves empty and the entry is dropped instead of
+aborting the run (#9860). The opt-in is checked against the
+script environment, so the credential must be mapped under `env.runner` — a `JIRA_TOKEN` entry,
+or both `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`; a `FULLSEND_JIRA_TOKEN` entry
+on its own does not satisfy it (the scripts pass only `JIRA_TOKEN` to their auth selector), and a
+value that exists only in the `fullsend run` process environment does not reach the pre-script. A
+harness with the retro role (`role: retro`, the field dispatch keys its Jira credential
+forwarding on) that also sets `RETRO_MODE: summary_only` files no issue and skips every Jira
+requirement on a run that originates from the forge, so it is not treated as a filing opt-in
+there and its `${JIRA_BASE_URL}` reference resolves empty instead of failing validation; a run
+that started from a Jira issue still posts its summary back to that issue and keeps the opt-in.
+Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
 overriding any `env.runner` value, so bytecode never breaks the hash-verified fetch cache.
 
 Outside `env.runner`, the Jira repository secrets expand as follows:
