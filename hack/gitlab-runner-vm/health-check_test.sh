@@ -66,9 +66,15 @@ url="${*: -1}"
 path="${url#*/api/v4/}"
 path="${path%%\?*}"
 f="${STUB}/api/${path//\//_}"
-# A paged request reads <file>.page<N> when that exists.
-if [[ "${url}" =~ [?\&]page=([0-9]+) ]] && [ -f "${f}.page${BASH_REMATCH[1]}" ]; then
-  f="${f}.page${BASH_REMATCH[1]}"
+# A paged request reads <file>.page<N> when that exists; a later page with
+# no such file is empty, as GitLab returns past the last page.
+if [[ "${url}" =~ [?\&]page=([0-9]+) ]]; then
+  if [ -f "${f}.page${BASH_REMATCH[1]}" ]; then
+    f="${f}.page${BASH_REMATCH[1]}"
+  elif [ "${BASH_REMATCH[1]}" -gt 1 ] && [ -f "${f}" ]; then
+    echo '[]'
+    exit 0
+  fi
 fi
 [ -f "${f}" ] || exit 22
 cat "${f}"
@@ -342,16 +348,23 @@ expect runner/42 system_failures WARN "checked 20 of 25" "a window with more fai
 # A full page mixing in-window and older jobs: the list is sorted by job ID,
 # so a long-running job that failed inside the window can be on page 2.
 reset_fixture
-python3 - "${recent}" >"${STUB}/api/runners_42_jobs" <<'PY'
+python3 - "${recent}" "${STUB}/api/runners_42_jobs" <<'PY'
 import json, sys
-t = sys.argv[1]
 from datetime import datetime, timedelta, timezone
-before = (datetime.now(timezone.utc) - timedelta(minutes=120)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-jobs = [{"id": 300 - i, "created_at": t if i < 5 else before, "finished_at": t if i < 5 else before, "failure_reason": "script_failure", "project": {"id": 5}} for i in range(100)]
-print(json.dumps(jobs))
+t, f = sys.argv[1], sys.argv[2]
+ago = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+# Page 1: 5 failures in the window, then jobs created 8 hours ago, past the
+# 6-hour run limit but within a day of queue wait.
+p1 = [{"id": 300 - i, "created_at": t if i < 5 else ago(480), "finished_at": t if i < 5 else ago(400), "failure_reason": "script_failure", "project": {"id": 5}} for i in range(100)]
+# Page 2: a job created 10 hours ago that waited, started late and failed
+# with a runner system failure inside the window.
+p2 = [{"id": 100, "created_at": ago(600), "started_at": ago(20), "finished_at": t, "failure_reason": "runner_system_failure", "project": {"id": 5}, "web_url": "https://gitlab.example.com/late"}]
+open(f, "w").write(json.dumps(p1))
+open(f + ".page1", "w").write(json.dumps(p1))
+open(f + ".page2", "w").write(json.dumps(p2))
 PY
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
-expect runner/42 system_failures WARN "checked 5 of 5+" "a full job page whose oldest job could still have finished in the window is not reported as clear"
+expect runner/42 system_failures FAIL "late" "a job created long ago that failed in the window from a later page is found"
 
 # A full page that reaches a job created long before the window (more than
 # FULLSEND_HEALTH_JOB_MAX_RUN_MIN) is complete: later pages hold only older

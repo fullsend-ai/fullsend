@@ -53,8 +53,9 @@
 #                  by its description (<namespace>/<vm>).
 #   FULLSEND_HEALTH_JOB_WINDOW_MIN — minutes of failed jobs to look at (60)
 #   FULLSEND_HEALTH_JOB_MAX_RUN_MIN — the longest a job can run, in minutes
-#                  (360): a full page of failed jobs that reaches a job
-#                  created this long before the window is complete
+#                  (360). Failed jobs are read page by page back to a job
+#                  created this long, plus a day of queue wait, before the
+#                  window
 #   FULLSEND_HEALTH_CONTROL_WINDOW_MIN — minutes of jobs to scan for
 #                  non-agent jobs (60)
 #   FULLSEND_HEALTH_CONTROL_WARN — non-agent jobs in that window that warn
@@ -87,6 +88,9 @@ MAX_CONTROL_PAGES=20
 SSH_TIMEOUT_SEC="${FULLSEND_HEALTH_SSH_TIMEOUT_SEC:-180}"
 PREFIX="fullsend-gitlab-runner"
 MAX_JOB_LOOKUPS=20
+MAX_FAILED_PAGES=10
+# GitLab fails a job left pending for a day as stuck, so no job waits longer.
+PENDING_MAX_MIN=1440
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROBE="${SCRIPT_DIR}/health-probe.sh"
 
@@ -244,24 +248,57 @@ else:
 ' 2>/dev/null) || verdict=$'FAIL\tGitLab returned an unreadable runner record'
   report "${target}" gitlab_status "${verdict%%$'\t'*}" "${verdict#*$'\t'}"
 
-  # As above: the failure is reported below, without gl_curl's stderr.
-  if ! jobs_json=$(gl_curl "${GITLAB_URL}/api/v4/runners/${id}/jobs?status=failed&order_by=id&sort=desc&per_page=100" 2>/dev/null); then
-    report "${target}" system_failures FAIL "could not fetch failed jobs for runner ${id}"
-    return
-  fi
+  # The list is sorted by job ID, roughly creation order, not finish time,
+  # so a job created earlier can fail inside the window from a later page.
+  # Page on until a page reaches a job created before the horizon: no job
+  # waits in the queue longer than a day (GitLab fails one left pending that
+  # long as stuck) and then runs longer than JOB_MAX_RUN_MIN, so later pages
+  # hold no failure inside the window. At most MAX_FAILED_PAGES pages are
+  # read; if the last one still has not reached the horizon, the result is
+  # reported as incomplete.
+  local jobs_json="" page=1 page_json more
+  while [ "${page}" -le "${MAX_FAILED_PAGES}" ]; do
+    # As above: the failure is reported below, without gl_curl's stderr.
+    if ! page_json=$(gl_curl "${GITLAB_URL}/api/v4/runners/${id}/jobs?status=failed&order_by=id&sort=desc&per_page=100&page=${page}" 2>/dev/null); then
+      report "${target}" system_failures FAIL "could not fetch failed jobs for runner ${id}"
+      return
+    fi
+    jobs_json+="${page_json}"$'\n'
+    # A Python traceback on bad JSON counts as "stop"; the parse below
+    # reports the unreadable list.
+    more=$(printf '%s' "${page_json}" | python3 -c '
+import json, sys
+from datetime import datetime, timedelta, timezone
+window, max_run, pending = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+horizon = datetime.now(timezone.utc) - timedelta(minutes=window + max_run + pending)
+jobs = json.load(sys.stdin)
+created = [datetime.fromisoformat(j["created_at"].replace("Z", "+00:00")) for j in jobs if j.get("created_at")]
+print("yes" if len(jobs) >= 100 and not (created and min(created) < horizon) else "no")
+' "${JOB_WINDOW_MIN}" "${JOB_MAX_RUN_MIN}" "${PENDING_MAX_MIN}" 2>/dev/null) || more=no
+    [ "${more}" = "yes" ] || break
+    page=$((page + 1))
+  done
   # GitLab does not document failure_reason in the runner jobs list, so
   # each failed job in the window is looked up in the project jobs API,
   # which does. Prints "<project_id> <job_id> <reason or -> <web_url or ->"
   # for at most MAX_JOB_LOOKUPS jobs, newest first, after a first line
-  # "COVERAGE <failed jobs in the window> <1 if the page was full>", so a
+  # "COVERAGE <failed jobs in the window> <1 if pages remain unread>", so a
   # window with more failures than were looked up is not reported as clear.
   # A Python traceback on bad JSON is replaced by the FAIL just below.
   if ! recent=$(printf '%s' "${jobs_json}" | python3 -c '
 import json, sys
 from datetime import datetime, timedelta, timezone
-window, limit, max_run = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+window, limit, incomplete = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1"
 cutoff = datetime.now(timezone.utc) - timedelta(minutes=window)
-jobs = json.load(sys.stdin)
+data, pos, jobs = sys.stdin.read(), 0, []
+dec = json.JSONDecoder()
+while True:
+    while pos < len(data) and data[pos].isspace():
+        pos += 1
+    if pos >= len(data):
+        break
+    page, pos = dec.raw_decode(data, pos)
+    jobs.extend(page)
 in_window = []
 for j in jobs:
     finished = j.get("finished_at") or j.get("created_at")
@@ -270,22 +307,11 @@ for j in jobs:
     if datetime.fromisoformat(finished.replace("Z", "+00:00")) < cutoff:
         continue
     in_window.append(j)
-# The list is sorted by job ID, not finish time, so a job that started
-# earlier but failed inside the window can sit on the next page. It cannot
-# if this page reaches a job created more than max_run minutes before the
-# window: every job on later pages was created even earlier, and no job
-# runs that long. Otherwise a full page counts as incomplete.
-def when(j):
-    t = j.get("created_at") or j.get("finished_at")
-    return datetime.fromisoformat(t.replace("Z", "+00:00")) if t else None
-created = [w for w in map(when, jobs) if w]
-reaches_past = bool(created) and min(created) < cutoff - timedelta(minutes=max_run)
-page_full = len(jobs) >= 100 and not reaches_past
-print("COVERAGE", len(in_window), 1 if page_full else 0)
+print("COVERAGE", len(in_window), 1 if incomplete else 0)
 for j in in_window[:limit]:
     pid = (j.get("project") or {}).get("id") or "-"
     print(pid, j["id"], j.get("failure_reason") or "-", j.get("web_url") or "-")
-' "${JOB_WINDOW_MIN}" "${MAX_JOB_LOOKUPS}" "${JOB_MAX_RUN_MIN}" 2>/dev/null); then
+' "${JOB_WINDOW_MIN}" "${MAX_JOB_LOOKUPS}" "$([ "${page}" -gt "${MAX_FAILED_PAGES}" ] && echo 1 || echo 0)" 2>/dev/null); then
     report "${target}" system_failures FAIL "GitLab returned an unreadable job list for runner ${id}"
     return
   fi
