@@ -506,8 +506,47 @@ const (
 	ServerErrorNotRetriedPrefix = "server error on "
 )
 
+// NotRetriedError is the error do() returns when a request that is not
+// safe to replay (anything other than GET/HEAD) fails on a transport
+// timeout under forge.WithoutAmbiguousRetry, so the client did not
+// resend it: the server may already have applied the request. It wraps
+// the give-up error unchanged — same message, same cause chain — and
+// exists as a type so the behaviour suite's failure classifier can
+// recognize the mode as an environment condition: the timeout
+// counterpart of the 5xx ServerErrorNotRetriedPrefix path, which
+// IsServerError matches. The suite then retries the scenario; the
+// request itself is never resent.
+type NotRetriedError struct {
+	// Err is the wrapped give-up error; Error returns its message and
+	// Unwrap returns it, so the cause chain stays reachable.
+	Err error
+}
+
+func (e *NotRetriedError) Error() string { return e.Err.Error() }
+
+func (e *NotRetriedError) Unwrap() error { return e.Err }
+
 func ambiguousRetryDisabled(ctx context.Context) bool {
 	return forge.AmbiguousRetryDisabled(ctx)
+}
+
+// replaySafeMethod reports whether a request with this method cannot
+// change server state, so the client may replay it after an ambiguous
+// failure (a transport timeout or a 5xx) even when the caller disabled
+// ambiguous retries for the operation: a replayed GET or HEAD reads
+// again, it never writes.
+func replaySafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+// stopRetries reports whether an ambiguous failure of this request must
+// not be retried: the caller disabled ambiguous retries for the
+// operation and the method is not safe to replay, so a resend could
+// land on a name-based target that was replaced in the meantime. Both
+// ambiguous-failure branches (transport timeout and 5xx) consult it,
+// keeping the two in lockstep.
+func stopRetries(ctx context.Context, method string) bool {
+	return ambiguousRetryDisabled(ctx) && !replaySafeMethod(method)
 }
 
 // checkRetryGuard runs the forge.WithRetryGuard guard on ctx, if any.
@@ -628,8 +667,8 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 			// HTTP client timeout (Client.Timeout exceeded): retry
 			// with exponential backoff, same as transient server errors.
 			if isTimeoutError(ctx, err) {
-				if ambiguousRetryDisabled(ctx) {
-					return nil, fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)
+				if stopRetries(ctx, method) {
+					return nil, &NotRetriedError{Err: fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)}
 				}
 				if attempt == maxRetries-1 {
 					return nil, fmt.Errorf("http %s %s: %w (after %d attempts)", method, path, err, maxRetries)
@@ -661,7 +700,7 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		// Body already read or drained by isRetryable.
 		resp.Body.Close()
 
-		if resp.StatusCode >= 500 && ambiguousRetryDisabled(ctx) {
+		if resp.StatusCode >= 500 && stopRetries(ctx, method) {
 			return nil, &APIError{
 				StatusCode: resp.StatusCode,
 				Message:    fmt.Sprintf(ServerErrorNotRetriedPrefix+"%s %s (not retried: the request may have been applied)", method, path),
