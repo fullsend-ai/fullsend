@@ -331,6 +331,15 @@ if [ -n "${record_line}" ] && [ -n "${teardown_line}" ] && [ "${record_line}" -l
 else
   fail "cleanup.sh must call record_sandbox_images_last_used before teardown_openshell_gateway (lines ${record_line:-none} / ${teardown_line:-none})"
 fi
+# The record must also come before the job container is removed: while
+# runner-<job> exists, the prune timer's in-flight check skips its run, so
+# a prune cannot remove a sandbox image before its use is recorded.
+jobrm_line=$({ grep -n 'podman rm -f -t 0 -- "${CONTAINER_NAME}"' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${record_line}" ] && [ -n "${jobrm_line}" ] && [ "${record_line}" -lt "${jobrm_line}" ]; then
+  pass "cleanup.sh records sandbox images before it removes the job container"
+else
+  fail "cleanup.sh must record sandbox images before removing the job container (lines ${record_line:-none} / ${jobrm_line:-none})"
+fi
 stat_line=$({ grep -n 'JOB_STARTED_EPOCH=$(stat' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
 rm_line=$({ grep -n 'rm -f "${STATE_FILE}"' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
 if [ -n "${stat_line}" ] && [ -n "${rm_line}" ] && [ "${stat_line}" -lt "${rm_line}" ] \
