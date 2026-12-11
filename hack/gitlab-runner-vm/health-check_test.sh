@@ -271,6 +271,18 @@ PY
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
 expect runner/42 system_failures WARN "checked 20 of 25" "a window with more failed jobs than the lookup budget is not reported as clear"
 
+# A full page mixing in-window and older jobs: the list is sorted by job ID,
+# so a long-running job that failed inside the window can be on page 2.
+reset_fixture
+python3 - "${recent}" >"${STUB}/api/runners_42_jobs" <<'PY'
+import json, sys
+t = sys.argv[1]
+jobs = [{"id": 300 - i, "finished_at": t if i < 5 else "2000-01-01T00:00:00.000Z", "failure_reason": "script_failure", "project": {"id": 5}} for i in range(100)]
+print(json.dumps(jobs))
+PY
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 system_failures WARN "checked 5 of 5+" "a full job page is not reported as clear even when it reaches past the window"
+
 reset_fixture
 rm "${STUB}/api/runners_42"
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42

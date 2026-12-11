@@ -241,8 +241,10 @@ for j in jobs:
     if datetime.fromisoformat(finished.replace("Z", "+00:00")) < cutoff:
         continue
     in_window.append(j)
-# A full page whose every job is in the window may have more on the next.
-page_full = len(jobs) >= 100 and len(in_window) == len(jobs)
+# The list is sorted by job ID, not finish time, so a job that started
+# earlier but failed inside the window can sit on the next page even when
+# this page also holds older jobs: treat any full page as incomplete.
+page_full = len(jobs) >= 100
 print("COVERAGE", len(in_window), 1 if page_full else 0)
 for j in in_window[:limit]:
     pid = (j.get("project") or {}).get("id") or "-"
