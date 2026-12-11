@@ -948,13 +948,21 @@ func lockForgePlatforms(harnessPath, forgePlatform string) (platforms []string, 
 	return platforms, false, nil
 }
 
+// lockCleanURLPin splits a URL into its clean form — the form lock and
+// resolve key dependency URLs by, a #sha256= fragment stripped — and that
+// fragment's pin, empty when the URL carries none.
+func lockCleanURLPin(u string) (clean, pin string) {
+	clean, pin, _ = harness.ParseIntegrityHash(u)
+	if clean == "" {
+		clean = u
+	}
+	return clean, pin
+}
+
 // lockCleanURL strips a #sha256= fragment, the form lock and resolve key
 // dependency URLs by.
 func lockCleanURL(u string) string {
-	clean, _, _ := harness.ParseIntegrityHash(u)
-	if clean == "" {
-		return u
-	}
+	clean, _ := lockCleanURLPin(u)
 	return clean
 }
 
@@ -1295,6 +1303,76 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				dirName := filepath.Base(forgeInfo.Path)
 				if !harness.ValidPluginBasename(dirName) {
 					return resolve.ResolveResult{}, fmt.Errorf("plugins[%d]: basename %q contains invalid characters (allowed: a-z, A-Z, 0-9, _, -)", i, dirName)
+				}
+			}
+		}
+	}
+
+	// A URL entry in a list field (skills, providers, openshell.profiles)
+	// that the lock has no entry for, or that is pinned to another revision
+	// than the lock entry for the same URL, is an overlay that matched only
+	// at run time: the lock is composed without an event, so it recorded the
+	// no-event composition. Replaying would silently run the locked revision
+	// or drop the entry, so fail naming the field and URL — before any
+	// mutation, leaving the harness unchanged for the caller's fallback to
+	// normal resolution. The pin-mismatch arm is worded like the guards the
+	// base already has (the policy guard and the skills replay guard), so
+	// every replay refusal reads the same.
+	lockedPins := make(map[string]string, len(deps))
+	for _, d := range deps {
+		lockedPins[d.URL] = d.SHA256
+	}
+	// A direct skill URL the lock names only as the parent of a
+	// skills[<parentURL>:dep<N>] transitive field and holds no entry of
+	// its own is not overlay-added: replay covers it through the transitive
+	// dep selected by parent. A parent that does hold an entry keeps that
+	// entry's pin checked like any other URL: the later guards cover only
+	// directory dependencies and the slot the lock recorded, so a re-pinned
+	// file-type parent whose slot an overlay shifted would otherwise be
+	// dropped silently.
+	lockedParents := make(map[string]bool, len(deps))
+	for _, d := range deps {
+		if parent, ok := transitiveSkillParentURL(d.Field); ok {
+			lockedParents[parent] = true
+		}
+	}
+	checkListEntry := func(field, value string) error {
+		cleanURL, pin := lockCleanURLPin(value)
+		locked, ok := lockedPins[cleanURL]
+		if !ok {
+			return fmt.Errorf("%s (%s) has no entry in the lock file (it may come from an overlay that did not match at lock time); resolving without the lock", field, value)
+		}
+		if pin != "" && pin != locked {
+			return fmt.Errorf("%s (%s) is pinned to another revision than the lock file records (the lock records sha256=%s; it may come from an overlay that matched only at run time); resolving without the lock", field, value, locked)
+		}
+		return nil
+	}
+	for i, s := range h.Skills {
+		if !harness.IsURL(s.Source) {
+			continue
+		}
+		if clean, _ := lockCleanURLPin(s.Source); lockedParents[clean] {
+			// Exempted only while it has no entry of its own.
+			if _, ok := lockedPins[clean]; !ok {
+				continue
+			}
+		}
+		if err := checkListEntry(fmt.Sprintf("skills[%d]", i), s.Source); err != nil {
+			return resolve.ResolveResult{}, err
+		}
+	}
+	for i, p := range h.Providers {
+		if harness.IsURL(p) {
+			if err := checkListEntry(fmt.Sprintf("providers[%d]", i), p); err != nil {
+				return resolve.ResolveResult{}, err
+			}
+		}
+	}
+	if h.OpenShell != nil {
+		for i, p := range h.OpenShell.Profiles {
+			if harness.IsURL(p) {
+				if err := checkListEntry(fmt.Sprintf("openshell.profiles[%d]", i), p); err != nil {
+					return resolve.ResolveResult{}, err
 				}
 			}
 		}

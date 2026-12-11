@@ -65,6 +65,55 @@ func TestResolveFromLock_OverlayRepinsSkillURL(t *testing.T) {
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
+// Re-pin: a file-type skill that holds its own lock entry and is also the
+// parent of a skills[<parentURL>:dep<N>] transitive field — an overlay that
+// matched only at run time inserted another skill before it (shifting its
+// slot) and re-pinned it — must fail replay naming the field and URL, not
+// escape the check as a parent and be dropped silently: the parent
+// exemption covers only URLs with no lock entry of their own.
+func TestResolveFromLock_OverlayRepinsTransitiveParentSkillURL(t *testing.T) {
+	parentContent := []byte("v1 parent body")
+	parentHash := fetch.ComputeSHA256(parentContent)
+	repinnedHash := fetch.ComputeSHA256([]byte("v2 parent body"))
+	depContent := []byte("dep skill body")
+	depHash := fetch.ComputeSHA256(depContent)
+	const parentURL = "https://example.com/skills/parent.md"
+	const depURL = "https://example.com/skills/dep.md"
+
+	root := t.TempDir()
+	require.NoError(t, fetch.CachePut(root, parentURL, parentContent))
+	require.NoError(t, fetch.CachePut(root, depURL, depContent))
+
+	// The lock's no-event composition held the parent at skills[0]; its
+	// transitive dependency is recorded under the parent's URL.
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "skills[0]", URL: parentURL, SHA256: parentHash},
+		{Field: "skills[https://example.com/skills/parent.md:dep0]", URL: depURL, SHA256: depHash},
+	}}
+
+	newHarness := func() *harness.Harness {
+		return &harness.Harness{
+			Agent: "agents/code.md",
+			Skills: []harness.SkillEntry{
+				// The overlay inserted the dependency as a direct skill
+				// before the parent, keeping the locked pin.
+				{Source: depURL + "#sha256=" + depHash},
+				// It shifted the parent to skills[1] and re-pinned it.
+				{Source: parentURL + "#sha256=" + repinnedHash},
+			},
+			AllowedRemoteResources: []string{"https://example.com/"},
+		}
+	}
+	h := newHarness()
+	want := newHarness()
+
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "skills[1]")
+	assert.Contains(t, err.Error(), parentURL)
+	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
+}
+
 // Re-pin: the same on a providers URL.
 func TestResolveFromLock_OverlayRepinsProviderURL(t *testing.T) {
 	lockedContent := []byte("name: my-provider\ntype: anthropic\n")
