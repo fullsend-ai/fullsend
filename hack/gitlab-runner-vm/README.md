@@ -4,6 +4,19 @@ Provisions GitLab Runner VMs on OpenShift Virtualization or GCE (Google
 Compute Engine) with a Podman custom executor and OpenShell gateway for
 fullsend agent jobs.
 
+These runners, and runner hubs built from them, are for **agent jobs
+only**. Route agent jobs here with `gitlab.agent_runner_tags`. Do not
+put `RUNNER_TAG` (default `fullsend-gitlab-runner`) in
+`gitlab.control_runner_tags`. Control jobs (the poll jobs and the webhook
+dispatcher) only call APIs, but the executor's prepare stage runs the full
+sandbox setup for every job it receives: Podman storage prune, secret store
+probe, runner image pull, and a per-job OpenShell gateway with image
+provenance checks, including unauthenticated GitHub API lookups (#10196).
+Control jobs on these runners therefore run slower, can fail, and hold job
+slots that agent jobs from other projects wait for. Send control jobs to a
+general-purpose shared runner or a separate lightweight control fleet. See
+[Runner Configuration](../../docs/guides/getting-started/configuring-gitlab.md#runner-configuration).
+
 ## Architecture
 
 Each runner VM runs:
@@ -23,7 +36,8 @@ Each runner VM runs:
   cannot fill with superseded job layers (#7663). In-flight `runner-*` /
   `openshell-*` containers are never stopped; the warm-cache runner and
   supervisor images listed in `~/.config/fullsend-gitlab-runner/keep-images`
-  are never removed.
+  are never removed, and recently used runner images are kept for the next
+  job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
 - **OpenShell gateway** — started per job in `prepare.sh`, torn down in
   `cleanup.sh`. The VM does **not** keep a long-lived `systemd --user`
   gateway: that accumulated a stale profile registry, a baked-in OpenShell
@@ -44,6 +58,9 @@ The Kubernetes executor does not run this hook — do not treat a job-local
 Gateway mTLS credentials are mounted read-only from the runner user's
 OpenShell config. `prepare.sh` reaps leftover `openshell-*` / `openshell.managed`
 containers from an abruptly-killed prior job before starting the new gateway.
+It skips that reap when the prior job's `cleanup.sh` completed its teardown and
+left the marker `~/.local/state/fullsend-gitlab-runner/openshell-gateway-clean`;
+the marker is removed before any gateway starts.
 
 This is a deployment variant of the container isolation model described in
 ADR-0036. It uses a Podman custom executor instead of Docker/Kubernetes
@@ -147,6 +164,61 @@ never creates a duplicate registration:
 
 `--resume` is safe to repeat. Recreating the VM (delete, then create) remains
 the compliance path for a VM that was configured and served jobs.
+
+### VM CPU and memory
+
+The VM must get its CPU explicitly. `cores` only sets how many vCPUs the
+guest sees. The host CPU time it gets comes from the `virt-launcher` pod's
+`compute` container. If `vm.yaml` set no CPU requests or limits, a namespace
+LimitRange default would apply instead (for example `limits.cpu: 1`). A
+4-vCPU guest would then get one core of host time and spend most of its CPU
+time in steal, so image pulls, sandbox creation and agent work would run
+several times slower than the VM size suggests.
+
+`create-openshift-vm.sh` therefore always sets CPU requests and limits on the
+VM, from `VM_CPU_CORES` (default 4), `VM_CPU_REQUEST` (default: half of `VM_CPU_CORES`, rounded up) and
+`VM_CPU_LIMIT` (default: `VM_CPU_CORES`). It refuses a limit below the vCPU
+count.
+
+Guest memory comes from `VM_MEMORY_GIB` (default 14). 14 GiB is the tested
+size. Do not lower it much: going below about 12 GiB risks swapping or OOM
+kills during agent runs. A point-in-time snapshot on the hub showed guests
+using only 1.1–4.2 GiB, but that understates the peak:
+
+- Each OpenShell sandbox runs with a hard 4 GiB memory cap
+  (`memory.max=4294967296`).
+- The runner job container peaks around 2 GiB.
+- The OS, Podman and the gateway need about 1 GiB.
+- Extracting the 2.3 GB sandbox image needs page cache.
+
+Several VMs used zram swap even at 14 GiB.
+
+KubeVirt also adds overhead above the VM's memory limit on the `virt-launcher`
+pod (a 15Gi VM limit became about 15.3 GiB). On a namespace whose LimitRange
+caps pods at 16Gi, a `VM_MEMORY_GIB` of 15 or more is rejected.
+
+A soft topology spread (`ScheduleAnyway`) prefers placing runner VMs on
+different nodes. It still schedules them when there are fewer nodes than VMs.
+
+Check what a running VM's pod actually got:
+
+```bash
+oc -n my-namespace get pod -l kubevirt.io=virt-launcher \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.spec.containers[?(@.name=="compute")].resources.limits.cpu}{"\n"}{end}'
+oc -n my-namespace adm top pod -l kubevirt.io=virt-launcher
+```
+
+A busy VM whose pod sits at exactly its CPU limit, with a limit below the
+vCPU count, is throttled. Inside the guest, check the share of CPU time lost
+to steal since boot (the 8th value on the `cpu` line of `/proc/stat`):
+
+```bash
+awk '/^cpu /{t=0; for (i=2; i<=9; i++) t+=$i; printf "steal: %.0f%%\n", 100*$9/t}' /proc/stat
+```
+
+These settings apply when a VM is created. `--resume` does not re-apply the
+manifest, so an existing VM keeps its old resources until its
+`spec.template.spec.domain.resources` is patched and the VM is restarted.
 
 ## Quick start — GCE (Google Compute Engine)
 
@@ -297,6 +369,122 @@ again.
 Recreating the VM (delete, then create) remains the compliance path for a
 VM that was configured and served jobs.
 
+## Upgrading an existing fleet
+
+Runner VMs are provisioned once, so a VM keeps the provisioning of the
+fullsend commit it was created from until it is recreated or `setup.sh` is
+re-run on it (#10211). Re-running `setup.sh` converges an existing VM onto
+the checked-out ref and keeps its registration:
+
+- the executor scripts under `~/gitlab-runner-executor/`, plus a
+  `fullsend-version` marker holding the fullsend commit they came from;
+- the managed `config.toml` keys: the custom executor paths and the
+  `[runners.custom]` timeouts `prepare_exec_timeout = 1200` and
+  `cleanup_exec_timeout = 120`. These are minimums: a missing timeout is
+  added and an integer below the managed value is raised, but a larger
+  integer an administrator set on purpose is kept. The prepare timeout
+  leaves room for the job image pull bound in `prepare.sh` plus the gateway
+  work around it; a shorter stage timeout would have GitLab Runner kill
+  `prepare.sh` first. VMs provisioned before the timeouts existed otherwise
+  use gitlab-runner's 1 h default (see
+  [Repairing stale executor paths](#repairing-stale-executor-paths));
+- `os-update.sh`, its systemd units and the gitlab-runner hold drop-in
+  (including the `ExecCondition=` drain fix from #9690);
+- a `shutdown_timeout` left raised by an os-update drain that never finished.
+  `setup.sh` restores the value `os-update.sh` saved before the drain, or
+  removes the key if none was set. A `shutdown_timeout` with no saved
+  original is yours and is left alone. With a saved original and no hold
+  file (a stale drain), the saved original replaces whatever value is there
+  now, so check `shutdown_timeout` in `/etc/gitlab-runner/config.toml` after
+  the upgrade before removing anything. While the os-update hold file
+  exists, or an `os-update.sh` run holds `/run/fullsend-os-update.lock`
+  (including its wait for a busy runner before a drain), `setup.sh` leaves
+  the value to `os-update.sh` and warns. Release
+  the runner first (see
+  [Daily Fedora package updates](#daily-fedora-package-updates)), then
+  re-run.
+
+Upgrade one VM at a time so the rest of the fleet keeps taking jobs:
+
+1. **Pick the ref.** In your fullsend checkout, check out the commit or
+   release tag to deploy (`git checkout <ref>`). Do not deploy from a
+   checkout with local changes under `hack/gitlab-runner-vm/` unless you
+   mean to. The recorded version then ends in `-dirty`.
+2. **Drain.** `setup.sh` stops gitlab-runner while it reconfigures, which
+   interrupts a running job. An empty `podman ps` listing does not show the
+   VM is idle: a job in its prepare stage (image pull) has no `runner-*`
+   container yet, and an idle runner can accept a job before `setup.sh`
+   stops it. Drain this VM gracefully instead, so it stops taking jobs and
+   finishes the ones it has. A runner with its own registration can also be
+   paused in GitLab; for a pool that shares one registration
+   (`RUNNER_TOKEN`), pausing in GitLab pauses every VM, so only drain on the
+   VM. On the VM:
+
+   1. Keep systemd from restarting the runner, then ask it to quit
+      gracefully. This stops it taking new jobs and lets running jobs finish.
+      The unit is installed as `/etc/systemd/system/gitlab-runner.service`,
+      which takes precedence over `/run/systemd/system`, so
+      `systemctl mask --runtime` would not hold. Use a runtime drop-in
+      instead (drop-ins in `/run` are merged with the unit and are removed
+      on reboot):
+
+      ```bash
+      sudo mkdir -p /run/systemd/system/gitlab-runner.service.d
+      printf '[Service]\nRestart=no\n' | sudo tee /run/systemd/system/gitlab-runner.service.d/zz-drain.conf
+      sudo systemctl daemon-reload
+      sudo systemctl kill --kill-whom=main -s QUIT gitlab-runner
+      ```
+
+      `SIGQUIT` makes gitlab-runner stop taking jobs and wait for running
+      jobs to finish with no time limit. `shutdown_timeout` only bounds a
+      forced shutdown (`SIGTERM`/`SIGINT`, or a second signal), so do not
+      send another signal while it drains.
+
+   2. Wait until the service is down and no executor work is left. Both
+      must hold, checked again after a minute:
+
+      ```bash
+      systemctl is-active gitlab-runner   # inactive or failed, not active/deactivating
+      # as the runner user (systemctl show -p User gitlab-runner):
+      podman ps --format '{{.Names}}'     # no runner-* or openshell-* container
+      ```
+
+      If the wait is longer than you accept, stop and do not continue to
+      step 3: remove the drop-in as in the next step and retry later. A
+      runner that is still draining then restarts once its jobs finish.
+   3. Keep the drop-in in place until the checks above hold, then remove it
+      so `setup.sh` can start the runner again:
+
+      ```bash
+      sudo rm /run/systemd/system/gitlab-runner.service.d/zz-drain.conf
+      sudo systemctl daemon-reload
+      ```
+
+3. **Re-run setup from that ref.** Run
+   `./create-gcp-vm.sh --resume NUMBER` or
+   `./create-openshift-vm.sh --resume NUMBER` with the same environment as
+   the create (see [Resuming or repairing a GCE runner](#resuming-or-repairing-a-gce-runner)).
+   It copies the checked-out files onto the VM and runs `setup.sh`. It also
+   passes the checkout's commit as `FULLSEND_COMMIT`. To run `setup.sh` by
+   hand instead, copy the same files onto the VM and run it as the runner
+   service user with the provision-time `GITLAB_URL` / `RUNNER_IMAGE` and
+   `FULLSEND_COMMIT=<commit>`. Without `FULLSEND_COMMIT`, outside a git
+   checkout, the version is recorded as `unknown`.
+4. **Verify.** The resume exits non-zero if `setup.sh`'s own checks fail.
+   Then confirm on the VM:
+
+   ```bash
+   cat ~/gitlab-runner-executor/fullsend-version   # the deployed commit
+   grep -E '_exec_timeout|shutdown_timeout' /etc/gitlab-runner/config.toml
+   systemctl cat gitlab-runner | grep ExecCondition
+   ```
+
+   Unpause the runner in GitLab if you paused it.
+
+Every job's log then starts its prepare stage with
+`fullsend executor version: <commit>` (`unknown` when the marker is missing
+or not a commit id), so a VM that missed an upgrade shows up in job logs.
+
 ## OpenShell version per job
 
 The host's OpenShell CLI, gateway, and supervisor image must match the
@@ -419,6 +607,7 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 | `OPENSHELL_VERSION` | no | from `.github/scripts/openshell-version.sh` | OpenShell version installed at **VM provision** (Renovate-tracked). It is only the starting version: each job's `prepare.sh` switches the host to the version pinned by the job image's verified Fullsend source commit (see [OpenShell version per job](#openshell-version-per-job)). |
 | `GITLAB_RUNNER_VERSION` | no | `19.2.1` | gitlab-runner version |
 | `REGISTRATION_TOKEN` | setup only | — | GitLab runner registration token |
+| `FULLSEND_COMMIT` | setup only | the git checkout `setup.sh` runs from, else `unknown` | Fullsend commit recorded in `~/gitlab-runner-executor/fullsend-version` and logged by `prepare.sh`. `create-*-vm.sh` sets it from its checkout (see [Upgrading an existing fleet](#upgrading-an-existing-fleet)) |
 
 ¹ Exactly one of `PROJECT_ID` or `GROUP_ID` must be set when registering a new runner with `GL_TOKEN` (mutually exclusive). Not required when `RUNNER_TOKEN` is set.
 ² Create mode: `RUNNER_TOKEN` joins an existing pool (and takes precedence if both are set). `GL_TOKEN` registers a new runner. One of the two is required.
@@ -431,6 +620,10 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 | `NAMESPACE` | yes (create/delete) | — | OpenShift namespace |
 | `VM_USER` | no | `fedora` | Cloud-image login user (`cloud-user` on RHEL/CentOS Stream images) |
 | `SSH_PUBLIC_KEY` | no | contents of `~/.ssh/id_rsa.pub` or `id_ed25519.pub` | SSH public key contents (not a path) |
+| `VM_CPU_CORES` | no | `4` | Guest vCPUs (see [VM CPU and memory](#vm-cpu-and-memory)) |
+| `VM_CPU_REQUEST` | no | half of `VM_CPU_CORES`, rounded up (`2`) | CPU request for the VM's `virt-launcher` pod: whole cores (`2`) or millicores (`1500m`). Must not exceed `VM_CPU_LIMIT` |
+| `VM_CPU_LIMIT` | no | `VM_CPU_CORES` | CPU limit for the VM's `virt-launcher` pod: whole cores or millicores. Must be at least `VM_CPU_CORES`. Set explicitly so a namespace LimitRange default cannot cap the guest at one core |
+| `VM_MEMORY_GIB` | no | `14` | Guest memory in GiB. The pod requests this plus 512 MiB and is limited to this plus 1 GiB |
 | `RUNNER_USER` | no | `VM_USER` | Delete mode only: Unix account gitlab-runner/podman run as on the VM (setup.sh's `RUNNER_USER`). Used to drain as the correct identity when it differs from `VM_USER` |
 
 ### GCE-specific
@@ -453,8 +646,8 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `delete-openshift-vm.sh` — drain in-flight jobs, then OpenShift VM teardown + runner deregistration
 - `create-gcp-vm.sh` — end-to-end VM creation on GCE + runner registration + setup
 - `delete-gcp-vm.sh` — drain in-flight jobs, then GCE VM teardown + runner deregistration
-- `setup.sh` — standalone VM configuration (called by create-openshift-vm.sh / create-gcp-vm.sh). Idempotent and safe to re-run in place as a debug convenience; recreation is the compliance path (see #7257). Re-running it on an already-provisioned VM also installs/refreshes the Podman prune timer and the daily package update timer.
-- `setup_test.sh` — unit tests for setup.sh idempotency hygiene (backup, executor path reconciliation and verification, gateway seed skip, Fedora repo repair)
+- `setup.sh` — standalone VM configuration (called by create-openshift-vm.sh / create-gcp-vm.sh). Idempotent and safe to re-run in place as a debug convenience; recreation is the compliance path (see #7257). Re-running it on an already-provisioned VM also installs/refreshes the Podman prune timer and the daily package update timer, and converges the executor timeouts and a leftover drain `shutdown_timeout` (see [Upgrading an existing fleet](#upgrading-an-existing-fleet)).
+- `setup_test.sh` — unit tests for setup.sh idempotency hygiene (backup, executor path and timeout reconciliation and verification, executor version marker, gateway seed skip, Fedora repo repair)
 - `create-openshift-vm_test.sh` — end-to-end tests for create-openshift-vm.sh against stubbed `oc`/`virtctl`/GitLab API (shared-token path, cloud-init package repair, `--resume`)
 - `create-gcp-vm_test.sh` — end-to-end tests for create-gcp-vm.sh against stubbed `gcloud`/GitLab API (fresh create, `--resume` disk growth, service-user detection, both registration modes)
 - `podman-prune.sh` — reclaims unused rootless Podman containers and images; installed as a user systemd timer by setup.sh and invoked from prepare/cleanup
@@ -462,16 +655,16 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `os-update.sh` — applies Fedora package updates within the installed
   release without interrupting jobs; installed as a daily system timer by
   setup.sh (see [Daily Fedora package updates](#daily-fedora-package-updates))
-- `os-update_test.sh` — unit tests for the update script and timer install
+- `os-update_test.sh` — unit tests for the update script and timer install, and setup.sh's restore of a leftover drain `shutdown_timeout`
 - `grow-root-fs.sh` — grows the root partition and Btrfs filesystem to fill the disk and verifies capacity; run by create-gcp-vm.sh and used to repair existing GCE runners (see [GCE boot disk size and repair](#gce-boot-disk-size-and-repair))
 - `grow-root-fs_test.sh` — unit tests for grow-root-fs.sh (unexpanded, already-expanded, failed growth, unsupported layouts)
 - `gitlab-runner-version.sh` — central pin for the gitlab-runner version
 - `vm.yaml` — KubeVirt VirtualMachine template (OpenShift only)
 - `vm_test.sh` — tests that vm.yaml's `bootcmd` leaves Fedora repo files usable (HTTPS `baseurl=`) before cloud-init installs packages
 - `executor/job_id.sh` — shared helper resolving the trusted job ID
-- `executor/prepare.sh` — custom executor prepare stage (reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version)
+- `executor/prepare.sh` — custom executor prepare stage (logs the recorded fullsend executor version, reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version)
 - `executor/run.sh` — custom executor run stage
-- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes)
+- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes, and records a complete teardown so the next prepare can skip its reap)
 - `executor/gateway.sh` — shared per-job gateway helpers sourced by prepare/cleanup
 
 ## Executor script layout
@@ -526,12 +719,16 @@ edit the TOML by hand or switch the executor back to `shell`. On an
 existing custom-executor config, `patch_config` then:
 
 - rewrites only those five managed keys when their values differ, after
-  saving the previous file as `config.toml.bak`. Registration (`name`,
-  `url`, `id`, `token`) and every other setting are left unchanged;
+  saving the previous file as `config.toml.bak`. The `[runners.custom]`
+  timeouts (`prepare_exec_timeout`, `cleanup_exec_timeout`) are managed as
+  minimums: added after their `*_exec` key when missing, raised when an
+  integer below the managed value, rewritten when not an integer, and kept
+  when a larger integer. Registration (`name`, `url`, `id`, `token`) and every other
+  setting are left unchanged;
 - leaves an already-correct config untouched (no write, no backup);
 - fails without modifying anything if `config.toml` has more than one
-  `[[runners]]` block or a managed key is missing or duplicated. Fix
-  those by hand.
+  `[[runners]]` block, a managed path key is missing or duplicated, or a
+  timeout is duplicated. Fix those by hand.
 
 `verify` then checks the paths `config.toml` actually configures, not just
 the scripts under `~/gitlab-runner-executor/`. The configured scripts must
@@ -552,7 +749,60 @@ accumulate until `podman pull` fails with `no space left on device`.
    container (`fs-*`) is in-flight.
 3. Invokes the same helper from `prepare.sh` (before the job image pull)
    and `cleanup.sh` (after the job container is gone) so a busy runner
-   still reclaims space between jobs.
+   still reclaims space between jobs. Both calls protect the job's own
+   image (`CUSTOM_ENV_CI_JOB_IMAGE`) for that run.
+
+### Recently used runner images
+
+Each runner image is about 2 GB. Projects usually pin a release image
+(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), which is not in the
+keep-file. If the prune removed it after every job, the next job on the
+VM would pull it again (#10202). So the prune keeps recently used runner
+images:
+
+- After the job image is pulled and its provenance is verified,
+  `prepare.sh` records its last use in
+  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`. Only
+  images named `ghcr.io/fullsend-ai/fullsend-runner:<tag>` or
+  `ghcr.io/fullsend-ai/fullsend-runner@<digest>` are recorded and kept.
+- The prune keeps the `FULLSEND_PODMAN_RETAIN_MAX` most recently used of
+  these images, as long as their last use is within
+  `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use records are deleted.
+- If free space on `/` is still below `FULLSEND_PODMAN_LOW_DISK_KIB` after
+  the other images are removed, the prune removes kept images least
+  recently used first. It checks free space again after each removal and
+  stops once enough space is free. Keep-file images, and images a container
+  is still using, are never removed.
+
+A hub serving many projects on different releases can still pull often,
+for example when more releases are in use than `FULLSEND_PODMAN_RETAIN_MAX`.
+For such hubs, either pre-pull the releases in use and add them to the
+keep-file, or put a pull-through registry mirror in front of `ghcr.io`.
+Images pulled through a mirror under another name are not kept by the
+retention rule. List them in the keep-file instead.
+
+`prepare.sh` also bounds the job image pull with
+`FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, 900 (15 minutes) by default. A pull
+that does not finish in time fails the prepare stage with GitLab's
+system-failure code and logs `ERROR: image pull did not finish in <N>
+seconds (FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS); retry the job`. Without the
+bound, a stalled pull would hold the VM's only job slot until the job timed
+out. A job with `retry: when: runner_system_failure` is retried, possibly
+on another VM.
+
+GitLab Runner kills `prepare.sh` when it runs past `prepare_exec_timeout`,
+which would pre-empt the pull timeout and restart the pull from zero on the
+next attempt. `setup.sh` therefore writes `prepare_exec_timeout = 1200`
+(20 minutes) into the custom executor config, above the 900 s pull timeout
+with headroom for the gateway work around the pull. If you raise
+`FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, keep `prepare_exec_timeout` above it.
+
+Existing VMs pick up the new value when you re-run `setup.sh`. On a config
+that already uses the custom executor, `setup.sh` raises a
+`prepare_exec_timeout` below 1200 to 1200, after saving the previous file as
+`config.toml.bak`. It keeps a larger value you set, and it leaves an unset or
+non-integer value alone. Restart the `gitlab-runner` service afterwards so
+the runner reads the new value.
 
 ### Configuration environment variables
 
@@ -564,6 +814,21 @@ accumulate until `podman pull` fails with `no space left on device`.
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
+
+The pull timeout applies to `prepare.sh` only:
+
+| Variable | Default | Description |
+|---|---|---|
+| `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS` | `900` (15 minutes) | Time limit for the job image pull. `0` disables the limit. A non-numeric value falls back to `900`. |
+
+The hourly timer reads these variables from the environment of
+`fullsend-podman-prune.service`. The prune calls from `prepare.sh` and
+`cleanup.sh`, and the pull timeout, read them from the `gitlab-runner`
+service environment, for example a systemd drop-in for that service.
+CI/CD variables a job sets do not reach them.
 
 To apply this to an already-provisioned VM, copy the updated
 `hack/gitlab-runner-vm/` files onto the VM and re-run `setup.sh` with

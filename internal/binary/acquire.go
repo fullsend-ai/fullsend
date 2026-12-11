@@ -110,6 +110,7 @@ func ResolveForVendorFromRoot(rootPath, version, arch string) (AcquireResult, er
 		DestPath:     binaryPath,
 		VersionStamp: "-vendored",
 		SourceDir:    rootPath,
+		Runner:       true,
 	})
 	if ccErr == nil {
 		fmt.Fprintf(os.Stderr, "Cross-compiled fullsend for linux/%s\n", arch)

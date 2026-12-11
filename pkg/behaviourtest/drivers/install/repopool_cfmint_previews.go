@@ -14,8 +14,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/e2etest"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
@@ -147,6 +150,9 @@ type cfmintMintDriver struct {
 	workerName   string
 	previewAlias string // set during Install
 	cliRunner    CLIRunnerFunc
+	// retryWait waits out the backoff between deploy attempts. Nil
+	// uses waitCFMintRetry; tests inject a no-op.
+	retryWait func(context.Context, time.Duration) error
 }
 
 // Compile-time check that cfmintMintDriver implements mintDriver.
@@ -287,14 +293,8 @@ func CFMintTeardownArgs(previewAlias, workerName string) []string {
 	}
 }
 
-func (d *cfmintMintDriver) Install(_ context.Context) (string, error) {
-	alias, err := GenerateCFMintPreviewAlias()
-	if err != nil {
-		return "", err
-	}
-	d.previewAlias = alias
-
-	mintURL, err := d.deployCFMint(alias)
+func (d *cfmintMintDriver) Install(ctx context.Context) (string, error) {
+	mintURL, err := d.deployCFMint(ctx)
 	if err != nil {
 		return "", fmt.Errorf("deploying CF preview mint for BT: %w", err)
 	}
@@ -306,24 +306,205 @@ func (d *cfmintMintDriver) Teardown(_ context.Context) error {
 	return d.teardownPreview()
 }
 
-// deployCFMint deploys a Cloudflare Worker preview mint and returns the
-// deploy-reported preview URL (which includes the account's workers.dev
-// subdomain).
-func (d *cfmintMintDriver) deployCFMint(alias string) (string, error) {
+// cfmintDeployRetryDelays are the waits before the second and third
+// preview deploy attempts. A deploy that fails with a transient
+// Cloudflare API error is tried len(cfmintDeployRetryDelays)+1 times in
+// all. The retries run while the shared mint is locked for its group, so
+// the budget stays short; the suite's infrastructure retry covers a
+// longer outage.
+var cfmintDeployRetryDelays = []time.Duration{10 * time.Second, 30 * time.Second}
+
+// cfAPIErrorCodeRe matches the "[code: NNNNN]" suffix wrangler prints on
+// every Cloudflare API error, e.g. "An unknown error has occurred. ...
+// [code: 10013]". The code alone does not say whether the error is
+// transient: auth errors (9106, 10000) and upload rejections carry one
+// too.
+var cfAPIErrorCodeRe = regexp.MustCompile(`\[code: (\d+)\]`)
+
+// cfmintTransientCodes are the Cloudflare API error codes retried. Only
+// codes seen failing transiently in CI belong here (10013: #10309); any
+// other code fails at once so a real error is not reported as
+// infrastructure.
+var cfmintTransientCodes = map[string]bool{
+	"10013": true,
+}
+
+// cfmintDeployFailedMarker is the step-failure line `fullsend mint
+// deploy` prints when the Cloudflare provisioner returns any error,
+// including in-repo ones such as the mint-wasm build.
+const cfmintDeployFailedMarker = "Worker deployment failed"
+
+// cfmintAPIStepFailures are output substrings showing that a call to the
+// Cloudflare API itself failed: wrangler's failed-request line, a
+// network error, or a 5xx from the subdomain lookup. A "Worker
+// deployment failed" line without an error code is retried only when one
+// of them appears. Any other failure behind that line fails at once:
+// in-repo validation, source extraction, the mint-wasm build, and
+// wrangler's own local bundling or config errors, which also surface as
+// "wrangler versions upload failed".
+var cfmintAPIStepFailures = []string{
+	"A request to the Cloudflare API",
+	"calling Cloudflare subdomain API",
+	"Cloudflare subdomain API returned 5",
+	"fetch failed",
+	"ECONNRESET",
+	"ETIMEDOUT",
+	"socket hang up",
+}
+
+// cfmintDeployKnownCauses are output substrings naming a non-transient
+// cause (bad flag, Cloudflare credentials or auth). A failure whose
+// output contains one is never retried, error code or not.
+var cfmintDeployKnownCauses = []string{
+	"unknown flag",
+	"unknown shorthand flag",
+	"CLOUDFLARE_API_TOKEN",
+	"CLOUDFLARE_ACCOUNT_ID",
+	"Cloudflare credentials",
+	"wrangler login",
+	"Authentication error",
+}
+
+// cloudflareDeployError reports whether the output of a failed preview
+// deploy shows a transient Cloudflare API error, and returns the last
+// Cloudflare error line and its code (empty when the output carries no
+// code). In order:
+//
+//   - a known non-transient cause anywhere in the output: not transient;
+//   - any "[code: NNNNN]" line: transient only when every code is in
+//     cfmintTransientCodes;
+//   - otherwise a "Worker deployment failed" line plus evidence that a
+//     Cloudflare API call failed (cfmintAPIStepFailures): transient.
+func cloudflareDeployError(output string) (line, code string, ok bool) {
+	for _, cause := range cfmintDeployKnownCauses {
+		if strings.Contains(output, cause) {
+			return "", "", false
+		}
+	}
+	sawCode, sawFailed, allTransient := false, false, true
+	var stepLine string
+	for l := range strings.SplitSeq(output, "\n") {
+		l = strings.TrimSpace(l)
+		if m := cfAPIErrorCodeRe.FindStringSubmatch(l); m != nil {
+			sawCode = true
+			line, code = l, m[1]
+			if !cfmintTransientCodes[m[1]] {
+				allTransient = false
+			}
+			continue
+		}
+		if strings.Contains(l, cfmintDeployFailedMarker) {
+			sawFailed = true
+		}
+		for _, step := range cfmintAPIStepFailures {
+			if strings.Contains(l, step) {
+				stepLine = l
+				break
+			}
+		}
+	}
+	if sawCode {
+		if !allTransient {
+			return "", "", false
+		}
+		return line, code, true
+	}
+	if sawFailed && stepLine != "" {
+		return stepLine, "", true
+	}
+	return "", "", false
+}
+
+// waitCFMintRetry waits for delay or until ctx is done.
+func waitCFMintRetry(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
+	}
+}
+
+// deployCFMint deploys a Cloudflare Worker preview mint under a fresh
+// preview alias and returns the deploy-reported preview URL (which
+// includes the account's workers.dev subdomain).
+//
+// A deploy that fails with a Cloudflare API error (cloudflareDeployError)
+// is retried with backoff, up to len(cfmintDeployRetryDelays)+1 attempts
+// in all. Each retry first tears down the failed alias, then deploys
+// under a new one; d.previewAlias always names the latest alias so
+// Teardown removes it. When every attempt fails the error is marked as an
+// infrastructure failure. Any other failure is returned at once, unmarked.
+func (d *cfmintMintDriver) deployCFMint(ctx context.Context) (string, error) {
+	attempts := len(cfmintDeployRetryDelays) + 1
+	var lastErr error
+	var lastCFLine string
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			if err := d.teardownPreview(); err != nil {
+				d.logf("[cfmint] WARNING: failed preview mint not torn down: %v", err)
+			}
+			d.previewAlias = ""
+			delay := cfmintDeployRetryDelays[attempt-2]
+			d.logf("[cfmint] retrying preview mint deploy in %v (attempt %d/%d)", delay, attempt, attempts)
+			if err := d.waitForRetry(ctx, delay); err != nil {
+				return "", fmt.Errorf("waiting to retry preview mint deploy: %w (last: %w)", err, lastErr)
+			}
+		}
+
+		alias, err := GenerateCFMintPreviewAlias()
+		if err != nil {
+			return "", err
+		}
+		d.previewAlias = alias
+
+		mintURL, cfLine, code, err := d.deployCFMintOnce(alias)
+		if err == nil {
+			return mintURL, nil
+		}
+		if cfLine == "" {
+			return "", err
+		}
+		if code == "" {
+			code = "none"
+		}
+		d.logf("[cfmint] preview mint deploy attempt %d/%d failed (alias=%s, Cloudflare code: %s): %s",
+			attempt, attempts, alias, code, cfLine)
+		lastErr, lastCFLine = err, cfLine
+	}
+	return "", behaviourfail.Mark(
+		fmt.Errorf("preview deploy hit a Cloudflare API error on all %d attempts (last: %q): %w", attempts, lastCFLine, lastErr),
+		"cfmint: cloudflare preview deploy")
+}
+
+// deployCFMintOnce runs one preview deploy under alias. On a CLI failure
+// that shows a Cloudflare API error it also returns the last Cloudflare
+// error line and code; both are empty for any other failure.
+func (d *cfmintMintDriver) deployCFMintOnce(alias string) (mintURL, cfLine, code string, err error) {
 	args := CFMintDeployArgs(alias, d.workerName, d.cfg)
 
 	d.logf("[cfmint] deploying preview mint: fullsend %s", strings.Join(args, " "))
-	output, err := d.cliRunner(d.binary, d.token, args...)
-	if err != nil {
-		return "", fmt.Errorf("mint deploy --platform=cloudflare --preview=%s: %w", alias, err)
+	output, runErr := d.cliRunner(d.binary, d.token, args...)
+	if runErr != nil {
+		cfLine, code, _ = cloudflareDeployError(output + "\n" + runErr.Error())
+		return "", cfLine, code, fmt.Errorf("mint deploy --platform=cloudflare --preview=%s: %w", alias, runErr)
 	}
 
-	mintURL := ParseCFMintURLFromOutput(output)
+	mintURL = ParseCFMintURLFromOutput(output)
 	if mintURL == "" {
-		return "", fmt.Errorf("mint deploy --platform=cloudflare --preview=%s: could not parse mint URL from deploy output", alias)
+		return "", "", "", fmt.Errorf("mint deploy --platform=cloudflare --preview=%s: could not parse mint URL from deploy output", alias)
 	}
 	d.logf("[cfmint] preview mint deployed at %s", mintURL)
-	return mintURL, nil
+	return mintURL, "", "", nil
+}
+
+// waitForRetry waits out a retry backoff with the injected retryWait, or
+// waitCFMintRetry when none is set.
+func (d *cfmintMintDriver) waitForRetry(ctx context.Context, delay time.Duration) error {
+	if d.retryWait != nil {
+		return d.retryWait(ctx, delay)
+	}
+	return waitCFMintRetry(ctx, delay)
 }
 
 // teardownPreview tears down the CF preview mint if one was deployed.

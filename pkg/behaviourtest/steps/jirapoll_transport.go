@@ -69,6 +69,10 @@ func (f *fakeGitLabAPI) ListMergeRequestDiffVersions(ctx context.Context, owner,
 	return nil, nil
 }
 
+func (f *fakeGitLabAPI) ListMergeRequestCommits(ctx context.Context, owner, repo string, mrIID int) ([]poll.Commit, error) {
+	return nil, nil
+}
+
 func (f *fakeGitLabAPI) ListResourceLabelEvents(ctx context.Context, owner, repo string, issueIID int) ([]poll.ResourceLabelEvent, error) {
 	return nil, nil
 }

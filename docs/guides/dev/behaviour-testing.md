@@ -96,6 +96,7 @@ Each row is error text a failed run prints. `N.N` stands for the elapsed time in
 | `harness agent "pr-ping" did not complete successfully; no recent workflow runs found after trigger time; no repository artifacts listed` | The trigger started no workflow run. | Look in `stack/emulator.log` for the event and the run. If the emulator answered HTTP 4xx or 5xx to an API that GitHub supports, the bug is likely in the emulator. |
 | `"review" agent was not dispatched since <time>` | Playback: the expected agent dispatch did not happen. | Same checks as the row above. |
 | `the emulator did not start: no answer after N.Ns (CI_STACK_START_TIMEOUT=120); last lines of /home/runner/work/_temp/bt-github-emulator/stack/emulator.log:` | The emulator was still starting when the 120 s start deadline ran out. No scenario ran. | In `stack/emulator.log`, each `Startup:` line gives the time one startup step took (app import, database init, admin user seed, SSH server). Use them to see which step was slow. Re-run the failed jobs once. If it happens again, file an emulator issue with the log lines and the `Startup:` lines. |
+| `port 9443 is already in use, so the emulator cannot listen on 0.0.0.0:9443; listeners on port 9443:` | The emulator listens on port 9443, and NAT rules forward port 443 to it. Another process already held port 9443, so the emulator didn't start. No scenario ran. If another process takes the port while the emulator starts, `ci-stack.sh` launches the emulator again, up to 3 launches in all. If the port stays in use, it prints `the emulator did not start: port 9443 stayed in use after N launch(es) in N.Ns, so it could not listen on 0.0.0.0:9443; listeners on port 9443:` instead. | Re-run the failed jobs once. If it happens again, file an issue in this repository with the lines below the message: each listener on port 9443 and, where `ss` can name it, its process. `EMU_LISTEN_PORT` in `e2e/behaviour/github-emulator/run-job.sh` sets the port. |
 | `the emulator did not start: it exited after N.Ns; last lines of /home/runner/work/_temp/bt-github-emulator/stack/emulator.log:` | The emulator process exited before it answered. No scenario ran. | Read the log lines printed below the message for the error. File an emulator issue with those log lines. |
 | `! [remote rejected] HEAD -> main (shallow update not allowed)` | The agents job pushes its checkout into the emulator, and the checkout was shallow. | Only seen when editing the workflow: the agents checkout needs `fetch-depth: 0`. |
 
@@ -812,15 +813,20 @@ everything else stays `scenario` — never retried, never masked.
 | Infrastructure mode | Recognized by |
 |---------------------|---------------|
 | GitHub API rate limit: 429 or secondary-rate-limit 403 | `gh.IsRateLimitError` on the forge client's `APIError` |
+| GitHub core quota exhausted — remaining 0 until after the deadline of a harness, workflow or artifact-run wait ([#10310](https://github.com/fullsend-ai/fullsend/issues/10310)) | `behaviourfail.Mark` in `quotaExhaustedError` (`drivers/ci/githubactions/githubactions.go`) |
 | GitHub server error: a REST 500–504 the client did not retry further (its retries were used up, or it did not resend because the request may already have been applied; the suite then retries the scenario, it does not resend the request), or an untyped GraphQL error whose message starts with GitHub's generic "Something went wrong while executing your query" | `gh.IsServerError` on the forge client's `APIError` or GraphQL error |
 | Pool capacity exhausted — every org rate-limited, denied or failed | `install.CapacityError` (all causes), when it reaches the classifier on its own |
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
 | Terminal setup-poll exhaustion — repo never visible after creation, or dispatch workflow never settles | `behaviourfail.Mark` in the install ensure path |
 | A not-dispatched timeout on a repo installed fresh for the scenario, where the [dispatch diagnostics](#dispatch-diagnostics) find, after the full grace wait and an untruncated listing, that the waited-for workflow has no run at all, for any event. GitHub can report the workflow `active` before Actions reacts to events, and the first event is then dropped ([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). A timeout joined with another error stays `scenario` | `behaviourfail.Mark` in `CollectFailureLogs` (`markFreshRepoNoRun` in `steps/debuglogs.go`), recorded by the After hook |
+| The Cloudflare preview-mint deploy still fails after 3 attempts (10 and 30 seconds apart, each under a new preview alias) with a transient Cloudflare API error: `[code: 10013]`, or no code but a failed Cloudflare API request or network error ([#10309](https://github.com/fullsend-ai/fullsend/issues/10309)). Any other error code (an auth error, for example), a credential problem, and in-repo failures (validation, the mint-wasm build, wrangler bundling) fail at once and stay `scenario` | `behaviourfail.Mark` in `deployCFMint` (`drivers/install/repopool_cfmint_previews.go`) |
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
-| `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 4xx or validation error for example, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
+| `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
+| Cloudflare rate-limits the cloudflared quick tunnel (`error code: 1015` in the tunnel container's output) while the OpenBao server for Vault scenarios starts. Any new quick tunnel would fail the same way, so the tunnel wait stops at once and neither retries nor waits for its timeout. The feature's Vault scenarios fail as `infrastructure`, so the run can earn the infrastructure retry. The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelRateLimited` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
+| A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as the shared-lock init commit or a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
+| A step-time mutation blocked by the lease guard because the scenario's leased slot was taken over mid-run; the guard fails closed before any write, and the retried scenario allocates a fresh slot. Provisioning-time lease races (see below) stay `scenario` | `behaviourfail.Mark` on the steps' `errLeaseLost` (`verifyLease` in `pkg/behaviourtest/steps/lease_guard.go`) |
 
 The bootstrap token mint is first-party, so a mint regression that answers
 5xx is also classified `infrastructure`. That trade-off is deliberate: the
@@ -838,8 +844,10 @@ Everything else classifies as `scenario`: assertion failures (expected
 state not observed), unrecognized API errors (a 4xx other than a rate
 limit, a typed GraphQL error such as `FORBIDDEN`, or an untyped GraphQL
 error whose message does not start with GitHub's "Something went wrong
-while executing your query" server-error prefix), lease races
-(`errLeaseLost`, `errForkReplaced`), unexplained failures of the test
+while executing your query" server-error prefix), provisioning-time
+lease races (the install path's `errLeaseLost`, `errForkReplaced`; a
+lease lost while a scenario holds it is in the table above), unexplained
+failures of the test
 repo's workflow runs, and errors whose message merely mentions a rate
 limit without a structural match. Unexplained workflow-run failures stay
 scenario deliberately: a dispatch workflow failing without its artifact
@@ -867,6 +875,11 @@ GitHub Actions job:
 
 The per-failure report counts these timeouts so a follow-up (#9469) can
 decide from data whether to classify them.
+
+On GitHub Actions, a wait that ends because the org's core quota is
+exhausted does not wrap `ci.ErrWorkflowNotDispatched`. Instead, the
+quota error itself is marked `infrastructure` (see the table above): the
+step does not retry the wait, and the suite retries the scenario.
 
 The **run** class is decided at completion: `infrastructure` only when at
 least one failure was recorded and none of them is scenario. A mixed run —
@@ -1092,12 +1105,16 @@ excluded, and GC results. `Finalize` logs every org's last observed rate limit
 The After hook runs `CleanupScenario` (issues, PRs, ephemeral forks, hosting
 repos) and then `LeaseDriver.DeallocateLease(org, repo)`. Cleanup changes the
 slot repo and deletes repos by name, and the name may have been taken over by
-another holder (a lessee that outlived the slot GC deadline, for example). So
-the hook first sets `World.LeaseOwned` from the driver's `install.LeaseVerifier`
-(`StillOwnsLease`, the same ownership check the release uses). `CleanupScenario`
+another holder (a lessee that outlived the slot GC deadline, for example). The
+ownership check `World.LeaseOwned` (the driver's `install.LeaseVerifier`
+`StillOwnsLease`, the same ownership check the release uses) is installed when
+the scenario acquires its leased repository (`givenEnrolledTestRepository`), so
+guarded step-time mutations run with the check in place while the scenario
+runs, and the hook reinstalls it for cleanup. `CleanupScenario`
 checks it before every mutation and every cleanup retry, and the forge client
 checks it again before resending a request after a rate-limit wait. A lost
-lease, or one that cannot be verified, skips the mutation and logs why. A
+lease, or one that cannot be verified, fails a guarded step-time write, and
+skips a cleanup mutation, logging why. A
 `LeaseDriver` that does not implement `LeaseVerifier` is treated as
 unverifiable. Local cleanup (mock servers, artifact directories) still runs,
 and the lease is still released. `DeallocateLease` runs after

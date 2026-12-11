@@ -70,7 +70,10 @@ type Driver interface {
 	// (any event when empty) at or after the given time. A timeout with no
 	// matching run must wrap ErrWorkflowNotDispatched, so steps retry
 	// once with the clock-skew buffer. Only a *NotDispatchedError enables
-	// the dispatch diagnostics.
+	// the dispatch diagnostics. A driver may instead end the wait with an
+	// infrastructure-marked error (behaviourfail.Mark) when the forge
+	// quota cannot recover before the deadline; that error does not wrap
+	// ErrWorkflowNotDispatched, so steps do not retry it.
 	WaitForWorkflow(ctx context.Context, owner, repo, workflowFile string, after time.Time, event string) (*forge.WorkflowRun, error)
 	FindCompletedWorkflowRun(ctx context.Context, owner, repo, workflowFile string, after time.Time) (*forge.WorkflowRun, error)
 	AssertNoWorkflow(ctx context.Context, owner, repo, workflowFile string, after time.Time) error

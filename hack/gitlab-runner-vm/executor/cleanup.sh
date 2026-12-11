@@ -21,8 +21,11 @@ if [ -n "${JOB_ID}" ]; then
     CONTAINER_NAME=$(cat "${STATE_FILE}")
     if [[ "${CONTAINER_NAME}" =~ ^runner-[0-9]+$ ]]; then
       echo "Cleaning up container: ${CONTAINER_NAME}"
-      podman stop --time 10 "${CONTAINER_NAME}" 2>/dev/null || true
-      podman rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+      # The job script has already finished, so nothing needs a graceful
+      # stop. PID 1 is `sleep infinity`, which ignores SIGTERM, so any
+      # nonzero stop timeout is always waited out in full (#10209). -t 0
+      # kills it immediately.
+      podman rm -f -t 0 -- "${CONTAINER_NAME}" 2>/dev/null || true
     else
       # Skip only the podman calls — the staging copy of the gateway mTLS
       # material below must still be removed.
@@ -38,10 +41,18 @@ else
 fi
 
 # Always tear the per-job gateway down (killing any sandboxes it still holds),
-# even when the job id is missing. A leftover is also reaped by the next
-# job's prepare.sh.
-teardown_openshell_gateway || true
+# even when the job id is missing. Only a complete teardown writes the clean
+# marker; without it the next job's prepare.sh reaps leftovers itself.
+clear_openshell_gateway_clean_marker 2>/dev/null || true
+if teardown_openshell_gateway; then
+  mark_openshell_gateway_clean_marker 2>/dev/null || true
+else
+  echo "WARN: OpenShell gateway teardown was incomplete — the next job's prepare.sh will reap leftovers"
+fi
 
 # Reclaim unused images now that this job's container is gone. Bounded and
-# best-effort so cleanup still succeeds if prune is slow (#7663).
-prune_unused_podman_storage
+# best-effort so cleanup still succeeds if prune is slow (#7663). Protect the
+# job's own image, as prepare.sh does: the next job on this VM most likely
+# needs it, and reclaiming it is left to podman-prune.sh's retention rule for
+# recently used runner images (#10202).
+prune_unused_podman_storage "${CUSTOM_ENV_CI_JOB_IMAGE:-}"

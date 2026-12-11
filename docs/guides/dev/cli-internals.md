@@ -170,11 +170,22 @@ fullsend
 │   ├── --version <tag>                      #   Release to install (default: latest)
 │   └── --dry-run                            #   Report the update without downloading
 ├── issues                                   # Read and write issue content across trackers
-│   ├── get                                  #   Read issue content (title, type, body, comments, labels, Jira custom fields)
+│   ├── get                                  #   Read issue content and context (title, type, body, comments, labels, state, status, people, parent, links, Jira custom fields)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
 │   │   ├── --number <int>                   #     Issue number
-│   │   └── --fields <ids>                   #     Jira custom field IDs (customfield_<digits>) to include under custom_fields (Jira only)
+│   │   ├── --fields <ids>                   #     Jira custom field IDs (customfield_<digits>) to include under custom_fields (Jira only)
+│   │   ├── --max-comments <int>             #     Keep only the newest N comments (0: all)
+│   │   ├── --max-body-chars <int>           #     Clip the body to N characters (0: no limit)
+│   │   └── --max-comment-chars <int>        #     Clip each comment body to N characters (0: no limit)
+│   ├── find-duplicates                      #   Find issues whose title exactly matches --title (exit 15 when incomplete without a match)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --project <project>              #     Project: owner/repo, GitLab project path, or Jira key
+│   │   ├── --title <string>                 #     Title to look for
+│   │   ├── --state <state>                  #     open, closed, or all (default all)
+│   │   ├── --max-candidates <int>           #     Most candidates to read (default 1000, max 10000)
+│   │   ├── --connection <name>              #     Named connection whose base_url applies (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker, connection settings)
 │   ├── create                               #   Create an issue (prints number, key, URL as JSON)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
@@ -544,6 +555,18 @@ Linux binary resolution for `fullsend run` and vendoring lives in `internal/bina
 | `ResolveForVendor` | Cross-compile → matching release (released CLI only) → fail (no latest) |
 | `ResolveExplicit` | Validate linux/{arch} ELF for `--fullsend-binary` |
 
+Cross-compiled binaries are built with `-trimpath` and `-ldflags "-s -w"`.
+The vendoring cross-compile also sets the `fullsend_runner` build tag
+(`binary.RunnerBuildTag`). With that tag, `internal/cli/root_runner.go`
+leaves out the installer and admin commands (`admin`, `github`, `mint`,
+`repos`, `self-update`), which workflows and agents never run from
+`.fullsend/bin/fullsend`. This keeps the vendored binary under the GitHub
+blob API's single-request size limit
+([#10287](https://github.com/fullsend-ai/fullsend/issues/10287)). A source
+tree that predates the tag builds the full CLI. The release-download
+fallback still vendors the full release binary. When an upload goes over
+the limit, `createBlobFromFile` reports the file size and the limit.
+
 `fullsend self-update` (`internal/selfupdate`) uses the release helpers in
 `internal/binary` (`ResolveLatestReleaseTag`, `FetchReleaseFile`,
 `ChecksumForAsset`, `ExtractFullsendFromTarGz`) for the current OS and
@@ -809,6 +832,7 @@ details, see [Agent runtimes](../../runtimes.md).
 | `ExecStreamReader()` | `openshell sandbox exec ...` | Streaming stdout reader |
 | `Upload()` | `openshell sandbox upload ...` | Copy files into sandbox |
 | `UploadDir()` | tar -czf + Upload + Exec extract | Copy directory preserving symlinks |
+| `UploadDirs()` | One archive + Upload + Exec extract | Copy several directories (the harness skills) in one round trip |
 | `Download()` | `openshell sandbox download ...` | Copy files out of sandbox |
 | `SafeDownload()` | Staged download + sanitize | Retry into a fresh staging directory, remove unsupported symlinks, hook entries and per-worktree config, rebuild Git configuration, remove ancestry overrides, restore host settings and the storage format, reject redirecting or unsupported Git layouts, then publish the sanitized tree |
 | `CollectLogs()` | Download logs dir | Extract sandbox logs |
@@ -1101,7 +1125,8 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/inference_openai.go` | ~900 | OpenAI WIF enrolment: request document, reply import, status/exchange |
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
-| `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/issues.go` | ~1250 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
+| `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
 | `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |

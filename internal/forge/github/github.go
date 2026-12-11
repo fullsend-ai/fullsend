@@ -506,8 +506,47 @@ const (
 	ServerErrorNotRetriedPrefix = "server error on "
 )
 
+// NotRetriedError is the error do() returns when a request that is not
+// safe to replay (anything other than GET/HEAD) fails on a transport
+// timeout under forge.WithoutAmbiguousRetry, so the client did not
+// resend it: the server may already have applied the request. It wraps
+// the give-up error unchanged — same message, same cause chain — and
+// exists as a type so the behaviour suite's failure classifier can
+// recognize the mode as an environment condition: the timeout
+// counterpart of the 5xx ServerErrorNotRetriedPrefix path, which
+// IsServerError matches. The suite then retries the scenario; the
+// request itself is never resent.
+type NotRetriedError struct {
+	// Err is the wrapped give-up error; Error returns its message and
+	// Unwrap returns it, so the cause chain stays reachable.
+	Err error
+}
+
+func (e *NotRetriedError) Error() string { return e.Err.Error() }
+
+func (e *NotRetriedError) Unwrap() error { return e.Err }
+
 func ambiguousRetryDisabled(ctx context.Context) bool {
 	return forge.AmbiguousRetryDisabled(ctx)
+}
+
+// replaySafeMethod reports whether a request with this method cannot
+// change server state, so the client may replay it after an ambiguous
+// failure (a transport timeout or a 5xx) even when the caller disabled
+// ambiguous retries for the operation: a replayed GET or HEAD reads
+// again, it never writes.
+func replaySafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+// stopRetries reports whether an ambiguous failure of this request must
+// not be retried: the caller disabled ambiguous retries for the
+// operation and the method is not safe to replay, so a resend could
+// land on a name-based target that was replaced in the meantime. Both
+// ambiguous-failure branches (transport timeout and 5xx) consult it,
+// keeping the two in lockstep.
+func stopRetries(ctx context.Context, method string) bool {
+	return ambiguousRetryDisabled(ctx) && !replaySafeMethod(method)
 }
 
 // checkRetryGuard runs the forge.WithRetryGuard guard on ctx, if any.
@@ -628,8 +667,8 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 			// HTTP client timeout (Client.Timeout exceeded): retry
 			// with exponential backoff, same as transient server errors.
 			if isTimeoutError(ctx, err) {
-				if ambiguousRetryDisabled(ctx) {
-					return nil, fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)
+				if stopRetries(ctx, method) {
+					return nil, &NotRetriedError{Err: fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)}
 				}
 				if attempt == maxRetries-1 {
 					return nil, fmt.Errorf("http %s %s: %w (after %d attempts)", method, path, err, maxRetries)
@@ -661,7 +700,7 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		// Body already read or drained by isRetryable.
 		resp.Body.Close()
 
-		if resp.StatusCode >= 500 && ambiguousRetryDisabled(ctx) {
+		if resp.StatusCode >= 500 && stopRetries(ctx, method) {
 			return nil, &APIError{
 				StatusCode: resp.StatusCode,
 				Message:    fmt.Sprintf(ServerErrorNotRetriedPrefix+"%s %s (not retried: the request may have been applied)", method, path),
@@ -2324,9 +2363,24 @@ func (c *LiveClient) createBlobFromFile(ctx context.Context, owner, repo, path s
 		return "", fmt.Errorf("create blob: %w", err)
 	}
 	if err := checkStatus(resp, http.StatusOK, http.StatusCreated); err != nil {
-		return "", err
+		return "", blobTooLargeError(err, info.Size(), length)
 	}
 	return decodeBlobSHA(resp)
+}
+
+// blobTooLargeError makes a 422 "too large" answer to a blob upload
+// actionable. GitHub rejects a POST /git/blobs request body above an
+// undocumented ceiling with only "Sorry, your input was too large to
+// process"; the error names the file size, the encoded request size and
+// the observed limit instead. Other errors are returned unchanged.
+func blobTooLargeError(err error, fileSize, requestSize int64) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity ||
+		!strings.Contains(lowerAPIErrorText(apiErr), "too large") {
+		return err
+	}
+	return fmt.Errorf("file is %d bytes (a %d-byte base64 request body), above the GitHub blob API single-request limit (observed at about 42 MB raw / 56 MB encoded; see https://github.com/fullsend-ai/fullsend/issues/10287): %w",
+		fileSize, requestSize, err)
 }
 
 func decodeBlobSHA(resp *http.Response) (string, error) {
@@ -3881,10 +3935,25 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		State       string    `json:"state"`
 		StateReason string    `json:"state_reason"`
 		CreatedAt   string    `json:"created_at"`
+		UpdatedAt   string    `json:"updated_at"`
 		PullRequest *struct{} `json:"pull_request"`
+		User        *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Assignees []struct {
+			Login string `json:"login"`
+		} `json:"assignees"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode issue #%d: %w", number, err)
+	}
+	var author string
+	if result.User != nil {
+		author = result.User.Login
+	}
+	assignees := make([]string, 0, len(result.Assignees))
+	for _, a := range result.Assignees {
+		assignees = append(assignees, a.Login)
 	}
 	return &forge.Issue{
 		ID:            result.ID,
@@ -3896,6 +3965,9 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		State:         result.State,
 		StateReason:   result.StateReason,
 		CreatedAt:     result.CreatedAt,
+		UpdatedAt:     result.UpdatedAt,
+		Author:        author,
+		Assignees:     assignees,
 		IsPullRequest: result.PullRequest != nil,
 	}, nil
 }
@@ -3970,6 +4042,123 @@ func (c *LiveClient) ListOpenIssues(ctx context.Context, owner, repo string, lab
 		}
 		if len(raw) < 100 {
 			break
+		}
+	}
+	return result, nil
+}
+
+// githubSearchPageSize is the page size SearchIssuesByTitle requests. It
+// stays fixed across pages because GitHub derives a page's offset from
+// page and per_page together.
+const githubSearchPageSize = 100
+
+// githubSearchResultCap is the most results GitHub's search API returns
+// for one query, however many match.
+const githubSearchResultCap = 1000
+
+// validSearchOwner reports whether owner is a non-empty run of the
+// characters GitHub allows in a user or organization name (ASCII letters,
+// digits, and hyphens), so it cannot add a search qualifier or operator.
+func validSearchOwner(owner string) bool {
+	return owner != "" && !strings.ContainsFunc(owner, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-'
+	})
+}
+
+// validSearchRepo reports whether repo is a non-empty run of the
+// characters GitHub allows in a repository name (ASCII letters, digits,
+// hyphens, underscores, and dots), so it cannot add a search qualifier or
+// operator.
+func validSearchRepo(repo string) bool {
+	return repo != "" && !strings.ContainsFunc(repo, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-' && r != '_' && r != '.'
+	})
+}
+
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+// SearchIssuesByTitle implements forge.Client with the issue search API
+// (GET /search/issues), qualified to the repository, to issues (not pull
+// requests), to title text, and to q.State. Each term is a whole word, so
+// it is passed unquoted. The result is complete only when every result
+// GitHub counted (total_count) was read, GitHub did not flag the results
+// incomplete (incomplete_results, e.g. a search timeout), and neither
+// q.MaxResults nor GitHub's 1,000-result cap cut the listing short. The
+// search index lags writes, so a just-created issue may be missing.
+func (c *LiveClient) SearchIssuesByTitle(ctx context.Context, owner, repo string, q forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
+	if q.MaxResults <= 0 {
+		return nil, fmt.Errorf("search issues: MaxResults must be positive, got %d", q.MaxResults)
+	}
+	if !validSearchOwner(owner) || !validSearchRepo(repo) {
+		return nil, fmt.Errorf("search issues: invalid repository %q", owner+"/"+repo)
+	}
+	parts := []string{"repo:" + owner + "/" + repo, "is:issue", "in:title"}
+	switch q.State {
+	case forge.IssueStateOpen:
+		parts = append(parts, "is:open")
+	case forge.IssueStateClosed:
+		parts = append(parts, "is:closed")
+	case forge.IssueStateAll:
+	default:
+		return nil, fmt.Errorf("search issues: unsupported state %q", q.State)
+	}
+	query := strings.Join(append(parts, q.Terms...), " ")
+
+	result := &forge.IssueSearchResult{Issues: []forge.Issue{}}
+	providerComplete := true
+	seen := 0
+	for page := 1; page <= githubSearchResultCap/githubSearchPageSize; page++ {
+		params := url.Values{}
+		params.Set("q", query)
+		params.Set("per_page", strconv.Itoa(githubSearchPageSize))
+		params.Set("page", strconv.Itoa(page))
+		resp, err := c.get(ctx, "/search/issues?"+params.Encode())
+		if err != nil {
+			return nil, fmt.Errorf("search issues page %d: %w", page, wrapForbidden(err))
+		}
+		var raw struct {
+			TotalCount        int  `json:"total_count"`
+			IncompleteResults bool `json:"incomplete_results"`
+			Items             []struct {
+				ID          int64     `json:"id"`
+				Number      int       `json:"number"`
+				Title       string    `json:"title"`
+				HTMLURL     string    `json:"html_url"`
+				State       string    `json:"state"`
+				PullRequest *struct{} `json:"pull_request"`
+			} `json:"items"`
+		}
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode issue search page %d: %w", page, err)
+		}
+		if raw.IncompleteResults {
+			providerComplete = false
+		}
+		seen += len(raw.Items)
+		for _, item := range raw.Items {
+			if item.PullRequest != nil {
+				continue
+			}
+			if len(result.Issues) >= q.MaxResults {
+				return result, nil
+			}
+			result.Issues = append(result.Issues, forge.Issue{
+				ID:     item.ID,
+				Number: item.Number,
+				Title:  item.Title,
+				URL:    item.HTMLURL,
+				State:  item.State,
+			})
+		}
+		if seen >= raw.TotalCount {
+			result.Complete = providerComplete
+			return result, nil
+		}
+		if len(raw.Items) == 0 {
+			// GitHub counted more results than it returned.
+			return result, nil
 		}
 	}
 	return result, nil

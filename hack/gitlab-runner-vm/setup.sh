@@ -39,6 +39,9 @@
 #                          token creation time and --tag-list is rejected (fatal) by
 #                          gitlab-runner register. Use the API/UI to set tags.
 #   GITLAB_RUNNER_VERSION — gitlab-runner version to install (default: 19.2.1)
+#   FULLSEND_COMMIT       — fullsend commit these files come from, recorded in
+#                          the executor's version marker (default: the git
+#                          checkout setup.sh runs from, else "unknown")
 #
 # Note: The OpenShell version sourced here is the *provisioning* pin
 # (.github/scripts/openshell-version.sh, Renovate-tracked): the version the
@@ -81,6 +84,17 @@ EXECUTOR_DIR="${HOME}/gitlab-runner-executor"
 BUILDS_DIR="${HOME}/builds"
 CACHE_DIR="${HOME}/cache"
 CONFIG_TOML="/etc/gitlab-runner/config.toml"
+# [runners.custom] stage timeouts (seconds). Managed like the executor paths,
+# except that they are minimums: a re-run raises a missing or smaller integer
+# value to these and keeps a larger one an administrator set on purpose.
+# PREPARE_EXEC_TIMEOUT must outlast the job image pull bound in prepare.sh
+# (900 s) plus the gateway work around it, or GitLab Runner kills prepare.sh
+# first and every retry restarts the pull from zero.
+PREPARE_EXEC_TIMEOUT=1200
+CLEANUP_EXEC_TIMEOUT=120
+# Marker recording which fullsend commit the executor scripts came from;
+# prepare.sh logs it so drift is visible in job logs.
+EXECUTOR_VERSION_FILE_NAME="fullsend-version"
 RUNNER_USER="${USER:-$(whoami)}"
 # Overridable so setup_test.sh can point the drop-in at a temp dir.
 GITLAB_RUNNER_OVERRIDE_DIR="/etc/systemd/system/gitlab-runner.service.d"
@@ -94,6 +108,8 @@ YUM_REPOS_DIR="/etc/yum.repos.d"
 SYSTEMD_SYSTEM_DIR="/etc/systemd/system"
 OS_UPDATE_SCRIPT="/usr/local/libexec/fullsend/os-update.sh"
 OS_UPDATE_STATE_DIR="/var/lib/fullsend-gitlab-runner"
+# The lock os-update.sh holds for its whole run; overridable for tests.
+OS_UPDATE_LOCK_FILE="/run/fullsend-os-update.lock"
 
 # Source the central gitlab-runner version pin.
 _runner_version_sh="${SCRIPT_DIR}/gitlab-runner-version.sh"
@@ -799,6 +815,9 @@ configure_per_job_gateway() {
 
   # Seed PKI + gateway.toml.default via a one-shot start, then stop and
   # disable. The next job's prepare.sh starts it for real with a wiped store.
+  # The seed start writes gateway state, so drop the clean marker a previous
+  # job's cleanup.sh may have left (gateway.sh): prepare.sh must wipe it.
+  clear_openshell_gateway_clean_marker
   user_systemctl start openshell-gateway.service || true
   if ! wait_for_openshell_gateway; then
     fail "openshell-gateway.service did not become active during the seed start — check: journalctl --user -u openshell-gateway"
@@ -842,7 +861,31 @@ install_executor() {
     fail "openshell-version.sh not found (looked at ${_openshell_version_sh}); cannot provision the per-job gateway's version pin"
   fi
 
-  ok "executor scripts installed"
+  local version
+  version=$(fullsend_commit)
+  printf '%s\n' "${version}" > "${EXECUTOR_DIR}/${EXECUTOR_VERSION_FILE_NAME}"
+
+  ok "executor scripts installed (fullsend ${version})"
+}
+
+# Print the fullsend commit the executor scripts come from: FULLSEND_COMMIT
+# (create-*-vm.sh passes the commit of the checkout it copies from), else the
+# git checkout setup.sh runs from, else "unknown". A "-dirty" suffix marks a
+# checkout with local changes. Anything that is not a commit id is recorded
+# as "unknown", so the marker prepare.sh logs is never arbitrary text.
+fullsend_commit() {
+  local commit="${FULLSEND_COMMIT:-}"
+  if [ -z "${commit}" ] && command -v git >/dev/null 2>&1; then
+    commit=$(git -C "${SCRIPT_DIR}" rev-parse --verify HEAD 2>/dev/null) || commit=""
+    if [ -n "${commit}" ] && ! git -C "${SCRIPT_DIR}" diff --quiet HEAD -- . 2>/dev/null; then
+      commit="${commit}-dirty"
+    fi
+  fi
+  if [[ "${commit}" =~ ^[0-9a-f]{7,40}(-dirty)?$ ]]; then
+    printf '%s\n' "${commit}"
+  else
+    printf 'unknown\n'
+  fi
 }
 
 # --------------------------------------------------------------------------
@@ -851,20 +894,36 @@ install_executor() {
 # Read or rewrite the custom-executor keys setup.sh manages in a config.toml.
 #   custom_executor_keys read  <file>  — prints "key=value" per managed key,
 #                                        value decoded (quotes, \\ and \"
-#                                        escapes, any trailing comment removed),
+#                                        escapes, any trailing comment removed;
+#                                        a quoted *_exec_timeout keeps its quotes),
 #                                        plus "executor=value" for the
-#                                        [[runners]] executor
+#                                        [[runners]] executor and, when set,
+#                                        "prepare_exec_timeout=value"
 #   custom_executor_keys write <file>  — prints the whole file with each managed
 #                                        key whose decoded value differs from the
-#                                        wanted one rewritten; every other line
+#                                        wanted one rewritten (an integer
+#                                        *_exec_timeout at or above the wanted one
+#                                        is kept); every other line
 #                                        (including a current key's comment)
-#                                        verbatim
+#                                        verbatim, and a missing *_exec_timeout
+#                                        inserted after its *_exec key
+# Keys may be bare or quoted ("prepare_exec_timeout" = 300); a rewritten line
+# keeps the key spelling it had.
 # Table headers are matched after dropping a trailing comment and CR, and
 # values may be basic ("...") or literal ('...') strings, so a commented or
 # CRLF config is parsed the same as a plain one.
+# The *_exec_timeout keys are minimums, not exact values: an administrator's
+# larger integer stays. An integer is any TOML spelling (3600, +3600, 3_600,
+# 0xe10, 0o7020, 0b111000010000); it is compared by value, and a kept line is
+# left verbatim. A smaller integer, a negative one, a quoted string and any
+# value that does not parse as an integer is replaced by the minimum.
 # Keys are scoped to the table gitlab-runner reads them from — builds_dir and
-# cache_dir in [[runners]], the *_exec keys in [runners.custom] — so a
-# same-named key under another table is never read or touched.
+# cache_dir in [[runners]], the *_exec and *_exec_timeout keys in
+# [runners.custom] — so a same-named key under another table is never read or
+# touched. The *_exec_timeout keys are integers, managed as minimums; the
+# rest are strings.
+# The file is read twice: the first pass only records which timeouts are
+# present, so the second can insert the missing ones.
 # The wanted paths reach awk through ENVIRON, not -v, because -v interprets
 # backslash escapes. Basic strings are written with \ and " escaped and read
 # back by undoing exactly those two escapes; any other escape decodes to a
@@ -876,6 +935,8 @@ custom_executor_keys() {
     CE_PREPARE_EXEC="${EXECUTOR_DIR}/prepare.sh" \
     CE_RUN_EXEC="${EXECUTOR_DIR}/run.sh" \
     CE_CLEANUP_EXEC="${EXECUTOR_DIR}/cleanup.sh" \
+    CE_PREPARE_EXEC_TIMEOUT="${PREPARE_EXEC_TIMEOUT}" \
+    CE_CLEANUP_EXEC_TIMEOUT="${CLEANUP_EXEC_TIMEOUT}" \
     awk -v mode="${mode}" '
     function tomlenc(s,   i, c, out) {
       out = ""
@@ -900,54 +961,115 @@ custom_executor_keys() {
       }
       return out
     }
+    # Value of a valid TOML integer (decimal with an optional sign and single
+    # underscores between digits, or 0x/0o/0b). Sets is_int to 1 when s is one
+    # and to 0 otherwise.
+    function tomlint(s,   sign, base, i, n, digits, v) {
+      is_int = 1
+      if (s ~ /^[+-]?(0|[1-9]([0-9]|_[0-9])*)$/) {
+        sign = (s ~ /^-/) ? -1 : 1
+        sub(/^[+-]/, "", s)
+        gsub(/_/, "", s)
+        return sign * (s + 0)
+      }
+      base = 0
+      if (s ~ /^0x[0-9A-Fa-f](_?[0-9A-Fa-f])*$/) base = 16
+      else if (s ~ /^0o[0-7](_?[0-7])*$/) base = 8
+      else if (s ~ /^0b[01](_?[01])*$/) base = 2
+      if (base == 0) {
+        is_int = 0
+        return 0
+      }
+      s = tolower(substr(s, 3))
+      gsub(/_/, "", s)
+      v = 0
+      n = length(s)
+      for (i = 1; i <= n; i++) {
+        digits = index("0123456789abcdef", substr(s, i, 1)) - 1
+        v = v * base + digits
+      }
+      return v
+    }
+    # True when s is a TOML integer worth at least min (the line is kept as is).
+    function keep_int(s, min,   v) {
+      v = tomlint(s)
+      return is_int && v >= min + 0
+    }
     BEGIN {
       want["builds_dir"] = ENVIRON["CE_BUILDS_DIR"]
       want["cache_dir"] = ENVIRON["CE_CACHE_DIR"]
       want["prepare_exec"] = ENVIRON["CE_PREPARE_EXEC"]
       want["run_exec"] = ENVIRON["CE_RUN_EXEC"]
       want["cleanup_exec"] = ENVIRON["CE_CLEANUP_EXEC"]
+      want["prepare_exec_timeout"] = ENVIRON["CE_PREPARE_EXEC_TIMEOUT"]
+      want["cleanup_exec_timeout"] = ENVIRON["CE_CLEANUP_EXEC_TIMEOUT"]
+      isint["prepare_exec_timeout"] = 1
+      isint["cleanup_exec_timeout"] = 1
     }
+    FNR == 1 { pass++; section = "" }
     /^[ \t]*\[/ {
       section = $0
       sub(/^[ \t]+/, "", section)
       sub(/[ \t\r]*#.*$/, "", section)
       sub(/[ \t\r]+$/, "", section)
-      if (mode == "write") print
+      if (pass == 2 && mode == "write") print
       next
     }
-    /^[ \t]*[a-z_]+[ \t]*=/ {
+    /^[ \t]*("[a-z_]+"|\047[a-z_]+\047|[a-z_]+)[ \t]*=/ {
       key = $0
       sub(/^[ \t]+/, "", key)
       sub(/[ \t]*=.*$/, "", key)
+      # A quoted key ("k" or \047k\047) names the same key as the bare one; keep
+      # the spelling as written for any rewritten line.
+      rawkey = key
+      if (key ~ /^"/ || key ~ /^\047/) key = substr(key, 2, length(key) - 2)
       if (((key in want) \
         && ((section == "[[runners]]" && (key == "builds_dir" || key == "cache_dir")) \
-          || (section == "[runners.custom]" && key ~ /_exec$/))) \
+          || (section == "[runners.custom]" && key ~ /_exec(_timeout)?$/))) \
         || (mode == "read" && key == "executor" && section == "[[runners]]")) {
+        if (pass == 1) {
+          if (key in isint) present[key] = 1
+          next
+        }
+        indent = $0
+        sub(/[^ \t].*$/, "", indent)
+        eol = ($0 ~ /\r$/) ? "\r" : ""
         val = $0
         sub(/^[^=]*=[ \t]*/, "", val)
+        quoted = 0
         if (match(val, /^"([^"\\]|\\.)*"/)) {
+          quoted = 1
           val = tomldec(substr(val, 2, RLENGTH - 2))
         } else if (match(val, /^\047[^\047]*\047/)) {
+          quoted = 1
           val = substr(val, 2, RLENGTH - 2)
         } else {
+          quoted = 0
           sub(/[ \t\r]*#.*$/, "", val)
           sub(/[ \t\r]+$/, "", val)
         }
         if (mode == "read") {
-          print key "=" val
-        } else if (val == want[key]) {
+          # A quoted integer keeps its quotes so it never reads as current.
+          if ((key in isint) && quoted) print key "=\"" val "\""
+          else print key "=" val
+        } else if (val == want[key] && !((key in isint) && quoted)) {
           print
+        } else if ((key in isint) && !quoted && keep_int(val, want[key])) {
+          print
+        } else if (key in isint) {
+          print indent rawkey " = " want[key] eol
         } else {
-          indent = $0
-          sub(/[^ \t].*$/, "", indent)
-          eol = ($0 ~ /\r$/) ? "\r" : ""
-          print indent key " = \"" tomlenc(want[key]) "\"" eol
+          print indent rawkey " = \"" tomlenc(want[key]) "\"" eol
+        }
+        tkey = key "_timeout"
+        if (mode == "write" && (tkey in isint) && !(tkey in present)) {
+          print indent tkey " = " want[tkey] eol
         }
         next
       }
     }
-    mode == "write" { print }
-  ' "${file}"
+    pass == 2 && mode == "write" { print }
+  ' "${file}" "${file}"
 }
 
 # True when config.toml's [[runners]] executor decodes to "custom". Uses the
@@ -963,9 +1085,13 @@ config_uses_custom_executor() {
 # this user's EXECUTOR_DIR/BUILDS_DIR/CACHE_DIR. A runner whose config points
 # at another home fails every job in prepare ("fork/exec .../prepare.sh: no
 # such file or directory") while the scripts under EXECUTOR_DIR look healthy
-# (#8160). Only the managed values are rewritten — registration (name, url,
-# token, id) and every other setting stay byte-for-byte — and a config that
-# already matches is left untouched (no write, no .bak).
+# (#8160). The [runners.custom] stage timeouts are managed the same way, so a
+# VM provisioned before they existed (gitlab-runner's 1 h default) converges
+# onto PREPARE_EXEC_TIMEOUT/CLEANUP_EXEC_TIMEOUT (#10211); those are minimums,
+# so a larger integer an administrator set is kept. Only the managed
+# values are rewritten — registration (name, url, token, id) and every other
+# setting stay byte-for-byte — and a config that already matches is left
+# untouched (no write, no .bak).
 reconcile_custom_executor_paths() {
   local current key count
   current=$(custom_executor_keys read "${CONFIG_TOML}")
@@ -973,6 +1099,13 @@ reconcile_custom_executor_paths() {
     count=$(printf '%s\n' "${current}" | grep -c "^${key}=") || true
     if [ "${count}" -ne 1 ]; then
       fail "expected exactly 1 custom executor ${key} in config.toml, found ${count} — patch manually"
+    fi
+  done
+  # A missing timeout is inserted; a duplicate cannot be safely rewritten.
+  for key in prepare_exec_timeout cleanup_exec_timeout; do
+    count=$(printf '%s\n' "${current}" | grep -c "^${key}=") || true
+    if [ "${count}" -gt 1 ]; then
+      fail "expected at most 1 custom executor ${key} in config.toml, found ${count} — patch manually"
     fi
   done
 
@@ -990,7 +1123,7 @@ reconcile_custom_executor_paths() {
   if [ "${current}" = "${wanted}" ]; then
     rm -f "${tmp}"
     trap - EXIT
-    ok "already using custom executor (executor, build and cache paths current)"
+    ok "already using custom executor (executor, build and cache paths, timeouts current)"
     return
   fi
 
@@ -1001,11 +1134,12 @@ reconcile_custom_executor_paths() {
     fail "rewritten config.toml is not valid TOML (multiline or otherwise unsupported managed value?) — ${CONFIG_TOML} left unchanged; patch manually"
   fi
 
-  for key in builds_dir cache_dir prepare_exec run_exec cleanup_exec; do
+  for key in builds_dir cache_dir prepare_exec run_exec cleanup_exec \
+    prepare_exec_timeout cleanup_exec_timeout; do
     old=$(printf '%s\n' "${current}" | sed -n "s/^${key}=//p")
     new=$(printf '%s\n' "${wanted}" | sed -n "s/^${key}=//p")
     if [ "${old}" != "${new}" ]; then
-      echo "  stale ${key}: ${old} -> ${new}"
+      echo "  stale ${key}: ${old:-(unset)} -> ${new}"
     fi
   done
 
@@ -1014,7 +1148,7 @@ reconcile_custom_executor_paths() {
   cp "${tmp}" "${CONFIG_TOML}"
   rm -f "${tmp}"
   trap - EXIT
-  ok "custom executor paths reconciled to ${HOME}"
+  ok "custom executor paths and timeouts reconciled to ${HOME}"
 }
 
 patch_config() {
@@ -1066,10 +1200,10 @@ patch_config() {
   cache_dir = "${CACHE_DIR}"
   [runners.custom]
     prepare_exec = "${EXECUTOR_DIR}/prepare.sh"
-    prepare_exec_timeout = 300
+    prepare_exec_timeout = ${PREPARE_EXEC_TIMEOUT}
     run_exec = "${EXECUTOR_DIR}/run.sh"
     cleanup_exec = "${EXECUTOR_DIR}/cleanup.sh"
-    cleanup_exec_timeout = 120
+    cleanup_exec_timeout = ${CLEANUP_EXEC_TIMEOUT}
 EOF
   )
 
@@ -1091,6 +1225,109 @@ EOF
   mkdir -p "${BUILDS_DIR}" "${CACHE_DIR}"
 
   ok "config.toml patched"
+}
+
+# --------------------------------------------------------------------------
+# 7b. Undo a shutdown_timeout left raised by a deferred os-update drain
+# --------------------------------------------------------------------------
+# os-update.sh raises shutdown_timeout for a drain and saves the original
+# line (empty when unset) in OS_UPDATE_STATE_DIR. A drain that gives up
+# leaves the raised value in place for the next run to restore, so a VM whose
+# drains never finished keeps it indefinitely (#10211). Restore it here the
+# same way os-update.sh's restore_shutdown_timeout does, and only while no
+# drain is in progress: the hold file means os-update.sh is draining or has
+# the runner held after an update, and still owns the value.
+#
+# os-update.sh holds OS_UPDATE_LOCK_FILE for its whole run, including the busy
+# wait that precedes a drain, and creates the hold file and saves the original
+# only while holding it. Take the same lock without waiting and check the hold
+# file under it, so a drain cannot start between the check and the restore. If
+# an update run holds the lock, it owns shutdown_timeout: leave it unchanged.
+restore_drain_shutdown_timeout() {
+  info "Checking for a shutdown_timeout left by an os-update drain"
+
+  # Open the lock file read-only (flock works on it) after making sure it
+  # exists; a root-created file keeps os-update.sh's own open unaffected.
+  # setup.sh runs as the runner user under umask 077 and sudo keeps the more
+  # restrictive umask, so on a fresh VM (or after a reboot, as /run is tmpfs)
+  # touch creates the lock root-owned 0600 and the open below would be denied.
+  # chmod it in place, keeping the inode os-update.sh locks.
+  local lock_fd
+  sudo mkdir -p "$(dirname "${OS_UPDATE_LOCK_FILE}")"
+  sudo touch "${OS_UPDATE_LOCK_FILE}" || fail "could not create ${OS_UPDATE_LOCK_FILE}"
+  sudo chmod 0644 "${OS_UPDATE_LOCK_FILE}" || fail "could not make ${OS_UPDATE_LOCK_FILE} readable"
+  exec {lock_fd}< "${OS_UPDATE_LOCK_FILE}" || fail "could not open ${OS_UPDATE_LOCK_FILE}"
+  if ! flock -n "${lock_fd}"; then
+    echo "  WARN: an os-update.sh run holds ${OS_UPDATE_LOCK_FILE} — it owns shutdown_timeout; left unchanged (re-run once it finishes)"
+    exec {lock_fd}<&-
+    return 0
+  fi
+  local rc=0
+  restore_drain_shutdown_timeout_locked || rc=$?
+  exec {lock_fd}<&-
+  return "${rc}"
+}
+
+# The restore itself; the caller holds OS_UPDATE_LOCK_FILE.
+restore_drain_shutdown_timeout_locked() {
+  local hold_file="${OS_UPDATE_STATE_DIR}/os-update.hold"
+  local orig_file="${OS_UPDATE_STATE_DIR}/os-update.shutdown-timeout.orig"
+  # Same pattern as os-update.sh's SHUTDOWN_TIMEOUT_KEY_RE.
+  local key_re='^[[:space:]]*shutdown_timeout[[:space:]]*='
+
+  if sudo test -e "${hold_file}"; then
+    echo "  WARN: ${hold_file} exists — os-update.sh owns shutdown_timeout during a drain or hold; left unchanged"
+    return 0
+  fi
+  if ! sudo test -f "${orig_file}"; then
+    ok "no saved shutdown_timeout to restore"
+    return 0
+  fi
+
+  local orig
+  orig=$(sudo head -n1 "${orig_file}") || fail "could not read ${orig_file}"
+  if [ -n "${orig}" ] && ! printf '%s\n' "${orig}" | grep -Eq "${key_re}"; then
+    fail "${orig_file} does not hold a shutdown_timeout line — ${CONFIG_TOML} left unchanged; fix or remove it manually"
+  fi
+
+  # The rewritten copy holds the runner token: remove it on any exit. It is
+  # created beside config.toml so the final mv is an atomic same-filesystem
+  # rename.
+  RESTORE_TMP=$(mktemp "${CONFIG_TOML}.XXXXXX") || fail "could not create a temp file next to ${CONFIG_TOML} — left unchanged"
+  trap 'rm -f "${RESTORE_TMP:-}"' EXIT
+  local tmp="${RESTORE_TMP}"
+  # Top-level keys must precede every table, so a restored line goes first.
+  # grep exits 1 when nothing is left to print (fine); 2 or more is an error.
+  if ! {
+    if [ -n "${orig}" ]; then
+      printf '%s\n' "${orig}"
+    fi
+    grep -Ev "${key_re}" "${CONFIG_TOML}" || [ $? -eq 1 ]
+  } > "${tmp}"; then
+    fail "could not rewrite shutdown_timeout — ${CONFIG_TOML} left unchanged"
+  fi
+  if ! python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "${tmp}" 2>/dev/null; then
+    fail "config.toml with restored shutdown_timeout is not valid TOML — ${CONFIG_TOML} left unchanged; patch manually"
+  fi
+
+  # Install atomically: keep the original owner and mode (gitlab-runner must
+  # keep reading the file), then rename into place. A failure here leaves the
+  # live config and the saved timeout untouched.
+  if ! cmp -s "${tmp}" "${CONFIG_TOML}"; then
+    if ! chmod --reference="${CONFIG_TOML}" "${tmp}" \
+      || ! chown --reference="${CONFIG_TOML}" "${tmp}" \
+      || ! mv -f "${tmp}" "${CONFIG_TOML}"; then
+      fail "could not install the restored shutdown_timeout — ${CONFIG_TOML} and ${orig_file} left unchanged"
+    fi
+  fi
+  rm -f "${tmp}"
+  trap - EXIT
+  sudo rm -f "${orig_file}"
+  if [ -n "${orig}" ]; then
+    ok "restored ${orig}"
+  else
+    ok "removed the leftover drain shutdown_timeout (none was set before)"
+  fi
 }
 
 # --------------------------------------------------------------------------
@@ -1510,6 +1747,7 @@ install_ca_hook
 configure_per_job_gateway
 install_executor
 patch_config
+restore_drain_shutdown_timeout
 prepull_images
 install_podman_prune
 install_os_update

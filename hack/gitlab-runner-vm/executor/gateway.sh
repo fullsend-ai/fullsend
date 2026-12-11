@@ -99,6 +99,38 @@ prune_unused_podman_storage() {
   fi
 }
 
+# Last-use markers for podman-prune.sh's retention of recently used runner
+# images (#10202): one file per image ID, its mtime the last use. Must match
+# podman-prune.sh's LAST_USED_DIR default.
+IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
+
+# Fullsend's runner image repository on GHCR. Only Fullsend's release workflow
+# (.github/workflows/runner-image.yml) can push here, which is what makes a
+# digest published under it a statement by Fullsend, unlike the job image's
+# own labels. Constants, not configuration: nothing job-controlled may select
+# them.
+FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
+
+# Record that a job just used image $1, so podman-prune.sh keeps it for the
+# next job instead of removing it once this job's container is gone (each
+# runner image is ~2 GB to re-pull). prepare.sh calls this after the pull and
+# the image's provenance check, inside the prune lock. Only images named in
+# Fullsend's runner repository are recorded, the only ones podman-prune.sh
+# retains, so other images cannot take one of its FULLSEND_PODMAN_RETAIN_MAX
+# slots. Best effort: never fails the job stage.
+record_image_last_used() {
+  local image="$1" id
+  case "${image}" in
+    "ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}:"*|"ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}@"*) ;;
+    *) return 0 ;;
+  esac
+  id=$(podman image inspect --format '{{.Id}}' -- "${image}" 2>/dev/null) || return 0
+  id="${id#sha256:}"
+  [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 0
+  mkdir -p "${IMAGE_LAST_USED_DIR}" 2>/dev/null || return 0
+  touch -- "${IMAGE_LAST_USED_DIR}/${id}" 2>/dev/null || true
+}
+
 # Well-known lock serializing the hourly podman-prune.sh timer against
 # prepare.sh's own reclaim-then-pull-then-create window. job_in_flight() in
 # podman-prune.sh only treats a non-exited runner-*/openshell-* container as
@@ -308,13 +340,6 @@ verify_fullsend_commit_on_default_branch() {
   fi
   return 0
 }
-
-# Fullsend's runner image repository on GHCR. Only Fullsend's release workflow
-# (.github/workflows/runner-image.yml) can push here, which is what makes a
-# digest published under it a statement by Fullsend, unlike the job image's
-# own labels. Constants, not configuration: nothing job-controlled may select
-# them.
-FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
 
 # Print every sha256 digest podman records for the already-pulled image: its
 # manifest digest and the digests in its repo digests (a multi-arch pull
@@ -531,38 +556,111 @@ stage_openshell_config() {
 # Sandboxes are Podman containers labeled openshell.managed=true (OpenShell
 # Podman driver) and named openshell-*. A killed job leaves them behind;
 # the leaked sandbox is what pinned the stale profile on runner-01.
+# Returns non-zero when a listing or a removal failed, so the caller knows a
+# sandbox may still be left behind.
 reap_openshell_sandboxes() {
   command -v podman >/dev/null 2>&1 || return 0
-  local id name
+  local id name ids names rc=0
+  ids=$(podman ps -aq --filter label=openshell.managed=true 2>/dev/null) || rc=1
   while IFS= read -r id; do
     [ -n "${id}" ] || continue
     echo "Removing leftover OpenShell sandbox: ${id}"
-    podman rm -f -- "${id}" 2>/dev/null || true
-  done < <(podman ps -aq --filter label=openshell.managed=true 2>/dev/null || true)
+    podman rm -f -- "${id}" 2>/dev/null || rc=1
+  done <<< "${ids}"
 
+  names=$(podman ps -a --format '{{.Names}}' 2>/dev/null) || rc=1
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     case "${name}" in
       openshell-*)
         echo "Removing leftover OpenShell container: ${name}"
-        podman rm -f -- "${name}" 2>/dev/null || true
+        podman rm -f -- "${name}" 2>/dev/null || rc=1
         ;;
     esac
-  done < <(podman ps -a --format '{{.Names}}' 2>/dev/null || true)
+  done <<< "${names}"
+  return "${rc}"
 }
 
+# Reap its sandboxes, stop the gateway, reap again and wipe its store. The
+# first reap clears sandboxes before the stop; the running gateway can create
+# another after that listing, so the final reap runs only once the unit is
+# stopped and its status alone decides the result. Returns non-zero when any
+# of that may not have happened (the post-stop sandbox listing or removal
+# failed, the unit is not confirmed inactive, or the wipe failed), so only a
+# complete teardown is recorded as a clean state. Callers that must always
+# succeed ignore the status.
 teardown_openshell_gateway() {
-  reap_openshell_sandboxes
+  local rc=0 state
+  reap_openshell_sandboxes || true
   stop_openshell_gateway
-  wipe_openshell_gateway_store
+  state="$(openshell_gateway_state)"
+  case "${state}" in
+    inactive | failed) ;;
+    *)
+      echo "WARN: openshell-gateway.service is ${state} after stop" >&2
+      rc=1
+      ;;
+  esac
+  reap_openshell_sandboxes || rc=1
+  wipe_openshell_gateway_store || rc=1
   openshell gateway remove openshell >/dev/null 2>&1 || true
+  return "${rc}"
 }
+
+# Marker that cleanup.sh writes after a complete teardown_openshell_gateway,
+# so the next prepare.sh can skip its own orphan reap and start_fresh can skip
+# its stop/reap/wipe. It is removed before anything can start a gateway
+# (prepare.sh's reap, start_fresh, an OpenShell install, setup.sh's seed
+# start), so it is only present while no gateway, sandbox or store exists. A
+# job that crashed or was killed before cleanup leaves it missing, and the
+# next prepare.sh does the full reap.
+openshell_gateway_clean_marker() {
+  printf '%s' "${HOME}/.local/state/fullsend-gitlab-runner/openshell-gateway-clean"
+}
+
+mark_openshell_gateway_clean_marker() {
+  local marker
+  marker="$(openshell_gateway_clean_marker)"
+  mkdir -p "$(dirname "${marker}")" && : > "${marker}"
+}
+
+clear_openshell_gateway_clean_marker() {
+  rm -f -- "$(openshell_gateway_clean_marker)"
+}
+
+# Succeed (and remove the marker) only when the marker was present and could
+# be removed: a marker that cannot be removed would outlive the gateway this
+# job is about to start.
+consume_openshell_gateway_clean_marker() {
+  local marker
+  marker="$(openshell_gateway_clean_marker)"
+  [ -f "${marker}" ] || return 1
+  rm -f -- "${marker}"
+}
+
+# Set by reap_orphaned_openshell when this process knows the host holds no
+# gateway, sandbox or store; start_fresh_openshell_gateway then skips its own
+# stop/reap/wipe. Reset whenever a gateway may have been started since.
+OPENSHELL_GATEWAY_KNOWN_CLEAN=0
 
 # prepare.sh calls this first so a prior job that skipped cleanup (runner
-# crash, timeout kill) cannot leak a gateway or sandbox into this job.
+# crash, timeout kill) cannot leak a gateway or sandbox into this job. When
+# the prior job's cleanup.sh recorded a complete teardown, the reap is
+# skipped. The marker is removed either way, before any gateway can start.
 reap_orphaned_openshell() {
+  OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+  if consume_openshell_gateway_clean_marker; then
+    echo "Previous job's cleanup tore the OpenShell gateway down; skipping the leftover reap"
+    OPENSHELL_GATEWAY_KNOWN_CLEAN=1
+    return 0
+  fi
+  if ! clear_openshell_gateway_clean_marker; then
+    echo "WARN: could not remove $(openshell_gateway_clean_marker)" >&2
+  fi
   echo "Reaping leftover OpenShell gateway/sandboxes from a previous job"
-  teardown_openshell_gateway
+  if teardown_openshell_gateway; then
+    OPENSHELL_GATEWAY_KNOWN_CLEAN=1
+  fi
 }
 
 # Reap a leftover job container from an abruptly killed prior job (runner
@@ -625,11 +723,26 @@ register_openshell_gateway() {
 }
 
 # Recreate the gateway process AND its store. A restart without the wipe
-# keeps the stale profile registry — the original bug.
+# keeps the stale profile registry — the original bug. The stop/reap/wipe is
+# skipped only when reap_orphaned_openshell already established in this
+# process that the host is clean and nothing has started a gateway since.
 start_fresh_openshell_gateway() {
-  stop_openshell_gateway
-  reap_openshell_sandboxes
-  wipe_openshell_gateway_store
+  # A gateway is about to run, so the clean marker must not outlive it.
+  if ! clear_openshell_gateway_clean_marker; then
+    echo "ERROR: could not remove $(openshell_gateway_clean_marker) before starting the gateway" >&2
+    return 1
+  fi
+  if [ "${OPENSHELL_GATEWAY_KNOWN_CLEAN:-0}" = 1 ]; then
+    echo "OpenShell gateway state is already clean; skipping the stop/reap/wipe"
+  else
+    stop_openshell_gateway
+    reap_openshell_sandboxes || true
+    if ! wipe_openshell_gateway_store; then
+      echo "ERROR: could not wipe the OpenShell gateway store in $(openshell_state_root)" >&2
+      return 1
+    fi
+  fi
+  OPENSHELL_GATEWAY_KNOWN_CLEAN=0
 
   user_systemctl daemon-reload
   # start, not enable: the unit must not come back on reboot/linger.
@@ -687,8 +800,13 @@ pin_supervisor_image() {
 # Run before any OpenShell install: install.sh (re)starts the gateway unit,
 # and 0.1 refuses a v1 gateway.toml and cannot use 0.0.x state. Tear the
 # old gateway down with the still-installed CLI and write the v2 config.
+# Because the installer starts a gateway, the host is no longer known to be
+# clean afterwards: drop the clean marker and the in-process flag so
+# start_fresh_openshell_gateway does its full stop/reap/wipe.
 prepare_openshell_upgrade() {
-  teardown_openshell_gateway
+  OPENSHELL_GATEWAY_KNOWN_CLEAN=0
+  clear_openshell_gateway_clean_marker || true
+  teardown_openshell_gateway || true
   pin_supervisor_image "$1"
 }
 
