@@ -2529,6 +2529,37 @@ jobs:
           SOURCE_REPO: ${{ github.repository }}
         run: bash .defaults/.github/scripts/check-fix-eligibility.sh
 
+      - name: Install Fullsend for Jira origin lookup
+        uses: ./.defaults/
+        env:
+          FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
+          FULLSEND_OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.FULLSEND_OPENAI_IDENTITY_PROVIDER_ID }}
+          FULLSEND_OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.FULLSEND_OPENAI_SERVICE_ACCOUNT_ID }}
+        with:
+          agent: __install_only__
+          fullsend-dir: .fullsend
+          version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+
+      - name: Resolve fix Jira origin
+        id: jira-origin
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SOURCE_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.context.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          status=unavailable
+          if result=$(fullsend resolve-fix-jira-origin --repo "${SOURCE_REPO}" \
+            --pr "${PR_NUMBER}" --fullsend-dir .fullsend); then
+            if ! status=$(printf '%s' "${result}" | jq -ser 'select(length == 1) | .[0].status | select(type == "string" and test("^[a-z_]+$"))'); then
+              status=unavailable
+              echo "::warning::Invalid Jira origin result; Jira access is disabled for this fix run"
+            fi
+          else
+            echo "::warning::Jira origin lookup failed; Jira access is disabled for this fix run"
+          fi
+          echo "status=${status}" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout target repository at PR HEAD
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2610,10 +2641,10 @@ jobs:
           role: coder
           gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
           gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          jira-token: ${{ steps.jira-origin.outputs.status == 'available' && secrets.FULLSEND_JIRA_TOKEN || '' }}
+          jira-email: ${{ steps.jira-origin.outputs.status == 'available' && secrets.FULLSEND_JIRA_EMAIL || '' }}
+          jira-client-id: ${{ steps.jira-origin.outputs.status == 'available' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
+          jira-client-secret: ${{ steps.jira-origin.outputs.status == 'available' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
           runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
           fullsend-dir: .fullsend
           version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}

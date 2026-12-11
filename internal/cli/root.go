@@ -90,6 +90,7 @@ func newRootCmd() *cobra.Command {
 	cmd.AddCommand(newPostReviewCmd())
 	cmd.AddCommand(newReviewDedupCmd())
 	cmd.AddCommand(newFetchReviewThreadsCmd())
+	cmd.AddCommand(newResolveFixJiraOriginCmd())
 	cmd.AddCommand(newIssuesCmd())
 	cmd.AddCommand(newPostCommentCmd())
 	cmd.AddCommand(newReconcileStatusCmd())

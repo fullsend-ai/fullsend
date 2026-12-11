@@ -204,6 +204,7 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	var mr struct {
 		IID          int    `json:"iid"`
 		WebURL       string `json:"web_url"`
+		Description  string `json:"description"`
 		SHA          string `json:"sha"`
 		SourceBranch string `json:"source_branch"`
 		TargetBranch string `json:"target_branch"`
@@ -238,6 +239,7 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	return &forge.PullRequestInfo{
 		Number:   mr.IID,
 		HTMLURL:  mr.WebURL,
+		Body:     mr.Description,
 		HeadRepo: headRepo,
 		BaseRepo: owner + "/" + repo,
 		HeadRef:  mr.SourceBranch,

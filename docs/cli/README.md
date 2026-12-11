@@ -46,6 +46,16 @@ To update an installed binary later, run [`fullsend self-update`](self-update.md
 | `fullsend issues add-component` / `fullsend issues remove-component` | Add a Jira project component to an issue or remove one from it, keeping the other components. Both are idempotent: adding a component the issue has, or removing one it lacks, sends no update. Adding a component the project does not define fails. Takes `--tracker`, `--project`, `--number`, `--component`, `--token`, and `--fullsend-dir`. The issue's project, and the project it currently lives in after a move, must be allowed by the Jira connection's `allowed_targets`; a denied project, or a Jira 403, exits with code 12. `--tracker github` or `gitlab` sends no request and exits with code 14. See [`issues add-component` and `remove-component`](../guides/user/issues-commands.md#fullsend-issues-add-component-and-remove-component). |
 | `fullsend issues add-label` / `fullsend issues remove-label` | Add a label to an issue or remove one from it, keeping the other labels, on GitHub, GitLab, or Jira. Both are idempotent: adding a label the issue has, or removing one it lacks, sends no update. Takes `--tracker`, `--project`, `--number`, `--label`, `--connection`, `--token`, and `--fullsend-dir`. `add-label` also takes `--only-if-exists` (add only a label the tracker already knows; otherwise leave the issue unchanged and exit with code 13) and `--color` / `--description` (metadata for a GitHub or GitLab label definition it creates; an existing label is not changed). The issue's project must be allowed by the connection's `allowed_targets` (the location the issue currently lives in too, after a Jira project move or a GitHub/GitLab rename or transfer); a denied project, or a tracker 403, exits with code 12. See [`issues add-label` and `remove-label`](../guides/user/issues-commands.md#fullsend-issues-add-label-and-remove-label) for label matching rules and exit codes. |
 
+For the managed fix workflow, `fullsend resolve-fix-jira-origin` reads the
+live PR/MR and returns its validated Jira origin as JSON before Jira secrets
+are forwarded. See [Jira origin in fix runs](run.md#jira-origin-in-fix-runs)
+for flags, statuses, and configuration requirements.
+
+Managed CI also passes a fresh host-only `run --artifact-policy-file` to
+`prepare-artifacts --run-policy-file`. This preserves the actual run's
+Jira restrictions when preparing artifacts. A missing, empty, or invalid
+policy file leaves the artifact directory empty and exits non-zero.
+
 ## Global flags
 
 All commands that interact with GitHub resolve authentication via `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token` (in that order). Explicit token flags such as `--token` and `--forge-token` override the chain. For GitLab, set `GITLAB_TOKEN` or pass `--gitlab-token` to `repos` subcommands. The CLI runs preflight checks and tells you exactly which OAuth scopes are missing before making any changes.

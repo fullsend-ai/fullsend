@@ -98,12 +98,17 @@ Write source keys in lowercase: `jira`, not `Jira`.
 > a scheduled run uploads nothing. No `by_source` key can exempt these runs
 > today.
 
-## `by_source` looks only at where the run started
+## `by_source` follows where the run started and Jira access
 
 A run started from a GitHub issue, pull request or comment uses the `github`
 level, even if its harness gives the agent Jira access on that run. The
 shipped code and triage harnesses attach read-only Jira access only to
 Jira-started runs, so `by_source.jira` covers them.
+
+The built-in `fix` agent is the exception. A fix run started from a GitHub
+pull request or GitLab merge request can read Jira when the pull request
+carries a valid Jira origin. Such a run keeps its forge source but gets the
+stricter of the forge and `jira` levels, for both `artifacts` and `progress`.
 
 A custom agent that reads a private system on runs from every source is not
 covered by `by_source`. Set a stricter `content` for the whole repository
@@ -278,8 +283,11 @@ annotations on the run.
 | `Run artifact level none: run source unknown (no valid normalized event); using the strictest of artifacts.content and every artifacts.by_source entry` | The run has no source (manual, scheduled, or a dispatch without a valid event), so it got your strictest level. The level in the message is the one applied. | Nothing, if that level is what you want. Otherwise loosen the strictest `by_source` entry; no key exempts these runs. |
 | `invalid artifacts.by_source key "Jira": source keys are lowercase with no surrounding spaces; use "jira"` | A source key is not lowercase. The run uploads no artifact. | Rename the key as the message says. |
 | `invalid artifacts.content "meta": must be one of all, metadata, none` | A level is misspelled. The run uploads no artifact. | Use `all`, `metadata` or `none`. |
+| `Artifact settings are invalid; recording artifact content "none" so run artifacts are withheld: invalid artifacts.content "meta": ...` | `artifacts.content` or an `artifacts.by_source` entry is invalid when the run starts. The run continues, records content `none` (keeping the real Jira-access decision), and uploads no artifact. | Fix the setting the message names. Other startup errors still stop the run. |
 | `Run artifact level could not be resolved; no run artifact is uploaded` (on GitLab: `WARNING: run artifact level could not be resolved; no run artifact is uploaded`) | The config or the event could not be read. The line above it in the log gives the cause. | Fix the cause named in the log. |
 | `The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action.` | The workflow pins an older fullsend CLI through the action's `version` input. | Raise `version`. See [Upgrading](#upgrading). |
+| `fullsend version mismatch: the run recorded an artifact policy, but the installed fullsend CLI has a prepare-artifacts command without --run-policy-file, so the policy cannot be applied and no run artifact is uploaded. ...` (on GitLab: the same text after `WARNING: `) | The run recorded its artifact policy (Jira restrictions included), but the `prepare-artifacts` command of the installed CLI cannot read it. The upload is withheld so a restriction is never skipped. | Use one fullsend version for the whole job; raise the action's `version` input. See [Upgrading](#upgrading). |
+| `fullsend run stopped before it recorded its artifact policy, so it is unknown whether Jira access was enabled. The run artifact is withheld on purpose to protect private data; ...` | The run failed during startup, before the sandbox started, so no artifact policy was recorded. An empty policy never counts as proof that Jira was unreachable. This applies to every agent, not only fixes. | Read the `Run fullsend` step log for the startup failure and fix it. |
 | `The fullsend CLI is not installed (check the install step), so no run artifact is uploaded.` | The install step failed earlier in the job. | Fix the install step. |
 | No artifact, no warning | The level is `none`, or on GitLab the job was cancelled or timed out before the end of the job script. | Check the `Run artifact level` line in the log. |
 | `Progress log: quiet (the progress setting could not be resolved: invalid progress.by_source key "Jira": ...)` | A `progress` level or source key is invalid, so the run logs at `quiet`. The text after `resolved:` names the cause. | Fix the key or level it names; see the next two rows. |
@@ -351,3 +359,28 @@ business text.
 `fullsend prepare-artifacts` builds a filtered copy at the level you set, and
 CI uploads only that copy. The field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).
+
+A Jira-enabled fix keeps its GitHub or GitLab event identity, while applying
+the stricter of its forge and Jira settings for both progress logs and
+artifacts. Before sandbox startup, the runner records the artifact policy
+in a fresh host-only file. CI passes that file to
+`prepare-artifacts --run-policy-file`; it does not read the decision from
+sandbox output or look up the PR description again. Missing or invalid
+policy files withhold the upload, so a run that stops during startup, before
+it records the policy, uploads no artifact and logs a distinct warning (see
+[Troubleshooting](#troubleshooting)). An empty policy is never treated as
+proof that Jira access was unavailable.
+
+An invalid `artifacts.content` or `artifacts.by_source` setting does not stop
+the run: the runner warns, records content `none` and the real Jira-access
+decision, and the agent continues. The upload stays withheld, because
+`prepare-artifacts` rejects the same setting. A failure to write the policy file
+still stops the run.
+
+Older CLIs keep working. A CLI without `run --artifact-policy-file` records no
+policy, and the action or GitLab job script then calls `prepare-artifacts` the
+way it did before.
+Such a CLI also predates Jira-enabled fixes, so there is no Jira restriction to
+apply. Neither the action nor the GitLab job script skips a recorded policy: if the
+run recorded one but `prepare-artifacts` lacks `--run-policy-file`, the upload
+is withheld with a version-mismatch warning.

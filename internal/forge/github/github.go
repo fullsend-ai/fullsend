@@ -4615,6 +4615,7 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	var pr struct {
 		Number  int    `json:"number"`
 		HTMLURL string `json:"html_url"`
+		Body    string `json:"body"`
 		User    struct {
 			Login string `json:"login"`
 		} `json:"user"`
@@ -4643,6 +4644,7 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	return &forge.PullRequestInfo{
 		Number:       pr.Number,
 		HTMLURL:      pr.HTMLURL,
+		Body:         pr.Body,
 		HeadRepo:     headRepo,
 		BaseRepo:     baseRepo,
 		HeadRef:      pr.Head.Ref,

@@ -684,7 +684,8 @@ sandbox environment, case-insensitively:
   and every `FULLSEND_*` variable the runner itself exports into the sandbox
   (its output and fetch plumbing, the repository path, role and slug, the
   iteration budget and deadline, the persona manifest path
-  `FULLSEND_PERSONAS_FILE`, and its own `PATH` entry). The set grows
+  `FULLSEND_PERSONAS_FILE`, the fix run's resolved Jira origin
+  `FULLSEND_JIRA_ORIGIN`, and its own `PATH` entry). The set grows
   with the runner; the warnings described below name any such key a harness
   sets.
 - **Credentials it mints or receives:** `FULLSEND_GCP_OIDC_AUTH_FILE`,

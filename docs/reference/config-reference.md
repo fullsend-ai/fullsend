@@ -1639,7 +1639,15 @@ declare that key explicitly. The gate does not check a direct commit to
 `config.yaml` or `config.base.yaml`; that change goes through the
 repository's normal review and CODEOWNERS.
 
-`by_source` looks only at where the run started. For when to choose each
+`by_source` looks at where the run started, with one addition: a `fix` run
+started from a GitHub pull request or GitLab merge request that has Jira
+access enabled (the PR or MR carries a valid Jira origin; see
+[Jira origin in fix runs](../cli/run.md#jira-origin-in-fix-runs)) gets the
+stricter of the forge level and the `jira` level. The runner records that
+decision before the sandbox starts, and `fullsend prepare-artifacts
+--run-policy-file` applies it. If the run stops before the runner records the
+policy, or the installed CLI cannot read it, nothing is uploaded rather than
+guessing whether Jira was readable. For when to choose each
 level, what `metadata` still publishes and what follow-up workflows lose, see
 [Run artifacts and private data](../guides/user/run-artifacts-and-private-data.md).
 
@@ -1726,6 +1734,9 @@ gets `verbosity`.
   event.
 - A run whose source is unknown gets the strictest of `verbosity` and every
   `by_source` entry.
+- A Jira-enabled `fix` run started from a GitHub pull request or GitLab merge
+  request gets the stricter of its forge level and the `jira` level, and the
+  rule line says it is also applying Jira access restrictions.
 - When the level isn't `full`, the run prints one line naming the level and
   how it was chosen, for example:
 

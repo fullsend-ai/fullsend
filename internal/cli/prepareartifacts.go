@@ -24,6 +24,7 @@ func newPrepareArtifactsCmd() *cobra.Command {
 		artifactDir string
 		fullsendDir string
 		eventFile   string
+		policyFile  string
 	)
 	cmd := &cobra.Command{
 		Use:   "prepare-artifacts",
@@ -50,12 +51,22 @@ artifacts.by_source entry, with a warning when that is stricter than
 artifacts.content. A known source with no by_source entry gets
 artifacts.content. The rule applied is printed on stderr.
 
+--run-policy-file also applies the policy recorded by fullsend run before
+sandbox startup, including Jira restrictions on forge-sourced fixes. This
+must be the fresh host-only file given to run --artifact-policy-file, never
+a file extracted from sandbox output. Missing or invalid policy files
+withhold the upload.
+
 Prints the resolved level on stdout. Fails closed: when the level cannot
 be resolved or the copy fails, --artifact-dir is left empty and the command
 exits non-zero.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			level, err := runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr())
+			var policyFiles []string
+			if cmd.Flags().Changed("run-policy-file") {
+				policyFiles = []string{policyFile}
+			}
+			level, err := runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr(), policyFiles...)
 			if err != nil {
 				return err
 			}
@@ -67,6 +78,7 @@ exits non-zero.`,
 	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "directory to build the copy CI uploads in; emptied first (required)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", ".", "fullsend config directory holding config.yaml")
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "normalized event JSON passed to fullsend run, if any")
+	cmd.Flags().StringVar(&policyFile, "run-policy-file", "", "runner-owned policy written by run --artifact-policy-file; never use a sandbox output file")
 	_ = cmd.MarkFlagRequired("output-dir")
 	_ = cmd.MarkFlagRequired("artifact-dir")
 	return cmd
@@ -75,12 +87,21 @@ exits non-zero.`,
 // runPrepareArtifacts empties artifactDir, resolves the artifact level and
 // prepares the copy. Any failure after the directory is emptied leaves it
 // empty, so the raw output is never uploaded in its place.
-func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer) (string, error) {
+func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, policyFiles ...string) (string, error) {
 	if err := artifacts.ResetArtifactDir(outputDir, artifactDir); err != nil {
 		return "", err
 	}
 	printer := ui.New(stderr)
 	res, err := resolveArtifactLevel(fullsendDir, eventFile)
+	if err == nil && len(policyFiles) > 0 {
+		var policy runArtifactPolicy
+		policy, err = readRunArtifactPolicy(policyFiles[0])
+		if err == nil {
+			res.level = config.StricterArtifactContent(res.level, policy.Content)
+			res.jiraAccess = policy.JiraAccess
+			res.rule += "; also applying the policy recorded before sandbox startup"
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "fullsend: artifact level could not be resolved; nothing is prepared: %v\n", err)
 		return "", fmt.Errorf("resolving artifact level: %w", err)
@@ -121,18 +142,28 @@ type artifactResolution struct {
 	// strictened reports that the source is unknown and that made the
 	// level stricter than artifacts.content alone.
 	strictened bool
+	jiraAccess bool
 }
 
 // unknownSourceRule is the stderr rule text when the run's source is
 // unknown.
 const unknownSourceRule = "using the strictest of artifacts.content and every artifacts.by_source entry"
 
+// artifactSettingError marks an invalid artifacts.content or
+// artifacts.by_source setting, as distinct from an unreadable config file or
+// event. The runner records the strictest level for it and keeps going;
+// prepare-artifacts still fails closed on it.
+type artifactSettingError struct{ err error }
+
+func (e *artifactSettingError) Error() string { return e.err.Error() }
+func (e *artifactSettingError) Unwrap() error { return e.err }
+
 // resolveArtifactLevel loads config.yaml the way fullsend run does for
 // runtime selection and resolves the level for the run's source. The
 // source comes from a valid normalized event or a native GitHub event
 // (artifactRunSource); when it cannot be determined, the level is the strictest of content and every by_source
 // entry, so a missing event never lowers a source's level.
-func resolveArtifactLevel(fullsendDir, eventFile string) (artifactResolution, error) {
+func resolveArtifactLevel(fullsendDir, eventFile string, jiraAccess ...bool) (artifactResolution, error) {
 	absFullsendDir, err := filepath.Abs(fullsendDir)
 	if err != nil {
 		return artifactResolution{}, err
@@ -153,7 +184,16 @@ func resolveArtifactLevel(fullsendDir, eventFile string) (artifactResolution, er
 	}
 	res.level, err = config.ResolveArtifactContent(rc.perRepo, source)
 	if err != nil {
-		return artifactResolution{}, err
+		return artifactResolution{}, &artifactSettingError{err: err}
+	}
+	if len(jiraAccess) > 0 && jiraAccess[0] {
+		jiraLevel, err := config.ResolveArtifactContent(rc.perRepo, "jira")
+		if err != nil {
+			return artifactResolution{}, &artifactSettingError{err: err}
+		}
+		res.level = config.StricterArtifactContent(res.level, jiraLevel)
+		res.jiraAccess = true
+		res.rule += "; also applying Jira access restrictions"
 	}
 	if source == "" && rc.perRepo != nil {
 		content := config.StricterArtifactContent(rc.perRepo.ConfigArtifactsContent(), "")
@@ -357,6 +397,9 @@ func isForgeOrInternalSource(source string) bool {
 // artifacts.content, and a repo not known to be private. It returns ""
 // when no warning applies.
 func publicTranscriptWarning(res artifactResolution) string {
+	if res.jiraAccess {
+		res.source = "jira"
+	}
 	if res.source == "" || isForgeOrInternalSource(res.source) || res.level != config.ArtifactContentAll {
 		return ""
 	}
@@ -372,9 +415,13 @@ func publicTranscriptWarning(res artifactResolution) string {
 		return ""
 	}
 	src := agentruntime.SanitizeOutput(res.source)
-	return fmt.Sprintf("Run started from %s: the run artifact publishes the full transcript (artifacts level \"all\"). "+
+	intro := "Run started from " + src
+	if res.jiraAccess {
+		intro = "Run can read " + src
+	}
+	return fmt.Sprintf("%s: the run artifact publishes the full transcript (artifacts level \"all\"). "+
 		"If %s holds data that is not public, set artifacts.by_source.%s to metadata or none in config.yaml; "+
-		"set it to all to silence this warning.", src, src, src)
+		"set it to all to silence this warning.", intro, src, src)
 }
 
 type repoVisibility int

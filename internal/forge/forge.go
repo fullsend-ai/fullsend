@@ -611,8 +611,10 @@ type ChangeProposal struct {
 
 // PullRequestInfo carries branch/repo context for dispatch enrichment.
 type PullRequestInfo struct {
-	Number   int
-	HTMLURL  string
+	Number  int
+	HTMLURL string
+	// Body is the current PR/MR description, not the dispatch payload copy.
+	Body     string
 	HeadRepo string
 	BaseRepo string
 	HeadRef  string
