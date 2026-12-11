@@ -545,8 +545,8 @@ pre-pulls a warm cache; it does not choose the job image.
    endpoints) during job preparation. A success is cached by the image's
    content digest (see "When version resolution fails" below), so only the
    first job that uses an image asks the registry; the commit checks in step 2
-   still run on every job. A registry lookup that fails is reported as retryable, not as an
-   untrusted image, and is never cached.
+   still run on every job. A registry lookup that fails is reported as
+   retryable, not as an untrusted image, and is never cached.
 4. Reads `OPENSHELL_VERSION` and `OPENSHELL_SHA` from
    `.github/scripts/openshell-version.sh` at that exact commit.
 5. Requires the image's own `openshell --version` (run hardened like the job
