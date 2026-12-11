@@ -1783,6 +1783,12 @@ GitHub's repository-name uniqueness constraint can lag `DeleteRepo`. `GetRepo` m
 
 Reference: [`createFork`](../../../pkg/behaviourtest/steps/fork.go) — retries name-collision errors from `CreateFork`.
 
+### Actor forks share one account's rate limit
+
+Every `owned by the <actor>` fork scenario forks as the same personal account, so concurrent shards and merge groups share that account's secondary limit for content creation. GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. The forge client retries that 403 5 times, about a minute apart. If it is still rate limited after that, the step waits again (the error's `Retry-After`, or 2 minutes when there is none) and repeats the request. It starts no new request once another wait would end more than 10 minutes after the first one began. When the window runs out, the step fails with the client's `rate limit: retryable error after …` error. That error is still classified `infrastructure`.
+
+Reference: [`awaitForkRateLimit`](../../../pkg/behaviourtest/steps/fork.go) — waits out rate limits on actor fork creation.
+
 ### Actions workflow readiness after repo creation
 
 After creating a repo and committing workflow files via `fullsend github setup`, GitHub Actions needs time to index the workflow before it can receive dispatch events. Events dispatched before the workflow is indexed are **silently dropped** — no error is returned, but the workflow never runs.
