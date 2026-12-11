@@ -704,15 +704,15 @@ shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
 
 The `fullsend issues` commands (`get`, `find-duplicates`, `create`, `post-comment`, `link`, `transition`,
 `add-label`, `remove-label`, `list-components`, `add-component`,
-`remove-component`),
+`remove-component`, `get-fields`, `set-fields`),
 `fullsend run` Jira status updates, and `fullsend reconcile-status` read the
 Jira connection only from these settings, with no flag or environment
 fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
 `fullsend issues create`, `fullsend issues transition`,
 `fullsend issues add-label`, `fullsend issues remove-label`,
-`fullsend issues add-component`, and `fullsend issues remove-component` refuse
-any other Jira project unless it is listed
+`fullsend issues add-component`, `fullsend issues remove-component`, and
+`fullsend issues set-fields` refuse any other Jira project unless it is listed
 in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
@@ -1299,8 +1299,8 @@ of the `vault_*` fields:
   destinations. `fullsend issues create`, `fullsend issues add-label`, and
   `fullsend issues remove-label` enforce it for the selected connection
   (`--connection`, or the connection named after `--tracker`) before any
-  request is sent. `fullsend issues add-component` and
-  `fullsend issues remove-component` enforce the `jira` connection's
+  request is sent. `fullsend issues add-component`,
+  `fullsend issues remove-component`, and `fullsend issues set-fields` enforce the `jira` connection's
   `projects` the same way. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
