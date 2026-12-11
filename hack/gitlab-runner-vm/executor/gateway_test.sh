@@ -271,6 +271,57 @@ else
   fail "record_sandbox_images_last_used did not filter on openshell.managed: $(tr '\n' '|' < "${PODMAN_LOG}")"
 fi
 
+# Regression: `fullsend run` has normally deleted its sandbox before
+# cleanup.sh runs, so `ps` finds none; the images must come from the create
+# events since the job started, read with a bounded --until.
+cat > "${SHIM_DIR}/podman" <<'PODMAN'
+#!/bin/sh
+echo "$@" >> "${PODMAN_LOG}"
+case "$1" in
+  ps) exit 0 ;;
+  events)
+    case "$*" in
+      *"--until "*"label=openshell.managed=true"*)
+        echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
+        echo "ghcr.io/nvidia/openshell/supervisor:0.1.4"
+        echo "ghcr.io/fullsend-ai/fullsend-code@sha256:2222"
+        ;;
+    esac
+    exit 0 ;;
+  image)
+    for a in "$@"; do last="$a"; done
+    case "$last" in
+      *@sha256:2222) echo "sha256:$(printf 'b%.0s' $(seq 1 64))" ;;
+      *) exit 125 ;;
+    esac ;;
+esac
+exit 0
+PODMAN
+sed -i "s|\${PODMAN_LOG}|${PODMAN_LOG}|" "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
+reset_logs
+rm -rf "${IMAGE_LAST_USED_DIR:?}"
+record_sandbox_images_last_used "$(date -u -d '2026-12-11T13:00:00Z' +%s)"
+recorded=$({ find "${IMAGE_LAST_USED_DIR}" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' 2>/dev/null || true; } | tr '\n' ' ')
+if [ "${recorded}" = "${ID_B} " ]; then
+  pass "a sandbox already deleted before cleanup is still recorded from its create event"
+else
+  fail "markers after an already-deleted sandbox: '${recorded}' (want the fullsend-code ID only)"
+fi
+if grep -q -- 'events --since 2026-12-11T13:00:00Z --until ' "${PODMAN_LOG}"; then
+  pass "the event query starts at the job's start time and is bounded by --until"
+else
+  fail "unexpected events query: $(grep events "${PODMAN_LOG}" | tr '\n' '|')"
+fi
+reset_logs
+rm -rf "${IMAGE_LAST_USED_DIR:?}"
+record_sandbox_images_last_used ""
+if grep -q '^events' "${PODMAN_LOG}"; then
+  fail "the event log was queried without a job start time: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "without a job start time only live sandbox containers are read"
+fi
+
 CLEANUP_SH="${SCRIPT_DIR}/cleanup.sh"
 # || true: a missing call must reach fail(), not trip set -e/pipefail.
 record_line=$({ grep -n '^record_sandbox_images_last_used' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
@@ -279,6 +330,14 @@ if [ -n "${record_line}" ] && [ -n "${teardown_line}" ] && [ "${record_line}" -l
   pass "cleanup.sh records sandbox images before the gateway teardown removes them"
 else
   fail "cleanup.sh must call record_sandbox_images_last_used before teardown_openshell_gateway (lines ${record_line:-none} / ${teardown_line:-none})"
+fi
+stat_line=$({ grep -n 'JOB_STARTED_EPOCH=$(stat' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+rm_line=$({ grep -n 'rm -f "${STATE_FILE}"' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)
+if [ -n "${stat_line}" ] && [ -n "${rm_line}" ] && [ "${stat_line}" -lt "${rm_line}" ] \
+  && grep -q '^record_sandbox_images_last_used "${JOB_STARTED_EPOCH}"' "${CLEANUP_SH}"; then
+  pass "cleanup.sh reads the job start time before removing the state file and passes it on"
+else
+  fail "cleanup.sh must read JOB_STARTED_EPOCH from the state file before removing it and pass it (lines ${stat_line:-none} / ${rm_line:-none})"
 fi
 printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${PODMAN_LOG}" > "${SHIM_DIR}/podman"
 chmod +x "${SHIM_DIR}/podman"

@@ -149,15 +149,33 @@ record_image_last_used() {
 
 # Record the images of this job's sandbox containers (labeled
 # openshell.managed=true by the OpenShell Podman driver, the same selection
-# reap_openshell_sandboxes uses) before teardown removes them. The gateway
-# pulls these itself, so prepare.sh never sees them. Best effort.
+# reap_openshell_sandboxes uses). The gateway pulls these itself, so
+# prepare.sh never sees them.
+#
+# By the time cleanup.sh runs, `fullsend run` has normally deleted its
+# sandbox already, so the live listing alone would find nothing for a normal
+# job. With $1, the Unix time the job started (prepare.sh's state file),
+# the images also come from Podman's event log: the create event of each
+# sandbox container keeps its image after the container is gone. The query
+# is bounded by --until and a timeout, since `podman events` without --until
+# waits for new events forever. Best effort.
 record_sandbox_images_last_used() {
   command -v podman >/dev/null 2>&1 || return 0
-  local image
-  while IFS= read -r image; do
+  local since_epoch="${1:-}" since now image
+  {
+    podman ps -a --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
+    if [[ "${since_epoch}" =~ ^[0-9]+$ ]] \
+      && since=$(date -u -d "@${since_epoch}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) \
+      && now=$(date -u +%Y-%m-%dT%H:%M:%SZ); then
+      timeout 30 podman events --since "${since}" --until "${now}" \
+        --filter type=container --filter event=create \
+        --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
+    fi
+  } | sort -u | while IFS= read -r image; do
     [ -n "${image}" ] || continue
     record_image_last_used "${image}"
-  done < <(podman ps -a --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null | sort -u)
+  done
+  return 0
 }
 
 # Well-known lock serializing the hourly podman-prune.sh timer against

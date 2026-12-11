@@ -13,11 +13,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/gateway.sh"
 
 JOB_ID=$(resolve_job_id) || JOB_ID=""
 STATE_DIR="${HOME}/.local/state/gitlab-runner"
+# When this job started: prepare.sh writes the state file as it creates the
+# job container, before any sandbox exists. Read before the file is removed.
+JOB_STARTED_EPOCH=""
 
 if [ -n "${JOB_ID}" ]; then
   STATE_FILE="${STATE_DIR}/container-${JOB_ID}"
 
   if [ -f "${STATE_FILE}" ]; then
+    JOB_STARTED_EPOCH=$(stat -c %Y -- "${STATE_FILE}" 2>/dev/null) || JOB_STARTED_EPOCH=""
     CONTAINER_NAME=$(cat "${STATE_FILE}")
     if [[ "${CONTAINER_NAME}" =~ ^runner-[0-9]+$ ]]; then
       echo "Cleaning up container: ${CONTAINER_NAME}"
@@ -44,9 +48,10 @@ fi
 # even when the job id is missing. Only a complete teardown writes the clean
 # marker; without it the next job's prepare.sh reaps leftovers itself.
 clear_openshell_gateway_clean_marker 2>/dev/null || true
-# Record the sandbox images first: teardown removes the containers that
-# name them, and podman-prune.sh keeps only images with a recent use.
-record_sandbox_images_last_used 2>/dev/null || true
+# Record the sandbox images first: podman-prune.sh keeps only images with a
+# recent use. `fullsend run` has usually deleted its sandbox already, so the
+# job's start time lets the record read them from Podman's event log.
+record_sandbox_images_last_used "${JOB_STARTED_EPOCH}" 2>/dev/null || true
 if teardown_openshell_gateway; then
   mark_openshell_gateway_clean_marker 2>/dev/null || true
 else
