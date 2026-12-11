@@ -95,6 +95,7 @@ EOF
 
 cat >"${SHIM}/podman" <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >>"${STUB}/podman.log"
 [ -f "${STUB}/podman-broken" ] && { echo "Error: cannot set up namespace" >&2; exit 125; }
 case "$1" in
   info)
@@ -393,6 +394,17 @@ reset_fixture
 make_pull container_images_storage654 old
 RUNNER_UID_STUB=99999 run_probe
 expect pull_tmp OK "no abandoned image pulls" "another user's pull directory is not counted"
+
+# Pin the leftovers template: real Podman renders {{.Created.Unix}} as epoch
+# seconds (6.1.4 and the runner VMs' 5.8.9), while {{.Created}} is a
+# formatted date the age check could not parse.
+reset_fixture
+run_probe
+if grep -Fq -- "ps --all --format {{.Names}} {{.Created.Unix}}" "${STUB}/podman.log"; then
+  pass "leftovers lists containers with the {{.Names}} {{.Created.Unix}} template"
+else
+  fail "unexpected podman ps call: $(grep '^ps' "${STUB}/podman.log" | tr '\n' '|')"
+fi
 
 # The pull directory comes from Podman's ImageCopyTmpDir, not a fixed path.
 reset_fixture
