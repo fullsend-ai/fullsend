@@ -578,6 +578,10 @@ keeps its current OpenShell version and gateway config.
   (outage, rate limit, or egress policy). Retry the job; no VM change is
   needed. Commits on `main` that were verified once are cached under
   `~/.local/state/fullsend/verified-revisions` to avoid repeat API calls.
+  Images verified once (the GHCR digest lookup and the pin fetched at their
+  commit) are cached by content digest under
+  `~/.local/state/fullsend/verified-image-pins`, so a job that reuses an
+  image skips those requests. Only successes are cached.
 - `reports OpenShell X, but the Fullsend commit it was built from pins Y`:
   the image's CLI does not match its source commit. Rebuild the image.
 - `pins OpenShell X, but this runner supports OpenShell 0.1.0 or newer`: the
