@@ -1313,6 +1313,7 @@ func (f *fakeForkSCM) ListIssueReactions(context.Context, string, string, int) (
 
 // givenActorFork passes the process deadline: once it has passed, a
 // rate-limited fork makes one request and fails as infrastructure.
+// Not parallel: it rewrites the package-level processStart.
 func TestGivenActorFork_RateLimitedPastDeadlineFailsOnce(t *testing.T) {
 	saved := processStart
 	t.Cleanup(func() { processStart = saved })

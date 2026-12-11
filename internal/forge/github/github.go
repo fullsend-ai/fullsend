@@ -337,8 +337,10 @@ type APIError struct {
 	Message    string
 	Errors     []APIErrorDetail
 	// RetryAfter is the wait the final response's Retry-After header
-	// asked for, uncapped. Zero when the header was absent or not a
-	// positive number of seconds.
+	// asked for, uncapped. Under WithoutRateLimitWait, when that header
+	// is absent and the primary quota is exhausted, it is instead the
+	// wait until the quota resets, capped at maxPrimaryResetWait. Zero
+	// otherwise, including on the give-up path after waited retries.
 	RetryAfter time.Duration
 	// cause is the context error that cut a rate-limit backoff short; it
 	// keeps errors.Is(err, context.DeadlineExceeded) working for callers
@@ -346,8 +348,9 @@ type APIError struct {
 	cause error
 }
 
-// RetryAfterFromError returns the Retry-After wait carried by an
-// APIError in err's chain. ok is false when err carries none.
+// RetryAfterFromError returns the RetryAfter wait carried by an
+// APIError in err's chain (see APIError.RetryAfter for where it comes
+// from). ok is false when err carries none.
 func RetryAfterFromError(err error) (d time.Duration, ok bool) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.RetryAfter <= 0 {
