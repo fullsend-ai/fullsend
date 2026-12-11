@@ -212,8 +212,8 @@ and typed pins predating the secured contract are unsupported.
 > **GitLab tier:** Project access tokens require GitLab Premium or
 > Ultimate **on gitlab.com**; self-managed Community Edition can create
 > them without a paid tier. `repos install` also creates two pipeline
-> schedules with sub-hourly cron intervals (`*/5 * * * *` and
-> `2,17,32,47 * * * *`). GitLab.com Free allows schedules, but limits each
+> schedules with sub-hourly cron intervals (every 5 and every 15 minutes).
+> GitLab.com Free allows schedules, but limits each
 > schedule to 24 pipeline triggers per day, so the five-minute schedules
 > are effectively throttled to about once per hour; this is separate from
 > the project-access-token restriction. Treat manual role-token enrollment and
@@ -376,11 +376,21 @@ Install then converges the project:
   leftover shared token from a repository installed before the role-only
   rollout — that requires manual cleanup.
 * Creates two pipeline schedules: `fullsend slash poll` (every 5 minutes)
-  and `fullsend event poll` (at minutes 2, 17, 32, 47). When
+  and `fullsend event poll` (every 15 minutes). When
   Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a
   Jira entity source has `discovery` enabled) it also manages a third schedule,
-  `fullsend jira poll` (cron `1-59/5 * * * *`), created only when Jira polling
-  is enabled. Re-running install
+  `fullsend jira poll` (every 5 minutes, one minute after the slash poll),
+  created only when Jira polling is enabled. Each project's schedules start
+  at a minute offset derived from its project path, so projects sharing a
+  runner pool do not all poll on the same minute. For example, a project with
+  offset 0 polls slash commands at `0-59/5 * * * *`, events at
+  `2-59/15 * * * *` and Jira at `1-59/5 * * * *`. The offset is
+  deterministic, so re-running install does not change it. Schedules created
+  before the offset was introduced keep their original cron until they are
+  recreated. The Jira poll schedule and schedules owned by the
+  [trigger-only service account](#trigger-only-service-account) are recreated
+  automatically on the next install, and a fresh install recreates the slash
+  and event schedules. Re-running install
   reports either schedule as drift if it exists but has been disabled,
   without changing it; pass `--reactivate-schedules` to have install
   re-enable it. Leave that flag unset on repos using [Off-system

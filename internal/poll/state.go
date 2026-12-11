@@ -24,9 +24,9 @@ import (
 // cannot clobber each other, and force-re-root pruning cannot drop a
 // sibling file. See #7343 and ADR 0067.
 const (
-	// PollStateBranchSlash is written by the slash poll (*/5).
+	// PollStateBranchSlash is written by the slash poll (every 5 min).
 	PollStateBranchSlash = "fullsend-poll-state-slash"
-	// PollStateBranchEvents is written by the event poll (2,17,32,47).
+	// PollStateBranchEvents is written by the event poll (every 15 min).
 	PollStateBranchEvents = "fullsend-poll-state-events"
 	// PollStateFileName is the single HMAC-signed document on each branch.
 	PollStateFileName = "state.json"

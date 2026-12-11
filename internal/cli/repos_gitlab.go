@@ -56,7 +56,8 @@ func provisionGitLabPollState(ctx context.Context, client forge.Client, printer 
 
 // setupGitLabPipelineSchedules creates two independent pipeline schedules
 // for polling: a fast slash-command poll (every 5 min) and an offset
-// event-discovery poll (at minutes 2,17,32,47). Each schedule has its own
+// event-discovery poll (every 15 min), both shifted by the project's
+// stagger offset (repos.PipelineScheduleSpecsFor). Each schedule has its own
 // resource group so they never cancel each other. Schedules are
 // variable-free: the typed templates select poll mode from the schedule
 // description. The Jira poll schedule is left alone: repos install
@@ -80,7 +81,7 @@ func setupGitLabPipelineSchedules(ctx context.Context, client forge.Client, prin
 
 	printer.StepStart("Creating pipeline schedules")
 	var createdIDs []int64
-	for _, spec := range repos.PipelineScheduleSpecs() {
+	for _, spec := range repos.PipelineScheduleSpecsFor(owner, repo) {
 		id, err := client.CreatePipelineSchedule(ctx, owner, repo, defaultBranch,
 			spec.Description, spec.Cron, spec.Variables)
 		if err != nil {
