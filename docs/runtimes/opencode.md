@@ -39,6 +39,7 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"google-vertex-anthropic":{"id":"google-ve
 
 Allow every tool the agent needs. OpenCode runs without a TTY here, so it rejects any tool call
 the policy does not allow. The agent's own `tools:` list can narrow this policy but never widen it.
+Put every rule in `permission`: with sandbox hooks on, a top-level `tools` map (`"tools":{"webfetch":false}`) is rejected.
 
 **2. Set up the harness.** In the agent's harness (`harness/triage.yaml`), keep security enabled and
 add the variable to the existing `env.sandbox` block:
@@ -179,10 +180,11 @@ example above.
   Each iteration also requires the loaded plugin to return a runner-held activation challenge.
   If the adapter fails to set up, it locks down: it blocks every model request and tool call,
   logs `[fullsend-hooks] adapter setup failed:` to the agent's stderr, and the iteration exits 99.
-  OpenCode starts behind a barrier: the runner's config sets a deny-all permission and enables no provider,
+  OpenCode starts behind a barrier: the runner's config enables no provider and also sets a deny-all permission,
   and only the loaded adapter's `config` hook restores the trusted permission and provider settings.
   If the plugin fails to load at all, the run sends no model request, runs no tool and exits 99.
-  The native hook probe checks that OpenCode 1.19.1 reads its config only after plugin `config` hooks.
+  That OpenCode reads its config after plugin `config` hooks is verified on OpenCode 1.19.1 by the
+  native load-failure probe; re-verify on an OpenCode upgrade.
   Exit 99 takes precedence over transcript or exit-status persistence errors. Trusted adapter
   storage is tracked in [#9022](https://github.com/fullsend-ai/fullsend/issues/9022).
   Each intercepted tool call rechecks the script directory. Native
@@ -219,8 +221,9 @@ rejected; use the harness provider/environment credential route. Shell-startup i
 variables are cleared for tool subprocesses.
 At launch, the runner drops every `OPENCODE_*` assignment from agent-writable
 environment files and clears inherited variables with that prefix. It then
-restores its own config directory, isolation settings, and the trusted policy
-captured at bootstrap. There are no exceptions for agent-supplied names.
+restores its own config directory and isolation settings and pins the startup
+barrier; the loaded adapter's `config` hook restores the trusted `permission`
+and `enabled_providers`. There are no exceptions for agent-supplied names.
 The runner sets its isolation controls directly at launch. The harness
 `env.sandbox` entry for `OPENCODE_CONFIG_CONTENT` is also written to the workspace
 `.env`; the launch loader warns that this copy is not taken from `.env` and uses
@@ -276,6 +279,7 @@ image-owned SDK writable or downloading it again.
 |---|---|
 | `OPENCODE_CONFIG_CONTENT is empty` | The env file or the harness `env.sandbox` entry is missing (steps 1 and 2) |
 | `OPENCODE_CONFIG_CONTENT ... invalid JSON` or `... permission policy` | The JSON is invalid, or its `permission` block is missing or invalid (step 1) |
+| `OPENCODE_CONFIG_CONTENT.tools is not supported with sandbox hooks` | Move each rule into `permission`, for example `"webfetch":"deny"` (step 1) |
 | `OpenCode requires security.enabled: true` | Remove the old security-disabled workaround or set it to `true` |
 | `opencode hook adapter requires version 1.19.1` | Use the pinned sandbox image; v2 needs a separate adapter migration |
 | Hook adapter/scripts missing or modified (exit 97) | A security file changed after bootstrap. Recreate the sandbox; do not disable security |

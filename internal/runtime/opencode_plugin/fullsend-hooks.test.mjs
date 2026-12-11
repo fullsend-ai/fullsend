@@ -26,7 +26,8 @@ async function setup(t, extra = {}, scripts = {}) {
   const cfg = { dir, workspace, python: process.env.FULLSEND_TEST_PYTHON,
     env: { PATH: "/usr/bin:/bin" }, groups: [], digests, tools: null,
     bashBuiltins: bashPolicy.bashBuiltins, bashSafeBuiltins: bashPolicy.bashSafeBuiltins,
-    bashAllowlist: null, permission: { "*": "allow" }, ...extra };
+    bashAllowlist: null, permission: { "*": "allow" },
+    restore: { permission: { "*": "allow" }, enabled_providers: null }, ...extra };
   process.env.FULLSEND_OPENCODE_HOOK_CONFIG = JSON.stringify(cfg);
   const hooks = await plugin({ directory: workspace, worktree: workspace });
   const before = (tool, args = {}) => hooks["tool.execute.before"]({ tool }, { args });
@@ -653,19 +654,42 @@ test("only the active config hook lifts the startup barrier", async (t) => {
   assert.deepEqual(config, { permission: trusted, model: "m" });
   assert.deepEqual(Object.keys(config.permission.bash), ["*", "gh *"], "rule order is preserved");
 
-  h = await setup(t, { restore: { permission: null, enabled_providers: ["google-vertex-anthropic"] } });
+  h = await setup(t, { restore: { permission: trusted, enabled_providers: ["google-vertex-anthropic"] } });
   config = barrier();
   await h.hooks.config(config);
-  assert.deepEqual(config, { enabled_providers: ["google-vertex-anthropic"], model: "m" });
+  assert.deepEqual(config, { permission: trusted, enabled_providers: ["google-vertex-anthropic"], model: "m" });
 
-  // Without a runner-held restore the barrier stays.
-  h = await setup(t);
+  // The restored values are copies: changing the live config does not
+  // change what the hook restores.
+  config.enabled_providers.push("other");
   config = barrier();
-  await assert.rejects(h.hooks.config(config), /startup barrier restore is missing/);
-  assert.deepEqual(config, barrier());
+  await h.hooks.config(config);
+  assert.deepEqual(config.enabled_providers, ["google-vertex-anthropic"]);
 
   const locked = await assertLockdown(t, "null", { directory: tmpdir() });
   assert.equal(locked.config, undefined);
+});
+
+test("a missing or invalid barrier restore locks down before activation", async (t) => {
+  const h = await setup(t);
+  const activation = path.join(h.root, "activation");
+  const factory = { directory: h.workspace, worktree: h.workspace };
+  const base = { ...h.cfg, activation: { path: activation, token: "runner-held-token" } };
+  const { restore: _omitted, ...noRestore } = base;
+  for (const cfg of [
+    noRestore,
+    { ...base, restore: null },
+    { ...base, restore: [] },
+    { ...base, restore: { enabled_providers: null } },
+    { ...base, restore: { permission: null, enabled_providers: null } },
+    { ...base, restore: { permission: [], enabled_providers: null } },
+    { ...base, restore: { permission: "allow", enabled_providers: null } },
+    { ...base, restore: { permission: { "*": "allow" }, enabled_providers: "all" } },
+  ]) {
+    const locked = await assertLockdown(t, cfg, factory);
+    assert.equal(locked.config, undefined, "lockdown never lifts the barrier");
+    assert.equal(existsSync(activation), false, JSON.stringify(cfg.restore));
+  }
 });
 
 test("a failing stderr write still returns lockdown hooks", async (t) => {

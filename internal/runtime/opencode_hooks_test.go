@@ -50,7 +50,7 @@ func TestOpenCodeHookAdapter(t *testing.T) {
 	t.Logf("node:test summary: %v", summary)
 	// Top-level test() cases in fullsend-hooks.test.mjs (the TAP plan line);
 	// raise it when adding tests.
-	const minTopLevelTests = 50
+	const minTopLevelTests = 51
 	assert.Zero(t, summary["fail"], "%s", out)
 	assert.Zero(t, summary["cancelled"], "%s", out)
 	assert.Equal(t, summary["tests"], summary["pass"]+summary["fail"]+summary["cancelled"]+summary["skipped"]+summary["todo"], "%s", out)
@@ -90,7 +90,7 @@ func TestOpenCodeHookSerializationFailure(t *testing.T) {
 			sb := openCodeTestSandbox(t)
 			policy := openCodeHookPolicy("/hooks", "/workspace", &piAgentDef{}, nil)
 			policy.Permission["bash"] = tt.value
-			trusted := openCodeTrustedEnv{ConfigContent: "{}", Hooks: policy}
+			trusted := openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, Hooks: policy}
 			for _, stage := range []struct {
 				name string
 				run  func() (string, error)
@@ -375,7 +375,7 @@ func TestOpenCodeSDKCacheRestore_UsesImageOwnedSDK(t *testing.T) {
 
 func TestOpenCodeRejectsAdditionalNativePlugins(t *testing.T) {
 	for _, plugins := range []string{`[]`, `null`, `["file:///sandbox/unverified.ts"]`, `{}`, `"unverified-plugin"`} {
-		err := validateOpenCodeTrustedEnv(openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"allow"},"plugin":` + plugins + `}`, CredentialsPath: "/tmp/adc.json"})
+		err := validateOpenCodeTrustedEnv(openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"allow"},"plugin":` + plugins + `}`, CredentialsPath: "/tmp/adc.json"}, true)
 		if plugins == `[]` || plugins == `null` {
 			require.NoError(t, err)
 		} else {
@@ -387,7 +387,7 @@ func TestOpenCodeRejectsAdditionalNativePlugins(t *testing.T) {
 func TestOpenCodeMissingHookPolicy(t *testing.T) {
 	name := openCodeTestSandbox(t)
 	for _, hooks := range []*openCodeHookConfig{nil, {}} {
-		recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{ConfigContent: "{}", Hooks: hooks})
+		recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, Hooks: hooks})
 		_, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{SandboxName: name, AgentBaseName: "code", HooksSettingsPath: "enabled"}, nil, time.Now(), &RunMetrics{})
 		require.ErrorContains(t, err, "hook policy was not installed")
 	}
@@ -490,16 +490,24 @@ func TestOpenCodeBarrierConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"permission":{"*":"deny","bash":{"*":"deny","gh *":"allow"}},"enabled_providers":null}`, string(data))
 
-	_, restore, err = openCodeBarrierConfig(`{"enabled_providers":["google-vertex-anthropic"]}`)
+	_, restore, err = openCodeBarrierConfig(`{"permission":{"*":"deny"},"enabled_providers":["google-vertex-anthropic"]}`)
 	require.NoError(t, err)
 	data, err = json.Marshal(restore)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"permission":null,"enabled_providers":["google-vertex-anthropic"]}`, string(data))
+	assert.JSONEq(t, `{"permission":{"*":"deny"},"enabled_providers":["google-vertex-anthropic"]}`, string(data))
 
 	for _, invalid := range []string{"", "null", "[]", "{not json"} {
 		_, _, err := openCodeBarrierConfig(invalid)
 		assert.ErrorContains(t, err, "building the OpenCode startup barrier", invalid)
 	}
+	for _, noPermission := range []string{`{}`, `{"permission":null}`, `{"permission":[]}`, `{"permission":"allow"}`} {
+		_, _, err := openCodeBarrierConfig(noPermission)
+		assert.ErrorContains(t, err, "has no permission object", noPermission)
+	}
+	// OpenCode would fold `tools` into the barrier permission, which the
+	// restore then replaces, dropping the deny.
+	_, _, err = openCodeBarrierConfig(`{"permission":{"*":"allow"},"tools":{"webfetch":false}}`)
+	assert.ErrorContains(t, err, `express the rule in "permission"`)
 }
 
 func TestBuildOpenCodeRunCommand_StartupBarrier(t *testing.T) {

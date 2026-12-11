@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -692,6 +693,41 @@ func TestOpenCodeRuntimeRun_UploadsRetryPrompt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenCodeRuntimeRun_StartsBehindBarrier(t *testing.T) {
+	sb := openCodeTestSandbox(t)
+	work := t.TempDir()
+	logPath := filepath.Join(work, "calls.log")
+	fakeOpenshellOpenCode(t, logPath, filepath.Join(work, "store"))
+	trusted := `{"permission":{"*":"allow"},"enabled_providers":["google-vertex-anthropic"]}`
+	recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
+		ConfigContent: trusted,
+		Hooks:         openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, &piAgentDef{}, nil),
+	})
+	params := RunParams{SandboxName: sb, AgentBaseName: "fix", RepoDir: "/repo", Timeout: 30 * time.Second, OnEvent: func(AgentEvent) {}}
+	_, err := OpenCodeRuntime{}.Run(t.Context(), params, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	calls, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	// The launch command spans several log lines; it is the only call that
+	// pins the config or exports the hook config.
+	launch := string(calls)
+	require.Contains(t, launch, "--format json", "the run must launch OpenCode")
+
+	pinned := regexp.MustCompile(openCodeConfigContentPinVar + `='([^']*)'`).FindStringSubmatch(launch)
+	require.NotNil(t, pinned, "%s", launch)
+	assert.JSONEq(t, `{"permission":{"*":"deny"},"enabled_providers":["`+openCodeBarrierProvider+`"]}`, pinned[1])
+	assert.NotContains(t, launch, openCodeConfigContentPinVar+"="+shellQuote(trusted), "a hooked run must not start with the trusted config")
+
+	hookEnv := regexp.MustCompile(openCodeHookConfigEnv + `='([^']*)'`).FindStringSubmatch(launch)
+	require.NotNil(t, hookEnv, "%s", launch)
+	var cfg struct {
+		Restore map[string]json.RawMessage `json:"restore"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(hookEnv[1]), &cfg))
+	assert.JSONEq(t, `{"*":"allow"}`, string(cfg.Restore["permission"]))
+	assert.JSONEq(t, `["google-vertex-anthropic"]`, string(cfg.Restore["enabled_providers"]))
 }
 
 func TestOpenCodeRuntimeRun_IntegrityFailureDiagnostic(t *testing.T) {

@@ -119,11 +119,12 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	nativeOnly := strings.HasPrefix(scenario, "native-")
 	lsProbe := scenario == "ls-only"
 	errorProbe := strings.HasPrefix(scenario, "error-") || scenario == "nested-error"
-	// init-failure: the adapter loads but its setup fails (lockdown).
-	// load-failure: the adapter module throws on import, so it adds no hooks.
+	// Both keep the startup barrier. init-failure: the adapter loads but its
+	// setup fails (lockdown). load-failure: the adapter module throws on
+	// import, so it adds no hooks.
 	loadFailure := scenario == "load-failure"
-	initFailure := scenario == "init-failure" || loadFailure
-	stopBeforeSend := scenario == "error-canary" || scenario == "error-scanner-failure" || scenario == "post-block" || initFailure
+	barrierStays := scenario == "init-failure" || loadFailure
+	stopBeforeSend := scenario == "error-canary" || scenario == "error-scanner-failure" || scenario == "post-block" || barrierStays
 	for _, subdir := range []string{work, filepath.Join(configDir, "plugins"), filepath.Join(configDir, openCodeAgentDir)} {
 		require.NoError(t, os.MkdirAll(subdir, 0o700))
 	}
@@ -150,16 +151,6 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 			adapter = append([]byte("throw new Error(\"probe: adapter import failed\");\n"), adapter...)
 		}
 		require.NoError(t, os.WriteFile(filepath.Join(configDir, "plugins", "fullsend-hooks.ts"), adapter, 0o600))
-	}
-	gate := filepath.Join(dir, "title-gate")
-	if initFailure {
-		// The global config directory loads before OPENCODE_CONFIG_DIR, so
-		// the gate's hooks run before the adapter's.
-		source, err := os.ReadFile("testdata/opencode/title-gate.ts")
-		require.NoError(t, err)
-		globalPlugins := filepath.Join(dir, "xdg-config", "opencode", "plugins")
-		require.NoError(t, os.MkdirAll(globalPlugins, 0o700))
-		require.NoError(t, os.WriteFile(filepath.Join(globalPlugins, "title-gate.ts"), source, 0o600))
 	}
 	python, err := exec.LookPath("python3")
 	require.NoError(t, err)
@@ -238,7 +229,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		require.NoError(t, os.WriteFile(filepath.Join(policy.Dir, file), content, 0o600))
 		policy.Digests[file] = codexAssetSHA256(content)
 	}
-	if initFailure && !loadFailure {
+	if scenario == "init-failure" {
 		// A missing activation parent makes the factory's final setup step fail.
 		policy.Activation.Path = filepath.Join(dir, "missing", "plugin-activation")
 	}
@@ -365,7 +356,7 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	if stdinPrompt {
 		steps["root"] = []openCodeProbeCall{stepsForAllowedProbe(), probeCall("rewrite")}
 	}
-	if initFailure {
+	if barrierStays {
 		steps["root"] = []openCodeProbeCall{{name: "bash", args: map[string]any{
 			"command": "touch " + scenario + "-side-effect", "description": "probe-" + scenario,
 		}}}
@@ -424,10 +415,6 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		if !assert.NoError(t, json.Unmarshal(body, &request)) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
-		}
-		if initFailure {
-			// Release the title gate as soon as a model request arrives.
-			assert.NoError(t, os.WriteFile(gate+".request", nil, 0o600))
 		}
 		if patchProbe && len(request.Tools) > 0 {
 			var names []string
@@ -553,9 +540,6 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	if configIsolation {
 		cmd.Env = append(cmd.Env, "OPENCODE_PURE=true", "OPENCODE_TEST_MANAGED_CONFIG_DIR="+filepath.Join(work, "managed-config"))
 	}
-	if initFailure {
-		cmd.Env = append(cmd.Env, "FULLSEND_PROBE_GATE="+gate)
-	}
 	if shellEnv {
 		cmd.Env = append(cmd.Env, "SHELL=/bin/bash", "BASH_ENV=/nonexistent/fullsend-startup-sentinel", "ENV=/nonexistent/fullsend-env-sentinel", "PS4=FULLSEND_PS4_SENTINEL", "BASH_FUNC_fullsend_probe_function%%=() { printf IMPORTED_FUNCTION_SENTINEL; }")
 	}
@@ -574,11 +558,10 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		actualCounts[kind] = n
 	}
 	mu.Unlock()
-	if initFailure {
+	if barrierStays {
 		// Without the adapter's config hook the startup barrier stays: no
 		// provider resolves, so neither the title request nor the main loop
-		// is sent. The gate would hold the main loop for a title request.
-		assert.NoFileExists(t, gate+".request", "no model request may reach the provider")
+		// is sent.
 		assert.Empty(t, string(captured), "no model request may reach the provider; output: %s", output)
 		assert.Contains(t, string(output), "Model not found: "+model, "the barrier must leave no usable provider")
 		if !loadFailure {
@@ -593,6 +576,9 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 		var exit *exec.ExitError
 		require.ErrorAs(t, guardErr, &exit, "%s", guardOutput)
 		assert.Equal(t, openCodeHookActivationMissingExit, exit.ExitCode(), "%s", guardOutput)
+		if t.Failed() {
+			return
+		}
 		t.Logf("%s kept the startup barrier (opencode: %v, provider request bytes: %d, activation guard exit: %d)", scenario, err, len(captured), exit.ExitCode())
 		return
 	}

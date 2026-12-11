@@ -184,9 +184,15 @@ How the shared PostToolUse chain reaches each runtime — the three sanitizer ro
   `chat.params` and `chat.headers` refuse every model request before it is sent, the message
   transform and `tool.execute.before` refuse too, and no activation challenge is returned (exit 99).
   Hooked runs start behind a barrier: `openCodeBarrierConfig` replaces the trusted config's
-  `permission` with `{"*":"deny"}` and its `enabled_providers` with a sentinel that matches no
-  provider. Only the active hooks' `config` hook restores the trusted values, so a plugin that
-  never loads (or locks down) leaves no usable model (`load-failure` and `init-failure` probes).
+  `enabled_providers` with a sentinel that matches no provider, and its `permission` with
+  `{"*":"deny"}` as defence in depth (agent frontmatter permission merges after it, so the
+  sentinel is what holds). Only the active hooks' `config` hook restores the trusted values, so a
+  plugin that never loads (or locks down) leaves no usable model (`load-failure` and
+  `init-failure` probes). That OpenCode reads its config after plugin `config` hooks is verified
+  on OpenCode 1.19.1 by the native load-failure probe; re-verify on an OpenCode upgrade. A
+  missing or invalid restore locks down before activation (exit 99). A top-level `tools` map is
+  rejected on hooked runs, because OpenCode folds it into the barrier permission that the restore
+  replaces.
   **Scope decision:** the adapter matches pi's bootstrap-and-hash-check pattern rather than
   introducing image-owned enforcement storage. Files remain writable by the same sandbox user;
   the verification-to-load race is explicitly unresolved. Stronger OS-backed storage is left for
@@ -205,7 +211,8 @@ How the shared PostToolUse chain reaches each runtime — the three sanitizer ro
   same one-shot CLI process; a future long-lived runner must evict state when each sandbox finishes.
   The launch drops all `OPENCODE_*` assignments from agent-writable environment
   files and clears inherited names with that prefix. It then reconstructs the
-  runner-owned configuration and restores the bootstrap-captured policy. No
+  runner-owned configuration and, on hooked runs, pins the startup barrier; the loaded
+  adapter's `config` hook restores the trusted `permission` and `enabled_providers`. No
   agent-supplied names are allowlisted. Bootstrap still accepts the initial
   trusted policy. Experimental modes, including background subagents, stay
   disabled without changing foreground Task permissions.
@@ -659,6 +666,7 @@ together. A Containerfile-only
 bump fails the SDK/binary version check during the image build. Keep the exact
 bootstrap compatibility check, and run the native hook probe on both image
 architectures before merging the upgrade.
+Its `load-failure` scenario re-verifies that OpenCode still reads its config after plugin `config` hooks, which the startup barrier relies on.
 
 On any runtime bump, re-check how the new version reports output and reasoning
 tokens against `OutputExcludesReasoning` in

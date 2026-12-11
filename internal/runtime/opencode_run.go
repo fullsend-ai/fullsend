@@ -191,8 +191,8 @@ func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv open
 	envFile := sandbox.SandboxWorkspace + "/.env"
 	hooksEnabled := params.HooksSettingsPath != "" || trustedEnv.Hooks != nil
 	if trustedEnv.Hooks != nil {
-		// Default deny until the adapter's config hook restores the trusted
-		// permission and provider settings.
+		// No usable provider until the adapter's config hook restores the
+		// trusted permission and provider settings (openCodeBarrierConfig).
 		barrier, restore, err := openCodeBarrierConfig(trustedEnv.ConfigContent)
 		if err != nil {
 			return "", err

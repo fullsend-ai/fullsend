@@ -444,21 +444,28 @@ async function activeHooks({ directory, worktree }) {
     part.state.error, part.state.metadata ?? {},
   ]));
   checkFiles(cfg);
+  // The runner starts OpenCode behind a barrier: no usable provider, and a
+  // deny-all permission as defence in depth (agent frontmatter permission
+  // merges after it). Without a valid restore the barrier must stay, so lock
+  // down before activation.
+  const plainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const restore = cfg.restore;
+  if (!plainObject(restore) || !plainObject(restore.permission) ||
+      !(restore.enabled_providers == null || Array.isArray(restore.enabled_providers))) {
+    deny("startup barrier restore is missing or invalid");
+  }
   // Write only after all setup succeeds; lockdown never signals activation.
   if (typeof cfg?.activation?.path === "string" && typeof cfg.activation.token === "string") {
     writeFileSync(cfg.activation.path, cfg.activation.token, { mode: 0o600 });
   }
   return {
-    // The runner starts OpenCode behind a barrier (all tools denied, no
-    // usable provider). Only this hook lifts it, so lockdown and a module
-    // that never loads keep it. OpenCode reads this live config afterwards.
+    // Only this hook lifts the barrier, so lockdown and a module that never
+    // loads keep it. OpenCode reads this live config afterwards (verified on
+    // OpenCode 1.19.1 by the native load-failure probe).
     config: async (config) => {
-      const restore = cfg?.restore;
-      if (!restore || typeof restore !== "object") deny("startup barrier restore is missing");
-      for (const key of ["permission", "enabled_providers"]) {
-        if (restore[key] === null || restore[key] === undefined) delete config[key];
-        else config[key] = restore[key];
-      }
+      config.permission = structuredClone(restore.permission);
+      if (restore.enabled_providers == null) delete config.enabled_providers;
+      else config.enabled_providers = structuredClone(restore.enabled_providers);
     },
     "shell.env": async (_input, output) => {
       // Use the bootstrap-captured command HOME and avoid shell-startup code.

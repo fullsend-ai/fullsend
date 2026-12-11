@@ -711,7 +711,7 @@ func TestOpenCodeTrustedEnvReadCommand(t *testing.T) {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	require.NoError(t, err, "%s", stderr.String())
-	got, err := parseOpenCodeTrustedEnv(string(out))
+	got, err := parseOpenCodeTrustedEnv(string(out), true)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 	assert.NoFileExists(t, marker, "a construct from .env ran")
@@ -724,12 +724,12 @@ func TestOpenCodeValidateTrustedEnv(t *testing.T) {
 		ConfigContent:   `{"permission":{"bash":"allow","read":{"*":"allow"}}}`,
 		CredentialsPath: "/runner/adc.json",
 	}
-	require.NoError(t, validateOpenCodeTrustedEnv(valid))
+	require.NoError(t, validateOpenCodeTrustedEnv(valid, true))
 	for _, mcp := range []string{`{}`, `{ }`} {
 		t.Run("empty MCP "+mcp, func(t *testing.T) {
 			env := valid
 			env.ConfigContent = `{"permission":{"bash":"allow"},"mcp":` + mcp + `}`
-			require.NoError(t, validateOpenCodeTrustedEnv(env))
+			require.NoError(t, validateOpenCodeTrustedEnv(env, true))
 		})
 	}
 
@@ -753,12 +753,16 @@ func TestOpenCodeValidateTrustedEnv(t *testing.T) {
 		{name: "non-string pattern value", env: openCodeTrustedEnv{ConfigContent: `{"permission":{"bash":{"*":1}}}`, CredentialsPath: valid.CredentialsPath}, want: "must be an action or non-empty pattern map"},
 		{name: "non-object non-string tool value", env: openCodeTrustedEnv{ConfigContent: `{"permission":{"bash":true}}`, CredentialsPath: valid.CredentialsPath}, want: "must be an action or non-empty pattern map"},
 		{name: "empty credentials", env: openCodeTrustedEnv{ConfigContent: valid.ConfigContent}, want: "GOOGLE_APPLICATION_CREDENTIALS is empty"},
+		{name: "tools map", env: openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"allow"},"tools":{"webfetch":false}}`, CredentialsPath: valid.CredentialsPath}, want: `express the rule in "permission"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.ErrorContains(t, validateOpenCodeTrustedEnv(tt.env), tt.want)
+			require.ErrorContains(t, validateOpenCodeTrustedEnv(tt.env, true), tt.want)
 		})
 	}
+	// Without hooks there is no barrier, so OpenCode applies `tools` itself.
+	unhooked := openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"allow"},"tools":{"webfetch":false}}`, CredentialsPath: valid.CredentialsPath}
+	require.NoError(t, validateOpenCodeTrustedEnv(unhooked, false))
 }
 
 func TestOpenCodeRunnerEnvConcurrentAccess(t *testing.T) {
@@ -874,7 +878,7 @@ func TestBuildOpenCodeRunCommand_HooksGuard(t *testing.T) {
 		RepoDir:           "/repo",
 		HooksSettingsPath: "enabled",
 	}
-	cmd, err := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{ConfigContent: "{}", Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil)})
+	cmd, err := buildOpenCodeRunCommand(params, "fix", openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, Hooks: openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil)})
 	require.NoError(t, err)
 	// The sha256 fail-closed guard is emitted before and after .env is sourced.
 	firstGuardIdx := strings.Index(cmd, "refusing to run unhooked")
@@ -1151,7 +1155,7 @@ func TestOpenCodeHookActivationEntropyFailureFailsClosed(t *testing.T) {
 	assert.Nil(t, activation)
 
 	name := openCodeTestSandbox(t)
-	recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{ConfigContent: "{}", Hooks: &openCodeHookConfig{Dir: "/tmp"}})
+	recordOpenCodeTrustedEnv(name, openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, Hooks: &openCodeHookConfig{Dir: "/tmp"}})
 	exit, err := OpenCodeRuntime{}.Run(t.Context(), RunParams{SandboxName: name, AgentBaseName: "code"}, nil, time.Now(), &RunMetrics{})
 	require.ErrorContains(t, err, "generating hook activation token")
 	assert.Equal(t, -1, exit)

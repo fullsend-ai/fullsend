@@ -55,14 +55,26 @@ type openCodeConfigRestore struct {
 // OpenCode resolves no model and sends no request.
 const openCodeBarrierProvider = "fullsend-hook-barrier"
 
-// openCodeBarrierConfig returns a hooked run's OPENCODE_CONFIG_CONTENT: every
-// tool denied and no usable provider. Only the adapter's config hook restores
-// the trusted values, so a run whose adapter never loads cannot reach a model
-// (provider/provider.ts reads config after plugin config hooks).
+// openCodeBarrierConfig returns a hooked run's OPENCODE_CONFIG_CONTENT: no
+// usable provider, plus a deny-all permission as defence in depth (agent
+// frontmatter permission merges after it, so the provider sentinel is what
+// holds). Only the adapter's config hook restores the trusted values, so a run
+// whose adapter never loads cannot reach a model: provider/provider.ts reads
+// config after plugin config hooks (verified on OpenCode 1.19.1 by the native
+// load-failure probe; re-verify on an OpenCode upgrade).
 func openCodeBarrierConfig(content string) (string, *openCodeConfigRestore, error) {
 	var config map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(content), &config); err != nil || config == nil {
 		return "", nil, fmt.Errorf("building the OpenCode startup barrier: invalid OPENCODE_CONFIG_CONTENT")
+	}
+	var permission map[string]json.RawMessage
+	if err := json.Unmarshal(config["permission"], &permission); err != nil || permission == nil {
+		return "", nil, fmt.Errorf("building the OpenCode startup barrier: OPENCODE_CONFIG_CONTENT has no permission object")
+	}
+	// OpenCode folds `tools` into the permission it loads, which the restore
+	// then replaces (validateOpenCodeTrustedEnv rejects it first).
+	if _, ok := config["tools"]; ok {
+		return "", nil, fmt.Errorf("building the OpenCode startup barrier: %s", openCodeToolsKeyError)
 	}
 	restore := &openCodeConfigRestore{Permission: config["permission"], EnabledProviders: config["enabled_providers"]}
 	config["permission"] = json.RawMessage(`{"*":"deny"}`)
