@@ -308,8 +308,15 @@ func (p *Poller) Run(ctx context.Context) error {
 	// dispatched again.
 	var dispatchErrors int
 	var firstDispatchErr error
+	replied := make(map[string]bool)
+	// Commands refused for a GitHub target before dispatch get their reply
+	// here, once the issue is taken into this cycle.
+	for i := range pending {
+		for _, record := range pending[i].refused {
+			p.replyCommandRefused(ctx, pending[i].issueKey, record, replied)
+		}
+	}
 	if p.opts.Dispatcher != nil {
-		replied := make(map[string]bool)
 		for i := range pending {
 			for _, record := range pending[i].records {
 				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
@@ -415,6 +422,11 @@ type pendingCheckpoint struct {
 	t              time.Time
 	records        []DispatchRecord
 	dispatchFailed bool // set when Options.Dispatcher failed one of records
+
+	// refused holds one record per /fs-* command comment that matched an
+	// agent but is too long for a GitHub target (commandOverGitHubLimit).
+	// These are never dispatched: Run replies to each on the Jira issue.
+	refused []DispatchRecord
 
 	// Event counts of this look. Run adds them to the cycle's counts only
 	// when it takes the issue, so an issue left for the next cycle does not
@@ -875,6 +887,17 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 			// comment is expected to match no agent.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
+			}
+			// A command too long for a GitHub target is refused, not
+			// dispatched: none of its records go out, and Run replies
+			// once on the Jira issue. The checkpoint moves past it,
+			// since the same comment can never fit.
+			if len(matched) > 0 && p.commandOverGitHubLimit(event) {
+				log.Printf("WARNING: not dispatching %d agent(s) for a /fs-* command on %s: the comment is over the %d-character limit for a GitHub target", len(matched), event.IssueKey, githubCommandLimit)
+				refusedRecord := matched[0]
+				refusedRecord.SourceCommentID = event.CommentID
+				pc.refused = append(pc.refused, refusedRecord)
+				continue
 			}
 			for _, record := range matched {
 				record.SourceCommentID = event.CommentID

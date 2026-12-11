@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 // TestRunGitLabTarget_TransportBudgetRefusalRepliesOnIssue verifies a
@@ -36,6 +37,96 @@ func TestRunGitLabTarget_TransportBudgetRefusalRepliesOnIssue(t *testing.T) {
 	}
 	if strings.Contains(got[0], "/fs-triage") {
 		t.Errorf("PROJ-2 reply = %q, must not echo the command text", got[0])
+	}
+}
+
+// twoAgentMatcher matches every event to two agents, or to none when
+// matchNone is set.
+type twoAgentMatcher struct{ matchNone bool }
+
+func (m twoAgentMatcher) Match(ctx context.Context, event *normevent.Event) ([]DispatchRecord, error) {
+	if m.matchNone {
+		return nil, nil
+	}
+	records, err := embeddingMatcher{}.Match(ctx, event)
+	if err != nil {
+		return nil, err
+	}
+	second := records[0]
+	second.Agent = "code"
+	return append(records, second), nil
+}
+
+func githubTargetOptions() Options {
+	return Options{
+		TargetRepo:   "acme/platform",
+		TargetForge:  TargetForgeGitHub,
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+	}
+}
+
+// TestRunGitHubTarget_OverLongCommandRefusedWithReply verifies a /fs-*
+// command one character past the 4096-character limit on a GitHub target
+// dispatches none of the agents it matched, gets one reply on the Jira
+// issue, and does not hold the issue's checkpoint back (#10345), while a
+// short command on another issue is dispatched and gets no reply.
+func TestRunGitHubTarget_OverLongCommandRefusedWithReply(t *testing.T) {
+	mc := newMockClient()
+	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
+	long := mc.comments["PROJ-2"][0]
+	long.Body = "/fs-triage " + strings.Repeat("a", githubCommandLimit+1-len("/fs-triage "))
+	mc.comments["PROJ-2"] = []jira.Comment{long}
+	p := newTestPoller(mc, twoAgentMatcher{}, githubTargetOptions())
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error = %v, want a clean cycle", err)
+	}
+	if len(p.dispatches) != 2 {
+		t.Fatalf("dispatches = %+v, want the two agents of the short command only", p.dispatches)
+	}
+	for _, d := range p.dispatches {
+		if d.StatusNumber != "PROJ-1" {
+			t.Errorf("dispatched %s for %s, want nothing for the refused command", d.Agent, d.StatusNumber)
+		}
+	}
+	if got := mc.createdComments["PROJ-1"]; len(got) != 0 {
+		t.Errorf("PROJ-1 comments = %q, want none: its command dispatched", got)
+	}
+	got := mc.createdComments["PROJ-2"]
+	if len(got) != 1 {
+		t.Fatalf("PROJ-2 comments = %q, want one command-too-long reply for both agents", got)
+	}
+	if !strings.Contains(got[0], "was not run") || !strings.Contains(got[0], "4,096 characters") || !strings.Contains(got[0], commandTooLongRefPrefix) {
+		t.Errorf("PROJ-2 reply = %q, want the command-too-long text, the GitHub limit and the reference", got[0])
+	}
+	if strings.Contains(got[0], "3,000") || strings.Contains(got[0], "/fs-triage") {
+		t.Errorf("PROJ-2 reply = %q, must not give the GitLab limit or echo the command", got[0])
+	}
+	if _, ok := mc.properties["PROJ-2"][p.lastCheckKey()]; !ok {
+		t.Error("PROJ-2 lastCheck was not advanced: the refused command must not hold the checkpoint back")
+	}
+}
+
+// TestRunGitHubTarget_UnmatchedOverLongCommandGetsNoReply verifies an
+// over-long command that matched no agent is not answered: only a command
+// that would have started an agent is refused with a reply.
+func TestRunGitHubTarget_UnmatchedOverLongCommandGetsNoReply(t *testing.T) {
+	mc := newMockClient()
+	seedSlashCommandIssues(mc, "PROJ-1")
+	long := mc.comments["PROJ-1"][0]
+	long.Body = "/fs-triage " + strings.Repeat("a", githubCommandLimit)
+	mc.comments["PROJ-1"] = []jira.Comment{long}
+	p := newTestPoller(mc, twoAgentMatcher{matchNone: true}, githubTargetOptions())
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error = %v, want a clean cycle", err)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("dispatches = %+v, want none", p.dispatches)
+	}
+	if got := mc.createdComments["PROJ-1"]; len(got) != 0 {
+		t.Errorf("PROJ-1 comments = %q, want none: no agent matched", got)
 	}
 }
 
@@ -75,14 +166,14 @@ func TestReplyCommandRefused(t *testing.T) {
 			name:    "existing reply from the poller is not duplicated",
 			payload: cmd,
 			setup: func(mc *mockClient) {
-				mc.comments["PROJ-1"] = []jira.Comment{{ID: "1", Body: commandTooLongComment(ref), Author: jira.User{AccountID: self}}}
+				mc.comments["PROJ-1"] = []jira.Comment{{ID: "1", Body: (&Poller{opts: Options{TargetForge: TargetForgeGitLab}}).commandTooLongComment(ref), Author: jira.User{AccountID: self}}}
 			},
 		},
 		{
 			name:    "reference from another account does not count",
 			payload: cmd,
 			setup: func(mc *mockClient) {
-				mc.comments["PROJ-1"] = []jira.Comment{{ID: "1", Body: commandTooLongComment(ref), Author: jira.User{AccountID: "someone"}}}
+				mc.comments["PROJ-1"] = []jira.Comment{{ID: "1", Body: (&Poller{opts: Options{TargetForge: TargetForgeGitLab}}).commandTooLongComment(ref), Author: jira.User{AccountID: "someone"}}}
 			},
 			want: 1,
 		},
@@ -91,7 +182,7 @@ func TestReplyCommandRefused(t *testing.T) {
 			payload: cmd,
 			setup: func(mc *mockClient) {
 				other := commandTooLongRef("PROJ-1", DispatchRecord{EventPayload: cmd, SourceCommentID: "101"})
-				mc.comments["PROJ-1"] = []jira.Comment{{ID: "1", Body: commandTooLongComment(other), Author: jira.User{AccountID: self}}}
+				mc.comments["PROJ-1"] = []jira.Comment{{ID: "1", Body: (&Poller{opts: Options{TargetForge: TargetForgeGitLab}}).commandTooLongComment(other), Author: jira.User{AccountID: self}}}
 			},
 			want: 1,
 		},

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
@@ -35,13 +36,38 @@ func commandTooLongRef(issueKey string, record DispatchRecord) string {
 	return commandTooLongRefPrefix + hex.EncodeToString(sum[:6])
 }
 
+// githubCommandLimit is the longest /fs-* command comment, in code points,
+// that the poller dispatches to a GitHub target. It is the cap the
+// normalized-event schema puts on comment.body, and the same limit fullsend
+// dispatch applies to a command posted on GitHub: the event reaches the
+// agent's job holding the text up to three times in one environment
+// variable, which Linux limits to 128 KiB.
+const githubCommandLimit = 4096
+
+// commandOverGitHubLimit reports whether event is a /fs-* command comment
+// too long to dispatch to a GitHub target. Such a command is refused with a
+// reply, not cut and run on its first part: a cut instruction can lose the
+// part that says what not to do (#10345). The GitLab target has its own
+// refusal, at the dispatch transport budget.
+func (p *Poller) commandOverGitHubLimit(event JiraEvent) bool {
+	if p.opts.TargetForge == TargetForgeGitLab || event.Type != "comment_added" {
+		return false
+	}
+	cmd, _ := extractCommand(event.CommentBody)
+	return cmd != "" && utf8.RuneCountInString(event.CommentBody) > githubCommandLimit
+}
+
 // commandTooLongComment is the Jira comment posted when a /fs-* command is
-// too long to dispatch to the GitLab target. It does not echo the command
-// text: the body is attacker-controlled, and the commenter already has it.
-func commandTooLongComment(ref string) string {
+// too long to dispatch. It does not echo the command text: the body is
+// attacker-controlled, and the commenter already has it.
+func (p *Poller) commandTooLongComment(ref string) string {
+	limit := "The longest command that can be dispatched is about 3,000 characters " +
+		"(fewer when the text contains many <, >, or & characters). "
+	if p.opts.TargetForge != TargetForgeGitLab {
+		limit = "The longest command that can be dispatched is 4,096 characters. "
+	}
 	return "This /fs-* command was not run: it is too long to dispatch. " +
-		"The longest command that can be dispatched is about 3,000 characters " +
-		"(fewer when the text contains many <, >, or & characters). " +
+		limit +
 		"Nothing was shortened or partly run. Post a shorter command to try again.\n\n" +
 		ref
 }
@@ -61,8 +87,8 @@ func isCommandPayload(payload json.RawMessage) bool {
 }
 
 // replyCommandRefused tells the commenter on issueKey that their /fs-*
-// command was refused by the GitLab dispatch transport budget and not run
-// (#10345). Without it the refusal leaves only a WARNING in the poll job
+// command was refused and not run (#10345): by the GitLab dispatch
+// transport budget, or for a GitHub target by commandOverGitHubLimit. Without it the refusal leaves only a WARNING in the poll job
 // log. replied holds the references already handled this cycle, so a
 // command matched by several agents gets one reply. A comment carrying the
 // same reference from the poller's own account suppresses a repeat across
@@ -88,7 +114,7 @@ func (p *Poller) replyCommandRefused(ctx context.Context, issueKey string, recor
 			return
 		}
 	}
-	if _, err := p.client.CreateComment(ctx, issueKey, commandTooLongComment(ref)); err != nil {
+	if _, err := p.client.CreateComment(ctx, issueKey, p.commandTooLongComment(ref)); err != nil {
 		log.Printf("WARNING: could not post the command-too-long reply on %s: %v", issueKey, err)
 	}
 }

@@ -1131,16 +1131,12 @@ func TestToNormalizedEvent_CommandBodyCarriedWhole(t *testing.T) {
 	}
 }
 
-// TestToNormalizedEvent_GitHubTargetCommandBodyCapped pins the GitHub
-// target's half of the command-body rule: the GitHub target has no
-// fail-closed chunk-budget door (its records travel whole through
-// dispatches.json into the reusable-poll-jira matrix output, and the
-// checkpoints advance before the shell dispatch step runs), so a /fs-*
-// command body past the schema's 4096-code-point adapter cap stays capped
-// there — the transported event remains inside the schema's machine-readable
-// comment.body maxLength and the matrix output stays bounded as before the
-// carried-whole rule existed.
-func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
+// TestToNormalizedEvent_GitHubTargetOverLongCommandKeptWhole pins the GitHub
+// target's half of the command-body rule: a /fs-* command past the 4096
+// code-point limit is refused by processIssue, never dispatched (#10345), so
+// its event keeps the whole body and instruction for trigger matching and
+// commandOverGitHubLimit reports it.
+func TestToNormalizedEvent_GitHubTargetOverLongCommandKeptWhole(t *testing.T) {
 	p := &Poller{
 		opts: Options{
 			TargetRepo:  "acme/platform",
@@ -1154,10 +1150,7 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 
 	commandBody := "/fs-triage review the acceptance criteria\n" +
 		strings.Repeat("plain ascii review notes, one line at a time\n", 300)
-	if got := len([]rune(commandBody)); got <= 4096 {
-		t.Fatalf("command body is %d runes, want more than the 4096-rune adapter cap", got)
-	}
-	ne := p.toNormalizedEvent(JiraEvent{
+	event := JiraEvent{
 		Type:        "comment_added",
 		IssueID:     "10042",
 		IssueKey:    "PROJ-123",
@@ -1166,27 +1159,41 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 			AccountID:   "dev-user",
 			AccountType: "atlassian",
 		},
-	})
+	}
+	if !p.commandOverGitHubLimit(event) {
+		t.Fatal("commandOverGitHubLimit = false, want true for a command past the limit")
+	}
+	ne := p.toNormalizedEvent(event)
 	if ne.Transition.Comment == nil {
 		t.Fatal("transition.comment is nil")
 	}
 	if ne.Transition.Comment.Command != "/fs-triage" {
 		t.Errorf("command = %q, want %q", ne.Transition.Comment.Command, "/fs-triage")
 	}
-	got := ne.Transition.Comment.Body
-	if n := len([]rune(got)); n != 4096 {
-		t.Errorf("GitHub-target command body carried as %d runes, want the 4096-rune adapter cap", n)
+	if got := ne.Transition.Comment.Body; got != commandBody {
+		t.Errorf("GitHub-target over-long command body carried as %d runes, want it whole for matching", len([]rune(got)))
 	}
-	// The cut is visible, so the agent can tell the command is incomplete
-	// instead of acting on a fragment (#10345).
-	if !strings.HasSuffix(got, commandTruncationNotice) {
-		t.Errorf("GitHub-target command body ends %q, want the %q marker", got[len(got)-20:], commandTruncationNotice)
+
+	for name, ev := range map[string]JiraEvent{
+		"at the limit":      {Type: "comment_added", CommentBody: "/fs-triage " + strings.Repeat("a", githubCommandLimit-len("/fs-triage "))},
+		"not a command":     {Type: "comment_added", CommentBody: strings.Repeat("a", githubCommandLimit+1)},
+		"not a comment":     {Type: "label_changed", CommentBody: commandBody},
+		"multi-byte, under": {Type: "comment_added", CommentBody: "/fs-triage " + strings.Repeat("é", 3000)},
+	} {
+		if p.commandOverGitHubLimit(ev) {
+			t.Errorf("%s: commandOverGitHubLimit = true, want false", name)
+		}
+	}
+	gitlab := &Poller{opts: Options{TargetForge: TargetForgeGitLab}}
+	if gitlab.commandOverGitHubLimit(event) {
+		t.Error("GitLab target: commandOverGitHubLimit = true, want false (its own transport budget applies)")
 	}
 }
 
 // TestToNormalizedEvent_LongInstructionMarked verifies an instruction past
-// the 4096-code-point cap ends in the truncation marker, on either target,
-// while one within the cap is carried unchanged.
+// the 4096-code-point cap ends in the truncation marker on the GitLab
+// target and is kept whole on the GitHub target (where the command is
+// refused), while one within the cap is carried unchanged.
 func TestToNormalizedEvent_LongInstructionMarked(t *testing.T) {
 	for _, target := range []string{TargetForgeGitHub, TargetForgeGitLab} {
 		p := &Poller{
@@ -1206,7 +1213,12 @@ func TestToNormalizedEvent_LongInstructionMarked(t *testing.T) {
 			return ne.Transition.Comment.Instruction
 		}
 		long := convert("/fs-fix " + strings.Repeat("a", 5000))
-		if n := len([]rune(long)); n != 4096 || !strings.HasSuffix(long, commandTruncationNotice) {
+		if target == TargetForgeGitHub {
+			// Refused before dispatch, so kept whole for matching.
+			if n := len([]rune(long)); n != 5000 {
+				t.Errorf("%s: long instruction is %d runes, want it whole (5000)", target, n)
+			}
+		} else if n := len([]rune(long)); n != 4096 || !strings.HasSuffix(long, commandTruncationNotice) {
 			t.Errorf("%s: long instruction is %d runes ending %q, want 4096 ending in the marker", target, n, long[len(long)-20:])
 		}
 		if short := convert("/fs-fix do the thing"); short != "do the thing" {

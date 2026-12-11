@@ -1290,6 +1290,13 @@ then only the `[…truncated]` marker — and ran it shortened. A one-line
 command up to about 3,000 ASCII characters now runs whole, and a longer one
 is refused instead of dispatched.
 
+For a GitHub repository the limit is 4,096 characters for the whole `/fs-*`
+comment. A longer one is not run: no agent is dispatched for it, and the
+poller posts the same kind of Jira comment saying so. Nothing is cut and run
+on the first part. The built-in triage and code agents read the Jira issue
+and its comments directly, so the detail can go in the issue or in a
+separate comment, with a short command after it.
+
 GitLab targets keep their checkpoint and write-check properties in their own
 namespace, `fullsend.poll.gitlab.{instance}.{group path}.{project}.*`, where
 `{instance}` is the host and any path prefix of `--gitlab-url`. A GitLab
