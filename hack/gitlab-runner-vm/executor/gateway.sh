@@ -99,9 +99,10 @@ prune_unused_podman_storage() {
   fi
 }
 
-# Last-use markers for podman-prune.sh's retention of recently used runner
-# images (#10202): one file per image ID, its mtime the last use. Must match
-# podman-prune.sh's LAST_USED_DIR default.
+# Last-use markers for podman-prune.sh's retention of recently used Fullsend
+# images (#10202): runner images recorded by prepare.sh, sandbox and code
+# images by cleanup.sh. One file per image ID, its mtime the last use. Must
+# match podman-prune.sh's LAST_USED_DIR default.
 IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
 
 # Fullsend's runner image repository on GHCR. Only Fullsend's release workflow
@@ -116,7 +117,7 @@ FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
 # the OpenShell gateway pulls for a job's agent (fullsend-sandbox and the
 # fullsend-code image built on it, ~5 GB). Only Fullsend's release workflows
 # (runner-image.yml, sandbox-images.yml) push to them. Must match
-# podman-prune.sh's RETAIN_REPOS.
+# podman-prune.sh's RETAIN_REPOS; gateway_test.sh fails if they differ.
 FULLSEND_RETAINED_IMAGE_REPOS=(
   "${FULLSEND_RUNNER_IMAGE_REPO}"
   "fullsend-ai/fullsend-sandbox"

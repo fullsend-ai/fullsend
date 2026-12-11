@@ -356,6 +356,18 @@ release_podman_prune_lock
 PODMAN_PRUNE_LOCK_FILE="${saved_lock_file}"
 rm -rf "${held_by_other}"
 
+# The repositories whose images cleanup.sh and prepare.sh record must be the
+# ones podman-prune.sh retains: a repository in only one list would either
+# never be retained or hold a FULLSEND_PODMAN_RETAIN_MAX slot that no marker
+# refreshes.
+prune_repos=$({ sed -n '/^RETAIN_REPOS=(/,/^)/p' "${SCRIPT_DIR}/../podman-prune.sh" | grep -o '"[^"]*"' | tr -d '"' | sort; } || true)
+gateway_repos=$(for r in "${FULLSEND_RETAINED_IMAGE_REPOS[@]}"; do printf 'ghcr.io/%s\n' "${r}"; done | sort)
+if [ -n "${prune_repos}" ] && [ "${prune_repos}" = "${gateway_repos}" ]; then
+  pass "gateway.sh records images from the same repositories podman-prune.sh retains"
+else
+  fail "FULLSEND_RETAINED_IMAGE_REPOS and podman-prune.sh's RETAIN_REPOS differ: gateway [$(printf "%s" "${gateway_repos}" | tr "\n" " ")] vs prune [$(printf "%s" "${prune_repos}" | tr "\n" " ")]"
+fi
+
 CLEANUP_SH="${SCRIPT_DIR}/cleanup.sh"
 # || true: a missing call must reach fail(), not trip set -e/pipefail.
 record_line=$({ grep -n '^record_sandbox_images_last_used' "${CLEANUP_SH}" || true; } | head -1 | cut -d: -f1)

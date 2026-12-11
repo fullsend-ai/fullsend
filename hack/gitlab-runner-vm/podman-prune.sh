@@ -63,7 +63,8 @@ RETAIN_HOURS="${FULLSEND_PODMAN_RETAIN_HOURS-24}"
 RETAIN_MAX="${FULLSEND_PODMAN_RETAIN_MAX-4}"
 # Only images from Fullsend's own repositories are retained, so an image
 # from anywhere else cannot hold disk space between jobs. Must match
-# gateway.sh's FULLSEND_RETAINED_IMAGE_REPOS.
+# gateway.sh's FULLSEND_RETAINED_IMAGE_REPOS; gateway_test.sh fails if they
+# differ.
 RETAIN_REPOS=(
   "ghcr.io/fullsend-ai/fullsend-runner"
   "ghcr.io/fullsend-ai/fullsend-sandbox"
