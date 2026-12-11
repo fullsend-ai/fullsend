@@ -89,23 +89,25 @@ const forkInProgressMessage = "Repository is already being forked"
 
 // forkRateLimitWaits is the pause awaitForkRateLimit takes before each
 // repeat of an actor's fork creation while it fails on a GitHub rate
-// limit. It doubles, as GitHub's REST guidance asks of retries after a
-// rate limit, and forkRateLimitWaitsEndBy cuts it short. The fork
+// limit. It grows about exponentially, as GitHub's REST guidance asks of
+// retries after a rate limit, and sums to forkRateLimitWaitsEndBy. The fork
 // request itself does not wait (forge.WithoutRateLimitWait): the
 // client's 5 retries about a minute apart did not outlast a secondary
 // limit that was still there about 15 minutes later (#10370), and
 // GitHub warns that requests sent while rate limited may get an
 // integration banned.
-var forkRateLimitWaits = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute}
+var forkRateLimitWaits = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 14 * time.Minute}
 
 // forkRateLimitWaitsEndBy bounds those waits by the time since the test
-// process started: no wait may end later than this. CI refuses the
+// binary started: no wait may end later than this. CI refuses the
 // infrastructure retry once attempt 1 has run 40 minutes
-// (INFRA_RETRY_MAX_ATTEMPT1_SECONDS), go test stops the whole attempt
-// at 45 minutes, and a fork scenario still needs about 5 minutes after
-// its fork. Scenarios run concurrently, so every actor fork in the
-// process shares this one deadline.
-const forkRateLimitWaitsEndBy = 30 * time.Minute
+// (INFRA_RETRY_MAX_ATTEMPT1_SECONDS), counted from before the test
+// binary is built, and go test stops the attempt at 45 minutes. After
+// the last wait come building the binary (about 1-3 minutes, before
+// processStart), up to 2 minutes of awaitForkInProgress, and about 5
+// minutes for the rest of the scenario. Scenarios run concurrently, so
+// every actor fork in the process shares this one deadline.
+const forkRateLimitWaitsEndBy = 28 * time.Minute
 
 // processStart is when the test process started, near enough: package
 // variables are set before any test runs.
@@ -436,14 +438,14 @@ func awaitForkRateLimit(ctx context.Context, create func() error, waits []time.D
 			return err
 		}
 		if attempt == len(waits) {
-			return fmt.Errorf("fork creation still rate limited after %d attempts over %s: %w", attempt+1, time.Since(start).Round(time.Second), err)
+			return fmt.Errorf("fork creation still rate limited after %s over %s: %w", attemptCount(attempt+1), time.Since(start).Round(time.Second), err)
 		}
 		wait := waits[attempt]
 		if retryAfter, ok := gh.RetryAfterFromError(err); ok && retryAfter > wait {
 			wait = retryAfter
 		}
 		if time.Now().Add(wait).After(deadline) {
-			return fmt.Errorf("fork creation still rate limited after %d attempts over %s; another %s wait would end after the rate-limit deadline: %w", attempt+1, time.Since(start).Round(time.Second), wait, err)
+			return fmt.Errorf("fork creation still rate limited after %s over %s; another %s wait would end after the rate-limit deadline: %w", attemptCount(attempt+1), time.Since(start).Round(time.Second), wait, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -590,4 +592,12 @@ func whenCommitPushedToForkPR(w *world.World) error {
 		return fmt.Errorf("pushing commit to fork PR: %w", err)
 	}
 	return nil
+}
+
+// attemptCount renders n as "1 attempt" or "n attempts".
+func attemptCount(n int) string {
+	if n == 1 {
+		return "1 attempt"
+	}
+	return fmt.Sprintf("%d attempts", n)
 }

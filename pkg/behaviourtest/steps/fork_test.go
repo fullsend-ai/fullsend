@@ -995,19 +995,21 @@ func TestAwaitForkRateLimit_DeadlinePassedMakesOneRequest(t *testing.T) {
 	assert.True(t, gh.IsRateLimitError(err))
 }
 
-// The production schedule and deadline: the waits double, and a fork
-// rate limited at the start of the process can still use the whole
-// schedule before the deadline.
+// The production schedule and deadline: the waits grow, the schedule
+// never outlasts the deadline (setup runs before any fork, so the
+// deadline usually cuts the last wait), and the deadline leaves room for
+// the build, the in-progress poll and the rest of the scenario inside
+// the 40-minute attempt cap.
 func TestForkRateLimitSchedule(t *testing.T) {
 	var total time.Duration
 	for i, wait := range forkRateLimitWaits {
 		if i > 0 {
-			assert.Equal(t, 2*forkRateLimitWaits[i-1], wait, "each wait doubles the one before")
+			assert.Greater(t, wait, forkRateLimitWaits[i-1], "each wait is longer than the one before")
 		}
 		total += wait
 	}
-	assert.Equal(t, 30*time.Minute, total)
 	assert.LessOrEqual(t, total, forkRateLimitWaitsEndBy)
+	assert.LessOrEqual(t, forkRateLimitWaitsEndBy+3*time.Minute+forkInProgressMaxAttempts*forkInProgressPoll+5*time.Minute, 40*time.Minute)
 }
 
 func TestAwaitForkRateLimit_ContextCancelledDuringWait(t *testing.T) {
@@ -1307,4 +1309,23 @@ func (f *fakeForkSCM) GetBranchRef(context.Context, string, string, string) (str
 }
 func (f *fakeForkSCM) ListIssueReactions(context.Context, string, string, int) ([]forge.Reaction, error) {
 	return nil, nil
+}
+
+// givenActorFork passes the process deadline: once it has passed, a
+// rate-limited fork makes one request and fails as infrastructure.
+func TestGivenActorFork_RateLimitedPastDeadlineFailsOnce(t *testing.T) {
+	saved := processStart
+	t.Cleanup(func() { processStart = saved })
+	processStart = time.Now().Add(-forkRateLimitWaitsEndBy)
+
+	outsider := &fakeForkSCM{createUserForkErr: forkRateLimitErr(0)}
+	w := &world.World{RepoOwner: "org", RepoName: "repo", OutsiderSCM: outsider}
+	start := time.Now()
+	err := givenActorFork(w, actorOutsider)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 10*time.Second, "no wait past the deadline")
+	assert.Equal(t, 1, outsider.createUserForkCalls)
+	assert.Contains(t, err.Error(), "fork creation still rate limited after 1 attempt over")
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	assert.Nil(t, w.ForkSCM)
 }

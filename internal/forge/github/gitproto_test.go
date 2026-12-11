@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -271,6 +272,64 @@ func TestWithoutRateLimitWait(t *testing.T) {
 			assert.NoError(t, ctx.Err(), "the caller's budget is not spent")
 			assert.Less(t, elapsed, 5*time.Second)
 			assert.Equal(t, 1, hits, "a rate-limited request is not retried")
+		})
+	}
+}
+
+// TestWithoutRateLimitWait_CarriesWaitInRetryAfter pins the wait a
+// caller pacing its own retries reads from the error: the Retry-After
+// header when present, else the reset of an exhausted primary quota.
+func TestWithoutRateLimitWait_CarriesWaitInRetryAfter(t *testing.T) {
+	reset := strconv.FormatInt(time.Now().Add(90*time.Second).Unix(), 10)
+	tests := []struct {
+		name     string
+		header   map[string]string
+		body     string
+		min, max time.Duration
+		none     bool
+	}{
+		{
+			name:   "exhausted primary quota",
+			header: map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset},
+			body:   `{"message":"API rate limit exceeded"}`,
+			min:    85 * time.Second, max: 95 * time.Second,
+		},
+		{
+			name:   "Retry-After wins over the reset",
+			header: map[string]string{"Retry-After": "30", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset},
+			body:   `{"message":"API rate limit exceeded"}`,
+			min:    30 * time.Second, max: 30 * time.Second,
+		},
+		{
+			name:   "secondary limit without Retry-After",
+			header: map[string]string{"X-RateLimit-Remaining": "4832"},
+			body:   `{"message":"You have exceeded a secondary rate limit."}`,
+			none:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tt.header {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			t.Cleanup(srv.Close)
+			c := New("tok").WithBaseURL(srv.URL)
+
+			_, err := c.GetRef(forge.WithoutRateLimitWait(context.Background()), "o", "r", "heads/main")
+			require.Error(t, err)
+			require.True(t, IsRateLimitError(err), "got %v", err)
+			wait, ok := RetryAfterFromError(err)
+			if tt.none {
+				assert.False(t, ok, "no wait to carry, got %s", wait)
+				return
+			}
+			require.True(t, ok)
+			assert.GreaterOrEqual(t, wait, tt.min)
+			assert.LessOrEqual(t, wait, tt.max)
 		})
 	}
 }
