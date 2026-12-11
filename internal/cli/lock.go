@@ -1317,10 +1317,19 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 	// mutation, leaving the harness unchanged for the caller's fallback to
 	// normal resolution. The pin-mismatch arm is worded like the guards the
 	// base already has (the policy guard and the skills replay guard), so
-	// every replay refusal reads the same.
+	// every replay refusal reads the same. The entry's role is checked too:
+	// replay rebuilds providers, profiles and skills from each lock entry's
+	// own field, so a URL the lock records only under a different list role
+	// (an overlay-added provider URL the lock holds only as a profile, a
+	// skills URL it holds only as a plugin) would pass a URL-and-pin check
+	// and still be stripped by the cleanup below without being rebuilt.
 	lockedPins := make(map[string]string, len(deps))
+	lockedFields := make(map[string][]string, len(deps))
 	for _, d := range deps {
 		lockedPins[d.URL] = d.SHA256
+		if !slices.Contains(lockedFields[d.URL], d.Field) {
+			lockedFields[d.URL] = append(lockedFields[d.URL], d.Field)
+		}
 	}
 	// A direct skill URL the lock names only as the parent of a
 	// skills[<parentURL>:dep<N>] transitive field and holds no entry of
@@ -1336,7 +1345,7 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 			lockedParents[parent] = true
 		}
 	}
-	checkListEntry := func(field, value string) error {
+	checkListEntry := func(field, role, value string) error {
 		cleanURL, pin := lockCleanURLPin(value)
 		locked, ok := lockedPins[cleanURL]
 		if !ok {
@@ -1345,7 +1354,13 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		if pin != "" && pin != locked {
 			return fmt.Errorf("%s (%s) is pinned to another revision than the lock file records (the lock records sha256=%s; it may come from an overlay that matched only at run time); resolving without the lock", field, value, locked)
 		}
-		return nil
+		for _, recorded := range lockedFields[cleanURL] {
+			if lockFieldRole(recorded) == role {
+				return nil
+			}
+		}
+		return fmt.Errorf("%s (%s) is recorded in the lock file only as %s, which replay cannot rebuild in this list (it may come from an overlay that did not match at lock time); resolving without the lock",
+			field, value, strings.Join(lockedFields[cleanURL], ", "))
 	}
 	for i, s := range h.Skills {
 		if !harness.IsURL(s.Source) {
@@ -1357,13 +1372,13 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				continue
 			}
 		}
-		if err := checkListEntry(fmt.Sprintf("skills[%d]", i), s.Source); err != nil {
+		if err := checkListEntry(fmt.Sprintf("skills[%d]", i), "skill", s.Source); err != nil {
 			return resolve.ResolveResult{}, err
 		}
 	}
 	for i, p := range h.Providers {
 		if harness.IsURL(p) {
-			if err := checkListEntry(fmt.Sprintf("providers[%d]", i), p); err != nil {
+			if err := checkListEntry(fmt.Sprintf("providers[%d]", i), "provider", p); err != nil {
 				return resolve.ResolveResult{}, err
 			}
 		}
@@ -1371,7 +1386,7 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 	if h.OpenShell != nil {
 		for i, p := range h.OpenShell.Profiles {
 			if harness.IsURL(p) {
-				if err := checkListEntry(fmt.Sprintf("openshell.profiles[%d]", i), p); err != nil {
+				if err := checkListEntry(fmt.Sprintf("openshell.profiles[%d]", i), "profile", p); err != nil {
 					return resolve.ResolveResult{}, err
 				}
 			}
@@ -1950,6 +1965,30 @@ func selectedTransitiveSkillFields(skills []harness.SkillEntry, deps []resolve.D
 		}
 	}
 	return replay, declared, nil
+}
+
+// lockFieldRole classifies a lock dependency field by the list role replay
+// can consume its entry in: replay rebuilds providers, profiles and skills
+// from each entry's own field, and a plugins entry places no skill, so the
+// recorded role decides which list requests the entry can satisfy. Fields
+// with no list role (agent, policy, scripts, bases, api_servers, and skill
+// file overrides — an overrides entry pins a file inside a skill, not a
+// list slot replay can rebuild) are "other".
+func lockFieldRole(field string) string {
+	switch {
+	case strings.Contains(field, ".overrides["):
+		return "other"
+	case strings.HasPrefix(field, "openshell.profiles[") || strings.Contains(field, ".openshell.profiles["):
+		return "profile"
+	case strings.HasPrefix(field, "providers[") || strings.Contains(field, ".providers["):
+		return "provider"
+	case strings.HasPrefix(field, "plugins["):
+		return "plugin"
+	case isTreeLockField(field):
+		return "skill"
+	default:
+		return "other"
+	}
 }
 
 // isTreeLockField reports whether a lock dependency field names a cached
