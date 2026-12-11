@@ -37,7 +37,9 @@ import (
 //     gh.IsServerError rule below, since the typed error does not
 //     cross the process boundary (#9497)), a not-dispatched
 //     timeout whose workflow never ran in a repo installed fresh for
-//     the scenario (steps.CollectFailureLogs, #9779), a Cloudflare
+//     the scenario (steps.CollectFailureLogs, #9779), an agent run
+//     whose GitHub API pre-flight check could not resolve the API host
+//     from its sandbox (steps.CollectFailureLogs, #10334), a Cloudflare
 //     preview-mint deploy that still hit a transient Cloudflare API
 //     error after its retries (#10309), and a step-time lease guard
 //     refusing to mutate because the scenario's leased slot was taken
