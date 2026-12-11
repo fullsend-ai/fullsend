@@ -547,7 +547,8 @@ func runOpenCodeHookProbe(t *testing.T, binary, version, scenario string, deadli
 	// The pinned runtime's Bun sometimes segfaults while loading a plugin
 	// that fails, then hangs until the deadline kills it. A crashed runtime
 	// sends nothing, so the barrier checks below still apply; any other hang
-	// still fails here.
+	// still fails here. Remove this allowance on the next OpenCode or Bun
+	// bump if the crash is gone (#10385).
 	bunCrashed := barrierStays && bytes.Contains(output, []byte("Bun has crashed")) &&
 		bytes.Contains(output, []byte("panic(main thread)"))
 	if bunCrashed {
