@@ -472,6 +472,14 @@ files does not pin them; run `fullsend lock <agent> --update` to add them.
 `fullsend run` warns when a current lock entry leaves any of these files
 unpinned.
 
+An overlay whose `when` matches only with an event is invisible to
+`fullsend lock`, which composes the harness without one. When such an overlay
+re-pins a `skills`, `providers` or `openshell.profiles` URL the lock holds to
+another revision, or adds a URL the lock has no entry for, lock replay fails
+naming the field and URL, and `fullsend run` falls back to normal network
+resolution so the revisions the overlay picked are what run. Skill file
+override URLs the lock does not hold fail the same way.
+
 Use `--update` to force re-resolution even if the lock entry appears current.
 It re-resolves the URLs the lock entry records, and the files the base names
 by relative path, from their sources, so a file that changed upstream is
