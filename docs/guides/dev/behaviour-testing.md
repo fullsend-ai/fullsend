@@ -625,7 +625,7 @@ The `playback` job mirrors the `behaviour` job in [`.github/workflows/e2e.yml`](
 - **Change detection.** Reuse the behaviour job's file filter (its `grep -qE` path list and the `push.paths` entries under the same `SYNC-WITH` comment). It already covers `e2e/behaviour/` (playback features, fixtures and results), `pkg/behaviourtest/`, `internal/runtime/` (the `dummy-playback` runtime), and `Makefile`. Keep the two filters in sync, and keep the behaviour job's fallback of running the tests when the file list cannot be fetched or may be truncated.
 - **Cancellation.** The job inherits the workflow-level `concurrency` group and `cancel-in-progress` expression. A cancelled or killed run cannot run `t.Cleanup`, so its slot repos stay occupied until the [repo-slot GC](#repo-slot-gc) reclaims them, exactly as for the behaviour job. Gate post-test steps on `always()` rather than `success()` so that redaction still runs after a failure.
 - **Artifacts.** Before uploading, redact the playback artifact directory with the base-branch `scripts/redact-behaviour-artifacts.sh`, run through `env -i` with the full secret list, as described in [Behaviour debug artifact redaction](../../contributing/ci-workflows.md#behaviour-debug-artifact-redaction). Upload only when `steps.redact.outcome == 'success'` and the suite step failed, with `if-no-files-found: ignore`. Use an artifact name distinct from `behaviour-artifacts-*`, for example `playback-artifacts-<pr-or-run-id>`.
-- **Timeout.** Set `timeout-minutes: 90` and `INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "2400"` so one infrastructure-classified retry fits: the target's second `go test` attempt keeps its own 45-minute `-timeout` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry) and [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
+- **Timeout.** Set `timeout-minutes: 100` and `INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"` so one infrastructure-classified retry fits: the target's second `go test` attempt keeps its own 45-minute `-timeout` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry) and [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
 
 To run playback from a trusted PR branch before merging, dispatch the existing E2E workflow with that branch as the ref:
 
@@ -1009,9 +1009,9 @@ place and attempt 2 reads it from there, so the classification and the
 failed scenarios are not lost.
 
 When `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` is set, the wrapper refuses the
-retry if attempt 1 ran longer than that. CI sets it to 2400 (40 minutes),
+retry if attempt 1 ran longer than that. CI sets it to 3000 (50 minutes),
 so attempt 2, with its own 45-minute `-timeout`, still finishes, writes
-its report, and releases its repos inside the job's `timeout-minutes: 90`
+its report, and releases its repos inside the job's `timeout-minutes: 100`
 (see [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
 The merge queue window is shorter than the job: a retry fits it only when
 attempt 1 plus the failed scenarios finish within 60 minutes.
@@ -1157,7 +1157,7 @@ Scenarios that never lease a repo (for example the CLI mint status scenarios) st
 
 **Credential context separation:** The suite's e2e installation token and dispatch's per-repo `GITHUB_TOKEN` are distinct credential contexts with independent permission propagation graphs. After a pool repo is deleted and recreated, the suite can confirm the repo exists (via `GetRepo`), but it **cannot** observe or predict when dispatch-side collaborator permissions will be ready. Do not add `GetCollaboratorPermission` polling to the suite-side readiness checks — the suite's token resolves permissions through a different GitHub subsystem than dispatch's token. See the [package doc comment](../../../pkg/behaviourtest/drivers/install/doc.go) for details and the empirical evidence from [#6701](https://github.com/fullsend-ai/fullsend/issues/6701).
 
-**Suite duration:** Because each lease of `test-repo-NN` pays create + `github setup` (not only the first use in a run), serial godog suites take longer than a shared-repo model. CI budgets **45 minutes per `go test` attempt** and **90 minutes for the behaviour job** so one infrastructure-classified retry fits (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
+**Suite duration:** Because each lease of `test-repo-NN` pays create + `github setup` (not only the first use in a run), serial godog suites take longer than a shared-repo model. CI budgets **45 minutes per `go test` attempt** and **100 minutes for the behaviour job** so one infrastructure-classified retry fits (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
 
 Runner env (defaults shown):
 
@@ -1272,7 +1272,7 @@ single unsuffixed STAGE org use the same code path.
   leases plus a 15-minute margin. That limit is the Makefile `go test -timeout
   45m`, which panics the test binary, so a slot repository, which never
   outlives the process that claimed it, cannot be live 45 minutes past its
-  claim. The `behaviour` and `playback` jobs' `timeout-minutes: 90` in
+  claim. The `behaviour` and `playback` jobs' `timeout-minutes: 100` in
   `e2e.yml` exceeds it because one [infrastructure-classified
   retry](#failure-classification-and-infrastructure-retry) runs a second,
   sequential `go test` process after the first exits — each attempt keeps
@@ -1281,7 +1281,8 @@ single unsuffixed STAGE org use the same code path.
   deadline would not stop a step, so it is not the bound. The margin covers
   requests still in flight when a job is killed, and clock skew.
   `TestSlotReclaimAgeCoversJobLimits` fails if the per-attempt `-timeout`
-  rises above 45 minutes, or a job budget past the two attempts it may run.
+  rises above 45 minutes, or a job budget past the two attempts it may run
+  plus 10 minutes of setup, redaction and upload overhead.
   Raise the bound in `slotgc.go` together with them, and do not run the
   suites with a longer or disabled `-timeout` against shared orgs.
 - **One collector per org.** The lease is `collector-lease.json` in the
@@ -1832,7 +1833,7 @@ on top of the 2-minute log-collection budget. Total grace wait time across
 the test process is bounded at about 6 minutes
 ([Dispatch diagnostics](#dispatch-diagnostics)).
 
-Current budget: **45 minutes per `go test` attempt** and **90 minutes for the CI job**. The job budget carries one [infrastructure-classified retry](#failure-classification-and-infrastructure-retry): both Make targets run through `scripts/run-with-infra-retry.sh`, and a retried run executes a second `go test`, for the failed scenarios only, with its own 45-minute `-timeout`. The wrapper refuses the retry when attempt 1 ran longer than `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` (2400 in CI), so attempt 2 always has 45 minutes left in the job. Keep `go test -timeout` at or below 45 minutes — it is the per-attempt bound the [repo-slot GC](#repo-slot-gc) age guarantee rests on — and never above the job's `timeout-minutes`, or the Go process is killed mid-test with no artifact collection. If adding scenarios that lease additional repos (or increase reuse of the 12-slot pool), verify that the total provisioning overhead plus test execution time fits within one attempt's budget. The [GitHub mint scope scenarios](#github-mint-scope-scenarios) and the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios) lease one repo per Examples row. The same rule applies to the `playback-test` target and to any CI job that runs it.
+Current budget: **45 minutes per `go test` attempt** and **100 minutes for the CI job**. The job budget carries one [infrastructure-classified retry](#failure-classification-and-infrastructure-retry): both Make targets run through `scripts/run-with-infra-retry.sh`, and a retried run executes a second `go test`, for the failed scenarios only, with its own 45-minute `-timeout`. The wrapper refuses the retry when attempt 1 ran longer than `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` (3000 in CI), so attempt 2 always has 45 minutes left in the job. Keep `go test -timeout` at or below 45 minutes — it is the per-attempt bound the [repo-slot GC](#repo-slot-gc) age guarantee rests on — and never above the job's `timeout-minutes`, or the Go process is killed mid-test with no artifact collection. If adding scenarios that lease additional repos (or increase reuse of the 12-slot pool), verify that the total provisioning overhead plus test execution time fits within one attempt's budget. The [GitHub mint scope scenarios](#github-mint-scope-scenarios) and the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios) lease one repo per Examples row. The same rule applies to the `playback-test` target and to any CI job that runs it.
 
 
 Reference: [`.github/workflows/e2e.yml`](../../../.github/workflows/e2e.yml) behaviour job `timeout-minutes` and `Makefile` `behaviour-test` target.

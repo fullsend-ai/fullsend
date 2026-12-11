@@ -1057,7 +1057,7 @@ is enqueued when the change needs something only the live suites cover:
 - the deployed mint and real App installations and permissions;
 - anything else that only real GitHub shows.
 
-A live run takes a `dev` pool org for up to 90 minutes, as a merge queue entry
+A live run takes a `dev` pool org for up to 100 minutes, as a merge queue entry
 does. Ask for one only when the PR needs it.
 
 To ask, a user with write access reviews the latest push and comments, on the
