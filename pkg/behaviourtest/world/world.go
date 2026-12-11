@@ -53,6 +53,14 @@ type World struct {
 	// failure log collection in the After hook does not fetch them again.
 	SavedLogRunIDs map[int]bool
 
+	// SandboxDNSPreflightFailed records that the logs of one of the
+	// scenario's workflow runs that did not succeed, as saved under
+	// BEHAVIOUR_ARTIFACT_DIR, show the agent run's GitHub API pre-flight
+	// check failing because the sandbox could not resolve the API host. A
+	// failed scenario with this evidence is classified infrastructure
+	// (#10334).
+	SandboxDNSPreflightFailed bool
+
 	DummyOps           []runtime.BehaviourOperation
 	ArtifactDir        string
 	TriageTriggerEvent string // GitHub event for triage dispatch (issues for label path)

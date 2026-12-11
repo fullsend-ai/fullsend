@@ -280,8 +280,19 @@ func writeWorkflowRunLogs(ctx context.Context, w *world.World, label string, run
 }
 
 // writeFetchedWorkflowRunLogs is writeWorkflowRunLogs for the result of a
-// GetRunLogs call the caller already made.
+// GetRunLogs call the caller already made. Logs of a run that did not
+// succeed and that show the sandbox DNS pre-flight failure set
+// w.SandboxDNSPreflightFailed (see markSandboxDNSPreflight).
 func writeFetchedWorkflowRunLogs(w *world.World, label string, run *forge.WorkflowRun, logs string, fetchErr error) (string, error) {
+	// Checked before anything can fail, so a write error cannot lose the
+	// evidence. A successful run that merely contains the text says
+	// nothing about why the scenario failed, so it does not count. Any
+	// other conclusion does, including none yet: a harness wait returns
+	// as soon as the agent's job fails, while the run itself may still be
+	// in progress.
+	if fetchErr == nil && run.Conclusion != "success" && strings.Contains(logs, sandboxDNSPreflightMarker) {
+		w.SandboxDNSPreflightFailed = true
+	}
 	// Both forge clients return an empty string and no error when the run
 	// has no jobs to read (for example a run that has not started any job).
 	// Empty output is not a log snapshot: report it as unavailable, with an
@@ -568,8 +579,12 @@ func logRedacted(w *world.World, format string, args ...any) {
 // is scenarioErr, except when the dispatch diagnostics find that the
 // waited-for workflow never ran at all in a repo installed fresh for
 // this scenario: the error is then marked infrastructure (see
-// markFreshRepoNoRun, #9779). Without BEHAVIOUR_ARTIFACT_DIR no
-// diagnostics run, so scenarioErr is returned unchanged.
+// markFreshRepoNoRun, #9779), or when a saved workflow run log shows the
+// agent run's GitHub API pre-flight check failing on DNS in its sandbox:
+// the error is then marked infrastructure too (see
+// markSandboxDNSPreflight, #10334). Without BEHAVIOUR_ARTIFACT_DIR no
+// diagnostics run and no logs are read, so scenarioErr is returned
+// unchanged.
 func CollectFailureLogs(ctx context.Context, w *world.World, scenarioErr error) error {
 	if w == nil {
 		return scenarioErr
@@ -609,15 +624,31 @@ func CollectFailureLogs(ctx context.Context, w *world.World, scenarioErr error) 
 		repo = w.Org + "/" + w.RepoName
 	}
 
+	// Run-log collection records whether any saved log shows the sandbox
+	// DNS pre-flight failure, so the mark is decided after it.
+	runLogs := collectScenarioRunLogs(ctx, w)
+	var classification string
+	if w.SandboxDNSPreflightFailed {
+		var marked bool
+		recordErr, marked = markSandboxDNSPreflight(recordErr)
+		if marked {
+			classification = "  infrastructure: an agent run's GitHub API pre-flight check could not resolve the API host from the sandbox (DNS resolution failed), so the scenario is eligible for the suite's infrastructure retry on a fresh sandbox\n"
+		}
+	}
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "Scenario: %s\n", w.ScenarioName)
 	fmt.Fprintf(&b, "Error: %v\n", scenarioErr)
 	fmt.Fprintf(&b, "Repository: %s\n", repo)
 	b.WriteString("\nWorkflow runs:\n")
-	b.WriteString(collectScenarioRunLogs(ctx, w))
+	b.WriteString(runLogs)
 	if dispatch != "" {
 		b.WriteString("\nDispatch diagnostics:\n")
 		b.WriteString(dispatch)
+	}
+	if classification != "" {
+		b.WriteString("\nClassification:\n")
+		b.WriteString(classification)
 	}
 
 	summaryPath, err := writeFailureSummary(artifactDir, w.ScenarioName, b.String())
@@ -650,12 +681,55 @@ func markFreshRepoNoRun(w *world.World, err error) (error, bool) {
 	if !w.RepoFreshlyInstalled || w.LeasedRepoName == "" || w.RepoName != w.LeasedRepoName {
 		return err, false
 	}
-	for e := err; e != nil; e = errors.Unwrap(e) {
-		if _, joined := e.(interface{ Unwrap() []error }); joined {
-			return err, false
-		}
+	if chainHasJoin(err) {
+		return err, false
 	}
 	return behaviourfail.Mark(err, freshRepoNoRunReason), true
+}
+
+// sandboxDNSPreflightMarker is the error text the fullsend CLI's GitHub
+// API pre-flight check (diagnosePreflightGitHubFailure in
+// internal/cli/preflight_github.go) writes to the agent run's log when
+// the sandbox cannot resolve the API host after every retry. Only this
+// variant is matched: the HTTP 403 proxy-allowlist and "connection not
+// permitted" variants are policy errors and stay scenario. The literal
+// is duplicated rather than imported, because internal/cli is outside
+// pkg/behaviourtest's build graph; a test pins it to the CLI source.
+const sandboxDNSPreflightMarker = "GitHub API unreachable from sandbox (DNS resolution failed)"
+
+// sandboxDNSPreflightReason is the behaviourfail reason
+// markSandboxDNSPreflight gives the scenario error.
+const sandboxDNSPreflightReason = "sandbox: GitHub API DNS resolution failed"
+
+// markSandboxDNSPreflight marks err infrastructure. The caller has
+// established that the logs of an unsuccessful workflow run of the scenario
+// show the agent run's GitHub API pre-flight check failing on DNS in its
+// sandbox (World.SandboxDNSPreflightFailed). The fault can last as long
+// as one sandbox, past the pre-flight's own retries, so the suite's
+// single retry reruns the scenario on a fresh sandbox (#10334). The mark
+// is scenario-wide, so like markFreshRepoNoRun it costs at most that
+// one retry for a scenario that also had another failure.
+//
+// An err already marked is returned as it is, and an err with a joined
+// branch anywhere in its chain is returned unmarked, for the same reason
+// as in markFreshRepoNoRun.
+func markSandboxDNSPreflight(err error) (error, bool) {
+	if err == nil || behaviourfail.Is(err) || chainHasJoin(err) {
+		return err, false
+	}
+	return behaviourfail.Mark(err, sandboxDNSPreflightReason), true
+}
+
+// chainHasJoin reports whether err or any error in its single-unwrap
+// chain is a joined error (errors.Join, or fmt.Errorf with multiple %w
+// verbs).
+func chainHasJoin(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if _, joined := e.(interface{ Unwrap() []error }); joined {
+			return true
+		}
+	}
+	return false
 }
 
 // collectScenarioRunLogs saves the logs of the scenario's runs that are
