@@ -11,7 +11,8 @@ put `RUNNER_TAG` (default `fullsend-gitlab-runner`) in
 dispatcher) only call APIs, but the executor's prepare stage runs the full
 sandbox setup for every job it receives: Podman storage prune, secret store
 probe, runner image pull, and a per-job OpenShell gateway with image
-provenance checks, including unauthenticated GitHub API lookups (#10196).
+provenance checks, which can need unauthenticated GitHub API lookups (cached
+after the first successful check; see "When version resolution fails" below).
 Control jobs on these runners therefore run slower, can fail, and hold job
 slots that agent jobs from other projects wait for. Send control jobs to a
 general-purpose shared runner or a separate lightweight control fleet. See
@@ -527,7 +528,11 @@ pre-pulls a warm cache; it does not choose the job image.
    Git tag `vX.Y.Z` must resolve to the same commit; for any other
    reference, the commit must be on `main` (fork commits are served under
    the parent repository's URLs, so this check is what ties the commit to
-   Fullsend).
+   Fullsend). Successful checks are cached under
+   `~/.local/state/fullsend/` (release tags per version and commit for
+   24 hours, commits on `main` indefinitely), so later jobs with the same
+   image skip the unauthenticated, rate-limited GitHub API call. A tag that
+   resolves to another commit is never cached.
 3. Verifies that the pulled image is one Fullsend published for that
    commit: at least one of the digests podman recorded for the pulled image
    must be held by `ghcr.io/fullsend-ai/fullsend-runner` (only Fullsend's
@@ -537,7 +542,11 @@ pre-pulls a warm cache; it does not choose the job image.
    another build. Without this check, an image could name any real commit,
    including one with an older OpenShell pin, and so steer the host to an
    older version. This check needs `ghcr.io` (token and manifest
-   endpoints) during job preparation, and runs on every job.
+   endpoints) during job preparation. A success is cached by the image's
+   content digest (see "When version resolution fails" below), so only the first job that uses an
+   image asks the registry; the commit checks in step 2 still run on every
+   job. A registry lookup that fails is reported as retryable, not as an
+   untrusted image, and is never cached.
 4. Reads `OPENSHELL_VERSION` and `OPENSHELL_SHA` from
    `.github/scripts/openshell-version.sh` at that exact commit.
 5. Requires the image's own `openshell --version` (run hardened like the job
@@ -574,12 +583,19 @@ keeps its current OpenShell version and gateway config.
   `main`. Use the release-tagged image, or an image built from `main`
   (a `:latest` image tagged from a commit outside `main` fails here too;
   use its `X.Y.Z` tag).
-- `could not resolve`, `could not compare`, `could not fetch`, `could not get
+- `a lookup on GitHub or ghcr.io failed ... retry the job`, together with
+  `could not resolve`, `could not compare`, `could not fetch`, `could not get
   a GHCR pull token`, `GHCR returned no pull token`, or `could not verify
   that job image`: the VM could not reach `api.github.com`,
   `raw.githubusercontent.com`, or `ghcr.io`
-  (outage, rate limit, or egress policy). Retry the job; no VM change is
-  needed. Commits on `main` that were verified once are cached under
+  (outage, rate limit, or egress policy). The preceding `GitHub request ...
+  failed:` line gives the cause: curl's network error, the HTTP status, or
+  `GitHub API rate limit exceeded` with `x-ratelimit-remaining` and the reset
+  time. Network errors, HTTP 408/5xx answers, and rate limits that reset
+  within 60 seconds, are retried before the job fails; the waits between
+  attempts add up to at most 60 seconds. Retry the job; no VM change is needed.
+  Verified release tags and commits on `main` are cached under
+  `~/.local/state/fullsend/verified-release-tags` and
   `~/.local/state/fullsend/verified-revisions` to avoid repeat API calls.
   Images verified once (the GHCR digest lookup and the pin fetched at their
   commit) are cached by content digest under

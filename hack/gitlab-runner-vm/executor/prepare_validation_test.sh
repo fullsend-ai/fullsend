@@ -40,15 +40,24 @@ printf '#!/bin/sh\ncase "$1" in run) echo "openshell 0.1.1";; image) case "$*" i
   "${DIGEST}" "${REV}" > "${SHIM_DIR}/podman"
 printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/systemctl"
 printf '#!/bin/sh\ncase "$1" in --version) echo "openshell 0.1.1";; gateway) echo "  * openshell";; esac\nexit 0\n' > "${SHIM_DIR}/openshell"
+# GitHub requests (fullsend_github_get) write the body to -o and print the
+# HTTP status (-w '%{http_code}').
 cat > "${SHIM_DIR}/curl" <<CURL
 #!/bin/sh
-for a in "\$@"; do url="\$a"; done
+out=/dev/stdout; prev=
+for a in "\$@"; do
+  [ "\${prev}" != -o ] || out="\$a"
+  prev="\$a"; url="\$a"
+done
 case "\${url}" in
   https://ghcr.io/token*) echo '{"token":"anonymous-pull-token"}' ;;
   https://ghcr.io/v2/fullsend-ai/fullsend-runner/manifests/*) printf 'HTTP/2 200\r\ndocker-content-digest: ${DIGEST}\r\n\r\n\n200' ;;
-  https://api.github.com/repos/fullsend-ai/fullsend/compare/main...*) echo '{"status": "behind"}' ;;
+  https://api.github.com/repos/fullsend-ai/fullsend/compare/main...*)
+    echo '{"status": "behind"}' > "\${out}"
+    printf 200 ;;
   https://raw.githubusercontent.com/fullsend-ai/fullsend/*/.github/scripts/openshell-version.sh)
-    printf 'OPENSHELL_VERSION=0.1.1\nOPENSHELL_SHA=%s\n' "$(printf 'b%.0s' $(seq 1 40))" ;;
+    printf 'OPENSHELL_VERSION=0.1.1\nOPENSHELL_SHA=%s\n' "$(printf 'b%.0s' $(seq 1 40))" > "\${out}"
+    printf 200 ;;
   *) exit 22 ;;
 esac
 CURL

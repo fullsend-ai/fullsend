@@ -764,19 +764,56 @@ fi
 exit 0
 INSTALL
 # curl answers from NET_DIR by URL; anything unlisted fails like a 404 (-f).
+# GitHub requests (fullsend_github_get: -D headers -o body -w '%{http_code}')
+# get HTTP 200 with the file as body, or 404 when it is missing.
+# github-net-error makes every api.github.com request fail like curl exit 6;
+# github-fail (or github-fail-once, removed after one use) holds an HTTP status
+# on its first line and response headers on the rest, for api.github.com.
 cat > "${SHIM_DIR}/curl" <<CURL
 #!/bin/sh
 echo "\$@" >> "${CURL_LOG}"
-for a in "\$@"; do url="\$a"; done
+hdr=/dev/null; out=; prev=
+for a in "\$@"; do
+  case "\${prev}" in -D) hdr="\$a" ;; -o) out="\$a" ;; esac
+  prev="\$a"; url="\$a"
+done
+# github_reply <status> [header-lines]: answer like curl -D/-o/-w.
+github_reply() {
+  printf 'HTTP/2 %s\r\n%s\r\n' "\$1" "\$2" > "\${hdr}"
+  if [ "\$1" = 200 ]; then cat "\${f}" > "\${out:-/dev/stdout}"; else : > "\${out:-/dev/null}"; fi
+  printf '%s' "\$1"
+  exit 0
+}
+case "\${url}" in
+  https://api.github.com/*)
+    if [ -f "${NET_DIR}/github-net-error" ]; then
+      echo "curl: (6) Could not resolve host: api.github.com" >&2
+      exit 6
+    fi
+    for g in "${NET_DIR}/github-fail-once" "${NET_DIR}/github-fail"; do
+      [ -f "\${g}" ] || continue
+      st="\$(head -n 1 "\${g}")"
+      hl="\$(sed '1d' "\${g}" | sed 's/\$/\r/')"
+      [ "\${g}" = "${NET_DIR}/github-fail" ] || rm -f "\${g}"
+      github_reply "\${st}" "\${hl}
+"
+    done ;;
+esac
 case "\${url}" in
   https://api.github.com/repos/fullsend-ai/fullsend/commits/*)
-    f="${NET_DIR}/tag-\${url##*/}" ;;
+    f="${NET_DIR}/tag-\${url##*/}"
+    [ -f "\${f}" ] || github_reply 422
+    github_reply 200 ;;
   https://api.github.com/repos/fullsend-ai/fullsend/compare/main...*)
     rev="\${url##*...}"
-    f="${NET_DIR}/compare-\${rev%%\\?*}" ;;
+    f="${NET_DIR}/compare-\${rev%%\\?*}"
+    [ -f "\${f}" ] || github_reply 404
+    github_reply 200 ;;
   https://raw.githubusercontent.com/fullsend-ai/fullsend/*/.github/scripts/openshell-version.sh)
     rest="\${url#https://raw.githubusercontent.com/fullsend-ai/fullsend/}"
-    f="${NET_DIR}/pin-\${rest%%/*}" ;;
+    f="${NET_DIR}/pin-\${rest%%/*}"
+    [ -f "\${f}" ] || github_reply 404
+    github_reply 200 ;;
   https://raw.githubusercontent.com/NVIDIA/OpenShell/*/install.sh)
     cat "${SHIM_DIR}/install.sh"
     exit 0 ;;
@@ -1008,6 +1045,7 @@ else
 fi
 
 echo "== release images are checked against their Git tag; moving tags are not re-resolved =="
+rm -rf "${HOME}/.local/state/fullsend/verified-release-tags"
 run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
 if [ "${JOB_RC}" -eq 0 ] && grep -q 'commits/v1.2.0' "${CURL_LOG}" \
   && ! grep -q 'install.sh' "${CURL_LOG}" \
@@ -1111,7 +1149,9 @@ run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.1
 rm -f "${NET_DIR}/ghcr-net-error"
 refused "registry network failure"
 if [[ "${JOB_ERR}" == *"could not verify that job image"* ]] \
-  && [[ "${JOB_ERR}" != *"is not an image Fullsend published"* ]]; then
+  && [[ "${JOB_ERR}" != *"is not an image Fullsend published"* ]] \
+  && [[ "${JOB_ERR}" == *"retry the job"* ]] \
+  && [[ "${JOB_ERR}" != *"use an official Fullsend runner image"* ]]; then
   pass "registry network failure is reported as unverifiable, not as an unpublished image"
 else
   fail "registry network failure: err=${JOB_ERR}"
@@ -1377,6 +1417,14 @@ touch "${NET_DIR}/ghcr-net-error"
 KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
 rm -f "${NET_DIR}/ghcr-net-error"
 refused "registry lookup error"
+if [[ "${JOB_ERR}" == *"could not verify that job image"* ]] \
+  && [[ "${JOB_ERR}" == *"retry the job"* ]] \
+  && [[ "${JOB_ERR}" != *"use an official Fullsend runner image"* ]] \
+  && [ -z "$(find "${PIN_CACHE}" -type f 2>/dev/null)" ]; then
+  pass "a registry lookup error (rc 2) is reported as retryable and leaves no digest cache entry"
+else
+  fail "registry lookup error in the digest cache flow: err=${JOB_ERR} files=$(find "${PIN_CACHE}" -type f 2>&1 | tr '\n' ' ')"
+fi
 mv "${NET_DIR}/ghcr-${NEW_DIGEST}.off" "${NET_DIR}/ghcr-${NEW_DIGEST}"
 mv "${NET_DIR}/pin-${REV_NEW}" "${NET_DIR}/pin-${REV_NEW}.off"
 KEEP_IMAGE_PIN_CACHE=1 run_job "registry.example.com/runner:dev" "${REV_NEW}" 7.0.2 7.0.2
@@ -1394,6 +1442,137 @@ if [ "${JOB_RC}" -eq 0 ] && full_provenance_calls \
 else
   fail "success after failures: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
 fi
+
+echo "== release tags verified on GitHub are cached; lookup failures are reported as retryable =="
+TAG_CACHE="${HOME}/.local/state/fullsend/verified-release-tags"
+SLEEP_LOG="${SHIM_DIR}/sleep.log"
+# fullsend_github_get waits between attempts; record the waits instead.
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SLEEP_LOG}" > "${SHIM_DIR}/sleep"
+chmod +x "${SHIM_DIR}/sleep"
+hash -r
+rm -rf "${TAG_CACHE}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && grep -q 'commits/v1.2.0' "${CURL_LOG}" \
+  && [ -e "${TAG_CACHE}/v1.2.0@${REV_NEW}" ]; then
+  pass "a verified release tag is recorded for its (version, commit)"
+else
+  fail "release tag cache not written: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && ! grep -q 'api.github.com' "${CURL_LOG}" \
+  && grep -q "manifests/$(digest_of "${REV_NEW}")" "${CURL_LOG}" \
+  && grep -q "fullsend/${REV_NEW}/.github/scripts/openshell-version.sh" "${CURL_LOG}"; then
+  pass "a second job with the same release image makes no api.github.com request (digest and pin still checked)"
+else
+  fail "release tag cache: rc=${JOB_RC} err=${JOB_ERR} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+touch -d '2 days ago' "${TAG_CACHE}/v1.2.0@${REV_NEW}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+if [ "${JOB_RC}" -eq 0 ] && grep -q 'commits/v1.2.0' "${CURL_LOG}" \
+  && [ -n "$(find "${TAG_CACHE}/v1.2.0@${REV_NEW}" -mmin -60)" ]; then
+  pass "an expired release tag record is re-verified and refreshed"
+else
+  fail "expired release tag record: rc=${JOB_RC} curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+# The same version with another commit is a different key and is checked.
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_MOVED}" 7.0.2 7.0.2
+refused "release image whose commit differs from a cached tag record"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.3.0" "${REV_MOVED}" 7.0.2 7.0.1
+refused "release image whose commit differs from its Git tag (with a cache)"
+if [[ "${JOB_ERR}" == *"was built from ${REV_MOVED}, but Git tag v1.3.0 resolves to ${REV_NEW}"* ]] \
+  && [ ! -e "${TAG_CACHE}/v1.3.0@${REV_MOVED}" ] && [ ! -e "${TAG_CACHE}/v1.2.0@${REV_MOVED}" ]; then
+  pass "a tag that resolves to another commit is refused and never cached"
+else
+  fail "tag mismatch with cache: err=${JOB_ERR} cache=$(find "${TAG_CACHE}" -mindepth 1 -printf '%f ')"
+fi
+
+rm -rf "${TAG_CACHE}"
+_reset_epoch=$(($(date +%s) + 3600))
+_reset_at="$(date -u -d "@${_reset_epoch}" '+%Y-%m-%dT%H:%M:%SZ')"
+printf '403\nx-ratelimit-limit: 60\nx-ratelimit-remaining: 0\nx-ratelimit-reset: %s\n' "${_reset_epoch}" \
+  > "${NET_DIR}/github-fail"
+: > "${SLEEP_LOG}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/github-fail"
+refused "GitHub API rate limit (403) on the release tag lookup"
+if [[ "${JOB_ERR}" == *"rate limit exceeded (HTTP 403, x-ratelimit-remaining: 0, resets at ${_reset_at}"* ]] \
+  && [[ "${JOB_ERR}" == *"retry the job"* ]] \
+  && [[ "${JOB_ERR}" != *"use an official Fullsend runner image"* ]] \
+  && [ ! -s "${SLEEP_LOG}" ] && [ ! -e "${TAG_CACHE}/v1.2.0@${REV_NEW}" ]; then
+  pass "a rate-limited lookup names the limit and reset time, says to retry, and is not cached"
+else
+  fail "rate-limited lookup: err=${JOB_ERR} sleep=$(tr '\n' '|' < "${SLEEP_LOG}")"
+fi
+
+printf '403\nx-ratelimit-remaining: 0\nx-ratelimit-reset: %s\n' "$(($(date +%s) + 5))" \
+  > "${NET_DIR}/github-fail-once"
+: > "${SLEEP_LOG}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/github-fail-once"
+_slept="$(cat "${SLEEP_LOG}")"
+if [ "${JOB_RC}" -eq 0 ] && [ "$(wc -l < "${SLEEP_LOG}")" -eq 1 ] \
+  && [ "${_slept}" -ge 1 ] && [ "${_slept}" -le 7 ] \
+  && [ -e "${TAG_CACHE}/v1.2.0@${REV_NEW}" ]; then
+  pass "a rate limit that resets within the wait bound is waited out and retried"
+else
+  fail "rate limit retry: rc=${JOB_RC} err=${JOB_ERR} sleep=$(tr '\n' '|' < "${SLEEP_LOG}")"
+fi
+
+# A Retry-After above the wait budget must neither be slept nor handed to
+# curl: curl is not given --retry, so it cannot wait on its own.
+rm -rf "${TAG_CACHE}"
+printf '429\nretry-after: 3600\n' > "${NET_DIR}/github-fail"
+: > "${SLEEP_LOG}"
+: > "${CURL_LOG}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/github-fail"
+refused "GitHub API rate limit (429) with a Retry-After above the wait bound"
+if [[ "${JOB_ERR}" == *"retry-after: 3600s"* ]] \
+  && [[ "${JOB_ERR}" == *"retry the job"* ]] \
+  && [ ! -s "${SLEEP_LOG}" ] \
+  && [ "$(grep -c 'commits/v1.2.0' "${CURL_LOG}")" -eq 1 ] \
+  && ! grep -q -e '--retry' "${CURL_LOG}"; then
+  pass "a Retry-After above the wait bound is not waited out and curl gets no retry flags"
+else
+  fail "retry-after over budget: err=${JOB_ERR} sleep=$(tr '\n' '|' < "${SLEEP_LOG}") curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+
+# Transient server errors are retried by the wrapper, within its budget.
+printf '503\n' > "${NET_DIR}/github-fail-once"
+: > "${SLEEP_LOG}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/github-fail-once"
+if [ "${JOB_RC}" -eq 0 ] && [ "$(tr '\n' ' ' < "${SLEEP_LOG}")" = "2 " ]; then
+  pass "a transient HTTP 5xx is retried by the wrapper with backoff"
+else
+  fail "5xx retry: rc=${JOB_RC} err=${JOB_ERR} sleep=$(tr '\n' '|' < "${SLEEP_LOG}")"
+fi
+
+rm -rf "${TAG_CACHE}"
+touch "${NET_DIR}/github-net-error"
+: > "${SLEEP_LOG}"
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.2.0" "${REV_NEW}" 7.0.2 7.0.2
+rm -f "${NET_DIR}/github-net-error"
+refused "network error on the release tag lookup"
+if [[ "${JOB_ERR}" == *"network error (curl exit 6: curl: (6) Could not resolve host: api.github.com)"* ]] \
+  && [[ "${JOB_ERR}" == *"retry the job"* ]] \
+  && [[ "${JOB_ERR}" != *"use an official Fullsend runner image"* ]] \
+  && [ "$(tr '\n' ' ' < "${SLEEP_LOG}")" = "2 4 " ] \
+  && [ "$(grep -c 'commits/v1.2.0' "${CURL_LOG}")" -eq 3 ]; then
+  pass "a network error is retried, then reported with curl's error and as retryable"
+else
+  fail "network error: err=${JOB_ERR} sleep=$(tr '\n' '|' < "${SLEEP_LOG}") curl=$(tr '\n' '|' < "${CURL_LOG}")"
+fi
+run_job "ghcr.io/fullsend-ai/fullsend-runner:1.4.0" "${REV_NEW}" 7.0.2 7.0.2
+refused "release image whose Git tag does not exist (with a cache)"
+if [[ "${JOB_ERR}" == *"HTTP 422 (not found)"* ]] \
+  && [[ "${JOB_ERR}" == *"use an official Fullsend runner image"* ]]; then
+  pass "a missing Git tag is a refusal, not a retryable lookup failure"
+else
+  fail "missing Git tag: err=${JOB_ERR}"
+fi
+rm -f "${SHIM_DIR}/sleep"
+hash -r
 
 OPENSHELL_VERSION="${_saved_version}"
 OPENSHELL_SHA="${_saved_sha}"
