@@ -112,11 +112,13 @@ age_sec() {
 }
 
 check_runner_user() {
+  # A missing unit leaves RUNNER_USER empty, reported as FAIL below.
   RUNNER_USER=$(systemctl show -p User --value gitlab-runner.service 2>/dev/null) || RUNNER_USER=""
   if [ -z "${RUNNER_USER}" ]; then
     report runner_user FAIL "gitlab-runner.service has no User= (is the unit installed? re-run setup.sh)"
     return 1
   fi
+  # id's "no such user" message is replaced by the FAIL detail below.
   if ! RUNNER_UID=$(id -u "${RUNNER_USER}" 2>/dev/null); then
     report runner_user FAIL "gitlab-runner.service runs as '${RUNNER_USER}', which does not exist"
     RUNNER_USER=""
@@ -127,6 +129,7 @@ check_runner_user() {
 
 check_gitlab_runner() {
   local state update_state resume_state held age hold_mtime entered
+  # is-active prints the state on stdout; an empty one is reported as unknown.
   state=$(systemctl is-active gitlab-runner.service 2>/dev/null) || true
   held=false
   [ -f "${HOLD_FILE}" ] && held=true
@@ -138,6 +141,9 @@ check_gitlab_runner() {
     fi
     return
   fi
+  # The hold file can vanish as the update finishes; age 0 then reads as new.
+  # The is-active and show calls below report state on stdout, and an empty
+  # answer is handled as not running.
   age=$(age_sec "${HOLD_FILE}" 2>/dev/null) || age=0
   update_state=$(systemctl is-active fullsend-os-update.service 2>/dev/null) || true
   resume_state=$(systemctl is-active fullsend-os-update-resume.service 2>/dev/null) || true
@@ -163,16 +169,19 @@ check_gitlab_runner() {
 check_os_update() {
   local problems=() unit timer_state
   # LoadState, not `systemctl cat`: cat's exit status is unreliable without a
-  # terminal (it exits 141 with stdin redirected).
+  # terminal (it exits 141 with stdin redirected). An error leaves it empty,
+  # which counts as not installed.
   if [ "$(systemctl show -p LoadState --value fullsend-os-update.timer 2>/dev/null)" != "loaded" ]; then
     report os_update WARN "fullsend-os-update.timer is not installed — re-run setup.sh to get daily package updates"
     return
   fi
+  # An empty state is reported as unknown.
   timer_state=$(systemctl is-active fullsend-os-update.timer 2>/dev/null) || true
   if [ "${timer_state}" != "active" ]; then
     problems+=("fullsend-os-update.timer is ${timer_state:-unknown}")
   fi
   for unit in fullsend-os-update.service fullsend-os-update-resume.service; do
+    # Only the exit status matters; a unit that never ran is not failed.
     if systemctl is-failed --quiet "${unit}" 2>/dev/null; then
       problems+=("${unit} failed")
     fi
@@ -186,11 +195,13 @@ check_os_update() {
 
 check_podman_prune() {
   local timer_state
+  # An empty state (no user manager, say) is reported as unknown.
   timer_state=$(as_runner systemctl --user is-active fullsend-podman-prune.timer 2>/dev/null) || true
   if [ "${timer_state}" != "active" ]; then
     report podman_prune WARN "fullsend-podman-prune.timer is ${timer_state:-unknown} for ${RUNNER_USER} — re-run setup.sh"
     return
   fi
+  # Only the exit status matters here.
   if as_runner systemctl --user is-failed --quiet fullsend-podman-prune.service 2>/dev/null; then
     report podman_prune WARN "the last fullsend-podman-prune.service run failed — check journalctl --user -u fullsend-podman-prune.service as ${RUNNER_USER}"
     return
@@ -200,6 +211,7 @@ check_podman_prune() {
 
 check_disk() {
   local avail_kib avail_gib
+  # Any df failure ends in a non-number, reported as FAIL below.
   if ! avail_kib=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}') || ! [[ "${avail_kib}" =~ ^[0-9]+$ ]]; then
     report disk FAIL "could not read free space on /"
     return
@@ -225,6 +237,7 @@ check_podman() {
   graph="${out%%|*}"
   copy_tmp="${out#*|}"
   if [ "${rc}" -ne 0 ] || [[ "${graph}" != /* ]] || [ "${out}" = "${graph}" ]; then
+    # err_file may be /dev/null if mktemp failed; tail then prints nothing.
     report podman FAIL "podman info failed as ${RUNNER_USER}: $(tail -n 2 "${err_file}" 2>/dev/null | tr '\n' ' ')${out:+ (output: ${out})}"
     [ "${err_file}" = /dev/null ] || rm -f "${err_file}"
     return 1
@@ -344,13 +357,15 @@ for key in ("prepare_exec", "run_exec", "cleanup_exec"):
 # Containers are listed before the executor check, so a job that starts in
 # between is treated as running.
 check_leftovers() {
-  local listing main_pid busy=false now name created old=() all=()
+  local listing main_pid busy=false now name created old=() all=() unknown=()
   # --all: an exited or never-started job container holds disk (and, for a
-  # sandbox, a Podman secret) just like a running one.
+  # sandbox, a Podman secret) just like a running one. stderr is dropped
+  # because a failure is reported as SKIP through the exit status.
   if ! listing=$(as_runner podman ps --all --format '{{.Names}} {{.Created.Unix}}' 2>/dev/null); then
     report leftovers SKIP "podman ps failed"
     return
   fi
+  # No MainPID (unit stopped or missing) means no job is running: 0 below.
   main_pid=$(systemctl show -p MainPID --value gitlab-runner.service 2>/dev/null) || main_pid=0
   if [[ "${main_pid}" =~ ^[1-9][0-9]*$ ]] && pgrep -P "${main_pid}" >/dev/null 2>&1; then
     busy=true
@@ -359,7 +374,10 @@ check_leftovers() {
   while read -r name created; do
     [[ "${name}" =~ ^(runner-|openshell-|fs-) ]] || continue
     all+=("${name}")
-    if [[ "${created}" =~ ^[0-9]+$ ]] && [ $((now - created)) -gt "${LEFTOVER_MAX_SEC}" ]; then
+    if ! [[ "${created}" =~ ^[0-9]+$ ]]; then
+      # The age cannot be judged, so the container is not passed as young.
+      unknown+=("${name}")
+    elif [ $((now - created)) -gt "${LEFTOVER_MAX_SEC}" ]; then
       old+=("${name}")
     fi
   done <<<"${listing}"
@@ -367,6 +385,8 @@ check_leftovers() {
     report leftovers WARN "${#all[@]} job container(s) while no job runs: ${all[*]}"
   elif [ "${#old[@]}" -gt 0 ]; then
     report leftovers WARN "${#old[@]} job container(s) older than ${LEFTOVER_MAX_SEC}s: ${old[*]}"
+  elif [ "${#unknown[@]}" -gt 0 ]; then
+    report leftovers WARN "${#unknown[@]} job container(s) with an unreadable creation time (podman ps {{.Created.Unix}}): ${unknown[*]}"
   elif [ "${busy}" = "true" ]; then
     report leftovers OK "${#all[@]} job container(s), all younger than ${LEFTOVER_MAX_SEC}s (a job is running)"
   else

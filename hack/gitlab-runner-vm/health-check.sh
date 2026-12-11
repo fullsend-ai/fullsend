@@ -83,7 +83,7 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
 fi
 
 config_error() {
-  echo "ERROR: $*" >&2
+  printf 'ERROR: %s\n' "$*" >&2
   exit 2
 }
 
@@ -134,13 +134,18 @@ fi
 failures=0
 warnings=0
 
-# report <target> <check> <status> <detail>
+# report <target> <check> <status> <detail> — one TSV line. Tabs, newlines
+# and carriage returns in the detail (text from GitLab or a VM) become
+# spaces, as in health-probe.sh, so the line format holds.
 report() {
+  local detail="${4//$'\t'/ }"
+  detail="${detail//$'\n'/ }"
+  detail="${detail//$'\r'/ }"
   case "$3" in
     FAIL) failures=$((failures + 1)) ;;
     WARN) warnings=$((warnings + 1)) ;;
   esac
-  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${detail}"
 }
 
 # list_vms — print "<name> <status>" for every runner VM.
@@ -196,10 +201,13 @@ probe_vm() {
 # check_runner <target> <runner_id> — GitLab's view of one runner.
 check_runner() {
   local target="$1" id="$2" runner_json jobs_json verdict recent
+  # gl_curl's stderr could echo the request; a failure is reported below
+  # without it, and the token never reaches the output.
   if ! runner_json=$(gl_curl "${GITLAB_URL}/api/v4/runners/${id}" 2>/dev/null); then
     report "${target}" gitlab_status FAIL "could not fetch runner ${id} from GitLab"
     return
   fi
+  # A Python traceback on bad JSON is replaced by the FAIL verdict below.
   verdict=$(printf '%s' "${runner_json}" | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
@@ -217,6 +225,7 @@ else:
 ' 2>/dev/null) || verdict=$'FAIL\tGitLab returned an unreadable runner record'
   report "${target}" gitlab_status "${verdict%%$'\t'*}" "${verdict#*$'\t'}"
 
+  # As above: the failure is reported below, without gl_curl's stderr.
   if ! jobs_json=$(gl_curl "${GITLAB_URL}/api/v4/runners/${id}/jobs?status=failed&order_by=id&sort=desc&per_page=100" 2>/dev/null); then
     report "${target}" system_failures FAIL "could not fetch failed jobs for runner ${id}"
     return
@@ -227,6 +236,7 @@ else:
   # for at most MAX_JOB_LOOKUPS jobs, newest first, after a first line
   # "COVERAGE <failed jobs in the window> <1 if the page was full>", so a
   # window with more failures than were looked up is not reported as clear.
+  # A Python traceback on bad JSON is replaced by the FAIL just below.
   if ! recent=$(printf '%s' "${jobs_json}" | python3 -c '
 import json, sys
 from datetime import datetime, timedelta, timezone
@@ -265,6 +275,8 @@ for j in in_window[:limit]:
     total=$((total + 1))
     if [ "${reason}" = "-" ]; then
       reason=""
+      # A lookup or parse that fails leaves reason empty, counted as unknown
+      # (WARN) below, so the dropped stderr hides nothing.
       if [ "${pid}" != "-" ] &&
         job_json=$(gl_curl "${GITLAB_URL}/api/v4/projects/${pid}/jobs/${jid}" 2>/dev/null); then
         reason=$(printf '%s' "${job_json}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("failure_reason") or "")' 2>/dev/null) || reason=""
@@ -297,7 +309,7 @@ for arg in "$@"; do
 done
 
 if ! vm_list=$(list_vms 2>&1); then
-  echo "ERROR: could not list VMs: ${vm_list}" >&2
+  printf 'ERROR: could not list VMs: %s\n' "${vm_list}" >&2
   exit 1
 fi
 vm_list=$(printf '%s\n' "${vm_list}" | awk -v re="^${PREFIX}-[0-9]+$" '$1 ~ re {print $1, $2}')
@@ -350,5 +362,5 @@ for id in ${RUNNER_IDS}; do
   check_runner "runner/${id}" "${id}"
 done
 
-echo "health-check: ${#vm_names[@]} VM(s), ${failures} failed, ${warnings} warning(s)" >&2
+printf 'health-check: %s VM(s), %s failed, %s warning(s)\n' "${#vm_names[@]}" "${failures}" "${warnings}" >&2
 [ "${failures}" -eq 0 ]

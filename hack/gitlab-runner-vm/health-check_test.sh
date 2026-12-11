@@ -206,6 +206,17 @@ if grep -q 'could not list VMs' <<<"${ERR}"; then pass "oc failure is explained"
 
 GL=(GL_TOKEN=glpat-test GITLAB_URL=https://gitlab.example.com)
 
+# Tabs and newlines in text from GitLab must not break the TSV line format.
+reset_fixture
+printf '%s\n' '{"id": 42, "status": "online", "paused": false, "contacted_at": "x\ty\nINJECTED\tline"}' >"${STUB}/api/runners_42"
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 gitlab_status OK "x y INJECTED line" "tabs and newlines from GitLab are flattened in the detail"
+if printf '%s\n' "${OUT}" | grep -q '^INJECTED'; then
+  fail "a newline from GitLab started a new output line: ${OUT}"
+else
+  pass "a newline from GitLab cannot start a new output line"
+fi
+
 reset_fixture
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
 expect_rc 0 "online shared runner exits 0"

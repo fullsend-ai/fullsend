@@ -338,6 +338,14 @@ printf 'runner-77-project-1 %s\n' "$(date +%s)" >"${STUB}/ps-stopped"
 run_probe
 expect leftovers WARN "runner-77-project-1" "an exited job container on an idle runner warns"
 
+# A creation time that does not render as epoch seconds is not passed as
+# young: the age cannot be judged, so it warns.
+reset_fixture
+printf 'runner-123-project-1 %s\nrunner-88-project-1 <no value>\n' "$(date +%s)" >"${STUB}/ps"
+: >"${STUB}/job-running"
+run_probe
+expect leftovers WARN "unreadable creation time" "an unreadable container creation time warns during a job"
+
 # make_pull <name> <old|fresh-file> — a pull staging dir with one layer
 # file; "old" backdates everything, "fresh-file" backdates the directories
 # but leaves the layer just written, as during a long download.
