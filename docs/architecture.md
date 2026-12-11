@@ -623,10 +623,10 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
 - On Jira, a person asks for an agent by label only: comments, typed
   commands such as `/fs-code` included, do not start agents there for now.
-  Triage still starts by itself when a person opens or edits an issue. In
-  the target state, fullsend also removes the label when it starts the run or
-  refuses the request. Today the label stays on the issue, so asking again
-  means removing the label and adding it back
+  Triage still starts by itself when a person opens or edits an issue.
+  Fullsend removes the label when it starts the run, so asking again is
+  adding the label again; in the target state it also removes the label when
+  it refuses the request
   ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under

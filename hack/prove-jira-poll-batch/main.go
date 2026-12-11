@@ -7,7 +7,8 @@
 //
 // The driver is the real one: a jirapoll.Poller reads a fake Jira over HTTP
 // and each record is projected as the CLI projects it. Only the Jira content
-// and the single agent every comment matches are made up.
+// and the single agent are made up. That agent matches every comment, which
+// no agent does on a real Jira poll (ADR 0096).
 package main
 
 import (
@@ -30,7 +31,8 @@ import (
 )
 
 const (
-	// command starts every comment, so each one is an authorized request.
+	// command starts every comment, so the tool's agent takes each one as an
+	// authorized request.
 	command = "/fs-triage "
 	// maxBody is the number of code points of a comment body the driver
 	// carries on the GitHub target.

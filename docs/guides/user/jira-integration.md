@@ -55,8 +55,9 @@ it runs, so a comment can still give the agent context.
 GitHub and GitLab issues, pull requests and merge requests keep both ways to
 ask: typed commands such as `/fs-code` and labels start agents there.
 
-A run does not remove the label that started it. To ask again on Jira,
-remove the label and add it back. The person who adds the label must be
+On Jira, a run removes the label that started it (see
+[The label that asks for a run comes off](#the-label-that-asks-for-a-run-comes-off)),
+so to ask again, add the label again. The person who adds the label must be
 allowed to ask for that agent. See
 [Actor role resolution](#actor-role-resolution).
 
@@ -80,8 +81,8 @@ allowed to ask for that agent. See
 >   `/fs-code`, `/fs-code --force` or `/fs-triage`, for example one posted
 >   before the upgrade. On Jira, add the label instead. A harness registered
 >   with `source:` or composed with `base:` pins a fullsend-ai/agents commit
->   and posts that commit's texts until you re-pin the code and triage agents
->   with `fullsend agent update code` and `fullsend agent update triage`.
+>   and posts that commit's texts until you re-pin it with
+>   `fullsend agent update <name>`.
 > - When triage promotes an issue, it adds `ready-to-code` from the poller's
 >   own account. The poller treats that account as a bot, so the label starts
 >   nothing. To start the code agent, a person removes that label and adds
@@ -421,8 +422,7 @@ has it.
 - Only that label comes off. Other labels stay, and so does the
   [run label](#tracking-runs-with-an-optional-label), even when it has the
   same name.
-- A run started by a comment, or by opening or editing an issue, removes no
-  label.
+- A run started by opening or editing an issue removes no label.
 - If a harness trigger matches any added label, or any name that starts with
   a prefix, each label it matches comes off. Name each label exactly in a
   trigger, as `event.transition.label.name == "ready-to-code"` does.
@@ -474,7 +474,7 @@ request" for "pull request".
 | You want to | Do this | Result |
 |---|---|---|
 | Adjust the pull request you have | Comment `/fs-fix <instruction>` on the pull request | The fix agent pushes new commits to the same pull request |
-| Throw the work away and build from the edited Jira issue | Wait for the code run to end, close the pull request, then remove the `ready-to-code` label from the Jira issue and add it again | The code agent opens one new pull request |
+| Throw the work away and build from the edited Jira issue | Wait for the code run to end, close the pull request, then add the `ready-to-code` label to the Jira issue again, removing it first if the issue still has it | The code agent opens one new pull request |
 | Run the code agent after it skipped the run | Remove the cause of the skip, then ask again. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) | The code agent runs on the issue, or on its child issues |
 
 Do not ask for the code agent again while the pull request is still open. See
@@ -562,8 +562,8 @@ comment nor the run log names the blocking commit yet
 the pull request's commit list for a commit that is not the code agent's.
 
 You cannot choose the outcome. To adjust the pull request, comment `/fs-fix`
-on it. To start over, close the pull request, then remove the `ready-to-code`
-label from the Jira issue and add it again.
+on it. To start over, close the pull request, then add the `ready-to-code` label to
+the Jira issue again, removing it first if the issue still has it.
 
 #### If the code agent skips the run
 
@@ -580,8 +580,9 @@ comment on the Jira issue:
 cause of the skip instead:
 
 - **Open pull request by a person:** close it, or edit its title and
-  description so they no longer name the issue key. Then remove the
-  `ready-to-code` label from the Jira issue and add it again.
+  description so they no longer name the issue key. Then add the
+  `ready-to-code` label to the Jira issue again, removing it first if the
+  issue still has it.
 - **Child issues:** ask for the code agent on the child issues instead, by
   adding `ready-to-code` to each of them.
 
@@ -1998,6 +1999,12 @@ cycle and how two cycles are kept apart
 Jira, on GitHub and on GitLab. The Jira credential and the permissions the
 poller needs do not change.
 
+Two more changes affect how a person asks for an agent on Jira, each with
+its own upgrade note: comments no longer start agents (see
+[Ask for an agent with a label](#ask-for-an-agent-with-a-label)), and the
+label that started a run comes off (see
+[The label that asks for a run comes off](#the-label-that-asks-for-a-run-comes-off)).
+
 | | Up to v0.58.0 | After v0.58.0 |
 |---|---|---|
 | Issues served in a cycle | Five, picked at random from the first 50 the query returned | Every issue with new activity, in the query's order, until the cycle holds 100 dispatch records |
@@ -2328,7 +2335,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | The poll fails with `all N events this cycle were dropped before dispatch (… failed matching)` | Every event of the cycle was dropped before dispatch and at least one failed trigger matching — either the matcher errored on each event, or a mixed cycle where the remaining events failed validation; the error's counts say how many of each | No checkpoint was advanced, so the events are retried next cycle — with the same bound as failed validation: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` and `WARNING: matching event …` lines above the error for the cause — when the error lists both counts, inspect both kinds of warning. A matcher that errors on every event is a harness trigger or execution-ref problem, not a Jira problem |
 | The poll fails with `all N events this cycle failed normalized-event validation` and the per-event warnings name `entity.key "P-1" is not a Jira work item key` (every cycle) | The Jira project's key is a single character, which exists only on legacy Server/Data Center deployments: the config gate accepts it (`jiraProjectKeyRe`), but a Jira work item key requires a two-or-more-character project part, so every event of the project fails validation | Such a project cannot be polled by this driver. No checkpoint advances, so the failure repeats every cycle; report it to fullsend with the log lines |
 | Triage or code results do not appear on the Jira issue | The built-in agents are pinned to a release that predates Jira result writes | Use built-in agents from the agents release that follows v0.52.0, or later. Re-pin a harness registered with `source:` or composed with `base:` with `fullsend agent update <name>`. See [Where built-in agent results appear](#where-built-in-agent-results-appear) |
-| Code run skipped; the Jira issue has a comment starting `An open pull request already addresses <KEY> — skipping automated implementation.` | An open pull request written by a person names the issue key in its title or description. Bot pull requests do not count | Close the pull request, or edit its title and description so they no longer name the issue key. Then remove the `ready-to-code` label from the Jira issue and add it again. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
+| Code run skipped; the Jira issue has a comment starting `An open pull request already addresses <KEY> — skipping automated implementation.` | An open pull request written by a person names the issue key in its title or description. Bot pull requests do not count | Close the pull request, or edit its title and description so they no longer name the issue key. Then add the `ready-to-code` label to the Jira issue again, removing it first if the issue still has it. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
 | Code run skipped; the Jira issue has a comment starting `<KEY> has child issues — skipping automated implementation.` | The issue has child issues, open or closed. Subtasks do not count | Ask for the code agent on the child issues instead. `/fs-code --force` is not available from a Jira issue. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
 | Code step fails after the PR or MR was created | The Jira write of the code-stage update failed | Check the step log for the Jira error, and confirm the Jira credentials reach the agent job, that `tracker.jira.base_url` is set (a missing or invalid setting stops a Jira-sourced run before the sandbox, with a `jira-sourced run:` error in the run log), and that the account can comment on the issue. A re-run posts a new update comment rather than editing the earlier one |
 
