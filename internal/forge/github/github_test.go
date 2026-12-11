@@ -8357,6 +8357,53 @@ func TestCreateBlobFromFile_RedirectReplaysBody(t *testing.T) {
 	assert.Equal(t, int32(1), hits.Load())
 }
 
+func TestCreateBlobFromFile_TooLargeNamesSizeAndLimit(t *testing.T) {
+	path, _ := writeBlobTestFile(t, 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Sorry, your input was too large to process"})
+	}))
+	defer srv.Close()
+
+	_, err := newTestClient(t, srv).createBlobFromFile(context.Background(), "org", "repo", path)
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "file is 1024 bytes")
+	assert.Contains(t, msg, fmt.Sprintf("a %d-byte base64 request body", blobJSONLength(1024)))
+	assert.Contains(t, msg, "single-request limit")
+	assert.Contains(t, msg, "issues/10287")
+	assert.Contains(t, msg, "too large to process", "GitHub's message is kept")
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusUnprocessableEntity, apiErr.StatusCode)
+}
+
+func TestBlobTooLargeError_DetailMessageOnly(t *testing.T) {
+	apiErr := &APIError{
+		StatusCode: http.StatusUnprocessableEntity,
+		Message:    "Validation Failed",
+		Errors:     []APIErrorDetail{{Message: "Input was too large to process"}},
+	}
+	err := blobTooLargeError(apiErr, 1024, 2048)
+	assert.Contains(t, err.Error(), "single-request limit")
+	assert.ErrorIs(t, err, apiErr)
+}
+
+func TestCreateBlobFromFile_Other422Unchanged(t *testing.T) {
+	path, _ := writeBlobTestFile(t, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Validation Failed"})
+	}))
+	defer srv.Close()
+
+	_, err := newTestClient(t, srv).createBlobFromFile(context.Background(), "org", "repo", path)
+	require.Error(t, err)
+	assert.Equal(t, "github api: 422 Validation Failed", err.Error())
+}
+
 func TestListInheritedRepoVariables_BlankValuePresence(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"total_count": 3, "variables": []map[string]string{{"name": "EMPTY", "value": ""}, {"name": "SPACE", "value": " \t"}, {"name": "SET", "value": "identifier"}}})
