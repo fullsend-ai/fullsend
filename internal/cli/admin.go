@@ -770,7 +770,7 @@ func runPerRepoInstall(ctx context.Context, c perRepoInstallConfig) error {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
 		meta := repos.BuildScaffoldPRMetadata(ctx, client, owner, repo, upstreamTag,
-			repos.ScaffoldMetadataOpts{GuardInstalled: &alreadyInstalled})
+			repos.ScaffoldMetadataOpts{GuardInstalled: &alreadyInstalled, Forge: repos.ForgeGitHub, ConfigFiles: files})
 		if direct {
 			printer.StepStart(fmt.Sprintf("Committing scaffold files to %s/%s (%s branch)",
 				owner, repo, targetRepo.DefaultBranch))
@@ -1007,7 +1007,7 @@ func applyPerRepoScaffold(ctx context.Context, client forge.Client, printer *ui.
 		return fmt.Errorf("getting repo info: %w", err)
 	}
 	meta := repos.BuildScaffoldPRMetadata(ctx, client, owner, repo, "",
-		repos.ScaffoldMetadataOpts{GuardInstalled: &opts.installed})
+		repos.ScaffoldMetadataOpts{GuardInstalled: &opts.installed, Forge: repos.ForgeGitHub, ConfigFiles: files})
 	meta.PRBody += repos.RuntimeSection(opts.runtime)
 	if opts.signOffTrailer != "" {
 		meta.CommitMsg += "\n\n" + opts.signOffTrailer

@@ -1102,7 +1102,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
 		meta := repos.BuildScaffoldPRMetadata(ctx, fc.Client, owner, repo, upstreamTag,
-			repos.ScaffoldMetadataOpts{GuardInstalled: &installed, DeliveredFiles: files})
+			repos.ScaffoldMetadataOpts{GuardInstalled: &installed, DeliveredFiles: files, Forge: rc.Forge})
 		if rc.Forge == repos.ForgeGitLab {
 			meta.CommitMsg += " [skip ci]"
 			meta.PRTitle += " [skip ci]"
@@ -1849,7 +1849,7 @@ func runReposUninstall(ctx context.Context, opts *reposUninstallConfig, repoArgs
 		if repoErr != nil {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
-		meta := repos.UninstallPRMetadata()
+		meta := repos.UninstallPRMetadata(forgeName)
 		if forgeName == repos.ForgeGitLab {
 			meta.CommitMsg += " [skip ci]"
 			meta.PRTitle += " [skip ci]"
