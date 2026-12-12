@@ -82,6 +82,9 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.IssueTimeLimit <= 0 {
 		opts.IssueTimeLimit = 2 * time.Minute
 	}
+	if opts.DispatchTimeLimit <= 0 {
+		opts.DispatchTimeLimit = 5 * time.Minute
+	}
 	return &Poller{
 		client:  client,
 		matcher: matcher,
@@ -95,9 +98,10 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 func (p *Poller) Run(ctx context.Context) error {
 	// Reading (the preflight, the search, the activity filter and every
 	// issue) must finish within CycleTimeLimit of the cycle's start, and
-	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). The
-	// dispatch and checkpoint commit after it use ctx, so they get the rest
-	// of the job's time.
+	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). Handing
+	// the records to an output driver (Options.Dispatcher) has its own
+	// DispatchTimeLimit (see Step 4). The checkpoint commit uses ctx, so it
+	// gets the rest of the job's time.
 	readCtx, cancelRead := context.WithTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
 
@@ -313,13 +317,55 @@ func (p *Poller) Run(ctx context.Context) error {
 	// dispatched again. A failure that wraps ErrStopDispatch also leaves
 	// untouched the checkpoint of every later issue with records, as none
 	// of them is sent this cycle.
-	var dispatchErrors, refused int
+	//
+	// The records go out one after another, and the GitLab client waits as
+	// long as Retry-After asks (up to five minutes) before it retries a
+	// rate-limited request, so handing over a full cycle could take hours.
+	// Dispatching therefore starts no issue after DispatchTimeLimit, and the
+	// limit also cuts off a request or wait for an issue none of whose
+	// records has gone out yet. That issue and the issues after it keep
+	// their checkpoints and wait for the next cycle. An issue that has
+	// dispatched a record finishes, so the limit never makes the next cycle
+	// repeat records this one dispatched, and an issue with more records
+	// than fit in the limit still goes out whole.
+	var dispatchErrors, dispatchedIssues, waitingIssues, refused int
 	var firstDispatchErr, firstRefusal error
 	if p.opts.Dispatcher != nil {
+		dispatchCtx, cancelDispatch := context.WithTimeout(ctx, p.opts.DispatchTimeLimit)
+		defer cancelDispatch()
+		// limitReached reports whether DispatchTimeLimit, not the caller,
+		// ended dispatchCtx.
+		limitReached := func() bool { return dispatchCtx.Err() != nil && ctx.Err() == nil }
+		// waitFrom leaves pending[i] and the issues after it with records
+		// undispatched; their checkpoints are not committed.
+		waitFrom := func(i int) {
+			for j := i; j < len(pending); j++ {
+				if len(pending[j].records) > 0 {
+					pending[j].dispatchFailed = true
+					waitingIssues++
+				}
+			}
+		}
 	sending:
 		for i := range pending {
+			if len(pending[i].records) == 0 {
+				continue
+			}
+			sent := false // a record of this issue was dispatched
 			for _, record := range pending[i].records {
-				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
+				if !sent && limitReached() {
+					waitFrom(i)
+					break sending
+				}
+				recordCtx := dispatchCtx
+				if sent {
+					recordCtx = ctx
+				}
+				if err := p.opts.Dispatcher.Dispatch(recordCtx, record); err != nil {
+					if !sent && limitReached() {
+						waitFrom(i)
+						break sending
+					}
 					if errors.Is(err, dispatch.ErrTransportBudget) {
 						// The refusal is deterministic — the same
 						// record re-marshals to the same oversized
@@ -359,7 +405,14 @@ func (p *Poller) Run(ctx context.Context) error {
 					}
 					break
 				}
+				sent = true
 			}
+			if !pending[i].dispatchFailed {
+				dispatchedIssues++
+			}
+		}
+		if waitingIssues > 0 {
+			log.Printf("WARNING: the %s dispatch time limit was reached with the records of %d issue(s) not dispatched; their lastCheck was not advanced, so they wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues)
 		}
 	} else if len(p.dispatches) > 0 {
 		log.Printf("WARNING: committing checkpoints for %d dispatch(es) not yet confirmed as scheduled downstream; see KNOWN LIMITATION note in Run", len(p.dispatches))
@@ -433,6 +486,13 @@ func (p *Poller) Run(ctx context.Context) error {
 	if refused > 0 && p.opts.TargetForge != TargetForgeGitLab {
 		errs = append(errs, fmt.Errorf("%d dispatch record(s) exceeded the transport budget and were not sent; a refused record never holds back its issue's lastCheck, so it is dropped once that lastCheck advances: %w", refused, firstRefusal))
 	}
+	// Reaching the dispatch time limit is not a failure by itself: what was
+	// dispatched is committed and the rest waits. A cycle that dispatched no
+	// issue's records before the limit made no progress, which shows as a
+	// failed run, as when every issue read fails.
+	if waitingIssues > 0 && dispatchedIssues == 0 {
+		return fmt.Errorf("the %s dispatch time limit was reached before the records of any issue were dispatched; the %d issue(s) with records wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues)
+	}
 	if advanceErrors > 0 {
 		errs = append(errs, fmt.Errorf("failed to commit lastCheck for %d of %d issues; their activity will be re-detected (and re-dispatched) next cycle", advanceErrors, advanceAttempts))
 	}
@@ -499,7 +559,7 @@ type pendingCheckpoint struct {
 	issueKey       string
 	t              time.Time
 	records        []DispatchRecord
-	dispatchFailed bool // set when Options.Dispatcher failed one of records
+	dispatchFailed bool // set when Options.Dispatcher failed one of records, or the dispatch time limit left them undispatched
 
 	// Event counts of this look. Run adds them to the cycle's counts only
 	// when it takes the issue, so an issue left for the next cycle does not

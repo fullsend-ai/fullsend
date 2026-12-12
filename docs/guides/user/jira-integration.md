@@ -1533,6 +1533,21 @@ back; the checkpoint advances past it once the issue's other records have
 dispatched. That event's activity is lost, not repeated, and leaves only the
 WARNING log line.
 
+**Dispatch time limit.** The poller starts the cycle's pipelines one after
+another, and when GitLab rate-limits it, the GitLab client waits as long as
+`Retry-After` asks, up to 5 minutes, before each retry. So that a rate-limited
+cycle cannot run for hours, dispatching has its own five-minute limit, separate
+from the reading limit. After the limit the poller starts no new issue's
+pipelines, and it cuts off a wait or request for an issue none of whose
+pipelines has started yet. An issue that has started a pipeline finishes, so
+the next cycle never starts again the pipelines this one started. The issues
+left over keep their `lastCheck` and wait for the next cycle, and the log says
+`WARNING: the 5m0s dispatch time limit was reached with the records of <N> issue(s) not dispatched; ...`.
+Reaching the limit is not a failure in itself: the issues that were dispatched
+advance their `lastCheck`, and the run succeeds. A cycle that dispatches no
+issue before the limit fails with
+`the 5m0s dispatch time limit was reached before the records of any issue were dispatched`.
+
 GitLab targets keep their checkpoint and write-check properties in their own
 namespace, `fullsend.poll.gitlab.{instance}.{group path}.{project}.*`, where
 `{instance}` is the host and any path prefix of `--gitlab-url`. A GitLab

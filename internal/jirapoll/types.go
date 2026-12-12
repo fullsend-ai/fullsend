@@ -76,6 +76,7 @@ type Options struct {
 	FirstPollBackfillWindow time.Duration    // Length of the backfill window: how far back the search reaches, a first poll reads and an old lastCheck is clamped to (default: 24h, ADR 0085)
 	CycleTimeLimit          time.Duration    // Reading budget per cycle, from its start through the last issue read (default: 5m, ADR 0085)
 	IssueTimeLimit          time.Duration    // Reading budget per issue (default: 2m, ADR 0085)
+	DispatchTimeLimit       time.Duration    // Budget for handing the cycle's records to Dispatcher: no issue starts dispatching after it (default: 5m)
 
 	// Authorization holds the jira authorization provider from
 	// config.yaml. The zero value (no provider entry) resolves every event
