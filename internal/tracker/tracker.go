@@ -186,7 +186,28 @@ type Comment struct {
 	Body      Body
 	Author    string
 	CreatedAt string
+	// AuthorID is the stable account identifier of the comment's original
+	// author, filled by trackers whose Author is a human display name
+	// (Jira); it is empty for trackers whose Author is already a stable
+	// identity (GitHub/GitLab logins) and for comments whose account ID is
+	// unavailable. EditorID is the stable account identifier of the last
+	// editor when the comment was edited, empty otherwise, or
+	// EditorIdentityMissing when the tracker's evidence shows the comment
+	// was edited but the editor resolved to no stable account ID. Callers
+	// making authorization decisions must not fall back to comparing
+	// display names when these are empty.
+	AuthorID string
+	EditorID string
 }
+
+// EditorIdentityMissing is the EditorID value for a comment whose
+// evidence shows it was edited but whose last editor resolved to no
+// stable account ID (an anonymized or deleted editor). Callers
+// authorizing on EditorID treat it like any foreign editor and skip the
+// comment — "cannot confirm the edit" must never read as "unedited"
+// (#9335). It contains a colon, which no forge's account IDs do, so it
+// can never collide with a real one.
+const EditorIdentityMissing = "edited:editor-identity-missing"
 
 // CreateIssueOptions carries the tracker-specific fields of CreateIssue.
 type CreateIssueOptions struct {
@@ -300,6 +321,20 @@ type SupersededMinimizer interface {
 	// created by this client, supersedes: same author, body starting with
 	// marker, posted before newest. It is best effort and logs failures.
 	MinimizeSuperseded(ctx context.Context, project string, number int, marker string, newest *Comment, printer *ui.Printer)
+}
+
+// CommentAuthorIdentity is an optional capability for trackers whose
+// Comment.Author carries a display name rather than a stable account
+// identifier (Jira). It returns the account ID the client is
+// authenticated as. Callers deciding whether a comment is safe to
+// rewrite compare Comment.AuthorID — and EditorID, when the comment was
+// edited — against the returned ID; a comment whose AuthorID is empty
+// must not be treated as the authenticated account's on the strength of
+// a matching display name. ForgeClient does not implement this: its
+// Comment.Author is the account's stable login, so display-name
+// comparison is already an identity comparison there.
+type CommentAuthorIdentity interface {
+	AuthenticatedAccountID(ctx context.Context) (string, error)
 }
 
 // StatusMarkerPrefix is the marker name shared by every run-status comment

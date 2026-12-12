@@ -176,6 +176,10 @@ def parse_open_blockers(blocked_by: dict[str, Any] | None) -> list[dict[str, Any
 # HTML markers from internal/statuscomment — durable signal that an agent run is live.
 AGENT_STATUS_MARKER = "fullsend:agent-status:"
 AGENT_TERMINAL_MARKER = "fullsend:status:terminal"
+# The live, unescaped terminal tag exactly as the runner emits it
+# (internal/statuscomment terminalTag). The escaped form quoted inside an
+# agent result body must not read as a completion.
+AGENT_TERMINAL_MARKER_LIVE = "<!-- fullsend:status:terminal -->"
 # Sticky result posts (post-triage / post-review / prioritize), not human discussion.
 AGENT_RESULT_MARKER_RE = re.compile(r"fullsend:[a-z0-9-]+-agent\b")
 # Sticky triage summary (older runs may lack a terminal agent-status comment).
@@ -343,17 +347,21 @@ def _is_trusted_fs_commenter(comment: dict[str, Any]) -> bool:
 def agent_terminal_succeeded(body: str) -> bool:
     """True when a terminal agent-status body reports success.
 
-    Failed/cancelled/terminated/skipped runs must not clear launch waits. Sticky
-    triage results without an explicit outcome are treated as success (legacy).
+    Failed/cancelled/terminated/skipped runs must not clear launch waits. The
+    outcome is read from the structured 🤖 status line only — a merged result
+    comment carries the agent's verbatim text below it, which may quote failure
+    vocabulary. Sticky triage results without an explicit outcome are treated
+    as success (legacy).
     """
-    lower = body.lower()
-    if "❌" in body or "⏭️" in body:
+    status_line = next((line for line in body.splitlines() if "🤖" in line), body)
+    lower = status_line.lower()
+    if "❌" in status_line or "⏭️" in status_line:
         return False
     if "terminated" in lower or "cancelled" in lower or "canceled" in lower:
         return False
     if re.search(r"\b(?:failure|failed|skipped)\b", lower):
         return False
-    if "✅" in body or re.search(r"\bsuccess\b", lower):
+    if "✅" in status_line or re.search(r"\bsuccess\b", lower):
         return True
     # Sticky triage / marker-only posts with no outcome line.
     return True
@@ -372,31 +380,87 @@ def parse_inflight_agent(comments: list[dict[str, Any]]) -> str | None:
 
 def _role_waiting_status(body: str) -> str:
     """Map an agent-status body to waiting_* using the structured 🤖 role prefix only."""
-    match = _ROLE_PREFIX_RE.search(body)
+    match = _ROLE_PREFIX_RE.search(next((line for line in body.splitlines() if "🤖" in line), body))
     if match:
         return _ROLE_TO_WAITING[match.group(1).lower()]
     return "waiting_agent"
 
 
+# Only the live, unescaped marker form identifies a run's own status
+# comment. The runner escapes every marker copied into agent-written text
+# (internal/statuscomment NeutralizeMarkers turns the marker's "<" into
+# "&lt;"), so a marker quoted inside a result body must never count as a
+# run here: it would form a phantom group whose non-terminal comment
+# outranks newer genuine terminal comments.
+_AGENT_RUN_RE = re.compile(r"<!-- fullsend:agent-status:([A-Za-z0-9_.-]+) -->")
+
+
 def latest_agent_status(comments: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Chronologically latest bot-authored agent-status comment."""
-    agent_comments = [
-        c
-        for c in comments
-        if _is_agent_bot_comment(c) and AGENT_STATUS_MARKER in (c.get("body") or "")
-    ]
-    if not agent_comments:
+    """Latest bot-authored agent-status comment, resolved per run.
+
+    Status comments are grouped by run marker, and only the live, unescaped
+    marker forms count (see _AGENT_RUN_RE): a marker quoted in an agent
+    result body was escaped by the runner and never identifies a run. A run
+    is terminal when its latest comment carries the terminal tag: the merged
+    result (#9335) moves the terminal tag onto the run's result comment,
+    whose creation time can postdate a later run's start, so picking the
+    chronologically latest status comment would let a merged completion
+    hide that later, still-active run, while a workflow re-run keeps the
+    same run id and posts a fresh start after the merged terminal comment,
+    so the group's latest comment decides. The latest still-active run is
+    therefore picked by its latest start comment's creation time; when every
+    run is terminal, the chronologically latest terminal comment is
+    returned, as before.
+    """
+    runs: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, c in enumerate(comments):
+        if not _is_agent_bot_comment(c):
+            continue
+        body = c.get("body") or ""
+        m = _AGENT_RUN_RE.search(body)
+        if not m:
+            continue
+        runs.setdefault(m.group(1), []).append((idx, c))
+    if not runs:
         return None
-    latest = max(
-        enumerate(agent_comments),
-        key=lambda ic: (created_at_key(ic[1].get("created_at")), ic[0]),
-    )[1]
+
+    def sort_key(entry: tuple[int, dict[str, Any]]) -> tuple[datetime, int]:
+        idx, c = entry
+        return (created_at_key(c.get("created_at")), idx)
+
+    active_starts: list[tuple[int, dict[str, Any]]] = []
+    latest_terminal: tuple[int, dict[str, Any]] | None = None
+    for entries in runs.values():
+        # The run's latest comment decides: the merged completion is a run's
+        # last comment, and a workflow re-run (same run id) posts a fresh
+        # start after it, making the run active again.
+        latest_entry = max(entries, key=sort_key)
+        if AGENT_TERMINAL_MARKER_LIVE in (latest_entry[1].get("body") or ""):
+            if latest_terminal is None or sort_key(latest_entry) > sort_key(latest_terminal):
+                latest_terminal = latest_entry
+        else:
+            active_starts.append(latest_entry)
+
+    if active_starts:
+        # The latest still-active run, by its latest start comment's time.
+        _, latest = max(active_starts, key=sort_key)
+        body = latest.get("body") or ""
+        return {
+            "created_at": latest.get("created_at") or "",
+            "body": body,
+            "terminal": False,
+            "succeeded": False,
+            "waiting_status": _role_waiting_status(body),
+            "author": latest.get("author"),
+        }
+    assert latest_terminal is not None  # every run terminal implies one exists
+    _, latest = latest_terminal
     body = latest.get("body") or ""
     return {
         "created_at": latest.get("created_at") or "",
         "body": body,
-        "terminal": AGENT_TERMINAL_MARKER in body,
-        "succeeded": agent_terminal_succeeded(body) if AGENT_TERMINAL_MARKER in body else False,
+        "terminal": True,
+        "succeeded": agent_terminal_succeeded(body),
         "waiting_status": _role_waiting_status(body),
         "author": latest.get("author"),
     }

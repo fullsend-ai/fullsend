@@ -705,9 +705,10 @@ func newIssuesPostCommentCmd() *cobra.Command {
 		Use:   "post-comment",
 		Short: "Post a marked comment on an issue",
 		Long: `Posts a comment carrying a hidden marker on an issue. Every run
-adds a new comment at the end of the thread: nothing is edited in
-place and there are no collapsed "Previous run" sections — the thread
-itself is the history.
+adds a new comment at the end of the thread. The command itself never
+edits a comment in place; when the run that posted it completes, its
+status merges into that comment (one comment per run). There are no
+collapsed "Previous run" sections — the thread itself is the history.
 
 Works across GitHub, GitLab, and Jira via --tracker.
 
