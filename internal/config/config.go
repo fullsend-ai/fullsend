@@ -336,7 +336,8 @@ const (
 	// This is the default when labels: is omitted.
 	JiraLabelsEditors = "jira_editors"
 	// JiraLabelsAllowlist checks the label author against the jira
-	// provider's write and triage lists, like a slash command.
+	// provider's write and triage lists, like an issue being opened or
+	// edited.
 	JiraLabelsAllowlist = "allowlist"
 	// JiraLabelsProjectRoles resolves the label author's role from the
 	// Jira project role roster (needs the Administer Projects permission).
@@ -445,9 +446,10 @@ func (p *AuthorizationProvider) JiraEnvNames() []string {
 var validJiraEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // HasJiraLists reports whether the jira provider sets a write: or triage:
-// list, even an empty one. When it does, the lists are authoritative for
-// Jira actors (an actor they do not name is denied) and the Jira project
-// role roster is not consulted for them.
+// list, even an empty one. When it does, the lists decide every Jira event
+// that is not a comment and does not follow the labels: rule (an actor they
+// do not name is denied), and the Jira project role roster is not consulted
+// for those events.
 func (p *AuthorizationProvider) HasJiraLists() bool {
 	return p != nil && (p.Write != nil || p.Triage != nil)
 }

@@ -116,7 +116,7 @@ This table covers the most common trigger fields. For the complete field list �
 | `merged` | PR merged into target branch |
 | `marked_ready` | Draft PR marked ready for review |
 | `label_changed` | Label added or removed — check `event.transition.label.name` and `.action` (`"added"` or `"removed"`). On Jira the label whose add starts a run comes off when the run starts, so compare `.name` with exact names ([details](jira-integration.md#the-label-that-asks-for-a-run-comes-off)) |
-| `comment_added` | Comment posted — check `event.transition.comment.command` for slash commands |
+| `comment_added` | Comment posted — check `event.transition.comment.command` for slash commands. On Jira a comment starts no agent ([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)) |
 | `review_submitted` | PR review submitted — check `event.transition.review.state` (`"approved"`, `"changes_requested"`, `"commented"`, `"dismissed"`) |
 
 On GitHub, empty-body `commented` review submissions remain available to custom
@@ -221,8 +221,10 @@ built-in agent such as `code` does not change GitHub stage routing (see
 [Coexistence with built-in agents](#coexistence-with-built-in-agents)). GitLab
 sets the field on its events, but its built-in router does not evaluate
 `trigger` expressions. The Jira poller evaluates harness triggers for
-built-in agents too, so a `code.yaml` override there can restrict `/fs-code`
-to the author or the assignee; see
+built-in agents too, so a `code.yaml` override there can start the code agent
+only when the author or the assignee adds the `ready-to-code` label. A comment
+starts no agent on Jira, so the override tests the label, not a command
+([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). See
 [Jira integration](jira-integration.md#letting-the-assignee-start-code).
 
 ### Guarding optional fields with `has()`

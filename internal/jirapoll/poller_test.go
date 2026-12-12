@@ -2859,17 +2859,11 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "group-member-user",
-				AccountType: "atlassian",
-			},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "group-member-user", "ready-for-triage", now),
 	}
+	// Not a first poll, so the label is the issue's only new event.
+	setLastCheck(mc, "PROJ-123", "acme", "platform", now.Add(-30*time.Minute))
 
 	dir := t.TempDir()
 	outputPath := filepath.Join(dir, "dispatches.json")
@@ -2906,8 +2900,8 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 	}
 
 	// The stub matcher produces an agent="triage" record for every event.
-	// Verify at least one dispatch was produced (the comment from
-	// group-member-user). Role verification is done above via
+	// Verify at least one dispatch was produced (the label
+	// group-member-user added). Role verification is done above via
 	// roleMembership; the matcher stub does not carry actor-level payload.
 	var foundTriage bool
 	for _, d := range dispatches {
@@ -2957,13 +2951,8 @@ func TestRunPerActorGroupResolution_HighestPriorityWins(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dual-group-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "dual-group-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3018,13 +3007,8 @@ func TestRunPerActorGroupResolution_DirectPlusGroupPriority(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dev-and-admin-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "dev-and-admin-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3073,13 +3057,8 @@ func TestRunPerActorGroupResolution_NoGroupMatch(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "outsider-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "outsider-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3143,25 +3122,10 @@ func TestRunPerActorGroupResolution_APIError(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "direct-user", AccountType: "atlassian"},
-		},
-		{
-			ID:      "2",
-			Body:    "/fs-triage go too",
-			Created: now.Add(1 * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "group-user-fail", AccountType: "atlassian"},
-		},
-		{
-			ID:      "3",
-			Body:    "/fs-triage also go",
-			Created: now.Add(2 * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "group-user-ok", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("1", "direct-user", "ready-for-triage", now),
+		authTestLabelAdded("2", "group-user-fail", "ready-for-triage", now.Add(1*time.Second)),
+		authTestLabelAdded("3", "group-user-ok", "ready-for-triage", now.Add(2*time.Second)),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3210,13 +3174,8 @@ func TestRunPerActorGroupResolution_AllActorsAPIError(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "unknown-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("1", "unknown-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
