@@ -98,6 +98,10 @@ runner_env:                          # ⚠ Deprecated: use env.runner instead
 timeout_minutes: 20                  # Per-iteration budget (default 30); exported to
                                      # the sandbox as FULLSEND_TIMEOUT_MINUTES
 sandbox_timeout_seconds: 300         # 30-600
+max_cost_usd: 5.00                   # Hard cost cap in USD, checked against aggregated
+                                     # total_cost_usd across validation_loop retries;
+                                     # no further iteration starts once the cap is
+                                     # reached (default: 0 = unlimited)
 
 # ── Remote resources ──────────────────────────────────────────
 allowed_remote_resources:
@@ -712,6 +716,8 @@ A pi-format entry must also satisfy pi's own loader rule:
 
 **`max_runtime_fetches`** — Caps the number of runtime fetches per run. Only meaningful when `allow_runtime_fetch` is `true`.
 
+**`max_cost_usd`** — Hard cost cap in USD, checked against the run's aggregated `total_cost_usd` (summed across `validation_loop` retries). `0` (default) means unlimited; the value must be finite and non-negative. Two unrelated fields share this name: this one is the **harness `max_cost_usd`**, a mid-run hard stop that keeps a run from starting another iteration; the [eval-case `max_cost_usd` threshold](https://github.com/fullsend-ai/agents/blob/main/eval/README.md) in the agents repo's functional-test suite is a post-run judge that reads the finished run's `metrics.json` and fails the case, stopping nothing. They can be set independently, and neither reads the other. The cap is enforced between iterations — the runtime-agnostic boundary, since cost arrives as a runtime-reported aggregate (Claude Code reports it once, in the final result event of a completed iteration) and not every runtime has an in-flight budget control — so an iteration already in progress is not interrupted; Claude Code's native per-invocation `--max-budget-usd` flag is not used today. Enforcement relies on runtime-reported cost: an iteration that reports no cost is warned about but cannot be counted, and on codex — which reports no cost at all ([runtimes.md](../runtimes.md)) — the cap never trips. In `base:` composition the field is presence-aware: an absent field inherits the base's cap, while an explicit `0` in a child overrides an inherited cap with unlimited. `metrics.json` records `over_budget: true` only when the cap actually suppressed a retry, distinguishing "halted at budget" from a run that stopped for its own reasons or crashed. Decision record: [ADR 0097](../ADRs/0097-harness-max-cost-usd-budget-cap.md); field contract: [harness budget v1](../normative/harness-budget/v1/README.md).
+
 **`allow_ci_variable_credential`** — Set to `true` (default `false`) to print the GitLab CI/CD-variable credential line as info instead of a warning. Use it when a credential has no keyless replacement yet. Other forges ignore it. **Top level only**: a key under `overlays:`/`forge:` is silently ignored. **Not inherited** from `base:`, so a base harness cannot silence the warning for its children. For a stock agent, set it in a local child harness; see [Configuration with `base:` composition](../guides/user/customizing-agents.md#configuration-with-base-composition). For the message text and what counts, see [GitLab Role Credentials](../contributing/gitlab-role-credentials.md#provider-credentials-from-cicd-variables).
 
 **`api_servers`** — Planned host-side HTTP servers outside the sandbox, exposed to it via port forwarding; server startup is not yet implemented. The intended design would keep API credentials on the trusted runner rather than inside the sandbox. A relative `script` resolves like the other host-side scripts: a local harness's entry resolves against the `.fullsend` configuration root, and a `base:` harness fetched via URL has its entry fetched from the base's source — under the same `allowed_remote_resources` and integrity rules as the other base paths — with the composed harness naming the cached copy. A harness fetched directly from a URL, with no `base:`, also has its `script` entry fetched from its own source under the same rules. `fullsend lock` records the script as a dependency and lock replay restores it.
@@ -950,7 +956,14 @@ More-specific entries go last so they override broader defaults.
 | `input_source` | Child wins if set; inherited when absent only if the base sets `external`. Top-level only — an `input_source` key under `overlays:`/`forge:` is silently ignored |
 | `allow_forge_write` | NOT inherited (the child must declare its own). Top-level only — a key under `overlays:`/`forge:` is silently ignored |
 | `allow_ci_variable_credential` | NOT inherited (child must declare its own). Top-level only — a key under `overlays:`/`forge:` is silently ignored |
+| `max_cost_usd` | Child wins if **present**, not if non-empty: an explicit `0` overrides an inherited cap with unlimited; only an absent field inherits |
 | `allowed_remote_resources`, `allow_runtime_fetch`, `max_runtime_fetches` | NOT inherited (child must declare its own); however, the config-level `allowed_remote_resources` from repository-local configuration acts as a fallback for URL resolution and as the ceiling every harness-level `allowed_remote_resources` is validated against (see `allow_runtime_fetch` above) |
+
+`max_cost_usd` is the one scalar the first row does not cover: `0` is a real
+value there, not an empty one, so a child that means "unlimited" must say `0`
+and a child that means "inherit" must omit the field. Details in
+[`max_cost_usd`](#field-details) above and in the normative
+[harness budget v1](../normative/harness-budget/v1/README.md) contract.
 
 ## Referencing resources: local vs. remote
 
