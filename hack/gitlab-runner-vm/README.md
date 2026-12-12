@@ -984,7 +984,8 @@ images from these three repositories:
 - Only images named `ghcr.io/fullsend-ai/fullsend-runner`,
   `ghcr.io/fullsend-ai/fullsend-sandbox` or `ghcr.io/fullsend-ai/fullsend-code`
   (by tag or digest) are recorded and kept. Only Fullsend's release
-  workflows push to these repositories.
+  workflows push to these repositories. You can add repositories you trust
+  with `FULLSEND_PODMAN_RETAIN_EXTRA_REPOS` (see below).
 - The prune keeps the `FULLSEND_PODMAN_RETAIN_MAX` most recently used of
   these images, runner and sandbox images counted together, as long as
   their last use is within `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use
@@ -1001,6 +1002,36 @@ For such hubs, either pre-pull the releases in use and add them to the
 keep-file, or put a pull-through registry mirror in front of `ghcr.io`.
 Images pulled through a mirror under another name are not kept by the
 retention rule. List them in the keep-file instead.
+
+Some projects run their agents in their own sandbox image, for example a
+`fullsend-code` derivative with extra toolchains published to a private
+registry. By default the prune removes these after every job (#10364). To
+keep them like Fullsend's own images, list their repositories in
+`FULLSEND_PODMAN_RETAIN_EXTRA_REPOS`:
+
+- The value is a whitespace- or comma-separated list of exact image
+  repositories, such as `registry.example.com/team/image`. Each needs a
+  registry host (with a dot or a port, or `localhost`) and a path, with no
+  tag, digest or wildcard.
+- The executor scripts record, and the prune keeps, `<repo>:<tag>` and
+  `<repo>@<digest>` images from each listed repository.
+  Matching is exact: `registry.example.com/team/image` does not match
+  `registry.example.com/team/image-other` or `registry.example.com/team`.
+- Listed repositories share `FULLSEND_PODMAN_RETAIN_MAX` and
+  `FULLSEND_PODMAN_RETAIN_HOURS` with Fullsend's images, most recently used
+  first, and low-disk eviction still removes the least recently used image
+  first. The setting cannot raise disk use above those limits.
+- If any entry is malformed, a warning is logged and the whole setting is
+  ignored, so only Fullsend's images are kept. The job and the prune do not
+  fail.
+- An image referenced by a moving tag such as `:latest` is still checked
+  against its registry when the gateway pulls it, but unchanged layers are
+  not downloaded again.
+
+Listing a repository is a trust decision. The executor does not check the
+provenance of these images, so list only repositories you control or
+trust. Set the same value for the timer and the `gitlab-runner` service
+(see the table below).
 
 `prepare.sh` also bounds the job image pull with
 `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, 900 (15 minutes) by default. A pull
@@ -1056,6 +1087,7 @@ for the user unit and in the `gitlab-runner` service's environment.
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
 | `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner and sandbox images used within this many hours (see [Recently used Fullsend images](#recently-used-fullsend-images)). `0` disables retention, and so does a non-numeric value. |
 | `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner and sandbox images together, the most recently used first. `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_EXTRA_REPOS` | (empty) | Whitespace- or comma-separated list of exact image repositories (for example `registry.example.com/team/image`) whose recently used images are recorded and kept like Fullsend's, within the same `FULLSEND_PODMAN_RETAIN_MAX` and `FULLSEND_PODMAN_RETAIN_HOURS`. A malformed entry makes the whole setting ignored, with a warning. These images are not provenance-checked, so list only repositories you control or trust (see [Recently used Fullsend images](#recently-used-fullsend-images)). Set the same value for the timer and the executor scripts. |
 | `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them for runner images and `cleanup.sh` for the job's sandbox images; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
 
 The pull timeout applies to `prepare.sh` only:

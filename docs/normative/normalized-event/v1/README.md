@@ -221,11 +221,10 @@ cross-field equality.
 
 For `comment_added`, adapters extract `command` and `instruction` from the
 **raw** comment body before applying the 4096-character truncation stored in
-`comment.body` (a `/fs-*` command body is exempt on the GitLab target: the
-Jira source carries it whole past the cap there so the dispatch door can
-measure and refuse it, while the GitHub target keeps the cap for command
-bodies too — its transport has no chunk budget; JSON Schema `maxLength` counts
-Unicode code points). This keeps slash-command routing and
+`comment.body` (on the GitLab target the Jira source carries a `/fs-*` command
+body whole past the cap, while the GitHub target keeps the cap for command
+bodies too: see [Jira poll adapter](jira-poll-adapter.md); JSON Schema
+`maxLength` counts Unicode code points). This keeps slash-command routing and
 fix instructions intact even when the stored body is truncated for transport.
 
 This moves instruction extraction from downstream workflow steps (e.g.
@@ -586,10 +585,9 @@ as a full NormalizedEvent. Both forms carry the note body at
 the `/fs-fix` instruction and the retro comment.
 
 A body that starts with `/fs-` is carried untruncated through this door, and
-dispatch fails closed when the payload exceeds the chunk budget; the
-Jira-sourced GitHub target keeps the 4096-code-point adapter cap for command
-bodies instead, its transport having no chunk budget. Any other body is bounded to 270
-Unicode code points, with a truncation marker appended when it is cut. The
+dispatch fails closed when the payload exceeds the chunk budget. Any other
+body is bounded to 270 Unicode code points, with a truncation marker appended
+when it is cut. The
 bound came down from the 800 of earlier releases. The chunk budget is the sum
 of every attacker-controlled field plus the config: an escape-heavy body, a
 full labels bound and maximal — separately bounded — branch refs,

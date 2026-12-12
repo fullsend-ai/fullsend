@@ -68,10 +68,10 @@ type Poller struct {
 // New creates a Jira Poller with the given options.
 func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.MaxDispatchesPerCycle <= 0 {
-		opts.MaxDispatchesPerCycle = 100
+		opts.MaxDispatchesPerCycle = config.DefaultJiraPollMaxDispatchesPerCycle
 	}
 	if opts.FirstPollBackfillWindow <= 0 {
-		opts.FirstPollBackfillWindow = 24 * time.Hour
+		opts.FirstPollBackfillWindow = time.Duration(config.DefaultJiraPollBackfillWindowHours) * time.Hour
 	}
 	if opts.CycleTimeLimit <= 0 {
 		opts.CycleTimeLimit = 5 * time.Minute
@@ -160,8 +160,8 @@ func (p *Poller) Run(ctx context.Context) error {
 	// serves only with the Administer Projects permission) are not loaded
 	// here. processIssue loads an issue project's roster on first use,
 	// only when an event needs project-role resolution (see roleSourceFor),
-	// so a setup whose jira authorization entry uses the lists, or only
-	// label triggers under the jira_editors rule, never calls it. A load
+	// so a setup whose jira authorization entry does not select
+	// labels: project_roles never calls it. A load
 	// FAILURE for any project fails the whole cycle (see
 	// ensureRoleStructure), leaving checkpoints untouched so the next cron
 	// run retries.
@@ -860,9 +860,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.eventsMatchErrors++
 				continue
 			}
-			// Only an event that looks like a request (a /fs-* command
-			// or a label change) feeds the no-match warning; an ordinary
-			// comment is expected to match no agent.
+			// Only an event that looks like a request (a label change)
+			// feeds the no-match warning; a comment matches no agent on
+			// Jira.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}

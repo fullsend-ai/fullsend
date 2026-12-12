@@ -830,6 +830,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	if selErr != nil {
 		printer.StepWarn(fmt.Sprintf("Could not select every GitLab repo for trigger account recovery: %v", selErr))
 	}
+	// The selected GitLab projects are known now, so the unset-control-tags
+	// check can look for an untagged runner per project (#9529). It only reads.
+	for _, w := range repos.GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, gitlabRepos) {
+		printer.StepWarn(w)
+	}
 	for _, gr := range gitlabRepos {
 		key := gr.Owner + "/" + gr.Repo
 		fc, fcErr := clients.ConfigFor(repos.ForgeGitLab)

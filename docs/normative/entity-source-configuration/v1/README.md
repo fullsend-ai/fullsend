@@ -228,7 +228,10 @@ The current Jira event poller (`fullsend jira-poll` and its managed poll
 resources) is not entity-driven discovery. It selects every supported Jira
 source whose `discovery` is enabled, whether translated from `tracker.jira` or
 declared under `entity_sources`, independently of `agents[].entities`
-bindings, and forwards each Jira event to the agents whose triggers accept it.
+bindings, and forwards each Jira event, except a comment, which starts no
+agent on Jira
+([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)), to
+the agents whose triggers accept it.
 Binding a source only to an auxiliary slot, or to no slot, therefore does not
 exclude it from event polling. A lookup-only source that must not take part in
 event polling MUST set `discovery: false`. The selected sources MUST share one
