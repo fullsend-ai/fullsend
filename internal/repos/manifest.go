@@ -2116,6 +2116,57 @@ func GitLabControlRunnerTagsUnsetWarning(m *Manifest) string {
 		"Set control_runner_tags, for example: fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'"
 }
 
+// GitLabControlRunnerTagsUnsetWarnings refines
+// GitLabControlRunnerTagsUnsetWarning with a per-project runner lookup. It
+// returns nothing when the manifest does not combine agent_runner_tags with
+// unset control_runner_tags, or when every target project has an online,
+// unpaused runner that accepts untagged jobs, since untagged control jobs
+// then start. A project with no such runner gets its own warning. When the
+// lookup cannot answer (no GitLab client, a client without runner lookup, an
+// API error such as a 403) or there is no target project, it falls back to
+// the manifest-level warning, once.
+func GitLabControlRunnerTagsUnsetWarnings(ctx context.Context, m *Manifest, clients ForgeClientFactory, targets []ResolvedRepo) []string {
+	fallback := GitLabControlRunnerTagsUnsetWarning(m)
+	if fallback == "" {
+		return nil
+	}
+	var projects []ResolvedRepo
+	for _, rr := range targets {
+		if rr.Forge == ForgeGitLab {
+			projects = append(projects, rr)
+		}
+	}
+	if len(projects) == 0 || clients == nil {
+		return []string{fallback}
+	}
+	fc, err := clients.ConfigFor(ForgeGitLab)
+	if err != nil {
+		return []string{fallback}
+	}
+	inspector, ok := fc.Client.(forge.GitLabRunnerInspector)
+	if !ok {
+		return []string{fallback}
+	}
+
+	var warnings []string
+	lookupFailed := false
+	for _, rr := range projects {
+		has, err := inspector.ProjectHasUntaggedRunner(ctx, rr.Owner, rr.Repo)
+		if err != nil {
+			lookupFailed = true
+			continue
+		}
+		if !has {
+			warnings = append(warnings, fmt.Sprintf("gitlab.agent_runner_tags is set but gitlab.control_runner_tags is not, and no runner available to %s/%s accepts untagged jobs, so control-plane jobs (poll and dispatcher) rendered with tags: [] will never start. "+
+				"Set control_runner_tags, for example: fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'", rr.Owner, rr.Repo))
+		}
+	}
+	if lookupFailed {
+		warnings = append(warnings, fallback)
+	}
+	return warnings
+}
+
 func rejectGitHubRunnerTags(p *PlatformConfig) error {
 	switch {
 	case len(p.AgentRunnerTags) > 0:

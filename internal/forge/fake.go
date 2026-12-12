@@ -16,6 +16,7 @@ var _ Client = (*FakeClient)(nil)
 var _ GitHubExtensions = (*FakeClient)(nil)
 var _ GitLabExtensions = (*FakeClient)(nil)
 var _ ProjectLeaser = (*FakeClient)(nil)
+var _ GitLabRunnerInspector = (*FakeClient)(nil)
 
 // fakeUpstreamAnyRefFiles returns the files NewFakeClient serves at every
 // ref: the upstream fullsend-ai/fullsend repository declares the current
@@ -474,9 +475,15 @@ type FakeClient struct {
 	DeletedOrgVariables []string // "org/name"
 	CreatedIssues       []CreatedIssueRecord
 	// TitleSearches records every SearchIssuesByTitle query, in call order.
-	TitleSearches           []IssueTitleQuery
-	UpdatedComments         []UpdatedCommentRecord
-	GetNoteOnParentCalls    []NoteOnParentRecord
+	TitleSearches        []IssueTitleQuery
+	UpdatedComments      []UpdatedCommentRecord
+	GetNoteOnParentCalls []NoteOnParentRecord
+	// UntaggedRunnerProjects maps "owner/repo" to the answer
+	// ProjectHasUntaggedRunner returns for it; a project not listed has no
+	// untagged runner. ProjectRunnerLookups records every lookup, in call
+	// order, as "owner/repo".
+	UntaggedRunnerProjects  map[string]bool
+	ProjectRunnerLookups    []string
 	UpdateNoteOnParentCalls []NoteOnParentRecord
 	MinimizedComments       []MinimizedCommentRecord
 	AddedReactions          []ReactionRecord
@@ -1999,6 +2006,19 @@ func (f *FakeClient) GetNoteOnParent(_ context.Context, owner, repo, parentType 
 		}
 	}
 	return nil, fmt.Errorf("%w: comment %d", ErrNotFound, noteID)
+}
+
+// ProjectHasUntaggedRunner implements GitLabRunnerInspector from
+// UntaggedRunnerProjects.
+func (f *FakeClient) ProjectHasUntaggedRunner(_ context.Context, owner, repo string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := owner + "/" + repo
+	f.ProjectRunnerLookups = append(f.ProjectRunnerLookups, key)
+	if e := f.err("ProjectHasUntaggedRunner"); e != nil {
+		return false, e
+	}
+	return f.UntaggedRunnerProjects[key], nil
 }
 
 // UpdateNoteOnParent implements GitLabExtensions. See GetNoteOnParent.

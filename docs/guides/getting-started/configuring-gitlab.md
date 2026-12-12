@@ -2108,7 +2108,7 @@ tag-restricted with no untagged pool, set `gitlab.control_runner_tags`
 explicitly or the poll job will sit pending indefinitely. `repos install`
 and `repos status` print an advisory warning when
 `gitlab.agent_runner_tags` is set but `gitlab.control_runner_tags` is not
-(see
+and no runner available to the project accepts untagged jobs (see
 [GitLab control runner tags unset](../../cli/repos.md#gitlab-control-runner-tags-unset)).
 Set it to the
 tag of your instance's general-purpose shared runners, and set both

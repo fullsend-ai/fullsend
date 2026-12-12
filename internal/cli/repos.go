@@ -741,9 +741,6 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	if w := repos.GitLabRunnerTagOverlapWarning(manifest); w != "" {
 		printer.StepWarn(w)
 	}
-	if w := repos.GitLabControlRunnerTagsUnsetWarning(manifest); w != "" {
-		printer.StepWarn(w)
-	}
 
 	// Forgejo selectors resolve first: an ambiguous, unknown-alias or
 	// undeclared selector fails before any credential lookup or write.
@@ -832,6 +829,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	gitlabRepos, selErr := repos.SelectedGitLabRepos(ctx, manifest, clients, opts.repoFilter)
 	if selErr != nil {
 		printer.StepWarn(fmt.Sprintf("Could not select every GitLab repo for trigger account recovery: %v", selErr))
+	}
+	// The selected GitLab projects are known now, so the unset-control-tags
+	// check can look for an untagged runner per project (#9529). It only reads.
+	for _, w := range repos.GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, gitlabRepos) {
+		printer.StepWarn(w)
 	}
 	for _, gr := range gitlabRepos {
 		key := gr.Owner + "/" + gr.Repo

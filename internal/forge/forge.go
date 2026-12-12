@@ -2087,6 +2087,20 @@ type GitHubExtensions interface {
 	GetOrgMembership(ctx context.Context, org, username string) (OrgMembership, error)
 }
 
+// GitLabRunnerInspector reports whether a GitLab project has a runner that
+// can pick up untagged jobs. Callers type-assert to it; only the GitLab
+// client implements it.
+type GitLabRunnerInspector interface {
+	// ProjectHasUntaggedRunner reports whether an online, unpaused runner
+	// that accepts untagged jobs (run_untagged) is available to the
+	// project. Instance runners count only while the project has shared
+	// runners enabled, and group runners only while it has group runners
+	// enabled. It needs only project Maintainer access. Any lookup failure
+	// (API error, 403) is returned as an error so the caller can fall back
+	// to an advisory, not a verdict.
+	ProjectHasUntaggedRunner(ctx context.Context, owner, repo string) (bool, error)
+}
+
 // GitLabExtensions provides GitLab-specific operations that are not part
 // of the cross-forge Client interface. Callers type-assert to this
 // interface when they already know a note's parent noteable (issue or

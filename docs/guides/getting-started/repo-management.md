@@ -833,8 +833,9 @@ Status also warns when every `gitlab.control_runner_tags` entry is also in
 output and adds no drift. See
 [GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
 Status also warns when `gitlab.agent_runner_tags` is set but
-`gitlab.control_runner_tags` is not, because control-plane jobs then render
-untagged. See
+`gitlab.control_runner_tags` is not and a project has no runner that accepts
+untagged jobs, because control-plane jobs then render untagged and never
+start. See
 [GitLab control runner tags unset](../../cli/repos.md#gitlab-control-runner-tags-unset).
 
 Use `--json` for machine-readable output:

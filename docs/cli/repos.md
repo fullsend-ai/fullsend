@@ -970,10 +970,28 @@ tooling. The agent job keeps working, so the failure is easy to miss. Set
 fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'
 ```
 
+The check looks for a runner that can take untagged jobs, once per selected
+GitLab project, and warns only when there is none:
+
+1. It reads the project's `shared_runners_enabled` and `group_runners_enabled`
+   settings (`GET /projects/:id`).
+2. It lists the runners available to the project (`GET /projects/:id/runners`).
+   It skips runners that are offline or paused, instance runners while shared
+   runners are disabled, and group runners while group runners are disabled.
+3. It reads each remaining runner (`GET /runners/:id`) until one has
+   `run_untagged` set, and stops at the first.
+
+If such a runner exists, nothing is printed for the project. If none exists,
+the warning says that no runner available to that project accepts untagged
+jobs, so the poll and dispatcher jobs will never start. If the lookup fails
+(an API error or a 403), the warning falls back to the conditional text above,
+printed once. The calls need only project Maintainer access. When no GitLab
+project is selected, the conditional warning is printed without a lookup.
+
 The check is a warning, not an error, because untagged control jobs are the
 intended default on instances with a general-purpose untagged runner pool.
-Install continues either way. [`repos status`](#repos-status) reports the same
-condition.
+Install continues either way. [`repos status`](#repos-status) runs the same
+check.
 
 ### Flags
 
@@ -1957,7 +1975,9 @@ it in `warnings`. The warning does not count as drift and does not change the
 exit code.
 
 When `gitlab.agent_runner_tags` is set but `gitlab.control_runner_tags` is not,
-status prints a `WARNING:` line that control-plane jobs render untagged (see
+status looks for a runner that accepts untagged jobs for each selected GitLab
+project and prints a `WARNING:` line for each project that has none, or the
+conditional warning once when the lookup fails (see
 [GitLab control runner tags unset](#gitlab-control-runner-tags-unset)). It is
 reported in `warnings` the same way and does not count as drift.
 

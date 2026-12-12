@@ -207,9 +207,6 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 	if w := GitLabRunnerTagOverlapWarning(manifest); w != "" {
 		warnings = append(warnings, w)
 	}
-	if w := GitLabControlRunnerTagsUnsetWarning(manifest); w != "" {
-		warnings = append(warnings, w)
-	}
 	if len(repoFilter) > 0 {
 		// Select exactly what repos install selects, including concrete
 		// glob-covered repositories that glob expansion does not list. A
@@ -220,6 +217,10 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 			return nil, err
 		}
 	}
+
+	// Runner lookup runs after selection so it covers exactly the projects
+	// status reports on.
+	warnings = append(warnings, GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, resolved)...)
 
 	if maxConcurrency < 1 {
 		maxConcurrency = 8
