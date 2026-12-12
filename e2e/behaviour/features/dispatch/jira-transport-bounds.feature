@@ -1,3 +1,4 @@
+@layer:tracker @only:jira
 Feature: Jira dispatch transport bounds
 
   The GitLab dispatch transport bounds what an agent run sees: state.labels

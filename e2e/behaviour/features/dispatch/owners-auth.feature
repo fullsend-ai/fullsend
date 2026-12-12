@@ -1,3 +1,4 @@
+@layer:tracker
 Feature: OWNERS file authorization for bash routing
 
   Verify that the OWNERS-file authorization path fires when
