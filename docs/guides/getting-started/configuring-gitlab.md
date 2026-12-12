@@ -2222,6 +2222,20 @@ a hub, see the
 [GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
 README.
 
+Each poll mode (slash, event and Jira) runs in its own resource group, so
+while the control runners are busy, every schedule tick queues another
+poll pipeline behind the one waiting for a runner. When a poll job
+starts, it cancels the poll jobs of the same mode that are still queued
+(never running ones), because its own run already covers everything
+since that mode's last poll. Those jobs show as canceled in the pipeline
+list. If the Poller cannot list or cancel them, the poll still runs and
+the queued polls run after it, as they did before. Leave headroom on the
+control runner tag for the poll jobs and the webhook dispatcher
+pipelines, or give them their own tag with `gitlab.control_runner_tags`.
+For runner-constrained installs, [Off-system
+polling](#off-system-polling) takes polling off the GitLab runners
+entirely.
+
 ### Runner image version
 
 The poll, webhook dispatcher, and agent jobs
