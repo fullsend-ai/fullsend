@@ -74,6 +74,12 @@ type mockClient struct {
 	listChangelogCalls map[string]int // issueKey -> ListChangelog calls
 	propertySetCalls   map[string]int // issueKey -> SetEntityProperty calls
 
+	removedLabels  []string // one "KEY label" per RemoveIssueLabel call
+	removeLabelErr error    // returned by every RemoveIssueLabel call
+	// removeLabelHook, when set, answers RemoveIssueLabel instead of
+	// removeLabelErr.
+	removeLabelHook func(ctx context.Context) error
+
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
 	// to simulate a concurrent writer changing the stored property
@@ -269,6 +275,14 @@ func (m *mockClient) GetUserGroups(_ context.Context, accountID string) ([]jira.
 		return m.userGroups[accountID], nil
 	}
 	return nil, nil
+}
+
+func (m *mockClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	m.removedLabels = append(m.removedLabels, issueIDOrKey+" "+label)
+	if m.removeLabelHook != nil {
+		return m.removeLabelHook(ctx)
+	}
+	return m.removeLabelErr
 }
 
 // stubMatcher implements EventMatcher for testing. It returns a

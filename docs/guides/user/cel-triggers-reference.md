@@ -140,8 +140,8 @@ trigger: >
     && event.transition.label.action == "added"
 ```
 
-On Jira, fullsend removes the label that started a run as the run starts. See
-[The label that asks for a run comes
+On Jira, fullsend removes the label that started a run as the run starts, and
+the label of a request it refuses. See [The label that asks for a run comes
 off](jira-integration.md#the-label-that-asks-for-a-run-comes-off). So on Jira,
 with a trigger that matches any added label, or any name that starts with a
 prefix, each label the trigger matches comes off. Name each label exactly, as

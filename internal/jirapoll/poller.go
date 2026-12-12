@@ -372,6 +372,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// the next cycle re-detects the same activity and emits duplicates,
 	// which should not masquerade as a clean run.
 	var advanceErrors, advanceAttempts int
+	var committed []pendingCheckpoint
 	for _, pc := range pending {
 		if pc.t.IsZero() || pc.dispatchFailed {
 			continue
@@ -380,8 +381,11 @@ func (p *Poller) Run(ctx context.Context) error {
 		if err := p.advanceLastCheck(ctx, pc.issueKey, pc.t); err != nil {
 			log.Printf("WARNING: advancing lastCheck for %s: %v", pc.issueKey, err)
 			advanceErrors++
+			continue
 		}
+		committed = append(committed, pc)
 	}
+	p.removeRefusedLabels(ctx, committed)
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
 		len(candidates), len(active), len(pending), len(p.dispatches))
@@ -414,6 +418,10 @@ type pendingCheckpoint struct {
 	eventsInvalid     int              // events skipped because they failed validation
 	eventsMatchErrors int              // events dropped because matcher.Match errored
 	unmatched         []unmatchedEvent // request-like events that matched no agent
+
+	// Label requests the matcher refused. Run removes their labels after
+	// it commits t, and not at all when it does not commit t.
+	refusedLabels []refusedLabel
 }
 
 // maxRolePriority is the highest value jira.RolePriority can return
@@ -771,6 +779,10 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 
 	// Deduplicate.
 	events := deduplicate(result.events)
+	// Read each label's last change before bots' events are dropped: a
+	// refused label request is answered only when nothing changed the
+	// label after it, a bot or fullsend itself included.
+	lastChanged := labelsLastChanged(events)
 
 	// Filter bot events (app accounts, automation display names, and
 	// the authenticated poller account).
@@ -865,6 +877,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 			// Jira.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
+				if !lastChanged[event.ChangedLabel].After(event.UpdatedAt) {
+					p.noteRefusal(&pc, &ne)
+				}
 			}
 			for _, record := range matched {
 				records = append(records, issueRecord{record: record, at: event.UpdatedAt})

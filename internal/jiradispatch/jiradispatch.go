@@ -71,6 +71,44 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 	return records, nil
 }
 
+var _ jirapoll.RefusalReporter = (*Matcher)(nil)
+
+// RefusedAgents names the agents whose trigger matches a person's Jira
+// label add but whose role threshold the person does not meet, so the
+// poller can remove the label as its answer to the refused request (ADR
+// 0096). A label that no trigger matches is not a request and stays on, as
+// does a label added by a bot or by an actor whose role lookup failed. It
+// evaluates only the agents the actor may not start, so it is for an event
+// Match returned no record for: when the actor may start an agent the label
+// matches, the run removes the label instead.
+func (m *Matcher) RefusedAgents(event *normevent.Event) ([]string, error) {
+	if event.Source.System != normevent.SystemJira ||
+		event.Transition.Label == nil || event.Transition.Label.Action != "added" ||
+		event.Actor.Kind != normevent.ActorHuman ||
+		(event.Actor.RoleVerified != nil && !*event.Actor.RoleVerified) {
+		return nil, nil
+	}
+	var refused []harnessdispatch.TriggeredHarness
+	for _, h := range m.Candidates {
+		role := ""
+		if h.Harness != nil {
+			role = h.Harness.Role
+		}
+		if !harnessdispatch.IsHarnessAuthorizedWith(event, role, m.Auth) {
+			refused = append(refused, h)
+		}
+	}
+	matched, err := harnessdispatch.MatchHarnesses(refused, event)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, h := range matched {
+		names = append(names, h.Name)
+	}
+	return names, nil
+}
+
 // EventPipelineDispatcher is the GitLab dispatch surface the record
 // dispatcher needs; poll.Poller implements it.
 type EventPipelineDispatcher interface {
