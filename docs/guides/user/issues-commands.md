@@ -45,7 +45,7 @@ commands when:
 The Jira commands take every non-secret setting from the
 [`tracker.jira`](../../reference/config-reference.md#trackerjira-connection-and-polling-settings)
 mapping in the config.yaml under `--fullsend-dir`. There are no Jira URL or
-email flags and no `JIRA_*` environment variables:
+email flags, and no `JIRA_*` environment variables that set them:
 
 ```yaml
 tracker:
@@ -63,6 +63,11 @@ tracker:
   `https://api.atlassian.com`. Issue links in the output use `base_url`.
 - `project` is the repository's primary project and the default
   `--project`.
+- The site's cloud ID is looked up from `base_url` without credentials.
+  Under `fullsend run`, for example in a post-script, the cloud ID in the
+  `JIRA_API_URL` the run exported is reused instead, when `JIRA_BASE_URL`
+  matches `base_url` and `JIRA_API_URL` is under `api_url`. These
+  variables never change which site or gateway is called.
 - `issues create`, `issues transition`, `issues add-label`,
   `issues remove-label`, `issues add-component`,
   `issues remove-component`, and `issues set-fields` may target only `project` or a project listed
