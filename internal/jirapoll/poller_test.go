@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -296,33 +297,35 @@ func (m *stubMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispat
 }
 
 func TestNew(t *testing.T) {
+	wantMax := config.DefaultJiraPollMaxDispatchesPerCycle
+	wantWindow := time.Duration(config.DefaultJiraPollBackfillWindowHours) * time.Hour
 	mc := newMockClient()
 	p := New(mc, nil, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if p.opts.MaxDispatchesPerCycle != 100 {
-		t.Errorf("MaxDispatchesPerCycle = %d, want default 100", p.opts.MaxDispatchesPerCycle)
+	if p.opts.MaxDispatchesPerCycle != wantMax {
+		t.Errorf("MaxDispatchesPerCycle = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
 	}
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
-	if p.opts.FirstPollBackfillWindow != 24*time.Hour {
-		t.Errorf("FirstPollBackfillWindow = %v, want default 24h", p.opts.FirstPollBackfillWindow)
+	if p.opts.FirstPollBackfillWindow != wantWindow {
+		t.Errorf("FirstPollBackfillWindow = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
 	}
 	// A limit below zero gets the default too. Otherwise every read would
 	// start past its deadline, and a cycle would stop before its first issue.
 	// A window below zero would make a search Jira rejects, updated >= "--1h".
 	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour})
-	if p.opts.MaxDispatchesPerCycle != 100 {
-		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the default 100", p.opts.MaxDispatchesPerCycle)
+	if p.opts.MaxDispatchesPerCycle != wantMax {
+		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
 	}
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits below zero = %v per cycle, %v per issue; want the defaults", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
-	if p.opts.FirstPollBackfillWindow != 24*time.Hour {
-		t.Errorf("FirstPollBackfillWindow below zero = %v, want the default 24h", p.opts.FirstPollBackfillWindow)
+	if p.opts.FirstPollBackfillWindow != wantWindow {
+		t.Errorf("FirstPollBackfillWindow below zero = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
 	}
 }
 

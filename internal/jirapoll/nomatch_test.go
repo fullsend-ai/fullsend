@@ -71,11 +71,11 @@ func noMatchClient(body string) *mockClient {
 	return mc
 }
 
-// TestRun_WarnsWhenSelectedWorkMatchesNoAgent covers the per-cycle
-// diagnostic for #9503 on both target forges: a cycle that selects an
+// TestRun_WarnsWhenServedWorkMatchesNoAgent covers the per-cycle
+// diagnostic for #9503 on both target forges: a cycle that serves an
 // issue whose events match no agent writes a ::warning:: naming the issue
 // key, the event and the agents considered.
-func TestRun_WarnsWhenSelectedWorkMatchesNoAgent(t *testing.T) {
+func TestRun_WarnsWhenServedWorkMatchesNoAgent(t *testing.T) {
 	for _, target := range []string{TargetForgeGitHub, TargetForgeGitLab} {
 		t.Run(target, func(t *testing.T) {
 			out := captureAnnotations(t)
@@ -156,11 +156,11 @@ func TestRun_NoMatchWarningSkipped(t *testing.T) {
 		})
 	}
 
-	t.Run("no events on the selected issue", func(t *testing.T) {
+	t.Run("no events on the served issue", func(t *testing.T) {
 		out := captureAnnotations(t)
 		captureLog(t)
 		// The issue changed a minute after its lastCheck, so the activity
-		// filter keeps it and the cycle selects it, but it has no comment
+		// filter keeps it and the cycle serves it, but it has no comment
 		// or label change to evaluate.
 		mc := noMatchClient("/fs-code")
 		mc.comments = map[string][]jira.Comment{}
