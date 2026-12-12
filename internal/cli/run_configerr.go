@@ -19,11 +19,9 @@ import (
 // status notifier is set up, so the PR or issue only ever saw a generic
 // "Interrupted" comment and the config error stayed in the job log.
 //
-// The harness (and so its role) is not loaded yet, so the agent name is
-// used as the minting role, matching the fallback reconcile-status uses
-// when the harness role was never relayed. Jira-sourced runs are skipped:
-// their status routing comes from the normalized event, which is resolved
-// after config loading. All failures here are warnings only.
+// Jira-sourced runs are skipped: their status routing comes from the
+// normalized event, which is resolved after config loading. All failures
+// here are warnings only.
 func reportConfigLoadFailure(ctx context.Context, agentName, fullsendDir, forgeFlag, eventFile string, sOpts statusOpts, runnerSecrets map[string]string, loadErr error, printer *ui.Printer) {
 	if loadErr == nil || sOpts.statusRepo == "" || sOpts.statusNum <= 0 {
 		return
@@ -37,27 +35,41 @@ func reportConfigLoadFailure(ctx context.Context, agentName, fullsendDir, forgeF
 		printer.StepWarn("Config load failure not posted: " + err.Error())
 		return
 	}
+	// The detail lands on the issue or PR, where Actions log masking does
+	// not apply, so it gets the same redaction as the regular completion.
+	detail := redactFeedback("fullsend config could not be loaded, agent did not run: "+loadErr.Error(), runnerSecrets)
+	reportRunStoppedEarly(ctx, agentName, fullsendDir, forgePlatform, sOpts, detail, "Config load failure", printer)
+}
+
+// reportRunStoppedEarly posts a start and a failure status comment carrying
+// detail for a run that stops before the regular status notifier is set
+// up. what names the stop in the printed messages.
+//
+// The harness (and so its role) is not loaded yet, so the agent name is
+// used as the minting role, as reconcile-status does when neither the
+// harness role nor a role input reached it. All failures here are
+// warnings only.
+func reportRunStoppedEarly(ctx context.Context, agentName, fullsendDir, forgePlatform string, sOpts statusOpts, detail, what string, printer *ui.Printer) {
+	if sOpts.statusRepo == "" || sOpts.statusNum <= 0 {
+		return
+	}
 	notifier, err := setupStatusNotifier(fullsendDir, agentName, forgePlatform, sOpts, printer)
 	if err != nil {
-		printer.StepWarn("Config load failure not posted: " + err.Error())
+		printer.StepWarn(what + " not posted: " + err.Error())
 		return
 	}
 
 	description := titleCase(strings.ReplaceAll(agentName, "-", " "))
-	// The detail lands on the issue or PR, where Actions log masking does
-	// not apply, so it gets the same redaction as the regular completion.
-	detail := redactFeedback("fullsend config could not be loaded, agent did not run: "+loadErr.Error(), runnerSecrets)
-
 	pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	if err := notifier.PostStart(pCtx, description); err != nil {
 		printer.StepWarn("Failed to post start status: " + err.Error())
 	}
 	if err := notifier.PostCompletionWithDetail(pCtx, description, "failure", detail); err != nil {
-		printer.StepWarn("Failed to post config load failure status: " + err.Error())
+		printer.StepWarn("Failed to post " + strings.ToLower(what) + " status: " + err.Error())
 		return
 	}
-	printer.StepDone("Posted config load failure status comment")
+	printer.StepDone("Posted " + strings.ToLower(what) + " status comment")
 }
 
 // configErrEventClaimsJira reports whether the run's event (from

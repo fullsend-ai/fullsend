@@ -476,6 +476,29 @@ variables is deployed.
 | `clearing stale iteration deadline (iteration N): ...` | The write failed and the previous iteration's file could not be removed either. The run stops rather than let the agent read a stale deadline. | Same as above. |
 | `FULLSEND_ITERATION_DEADLINE` unset inside the agent | The agent's shell was started without sourcing `/sandbox/workspace/.env`. | Runtimes that fullsend ships always load it; a custom command must do the same. |
 
+## Kill switch
+
+`fullsend run` reads `kill_switch` from the layered config it loads
+(`config.yaml` over `config.base.yaml`). It also reads the config that
+runtime selection uses, which can be the sibling `.fullsend/` config when
+`--fullsend-dir` has no `config.yaml`. If the switch is on in either, the
+run stops before it resolves the harness and fails with
+`kill switch active; set kill_switch: false in config.yaml to resume`.
+
+Before it stops, the run tries to post that reason as a failure status
+comment when `--status-repo` and `--status-number` are set. A Jira-sourced
+run posts it on the Jira work item; other runs post it on the issue or pull
+request. Like the run's other status comments, this one follows the config
+in `--fullsend-dir`, including its `status_notifications`. On GitHub,
+`fullsend run` mints the comment's token for the agent name. If that name is
+not a mint role, as for a custom agent, the comment is not posted and the
+reason stays in the job log.
+
+The dispatch workflows and the Jira poller also check the switch before they
+start a run. The check in `fullsend run` stops a run that a pipeline starts
+without them. On GitHub, turning the switch on does not stop a run that is
+already dispatched: cancel that run in GitHub Actions.
+
 ## Preflight check
 
 A harness can gate host dependencies before the run starts with a top-level
