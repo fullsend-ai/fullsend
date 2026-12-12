@@ -109,6 +109,7 @@ func verifyGitBlobID(blobID string, data []byte) error {
 	var h hash.Hash
 	switch len(blobID) {
 	case sha1.Size * 2:
+		// nosemgrep: go.lang.security.audit.crypto.use-of-sha1
 		h = sha1.New() //nolint:gosec // git object ID format, not a security primitive here.
 	case sha256.Size * 2:
 		h = sha256.New()
