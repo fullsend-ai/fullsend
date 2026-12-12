@@ -40,3 +40,35 @@ func TestInfraClassQuickTunnelRateLimited(t *testing.T) {
 		})
 	}
 }
+
+// TestInfraClassVaultServerTunnelDownRequired pins that, with
+// BEHAVIOUR_OPENBAO=true, a quick-tunnel service failure that outlasts
+// the delayed retry still fails StartVaultServer as infrastructure
+// instead of skipping the Vault scenarios (#10375).
+func TestInfraClassVaultServerTunnelDownRequired(t *testing.T) {
+	server, skip, err := install.StartVaultServerTunnelDownForTest(t, "true")
+	require.Error(t, err)
+	assert.Nil(t, server)
+	assert.Empty(t, skip)
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+
+	server, skip, err = install.StartVaultServerTunnelDownForTest(t, "")
+	require.NoError(t, err, "auto mode skips instead")
+	assert.Nil(t, server)
+	assert.NotEmpty(t, skip)
+}
+
+// TestInfraClassServiceFailureThenOtherFailure pins that a start whose
+// retried quick-tunnel service failure is followed by a failure of
+// another kind (the replacement stalls, or the failed tunnel cannot be
+// removed) still classifies as infrastructure, not as a scenario failure.
+func TestInfraClassServiceFailureThenOtherFailure(t *testing.T) {
+	for _, then := range []string{"stall", "removal"} {
+		t.Run(then, func(t *testing.T) {
+			err := install.StartOpenBaoAfterServiceFailureForTest(t, then)
+			require.Error(t, err)
+			// Wrapped as StartVaultServer wraps the OpenBao start error.
+			assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(fmt.Errorf("starting OpenBao: %w", err)))
+		})
+	}
+}
