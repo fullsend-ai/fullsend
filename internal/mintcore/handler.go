@@ -271,6 +271,9 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		authSpan.recordError(err)
 		authSpan.end()
 		if err != nil {
+			reason := authFailureReason(err)
+			root.setStr(authFailureAttr, reason)
+			log.Printf("/v1/status authentication failed: reason=%s", reason)
 			writeError(w, http.StatusUnauthorized, "authentication failed")
 			return
 		}
@@ -280,6 +283,8 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	authHeader := r.Header.Get("Authorization")
 	if !strings.HasPrefix(authHeader, "Bearer ") {
+		root.setStr(authFailureAttr, authReasonMissingBearer)
+		log.Printf("authentication failed: reason=%s", authReasonMissingBearer)
 		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization header")
 		return
 	}
@@ -366,7 +371,9 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	oidcSpan.end()
 	if oidcErr != nil {
-		log.Printf("authentication failed: %v", oidcErr)
+		reason := authFailureReason(oidcErr)
+		root.setStr(authFailureAttr, reason)
+		log.Printf("authentication failed: reason=%s: %v", reason, oidcErr)
 		writeError(w, http.StatusUnauthorized, "authentication failed")
 		return
 	}

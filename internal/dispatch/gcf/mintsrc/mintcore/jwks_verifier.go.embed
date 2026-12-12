@@ -118,25 +118,25 @@ func (v *JWKSVerifier) Verify(ctx context.Context, rawToken string) (*Claims, er
 	}
 
 	if claims.Issuer != v.issuerURL {
-		return nil, fmt.Errorf("unexpected issuer: %s", claims.Issuer)
+		return nil, withAuthReason(authReasonIssuerMismatch, fmt.Errorf("unexpected issuer: %s", claims.Issuer))
 	}
 	if v.audience == "" {
-		return nil, fmt.Errorf("OIDC audience must be configured")
+		return nil, withAuthReason(authReasonAudienceMismatch, fmt.Errorf("OIDC audience must be configured"))
 	}
 	if !claims.Audience.Contains(v.audience) {
-		return nil, fmt.Errorf("audience mismatch")
+		return nil, withAuthReason(authReasonAudienceMismatch, fmt.Errorf("audience mismatch"))
 	}
 
 	now := time.Now().Unix()
 	skew := int64(maxClockSkew.Seconds())
 	if claims.Expiry <= now-skew {
-		return nil, fmt.Errorf("token expired")
+		return nil, withAuthReason(authReasonTokenExpired, fmt.Errorf("token expired"))
 	}
 	if claims.IssuedAt == 0 {
 		return nil, fmt.Errorf("missing iat claim")
 	}
 	if claims.IssuedAt > now+skew {
-		return nil, fmt.Errorf("token issued in the future")
+		return nil, withAuthReason(authReasonTokenNotYetValid, fmt.Errorf("token issued in the future"))
 	}
 	if claims.Repository == "" {
 		return nil, fmt.Errorf("missing repository claim")
@@ -144,7 +144,7 @@ func (v *JWKSVerifier) Verify(ctx context.Context, rawToken string) (*Claims, er
 
 	key, err := v.getKey(ctx, header.Kid)
 	if err != nil {
-		return nil, fmt.Errorf("getting signing key: %w", err)
+		return nil, withAuthReason(authReasonKeyFetch, fmt.Errorf("getting signing key: %w", err))
 	}
 
 	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
@@ -154,7 +154,7 @@ func (v *JWKSVerifier) Verify(ctx context.Context, rawToken string) (*Claims, er
 	signingInput := parts[0] + "." + parts[1]
 	hashed := sha256.Sum256([]byte(signingInput))
 	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, hashed[:], signature); err != nil {
-		return nil, fmt.Errorf("invalid JWT signature")
+		return nil, withAuthReason(authReasonSignatureInvalid, fmt.Errorf("invalid JWT signature"))
 	}
 
 	return &claims, nil
