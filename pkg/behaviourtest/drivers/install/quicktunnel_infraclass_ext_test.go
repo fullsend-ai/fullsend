@@ -40,3 +40,20 @@ func TestInfraClassQuickTunnelRateLimited(t *testing.T) {
 		})
 	}
 }
+
+// TestInfraClassVaultServerTunnelDownRequired pins that, with
+// BEHAVIOUR_OPENBAO=true, a quick-tunnel service failure that outlasts
+// the delayed retry still fails StartVaultServer as infrastructure
+// instead of skipping the Vault scenarios (#10375).
+func TestInfraClassVaultServerTunnelDownRequired(t *testing.T) {
+	server, skip, err := install.StartVaultServerTunnelDownForTest(t, "true")
+	require.Error(t, err)
+	assert.Nil(t, server)
+	assert.Empty(t, skip)
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+
+	server, skip, err = install.StartVaultServerTunnelDownForTest(t, "")
+	require.NoError(t, err, "auto mode skips instead")
+	assert.Nil(t, server)
+	assert.NotEmpty(t, skip)
+}

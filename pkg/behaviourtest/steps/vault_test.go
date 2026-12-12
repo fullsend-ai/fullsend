@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -225,6 +226,26 @@ func TestGivenVaultServer(t *testing.T) {
 		w := &world.World{ScenarioName: "s", Logf: func(string, ...any) {}}
 		require.ErrorIs(t, givenVaultServer(w), godog.ErrSkip)
 		assert.Nil(t, w.VaultServer)
+	})
+	t.Run("skip from the starter skips every scenario of the feature", func(t *testing.T) {
+		const reason = "the Cloudflare quick-tunnel service is unavailable from this runner (rate limited); Vault scenarios skipped"
+		starts := 0
+		withVaultRegistry(t, func(func(string, ...any)) (install.VaultServer, string, error) {
+			starts++
+			return nil, reason, nil
+		})
+		for _, name := range []string{"first", "second", "third"} {
+			var logs []string
+			w := &world.World{
+				ScenarioURI:  "features/platform/vault-runner-secrets.feature",
+				ScenarioName: name,
+				Logf:         func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) },
+			}
+			require.ErrorIs(t, givenVaultServer(w), godog.ErrSkip, "scenario %s", name)
+			assert.Nil(t, w.VaultServer)
+			assert.Contains(t, strings.Join(logs, "\n"), reason)
+		}
+		assert.Equal(t, 1, starts, "the feature's later scenarios do not restart the server")
 	})
 	t.Run("error", func(t *testing.T) {
 		withVaultRegistry(t, func(func(string, ...any)) (install.VaultServer, string, error) {
