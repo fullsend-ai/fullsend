@@ -423,6 +423,44 @@ func TestJiraConnectionPoll(t *testing.T) {
 		var managed ManagedConfig
 		require.ErrorContains(t, yaml.Unmarshal([]byte(body), &managed), `connections: poll: unknown field "enabled"`)
 	})
+	t.Run("shapes", func(t *testing.T) {
+		defaults := [2]int{DefaultJiraPollMaxDispatchesPerCycle, DefaultJiraPollBackfillWindowHours}
+		limit, hours := (*JiraConnectionPoll)(nil).limits()
+		assert.Equal(t, defaults, [2]int{limit, hours})
+		assert.Nil(t, (*JiraConnectionPoll)(nil).clone())
+		assert.Equal(t, &JiraConnectionPoll{}, (&JiraConnectionPoll{}).clone())
+
+		// yaml.v3 does not call UnmarshalYAML for a null node, so a null
+		// poll stays nil and is accepted on any connection.
+		const github = "connections:\n  github:\n    kind: github\n"
+		for _, body := range []string{jira + "    poll: ~\n", jira + "    poll:\n", github + "    poll: ~\n"} {
+			ec, err := ResolveEntityConfig(parseEntityConfig(t, body), nil)
+			require.NoError(t, err, body)
+			for _, c := range ec.Connections {
+				assert.Nil(t, c.Poll, body)
+			}
+		}
+
+		// An empty mapping is a poll with both defaults: it shows in the
+		// effective view and is refused on a connection that is not kind: jira.
+		r := parseEntityConfig(t, jira+"    poll: {}\n")
+		ec, err := ResolveEntityConfig(r, nil)
+		require.NoError(t, err)
+		assert.Equal(t, &JiraConnectionPoll{}, ec.Connections[ConnectionKindJira].Poll)
+		limit, hours = ec.Connections[ConnectionKindJira].JiraPollLimits()
+		assert.Equal(t, defaults, [2]int{limit, hours})
+		out, err := EffectiveYAML(r)
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "        poll: {}\n")
+		_, err = ResolveEntityConfig(parseEntityConfig(t, github+"    poll: {}\n"), nil)
+		require.ErrorContains(t, err, "connections.github: poll is valid only with kind: jira")
+
+		// A scalar or a list fails yaml's own type check, which names the line.
+		for _, value := range []string{"5", "true", "[1]"} {
+			_, err := ParsePerRepoConfig([]byte(jira + "    poll: " + value + "\n"))
+			require.ErrorContains(t, err, "line 5: cannot unmarshal", value)
+		}
+	})
 	t.Run("clone", func(t *testing.T) {
 		in := map[string]SecretConnection{"jira": {Kind: "jira", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(40), BackfillWindowHours: intPtr(72)}}}
 		out := cloneSecretConnections(in)
@@ -487,12 +525,21 @@ func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
 		assert.Equal(t, DefaultJiraPollQuery, scope.Query)
 	})
 	t.Run("poll limits move to the connection", func(t *testing.T) {
-		ec, err := ResolveEntityConfig(parseEntityConfig(t, enabledLegacyJira+"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"), nil)
-		require.NoError(t, err)
-		scope, err := ec.JiraDiscoveryScope()
-		require.NoError(t, err)
-		limit, hours := scope.Connection.JiraPollLimits()
-		assert.Equal(t, [2]int{40, 72}, [2]int{limit, hours})
+		for _, tc := range []struct {
+			poll string
+			want [2]int
+		}{
+			{"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n", [2]int{40, 72}},
+			{"      max_dispatches_per_cycle: 40\n", [2]int{40, DefaultJiraPollBackfillWindowHours}},
+			{"      backfill_window_hours: 72\n", [2]int{DefaultJiraPollMaxDispatchesPerCycle, 72}},
+		} {
+			ec, err := ResolveEntityConfig(parseEntityConfig(t, enabledLegacyJira+tc.poll), nil)
+			require.NoError(t, err, tc.poll)
+			scope, err := ec.JiraDiscoveryScope()
+			require.NoError(t, err, tc.poll)
+			limit, hours := scope.Connection.JiraPollLimits()
+			assert.Equal(t, tc.want, [2]int{limit, hours}, tc.poll)
+		}
 	})
 	t.Run("run_label becomes jira_agent_start_label", func(t *testing.T) {
 		r := parseEntityConfig(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    run_label: fullsend-run\n")

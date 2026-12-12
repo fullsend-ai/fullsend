@@ -426,28 +426,31 @@ func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
 }
 
 // connections.jira.poll sets the per-cycle limit and the backfill window
-// the way tracker.jira.poll does (#10192).
+// the way tracker.jira.poll does (#10192), at both ends of each range and
+// with one key left to its default.
 func TestLoadJiraPollSettings_ExplicitConnectionLimits(t *testing.T) {
-	legacy, err := loadJiraPollSettings(writeJiraPollConfig(t,
-		enabledJiraPollConfig+"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"), "", "", "")
-	require.NoError(t, err)
+	for name, tc := range map[string]struct {
+		poll         string
+		limit, hours int
+	}{
+		"both":        {"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n", 40, 72},
+		"lowest":      {"      max_dispatches_per_cycle: 1\n      backfill_window_hours: 1\n", 1, 1},
+		"highest":     {"      max_dispatches_per_cycle: 250\n      backfill_window_hours: 2562047\n", 250, 2562047},
+		"limit only":  {"      max_dispatches_per_cycle: 40\n", 40, config.DefaultJiraPollBackfillWindowHours},
+		"window only": {"      backfill_window_hours: 72\n", config.DefaultJiraPollMaxDispatchesPerCycle, 72},
+	} {
+		t.Run(name, func(t *testing.T) {
+			legacy, err := loadJiraPollSettings(writeJiraPollConfig(t, enabledJiraPollConfig+tc.poll), "", "", "")
+			require.NoError(t, err)
 
-	got, err := loadJiraPollSettings(writeJiraPollConfig(t, `connections:
-  jira:
-    kind: jira
-    base_url: https://example.atlassian.net
-    poll:
-      max_dispatches_per_cycle: 40
-      backfill_window_hours: 72
-entity_sources:
-  jira:
-    projects: [PROJ]
-    query: 'statusCategory != Done'
-`), "", "", "")
-	require.NoError(t, err)
-	assert.Equal(t, legacy, got)
-	assert.Equal(t, 40, got.maxDispatches)
-	assert.Equal(t, 72*time.Hour, got.backfillWindow)
+			got, err := loadJiraPollSettings(writeJiraPollConfig(t, "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    poll:\n"+
+				tc.poll+"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: 'statusCategory != Done'\n"), "", "", "")
+			require.NoError(t, err)
+			assert.Equal(t, legacy, got)
+			assert.Equal(t, tc.limit, got.maxDispatches)
+			assert.Equal(t, time.Duration(tc.hours)*time.Hour, got.backfillWindow)
+		})
+	}
 }
 
 // A tracker block with two provider mappings selects no provider, so it is
