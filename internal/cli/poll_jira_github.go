@@ -1,0 +1,111 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
+	"github.com/fullsend-ai/fullsend/internal/jirapoll"
+)
+
+// githubDispatchWindow is how long after the CLI starts a jira-poll cycle
+// with --dispatch-workflow may still send records. The poll job's default
+// timeout is 15 minutes (reusable-poll-jira.yml) and reading takes at most
+// 5 (the cycle time limit), so sending stops with time left to commit the
+// checkpoints. A record not sent by then keeps its issue's lastCheck.
+const githubDispatchWindow = 10 * time.Minute
+
+// The variables the jira-record input driver reads: the inputs of the
+// workflow_dispatch event a --dispatch-workflow poll sent. A workflow
+// passes them through env, so no shell parses their text.
+const (
+	jiraRecordEnv          = "FULLSEND_JIRA_RECORD"
+	jiraRecordSignatureEnv = "FULLSEND_JIRA_RECORD_SIGNATURE"
+)
+
+// workflowRef is a parsed github.workflow_ref: the workflow file
+// .github/workflows/<file> of owner/repo, on branch.
+type workflowRef struct {
+	owner, repo, file, branch string
+}
+
+// parseWorkflowRef parses github.workflow_ref, which names the workflow
+// file that started the run, and inside a reusable workflow its caller:
+// owner/repo/.github/workflows/<file>@refs/heads/<branch>.
+func parseWorkflowRef(raw string) (workflowRef, error) {
+	path, branch, isBranch := strings.Cut(raw, "@refs/heads/")
+	owner, rest, _ := strings.Cut(path, "/")
+	repo, rest, _ := strings.Cut(rest, "/")
+	file, isWorkflow := strings.CutPrefix(rest, ".github/workflows/")
+	if !isBranch || branch == "" || owner == "" || repo == "" || !isWorkflow || file == "" || strings.Contains(file, "/") {
+		return workflowRef{}, fmt.Errorf("--dispatch-workflow %q must be the github.workflow_ref of a branch run: owner/repo/.github/workflows/<file>@refs/heads/<branch>", raw)
+	}
+	return workflowRef{owner: owner, repo: repo, file: file, branch: branch}, nil
+}
+
+// newGitHubRecordDispatcher builds the output driver --dispatch-workflow
+// selects: each record goes, signed with FULLSEND_DISPATCH_SECRET, to the
+// workflow in ref as a workflow_dispatch event, sent with the GitHub token
+// the CLI resolves (GH_TOKEN in the poll job).
+func newGitHubRecordDispatcher(ref workflowRef, getenv func(string) string) (jiradispatch.GitHubDispatcher, error) {
+	secret := getenv(forge.SecretDispatch)
+	if secret == "" {
+		return jiradispatch.GitHubDispatcher{}, fmt.Errorf("%s is required with --dispatch-workflow: the record's run rejects an unsigned record", forge.SecretDispatch)
+	}
+	token, err := resolveToken()
+	if err != nil {
+		return jiradispatch.GitHubDispatcher{}, fmt.Errorf("--dispatch-workflow sends records with a GitHub token: %w", err)
+	}
+	return jiradispatch.GitHubDispatcher{
+		Client:   newConfiguredHostGitHubClient(token),
+		Owner:    ref.owner,
+		Repo:     ref.repo,
+		Workflow: ref.file,
+		Ref:      ref.branch,
+		Secret:   secret,
+		Deadline: time.Now().Add(githubDispatchWindow),
+	}, nil
+}
+
+// jiraPollGitHubOptions is jiraPollOptions for a GitHub target. With a
+// dispatcher (--dispatch-workflow), the poll sends the records itself and
+// first screens them for the values of the Jira credentials, so no
+// credential leaves the poll job inside a record.
+func jiraPollGitHubOptions(args jiraPollArgs, matcher *celMatcher, dispatcher jirapoll.RecordDispatcher, getenv func(string) string) jirapoll.Options {
+	opts := jiraPollOptions(args, matcher, getenv)
+	if dispatcher == nil {
+		return opts
+	}
+	opts.Dispatcher = dispatcher
+	n := jira.DefaultCredentialEnvNames
+	opts.Credentials = map[string]string{}
+	for _, name := range []string{n.Token, n.Email, n.ClientID, n.ClientSecret} {
+		opts.Credentials[name] = getenv(name)
+	}
+	return opts
+}
+
+// runJiraRecord is the jira-record input driver, the record's run's side
+// of --dispatch-workflow: it checks the record's signature with
+// FULLSEND_DISPATCH_SECRET for GITHUB_REPOSITORY and writes the record to
+// outputPath as a one-record dispatch file, the format jira-poll writes.
+func runJiraRecord(outputPath string, getenv func(string) string) error {
+	if outputPath == "" {
+		return fmt.Errorf("--output is required for --input-driver jira-record")
+	}
+	secret, repo := getenv(forge.SecretDispatch), getenv("GITHUB_REPOSITORY")
+	if secret == "" || repo == "" {
+		return fmt.Errorf("--input-driver jira-record needs %s and GITHUB_REPOSITORY", forge.SecretDispatch)
+	}
+	record, err := jiradispatch.VerifyRecord(secret, repo, getenv(jiraRecordEnv), getenv(jiraRecordSignatureEnv))
+	if err != nil {
+		return fmt.Errorf("%s: %w", jiraRecordEnv, err)
+	}
+	data, _ := json.MarshalIndent([]jirapoll.DispatchRecord{record}, "", "  ") // decoded from JSON, so it encodes
+	return os.WriteFile(outputPath, append(data, '\n'), 0o644)
+}

@@ -5,11 +5,14 @@
 package jirapoll
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"regexp"
@@ -188,6 +191,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 	var pending []pendingCheckpoint
 	var failed int
+	var withCredential []string // held issues, each with the credential its records hold
 	batchSize := matrixEnvelopeSize
 	for i, issue := range active {
 		if readCtx.Err() != nil {
@@ -238,6 +242,15 @@ func (p *Poller) Run(ctx context.Context) error {
 			continue
 		}
 
+		// An issue whose records hold a Jira credential is held whole: none
+		// of its records are sent, it takes no room, and its lastCheck
+		// stays, so it is read again next cycle.
+		if name := credentialIn(pc.records, p.opts.Credentials); name != "" {
+			log.Printf("WARNING: holding %s: one of its dispatch records contains the value of %s; none of its records are sent and its lastCheck was not advanced", issue.Key, name)
+			withCredential = append(withCredential, issue.Key+" ("+name+")")
+			continue
+		}
+
 		// All of an issue's records go out in the same cycle. An issue
 		// that does not fit in the room left waits for the next cycle,
 		// and so do the issues behind it: the cycle does not skip ahead
@@ -270,8 +283,9 @@ func (p *Poller) Run(ctx context.Context) error {
 	// error, so a poller blocked by failing or slow issues shows as a failed
 	// run. Reaching the cycle time limit is not a failure by itself: what
 	// was finished is dispatched and committed below, and the rest waits
-	// (ADR 0085, Decision item 3).
-	if failed > 0 && len(pending) == 0 {
+	// (ADR 0085, Decision item 3). A held issue fails the cycle at the end
+	// instead, with an error that names it.
+	if failed > 0 && len(pending) == 0 && len(withCredential) == 0 {
 		if failed == len(active) {
 			return fmt.Errorf("all %d active issues failed to process", failed)
 		}
@@ -285,24 +299,24 @@ func (p *Poller) Run(ctx context.Context) error {
 		}
 	}
 
-	// KNOWN LIMITATION: dispatch records are only *scheduled* by a separate
-	// downstream CI step (see docs/guides/user/jira-integration.md) that is
-	// not yet confirmed back to the poller. Per ADR 0063, lastCheck should
-	// only advance once the output driver confirms scheduling — until a
-	// real output driver replaces the shell-based dispatch step (tracked
-	// follow-up), a failure in that downstream step will silently drop the
-	// event instead of being retried. Local persistence of dispatches.json
-	// itself is durable before Step 5 below commits any checkpoint.
+	// KNOWN LIMITATION: without an output driver (Options.Dispatcher), a
+	// later step of the GitHub workflow schedules the records from the
+	// dispatch file, after Step 5 below has committed the checkpoints. ADR
+	// 0063 advances lastCheck only once the records are scheduled, so a
+	// failure in that step loses the cycle's requests.
 	//
-	// With an output driver (Options.Dispatcher, used for GitLab targets)
-	// the records are scheduled here instead, and an issue's checkpoint is
+	// With an output driver (GitLab, or GitHub with a dispatch workflow)
+	// the records are scheduled here, and an issue's checkpoint is
 	// committed only when all of its records were dispatched. A failed
 	// dispatch leaves that issue's checkpoint untouched so the next cycle
 	// retries it; records of the same issue that did dispatch may then be
-	// dispatched again.
-	var dispatchErrors int
-	var firstDispatchErr error
+	// dispatched again. A failure that wraps ErrStopDispatch also leaves
+	// untouched the checkpoint of every later issue with records, as none
+	// of them is sent this cycle.
+	var dispatchErrors, refused int
+	var firstDispatchErr, firstRefusal error
 	if p.opts.Dispatcher != nil {
+	sending:
 		for i := range pending {
 			for _, record := range pending[i].records {
 				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
@@ -319,6 +333,10 @@ func (p *Poller) Run(ctx context.Context) error {
 						// the refused record until that sibling
 						// succeeds.
 						log.Printf("WARNING: dispatching %s for %s: %v (the refused record never holds back lastCheck, which advances once the issue's other records dispatch; the transport-budget refusal is permanent)", record.Agent, pending[i].issueKey, err)
+						refused++
+						if firstRefusal == nil {
+							firstRefusal = err
+						}
 						continue
 					}
 					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)
@@ -326,6 +344,18 @@ func (p *Poller) Run(ctx context.Context) error {
 					dispatchErrors++
 					if firstDispatchErr == nil {
 						firstDispatchErr = err
+					}
+					if errors.Is(err, ErrStopDispatch) {
+						// The issues not reached keep their lastCheck. An
+						// issue without records has nothing to send, so its
+						// checkpoint still commits.
+						for j := i + 1; j < len(pending); j++ {
+							if len(pending[j].records) > 0 {
+								pending[j].dispatchFailed = true
+								dispatchErrors++
+							}
+						}
+						break sending
 					}
 					break
 				}
@@ -357,12 +387,17 @@ func (p *Poller) Run(ctx context.Context) error {
 	// and the operator sees the error. Matcher errors count beside
 	// validation failures because an event whose Match call errors is
 	// dropped just as silently.
+	// A held issue's events are not counted, so the error names it here too.
+	var holdErr error
+	if len(withCredential) > 0 {
+		holdErr = fmt.Errorf("held %d issue(s) whose dispatch records contain a Jira credential: %s; none of their records were sent and their lastCheck was not advanced", len(withCredential), strings.Join(withCredential, ", "))
+	}
 	dropped := p.eventsInvalid + p.eventsMatchErrors
 	if dropped > 0 && dropped == p.eventsSeen {
 		if p.eventsMatchErrors == 0 {
-			return fmt.Errorf("all %d events this cycle failed normalized-event validation; no checkpoint was advanced, so they are retried next cycle", p.eventsInvalid)
+			return errors.Join(fmt.Errorf("all %d events this cycle failed normalized-event validation; no checkpoint was advanced, so they are retried next cycle", p.eventsInvalid), holdErr)
 		}
-		return fmt.Errorf("all %d events this cycle were dropped before dispatch (%d failed normalized-event validation, %d failed matching); no checkpoint was advanced, so they are retried next cycle", dropped, p.eventsInvalid, p.eventsMatchErrors)
+		return errors.Join(fmt.Errorf("all %d events this cycle were dropped before dispatch (%d failed normalized-event validation, %d failed matching); no checkpoint was advanced, so they are retried next cycle", dropped, p.eventsInvalid, p.eventsMatchErrors), holdErr)
 	}
 
 	// Step 5: Commit checkpoints now that the dispatch file is durably
@@ -386,13 +421,59 @@ func (p *Poller) Run(ctx context.Context) error {
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
 		len(candidates), len(active), len(pending), len(p.dispatches))
 	p.warnNoMatch(len(pending))
+	var errs []error
 	if dispatchErrors > 0 {
-		return fmt.Errorf("failed to dispatch records for %d issue(s); their lastCheck was not advanced, so they are retried next cycle: %w", dispatchErrors, firstDispatchErr)
+		errs = append(errs, fmt.Errorf("failed to dispatch records for %d issue(s); their lastCheck was not advanced, so they are retried next cycle: %w", dispatchErrors, firstDispatchErr))
+	}
+	if holdErr != nil {
+		errs = append(errs, holdErr)
+	}
+	// GitLab keeps a refused record's run green; on GitHub the refusal
+	// fails it, so the lost request is seen.
+	if refused > 0 && p.opts.TargetForge != TargetForgeGitLab {
+		errs = append(errs, fmt.Errorf("%d dispatch record(s) exceeded the transport budget and were not sent; they do not hold back lastCheck, so they are not retried: %w", refused, firstRefusal))
 	}
 	if advanceErrors > 0 {
-		return fmt.Errorf("failed to commit lastCheck for %d of %d issues; their activity will be re-detected (and re-dispatched) next cycle", advanceErrors, advanceAttempts)
+		errs = append(errs, fmt.Errorf("failed to commit lastCheck for %d of %d issues; their activity will be re-detected (and re-dispatched) next cycle", advanceErrors, advanceAttempts))
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// credentialIn returns the name of the first credential, in name order,
+// whose value is in a string of records, object keys included, or "" when
+// none is. Values are trimmed as the Jira client trims them, and an empty
+// value is skipped: every string contains it.
+func credentialIn(records []DispatchRecord, credentials map[string]string) string {
+	for _, record := range records {
+		raw, err := json.Marshal(record)
+		if err != nil {
+			continue // not sendable either: the dispatcher fails to encode it
+		}
+		// Walk the bytes the dispatcher sends: unlike a decoded copy, the
+		// walk sees every repeated key and has no nesting limit.
+		var strs []string
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber() // a number beyond float64 would end the walk early
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				if err != io.EOF {
+					strs = append(strs, string(raw)) // Marshal's output always reads to the end; if not, screen it as sent
+				}
+				break
+			}
+			if s, ok := tok.(string); ok {
+				strs = append(strs, s)
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(credentials)) {
+			value := strings.TrimSpace(credentials[name])
+			if value != "" && slices.ContainsFunc(strs, func(s string) bool { return strings.Contains(s, value) }) {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 // pendingCheckpoint is what one look at an issue produced: its dispatch

@@ -15,12 +15,15 @@ import (
 )
 
 // recordingDispatcher is a RecordDispatcher that records every dispatched
-// record, fails records for the issue keys in failFor, and refuses records
-// for the issue keys in refuseFor with dispatch.ErrTransportBudget — the way the
-// Jira dispatch door (poll.Poller.DispatchJiraEvent) refuses a record whose
-// payload cannot fit the transport budget.
+// record, fails records for the issue keys in failFor, stops the cycle at
+// records for the issue keys in stopFor (ErrStopDispatch, as the GitHub
+// dispatcher does at a rate limit), and refuses records for the issue keys
+// in refuseFor with dispatch.ErrTransportBudget — the way the Jira dispatch
+// door (poll.Poller.DispatchJiraEvent) refuses a record whose payload
+// cannot fit the transport budget.
 type recordingDispatcher struct {
 	failFor    map[string]bool
+	stopFor    map[string]bool
 	refuseFor  map[string]bool
 	dispatched []DispatchRecord
 }
@@ -29,6 +32,9 @@ func (d *recordingDispatcher) Dispatch(_ context.Context, record DispatchRecord)
 	d.dispatched = append(d.dispatched, record)
 	if d.failFor[record.StatusNumber] {
 		return errDispatchRejected
+	}
+	if d.stopFor[record.StatusNumber] {
+		return fmt.Errorf("%w: %w", ErrStopDispatch, errDispatchRejected)
 	}
 	if d.refuseFor[record.StatusNumber] {
 		return fmt.Errorf("dispatch %s for %s: %w", record.Agent, record.StatusNumber, dispatch.ErrTransportBudget)
