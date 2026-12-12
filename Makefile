@@ -211,6 +211,7 @@ script-test:
 	$(call run-timed,bash hack/gitlab-runner-vm/executor/prepare_validation_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/executor/gateway_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/executor/cleanup_test.sh)
+	$(call run-timed,bash hack/gitlab-runner-vm/executor/run_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/lib_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/setup_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/vm_test.sh)

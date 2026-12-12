@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/security"
 )
@@ -54,6 +55,34 @@ const (
 	// cloudflaredImage runs the quick tunnel that exposes the
 	// receiver to the tested workflows' runners.
 	cloudflaredImage = "docker.io/cloudflare/cloudflared:2025.2.0"
+
+	// cloudflaredRateLimitMarker is in the line cloudflared logs when
+	// Cloudflare rate-limits quick tunnel creation (Cloudflare error
+	// 1015): "ERR Error unmarshaling QuickTunnel response: error code:
+	// 1015". Every new quick tunnel then fails the same way, so a tunnel
+	// wait that sees it stops at once instead of timing out or retrying.
+	cloudflaredRateLimitMarker = "error code: 1015"
+
+	// cloudflaredNoTunnelIDMarker is in the line cloudflared logs when
+	// the quick-tunnel service answers without a tunnel ID: "failed to
+	// parse quick Tunnel ID: invalid UUID length: 0". cloudflared drops
+	// the service's error details there, so the cause is unknown, but it
+	// then exits, so this container can never report a hostname. A
+	// tunnel wait that sees it stops at once instead of waiting for its
+	// timeout; the run-level infrastructure retry requests a new tunnel.
+	cloudflaredNoTunnelIDMarker = "failed to parse quick Tunnel ID"
+
+	// cloudflaredScanLines is how much of the tunnel container's output
+	// each tunnel readiness poll checks for the markers above.
+	cloudflaredScanLines = "100"
+
+	// quickTunnelRateLimitReason is the behaviourfail reason of a quick
+	// tunnel that Cloudflare rate-limited.
+	quickTunnelRateLimitReason = "setup: cloudflare quick tunnel rate limited"
+
+	// quickTunnelNoIDReason is the behaviourfail reason of a quick
+	// tunnel for which the quick-tunnel service returned no tunnel ID.
+	quickTunnelNoIDReason = "setup: cloudflare quick tunnel service returned no tunnel id"
 
 	// otelTracesEndpointVar and otelTracesHeadersSecret are the
 	// repository variable and secret the reusable workflows read
@@ -503,21 +532,61 @@ func (c *traceCollector) postTraces(ctx context.Context, url, token string) (int
 	return resp.StatusCode, nil
 }
 
+// quickTunnelServiceFailures are the quick-tunnel service failures that
+// end a tunnel wait at once: a rate limit every new quick tunnel would
+// hit as well, or a missing tunnel ID after which cloudflared exits.
+// Each has the marker in the line cloudflared logs, the failure as the
+// error states it, and its behaviourfail reason.
+var quickTunnelServiceFailures = []struct {
+	marker, failure, reason string
+}{
+	{cloudflaredRateLimitMarker, "rate-limited by Cloudflare", quickTunnelRateLimitReason},
+	{cloudflaredNoTunnelIDMarker, "got no tunnel ID from the quick-tunnel service", quickTunnelNoIDReason},
+}
+
+// quickTunnelServiceFailed reads the recent output of the tunnel
+// container and checks it for a line cloudflared logs when the
+// quick-tunnel service fails: Cloudflare rate-limits quick tunnels, or
+// the service returns no tunnel ID. On a match it returns the output
+// read and an error marked as infrastructure that quotes the line.
+// Otherwise, or when the output cannot be read, it returns a nil error
+// so the tunnel wait goes on.
+func quickTunnelServiceFailed(ctx context.Context, run commandRunner, tunnelName string) ([]byte, error) {
+	out, err := run(ctx, nil, "podman", "logs", "--tail", cloudflaredScanLines, tunnelName)
+	if err != nil {
+		return nil, nil
+	}
+	for line := range strings.Lines(string(out)) {
+		for _, f := range quickTunnelServiceFailures {
+			if strings.Contains(line, f.marker) {
+				return out, behaviourfail.Mark(
+					fmt.Errorf("cloudflared quick tunnel %s, not retrying; cloudflared logged: %s",
+						f.failure, strings.TrimSpace(line)),
+					f.reason)
+			}
+		}
+	}
+	return out, nil
+}
+
 // awaitTunnel waits until cloudflared has registered a connection and
-// reports its quick-tunnel hostname.
+// reports its quick-tunnel hostname. Until a hostname is reported, it
+// also checks the tunnel output and fails at once with an
+// infrastructure error when the quick-tunnel service failed.
 func (c *traceCollector) awaitTunnel(ctx context.Context, metricsURL string) (string, error) {
 	var host string
 	err := c.poll(ctx, "cloudflared quick tunnel", func() (bool, error) {
 		if host == "" {
 			body, status, err := c.get(ctx, metricsURL+"/quicktunnel")
-			if err != nil || status != http.StatusOK {
-				return false, nil
-			}
 			var qt struct {
 				Hostname string `json:"hostname"`
 			}
-			if json.Unmarshal(body, &qt) != nil || qt.Hostname == "" {
-				return false, nil
+			if err != nil || status != http.StatusOK || json.Unmarshal(body, &qt) != nil || qt.Hostname == "" {
+				out, rlErr := quickTunnelServiceFailed(ctx, c.run, c.tunnelName)
+				if rlErr != nil {
+					c.logf("[trace-collector] %s output:\n%s", c.tunnelName, strings.TrimSpace(string(out)))
+				}
+				return false, rlErr
 			}
 			if !quickTunnelHostRe.MatchString(qt.Hostname) {
 				return false, fmt.Errorf("cloudflared reported an unexpected tunnel hostname")

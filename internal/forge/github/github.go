@@ -506,8 +506,47 @@ const (
 	ServerErrorNotRetriedPrefix = "server error on "
 )
 
+// NotRetriedError is the error do() returns when a request that is not
+// safe to replay (anything other than GET/HEAD) fails on a transport
+// timeout under forge.WithoutAmbiguousRetry, so the client did not
+// resend it: the server may already have applied the request. It wraps
+// the give-up error unchanged — same message, same cause chain — and
+// exists as a type so the behaviour suite's failure classifier can
+// recognize the mode as an environment condition: the timeout
+// counterpart of the 5xx ServerErrorNotRetriedPrefix path, which
+// IsServerError matches. The suite then retries the scenario; the
+// request itself is never resent.
+type NotRetriedError struct {
+	// Err is the wrapped give-up error; Error returns its message and
+	// Unwrap returns it, so the cause chain stays reachable.
+	Err error
+}
+
+func (e *NotRetriedError) Error() string { return e.Err.Error() }
+
+func (e *NotRetriedError) Unwrap() error { return e.Err }
+
 func ambiguousRetryDisabled(ctx context.Context) bool {
 	return forge.AmbiguousRetryDisabled(ctx)
+}
+
+// replaySafeMethod reports whether a request with this method cannot
+// change server state, so the client may replay it after an ambiguous
+// failure (a transport timeout or a 5xx) even when the caller disabled
+// ambiguous retries for the operation: a replayed GET or HEAD reads
+// again, it never writes.
+func replaySafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+// stopRetries reports whether an ambiguous failure of this request must
+// not be retried: the caller disabled ambiguous retries for the
+// operation and the method is not safe to replay, so a resend could
+// land on a name-based target that was replaced in the meantime. Both
+// ambiguous-failure branches (transport timeout and 5xx) consult it,
+// keeping the two in lockstep.
+func stopRetries(ctx context.Context, method string) bool {
+	return ambiguousRetryDisabled(ctx) && !replaySafeMethod(method)
 }
 
 // checkRetryGuard runs the forge.WithRetryGuard guard on ctx, if any.
@@ -628,8 +667,8 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 			// HTTP client timeout (Client.Timeout exceeded): retry
 			// with exponential backoff, same as transient server errors.
 			if isTimeoutError(ctx, err) {
-				if ambiguousRetryDisabled(ctx) {
-					return nil, fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)
+				if stopRetries(ctx, method) {
+					return nil, &NotRetriedError{Err: fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)}
 				}
 				if attempt == maxRetries-1 {
 					return nil, fmt.Errorf("http %s %s: %w (after %d attempts)", method, path, err, maxRetries)
@@ -661,7 +700,7 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		// Body already read or drained by isRetryable.
 		resp.Body.Close()
 
-		if resp.StatusCode >= 500 && ambiguousRetryDisabled(ctx) {
+		if resp.StatusCode >= 500 && stopRetries(ctx, method) {
 			return nil, &APIError{
 				StatusCode: resp.StatusCode,
 				Message:    fmt.Sprintf(ServerErrorNotRetriedPrefix+"%s %s (not retried: the request may have been applied)", method, path),
@@ -670,6 +709,21 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 
 		delay := retryDelay(resp, attempt)
 		retryAfter := resp.Header.Get("Retry-After")
+
+		// The caller asked not to wait out rate limits: report the
+		// rejection now, whatever its Retry-After or reset time.
+		if forge.RateLimitWaitDisabled(ctx) &&
+			(resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
+			apiErr := &APIError{
+				StatusCode: resp.StatusCode,
+				Message: fmt.Sprintf("rate limit: not waiting to retry %s %s (Retry-After: %q)", method, path, retryAfter) +
+					c.rateBudgetSuffix(resp),
+			}
+			if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
+				apiErr.RetryAfter = time.Duration(secs) * time.Second
+			}
+			return nil, apiErr
+		}
 
 		// An exhausted primary quota only recovers at X-RateLimit-Reset,
 		// so wait for that instead of spending the retries on short
@@ -2324,9 +2378,24 @@ func (c *LiveClient) createBlobFromFile(ctx context.Context, owner, repo, path s
 		return "", fmt.Errorf("create blob: %w", err)
 	}
 	if err := checkStatus(resp, http.StatusOK, http.StatusCreated); err != nil {
-		return "", err
+		return "", blobTooLargeError(err, info.Size(), length)
 	}
 	return decodeBlobSHA(resp)
+}
+
+// blobTooLargeError makes a 422 "too large" answer to a blob upload
+// actionable. GitHub rejects a POST /git/blobs request body above an
+// undocumented ceiling with only "Sorry, your input was too large to
+// process"; the error names the file size, the encoded request size and
+// the observed limit instead. Other errors are returned unchanged.
+func blobTooLargeError(err error, fileSize, requestSize int64) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity ||
+		!strings.Contains(lowerAPIErrorText(apiErr), "too large") {
+		return err
+	}
+	return fmt.Errorf("file is %d bytes (a %d-byte base64 request body), above the GitHub blob API single-request limit (observed at about 42 MB raw / 56 MB encoded; see https://github.com/fullsend-ai/fullsend/issues/10287): %w",
+		fileSize, requestSize, err)
 }
 
 func decodeBlobSHA(resp *http.Response) (string, error) {

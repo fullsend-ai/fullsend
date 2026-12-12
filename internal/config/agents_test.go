@@ -68,3 +68,23 @@ func TestIsAgentExplicitlyDisabled_EnableThenDisable(t *testing.T) {
 	}
 	assert.True(t, IsAgentExplicitlyDisabled(agents, "retro"))
 }
+
+func TestRoutedAgentNames(t *testing.T) {
+	off := false
+	on := true
+
+	all := RoutedAgentNames(nil)
+	assert.ElementsMatch(t, ValidAgentNames(), all, "nothing configured: every built-in is routed")
+
+	disabled := RoutedAgentNames([]AgentEntry{{Name: "triage", Enabled: &off}})
+	assert.NotContains(t, disabled, "triage")
+	assert.Contains(t, disabled, "code")
+
+	custom := RoutedAgentNames([]AgentEntry{{Name: "Custom", Enabled: &on}, {Name: "other", Enabled: &off}})
+	assert.Contains(t, custom, "Custom")
+	assert.NotContains(t, custom, "other")
+
+	reenabled := RoutedAgentNames([]AgentEntry{{Name: "triage", Enabled: &off}, {Name: "triage", Enabled: &on}})
+	assert.Contains(t, reenabled, "triage", "the last entry wins")
+	assert.Len(t, reenabled, len(ValidAgentNames()), "an enabled built-in entry is not listed twice")
+}

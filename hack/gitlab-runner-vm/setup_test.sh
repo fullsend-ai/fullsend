@@ -5,8 +5,9 @@
 # verification, configure_per_job_gateway seed-start skip, setup_runner_user
 # UID drop-in),
 # the OpenShell 0.1 upgrade path (configure_gateway, install_openshell),
-# CA hook permissions for rootless Podman (install_ca_hook), and the Fedora
-# repo repair (fix_fedora_repos).
+# CA hook permissions for rootless Podman (install_ca_hook), the Fedora
+# repo repair (fix_fedora_repos), and SELinux labelling of the builds and
+# cache trees (label_job_dirs).
 #
 # Run from the repo root:
 #   bash hack/gitlab-runner-vm/setup_test.sh
@@ -1871,6 +1872,189 @@ if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/repos.before" "${WORK_DIR}
 else
   fail "second fix_fedora_repos run was not a no-op (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
 fi
+
+echo "== label_job_dirs: SELinux labels at provisioning (#10225) =="
+# prepare.sh mounts the builds and cache trees without :z, so setup.sh must
+# label them. sudo logs every call. `semanage fcontext -a` fails for a rule
+# already in FCONTEXT_RULES, and -m succeeds only for one that is there, as
+# the real tool does.
+FCONTEXT_RULES="${WORK_DIR}/fcontext.rules"
+: > "${FCONTEXT_RULES}"
+# The level each rule carries, one "<range> <spec>" line per rule.
+FCONTEXT_RANGES="${WORK_DIR}/fcontext.ranges"
+: > "${FCONTEXT_RANGES}"
+# The expected rule path: regex metacharacters escaped, as label_job_dirs does.
+# The mktemp dirs carry a dot, so every rule below needs the escaping.
+fcontext_path() {
+  printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+cat > "${SHIM_DIR}/sudo" <<STUB
+#!/bin/sh
+echo "\$@" >> "${SUDO_LOG}"
+spec=""; rng=""; prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-r" ]; then rng="\$a"; fi
+  prev="\$a"; spec="\$a"
+done
+case "\$1 \$2 \$3" in
+  "semanage fcontext -a")
+    if grep -qxF "\${spec}" "${FCONTEXT_RULES}"; then exit 1; fi
+    echo "\${spec}" >> "${FCONTEXT_RULES}"
+    echo "\${rng:-s0} \${spec}" >> "${FCONTEXT_RANGES}" ;;
+  "semanage fcontext -m")
+    grep -qxF "\${spec}" "${FCONTEXT_RULES}" || exit 1
+    # -m without -r keeps the rule's existing range, as the real tool does.
+    if [ -n "\${rng}" ]; then
+      grep -vF -- " \${spec}" "${FCONTEXT_RANGES}" > "${FCONTEXT_RANGES}.new"
+      echo "\${rng} \${spec}" >> "${FCONTEXT_RANGES}.new"
+      mv "${FCONTEXT_RANGES}.new" "${FCONTEXT_RANGES}"
+    fi ;;
+esac
+exit 0
+STUB
+printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/semanage"
+chmod +x "${SHIM_DIR}/sudo" "${SHIM_DIR}/semanage"
+
+if grep -A2 '^patch_config$' "${SETUP}" | grep -qx 'label_job_dirs'; then
+  pass "setup.sh main runs label_job_dirs after patch_config on every run"
+else
+  fail "setup.sh main does not run label_job_dirs after patch_config"
+fi
+
+printf '#!/bin/sh\nexit 1\n' > "${SHIM_DIR}/selinuxenabled"
+chmod +x "${SHIM_DIR}/selinuxenabled"
+rm -rf "${BUILDS_DIR}" "${CACHE_DIR}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ ! -s "${SUDO_LOG}" ] \
+  && [ -d "${BUILDS_DIR}" ] && [ -d "${CACHE_DIR}" ]; then
+  pass "SELinux disabled: dirs created, nothing relabelled"
+else
+  fail "SELinux disabled: rc=${RUN_SETUP_RC}, sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+
+printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/selinuxenabled"
+for run in first second; do
+  : > "${SUDO_LOG}"
+  run_setup label_job_dirs
+  if [ "${run}" = first ]; then want_op="-a"; else want_op="-m"; fi
+  problem=""
+  [ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT}"
+  for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+    grep -qxF "semanage fcontext ${want_op} -t container_file_t -r s0 $(fcontext_path "${dir}")(/.*)?" "${SUDO_LOG}" \
+      || problem="${problem} no semanage ${want_op} for ${dir};"
+    grep -qxF "restorecon -RF ${dir}" "${SUDO_LOG}" \
+      || problem="${problem} no restorecon -RF for ${dir};"
+  done
+  if [ "$(wc -l < "${FCONTEXT_RULES}" | tr -d ' ')" -ne 2 ]; then
+    problem="${problem} want 2 fcontext rules, got $(tr '\n' '|' < "${FCONTEXT_RULES}");"
+  fi
+  if grep -q '^chcon' "${SUDO_LOG}"; then
+    problem="${problem} chcon used although semanage is present;"
+  fi
+  if [ -z "${problem}" ]; then
+    pass "semanage present, ${run} run: persistent rule (${want_op}) and restorecon -RF on both dirs"
+  else
+    fail "semanage present, ${run} run:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+  fi
+done
+
+# A hand-made rule with another level must be converged to s0: -m alone keeps
+# the old range, and restorecon would then apply it to the whole tree.
+: > "${FCONTEXT_RANGES}"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  echo "s0:c1,c2 $(fcontext_path "${dir}")(/.*)?" >> "${FCONTEXT_RANGES}"
+done
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  grep -qxF "s0 $(fcontext_path "${dir}")(/.*)?" "${FCONTEXT_RANGES}" \
+    || problem="${problem} rule for ${dir} not converged to s0;"
+done
+if [ "$(wc -l < "${FCONTEXT_RANGES}" | tr -d ' ')" -ne 2 ]; then
+  problem="${problem} want 2 range entries, got $(tr '\n' '|' < "${FCONTEXT_RANGES}");"
+fi
+if [ -z "${problem}" ]; then
+  pass "semanage present, existing rule at another level: converged to s0"
+else
+  fail "existing rule level:${problem} ranges: $(tr '\n' '|' < "${FCONTEXT_RANGES}")"
+fi
+
+# A home path with regex metacharacters must be escaped in the fcontext rule,
+# so it matches only that literal tree.
+ORIG_BUILDS_DIR="${BUILDS_DIR}"
+ORIG_CACHE_DIR="${CACHE_DIR}"
+DOT_HOME="${WORK_DIR}/ci.runner+1"
+BUILDS_DIR="${DOT_HOME}/builds"
+CACHE_DIR="${DOT_HOME}/cache"
+: > "${FCONTEXT_RULES}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+ESC_HOME="$(fcontext_path "${WORK_DIR}")/ci\\.runner\\+1"
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for name in builds cache; do
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 ${ESC_HOME}/${name}(/.*)?" "${SUDO_LOG}" \
+    || problem="${problem} no escaped rule for ${name};"
+  grep -qxF "restorecon -RF ${DOT_HOME}/${name}" "${SUDO_LOG}" \
+    || problem="${problem} restorecon not run on the literal ${name} path;"
+done
+if [ -z "${problem}" ]; then
+  pass "semanage present, home with regex metacharacters: fcontext rules are escaped"
+else
+  fail "regex metacharacters:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+BUILDS_DIR="${ORIG_BUILDS_DIR}"
+CACHE_DIR="${ORIG_CACHE_DIR}"
+
+# prepare.sh mounts the realpath -m paths. With HOME a symlink, the rule and
+# the relabel must use the resolved paths, or the rule misses the mounted tree
+# and a later relabel resets it.
+REAL_HOME_DIR="$(realpath -m -- "${WORK_DIR}")/real"
+mkdir -p "${REAL_HOME_DIR}"
+ln -s "${REAL_HOME_DIR}" "${WORK_DIR}/linkhome"
+BUILDS_DIR="${WORK_DIR}/linkhome/builds"
+CACHE_DIR="${WORK_DIR}/linkhome/cache"
+: > "${FCONTEXT_RULES}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for name in builds cache; do
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 $(fcontext_path "${REAL_HOME_DIR}/${name}")(/.*)?" "${SUDO_LOG}" \
+    || problem="${problem} no rule for the resolved ${name} path;"
+  grep -qxF "restorecon -RF ${REAL_HOME_DIR}/${name}" "${SUDO_LOG}" \
+    || problem="${problem} restorecon not run on the resolved ${name} path;"
+done
+if grep -q "linkhome" "${SUDO_LOG}"; then
+  problem="${problem} the symlinked path reached sudo;"
+fi
+if [ -z "${problem}" ]; then
+  pass "semanage present, symlinked HOME: rule and restorecon use the resolved paths"
+else
+  fail "symlinked HOME:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+BUILDS_DIR="${ORIG_BUILDS_DIR}"
+CACHE_DIR="${ORIG_CACHE_DIR}"
+
+rm -f "${SHIM_DIR}/semanage"
+if command -v semanage >/dev/null 2>&1; then
+  echo "skip     semanage absent: a semanage outside the test shims is on PATH"
+else
+  : > "${SUDO_LOG}"
+  run_setup label_job_dirs
+  if [ "${RUN_SETUP_RC}" -eq 0 ] \
+    && grep -qxF "chcon -R -h -t container_file_t -l s0 ${BUILDS_DIR}" "${SUDO_LOG}" \
+    && grep -qxF "chcon -R -h -t container_file_t -l s0 ${CACHE_DIR}" "${SUDO_LOG}" \
+    && ! grep -q '^semanage\|^restorecon' "${SUDO_LOG}"; then
+    pass "semanage absent: chcon labels both dirs container_file_t:s0"
+  else
+    fail "semanage absent: rc=${RUN_SETUP_RC}, sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+  fi
+fi
+rm -f "${SHIM_DIR}/selinuxenabled"
 
 if [ "${FAILURES}" -ne 0 ]; then
   echo "${FAILURES} case(s) failed" >&2

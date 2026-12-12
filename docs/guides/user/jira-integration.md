@@ -104,10 +104,15 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
      `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth`. The shipped GitHub workflow
      passes its read-only job token to the poll step as `GH_TOKEN`. On GitLab,
      supply `GITHUB_TOKEN` as a CI/CD variable (see
-     [GitLab requirements](#requirements)). With no token, the lookup is
-     anonymous and shares GitHub's unauthenticated API rate limit with other
-     jobs using the same public IP address. A refused lookup fails the poll
-     before checkpoints advance.
+     [GitLab requirements](#requirements)). With no token, the ref is resolved
+     through git's smart-HTTP protocol (the ref advertisement `git ls-remote`
+     reads), which is not subject to GitHub's unauthenticated API rate limit
+     shared with other jobs using the same public IP address; the REST API is
+     tried only if that fails. With a token, the REST API is tried first and
+     git's protocol is the fallback, for example when the rate limit is
+     exhausted. Both lookups share a 30-second budget and never wait for a
+     rate limit to reset. If neither resolves the ref in that time, the poll
+     fails before checkpoints advance.
    - Every agent registered under `agents:` with a `source:` harness. An
      entry with a `source:` that has a built-in agent's name replaces that
      built-in.
@@ -346,7 +351,7 @@ builds `label_changed` events from the issue's changelog, and Jira records no
 changelog entry for labels set at creation. On an issue's first poll, the
 poller instead emits a single `opened` event with the reporter as the actor
 and the issue's current labels in `state.labels`. It does this only when the
-issue was created within the 24-hour backfill window (see
+issue was created within the backfill window, 24 hours by default (see
 [Poll coordination](#poll-coordination)). The default triage trigger matches
 that `opened` event. The default code trigger does not.
 
@@ -563,7 +568,7 @@ A Jira-sourced run fails closed. It stops before the sandbox starts, rather than
 | `fullsend run --offline` | The run stops: the gateway address needs a network lookup |
 | `connections.jira` (or `tracker.jira`) connection settings missing or invalid (for example `base_url` or `api_url` not `https`, or with credentials, a query, or a fragment) | The run stops; the URL is never printed |
 
-Reference these variables only in a harness overlay that applies to Jira runs (`when: 'has(event.source) && event.source.system == "jira"'`). On a GitHub- or GitLab-sourced run, fullsend leaves them as they are, and an unset reference fails the run. The URLs and the email identify the site and the account; they are not authentication secrets. A [runner secret](../../cli/run.md#runner-secrets) (a key in `FULLSEND_GITHUB_RUNNER_SECRETS`) cannot override `JIRA_API_URL`, `JIRA_BASE_URL` or `JIRA_USER_EMAIL`.
+Reference these variables only in a harness overlay that applies to Jira runs (`when: 'has(event.source) && event.source.system == "jira"'`). The one exception is a forge-originated overlay that files results in Jira, such as the [retro overlay](#retro-proposals-in-jira): it may reference `${JIRA_BASE_URL}`, which dispatch supplies from the repository variable or the `jira_base_url` input when either holds a non-empty value (see [Retro proposals in Jira](#retro-proposals-in-jira) for the resolve step), and may map `JIRA_USER_EMAIL` from `FULLSEND_JIRA_EMAIL` for a bot user. On that run fullsend does not set `JIRA_API_URL` or `JIRA_USER_EMAIL` itself, so an unmapped `${JIRA_API_URL}` or `${JIRA_USER_EMAIL}` stays unset. On a GitHub- or GitLab-sourced run, fullsend leaves these variables as they are, and an unset reference fails the run. The URLs and the email identify the site and the account; they are not authentication secrets. A [runner secret](../../cli/run.md#runner-secrets) (a key in `FULLSEND_GITHUB_RUNNER_SECRETS`) cannot override `JIRA_API_URL`, `JIRA_BASE_URL` or `JIRA_USER_EMAIL`.
 
 For sandboxed use, the network profile must allow the gateway host. The built-in agents' `jira-ro` provider profile allows `api.atlassian.com`. The legacy `atlassian-cloud` profile below allows only `*.atlassian.net`, so it serves bot-user calls to the site URL only.
 
@@ -582,8 +587,10 @@ run-status updates.
 | triage | The triage comment, label and component updates, and close actions as Jira transitions | No code artifacts |
 | code | A short code-stage update with the URL of the created or updated PR (GitHub target) or MR (GitLab target) | Branch, commits, PR or MR, review, and merge |
 
-Review, fix, and retro act on pull or merge request events on the code host and
-do not write to Jira.
+Review and fix act on pull or merge request events on the code host and do
+not write to Jira. Retro also starts from a code-host event, but it can file
+its proposals in Jira when the repository opts in with `FULLSEND_TRACKER=jira`;
+see [Retro proposals in Jira](#retro-proposals-in-jira).
 
 The post-scripts write to the issue at `FULLSEND_WORK_ITEM_URL`. Triage stops
 before any write if `FULLSEND_WORK_ITEM_KEY` does not match that URL, or if an
@@ -619,8 +626,9 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
   optional `FULLSEND_JIRA_EMAIL`, the same account the poller classifies as
   `actor.kind: bot`, so they do not dispatch agents again. See
   [How it works](#how-it-works).
-- **Credentials:** the triage and code harnesses map `FULLSEND_JIRA_TOKEN` and
-  `FULLSEND_JIRA_EMAIL` in `env.runner` for runner-side scripts only.
+- **Credentials:** the triage and code harnesses map `JIRA_TOKEN` and
+  `JIRA_USER_EMAIL` in `env.runner` for runner-side scripts only, expanding
+  from `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`.
   The `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` on the host, and the
   sandbox gets the provider's placeholder, not the real token.
 
@@ -703,9 +711,13 @@ entity source has `discovery` enabled).
 `fullsend run` uses the `FULLSEND_JIRA_*` credentials for Jira status updates.
 It does not pass them to host-side pre/post/validation scripts by default. A
 harness whose scripts call Jira must declare their credentials under
-`env.runner` (for example `FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`). The built-in triage
-and code harnesses do this in their Jira overlays, so their post-scripts can
-write results to the Jira issue. See
+`env.runner` under the names the scripts read: `JIRA_TOKEN`, which expands from
+`FULLSEND_JIRA_TOKEN`, and optionally `JIRA_USER_EMAIL`, which expands from
+`FULLSEND_JIRA_EMAIL` (for example `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`).
+Mapping the `FULLSEND_` name alone does not authenticate a script, because the
+host-side scripts pass only `JIRA_TOKEN` to their auth selector. The built-in
+triage and code harnesses map `JIRA_TOKEN` in their Jira overlays, so their
+post-scripts can write results to the Jira issue. See
 [Harness reference § `env.runner`](../../reference/harness-reference.md#field-details).
 
 ### Jira repository secrets in agent runs
@@ -735,23 +747,60 @@ Host-side scripts receive them only when the harness declares them in
   auth; a token with an email selects bot-user Basic auth. The client ID and
   secret select OAuth 2.0 client-credentials auth.
 - **Declaring them in a harness.** Host-side scripts do not inherit either
-  variable from the `fullsend run` environment. A harness whose scripts call
-  Jira declares both:
+  credential from the `fullsend run` environment. A harness whose scripts call
+  Jira declares both under the names the scripts read:
 
   ```yaml
   env:
     runner:
-      FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
-      FULLSEND_JIRA_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+      JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+      JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
   ```
 
   The email reference does not fail validation when the secret is absent.
-  The entry is dropped instead, so the script sees no `FULLSEND_JIRA_EMAIL`.
-  A missing `FULLSEND_JIRA_TOKEN` still fails the run when the harness
-  references it. A harness may also declare `FULLSEND_JIRA_CLIENT_ID` and
-  `FULLSEND_JIRA_CLIENT_SECRET`. These are optional in the same way, and with
-  client credentials set, `FULLSEND_JIRA_TOKEN` is optional too. One harness
-  can therefore declare both credential types.
+  The entry is dropped instead, so the script sees no `JIRA_USER_EMAIL`.
+  `FULLSEND_JIRA_TOKEN`, and so the `JIRA_TOKEN` mapping that expands from it,
+  is required on a Jira-originated run and on a retro run whose
+  `ORIGINATING_URL` is a Jira issue URL, because retro posts its summary back
+  to that issue. A Jira issue URL alone does not require credentials for
+  other roles. If neither condition applies and the harness does not opt in
+  to Jira filing, the repository can run the agent without the credential
+  (#9860). The mapping then expands empty and is dropped. A harness that sets
+  `FULLSEND_TRACKER: jira` asks to file results in Jira and makes the token
+  required again, so a missing credential fails validation before the
+  pre-script instead of starting a run that cannot post. A harness may also
+  declare `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. These
+  are optional in the same way, and with the complete client-credential pair
+  mapped, `FULLSEND_JIRA_TOKEN` is optional on every run; one half of the pair
+  cannot mint an access token and does not make the token optional. One
+  harness can therefore declare both credential types. A
+  `FULLSEND_TRACKER: jira` opt-in must carry a complete credential set the
+  scripts can read — a non-empty `JIRA_TOKEN` mapping, or both
+  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` — so an
+  OAuth-only overlay with neither configured, or an overlay that relies on a
+  credential present only in the `fullsend run` process environment, fails
+  before the pre-script instead of starting and then exiting. The opt-in is
+  either a `FULLSEND_TRACKER: jira` declared in `env.runner` (or the
+  deprecated top-level `runner_env`), which always counts, or one inherited
+  from the environment the scripts receive, such as a GitLab project CI/CD
+  variable. An inherited opt-in counts only when the harness also maps a Jira
+  credential under `env.runner`: an entry for `JIRA_TOKEN`,
+  `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness that
+  maps no Jira credential is not gated by an inherited
+  `FULLSEND_TRACKER=jira`, so a workflow- or GitLab-project-level variable
+  does not make the token required for an unrelated agent. A
+  `FULLSEND_JIRA_TOKEN` entry on its own does not satisfy it: the host-side
+  scripts pass only `JIRA_TOKEN` to their auth selector, so an overlay must map
+  `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The one exception is
+  `RETRO_MODE: summary_only` on a run that originates from the forge: it files
+  no issue and skips every Jira requirement, so it needs no credential. The
+  exemption is scoped to the retro harness role (`role: retro`, the field
+  dispatch keys its Jira credential forwarding on), so a custom retro harness
+  under another name gets it and an agent named `retro` under another role
+  does not. A run that started from a Jira issue — a Jira-originated run, or
+  one whose
+  `ORIGINATING_URL` is a Jira issue URL — still posts its summary back to that
+  issue, so the credential stays required even in `summary_only`.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,
@@ -791,6 +840,125 @@ In their Jira overlays, the built-in triage and code harnesses set
 `JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"` under `env.runner`, because their
 post-scripts read the `JIRA_*` names. Their `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` for the sandbox
 (see [Sandbox credentials and network access](#sandbox-credentials-and-network-access)).
+
+### Retro proposals in Jira
+
+Retro starts from a code-host event (a closed PR/MR or `/fs-retro`) but can
+file its validated proposals in Jira instead of the forge. The destination is
+a harness configuration, not a dispatch trigger: add a `base:` overlay to the
+retro harness with `FULLSEND_TRACKER: jira`, `RETRO_JIRA_PROJECT`, and the
+Jira credential mapping. Set `FULLSEND_TRACKER: jira` only when the
+repository has a complete Jira credential: that opt-in makes `fullsend run`
+require a `JIRA_TOKEN` mapping, or both `FULLSEND_JIRA_CLIENT_ID` and
+`FULLSEND_JIRA_CLIENT_SECRET`, and refuse a run without them before the
+pre-script starts. A repository without the overlay runs retro exactly as
+before. `RETRO_MODE: summary_only` is the exception, and only on a run that
+originates from the forge: that mode files no issue and the retro scripts
+skip every Jira requirement, so `fullsend run` does not require a credential
+for it, and the overlay's `${JIRA_BASE_URL}` reference resolves empty there
+instead of failing validation (see the `JIRA_BASE_URL` row below). The
+exemption follows the harness `role:` — the field dispatch keys its Jira
+credential forwarding on, so a custom retro harness under `role: retro` is
+exempt whatever its name, and an agent named `retro` registered under
+another role is not. A run that started from a Jira issue (a
+Jira-originated run, or a manually
+dispatched one whose `ORIGINATING_URL` is a Jira issue URL) still needs a
+credential in `summary_only`, because its summary is posted back to the
+Jira issue.
+
+The overlay maps the credentials under the names the retro scripts read:
+
+```yaml
+env:
+  runner:
+    FULLSEND_TRACKER: jira
+    RETRO_MODE: all
+    RETRO_JIRA_PROJECT: PROJ
+    JIRA_BASE_URL: "${JIRA_BASE_URL}"
+    JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+    # Bot user only. Omit for a service-account token (Bearer auth).
+    JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+    # The retro scripts read tracker.jira (site, project, gateway) from here.
+    FULLSEND_DIR: "${FULLSEND_DIR}"
+    # Instead of the token, map both client credentials under their
+    # FULLSEND_ names — jira_auth_select reads those, not a JIRA_CLIENT_ID
+    # alias:
+    # FULLSEND_JIRA_CLIENT_ID: "${FULLSEND_JIRA_CLIENT_ID}"
+    # FULLSEND_JIRA_CLIENT_SECRET: "${FULLSEND_JIRA_CLIENT_SECRET}"
+```
+
+A mapping of `FULLSEND_JIRA_TOKEN` on its own does not authenticate the
+pre-script, because the scripts pass only `JIRA_TOKEN` to their auth
+selector. A repository without the credential that keeps the overlay can set
+`RETRO_MODE: summary_only` to post the forge summary without filing issues:
+on a forge-originated run in that mode, both the credential mapping and the
+`${JIRA_BASE_URL}` reference resolve empty instead of failing validation.
+
+**GitHub Actions upgrade note:** The reusable dispatch workflow previously
+forwarded Jira secrets to matrix jobs only for Jira-originated events. It
+now also forwards the four optional `FULLSEND_JIRA_*` secrets below as
+action inputs to every `role: retro` matrix run, regardless of event source
+or Jira filing opt-in. Other matrix roles still receive them only for
+Jira-originated events. Review which custom harnesses use `role: retro`.
+To keep the credentials out of a harness's scripts, omit its `env.runner`
+credential mappings. To prevent the caller from forwarding credentials at
+all, leave the corresponding secrets unset or do not pass them to the
+reusable workflow.
+
+| Name | Where | Required for retro Jira filing |
+|---|---|---|
+| `FULLSEND_JIRA_TOKEN` | Repository secret, forwarded as the `jira-token` action input | Yes, unless the OAuth client credentials are used |
+| `FULLSEND_JIRA_EMAIL` | Repository secret, forwarded as `jira-email` | Only for a bot user's token; map it as `JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"`, because the scripts inherit no `FULLSEND_` email. Omit it for a service account |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Repository secrets, forwarded as `jira-client-id` and `jira-client-secret` | Alternative to the token; set both |
+| `JIRA_BASE_URL` | Repository variable (or the `jira_base_url` dispatch input), exported only when non-empty | Yes when the overlay references `${JIRA_BASE_URL}`; otherwise set the site URL literally in the overlay. Not required on a forge-originated `summary_only` retro: the reference resolves empty there |
+| `RETRO_JIRA_PROJECT` | Retro harness `env.runner` | Yes; it must match `tracker.jira.project` or an allowed target |
+| `FULLSEND_DIR` | Retro harness `env.runner` | Yes; the scripts read `tracker.jira` from it. `fullsend run` expands `${FULLSEND_DIR}` but does not pass it to the scripts unless the overlay maps it |
+| `tracker.jira.base_url`, `tracker.jira.project` | `.fullsend/config.yaml` | Yes, even when polling is disabled; the CLI reads the site, project, allowed targets and API gateway from this block |
+| `connections.jira` (alternative) | `.fullsend/config.yaml` | The explicit-connection equivalent when you declare `connections.jira` instead of `tracker.jira` |
+
+Dispatch now exports `JIRA_BASE_URL` to the job environment for every
+matrix role, including non-retro roles, when a site URL is configured.
+The `jira_base_url` dispatch input takes precedence over the repository
+variable `JIRA_BASE_URL`. Use a single-line site URL and remove any carriage
+return or line feed, including a trailing newline from a pasted value.
+Either character fails the matrix job or dedicated retro job before the
+agent starts, even if the harness does not use Jira. The steps trim other
+surrounding whitespace and skip the export with a notice if the result is
+empty. If a matrix harness references
+`${JIRA_BASE_URL}`, configure the input or variable: an empty value no
+longer satisfies that reference, except for the forge-originated
+`summary_only` retro case above. That exception allows an absent URL, not
+a value containing a carriage return or line feed.
+
+`JIRA_BASE_URL` and the `tracker.jira` block serve different consumers. The
+variable is the REST base the retro harness scripts use; the CLI creates Jira
+issues from `tracker.jira.base_url` (or `connections.jira.base_url`) and
+`project`, and never from `JIRA_BASE_URL`. A retro-only repository must set
+both, because omitting the config lets the agent run and then fail at issue
+creation.
+
+`fullsend repos install` writes the Jira secret set when the repository has
+Jira discovery enabled (see [Jira polling](../../cli/repos.md#jira-polling)).
+A repository that only files retro proposals in Jira without polling must
+provision the same secrets, variables and `tracker.jira` config itself.
+
+On a GitLab-originated run the project's CI/CD variables already reach the
+agent job, so the same overlay works without a dispatch change. GitLab has
+no dispatch input or repository variable for the site URL: define
+`JIRA_BASE_URL` as a project CI/CD variable (or a group one), or set the
+site URL literally in the overlay — the only Jira value the overlay may
+hold literally. The credential must never be written into the overlay:
+define `FULLSEND_JIRA_TOKEN` (or the `FULLSEND_JIRA_CLIENT_ID` /
+`FULLSEND_JIRA_CLIENT_SECRET` pair) as a project CI/CD variable under the
+name the overlay maps. Note that `fullsend repos install` stores the Jira
+secrets as protected, masked variables, and a protected variable reaches
+only pipelines on protected refs (branches or tags), so a retro triggered
+from an unprotected branch cannot see them. Prefer running such a retro
+from a protected ref, or provisioning a separate, scoped and rotatable
+credential for that branch, over unprotecting the shared Jira secret,
+which would expose it to pipelines on every branch. Jira-originated runs
+are unchanged: they require the credential, and retro is not dispatched
+from Jira.
 
 ### Sandbox credentials and network access
 
@@ -1093,7 +1261,7 @@ tracker:
 `base_url` and `project` are required. `api_url` defaults to
 `https://api.atlassian.com`. The poller always scopes the query as
 `project = "<project>" AND (<query>)`, limits it to the issues whose
-`updated` time falls within the 24-hour backfill window, and keeps a trailing
+`updated` time falls within the backfill window (24 hours by default), and keeps a trailing
 `ORDER BY` at the end, so the example above runs as
 `(project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`.
 The parentheses in `poll.query` must be balanced. When `poll.query` is
@@ -1107,7 +1275,8 @@ in that order. The order decides who waits when a cycle cannot serve every
 issue (see [Poll coordination](#poll-coordination)): under a sustained
 backlog an order other than oldest change first can leave older requests
 waiting until they leave the window, where they are lost. A query that
-sorts newest change first (`ORDER BY updated DESC`) logs a WARNING every
+sorts newest change first (`ORDER BY updated DESC`, or `ORDER BY updated`
+with no direction, which Jira sorts the same way) logs a WARNING every
 cycle that recommends oldest change first. Oldest change first has a cost
 of its own: any change to a waiting issue, including a comment from anyone
 allowed to comment, moves it to the back of the line.
@@ -1152,12 +1321,13 @@ for issues and merge requests.
   the CLI uses it for the ref lookup. GitLab does not supply a GitHub token
   automatically. `GH_TOKEN`, if also set, takes precedence for the poller.
   GitLab job/role tokens and Jira credentials cannot replace this token.
-  Without a GitHub token or `gh auth`, the lookup is anonymous: GitHub allows
+  Without a GitHub token or `gh auth`, the lookup is anonymous. It tries
+  git's smart-HTTP protocol first, which is not subject to the
   [60 unauthenticated API requests per hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users)
-  per public IP address, shared by every repository polling from that address.
-  Five repositories polling every five minutes can consume all 60 requests
-  with one ref lookup per cycle, before retries or other API calls. A
-  rate-limited lookup fails the poll without advancing checkpoints.
+  per public IP address that GitHub applies to the REST API, shared by every
+  repository polling from that address. The REST API is tried only if the git
+  protocol lookup fails, so a token is still recommended. If both lookups
+  fail, the poll fails without advancing checkpoints.
 - The poll job receives `FULLSEND_JIRA_TOKEN` and, for a bot user,
   `FULLSEND_JIRA_EMAIL`. A service account can use
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` instead (see
@@ -1739,7 +1909,7 @@ poller needs do not change.
 | | Up to v0.58.0 | After v0.58.0 |
 |---|---|---|
 | Issues served in a cycle | Five, picked at random from the first 50 the query returned | Every issue with new activity, in the query's order, until the cycle holds 100 dispatch records |
-| What the search covers | The first 50 issues of the query, newest change first by default | Every issue that matches the query and changed within the last 24 hours, oldest change first by default |
+| What the search covers | The first 50 issues of the query, newest change first by default | Every issue that matches the query and changed within the backfill window, 24 hours (a setting after v0.59.0), oldest change first by default |
 | Default `poll.query` | `statusCategory != Done ORDER BY updated DESC` | `statusCategory != Done` |
 | Two cycles at the same time | Kept apart by a lock on each issue | Not kept apart: the scheduler runs one cycle at a time |
 | Time a cycle may take | Limited only by the job's timeout | Reading stops after five minutes, and after two minutes on one issue; what is left waits for the next cycle |
@@ -1758,10 +1928,17 @@ needs no change before the upgrade: both already run one cycle at a time.
   [custom poller example](custom-poller-example.md) does. The workflow that
   earlier versions of this guide had you copy has one. Without the lock,
   overlapping cycles dispatch the same requests twice.
-- **The new setting.** Leave `tracker.jira.poll.max_dispatches_per_cycle` out
-  of the configuration until the upgrade is in place. Fullsend v0.58.0 and
-  older reject a configuration that sets it, and stop polling. For the same
-  reason, remove the setting before you go back to an older version.
+- **The new settings.** Upgrade `fullsend_ref`, and any CLI your own
+  scheduler installs, before you set
+  `tracker.jira.poll.max_dispatches_per_cycle` or
+  `tracker.jira.poll.backfill_window_hours` (see
+  [Rolling out a new fullsend version](../getting-started/repo-management.md#rolling-out-a-new-fullsend-version)).
+  Fullsend v0.58.0 and older can't load a configuration that sets either,
+  and v0.59.0 can't load one that sets `backfill_window_hours`, so polling
+  and every other command that reads the configuration stop. For the same
+  reason, remove each setting before you go back to a version that can't
+  load it.
+  A configuration that declares `connections.jira` directly can't set them.
 
 **After you upgrade:**
 
@@ -1770,12 +1947,34 @@ needs no change before the upgrade: both already run one cycle at a time.
   more. The first cycles also serve the requests from the last 24 hours
   that were still waiting to be picked. To start fewer runs per cycle, set
   `tracker.jira.poll.max_dispatches_per_cycle` to a lower number, from 1 to
-  250. Requests then wait longer, and one that waits more than 24 hours is
-  lost.
-- **`ORDER BY updated DESC`.** If `poll.query` ends in that clause, remove it.
-  The query still runs, and the poller logs a WARNING every cycle: when a
-  cycle cannot serve every issue, newest change first leaves the older
-  requests waiting until they leave the 24-hour window. See
+  250. Requests then wait longer, and one that waits longer than the
+  backfill window is lost. A configuration that declares `connections.jira`
+  directly keeps the limit at 100, because adding a `tracker.jira` block to
+  it fails validation.
+- **A lost batch.** On GitHub the poller moves each issue's `lastCheck`
+  before the dispatch jobs start. A batch that does not reach them fails the
+  run. "Re-run failed jobs" can still deliver it for a day, while the poll
+  job's saved copy is kept. A batch the poll job cannot save, for example
+  one that holds a Jira credential, is lost. With more runs per cycle, one
+  such failure loses more requests
+  ([#9746](https://github.com/fullsend-ai/fullsend/issues/9746)).
+- **The kill switch.** While
+  [`kill_switch`](../../reference/config-reference.md#kill_switch) is
+  `true`, a cycle still drops the requests it reads and moves each issue's
+  `lastCheck`, as before. It now does that for every active issue it reads,
+  where it read five.
+- **A longer window.** On a release after v0.59.0, set
+  `tracker.jira.poll.backfill_window_hours` to let requests wait longer, or
+  to survive a longer stop of the poller; [Poll coordination](#poll-coordination)
+  says what a longer window costs. A configuration that declares
+  `connections.jira` directly keeps the 24-hour window, because adding a
+  `tracker.jira` block to it fails validation.
+- **`ORDER BY updated DESC`.** If `poll.query` ends in that clause, or in
+  `ORDER BY updated` with no direction, which Jira sorts the same way, remove
+  it. The query still runs, and the poller logs a WARNING every cycle: under
+  a sustained backlog, newest change first can leave the older requests
+  waiting until they leave the backfill window. Fullsend v0.59.0 logs no
+  WARNING for `ORDER BY updated` with no direction. See
   [Custom JQL](#custom-jql).
 - **Log lines.** If you search the run logs for the poller's lines, the
   summary now reads
@@ -1790,13 +1989,13 @@ needs no change before the upgrade: both already run one cycle at a time.
   `writeCheck`, beside `lastCheck` on each issue it reads.
 - **After a long stop.** Requests more than 24 hours old were already lost
   when polling stopped for that long. They now leave no WARNING in the run
-  log unless the issue changed again within the last 24 hours.
+  log unless the issue changed again within the backfill window.
 
 [Poll coordination](#poll-coordination) describes each of these in full.
 
 ## Poll coordination
 
-The poller uses Jira entity properties for checkpoint tracking. It keeps no per-issue lock: it relies on one poll cycle at a time per target repository (see [Scheduled workflow](#scheduled-workflow)). Each cycle searches for every issue that matches the query and changed within the 24-hour backfill window, with no row limit, drops the candidates with no new activity, then serves the rest in the search's order, oldest change first by default, until the cycle is full (see **Per-cycle limit** below). A candidate has new activity when its `updated` time is after its `lastCheck`, which the search returns with each row, clamped as described below; a candidate with no usable `lastCheck` (missing, unreadable, not a timestamp, or more than two minutes in the future) or no usable `updated` time counts as new. Two properties are stored on each processed issue:
+The poller uses Jira entity properties for checkpoint tracking. It keeps no per-issue lock: it relies on one poll cycle at a time per target repository (see [Scheduled workflow](#scheduled-workflow)). Each cycle searches for every issue that matches the query and changed within the backfill window (24 hours by default), with no row limit, drops the candidates with no new activity, then serves the rest in the search's order, oldest change first by default, until the cycle is full (see **Per-cycle limit** below). A candidate has new activity when its `updated` time is after its `lastCheck`, which the search returns with each row, clamped as described below; a candidate with no usable `lastCheck` (missing, unreadable, not a timestamp, or more than two minutes in the future) or no usable `updated` time counts as new. Two properties are stored on each processed issue:
 
 - **Write check** (`fullsend.poll.{owner}.{repo}.writeCheck`) — written before the poller reads an issue's comments and history, to confirm the credential can write to the issue and so commit its `lastCheck`; nothing reads it. It stays on the issue and is overwritten on the next look: the poller does not delete it, because a delete would cost a second call per issue every cycle. An issue that fails the check is skipped with `WARNING: processing <KEY>: check write access to <KEY>: ...`, and a cycle in which every issue it reads fails ends in an error, so a credential that cannot write shows as a failed run. Earlier versions kept a lock at `fullsend.poll.{owner}.{repo}.lock`; the poller no longer reads, writes or removes it.
 - **Last check** (`fullsend.poll.{owner}.{repo}.lastCheck`) — tracks the timestamp of the most recent processed change. Only changes newer than this timestamp trigger agent dispatch. After each look at an issue it also advances to the issue's `updated` time when that is later, so an issue with nothing new since is skipped the next cycle.
@@ -1850,21 +2049,41 @@ issue is always taken when the cycle holds no records yet, so an issue with more
 records than the limit is dispatched alone and the cycle exceeds the limit by
 that one issue. On GitHub the cycle also stops before the issue whose records
 would take the `matrix` output past 768 KB. An issue that waits keeps its
-`lastCheck`, so nothing is lost by waiting unless its request leaves the 24-hour
-window first. The run log says how many issues wait:
+`lastCheck`, so nothing is lost by waiting unless its request leaves the
+backfill window first. The run log says how many issues wait:
 `the cycle holds <N> dispatch records, at its limit of <M>; <K> active issue(s) wait for the next cycle`.
 The limit sets how fast a backlog drains: raise it if requests wait too long,
-and lower it to start fewer agent runs per cycle.
+and lower it to start fewer agent runs per cycle. A configuration that
+declares `connections.jira` directly keeps the limit at 100, because adding a
+`tracker.jira` block to it fails validation.
+
+**Backfill window.** The window is 24 hours long unless
+`tracker.jira.poll.backfill_window_hours` sets another length (whole hours,
+1 to 2,562,047). One length serves three purposes: the search reads the issues
+that changed within the window, the first poll of an issue reads only the
+activity within it, and a `lastCheck` older than the window is clamped to its
+start. So it is also how long a request can wait, and how long polling can stay
+stopped, before requests are lost. Set it to the longest stop your deployment
+must survive and no longer, because a longer window costs more. A missing or
+rewound `lastCheck` replays requests as old as the window. An issue the poller
+cannot write to, or cannot read in time, is retried every cycle for as long as
+the window. And every cycle lists every issue that changed within the window
+(see **Every cycle lists the whole backfill window** below), so a window that
+holds more issues than a cycle can list makes the poller fall behind while its
+runs still succeed. A configuration that declares `connections.jira` directly
+keeps the 24-hour window, because adding a `tracker.jira` block to it fails
+validation.
 
 > **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old comments. Per-issue dispatch is capped, and so is the number of dispatch records in one cycle, to bound the blast radius. A rewind does not move an issue in the line, so an editor who keeps rewinding issues near the front can hold back the requests behind them. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that the authorization gate keys on the *comment's* Jira role, so who can edit issues (and comments) matters as much as who holds `write`.
 
 Three edge cases of checkpoint tracking are worth knowing:
 
-- **First enable on an existing backlog.** Every issue starts with an unset `lastCheck`, so on the first poll of an issue the poller has no checkpoint to filter by. Activity is instead bounded by a fixed 24-hour backfill window (not currently configurable): an `opened` event is emitted only for issues created within the window, and only comments and changelog entries from within the window produce events. Backlog issues with no activity (including comment edits) inside the window are not returned by the search, so nothing is dispatched for them. If you want the initial rollout scoped even tighter, narrow `tracker.jira.poll.query`.
-- **Resuming after a gap longer than 24 hours permanently drops events in the
-  gap.** The same 24-hour backfill window that bounds a first poll also bounds
-  resumption. When the poller reads a stored `lastCheck` older than
-  `now − 24h`, it clamps the checkpoint forward to `now − 24h` — the clamping
+- **First enable on an existing backlog.** Every issue starts with an unset `lastCheck`, so on the first poll of an issue the poller has no checkpoint to filter by. Activity is instead bounded by the backfill window (24 hours unless `tracker.jira.poll.backfill_window_hours` sets another length): an `opened` event is emitted only for issues created within the window, and only comments and changelog entries from within the window produce events. Backlog issues with no activity (including comment edits) inside the window are not returned by the search, so nothing is dispatched for them. If you want the initial rollout scoped even tighter, narrow `tracker.jira.poll.query`.
+- **Resuming after a gap longer than the backfill window permanently drops
+  events in the gap.** The same window that bounds a first poll also bounds
+  resumption. When the poller reads a stored `lastCheck` older than the
+  window's start (`now − 24h` by default), it clamps the checkpoint forward to
+  the window's start — the clamping
   is a security control (it prevents a rewound `lastCheck` from replaying an
   issue's entire history), but it cannot distinguish a malicious rewind from a
   legitimate long stop. Any Jira activity between the true checkpoint and the
@@ -1879,13 +2098,15 @@ Three edge cases of checkpoint tracking are worth knowing:
   edge of the window. Treat either line as an alert, not noise. Because detection
   is checkpoint-based, ordinary cron jitter and occasional skipped ticks are
   harmless (schedule accuracy affects latency, not correctness); the guarantee
-  simply ends at 24 hours. A realistic trigger: **GitHub disables scheduled
+  simply ends at the window's length. A realistic trigger: **GitHub disables scheduled
   workflows after 60 days of repository inactivity**, which stops the poller
   with no error anywhere. After a long gap many issues may have new activity
   at once; the poller serves them oldest change first, up to the per-cycle
   limit, so the newest requests wait for later cycles. If
-  your deployment cannot tolerate the 24-hour bound, the
-  scheduler is pluggable: an external cron or Kubernetes CronJob that runs
+  your deployment cannot tolerate the 24-hour default and its configuration
+  has a `tracker.jira` block, set a longer window with
+  `tracker.jira.poll.backfill_window_hours`. The
+  scheduler is also pluggable: an external cron or Kubernetes CronJob that runs
   independently of GitHub Actions avoids the auto-disable risk.
 - **Comment edits count as new activity, and are attributed to the editor.** The poller filters comments on the later of their created and updated timestamps, so editing a comment (for example, adding a slash command to an old comment) is detected on the next cycle. Jira bumps a comment's updated timestamp on modifications other than body edits too (such as visibility changes), and any such bump counts as activity. The flip side: modifying a comment whose slash command was already dispatched makes it look new again and can re-dispatch it. An edit-detected comment is attributed to the account that last modified it (Jira's `updateAuthor`), not the original author — so a user who edits someone else's comment to inject a command is authorized on *their own* role, not the original author's.
 
@@ -1894,11 +2115,12 @@ Because each cron run is a fresh process, per-cycle Jira API cost is worth sizin
 Two more scaling limits:
 
 - **Every cycle lists the whole backfill window.** The search reads every issue
-  that matches the query and changed within the last 24 hours, 50 rows per call,
-  including issues already handled. A project where many issues change each day
-  pays for that listing every cycle, and it counts against the cycle's
-  five-minute time limit. The search stops after 200 calls (10,000 issues at 50
-  per call) and logs
+  that matches the query and changed within the window (the last 24 hours by
+  default), 50 rows per call, including issues already handled. A longer
+  `tracker.jira.poll.backfill_window_hours` lists more issues. A project where
+  many issues change each day pays for that listing every cycle, and it counts
+  against the cycle's five-minute time limit. The search stops after 200 calls
+  (10,000 issues at 50 per call) and logs
   `WARNING: the search stopped after <N> issues with more remaining; ...`; the
   issues beyond them are not examined that cycle. Narrow
   `tracker.jira.poll.query` (for example to a label or a subset of issue types)
@@ -1983,8 +2205,8 @@ However, more pollers against the same Jira project means more API calls per cyc
 | Duplicate dispatches | `lastCheck` was cleared or missing | The poller treats a missing `lastCheck` as "never polled" and processes all recent changes. This is self-correcting — the next cycle advances `lastCheck` past the duplicates |
 | Duplicate dispatches that keep happening | Two poll cycles for the same repository ran at the same time: a second workflow or job polls the repository, or a scheduler other than the managed one lets cycles overlap | The poller keeps no per-issue lock, so overlapping cycles dispatch the same requests twice. Run one poller per repository and keep its cycles from overlapping; on GitHub Actions the poll job needs a concurrency group with `cancel-in-progress: false`. See [Scheduled workflow](#scheduled-workflow) |
 | `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, alone or above the error `all N active issues failed to process` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed or took longer than its time limit; the `WARNING` lines above the error give each issue's cause, which can be other than write access |
-| Old comment or label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the 24-hour backfill window is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone re-trigger by commenting again |
-| Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the 24-hour backfill window | The same 24-hour window that bounds a first poll also bounds resumption — any `lastCheck` older than 24 hours is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. An issue with no change inside the window is not returned by the search and leaves no log line, so its lost events are not reported. Have affected users re-trigger by commenting again. See [Poll coordination](#poll-coordination) |
+| Old comment or label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the backfill window (24 hours by default) is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone re-trigger by commenting again |
+| Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the backfill window | The same window that bounds a first poll also bounds resumption — any `lastCheck` older than the window (24 hours by default) is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. An issue with no change inside the window is not returned by the search and leaves no log line, so its lost events are not reported. Have affected users re-trigger by commenting again. If stops that long can happen again and the configuration has a `tracker.jira` block, set a longer `tracker.jira.poll.backfill_window_hours`. See [Poll coordination](#poll-coordination) |
 | GitLab Jira dispatch fails with `does not accept Jira work items` | The project's scaffold predates Jira dispatch | Rerun `fullsend repos install` for the project and merge the scaffold update. See [GitLab runtime](#gitlab-runtime) |
 | `WARNING: skipping event … for issue …: normalized event: …` in the poll log | The poller could not map the Jira event to a valid normalized event (for example a non-numeric issue id, or an author with neither an `accountId` nor a `name`) | The event is never dispatched: the checkpoint advances past it (for a GitLab target, once the issue's other dispatches succeed; until then each retry logs the warning again, see [Failures](#failures)) — unless *every* event of the cycle was dropped (failed validation or failed matching), in which case the poll fails and no checkpoint advances (see the next two rows). For an author with neither `accountId` nor `name`, a comment from another account maps cleanly and re-triggers. A non-numeric issue id belongs to the issue, so no new activity on it maps; report it to fullsend with the log line, which names the raw id Jira sent (an id the Jira UI does not show). An issue served without a `labels` field is treated as unlabeled, not skipped |
 | The poll fails with `all N events this cycle failed normalized-event validation` | Every event of the cycle was dropped for failing normalized-event validation — either a systemic cause (a Jira response-shape change, or an adapter gap) or the cycle's one event being bad: the guard counts events, not issues, so a single bad event in a one-event cycle is "every event" | No checkpoint was advanced, so the events are retried next cycle — and, while the dropped events are the cycle's only activity, every cycle: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` lines above the error for the cause; if they name one cause for every issue, the Jira response shape may have changed — report it to fullsend with the log lines |
@@ -2000,5 +2222,5 @@ However, more pollers against the same Jira project means more API calls per cyc
 - [CEL Triggers Reference](cel-triggers-reference.md) — NormalizedEvent fields and routing rules
 - [Bring Your Own Agent](bring-your-own-agent.md) — adding custom agents
 - [Configuring agent behavior](customizing-agents.md) — harness configuration
-- [Issue commands](issues-commands.md) — `fullsend issues get`, `find-duplicates`, `create`, `post-comment`, `transition`, `add-label`, `remove-label`, `list-components`, `add-component`, and `remove-component`, including Jira
+- [Issue commands](issues-commands.md) — `fullsend issues get`, `find-duplicates`, `create`, `post-comment`, `transition`, `add-label`, `remove-label`, `list-components`, `add-component`, `remove-component`, `get-fields`, and `set-fields`, including Jira
 - [Enabling fullsend on private repositories](../infrastructure/private-repositories.md#private-jira-projects-need-a-private-repository) — why a private Jira project needs a private repository

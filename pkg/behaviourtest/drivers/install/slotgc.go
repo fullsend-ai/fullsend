@@ -22,7 +22,7 @@
 // never outlives the process that claimed it. That process is the behaviour
 // or playback suite, which `go test -timeout 45m` (Makefile) panics, bounding
 // every claiming process — and so every claimed repository's life — at
-// slotJobTimeLimit past the claim. The CI jobs' `timeout-minutes: 90`
+// slotJobTimeLimit past the claim. The CI jobs' `timeout-minutes: 100`
 // (.github/workflows/e2e.yml) exceeds that bound because the infra-retry
 // wrapper (scripts/run-with-infra-retry.sh) re-runs an infrastructure-
 // classified failed suite once, as a second sequential `go test` process
@@ -33,7 +33,7 @@
 // job is killed and clock skew between GitHub's creation time and the
 // runner clock. TestSlotReclaimAgeCoversJobLimits fails if the per-attempt
 // -timeout is raised past slotJobTimeLimit, or a job budget past the two
-// attempts it may run.
+// attempts it may run plus slotJobOverhead.
 //
 // Coordination: each org has one collector at a time across all suites.
 // The collector lease is the file slotGCLeasePath in the persistent
@@ -97,6 +97,10 @@ const (
 	// the behaviour and playback targets' `go test -timeout` and their CI
 	// jobs' timeout-minutes.
 	slotJobTimeLimit = 45 * time.Minute
+	// slotJobOverhead is the part of a CI job's timeout-minutes outside the
+	// two sequential go test attempts: setup, redaction and upload. It
+	// holds no slot leases, so it does not extend slotReclaimAge.
+	slotJobOverhead = 10 * time.Minute
 	// slotReclaimMargin is added to slotJobTimeLimit for in-flight requests
 	// after a kill and for clock skew.
 	slotReclaimMargin = 15 * time.Minute

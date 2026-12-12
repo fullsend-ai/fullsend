@@ -99,9 +99,10 @@ prune_unused_podman_storage() {
   fi
 }
 
-# Last-use markers for podman-prune.sh's retention of recently used runner
-# images (#10202): one file per image ID, its mtime the last use. Must match
-# podman-prune.sh's LAST_USED_DIR default.
+# Last-use markers for podman-prune.sh's retention of recently used Fullsend
+# images (#10202): runner images recorded by prepare.sh, sandbox and code
+# images by cleanup.sh. One file per image ID, its mtime the last use. Must
+# match podman-prune.sh's LAST_USED_DIR default.
 IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
 
 # Fullsend's runner image repository on GHCR. Only Fullsend's release workflow
@@ -111,24 +112,71 @@ IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state
 # them.
 FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
 
+# Fullsend's image repositories on GHCR whose recently used images
+# podman-prune.sh retains (#10202): the runner image, and the sandbox images
+# the OpenShell gateway pulls for a job's agent (fullsend-sandbox and the
+# fullsend-code image built on it, ~5 GB). Only Fullsend's release workflows
+# (runner-image.yml, sandbox-images.yml) push to them. Must match
+# podman-prune.sh's RETAIN_REPOS; gateway_test.sh fails if they differ.
+FULLSEND_RETAINED_IMAGE_REPOS=(
+  "${FULLSEND_RUNNER_IMAGE_REPO}"
+  "fullsend-ai/fullsend-sandbox"
+  "fullsend-ai/fullsend-code"
+)
+
 # Record that a job just used image $1, so podman-prune.sh keeps it for the
-# next job instead of removing it once this job's container is gone (each
-# runner image is ~2 GB to re-pull). prepare.sh calls this after the pull and
-# the image's provenance check, inside the prune lock. Only images named in
-# Fullsend's runner repository are recorded, the only ones podman-prune.sh
+# next job instead of removing it once this job's containers are gone (a
+# runner image is ~2 GB to re-pull, a sandbox image ~5 GB). prepare.sh calls
+# this for the job image after its pull and provenance check, inside the
+# prune lock; cleanup.sh calls it for the job's sandbox images through
+# record_sandbox_images_last_used. Only images named in one of
+# FULLSEND_RETAINED_IMAGE_REPOS are recorded, the only ones podman-prune.sh
 # retains, so other images cannot take one of its FULLSEND_PODMAN_RETAIN_MAX
 # slots. Best effort: never fails the job stage.
 record_image_last_used() {
-  local image="$1" id
-  case "${image}" in
-    "ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}:"*|"ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}@"*) ;;
-    *) return 0 ;;
-  esac
+  local image="$1" id repo allowed=false
+  for repo in "${FULLSEND_RETAINED_IMAGE_REPOS[@]}"; do
+    case "${image}" in
+      "ghcr.io/${repo}:"* | "ghcr.io/${repo}@"*) allowed=true ;;
+    esac
+  done
+  [ "${allowed}" = "true" ] || return 0
   id=$(podman image inspect --format '{{.Id}}' -- "${image}" 2>/dev/null) || return 0
   id="${id#sha256:}"
   [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 0
   mkdir -p "${IMAGE_LAST_USED_DIR}" 2>/dev/null || return 0
   touch -- "${IMAGE_LAST_USED_DIR}/${id}" 2>/dev/null || true
+}
+
+# Record the images of this job's sandbox containers (labeled
+# openshell.managed=true by the OpenShell Podman driver, the same selection
+# reap_openshell_sandboxes uses). The gateway pulls these itself, so
+# prepare.sh never sees them.
+#
+# By the time cleanup.sh runs, `fullsend run` has normally deleted its
+# sandbox already, so the live listing alone would find nothing for a normal
+# job. With $1, the Unix time the job started (prepare.sh's state file),
+# the images also come from Podman's event log: the create event of each
+# sandbox container keeps its image after the container is gone. The query
+# reads the stored events with --stream=false and exits, rather than
+# waiting for new ones; --until would round down to a whole second and drop
+# a create in the current second. timeout bounds it. Best effort.
+record_sandbox_images_last_used() {
+  command -v podman >/dev/null 2>&1 || return 0
+  local since_epoch="${1:-}" since image
+  {
+    podman ps -a --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
+    if [[ "${since_epoch}" =~ ^[0-9]+$ ]] \
+      && since=$(date -u -d "@${since_epoch}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null); then
+      timeout 30 podman events --stream=false --since "${since}" \
+        --filter type=container --filter event=create \
+        --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
+    fi
+  } | sort -u | while IFS= read -r image; do
+    [ -n "${image}" ] || continue
+    record_image_last_used "${image}"
+  done
+  return 0
 }
 
 # Well-known lock serializing the hourly podman-prune.sh timer against
@@ -157,10 +205,23 @@ PODMAN_PRUNE_LOCK_FILE="${FULLSEND_PODMAN_PRUNE_LOCK_FILE:-${HOME}/.local/state/
 # `set -e`, or a signal — even if release_podman_prune_lock below is never
 # reached. That is why cleanup.sh needs no matching unlock call for
 # prepare.sh's failure paths.
+#
+# With $1, waits at most that many seconds and returns 1 without the lock
+# (and without FULLSEND_PODMAN_PRUNE_LOCK_HELD) if it is still held, for a
+# caller such as cleanup.sh that has a stage deadline to meet.
 acquire_podman_prune_lock() {
+  local wait="${1:-}"
   mkdir -p "$(dirname "${PODMAN_PRUNE_LOCK_FILE}")"
   exec {PODMAN_PRUNE_LOCK_FD}>"${PODMAN_PRUNE_LOCK_FILE}"
-  flock -x "${PODMAN_PRUNE_LOCK_FD}"
+  if [ -n "${wait}" ]; then
+    if ! flock -x -w "${wait}" "${PODMAN_PRUNE_LOCK_FD}"; then
+      exec {PODMAN_PRUNE_LOCK_FD}>&-
+      unset PODMAN_PRUNE_LOCK_FD
+      return 1
+    fi
+  else
+    flock -x "${PODMAN_PRUNE_LOCK_FD}"
+  fi
   export FULLSEND_PODMAN_PRUNE_LOCK_HELD=1
 }
 
@@ -403,6 +464,9 @@ fullsend_registry_has_digest() {
 
 # Succeed only when the already-pulled image $1 is byte-for-byte an image
 # Fullsend's workflow published, which names commit $2 in its revision label.
+# $3 is the image's digests from job_image_digests, one per line. On success,
+# print the digest the repository confirmed (resolve_fullsend_openshell_pin
+# caches the result under it).
 # The label and `openshell --version` are written by whoever built the image,
 # so on their own they prove nothing about where it came from. Only Fullsend
 # can push to its runner image repository, so an image whose content digest
@@ -417,8 +481,7 @@ fullsend_registry_has_digest() {
 # (rather than answering "not found") is reported as unverifiable, not as an
 # unpublished image, so the operator retries instead of replacing the image.
 verify_image_published_by_fullsend() {
-  local image="$1" rev="$2" local_digests digest token rc lookup_failed=0
-  local_digests="$(job_image_digests "${image}")" || return 1
+  local image="$1" rev="$2" local_digests="$3" digest token rc lookup_failed=0
   if [ -n "${local_digests}" ]; then
     token="$(fullsend_ghcr_pull_token)" || return 1
     while IFS= read -r digest; do
@@ -426,7 +489,10 @@ verify_image_published_by_fullsend() {
       rc=0
       fullsend_registry_has_digest "${token}" "${digest}" || rc=$?
       case "${rc}" in
-        0) return 0 ;;
+        0)
+          printf '%s' "${digest}"
+          return 0
+          ;;
         1) ;;
         *) lookup_failed=1 ;;
       esac
@@ -459,6 +525,54 @@ fetch_fullsend_openshell_pin() {
   printf '%s %s' "${ver}" "${sha}"
 }
 
+# Successful provenance results (registry publish check plus the pin fetched
+# at the image's commit), keyed by the content digest Fullsend's registry
+# confirmed. A digest names exact image content, and so its revision label,
+# and the pin at a commit never changes, so a cached success for a digest
+# stays true. Only successes are written, so a failure or a lookup error is
+# retried in full on the next job. Spares the GHCR token, manifest HEAD and
+# raw.githubusercontent requests on every job that reuses an image.
+fullsend_pin_cache_dir() {
+  printf '%s' "${HOME}/.local/state/fullsend/verified-image-pins"
+}
+
+# Print the cached "VERSION SHA" for any digest in $2 (one per line) whose
+# entry names revision $1, and fail when there is none. Entries that do not
+# parse are ignored, never trusted.
+cached_fullsend_openshell_pin() {
+  local rev="$1" digests="$2" cache_dir digest entry c_rev c_ver c_sha
+  cache_dir="$(fullsend_pin_cache_dir)"
+  while IFS= read -r digest; do
+    printf '%s' "${digest}" | grep -Eq '^sha256:[0-9a-f]{64}$' || continue
+    [ -f "${cache_dir}/${digest#sha256:}" ] || continue
+    entry="$(head -n 1 -- "${cache_dir}/${digest#sha256:}" 2>/dev/null)" || continue
+    read -r c_rev c_ver c_sha <<< "${entry}"
+    [ "${c_rev}" = "${rev}" ] || continue
+    printf '%s' "${c_ver}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || continue
+    printf '%s' "${c_sha}" | grep -Eq '^[0-9a-f]{40}$' || continue
+    printf '%s %s' "${c_ver}" "${c_sha}"
+    return 0
+  done <<< "${digests}"
+  return 1
+}
+
+# Record that digest $1 (confirmed by Fullsend's registry) has revision $2
+# and pin $3 ("VERSION SHA"). Best effort: a cache that cannot be written
+# only costs the next job a full verification.
+cache_fullsend_openshell_pin() {
+  local digest="$1" rev="$2" pin="$3" cache_dir tmp
+  printf '%s' "${digest}" | grep -Eq '^sha256:[0-9a-f]{64}$' || return 0
+  cache_dir="$(fullsend_pin_cache_dir)"
+  mkdir -p "${cache_dir}" 2>/dev/null || return 0
+  tmp="$(mktemp "${cache_dir}/.tmp.XXXXXX" 2>/dev/null)" || return 0
+  if printf '%s %s\n' "${rev}" "${pin}" > "${tmp}" 2>/dev/null \
+    && mv -f -- "${tmp}" "${cache_dir}/${digest#sha256:}" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "${tmp}" 2>/dev/null || true
+  return 0
+}
+
 # Resolve the OpenShell "VERSION SHA" a job image requires from its Fullsend
 # build provenance: the image's OCI revision label, verified against the
 # Fullsend repository (release images: the version's Git tag must resolve to
@@ -468,16 +582,27 @@ fetch_fullsend_openshell_pin() {
 # the pin at that commit. Fails closed for images without verifiable
 # provenance, so a job cannot authorize a host install, including a downgrade
 # to an older pin, by merely printing a version or copying a label.
+# The publish check and pin fetch are skipped when one of the image's digests
+# already has a cached success for the same commit (see fullsend_pin_cache_dir).
+# The commit checks above them still run first, and the caller still compares
+# the pin with the image's version.
 resolve_fullsend_openshell_pin() {
-  local image="$1" rev release
+  local image="$1" rev release digests digest pin
   rev="$(job_image_revision "${image}")" || return 1
   if release="$(job_image_release_version "${image}")"; then
     verify_fullsend_release_tag "${release}" "${rev}" || return 1
   else
     verify_fullsend_commit_on_default_branch "${rev}" || return 1
   fi
-  verify_image_published_by_fullsend "${image}" "${rev}" || return 1
-  fetch_fullsend_openshell_pin "${rev}"
+  digests="$(job_image_digests "${image}")" || return 1
+  if pin="$(cached_fullsend_openshell_pin "${rev}" "${digests}")"; then
+    printf '%s' "${pin}"
+    return 0
+  fi
+  digest="$(verify_image_published_by_fullsend "${image}" "${rev}" "${digests}")" || return 1
+  pin="$(fetch_fullsend_openshell_pin "${rev}")" || return 1
+  cache_fullsend_openshell_pin "${digest}" "${rev}" "${pin}"
+  printf '%s' "${pin}"
 }
 
 stop_openshell_gateway() {

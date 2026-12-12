@@ -1331,6 +1331,71 @@ restore_drain_shutdown_timeout_locked() {
 }
 
 # --------------------------------------------------------------------------
+# 7c. SELinux labels for the builds and cache trees
+# --------------------------------------------------------------------------
+# Escape regex metacharacters for a semanage fcontext spec, which is a regular
+# expression: a home such as /home/ci.runner must match only that literal path.
+escape_fcontext_regex() {
+  local in="$1" out="" ch i
+  for ((i = 0; i < ${#in}; i++)); do
+    ch="${in:i:1}"
+    case "${ch}" in
+      \\|'.'|'^'|'$'|'*'|'+'|'?'|'('|')'|'['|']'|'{'|'}'|'|') out+="\\${ch}" ;;
+      *) out+="${ch}" ;;
+    esac
+  done
+  printf '%s' "${out}"
+}
+
+# prepare.sh bind-mounts BUILDS_DIR and CACHE_DIR without :z, because :z
+# relabels the whole tree on every container start (#10225). Instead, both
+# roots are labelled container_file_t:s0 once, here. New entries inherit the
+# type. Job containers run at level s0 (label=level:s0 in prepare.sh), so the
+# files they write keep the shared level. Re-running setup.sh converges an
+# existing VM: the recursive relabel resets any file a job left at another
+# label or level.
+#
+# A semanage fcontext rule persists and survives a full filesystem relabel.
+# semanage (policycoreutils-python-utils) is not on every image. Without it,
+# fall back to chcon. A full relabel would undo chcon labels, so re-run
+# setup.sh afterwards. Relabelling uses sudo because job containers write
+# files owned by subordinate UIDs, which the runner user cannot relabel.
+label_job_dirs() {
+  info "Labelling ${BUILDS_DIR} and ${CACHE_DIR} for job containers"
+  mkdir -p "${BUILDS_DIR}" "${CACHE_DIR}"
+
+  if ! command -v selinuxenabled >/dev/null 2>&1 || ! selinuxenabled; then
+    ok "SELinux disabled — no labels needed"
+    return
+  fi
+
+  # prepare.sh mounts the realpath -m paths, and SELinux matches rules and
+  # restorecon against the canonical path. A HOME that traverses a symlink
+  # would make a rule on the unresolved path miss the mounted tree, so a later
+  # relabel would reset it. Resolve each root first.
+  local root dir spec
+  for root in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+    dir="$(realpath -m -- "${root}")" || fail "could not resolve ${root}"
+    if command -v semanage >/dev/null 2>&1; then
+      spec="$(escape_fcontext_regex "${dir}")(/.*)?"
+      # -a fails when the rule already exists (a re-run); -m then updates it.
+      # -r s0 sets the level explicitly: -m keeps an existing rule's range
+      # otherwise, and restorecon would apply it to the whole tree.
+      sudo semanage fcontext -a -t container_file_t -r s0 "${spec}" 2>/dev/null \
+        || sudo semanage fcontext -m -t container_file_t -r s0 "${spec}" \
+        || fail "could not add an SELinux file-context rule for ${dir}"
+      # -F also resets the level that a job running at another level set.
+      sudo restorecon -RF "${dir}" || fail "restorecon failed on ${dir}"
+    else
+      # -h: never follow a symlink that a job left in the tree.
+      sudo chcon -R -h -t container_file_t -l s0 "${dir}" \
+        || fail "chcon failed on ${dir}"
+    fi
+    ok "${dir} labelled container_file_t:s0"
+  done
+}
+
+# --------------------------------------------------------------------------
 # 8. Pre-pull images
 # --------------------------------------------------------------------------
 prepull_images() {
@@ -1748,6 +1813,7 @@ configure_per_job_gateway
 install_executor
 patch_config
 restore_drain_shutdown_timeout
+label_job_dirs
 prepull_images
 install_podman_prune
 install_os_update

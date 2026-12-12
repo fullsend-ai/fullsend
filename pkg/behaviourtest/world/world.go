@@ -53,6 +53,14 @@ type World struct {
 	// failure log collection in the After hook does not fetch them again.
 	SavedLogRunIDs map[int]bool
 
+	// SandboxDNSPreflightFailed records that the logs of one of the
+	// scenario's workflow runs that did not succeed, as saved under
+	// BEHAVIOUR_ARTIFACT_DIR, show the agent run's GitHub API pre-flight
+	// check failing because the sandbox could not resolve the API host. A
+	// failed scenario with this evidence is classified infrastructure
+	// (#10334).
+	SandboxDNSPreflightFailed bool
+
 	DummyOps           []runtime.BehaviourOperation
 	ArtifactDir        string
 	TriageTriggerEvent string // GitHub event for triage dispatch (issues for label path)
@@ -121,12 +129,16 @@ type World struct {
 	RepoFreshlyInstalled bool
 
 	// LeaseOwned reports whether the repository under the leased slot's
-	// name is still this scenario's lease (install.LeaseVerifier). The
-	// After hook sets it before scenario cleanup, which consults it before
-	// every name-based mutation (and before every retry of one) and skips
-	// the mutation when the lease is lost or ownership cannot be verified,
-	// because the name may by then belong to another holder. Nil means
-	// ownership is not tracked (no lease, or tests with bare worlds).
+	// name is still this scenario's lease (install.LeaseVerifier). It is
+	// installed when the scenario acquires its leased repository
+	// (givenEnrolledTestRepository) and reinstalled by the After hook for
+	// cleanup, so every guarded step-time and cleanup name-based mutation
+	// consults it (and every retry of one): a guarded step-time mutation
+	// fails, and cleanup skips the mutation, when the lease is lost or
+	// ownership cannot be verified, because the name may by then belong to
+	// another holder.
+	// Nil means ownership is not tracked (no lease, or tests with bare
+	// worlds).
 	LeaseOwned func(ctx context.Context) (bool, error)
 
 	// MintURL is the URL of the mint serving the leased repository's org

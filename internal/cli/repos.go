@@ -1564,7 +1564,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 					roleFailInstalledCount++
 				}
 				roleFailedRepos = append(roleFailedRepos, item.r)
+				continue
 			}
+			// Dispatcher early-exit hint (#10174): the Poller and Analyst
+			// accounts settled by the stages above. A failure only warns.
+			convergeGitLabBotUserIDs(ctx, fc.Client, printer, item.r.Owner, item.r.Repo, opts.dryRun)
 		}
 	}
 
