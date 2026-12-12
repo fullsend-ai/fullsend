@@ -685,9 +685,9 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `vm.yaml` — KubeVirt VirtualMachine template (OpenShift only)
 - `vm_test.sh` — tests that vm.yaml's `bootcmd` leaves Fedora repo files usable (HTTPS `baseurl=`) before cloud-init installs packages
 - `executor/job_id.sh` — shared helper resolving the trusted job ID
-- `executor/prepare.sh` — custom executor prepare stage (logs the recorded fullsend executor version, reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version)
+- `executor/prepare.sh` — custom executor prepare stage (logs the recorded fullsend executor version, reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version, records per-phase timings)
 - `executor/run.sh` — custom executor run stage
-- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes, and records a complete teardown so the next prepare can skip its reap)
+- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes, records a complete teardown so the next prepare can skip its reap, and logs the job's [phase timings](#executor-phase-timings))
 - `executor/gateway.sh` — shared per-job gateway helpers sourced by prepare/cleanup
 
 ## Executor script layout
@@ -788,6 +788,59 @@ relabel resets files left by earlier jobs. To check a VM:
 ```bash
 ls -dZ ~/builds ~/cache   # expect ...:container_file_t:s0
 ```
+
+## Executor phase timings
+
+GitLab reports everything from job pickup to cleanup as "running", so time
+the executor spends on its own work looks like a slow job or a long queue
+(#10220). The executor therefore logs how long each of its phases took.
+
+`cleanup.sh` prints one summary line per job, and writes the same line to the
+VM journal under the tag `fullsend-executor-timing`:
+
+```text
+fullsend-executor-timing job=4242 prune=0.4 pull=67.2 provenance=1.7 gateway=0.9 start=2.5 cleanup=13.1 image=ghcr.io/fullsend-ai/fullsend-runner:v1.2.3 cached=no
+```
+
+| Field | Meaning |
+|---|---|
+| `job` | GitLab job ID |
+| `prune` | `prepare.sh`: Podman storage prune before the pull |
+| `pull` | `prepare.sh`: `podman pull` of the job image, including a pull that failed or timed out |
+| `provenance` | `prepare.sh`: reading the job image's OpenShell version and verifying the image's Fullsend source commit and pin (see [OpenShell version per job](#openshell-version-per-job)) |
+| `gateway` | `prepare.sh`: installing OpenShell if the version differs, and starting the per-job gateway |
+| `start` | `prepare.sh`: creating and starting the job container |
+| `cleanup` | all of `cleanup.sh`, including the wait for the prune lock and the final prune |
+| `image` | the job image (characters outside an image reference are replaced with `_`) |
+| `cached` | `yes` if the job image was already in local storage before the pull. A moved tag can still fetch new layers. |
+
+Durations are wall-clock seconds to one decimal. A phase that did not run,
+because `prepare.sh` failed before it, is `-`. A failed provenance check counts
+its whole duration as `provenance`.
+
+`prepare.sh` saves its durations in
+`~/.local/state/gitlab-runner/timing-<job id>`, and `cleanup.sh` reads them
+back and removes the file. GitLab Runner shows `cleanup.sh` output only in
+its own log (at debug level), not in the job log. So `prepare.sh` also prints
+its phases to the job log as one `fullsend-executor-timing-prepare` line,
+also when the pull or a later phase fails.
+
+Both are best effort: a failed journal write or a missing timing file never
+fails a job stage.
+
+To read the lines on a VM, and to average each phase:
+
+```bash
+sudo journalctl -t fullsend-executor-timing --since today -o cat
+
+sudo journalctl -t fullsend-executor-timing --since today -o cat \
+  | awk '{ for (i = 2; i <= NF; i++) { split($i, kv, "=");
+             if (kv[1] != "job" && kv[2] ~ /^[0-9.]+$/) { sum[kv[1]] += kv[2]; n[kv[1]]++ } } }
+         END { for (k in sum) printf "%-10s avg=%.1fs n=%d\n", k, sum[k] / n[k], n[k] }'
+```
+
+To compare VMs in a hub, run the same command on each VM, or forward the
+`fullsend-executor-timing` tag to your log collector.
 
 ## Disk / image prune
 
