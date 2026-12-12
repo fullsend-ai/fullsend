@@ -871,11 +871,23 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 	// the authenticated poller account).
 	events = p.filterBotEvents(events)
 
+	// Drop comments. On Jira a person asks for an agent by adding a label
+	// (ADR 0096), so a comment starts nothing; dropping it here keeps it
+	// out of the per-issue cap below, where 100 comments could crowd out
+	// a label add of the same cycle, and out of the role lookups, where a
+	// failed lookup for a comment's actor would hold back the checkpoint.
+	// The checkpoint is result.maxSeen, which already covers the dropped
+	// comments' timestamps, so they are not re-read next cycle.
+	events = dropCommentEvents(events)
+	if len(events) == 0 {
+		return pc, nil
+	}
+
 	// Cap events dispatched per issue per cycle. A single issue should
 	// never legitimately produce this many routable events in one 5-minute
 	// cycle; a flood means either a rewound lastCheck replaying history
 	// (bounded to one backfill window by readLastCheck, but a busy issue
-	// can still hold many comments in that window) or a genuine bulk
+	// can still hold many changes in that window) or a genuine bulk
 	// import. Truncating with a loud WARNING bounds the blast radius —
 	// number of agent workflow runs, and thus Actions minutes / model
 	// spend / actions:write rate-limit pressure — an attacker or accident
@@ -956,9 +968,8 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.eventsMatchErrors++
 				continue
 			}
-			// Only an event that looks like a request (a label change)
-			// feeds the no-match warning; a comment matches no agent on
-			// Jira.
+			// Only an event that looks like a request (a label add)
+			// feeds the no-match warning.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
@@ -1002,6 +1013,19 @@ func (p *Poller) filterBotEvents(events []JiraEvent) []JiraEvent {
 		filtered = append(filtered, event)
 	}
 	return filtered
+}
+
+// dropCommentEvents removes comment events, which start no agent on Jira
+// (ADR 0096). jiradispatch.Matcher keeps its own guard for direct callers.
+func dropCommentEvents(events []JiraEvent) []JiraEvent {
+	var kept []JiraEvent
+	for _, event := range events {
+		if event.Type == "comment_added" {
+			continue
+		}
+		kept = append(kept, event)
+	}
+	return kept
 }
 
 // WriteDispatchFile writes records to path as a dispatch file: a JSON array

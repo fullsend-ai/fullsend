@@ -105,7 +105,7 @@ shows how to run one from your fork.
 
 | Case | Batch |
 |------|-------|
-| `records` | 250 records, the record limit, with comments as long as still fit in 768 KB |
+| `records` | 250 records, the record limit, with labels as long as still fit in 768 KB |
 | `size` | The largest plain-text records, up to 768 KB |
 | `wide` | The largest records of three-byte characters, up to 768 KB |
 

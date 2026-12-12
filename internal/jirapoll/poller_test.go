@@ -271,6 +271,17 @@ func (m *mockClient) GetUserGroups(_ context.Context, accountID string) ([]jira.
 	return nil, nil
 }
 
+// labelAdd returns changelog entry id in which author adds label at t, the
+// way a person asks for an agent on Jira (ADR 0096).
+func labelAdd(id string, author jira.User, t time.Time, label string) jira.ChangelogEntry {
+	return jira.ChangelogEntry{
+		ID:      id,
+		Created: t.Format(jiraTimeLayout),
+		Author:  author,
+		Items:   []jira.ChangeItem{{Field: "labels", ToString: label}},
+	}
+}
+
 // stubMatcher implements EventMatcher for testing. It returns a
 // DispatchRecord per agent name for every event, or the configured error.
 type stubMatcher struct {
@@ -450,7 +461,7 @@ func TestRun_AuthPreflightSuccess(t *testing.T) {
 	}
 }
 
-func TestRunHappyPath_CommentWithSlashCommand(t *testing.T) {
+func TestRunHappyPath_TriageLabel(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleMembership = map[string]string{
@@ -477,16 +488,8 @@ func TestRunHappyPath_CommentWithSlashCommand(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check acceptance criteria",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "557058:abc123def456",
-				AccountType: "atlassian",
-			},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"}, now, "ready-for-triage"),
 	}
 
 	dir := t.TempDir()
@@ -562,12 +565,9 @@ func TestRun_InvalidEventNotDispatched(t *testing.T) {
 					Updated:  now.Format("2006-01-02T15:04:05.000-0700"),
 				},
 			}}
-			mc.comments["PROJ-123"] = []jira.Comment{{
-				ID:      "50001",
-				Body:    "/fs-triage check acceptance criteria",
-				Created: now.Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"},
-			}}
+			mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+				labelAdd("50001", jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"}, now, "ready-for-triage"),
+			}
 
 			outputPath := filepath.Join(t.TempDir(), "dispatches.json")
 			p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -585,9 +585,9 @@ func TestRun_InvalidEventNotDispatched(t *testing.T) {
 			if !strings.Contains(err.Error(), wantErr) {
 				t.Errorf("Run() error = %q, want it to name %q", err.Error(), wantErr)
 			}
-			// A comment event's key is comment-<id>, so the warning also
-			// names the issue the operator has to comment on again.
-			const want = "WARNING: skipping event comment-50001 for issue PROJ-123: normalized event: "
+			// A label event's key names the issue and the label, so the
+			// warning tells the operator which label to add again.
+			want := fmt.Sprintf("WARNING: skipping event label-PROJ-123-ready-for-triage-added-%d for issue PROJ-123: normalized event: ", now.Unix())
 			if !strings.Contains(logBuf.String(), want) {
 				t.Errorf("poll log lacks %q:\n%s", want, logBuf.String())
 			}
@@ -635,13 +635,8 @@ func TestRunDispatchWriteFailure_NoCheckpointCommitted(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check acceptance criteria",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"}, now, "ready-for-triage"),
 	}
 
 	router := &stubMatcher{agents: []string{"triage"}}
@@ -675,7 +670,7 @@ func TestRunDispatchWriteFailure_NoCheckpointCommitted(t *testing.T) {
 // even when an in-margin event dispatches.
 func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	commentTime := now.Add(-2 * time.Second) // inside the 10s safety margin
+	labelTime := now.Add(-2 * time.Second) // inside the 10s safety margin
 	mc := newMockClient()
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 	mc.searchResult = []jira.Issue{
@@ -688,13 +683,8 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage recent",
-			Created: commentTime.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, labelTime, "ready-for-triage"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -708,15 +698,15 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 		t.Fatalf("Run() error: %v", err)
 	}
 	if len(p.dispatches) == 0 {
-		t.Fatal("expected the in-margin comment to dispatch")
+		t.Fatal("expected the in-margin label add to dispatch")
 	}
 
 	lastCheck, err := p.readLastCheck(context.Background(), "PROJ-123")
 	if err != nil {
 		t.Fatalf("readLastCheck() error: %v", err)
 	}
-	if !lastCheck.IsZero() && !lastCheck.Before(commentTime) {
-		t.Errorf("committed lastCheck %v must stay below the in-margin comment time %v (safety margin defeated)", lastCheck, commentTime)
+	if !lastCheck.IsZero() && !lastCheck.Before(labelTime) {
+		t.Errorf("committed lastCheck %v must stay below the in-margin label add time %v (safety margin defeated)", lastCheck, labelTime)
 	}
 }
 
@@ -727,15 +717,10 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	storedLastCheck := now.Add(-5 * time.Second)
-	commentTime := now.Add(-2 * time.Second) // after lastCheck, inside margin
+	labelTime := now.Add(-2 * time.Second) // after lastCheck, inside margin
 	mc := newMockClient()
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage again",
-			Created: commentTime.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, labelTime, "ready-for-triage"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -767,21 +752,19 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", pc.t, storedLastCheck)
 	}
 	if len(pc.records) == 0 {
-		t.Error("expected the comment after lastCheck to still dispatch")
+		t.Error("expected the label add after lastCheck to still dispatch")
 	}
 }
 
 // processIssue hands back an issue's records together with its checkpoint
 // and adds nothing to the cycle itself, so Run takes or leaves an issue's
 // records as one unit. The records are the issue's own events, in the order
-// of its comments, and the checkpoint is the newest comment's time.
+// of its label adds, and the checkpoint is the newest label add's time.
 func TestProcessIssue_ReturnsRecordsAsOneUnit(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
-	addTriageComment(mc, "PROJ-1", "501", now.Add(-2*time.Minute))
-	addTriageComment(mc, "PROJ-1", "502", now.Add(-time.Minute))
-	mc.comments["PROJ-1"][0].Body = "/fs-triage first"
-	mc.comments["PROJ-1"][1].Body = "/fs-triage second"
+	addTriageLabel(mc, "PROJ-1", "501", now.Add(-2*time.Minute))
+	addTriageLabel(mc, "PROJ-1", "502", now.Add(-time.Minute))
 	p := idleTestPoller(mc, t)
 	p.matcher = embeddingMatcher{} // each record carries its event
 
@@ -793,14 +776,14 @@ func TestProcessIssue_ReturnsRecordsAsOneUnit(t *testing.T) {
 		t.Errorf("processIssue added %d records to the cycle, want 0", len(p.dispatches))
 	}
 	if pc.issueKey != "PROJ-1" || pc.t.IsZero() || len(pc.records) != 2 {
-		t.Fatalf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both comments' records", pc.issueKey, pc.t, len(pc.records))
+		t.Fatalf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both label adds' records", pc.issueKey, pc.t, len(pc.records))
 	}
 	if want := now.Add(-time.Minute); !pc.t.Equal(want) {
-		t.Errorf("checkpoint = %v, want the newest comment's time %v", pc.t, want)
+		t.Errorf("checkpoint = %v, want the newest label add's time %v", pc.t, want)
 	}
-	for i, want := range []string{"/fs-triage first", "/fs-triage second"} {
+	for i, want := range []string{`"name":"triage-501"`, `"name":"triage-502"`} {
 		if rec := pc.records[i]; rec.StatusNumber != "PROJ-1" || !strings.Contains(string(rec.EventPayload), want) {
-			t.Errorf("record %d = issue %q, payload %s; want PROJ-1's %q comment", i, rec.StatusNumber, rec.EventPayload, want)
+			t.Errorf("record %d = issue %q, payload %s; want PROJ-1's %s label add", i, rec.StatusNumber, rec.EventPayload, want)
 		}
 	}
 }
@@ -824,13 +807,8 @@ func TestRun_NoActorEventSkippedWithoutRoster(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-code fix it",
-			Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{}, now.Add(-30*time.Minute), "ready-to-code"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
@@ -845,7 +823,7 @@ func TestRun_NoActorEventSkippedWithoutRoster(t *testing.T) {
 	if mc.roleActorsCalls != 0 {
 		t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
 	}
-	if !strings.Contains(logBuf.String(), "WARNING: skipping event comment-1 for issue PROJ-123") {
+	if !strings.Contains(logBuf.String(), "WARNING: skipping event label-PROJ-123-ready-to-code-added-") {
 		t.Errorf("poll log lacks the skip warning:\n%s", logBuf.String())
 	}
 	if got, err := p.readLastCheck(context.Background(), "PROJ-123"); err != nil || !got.IsZero() {
@@ -872,13 +850,8 @@ func TestRunRoleLoadFailure_FailsCycle(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-code fix it",
-			Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
@@ -1113,16 +1086,11 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-1 * time.Hour)
 	mc := newMockClient()
-	var comments []jira.Comment
-	for i := 0; i < maxEventsPerIssue+25; i++ {
-		comments = append(comments, jira.Comment{
-			ID:      fmt.Sprintf("%d", i),
-			Body:    "/fs-triage go",
-			Created: now.Add(-time.Duration(i) * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		})
+	var entries []jira.ChangelogEntry
+	for i := range maxEventsPerIssue + 25 {
+		entries = append(entries, labelAdd(fmt.Sprintf("%d", i), jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-time.Duration(i)*time.Second), fmt.Sprintf("label-%d", i)))
 	}
-	mc.comments["PROJ-123"] = comments
+	mc.changelog["PROJ-123"] = entries
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -1146,6 +1114,53 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 	}
 	if len(pc.records) != maxEventsPerIssue {
 		t.Errorf("dispatched %d records, want capped at %d", len(pc.records), maxEventsPerIssue)
+	}
+}
+
+// TestRunCommentsDoNotCapOutLabelAdd: a comment starts no agent on Jira
+// (ADR 0096), so the poller drops comments before the per-issue event cap.
+// A poll that reads more than maxEventsPerIssue human comments on one issue
+// still dispatches a label add from the same poll, and the checkpoint moves
+// past the comments and the label add.
+func TestRunCommentsDoNotCapOutLabelAdd(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lastCheck := now.Add(-time.Hour)
+	mc := newMockClient()
+	mc.roleMembership = map[string]string{"u1": "Developers"}
+	mc.searchResult = []jira.Issue{idleTestIssue(123, now.Add(-48*time.Hour), now.Add(-time.Minute))}
+	setLastCheck(mc, "PROJ-123", "acme", "platform", lastCheck)
+	author := jira.User{AccountID: "u1", AccountType: "atlassian"}
+	// The comments are listed before the changelog, so without the drop
+	// they would fill the cap ahead of the label add.
+	for i := range maxEventsPerIssue + 25 {
+		mc.comments["PROJ-123"] = append(mc.comments["PROJ-123"], jira.Comment{
+			ID:      fmt.Sprintf("%d", i),
+			Body:    "/fs-triage go",
+			Created: now.Add(-time.Duration(i+2) * time.Minute).Format(jiraTimeLayout),
+			Author:  author,
+		})
+	}
+	labelAt := now.Add(-time.Minute)
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{labelAdd("100", author, labelAt, "ready-to-code")}
+
+	logs := captureLog(t)
+	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
+	})
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(p.dispatches) != 1 || p.dispatches[0].EventType != "changelog" {
+		t.Errorf("dispatches = %+v, want one record for the label add", p.dispatches)
+	}
+	if strings.Contains(logs.String(), "capping dispatch") {
+		t.Errorf("comments counted toward the per-issue cap:\n%s", logs)
+	}
+	if got := storedLastCheckAt(t, mc, "PROJ-123"); got.Before(labelAt) {
+		t.Errorf("lastCheck = %v, want moved past the label add at %v", got, labelAt)
 	}
 }
 
@@ -1245,16 +1260,8 @@ func TestRunBotFiltering(t *testing.T) {
 	}
 	setLastCheck(mc, "PROJ-123", "acme", "platform", now.Add(-30*time.Minute))
 
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage handle this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "bot-account",
-				AccountType: "app",
-			},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "bot-account", AccountType: "app"}, now, "ready-for-triage"),
 	}
 
 	dir := t.TempDir()
@@ -1379,9 +1386,9 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 	}
 }
 
-// TestRunHumanFollowupAlongsideSelfAuthored verifies a human comment and a
-// human /fs-triage still dispatch when mixed with self-authored activity
-// on a needs-info issue.
+// TestRunHumanFollowupAlongsideSelfAuthored verifies a human label add
+// still dispatches when mixed with self-authored activity on a needs-info
+// issue, while the human's comments, /fs-triage included, start nothing.
 func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -1450,6 +1457,7 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 				},
 			},
 		},
+		labelAdd("101", human, now.Add(-30*time.Second), "ready-for-triage"),
 	}
 
 	dir := t.TempDir()
@@ -1475,16 +1483,11 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 	if err := json.Unmarshal(data, &dispatches); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(dispatches) != 2 {
-		t.Fatalf("expected 2 human dispatches, got %d: %+v", len(dispatches), dispatches)
+	if len(dispatches) != 1 {
+		t.Fatalf("expected 1 dispatch for the human label add, got %d: %+v", len(dispatches), dispatches)
 	}
-	for _, d := range dispatches {
-		if d.EventType != "comment" {
-			t.Errorf("unexpected event_type %q; self-authored changelog should have been filtered", d.EventType)
-		}
-		if d.Agent != "triage" {
-			t.Errorf("expected triage dispatch, got %q", d.Agent)
-		}
+	if d := dispatches[0]; d.EventType != "changelog" || d.Agent != "triage" {
+		t.Errorf("dispatch = %+v, want triage for the human label add", d)
 	}
 
 	lastCheck, err := p.readLastCheck(context.Background(), "PROJ-123")
@@ -1591,7 +1594,7 @@ func TestRunWriteAccessCheck(t *testing.T) {
 		for n := 1; n <= 2; n++ {
 			key := fmt.Sprintf("PROJ-%d", n)
 			mc.searchResult = append(mc.searchResult, idleTestIssue(n, now.Add(-48*time.Hour), now.Add(-time.Minute)))
-			addTriageComment(mc, key, fmt.Sprintf("50%d", n), now.Add(-time.Minute))
+			addTriageLabel(mc, key, fmt.Sprintf("50%d", n), now.Add(-time.Minute))
 		}
 		return mc
 	}
@@ -1772,7 +1775,7 @@ func TestRunSearchWarnings(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute))}
-	addTriageComment(mc, "PROJ-1", "501", now.Add(-time.Minute))
+	addTriageLabel(mc, "PROJ-1", "501", now.Add(-time.Minute))
 	p := newTestPoller(truncatedSearchClient{mc}, &stubMatcher{agents: []string{"triage"}}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
@@ -1877,15 +1880,8 @@ func TestRunMultipleEvents(t *testing.T) {
 
 	setLastCheck(mc, "PROJ-123", "acme", "platform", now.Add(-30*time.Minute))
 
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "user1", AccountType: "atlassian"},
-		},
-	}
 	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("99", jira.User{AccountID: "user1", AccountType: "atlassian"}, now.Add(-time.Minute), "ready-for-triage"),
 		{
 			ID:      "100",
 			Created: now.Format("2006-01-02T15:04:05.000-0700"),
@@ -1925,7 +1921,7 @@ func TestRunMultipleEvents(t *testing.T) {
 	}
 
 	if len(dispatches) < 2 {
-		t.Errorf("expected at least 2 dispatches (comment + label), got %d: %+v", len(dispatches), dispatches)
+		t.Errorf("expected at least 2 dispatches (two label adds), got %d: %+v", len(dispatches), dispatches)
 	}
 }
 
@@ -2705,13 +2701,8 @@ func TestRunFirstPoll_NoLockProperty(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "user1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "user1", AccountType: "atlassian"}, now, "ready-for-triage"),
 	}
 
 	dir := t.TempDir()

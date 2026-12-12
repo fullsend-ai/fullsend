@@ -44,10 +44,10 @@ func counted(s string) int {
 func TestRunFillsABatchToTheLimits(t *testing.T) {
 	for name, wantRecords := range map[string]int{
 		"records": config.MaxJiraPollMaxDispatchesPerCycle,
-		"size":    30,
-		// A three-byte character counts three times an ASCII one, so a
-		// third as many of the largest records fit.
-		"wide": 10,
+		"size":    44,
+		// A three-byte character counts three times an ASCII one, so about
+		// a third as many of the largest records fit.
+		"wide": 15,
 	} {
 		t.Run(name, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "dispatches.json")

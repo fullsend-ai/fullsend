@@ -7,8 +7,10 @@
 //
 // The driver is the real one: a jirapoll.Poller reads a fake Jira over HTTP
 // and each record is projected as the CLI projects it. Only the Jira content
-// and the single agent are made up. That agent matches every comment, which
-// no agent does on a real Jira poll (ADR 0096).
+// and the single agent are made up. That agent matches every label add, and
+// the labels are longer than Jira allows, so a record is as large as one
+// carrying a comment once was. A Jira comment starts no agent (ADR 0096) and
+// the poller drops it before matching, so a comment cannot fill a batch.
 package main
 
 import (
@@ -31,20 +33,20 @@ import (
 )
 
 const (
-	// command starts every comment body, like a typed command. The tool's
-	// agent matches every comment, whatever its text says.
-	command = "/fs-triage "
-	// maxBody is the number of code points of a comment body the driver
-	// carries on the GitHub target.
-	maxBody = 4096
+	// prefix starts every label. The tool's agent matches every label add,
+	// whatever the label says.
+	prefix = "fs-triage-"
+	// maxLabel is the number of code points of the longest label the tool
+	// adds: the most a comment body carried on the GitHub target.
+	maxLabel = 4096
 )
 
 // batchCase describes the Jira content of one case. Every issue holds one
-// comment of the command followed by filler.
+// label add of the prefix followed by filler.
 type batchCase struct {
 	about  string
 	issues int    // more than a cycle can take
-	filler string // one code point, repeated after the command
+	filler string // one code point, repeated after the prefix
 	// fillerLen is the number of filler code points, or -1 for the most that
 	// still lets a cycle take the record limit.
 	fillerLen int
@@ -52,7 +54,7 @@ type batchCase struct {
 
 var cases = map[string]batchCase{
 	"records": {
-		about:     "250 records, the record limit, with comments as long as still fit in the size limit",
+		about:     "250 records, the record limit, with labels as long as still fit in the size limit",
 		issues:    300,
 		filler:    "a",
 		fillerLen: -1,
@@ -61,13 +63,13 @@ var cases = map[string]batchCase{
 		about:     "the largest plain-text records, up to the size limit",
 		issues:    60,
 		filler:    "a",
-		fillerLen: maxBody - len(command),
+		fillerLen: maxLabel - len(prefix),
 	},
 	"wide": {
 		about:     "the largest records of three-byte characters, up to the size limit",
 		issues:    60,
 		filler:    "語",
-		fillerLen: maxBody - len(command),
+		fillerLen: maxLabel - len(prefix),
 	},
 }
 
@@ -118,10 +120,10 @@ func build(name, targetRepo, out string) (int, error) {
 		return runCycle(c, c.fillerLen, targetRepo, out)
 	}
 
-	// Find the longest comment with which a cycle still takes the record
+	// Find the longest label with which a cycle still takes the record
 	// limit: a longer one makes the size limit stop the cycle first.
 	limit := config.MaxJiraPollMaxDispatchesPerCycle
-	lo, hi := 0, maxBody-len(command)
+	lo, hi := 0, maxLabel-len(prefix)
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
 		records, err := runCycle(c, mid, targetRepo, out)
@@ -144,11 +146,11 @@ func runCycle(c batchCase, fillerLen int, targetRepo, out string) (int, error) {
 	srv, state := jiramock.NewServer()
 	defer srv.Close()
 
-	body := command + strings.Repeat(c.filler, fillerLen)
+	label := prefix + strings.Repeat(c.filler, fillerLen)
 	for i := 1; i <= c.issues; i++ {
 		key := fmt.Sprintf("PROJ-%d", i)
 		state.AddIssue(key, nil)
-		state.AddComment(key, body)
+		state.AddLabelChange(key, label)
 	}
 
 	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
@@ -179,14 +181,14 @@ func runCycle(c batchCase, fillerLen int, targetRepo, out string) (int, error) {
 	return len(records), nil
 }
 
-// oneAgent matches every comment to one agent and projects the record with
-// harnessdispatch.ProjectExecutionRef, as the CLI's matcher does for each
-// harness an event triggers. It picks comments by kind, not by role: a Jira
-// comment starts no agent (ADR 0096), so its actor.role is none.
+// oneAgent matches every label add to one agent and projects the record
+// with harnessdispatch.ProjectExecutionRef, as the CLI's matcher does for
+// each harness an event triggers. It picks label adds by kind, not by role
+// or label name.
 type oneAgent struct{}
 
 func (oneAgent) Match(_ context.Context, event *normevent.Event) ([]jirapoll.DispatchRecord, error) {
-	if event.Transition.Kind != normevent.TransitionCommentAdded {
+	if event.Transition.Kind != normevent.TransitionLabelChanged || event.Transition.Label == nil || event.Transition.Label.Action != "added" {
 		return nil, nil
 	}
 	ref, err := harnessdispatch.ProjectExecutionRef("triage", "triage", event)

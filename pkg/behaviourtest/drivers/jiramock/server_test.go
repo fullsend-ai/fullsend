@@ -403,6 +403,32 @@ func TestSetIssueLabels(t *testing.T) {
 	require.Equal(t, "ready-to-code", labels[len(labels)-1])
 }
 
+// RemoveLabelChange drops the label from the issue and records the removal
+// as a changelog entry, so the poller sees a label_changed event with
+// action removed. Removing a label the issue does not carry records nothing.
+func TestRemoveLabelChange(t *testing.T) {
+	t.Parallel()
+
+	srv, state := NewServer()
+	t.Cleanup(srv.Close)
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+
+	state.AddIssue("PROJ-1", []string{"bug"})
+	state.AddLabelChange("PROJ-1", "ready-to-code")
+	state.RemoveLabelChange("PROJ-1", "ready-to-code")
+	state.RemoveLabelChange("PROJ-1", "absent")
+	state.RemoveLabelChange("PROJ-404", "bug")
+	require.Equal(t, []string{"bug"}, state.Labels("PROJ-1"))
+
+	entries, err := client.ListChangelog(context.Background(), "PROJ-1")
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	removal := entries[1]
+	require.Equal(t, "2", removal.ID)
+	require.Equal(t, []jira.ChangeItem{{Field: "labels", FromString: "bug ready-to-code", ToString: "bug"}}, removal.Items)
+}
+
 // The served updated value follows the issue's activity forward, as Jira's
 // does, and entity property writes leave it alone (ADR 0160 relies on
 // both).
