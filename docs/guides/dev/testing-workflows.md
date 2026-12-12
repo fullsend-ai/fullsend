@@ -126,6 +126,8 @@ nothing about runner capacity or about how long 250 agent runs take.
 
 `make script-test` fails when the hand-off in the real workflows no longer
 matches the copy in the check (`.github/scripts/jira-poll-record-digest-test.sh`).
+It also fails when the workflow's `case` options differ from the cases in
+`hack/prove-jira-poll-batch/main.go`, so add, rename or remove a case in both.
 
 ## Running CI checks locally
 
