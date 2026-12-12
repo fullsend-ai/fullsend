@@ -302,6 +302,12 @@ func (p *Poller) Run(ctx context.Context) error {
 			continue
 		}
 
+		if slashRefused(previouslyDispatched, event) {
+			log.Printf("  skipping %s (slash command already refused)", eventKey)
+			observe(event)
+			continue
+		}
+
 		// Resolve an issue open's authoritative bot flag before routing. The
 		// lookup is skipped when the occurrence was already dispatched (the
 		// webhook recorded it), and a failure fails closed for this event
@@ -376,6 +382,11 @@ func (p *Poller) Run(ctx context.Context) error {
 			}
 			if len(stages) == 0 {
 				log.Printf("  no stages routed for %s: %s", eventKey, reason)
+				// Record a permanent refusal so later cycles do not route
+				// the command again under a changed configuration.
+				if isPermanentSlashRefusal(event, &normalizedEvent) {
+					newDispatchedKeys[refusedKey(event)] = event.dispatchedAtUnix()
+				}
 			}
 		}
 
@@ -763,6 +774,44 @@ func routeWithReason(router dispatch.EventRouter, event *dispatch.NormalizedEven
 	}
 	stages, err := router.Route(event)
 	return stages, "router selected no stages", err
+}
+
+// refusedStage is the pseudo-stage under which a refused slash command is
+// recorded in the dispatched keys ("#refused:note-<id>"). Agent names cannot
+// contain '#', so the key never collides with a real stage's dispatch key.
+// Recording the refusal in the dispatched keys gives it the same retention,
+// CAS merge and signature as dispatch evidence.
+const refusedStage = "#refused"
+
+// refusedKey returns the key that records event as a refused slash command.
+func refusedKey(event RoutableEvent) string {
+	return refusedStage + ":" + event.Key()
+}
+
+// slashRefused reports whether event is a slash command that an earlier poll
+// cycle or webhook already refused. A slash command is decided once: its
+// note stays in the discovery window until a newer event moves the
+// watermark, and routing it again would run it under whatever configuration
+// or permissions are in effect by then.
+func slashRefused(dispatched map[string]int64, event RoutableEvent) bool {
+	if !isSlashCommandEvent(event) {
+		return false
+	}
+	_, ok := dispatched[refusedKey(event)]
+	return ok
+}
+
+// isPermanentSlashRefusal reports whether event, which routed to no stage
+// without an error, is a slash command whose refusal is to be recorded.
+// Normalization and routing errors are transient and never reach this point.
+// An MR note whose origin lookup failed (no change_proposal state) is refused
+// as of unknown origin; that lookup failure is transient, so the command stays
+// retryable.
+func isPermanentSlashRefusal(event RoutableEvent, ne *dispatch.NormalizedEvent) bool {
+	if !isSlashCommandEvent(event) {
+		return false
+	}
+	return ne.Entity.Kind != "change_proposal" || ne.State.ChangeProposal != nil
 }
 
 // pendingLabelIsCurrent reports whether a successfully retried pending label
