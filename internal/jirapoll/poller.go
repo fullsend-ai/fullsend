@@ -325,19 +325,26 @@ func (p *Poller) Run(ctx context.Context) error {
 	// limit also cuts off a request or wait for an issue none of whose
 	// records has gone out yet. That issue and the issues after it keep
 	// their checkpoints and wait for the next cycle. An issue that has
-	// dispatched a record finishes, so the limit never makes the next cycle
-	// repeat records this one dispatched, and an issue with more records
-	// than fit in the limit still goes out whole.
+	// dispatched a record is given the time up to a hard limit of twice
+	// DispatchTimeLimit, counted from the start of dispatching, to finish,
+	// so the limit does not make the next cycle repeat records this one
+	// dispatched, and an issue with more records than fit in the limit
+	// still goes out whole when its requests go through. If the hard
+	// limit cuts such an issue off, its checkpoint is not committed, as
+	// after a failed dispatch: the next cycle retries it and may dispatch
+	// its already dispatched records again.
 	var dispatchErrors, dispatchedIssues, waitingIssues, refused int
 	var firstDispatchErr, firstRefusal error
 	if p.opts.Dispatcher != nil {
 		dispatchCtx, cancelDispatch := context.WithTimeout(ctx, p.opts.DispatchTimeLimit)
 		defer cancelDispatch()
-		// limitReached reports whether DispatchTimeLimit, not the caller,
-		// ended dispatchCtx.
-		limitReached := func() bool { return dispatchCtx.Err() != nil && ctx.Err() == nil }
+		hardCtx, cancelHard := context.WithTimeout(ctx, 2*p.opts.DispatchTimeLimit)
+		defer cancelHard()
+		// limitReached reports whether a time limit, not the caller,
+		// ended c.
+		limitReached := func(c context.Context) bool { return c.Err() != nil && ctx.Err() == nil }
 		// waitFrom leaves pending[i] and the issues after it with records
-		// undispatched; their checkpoints are not committed.
+		// not fully dispatched; their checkpoints are not committed.
 		waitFrom := func(i int) {
 			for j := i; j < len(pending); j++ {
 				if len(pending[j].records) > 0 {
@@ -353,16 +360,17 @@ func (p *Poller) Run(ctx context.Context) error {
 			}
 			sent := false // a record of this issue was dispatched
 			for _, record := range pending[i].records {
-				if !sent && limitReached() {
+				if !sent && limitReached(dispatchCtx) {
 					waitFrom(i)
 					break sending
 				}
+				// An issue in progress is bound by the hard limit.
 				recordCtx := dispatchCtx
 				if sent {
-					recordCtx = ctx
+					recordCtx = hardCtx
 				}
 				if err := p.opts.Dispatcher.Dispatch(recordCtx, record); err != nil {
-					if !sent && limitReached() {
+					if limitReached(recordCtx) {
 						waitFrom(i)
 						break sending
 					}

@@ -1539,9 +1539,12 @@ another, and when GitLab rate-limits it, the GitLab client waits as long as
 cycle cannot run for hours, dispatching has its own five-minute limit, separate
 from the reading limit. After the limit the poller starts no new issue's
 pipelines, and it cuts off a wait or request for an issue none of whose
-pipelines has started yet. An issue that has started a pipeline finishes, so
-the next cycle never starts again the pipelines this one started. The issues
-left over keep their `lastCheck` and wait for the next cycle, and the log says
+pipelines has started yet. An issue that has started a pipeline gets up to
+twice the limit, counted from the start of dispatching, to finish, so the next
+cycle does not start again the pipelines this one started. If a rate limit
+holds the rest of that issue's pipelines past that, the poller gives up on the
+issue, and the next cycle may start its first pipelines again. The issues left
+over keep their `lastCheck` and wait for the next cycle, and the log says
 `WARNING: the 5m0s dispatch time limit was reached with the records of <N> issue(s) not dispatched; ...`.
 Reaching the limit is not a failure in itself: the issues that were dispatched
 advance their `lastCheck`, and the run succeeds. A cycle that dispatches no

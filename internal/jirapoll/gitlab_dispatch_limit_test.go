@@ -159,6 +159,13 @@ func runRateLimitedCycle(t *testing.T, accept int, limit time.Duration) (*Poller
 	for i := range bodies {
 		bodies[i] = []string{oneRecord}
 	}
+	return runRateLimitedCycleWith(t, bodies, accept, limit)
+}
+
+// runRateLimitedCycleWith is runRateLimitedCycle for the given comment
+// bodies of the active issues.
+func runRateLimitedCycleWith(t *testing.T, bodies [][]string, accept int, limit time.Duration) (*Poller, *rateLimitedGitLab, error, string, time.Duration) {
+	t.Helper()
 	mc := cycleTestClient(bodies...)
 
 	fake := &rateLimitedGitLab{accept: accept}
@@ -272,7 +279,7 @@ func TestRunGitLabTarget_IssueInProgressFinishesAfterTheTimeLimit(t *testing.T) 
 	logs := captureLog(t)
 	d := &slowFirstDispatcher{}
 	opts := gitlabCycleOptions(d)
-	opts.DispatchTimeLimit = 50 * time.Millisecond
+	opts.DispatchTimeLimit = 200 * time.Millisecond
 	p := newTestPoller(mc, cycleMatcher{}, opts)
 
 	if err := p.Run(context.Background()); err != nil {
@@ -287,5 +294,36 @@ func TestRunGitLabTarget_IssueInProgressFinishesAfterTheTimeLimit(t *testing.T) 
 	set := lastCheckSet(t, p, "PROJ-1", "PROJ-2")
 	if !set["PROJ-1"] || set["PROJ-2"] {
 		t.Errorf("lastCheck set = %v, want PROJ-1 advanced and PROJ-2 waiting", set)
+	}
+}
+
+// The time limit also bounds an issue in progress: when the records after
+// the first of an issue are rate-limited, the cycle ends at the hard limit
+// of twice the dispatch time limit instead of waiting out each Retry-After.
+// The issue keeps its lastCheck, so the next cycle retries it.
+func TestRunGitLabTarget_RateLimitedIssueInProgressStopsAtTheHardLimit(t *testing.T) {
+	const limit = 500 * time.Millisecond
+	p, fake, err, logs, took := runRateLimitedCycleWith(t, [][]string{{"/fs-triage records=5 pad=0"}, {oneRecord}}, 1, limit)
+
+	if err == nil {
+		t.Fatal("Run() error = nil, want a failed cycle: no issue was fully dispatched")
+	}
+	if took < 2*limit || took > 2*limit+30*time.Second {
+		t.Errorf("the cycle took %s, want just over the hard limit of %s", took, 2*limit)
+	}
+	requests, waits := fake.counts()
+	if requests != 2 {
+		t.Errorf("GitLab received %d pipeline requests, want 2: one created, one rate-limited and no more", requests)
+	}
+	if len(waits) != 1 || waits[0] != 300*time.Second {
+		t.Errorf("the client asked to wait %v, want one 300s wait for the Retry-After", waits)
+	}
+	if want := "with the records of 2 issue(s) not dispatched"; !strings.Contains(logs, want) {
+		t.Errorf("log lacks %q:\n%s", want, logs)
+	}
+	for key, ok := range lastCheckSet(t, p, "PROJ-1", "PROJ-2") {
+		if ok {
+			t.Errorf("%s lastCheck advanced, want it to wait for the next cycle", key)
+		}
 	}
 }
