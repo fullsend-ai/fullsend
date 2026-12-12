@@ -68,10 +68,10 @@ type Poller struct {
 // New creates a Jira Poller with the given options.
 func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.MaxDispatchesPerCycle <= 0 {
-		opts.MaxDispatchesPerCycle = 100
+		opts.MaxDispatchesPerCycle = config.DefaultJiraPollMaxDispatchesPerCycle
 	}
 	if opts.FirstPollBackfillWindow <= 0 {
-		opts.FirstPollBackfillWindow = 24 * time.Hour
+		opts.FirstPollBackfillWindow = time.Duration(config.DefaultJiraPollBackfillWindowHours) * time.Hour
 	}
 	if opts.CycleTimeLimit <= 0 {
 		opts.CycleTimeLimit = 5 * time.Minute
