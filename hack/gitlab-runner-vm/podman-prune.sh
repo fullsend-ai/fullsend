@@ -39,6 +39,10 @@
 #   ready timeout. While free space on / stays below LOW_DISK_THRESHOLD_KIB
 #   after the other passes, retained images are removed least recently used
 #   first, so the disk-exhaustion protection of #7663 still holds.
+#   FULLSEND_PODMAN_RETAIN_EXTRA_REPOS lists further image repositories the
+#   operator trusts (a project's own sandbox image, say) whose recently used
+#   images are recorded and retained the same way, within the same limits
+#   (issue #10364).
 # - Serializes against prepare.sh's own reclaim-then-pull-then-create window
 #   via a well-known flock (see acquire_podman_prune_lock in gateway.sh):
 #   this timer-driven run skips entirely, the same as the in-flight skip
@@ -77,10 +81,11 @@ LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fulls
 # counted together). 0 in either disables retention.
 RETAIN_HOURS="${FULLSEND_PODMAN_RETAIN_HOURS-24}"
 RETAIN_MAX="${FULLSEND_PODMAN_RETAIN_MAX-4}"
-# Only images from Fullsend's own repositories are retained, so an image
-# from anywhere else cannot hold disk space between jobs. Must match
-# gateway.sh's FULLSEND_RETAINED_IMAGE_REPOS; gateway_test.sh fails if they
-# differ.
+# Only images from Fullsend's own repositories, and from the repositories the
+# operator lists in FULLSEND_PODMAN_RETAIN_EXTRA_REPOS (added below), are
+# retained, so an image from anywhere else cannot hold disk space between
+# jobs. Must match gateway.sh's FULLSEND_RETAINED_IMAGE_REPOS;
+# gateway_test.sh fails if they differ.
 RETAIN_REPOS=(
   "ghcr.io/fullsend-ai/fullsend-runner"
   "ghcr.io/fullsend-ai/fullsend-sandbox"
@@ -108,6 +113,35 @@ PULL_TMP_MIN_AGE_MIN=30
 
 log() { echo "==> $*"; }
 
+# Parse FULLSEND_PODMAN_RETAIN_EXTRA_REPOS ($1): image repositories the
+# operator trusts, whose recently used images are recorded and retained like
+# Fullsend's own (#10364), for example a project's own sandbox image. Prints
+# one repository per line. Entries are separated by whitespace or commas and
+# must be plain, fully qualified repositories: a registry host (with a dot or
+# a port, or localhost), then a path, with no tag, digest or wildcard. A
+# malformed entry makes the whole setting ignored, with a warning on stderr,
+# so a typo cannot widen the allowlist and never fails the caller. Must be
+# identical in gateway.sh and podman-prune.sh; gateway_test.sh fails if they
+# differ.
+parse_retain_extra_repos() {
+  local value="${1:-}" entry host
+  local host_re='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+  local path_re='[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*'
+  local -a entries=() repos=()
+  IFS=$' \t\n,' read -r -d '' -a entries <<< "${value}" || true
+  for entry in "${entries[@]}"; do
+    [ -n "${entry}" ] || continue
+    host="${entry%%/*}"
+    if ! [[ "${entry}" =~ ^${host_re}(\.${host_re})*(:[0-9]+)?(/${path_re})+$ ]] \
+      || ! [[ "${host}" == *.* || "${host}" == *:* || "${host}" == localhost ]]; then
+      echo "WARN: FULLSEND_PODMAN_RETAIN_EXTRA_REPOS entry '${entry}' is not an image repository such as registry.example.com/team/image; ignoring the setting" >&2
+      return 0
+    fi
+    repos+=("${entry}")
+  done
+  [ "${#repos[@]}" -eq 0 ] || printf '%s\n' "${repos[@]}"
+}
+
 # True when free space on / is below LOW_DISK_THRESHOLD_KIB. Sets FREE_KIB.
 # A threshold of 0, empty or non-numeric disables the check.
 FREE_KIB=""
@@ -117,12 +151,38 @@ low_disk() {
   [ -n "${FREE_KIB}" ] && [ "${FREE_KIB}" -lt "${LOW_DISK_THRESHOLD_KIB}" ] 2>/dev/null
 }
 
+# True when ref ($1) names an image in one of RETAIN_REPOS (exact match).
+ref_in_retain_repos() {
+  local ref="$1" repo
+  for repo in "${RETAIN_REPOS[@]}"; do
+    case "${ref}" in
+      "${repo}:"* | "${repo}@"*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# True when image ID ($1) has a tag or digest name in one of RETAIN_REPOS.
+image_in_retain_repos() {
+  local ref
+  while IFS= read -r ref; do
+    [ -n "${ref}" ] || continue
+    ref_in_retain_repos "${ref}" && return 0
+  done < <(podman image inspect \
+    --format '{{range .RepoTags}}{{.}}{{"\n"}}{{end}}{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' \
+    -- "$1" 2>/dev/null || true)
+  return 1
+}
+
 # Fill RETAINED_IDS/RETAINED from the last-use markers: the RETAIN_MAX most
-# recently used image IDs whose marker is newer than RETAIN_HOURS and whose
-# image is still present locally. A marker for a missing image (removed
-# externally, or a moving tag re-pulled and the old image pruned) is skipped
-# so it cannot take a retention slot from a cached image; it is not in
-# RETAINED, so forget_unretained_markers drops it.
+# recently used image IDs whose marker is newer than RETAIN_HOURS, whose
+# image is still present locally, and which has a name in RETAIN_REPOS. A
+# marker for a missing image (removed externally, or a moving tag re-pulled
+# and the old image pruned) or for an image outside the current RETAIN_REPOS
+# (an extra repository removed from, or ignored in,
+# FULLSEND_PODMAN_RETAIN_EXTRA_REPOS) is skipped so it cannot take a
+# retention slot from a cached image; it is not in RETAINED, so
+# forget_unretained_markers drops it.
 load_retained_images() {
   local mtime name
   if ! [[ "${RETAIN_HOURS}" =~ ^[0-9]+$ && "${RETAIN_MAX}" =~ ^[0-9]+$ ]] \
@@ -135,6 +195,7 @@ load_retained_images() {
     [ -n "${mtime}" ] || continue
     [[ "${name}" =~ ^[0-9a-f]{64}$ ]] || continue
     podman image exists -- "${name}" >/dev/null 2>&1 || continue
+    image_in_retain_repos "${name}" || continue
     [ "${#RETAINED_IDS[@]}" -lt "$((10#${RETAIN_MAX}))" ] || break
     RETAINED_IDS+=("${name}")
     RETAINED["${name}"]=1
@@ -144,14 +205,9 @@ load_retained_images() {
 
 # True when ref names an image in one of RETAIN_REPOS whose ID is retained.
 is_retained_ref() {
-  local ref="$1" id repo allowed=false
+  local ref="$1" id
   [ "${#RETAINED_IDS[@]}" -gt 0 ] || return 1
-  for repo in "${RETAIN_REPOS[@]}"; do
-    case "${ref}" in
-      "${repo}:"* | "${repo}@"*) allowed=true ;;
-    esac
-  done
-  [ "${allowed}" = "true" ] || return 1
+  ref_in_retain_repos "${ref}" || return 1
   id=$(podman image inspect --format '{{.Id}}' -- "${ref}" 2>/dev/null) || return 1
   id="${id#sha256:}"
   [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -458,6 +514,16 @@ podman container prune -f --filter "until=${CONTAINER_UNTIL}" || true
 
 log "pruning dangling images"
 podman image prune -f || true
+
+# Repositories the operator trusts on top of Fullsend's own (#10364). They
+# share RETAIN_MAX, RETAIN_HOURS and low-disk eviction with the built-in
+# ones. A malformed setting is ignored with a warning (see
+# parse_retain_extra_repos), so only Fullsend's images are retained then.
+mapfile -t RETAIN_EXTRA_REPOS < <(parse_retain_extra_repos "${FULLSEND_PODMAN_RETAIN_EXTRA_REPOS:-}")
+if [ "${#RETAIN_EXTRA_REPOS[@]}" -gt 0 ]; then
+  log "also retaining recently used images from FULLSEND_PODMAN_RETAIN_EXTRA_REPOS: ${RETAIN_EXTRA_REPOS[*]}"
+  RETAIN_REPOS+=("${RETAIN_EXTRA_REPOS[@]}")
+fi
 
 # After the dangling prune, so a marker whose image was just removed (an old
 # image whose moving tag was re-pulled) no longer counts as present.

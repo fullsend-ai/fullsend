@@ -221,6 +221,8 @@ fi
 
 echo "== record_sandbox_images_last_used records only Fullsend sandbox images =="
 reset_logs
+# The operator's extra repositories have their own cases below.
+unset FULLSEND_PODMAN_RETAIN_EXTRA_REPOS
 # ps lists the sandbox containers' images; image inspect maps a ref to an ID.
 cat > "${SHIM_DIR}/podman" <<'PODMAN'
 #!/bin/sh
@@ -322,6 +324,110 @@ if grep -q '^events' "${PODMAN_LOG}"; then
 else
   pass "without a job start time only live sandbox containers are read"
 fi
+
+echo "== record_image_last_used records FULLSEND_PODMAN_RETAIN_EXTRA_REPOS images (#10364) =="
+EXTRA_REPO="registry.example.com/team/image"
+# "<ref> <image id>" lines answered by the stub's `podman image inspect`.
+EXTRA_IDS_FILE="${SHIM_DIR}/extra-ids.txt"
+export EXTRA_IDS_FILE
+cat > "${SHIM_DIR}/podman" <<'PODMAN'
+#!/bin/sh
+echo "$@" >> "${PODMAN_LOG}"
+[ "$1" = image ] || exit 0
+for a in "$@"; do last="$a"; done
+id=$(awk -v r="$last" '$1 == r {print $2}' "${EXTRA_IDS_FILE}")
+[ -n "$id" ] || exit 125
+echo "sha256:${id}"
+PODMAN
+sed -i "s|\${PODMAN_LOG}|${PODMAN_LOG}|" "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
+ID_EXTRA_TAG=$(printf '1%.0s' $(seq 1 64))
+ID_EXTRA_DIGEST=$(printf '2%.0s' $(seq 1 64))
+ID_EXTRA_SIBLING=$(printf '3%.0s' $(seq 1 64))
+ID_EXTRA_PREFIX=$(printf '4%.0s' $(seq 1 64))
+ID_UNLISTED=$(printf '5%.0s' $(seq 1 64))
+ID_CODE=$(printf '6%.0s' $(seq 1 64))
+cat > "${EXTRA_IDS_FILE}" <<IDS
+${EXTRA_REPO}:latest ${ID_EXTRA_TAG}
+${EXTRA_REPO}@sha256:abcd ${ID_EXTRA_DIGEST}
+${EXTRA_REPO}-other:latest ${ID_EXTRA_SIBLING}
+registry.example.com/team:latest ${ID_EXTRA_PREFIX}
+unlisted.example.com/team/image:latest ${ID_UNLISTED}
+ghcr.io/fullsend-ai/fullsend-code@sha256:2222 ${ID_CODE}
+IDS
+# record_extra_refs: record every ref in the ids file; print the recorded
+# marker names, sorted, space-separated. Stderr goes to EXTRA_ERR.
+EXTRA_ERR="${SHIM_DIR}/extra-err.txt"
+record_extra_refs() {
+  local ref
+  rm -rf "${IMAGE_LAST_USED_DIR:?}"
+  : > "${EXTRA_ERR}"
+  while read -r ref _; do
+    record_image_last_used "${ref}" 2>>"${EXTRA_ERR}"
+  done < "${EXTRA_IDS_FILE}"
+  { find "${IMAGE_LAST_USED_DIR}" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' 2>/dev/null || true; } | sort | tr '\n' ' '
+}
+want=$(printf '%s\n' "${ID_EXTRA_TAG}" "${ID_EXTRA_DIGEST}" "${ID_CODE}" | sort | tr '\n' ' ')
+recorded=$(FULLSEND_PODMAN_RETAIN_EXTRA_REPOS="other.example.com/x/y, ${EXTRA_REPO}" record_extra_refs)
+if [ "${recorded}" = "${want}" ] && [ ! -s "${EXTRA_ERR}" ]; then
+  pass "an extra repository's images are recorded by tag and digest; its siblings, prefix and unlisted repositories are not"
+else
+  fail "markers with extra repos: '${recorded}' (want '${want}'), stderr: $(tr '\n' '|' < "${EXTRA_ERR}")"
+fi
+recorded=$(record_extra_refs)
+if [ "${recorded}" = "${ID_CODE} " ]; then
+  pass "without FULLSEND_PODMAN_RETAIN_EXTRA_REPOS only Fullsend images are recorded"
+else
+  fail "markers without extra repos: '${recorded}' (want the fullsend-code ID only)"
+fi
+recorded=$(FULLSEND_PODMAN_RETAIN_EXTRA_REPOS="${EXTRA_REPO} ${EXTRA_REPO}:latest" record_extra_refs)
+if [ "${recorded}" = "${ID_CODE} " ] \
+  && grep -q "FULLSEND_PODMAN_RETAIN_EXTRA_REPOS entry '${EXTRA_REPO}:latest'.*ignoring the setting" "${EXTRA_ERR}"; then
+  pass "a malformed FULLSEND_PODMAN_RETAIN_EXTRA_REPOS is ignored with a warning; Fullsend images are still recorded"
+else
+  fail "markers with a malformed setting: '${recorded}' (want the fullsend-code ID only), stderr: $(tr '\n' '|' < "${EXTRA_ERR}")"
+fi
+
+# parse_retain_extra_repos accepts plain, fully qualified repositories only,
+# and drops the whole setting on any other entry.
+parse_cases=(
+  "registry.example.com/team/image|registry.example.com/team/image"
+  "a.example.com/x/y,b.example.com:5000/z  localhost/q,,quay.io/a_b/c-d.e|a.example.com/x/y b.example.com:5000/z localhost/q quay.io/a_b/c-d.e"
+  "|"
+  "registry.example.com/team/image:latest|"
+  "registry.example.com/team/image@sha256:abcd|"
+  "registry.example.com/team/*|"
+  "registry.example.com/Team/image|"
+  "team/image|"
+  "registry.example.com|"
+  "registry.example.com/team/|"
+  "a.example.com/x/y team/image|"
+)
+parse_ok=true
+for c in "${parse_cases[@]}"; do
+  got=$(parse_retain_extra_repos "${c%%|*}" 2>/dev/null | tr '\n' ' ')
+  got="${got% }"
+  if [ "${got}" != "${c#*|}" ]; then
+    parse_ok=false
+    fail "parse_retain_extra_repos '${c%%|*}': got '${got}', want '${c#*|}'"
+  fi
+done
+if [ "${parse_ok}" = "true" ]; then
+  pass "parse_retain_extra_repos accepts exact repositories and rejects tags, digests, wildcards and short names"
+fi
+
+# Recording (gateway.sh) and retention (podman-prune.sh) must read the extra
+# repositories the same way, or a listed repository's images would be
+# recorded but not retained (or the reverse).
+gateway_parse=$(sed -n '/^parse_retain_extra_repos() {/,/^}/p' "${SCRIPT_DIR}/gateway.sh")
+prune_parse=$(sed -n '/^parse_retain_extra_repos() {/,/^}/p' "${SCRIPT_DIR}/../podman-prune.sh")
+if [ -n "${gateway_parse}" ] && [ "${gateway_parse}" = "${prune_parse}" ]; then
+  pass "gateway.sh and podman-prune.sh parse FULLSEND_PODMAN_RETAIN_EXTRA_REPOS with the same function"
+else
+  fail "parse_retain_extra_repos differs between gateway.sh and podman-prune.sh"
+fi
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${PODMAN_LOG}" > "${SHIM_DIR}/podman"
+chmod +x "${SHIM_DIR}/podman"
 
 # A bounded wait gives up on a held lock instead of blocking, and leaves no
 # lock state behind; without a wait it still blocks (prepare.sh).
