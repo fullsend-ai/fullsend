@@ -63,6 +63,11 @@ type Poller struct {
 	eventsInvalid       int                             // events skipped this cycle because they failed validation
 	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
 	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
+
+	// withTimeout derives the cycle's and each issue's read contexts
+	// (context.WithTimeout). Tests override it with a fake clock, so a time
+	// limit passes when the test says and not when the runner's clock does.
+	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // New creates a Jira Poller with the given options.
@@ -80,9 +85,10 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 		opts.IssueTimeLimit = 2 * time.Minute
 	}
 	return &Poller{
-		client:  client,
-		matcher: matcher,
-		opts:    opts,
+		client:      client,
+		matcher:     matcher,
+		opts:        opts,
+		withTimeout: context.WithTimeout,
 	}
 }
 
@@ -95,7 +101,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). The
 	// dispatch and checkpoint commit after it use ctx, so they get the rest
 	// of the job's time.
-	readCtx, cancelRead := context.WithTimeout(ctx, p.opts.CycleTimeLimit)
+	readCtx, cancelRead := p.withTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
 
 	p.dispatches = nil
@@ -200,7 +206,7 @@ func (p *Poller) Run(ctx context.Context) error {
 			log.Printf("the cycle holds %d dispatch records, at its limit of %d; %d active issue(s) wait for the next cycle", len(p.dispatches), p.opts.MaxDispatchesPerCycle, len(active)-i)
 			break
 		}
-		issueCtx, cancelIssue := context.WithTimeout(readCtx, p.opts.IssueTimeLimit)
+		issueCtx, cancelIssue := p.withTimeout(readCtx, p.opts.IssueTimeLimit)
 		pc, err := p.processIssue(issueCtx, issue)
 		limitPassed := errors.Is(issueCtx.Err(), context.DeadlineExceeded)
 		// The issue's own limit ended the read when its deadline is the
