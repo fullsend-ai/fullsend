@@ -363,6 +363,10 @@ fullsend
 │       ├── --event-label <name>             #   github.event.label.name (default: EVENT_LABEL)
 │       ├── --dry-run                        #   Report label removal without calling the API
 │       └── --forge-token <token>            #   GitHub token (default: GH_TOKEN / GITHUB_TOKEN / gh auth token)
+├── gitlab-ci                                # Hidden GitLab CI job helpers
+│   └── write-scripts                        # Write the embedded GitLab control-job scripts to a new directory
+│       ├── --fullsend-version <pin>         #   Pinned version rendered into install-fullsend-cli.sh (required)
+│       └── --out <dir>                      #   Output directory, must not exist (default: new temp directory)
 ├── check-protected-branch                   # Fail closed unless a GitLab branch is confirmed not protected
 │   ├── --project <path>                     #   GitLab project path to check (required)
 │   ├── --branch <string>                    #   Branch name to check (required)

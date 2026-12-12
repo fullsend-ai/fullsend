@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -593,7 +592,7 @@ func gitlabSameYAMLNode(a, b *yaml.Node) bool {
 
 // gitlabSafePinnedVersion matches a rendered FULLSEND_VERSION value that
 // cannot add shell syntax to the install script.
-var gitlabSafePinnedVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
+var gitlabSafePinnedVersion = scaffold.GitLabSafePinnedVersion
 
 // The installer renders only FULLSEND_VERSION in this script. Compare every
 // other byte and constrain the rendered value so it cannot add shell syntax.

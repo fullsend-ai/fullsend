@@ -1020,7 +1020,12 @@ reads the committed CI files and defers when a job or include other than
 the managed ones would run in a trigger, an agent child (`source=pipeline`), an
 API-dispatched agent (`source=api`) or a scheduled (`source=schedule`)
 pipeline, or when a managed template's job-level or inherited global execution
-configuration (`after_script`, `services`, `hooks`) cannot be ruled out. The
+configuration (`after_script`, `services`, `hooks`) cannot be ruled out. A
+committed override of a predefined or execution-controlling variable (such as
+`CI_JOB_TOKEN`, `PATH` or `GIT_STRATEGY`) in those files also defers. The one
+exception is `GIT_STRATEGY: empty` in the managed poll and dispatcher jobs' own
+`variables:`, which lets those control jobs skip the checkout
+([#10283](https://github.com/fullsend-ai/fullsend/issues/10283)). The
 `source=api` check matters because the Poller-credential pipelines API route
 dispatches every agent while the child-pipeline route is not selected, and the
 wrapper admits the agent include there too. The `source=schedule` check matters because the

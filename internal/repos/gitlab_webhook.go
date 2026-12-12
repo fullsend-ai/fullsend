@@ -78,12 +78,21 @@ var dispatcherScriptRe = regexp.MustCompile(`\.gitlab/ci/scripts/[A-Za-z0-9._-]+
 // script line (". path" or "source path").
 var sourcedScriptRe = regexp.MustCompile(`(?m)^\s*(?:\.|source)\s+"?[^\s"]*?(\.gitlab/ci/scripts/[A-Za-z0-9._-]+)`)
 
+// siblingSourcedScriptRe matches a sibling script sourced through the
+// sourcing script's own directory (". "${_fs_<name>_dir}/script.sh""), the
+// form the control scripts use so they also run outside a checkout (#10283).
+var siblingSourcedScriptRe = regexp.MustCompile(`(?m)^\s*(?:\.|source)\s+"?\$\{_fs_[a-z_]+_dir\}/([A-Za-z0-9._-]+)`)
+
 // sourcedScripts returns the repo-relative CI scripts a shell script
-// sources, sorted and de-duplicated.
+// sources, sorted and de-duplicated. Every script walked lives in
+// .gitlab/ci/scripts/, so a sibling resolves to that directory.
 func sourcedScripts(content []byte) []string {
 	set := map[string]bool{}
 	for _, m := range sourcedScriptRe.FindAllSubmatch(content, -1) {
 		set[string(m[1])] = true
+	}
+	for _, m := range siblingSourcedScriptRe.FindAllSubmatch(content, -1) {
+		set[".gitlab/ci/scripts/"+string(m[1])] = true
 	}
 	out := make([]string, 0, len(set))
 	for p := range set {
@@ -835,7 +844,15 @@ func gitlabTriggerProjectSafetyProblem(ctx context.Context, client forge.Client,
 		sort.Strings(sorted)
 		return fmt.Sprintf("webhook fast-path deferred: the project has protected-tag rules (%s), and the project-wide trigger token could start privileged pipelines on those refs", strings.Join(sorted, ", ")), nil
 	}
+	// Project, group and instance CI/CD variables outrank job YAML, so an
+	// override of a variable the dispatcher's pre-authorization bootstrap runs
+	// under (gitlabPreauthProtectedVariables: PATH, GIT_STRATEGY, ...) defers
+	// as a predefined-variable override does. triggerPipelineEnv itself stays
+	// the rule-evaluation environment.
 	env := triggerPipelineEnv(defaultBranch)
+	for _, key := range gitlabPreauthProtectedVariables {
+		env[key] = nil
+	}
 	vars, err := client.ListRepoVariables(ctx, owner, repo)
 	if err != nil {
 		return "", safeAPIError("checking project variable overrides", err)

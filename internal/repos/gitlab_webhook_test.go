@@ -1067,8 +1067,10 @@ func TestSourcedScripts(t *testing.T) {
 		". \"${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/a.sh\"",
 		"  source .gitlab/ci/scripts/b.sh",
 		". \"${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/a.sh\"",
+		". \"${_fs_poll_job_dir}/c.sh\"",
+		"# . \"${_fs_poll_job_dir}/commented-sibling.sh\"",
 	}, "\n"))
-	assert.Equal(t, []string{".gitlab/ci/scripts/a.sh", ".gitlab/ci/scripts/b.sh"}, sourcedScripts(content))
+	assert.Equal(t, []string{".gitlab/ci/scripts/a.sh", ".gitlab/ci/scripts/b.sh", ".gitlab/ci/scripts/c.sh"}, sourcedScripts(content))
 	assert.Empty(t, sourcedScripts([]byte("echo hi\n")))
 }
 

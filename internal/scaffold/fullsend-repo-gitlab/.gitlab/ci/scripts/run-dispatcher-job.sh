@@ -3,6 +3,9 @@
 #
 # Source this file from fullsend-dispatcher.yml (do not execute it) so
 # FULLSEND_JOB_TOKEN and sibling-secret unsets persist for `fullsend poll`.
+# The helper scripts it sources (install-fullsend-cli.sh,
+# pin-ci-job-identity.sh, select-gitlab-role-token.sh) are found in this
+# script's own directory, not in a CI_PROJECT_DIR checkout (#10283).
 #
 # Analogous to run-poll-job.sh, but for the source=trigger pipeline that
 # GitLab's native "use a webhook" pipeline trigger starts (ADR 0125). The
@@ -142,10 +145,27 @@ case "${_fs_noop}" in
 esac
 unset _fs_noop _fs_noop_filter
 
+# Sibling helper scripts are sourced from this script's own directory.
+# Bash records each sourced file's path in its BASH_SOURCE array, but a
+# BASH_SOURCE value in the process environment replaces that array with the
+# inherited string. Refuse anything but bash's own array so an inherited
+# value can never choose which scripts are sourced.
+# The directory variable name is specific to this script because the
+# scripts source one another.
+case "$(declare -p BASH_SOURCE 2>/dev/null)" in
+  "declare -a"*) ;;
+  *)
+    echo "ERROR: BASH_SOURCE is set in the job environment, which hides the path bash records for this script, so its sibling scripts cannot be located — remove that variable (fail-closed)" >&2
+    exit 1
+    ;;
+esac
+_fs_dispatcher_job_dir="${BASH_SOURCE[0]%/*}"
+[ "${_fs_dispatcher_job_dir}" != "${BASH_SOURCE[0]}" ] || _fs_dispatcher_job_dir=.
+
 # Trust the GitLab CI CA and install the CLI. Runs here, after the
 # early exit above, rather than in the job's before_script, so that
 # never-routed events skip it (#10174).
-. "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/install-fullsend-cli.sh"
+. "${_fs_dispatcher_job_dir}/install-fullsend-cli.sh"
 
 # Pin job/pipeline/project identity to the CI_JOB_TOKEN job record
 # and admit only source=trigger. Disjoint from the poller (schedule)
@@ -154,7 +174,7 @@ unset _fs_noop _fs_noop_filter
 # protected-but-non-default ref, cannot reach the poller PAT.
 # shellcheck disable=SC2034  # consumed by sourced pin-ci-job-identity.sh
 FULLSEND_ADMIT_SOURCE=trigger
-. "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/pin-ci-job-identity.sh"
+. "${_fs_dispatcher_job_dir}/pin-ci-job-identity.sh"
 
 # The gitlab-webhook driver targets this pinned API root, not the
 # overridable CI_API_V4_URL / FULLSEND_GITLAB_URL / CI_SERVER_URL
@@ -194,7 +214,8 @@ export TRIGGER_PAYLOAD
 # (ADR-0067 / gitlab-role-credentials.md).
 # shellcheck disable=SC2034  # consumed by sourced select-gitlab-role-token.sh
 FULLSEND_JOB_KIND=poller
-. "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/select-gitlab-role-token.sh"
+. "${_fs_dispatcher_job_dir}/select-gitlab-role-token.sh"
+unset _fs_dispatcher_job_dir
 
 # Export the registered Analyst's numeric user ID while its credential is
 # still present — same as run-poll-job.sh (#8807). Only the ID outlives

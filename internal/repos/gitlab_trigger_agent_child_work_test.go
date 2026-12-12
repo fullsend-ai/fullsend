@@ -562,7 +562,7 @@ func TestTriggerVariableOverrideProblem_NamesLine(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			docs, err := decodeGitLabDocuments([]byte(tc.content))
 			require.NoError(t, err)
-			got := triggerVariableOverrideProblem(docs[len(docs)-1].Content[0], map[string]*string{"CI_PIPELINE_SOURCE": nil}, nil)
+			got := triggerVariableOverrideProblem(docs[len(docs)-1].Content[0], map[string]*string{"CI_PIPELINE_SOURCE": nil}, nil, nil)
 			assert.Equal(t, tc.want, got)
 		})
 	}

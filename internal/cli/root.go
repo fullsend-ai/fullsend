@@ -99,6 +99,7 @@ func newRootCmd() *cobra.Command {
 	cmd.AddCommand(newResolveMRSourceCmd())
 	cmd.AddCommand(newCheckProtectedBranchCmd())
 	cmd.AddCommand(newCICmd())
+	cmd.AddCommand(newGitLabCICmd())
 	cmd.AddCommand(newLintCmd())
 	addInstallerCommands(cmd)
 	return cmd
