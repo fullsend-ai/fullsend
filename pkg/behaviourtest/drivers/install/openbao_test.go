@@ -813,12 +813,10 @@ func TestQuickTunnelServiceUnavailable(t *testing.T) {
 
 // startVaultServerTunnelDown runs StartVaultServer in GitHub Actions
 // with podman, BEHAVIOUR_OPENBAO set to mode, against quick tunnels that
-// Cloudflare always rate-limits. With failServerRemoval, removing the
-// OpenBao container always fails. It returns the server's handle and
-// the annotation output alongside StartVaultServer's results.
-// startVaultServerTunnelDown runs StartVaultServer against quick tunnels
 // Cloudflare always rate-limits. serverRemovalFailures is how many times
-// removing the OpenBao container fails: 0 never, -1 every time.
+// removing the OpenBao container fails: 0 never, -1 every time. It
+// returns the server's handle and the annotation output alongside
+// StartVaultServer's results.
 func startVaultServerTunnelDown(t *testing.T, mode string, serverRemovalFailures int) (*openBao, *fakePodman, string, VaultServer, string, error) {
 	t.Helper()
 	prevEnv, prevLook, prevNew, prevOut := getenvFunc, lookPathFunc, newOpenBaoFunc, annotationOut
@@ -955,6 +953,58 @@ func TestQuickTunnelServiceFailed(t *testing.T) {
 	})
 }
 
+// newServiceFailureThenStallBao returns a server whose first tunnel is
+// rate-limited and whose replacement tunnels stall, and the delays its
+// Start requests.
+func newServiceFailureThenStallBao(t *testing.T) (*openBao, *fakePodman, *[]time.Duration) {
+	t.Helper()
+	b, p, _ := newStalledTunnelBao(t, 0)
+	sleeps := recordSleeps(b)
+	run := b.run
+	tunnels := 0
+	b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, cloudflaredImage) {
+			tunnels++
+		}
+		if tunnels == 1 && strings.HasPrefix(joined, "logs --tail") {
+			_, _ = p.run(ctx, env, name, args...)
+			return []byte(quickTunnelRateLimitLine + "\n"), nil
+		}
+		return run(ctx, env, name, args...)
+	}
+	return b, p, sleeps
+}
+
+// newServiceFailureThenRemovalFailureBao returns a server whose first
+// tunnel is rate-limited and cannot be removed before the retry.
+func newServiceFailureThenRemovalFailureBao(t *testing.T) (*openBao, *fakePodman) {
+	t.Helper()
+	b, p, _ := newRateLimitedTunnelBao(t)
+	recordSleeps(b)
+	p.failOn = "rm -f bt-openbao-tunnel-"
+	p.failOut = "storage busy"
+	return b, p
+}
+
+// StartOpenBaoAfterServiceFailureForTest runs the real Start where the
+// first quick tunnel is rate-limited and the retry then fails another
+// way ("stall" or "removal"), for the classification test in the
+// external test package.
+func StartOpenBaoAfterServiceFailureForTest(t *testing.T, then string) error {
+	t.Helper()
+	switch then {
+	case "stall":
+		b, _, _ := newServiceFailureThenStallBao(t)
+		return b.Start(context.Background())
+	case "removal":
+		b, _ := newServiceFailureThenRemovalFailureBao(t)
+		return b.Start(context.Background())
+	}
+	t.Fatalf("unknown follow-up failure %q", then)
+	return nil
+}
+
 // TestOpenBaoStart_ServiceFailureIdentitySurvivesLaterFailures pins that
 // once a service failure was retried, a later failure of another kind
 // is returned joined with it, so the start stays an infrastructure
@@ -973,21 +1023,7 @@ func TestOpenBaoStart_ServiceFailureIdentitySurvivesLaterFailures(t *testing.T) 
 	}
 
 	t.Run("replacement tunnels stall", func(t *testing.T) {
-		b, p, _ := newStalledTunnelBao(t, 0)
-		sleeps := recordSleeps(b)
-		run := b.run
-		tunnels := 0
-		b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
-			joined := strings.Join(args, " ")
-			if strings.Contains(joined, cloudflaredImage) {
-				tunnels++
-			}
-			if tunnels == 1 && strings.HasPrefix(joined, "logs --tail") {
-				_, _ = p.run(ctx, env, name, args...)
-				return []byte(quickTunnelRateLimitLine + "\n"), nil
-			}
-			return run(ctx, env, name, args...)
-		}
+		b, p, sleeps := newServiceFailureThenStallBao(t)
 		err := b.Start(context.Background())
 		assertServiceFailure(t, err)
 		assert.ErrorIs(t, err, errOpenBaoPollTimeout, "the last attempt's stall is kept too")
@@ -996,10 +1032,7 @@ func TestOpenBaoStart_ServiceFailureIdentitySurvivesLaterFailures(t *testing.T) 
 	})
 
 	t.Run("removing the failed tunnel fails", func(t *testing.T) {
-		b, p, _ := newRateLimitedTunnelBao(t)
-		recordSleeps(b)
-		p.failOn = "rm -f bt-openbao-tunnel-"
-		p.failOut = "storage busy"
+		b, p := newServiceFailureThenRemovalFailureBao(t)
 		err := b.Start(context.Background())
 		assertServiceFailure(t, err)
 		require.ErrorContains(t, err, "removing stalled tunnel container "+b.tunnelName)

@@ -686,10 +686,18 @@ func (b *openBao) startTunnel(ctx context.Context, metricsPort int) (string, err
 	attempts := max(b.tunnelAttempts, 1)
 	var serviceErr error
 	fail := func(err error) (string, error) {
-		if serviceErr != nil {
-			return "", fmt.Errorf("%w (after an earlier quick-tunnel service failure: %w)", err, serviceErr)
+		if serviceErr == nil {
+			return "", err
 		}
-		return "", err
+		// The joined error carries two branches, and failclass counts a
+		// join as infrastructure only when every branch is marked, so
+		// the outer error is marked with the service failure's reason.
+		var infra *behaviourfail.InfraError
+		reason := "setup: cloudflare quick-tunnel service failure"
+		if errors.As(serviceErr, &infra) {
+			reason = infra.Reason
+		}
+		return "", behaviourfail.Mark(fmt.Errorf("%w (after an earlier quick-tunnel service failure: %w)", err, serviceErr), reason)
 	}
 	for attempt := 1; ; attempt++ {
 		b.tunnelUp = true

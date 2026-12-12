@@ -57,3 +57,18 @@ func TestInfraClassVaultServerTunnelDownRequired(t *testing.T) {
 	assert.Nil(t, server)
 	assert.NotEmpty(t, skip)
 }
+
+// TestInfraClassServiceFailureThenOtherFailure pins that a start whose
+// retried quick-tunnel service failure is followed by a failure of
+// another kind (the replacement stalls, or the failed tunnel cannot be
+// removed) still classifies as infrastructure, not as a scenario failure.
+func TestInfraClassServiceFailureThenOtherFailure(t *testing.T) {
+	for _, then := range []string{"stall", "removal"} {
+		t.Run(then, func(t *testing.T) {
+			err := install.StartOpenBaoAfterServiceFailureForTest(t, then)
+			require.Error(t, err)
+			// Wrapped as StartVaultServer wraps the OpenBao start error.
+			assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(fmt.Errorf("starting OpenBao: %w", err)))
+		})
+	}
+}
