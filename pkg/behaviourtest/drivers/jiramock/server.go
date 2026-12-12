@@ -4,11 +4,13 @@
 package jiramock
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -308,6 +310,17 @@ func handleSearch(w http.ResponseWriter, r *http.Request, s *State) {
 		issues = append(issues, row)
 	}
 	s.mu.Unlock()
+
+	// Serve the rows oldest change first, as Jira answers the poller's
+	// ORDER BY updated ASC. Rows with the same updated come in byte order
+	// of the key, the mock's own choice: Jira documents no order for them.
+	// The mock serves this order for every query, whatever ORDER BY it
+	// names.
+	slices.SortFunc(issues, func(a, b jira.Issue) int {
+		ta, _ := time.Parse(jiraTimeLayout, a.Fields.Updated)
+		tb, _ := time.Parse(jiraTimeLayout, b.Fields.Updated)
+		return cmp.Or(ta.Compare(tb), strings.Compare(a.Key, b.Key))
+	})
 
 	writeJSON(w, http.StatusOK, jira.SearchResult{
 		Issues: issues,

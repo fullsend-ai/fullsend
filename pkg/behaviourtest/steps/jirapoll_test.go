@@ -88,6 +88,56 @@ func TestJiraPoll_InvalidEventSkipped(t *testing.T) {
 	assert.Contains(t, err.Error(), "poll log lacks")
 }
 
+// TestJiraPoll_CycleLimit mirrors "Jira poll cycle stops at its dispatch
+// record limit and the next cycle serves the rest".
+func TestJiraPoll_CycleLimit(t *testing.T) {
+	t.Parallel()
+
+	w := &world.World{Logf: t.Logf}
+
+	require.NoError(t, givenMockJiraServer(w))
+	t.Cleanup(func() {
+		CleanupScenario(w)
+	})
+
+	for _, key := range []string{"PROJ-601", "PROJ-602", "PROJ-603"} {
+		require.NoError(t, givenJiraIssue(w, key, "backlog"))
+	}
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-601", "ready-to-code", 30))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-602", "ready-to-code", 20))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-603", "ready-to-code", 10))
+
+	require.NoError(t, whenJiraPollerRunsWithLimit(context.Background(), w, 2))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-601"))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-602"))
+	require.NoError(t, thenDispatchNotContains(w, "PROJ-603"))
+
+	require.NoError(t, whenJiraPollerRunsWithLimit(context.Background(), w, 2))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-603"))
+	require.NoError(t, thenDispatchNotContains(w, "PROJ-601"))
+	require.NoError(t, thenDispatchNotContains(w, "PROJ-602"))
+}
+
+// The cycle limit step refuses a limit the configuration refuses, and the
+// label step refuses a label 60 or more minutes old.
+func TestJiraPoll_CycleLimitStepBounds(t *testing.T) {
+	t.Parallel()
+	w := &world.World{Logf: t.Logf}
+	require.NoError(t, givenMockJiraServer(w))
+	t.Cleanup(func() {
+		CleanupScenario(w)
+	})
+	require.NoError(t, givenJiraIssue(w, "PROJ-611", "backlog"))
+	require.Error(t, givenJiraLabelAddedAgo(w, "PROJ-611", "ready-to-code", 60))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-611", "ready-to-code", 59))
+	for _, limit := range []int{0, 251} {
+		require.Error(t, whenJiraPollerRunsWithLimit(context.Background(), w, limit), "limit %d", limit)
+	}
+	for _, limit := range []int{1, 250} {
+		require.NoError(t, whenJiraPollerRunsWithLimit(context.Background(), w, limit), "limit %d", limit)
+	}
+}
+
 func TestJiraPoll_IssueIDUnknownIssue(t *testing.T) {
 	t.Parallel()
 

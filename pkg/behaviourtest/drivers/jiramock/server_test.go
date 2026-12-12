@@ -59,6 +59,36 @@ func TestSearchReturnsRequestedProperties(t *testing.T) {
 	}
 }
 
+// Search serves the rows oldest change first, as Jira answers the poller's
+// ORDER BY updated ASC, and rows with the same updated in byte order of the
+// key, the mock's own choice.
+func TestSearchServesOldestChangeFirst(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	defer srv.Close()
+
+	for _, key := range []string{"PROJ-3", "PROJ-2", "PROJ-1", "PROJ-4"} {
+		state.AddIssue(key, nil)
+	}
+	// PROJ-4 keeps its creation time, the oldest updated value, so it comes
+	// first despite its key. The other three tie, and were added in reverse
+	// key order.
+	at := time.Now().Add(-30 * time.Minute)
+	for _, key := range []string{"PROJ-3", "PROJ-2", "PROJ-1"} {
+		state.AddLabelChangeAt(key, "ready-to-code", at)
+	}
+
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	issues, err := client.SearchIssues(context.Background(), "project = PROJ", 0)
+	require.NoError(t, err)
+	var keys []string
+	for _, issue := range issues {
+		keys = append(keys, issue.Key)
+	}
+	assert.Equal(t, []string{"PROJ-4", "PROJ-1", "PROJ-2", "PROJ-3"}, keys)
+}
+
 // An issue without labels is served with "labels": [], as Jira serves it,
 // not null.
 func TestIssueWithoutLabelsHasEmptyList(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/cucumber/godog"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
@@ -123,8 +124,14 @@ func registerJiraPollSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^the label "([^"]+)" is added to Jira issue "([^"]+)"$`, func(ctx context.Context, label, key string) (context.Context, error) {
 		return ctx, whenJiraLabelAdded(world.FromContext(ctx), key, label)
 	})
+	sc.Step(`^the label "([^"]+)" was added to Jira issue "([^"]+)" (\d+) minutes? ago$`, func(ctx context.Context, label, key string, minutes int) (context.Context, error) {
+		return ctx, givenJiraLabelAddedAgo(world.FromContext(ctx), key, label, minutes)
+	})
 	sc.Step(`^the Jira poller runs$`, func(ctx context.Context) (context.Context, error) {
 		return ctx, whenJiraPollerRuns(ctx, world.FromContext(ctx))
+	})
+	sc.Step(`^the Jira poller runs with a limit of (\d+) dispatch records? per cycle$`, func(ctx context.Context, limit int) (context.Context, error) {
+		return ctx, whenJiraPollerRunsWithLimit(ctx, world.FromContext(ctx), limit)
 	})
 	sc.Step(`^fullsend poll runs the Jira poller with target repo "([^"]*)"$`, func(ctx context.Context, repo string) (context.Context, error) {
 		return ctx, whenJiraPollCLIRuns(ctx, world.FromContext(ctx), repo)
@@ -218,7 +225,35 @@ func whenJiraLabelAdded(w *world.World, key, label string) error {
 	return nil
 }
 
+// givenJiraLabelAddedAgo adds the label minutes ago. A scenario that polls
+// more than once puts its labels in the past: the poller never sets an
+// issue's lastCheck later than ten seconds before it reads the issue, so a
+// label added just before a cycle reads the issue is found again by the
+// next one. The mock creates each issue an hour ago, and a label from
+// before that would not move the issue's updated time.
+func givenJiraLabelAddedAgo(w *world.World, key, label string, minutes int) error {
+	if w.JiraMockState == nil {
+		return fmt.Errorf("mock Jira server not initialized")
+	}
+	if minutes >= 60 {
+		return fmt.Errorf("the mock creates each issue an hour ago, so add the label fewer than 60 minutes ago (got %d)", minutes)
+	}
+	w.JiraMockState.AddLabelChangeAt(key, label, time.Now().Add(-time.Duration(minutes)*time.Minute))
+	return nil
+}
+
 func whenJiraPollerRuns(ctx context.Context, w *world.World) error {
+	return whenJiraPollerRunsWithLimit(ctx, w, config.DefaultJiraPollMaxDispatchesPerCycle)
+}
+
+// whenJiraPollerRunsWithLimit runs one poll cycle with MaxDispatchesPerCycle
+// (tracker.jira.poll.max_dispatches_per_cycle) set to limit, which must be
+// in the range the configuration accepts. Each cycle rewrites the dispatch
+// output, so the Then steps check the latest cycle.
+func whenJiraPollerRunsWithLimit(ctx context.Context, w *world.World, limit int) error {
+	if limit < config.MinJiraPollMaxDispatchesPerCycle || limit > config.MaxJiraPollMaxDispatchesPerCycle {
+		return fmt.Errorf("limit %d is outside the range tracker.jira.poll.max_dispatches_per_cycle accepts, %d to %d", limit, config.MinJiraPollMaxDispatchesPerCycle, config.MaxJiraPollMaxDispatchesPerCycle)
+	}
 	if w.JiraMockServer == nil {
 		return fmt.Errorf("mock Jira server not initialized")
 	}
@@ -232,10 +267,11 @@ func whenJiraPollerRuns(ctx context.Context, w *world.World) error {
 
 	outputPath := filepath.Join(w.JiraConfigDir, "dispatches.json")
 	opts := jirapoll.Options{
-		TargetRepo:   "test-org/test-repo",
-		JiraBaseURL:  w.JiraMockServer.URL,
-		JiraProjects: []string{"PROJ"},
-		OutputPath:   outputPath,
+		TargetRepo:            "test-org/test-repo",
+		JiraBaseURL:           w.JiraMockServer.URL,
+		JiraProjects:          []string{"PROJ"},
+		OutputPath:            outputPath,
+		MaxDispatchesPerCycle: limit,
 	}
 
 	poller := jirapoll.New(jiraClient, matcher, opts)
@@ -266,7 +302,7 @@ func whenJiraPollerRuns(ctx context.Context, w *world.World) error {
 }
 
 // jiraPollLogMu serializes the standard-logger capture around a poller run
-// in whenJiraPollerRuns (see there for why).
+// in whenJiraPollerRunsWithLimit (see there for why).
 var jiraPollLogMu sync.Mutex
 
 // jiraPollCLITimeout bounds one `fullsend poll` run launched by the CLI step.

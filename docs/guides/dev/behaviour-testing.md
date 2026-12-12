@@ -2309,4 +2309,21 @@ has, in each row's `properties` object, as Jira does. The Jira poller reads
 each candidate's `lastCheck` from there, so the mock must serve it. A search
 that names no properties is served as before.
 
+**`jiramock` search order change and Jira cycle limit steps:** the search
+endpoint now serves its rows oldest change first, as Jira answers the
+poller's `ORDER BY updated ASC`. Rows with the same `updated` come in
+byte order of the issue key, the mock's own choice: Jira documents no
+order for them. The mock serves this order for every query, whatever
+`ORDER BY` it names. Before, the rows came in map order, which Go
+randomizes on every search.
+`the label "<label>" was added to Jira issue "<key>" <n> minutes ago` adds a
+label change in the past. The step refuses 60 minutes or more, because the
+mock creates each issue an hour ago. A scenario that polls more than once
+adds its labels this way, because a label added less than ten seconds
+before the poller reads the issue is found again by the next cycle.
+`the Jira poller runs with a limit of <n> dispatch records per cycle` runs a
+cycle with `tracker.jira.poll.max_dispatches_per_cycle` set to `<n>`, and
+refuses a value outside the configuration's range of 1 to 250.
+Non-breaking changes.
+
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.
