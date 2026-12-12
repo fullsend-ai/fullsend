@@ -208,7 +208,8 @@ in `fullsend run`, see [Forgejo runs](../cli/run.md#forgejo-runs).
 Emergency stop. When set to `true`, all agent dispatch is disabled for the
 repository. Uses pointer semantics in the layered config system — `nil`
 (omitted) falls through to parent; an explicit `false` is a local decision
-that does not fall through.
+that does not fall through. `fullsend run` checks it too and stops before
+the agent starts; see [Kill switch](../cli/run.md#kill-switch).
 
 **Migration from `keep_history`:** the top-level `keep_history` key is
 removed. A repository's own `.fullsend/config.yaml` (and

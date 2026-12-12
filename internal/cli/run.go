@@ -725,6 +725,30 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		return err
 	}
 
+	// The dispatch workflows and the Jira poller check the kill switch
+	// before they start a run; checking it here too stops a run on any path
+	// that reaches fullsend run (#5416). Status routing is known by now, but
+	// the regular status notifier is not set up yet, so report the stop here.
+	killSwitch := orgCfg != nil && orgCfg.IsKillSwitchActive()
+	if !killSwitch {
+		// Runtime selection reads its own config (loadRunConfig), which can
+		// be the sibling .fullsend/ config when --fullsend-dir has no
+		// config.yaml: honor a switch there too. One that fails to load
+		// fails the run when runtime selection loads it, before the
+		// sandbox is created.
+		if rc, rcErr := loadRunConfig(orgConfigPath); rcErr == nil && rc.perRepo != nil {
+			killSwitch = rc.perRepo.IsKillSwitchActive()
+		}
+	}
+	if killSwitch {
+		printer.StepFail("Kill switch is active — all agent dispatch halted")
+		killErr := errors.New("kill switch active; set kill_switch: false in config.yaml to resume")
+		// Like the run's other status comments, this one takes its settings
+		// from the config in --fullsend-dir.
+		reportRunStoppedEarly(ctx, agentName, absFullsendDir, forgePlatform, sOpts, killErr.Error(), "Kill switch stop", printer)
+		return killErr
+	}
+
 	composeOpts := newRunComposeOpts(absFullsendDir, policy, forgePlatform, orgAllowlist, rFlags.treeFetcher, composeGitToken, eventMap, orgCfg)
 	composeOpts.RunnerSecretNames = runnerSecretNameSet(runnerSecrets)
 
