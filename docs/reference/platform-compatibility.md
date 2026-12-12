@@ -64,8 +64,8 @@ Git change tracking: pull and merge requests, CI execution and code review.
 | dispatch | 25 ✅ · 1 🟡 | 10 ⏭ · 16 ❌ | 26 ❌ |
 | platform | 18 ✅ | 16 ⏭ · 2 ❌ | 18 ❌ |
 | review | 1 ✅ | 1 ⏭ | 1 ❌ |
-| runtime | 7 ✅ · 7 🟡 | 14 ❌ | 14 ❌ |
-| **Total** | **53 ✅ · 8 🟡** | **27 ⏭ · 34 ❌** | **61 ❌** |
+| runtime | 8 ✅ · 7 🟡 | 15 ❌ | 15 ❌ |
+| **Total** | **54 ✅ · 8 🟡** | **27 ⏭ · 35 ❌** | **62 ❌** |
 
 ### Work-item tracker layer
 
@@ -159,7 +159,8 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [the proxy injects the gateway key and the gateway authorises only its model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway-api-key.feature#L28) | ✅ | ❌ | ❌ | `inference-gateway` `inference-gateway-api-key` |
 | [the gateway route keeps the credential out of the sandbox and scoped to its model path](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway.feature#L62) | ✅ | ❌ | ❌ | `inference-gateway` |
 | [the credential still resolves after the token rotates](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway.feature#L100) | 🟡 | ❌ | ❌ | `inference-gateway` `inference-gateway-reseed` |
-| [opencode run selects the runtime, calls a pattern-allowed tool, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/opencode.feature#L19) | 🟡 | ❌ | ❌ | `runtime-opencode` |
+| [opencode rejects disabled sandbox security before sandbox creation](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/opencode.feature#L18) | ✅ | ❌ | ❌ |  |
+| [opencode run selects the runtime, calls a pattern-allowed tool, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/opencode.feature#L41) | 🟡 | ❌ | ❌ | `runtime-opencode` |
 | [gateway run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-gateway.feature#L23) | 🟡 | ❌ | ❌ | `runtime-pi-gateway` |
 | [OpenAI WIF run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-openai.feature#L19) | 🟡 | ❌ | ❌ | `runtime-pi-openai` |
 | [pi run selects the runtime, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi.feature#L17) | ✅ | ❌ | ❌ | `runtime-pi` |
