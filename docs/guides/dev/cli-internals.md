@@ -704,6 +704,7 @@ Vendoring commit messages use title + body (upload and stale delete). `admin ins
 │  │    --verbose                             │                   │
 │  │    --output-format stream-json           │                   │
 │  │    [--settings {hooksSettingsPath}]      │                   │
+│  │    --disallowedTools {deniedTools}       │                   │
 │  │    --model {model}                       │                   │
 │  │    --effort {effort}                     │                   │
 │  │    --agent {agent}                       │                   │
