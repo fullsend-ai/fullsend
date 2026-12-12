@@ -141,6 +141,7 @@ func TestRun_RefusedLabelChangedLaterStaysOn(t *testing.T) {
 		{name: "the person removes it", later: []jira.ChangelogEntry{removed("2", person, 2*time.Second)}},
 		{name: "fullsend removed it in an earlier cycle", later: []jira.ChangelogEntry{removed("2", self, 2*time.Second)}},
 		{name: "a bot adds it back", later: []jira.ChangelogEntry{removed("2", person, 2*time.Second), added("3", self, time.Second)}},
+		{name: "a bot adds it back in the same second", later: []jira.ChangelogEntry{removed("2", person, 3*time.Second), added("3", self, 2500*time.Millisecond)}},
 		{name: "the person adds it again", later: []jira.ChangelogEntry{removed("2", person, 2*time.Second), added("3", person, time.Second)}, want: "PROJ-123 ready-to-code"},
 	}
 	for _, tt := range tests {

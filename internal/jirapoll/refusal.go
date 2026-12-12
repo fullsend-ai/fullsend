@@ -40,8 +40,9 @@ type refusedLabel struct {
 }
 
 // labelsLastChanged maps each label to the time of its latest change in
-// events. processIssue builds it before it drops bots' events, so a later
-// change by a bot or by fullsend itself counts too.
+// events. processIssue builds it before it deduplicates events or drops
+// bots' events, so every later change counts, a bot's or fullsend's own
+// included.
 func labelsLastChanged(events []JiraEvent) map[string]time.Time {
 	last := make(map[string]time.Time)
 	for _, e := range events {

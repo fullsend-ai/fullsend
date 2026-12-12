@@ -777,12 +777,14 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		return pc, nil
 	}
 
+	// Read each label's last change before deduplicate, which keeps one
+	// change per label, action and second, and before bots' events are
+	// dropped: a refused label request is answered only when nothing
+	// changed the label after it, a bot or fullsend itself included.
+	lastChanged := labelsLastChanged(result.events)
+
 	// Deduplicate.
 	events := deduplicate(result.events)
-	// Read each label's last change before bots' events are dropped: a
-	// refused label request is answered only when nothing changed the
-	// label after it, a bot or fullsend itself included.
-	lastChanged := labelsLastChanged(events)
 
 	// Filter bot events (app accounts, automation display names, and
 	// the authenticated poller account).
