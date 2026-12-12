@@ -422,6 +422,21 @@ type Harness struct {
 	Forge                  map[string]*ForgeConfig `yaml:"forge,omitempty"`
 	Overlays               []OverlayEntry          `yaml:"overlays,omitempty"` // CEL-guarded conditional config (ADR 0088)
 	Trigger                string                  `yaml:"trigger,omitempty"`  // optional CEL boolean over normevent (ADR 0061)
+	// EntityKinds declares the harness's entity slots and their normalized
+	// kinds (entity-source configuration v1). Nil means the harness has no
+	// declaration and stays event-only; an empty map is an explicit
+	// declaration of the default source and target slots. It holds only the
+	// declared slots, composed by slot name across layers; read the
+	// effective kinds, with defaults applied, through EffectiveEntityKinds.
+	// Top level only, not a ForgeConfig field.
+	EntityKinds map[string]string `yaml:"entity_kinds,omitempty"`
+	// EntityFilters maps entity slot names to provider kinds (github,
+	// gitlab, jira) and the native query that narrows that slot's sources
+	// of the provider. It composes by slot and provider; an explicit empty
+	// query is kept, since it clears an inherited restriction. Filters are
+	// never copied from one slot to another. Top level only, not a
+	// ForgeConfig field.
+	EntityFilters map[string]map[string]string `yaml:"entity_filters,omitempty"`
 	// InputSource records who wrote the text the agent reads (#9509):
 	// InputSourceExternal (someone outside the repository's maintainers) or
 	// InputSourceMaintainer. Empty leaves the choice to fullsend run, which
@@ -702,6 +717,9 @@ func (h *Harness) validate(whole bool) error {
 		}
 	}
 	if err := h.validateSecurity(); err != nil {
+		return err
+	}
+	if err := h.validateEntityFields(whole); err != nil {
 		return err
 	}
 	if err := h.ValidateResourceTypes(); err != nil {

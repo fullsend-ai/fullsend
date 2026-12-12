@@ -8,9 +8,11 @@ implementations.
 
 **Implementation status:** the configuration model, its validation, the
 legacy `tracker` translation, and the Jira poller's use of the resolved
-model are implemented in `internal/config` (`ResolveEntityConfig`). Other
-consumers, harness `entity_kinds`/`entity_filters` fields, and
-entity-driven execution are not implemented yet. Existing configuration
+model are implemented in `internal/config` (`ResolveEntityConfig`). Harness
+`entity_kinds`/`entity_filters` fields are parsed, composed, and validated by
+`internal/harness`, which resolves agent bindings against them through
+`Harness.ResolveEntityBindings`. Other consumers and entity-driven execution
+are not implemented yet. Existing configuration
 continues to use `tracker`. This document is not the complete discovery/query wire protocol,
 normalized-entity specification, or authorization contract. Those contracts,
 provider conformance, and context support are prerequisites for entity-driven
