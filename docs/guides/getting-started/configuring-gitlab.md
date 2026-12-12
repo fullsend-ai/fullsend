@@ -2139,11 +2139,19 @@ gives the instance's general-purpose shared runners.
 >   pulls the runner image, and starts a per-job OpenShell gateway with
 >   image provenance checks. A poll that takes about two minutes on a
 >   general-purpose runner can take much longer there, and can fail.
-> * **Each prepare step calls the GitHub API.** The executor makes
->   unauthenticated `api.github.com` requests to verify the job image.
->   Runners that share one egress IP also share GitHub's unauthenticated
->   rate limit, and a failed lookup fails the job (see
->   [#10196](https://github.com/fullsend-ai/fullsend/issues/10196)).
+> * **Prepare steps can call the GitHub API.** The executor verifies the
+>   job image's provenance, which can need unauthenticated
+>   `api.github.com` lookups. Verified release tags are
+>   cached for 24 hours, and verified commits and pins (by image digest)
+>   are cached across jobs, so lookups happen mainly for an image that is
+>   not verified yet or whose cache entry has expired. Transient errors and
+>   rate limits are retried within a bounded wait
+>   (a fixed 60 seconds in total per request), but runners
+>   that share one egress IP still share GitHub's unauthenticated rate
+>   limit. A lookup that still fails is reported as a retryable system
+>   failure ("retry the job"), not as an untrusted image. See
+>   [When version resolution fails](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md#openshell-version-per-job)
+>   in the GitLab Runner VM README for the caches and the error messages.
 
 Some instances have no usable general-purpose runner pool. For example,
 on GitLab.com Free the shared runners' compute-minute quota can run out
