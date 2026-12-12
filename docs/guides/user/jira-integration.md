@@ -437,6 +437,10 @@ Ask someone who may start that agent to add the label.
   Fix the cause, then add the label again.
 - A label stays on when no agent's trigger matches it, when a bot added it,
   or when the kill switch is on as fullsend handles the request.
+- The label of a refused request also stays on, and the poll step logs a
+  warning, when the label changes again before the poll step removes it,
+  when the issue moves to a project the poll does not read, or when the
+  trigger of an agent the person may start fails to evaluate.
 - If fullsend cannot remove the label, the run or the poll step logs a
   warning and carries on.
   A label left on the issue starts no second run: the poller reacts to a label

@@ -79,12 +79,19 @@ type mockClient struct {
 	// removeLabelHook, when set, answers RemoveIssueLabel instead of
 	// removeLabelErr.
 	removeLabelHook func(ctx context.Context) error
+	// recheckChangelog, when set, answers ListChangelogWithCompleteness,
+	// the read just before a refused label is removed, instead of
+	// changelog, so a test can change the history after the poller read it.
+	recheckChangelog func(key string) ([]jira.ChangelogEntry, bool, error)
 
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
 	// to simulate a concurrent writer changing the stored property
 	// between reads.
 	getPropertyHook func(issueKey, propKey string)
+	// setPropertyHook, if set, runs at the start of each SetEntityProperty
+	// call, so a test can make a commit slow.
+	setPropertyHook func(issueKey, propKey string)
 }
 
 func newMockClient() *mockClient {
@@ -198,6 +205,9 @@ func (m *mockClient) GetEntityProperty(_ context.Context, issueKey, propKey stri
 }
 
 func (m *mockClient) SetEntityProperty(_ context.Context, issueKey, propKey string, value any) error {
+	if m.setPropertyHook != nil {
+		m.setPropertyHook(issueKey, propKey)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.propertySetCalls[issueKey]++
@@ -275,6 +285,13 @@ func (m *mockClient) GetUserGroups(_ context.Context, accountID string) ([]jira.
 		return m.userGroups[accountID], nil
 	}
 	return nil, nil
+}
+
+func (m *mockClient) ListChangelogWithCompleteness(_ context.Context, key string) ([]jira.ChangelogEntry, bool, error) {
+	if m.recheckChangelog != nil {
+		return m.recheckChangelog(key)
+	}
+	return m.changelog[key], true, nil
 }
 
 func (m *mockClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {

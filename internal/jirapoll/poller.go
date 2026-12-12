@@ -79,6 +79,12 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.IssueTimeLimit <= 0 {
 		opts.IssueTimeLimit = 2 * time.Minute
 	}
+	if opts.RemoveLabelTimeout <= 0 {
+		opts.RemoveLabelTimeout = 15 * time.Second
+	}
+	if opts.RemoveLabelsTimeout <= 0 {
+		opts.RemoveLabelsTimeout = time.Minute
+	}
 	return &Poller{
 		client:  client,
 		matcher: matcher,
@@ -97,6 +103,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// of the job's time.
 	readCtx, cancelRead := context.WithTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
+	readEnd, _ := readCtx.Deadline()
 
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
@@ -385,7 +392,10 @@ func (p *Poller) Run(ctx context.Context) error {
 		}
 		committed = append(committed, pc)
 	}
-	p.removeRefusedLabels(ctx, committed)
+	// The removals stop RemoveLabelsTimeout after the reading budget at the
+	// latest, so they take at most that much of the time ADR 0085 leaves the
+	// poll job after reading, and none of it once the commits have used it.
+	p.removeRefusedLabels(ctx, committed, readEnd.Add(p.opts.RemoveLabelsTimeout))
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
 		len(candidates), len(active), len(pending), len(p.dispatches))
@@ -880,7 +890,7 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 				if !lastChanged[event.ChangedLabel].After(event.UpdatedAt) {
-					p.noteRefusal(&pc, &ne)
+					p.noteRefusal(&pc, &ne, event.ChangelogID)
 				}
 			}
 			for _, record := range matched {

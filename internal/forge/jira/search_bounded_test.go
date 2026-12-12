@@ -196,6 +196,50 @@ func TestListCommentsWithCompleteness(t *testing.T) {
 	})
 }
 
+func TestListChangelogWithCompleteness(t *testing.T) {
+	t.Parallel()
+	t.Run("complete", func(t *testing.T) {
+		t.Parallel()
+		client, mux := setupTest(t)
+		mux.HandleFunc("/rest/api/3/issue/PROJ-1/changelog", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(t, w, http.StatusOK, changelogPage{Values: []ChangelogEntry{{ID: "1"}, {ID: "2"}}, Total: 2, IsLast: true})
+		})
+		entries, complete, err := client.ListChangelogWithCompleteness(context.Background(), "PROJ-1")
+		require.NoError(t, err)
+		assert.True(t, complete)
+		assert.Len(t, entries, 2)
+	})
+	t.Run("stopped by the page cap", func(t *testing.T) {
+		t.Parallel()
+		client, mux := setupTest(t)
+		pages := 0
+		mux.HandleFunc("/rest/api/3/issue/PROJ-1/changelog", func(w http.ResponseWriter, r *http.Request) {
+			pages++
+			writeJSON(t, w, http.StatusOK, changelogPage{Values: []ChangelogEntry{{ID: fmt.Sprintf("%d", pages)}}, Total: 1 << 20})
+		})
+		entries, complete, err := client.ListChangelogWithCompleteness(context.Background(), "PROJ-1")
+		require.NoError(t, err)
+		assert.False(t, complete)
+		assert.Len(t, entries, maxListPages, "the entries read are kept")
+
+		// ListChangelog keeps returning the partial listing.
+		entries, err = client.ListChangelog(context.Background(), "PROJ-1")
+		require.NoError(t, err)
+		assert.Len(t, entries, maxListPages)
+	})
+	t.Run("failure", func(t *testing.T) {
+		t.Parallel()
+		client, mux := setupTest(t)
+		mux.HandleFunc("/rest/api/3/issue/PROJ-1/changelog", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(t, w, http.StatusBadRequest, map[string]any{})
+		})
+		_, _, err := client.ListChangelogWithCompleteness(context.Background(), "PROJ-1")
+		require.Error(t, err)
+		_, err = client.ListChangelog(context.Background(), "PROJ-1")
+		require.Error(t, err)
+	})
+}
+
 func TestListNewestComments(t *testing.T) {
 	t.Parallel()
 	t.Run("reads newest first and returns oldest first", func(t *testing.T) {

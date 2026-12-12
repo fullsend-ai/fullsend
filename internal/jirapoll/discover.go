@@ -255,6 +255,7 @@ func (p *Poller) mapChangelogItem(ctx context.Context, item jira.ChangeItem, iss
 		Labels:       issue.Fields.Labels,
 		IssueType:    issue.Fields.IssueType,
 		ChangeAuthor: entry.Author,
+		ChangelogID:  entry.ID,
 		Reporter:     issue.Fields.Reporter,
 		Assignee:     issue.Fields.Assignee,
 	}

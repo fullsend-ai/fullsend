@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +31,12 @@ func (m *refusingMatcher) RefusedAgents(e *normevent.Event) ([]string, error) {
 }
 
 func refusalTestPoller(mc *mockClient, m EventMatcher, t *testing.T) *Poller {
+	// The poller reads an issue again before it removes a label, and
+	// removes it only while the issue is in a project it polls.
+	for _, issue := range mc.searchResult {
+		issue.Fields.Project = &jira.ProjectRef{Key: "PROJ"}
+		mc.issues[issue.Key] = &issue
+	}
 	return newTestPoller(mc, m, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
@@ -159,9 +166,85 @@ func TestRun_RefusedLabelChangedLaterStaysOn(t *testing.T) {
 	}
 }
 
+// TestRun_RefusedLabelCheckedBeforeRemoval pins that the poller reads the
+// issue and its changelog again just before it removes a refused label, and
+// removes the label only while the issue is in a project it polls and the
+// whole changelog shows the request as the label's last change. The order
+// of the entries decides, also within one second: a change after the
+// request, read in the cycle or made after the read, leaves the label as it
+// is, and so do an issue moved to another project, a history cut short, a
+// read that fails and a request without a changelog ID.
+func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	const person, self, other = "557058:abc123def456", "poller-service-account", "557058:fedcba654321"
+	added := func(id, author string, after time.Duration) jira.ChangelogEntry {
+		return authTestLabelAdded(id, author, "ready-to-code", at.Add(after))
+	}
+	removed := func(id, author string, after time.Duration) jira.ChangelogEntry {
+		e := added(id, author, after)
+		e.Items[0].FromString, e.Items[0].ToString = "ready-to-code", ""
+		return e
+	}
+	request := added("1", person, 0)
+	const notLast = `removing label "ready-to-code" from PROJ-123 failed: the request is not the label's last change`
+	const notPolled = `removing label "ready-to-code" from PROJ-123 failed: the issue is not in a project this poll reads`
+	tests := []struct {
+		name     string
+		read     []jira.ChangelogEntry // the changelog the cycle reads; nil means the request alone
+		later    []jira.ChangelogEntry // entries Jira records after the cycle read the changelog
+		cut      bool                  // the page cap stops the second read
+		err      error                 // the second read fails
+		issue    func(*jira.Issue)     // changes the issue Jira returns when it is read again
+		issueErr error                 // reading the issue again fails
+		want     string
+		wantLog  string
+	}{
+		{name: "unchanged", want: "PROJ-123 ready-to-code", wantLog: `so label "ready-to-code" is not on PROJ-123`},
+		{name: "a bot adds it back after the read, in the same second", later: []jira.ChangelogEntry{removed("2", person, 0), added("3", self, 0)}, wantLog: notLast},
+		{name: "a person adds it back after the read", later: []jira.ChangelogEntry{removed("2", person, time.Second), added("3", other, 2*time.Second)}, wantLog: notLast},
+		{name: "a bot adds it back in the same second, before the read", read: []jira.ChangelogEntry{request, removed("2", person, 0), added("3", self, 0)}, wantLog: notLast},
+		{name: "a bot adds it back later in the same second, before the read", read: []jira.ChangelogEntry{request, removed("2", person, 100*time.Millisecond), added("3", self, 200*time.Millisecond)}},
+		{name: "fullsend removed it earlier in the same second", read: []jira.ChangelogEntry{removed("0", self, 0), request}, want: "PROJ-123 ready-to-code"},
+		{name: "request without a changelog ID", read: []jira.ChangelogEntry{added("", person, 0)}, wantLog: notLast},
+		{name: "history cut short by the page cap", cut: true, wantLog: "failed: the issue's history is too long to read in full"},
+		{name: "second read fails", err: errors.New("boom"), wantLog: `removing label "ready-to-code" from PROJ-123 failed: boom`},
+		{name: "the issue moved to a project this poll does not read", issue: func(i *jira.Issue) { i.Fields.Project = &jira.ProjectRef{Key: "OTHER"} }, wantLog: notPolled},
+		{name: "Jira reports no project", issue: func(i *jira.Issue) { i.Fields.Project = nil }, wantLog: notPolled},
+		{name: "reading the issue again fails", issueErr: errors.New("gone"), wantLog: `removing label "ready-to-code" from PROJ-123 failed: gone`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			mc := noMatchClient("thanks")
+			read := tt.read
+			if read == nil {
+				read = []jira.ChangelogEntry{request}
+			}
+			mc.changelog["PROJ-123"] = read
+			mc.recheckChangelog = func(string) ([]jira.ChangelogEntry, bool, error) {
+				return slices.Concat(read, tt.later), !tt.cut, tt.err
+			}
+			p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
+			if tt.issue != nil {
+				tt.issue(mc.issues["PROJ-123"])
+			}
+			mc.issueErr["PROJ-123"] = tt.issueErr
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatalf("Run() error: %v", err)
+			}
+			if got := strings.Join(mc.removedLabels, ","); got != tt.want {
+				t.Errorf("removed labels = %q, want %q", got, tt.want)
+			}
+			if !strings.Contains(logs.String(), tt.wantLog) {
+				t.Errorf("log missing %q:\n%s", tt.wantLog, logs.String())
+			}
+		})
+	}
+}
+
 // TestRun_RemovesRefusedLabelsAfterAllCommits pins that the removals wait
 // for every checkpoint commit and that a Jira that hangs holds them back by
-// at most removeLabelTimeout for each and removeLabelsTimeout for all of
+// at most RemoveLabelTimeout for each and RemoveLabelsTimeout for all of
 // them, so a hanging removal holds back no commit and cannot run the poll
 // job out of time before the dispatch records are saved. Once the shared
 // bound runs out, the labels left are not sent to Jira.
@@ -190,9 +273,6 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			logs := captureLog(t)
-			prevEach, prevAll := removeLabelTimeout, removeLabelsTimeout
-			removeLabelTimeout, removeLabelsTimeout = tt.each, tt.all
-			t.Cleanup(func() { removeLabelTimeout, removeLabelsTimeout = prevEach, prevAll })
 			mc := withLabelAdded(noMatchClient("thanks"), "ready-to-code")
 			other := mc.searchResult[0]
 			other.ID, other.Key = "10043", "PROJ-124"
@@ -200,6 +280,7 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 			mc.comments["PROJ-124"] = mc.comments["PROJ-123"]
 			mc.changelog["PROJ-124"] = mc.changelog["PROJ-123"]
 			p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
+			p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout = tt.each, tt.all
 			calls := 0
 			mc.removeLabelHook = func(ctx context.Context) error {
 				calls++
@@ -225,5 +306,31 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRun_RefusedLabelRemovalsStopAfterReadingBudget pins that the removals
+// stop RemoveLabelsTimeout after the cycle's reading budget at the latest,
+// so commits that run past that point leave no time to remove a label: it
+// stays on with a WARNING, and the poll step keeps the rest of the job's
+// time for saving the dispatch records.
+func TestRun_RefusedLabelRemovalsStopAfterReadingBudget(t *testing.T) {
+	logs := captureLog(t)
+	mc := withLabelAdded(noMatchClient("thanks"), "ready-to-code")
+	p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
+	p.opts.CycleTimeLimit, p.opts.RemoveLabelsTimeout = 500*time.Millisecond, 50*time.Millisecond
+	mc.setPropertyHook = func(_, propKey string) {
+		if propKey == p.lastCheckKey() {
+			time.Sleep(600 * time.Millisecond)
+		}
+	}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(mc.removedLabels) != 0 {
+		t.Errorf("removed labels = %q, want none", mc.removedLabels)
+	}
+	if want := `label "ready-to-code" stays on PROJ-123: no time was left to remove it`; !strings.Contains(logs.String(), want) {
+		t.Errorf("log missing %q:\n%s", want, logs.String())
 	}
 }

@@ -1212,27 +1212,36 @@ func (c *LiveClient) LinkIssues(ctx context.Context, inwardIssueKey, outwardIssu
 // ListChangelog fetches all changelog entries for an issue, exhausting
 // pagination up to maxListPages pages.
 func (c *LiveClient) ListChangelog(ctx context.Context, issueIDOrKey string) ([]ChangelogEntry, error) {
-	var all []ChangelogEntry
+	all, complete, err := c.ListChangelogWithCompleteness(ctx, issueIDOrKey)
+	if err != nil {
+		return nil, err
+	}
+	if !complete {
+		log.Printf("WARNING: changelog listing for %s truncated at %d pages; newer entries beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
+	}
+	return all, nil
+}
+
+// ListChangelogWithCompleteness fetches an issue's changelog entries,
+// oldest first, like ListChangelog, and reports whether the listing is
+// complete. complete is false when the maxListPages cap stopped the
+// listing with newer entries left unread.
+func (c *LiveClient) ListChangelogWithCompleteness(ctx context.Context, issueIDOrKey string) (entries []ChangelogEntry, complete bool, err error) {
 	startAt := 0
-	truncated := true
-	for page := 0; page < maxListPages; page++ {
+	for range maxListPages {
 		path := fmt.Sprintf("/issue/%s/changelog?maxResults=100&startAt=%d",
 			url.PathEscape(issueIDOrKey), startAt)
 		var result changelogPage
 		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
-			return nil, fmt.Errorf("list changelog for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
+			return nil, false, fmt.Errorf("list changelog for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
 		}
-		all = append(all, result.Values...)
+		entries = append(entries, result.Values...)
 		if result.IsLast || len(result.Values) == 0 {
-			truncated = false
-			break
+			return entries, true, nil
 		}
 		startAt += len(result.Values)
 	}
-	if truncated {
-		log.Printf("WARNING: changelog listing for %s truncated at %d pages; newer entries beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
-	}
-	return all, nil
+	return entries, false, nil
 }
 
 // GetEntityProperty retrieves the value of an entity property on an issue.

@@ -27,6 +27,10 @@ type JiraClient interface {
 	GetStatus(ctx context.Context, idOrName string) (*jira.Status, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
 	ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error)
+	// ListChangelogWithCompleteness is ListChangelog that also reports
+	// whether the listing reached the newest entry, so the poller can
+	// check a refused label's last change before it removes the label.
+	ListChangelogWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, bool, error)
 	GetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) (json.RawMessage, error)
 	SetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string, value any) error
 	// RemoveIssueLabel removes a label from the issue, the answer to a
@@ -73,6 +77,8 @@ type Options struct {
 	FirstPollBackfillWindow time.Duration    // Length of the backfill window: how far back the search reaches, a first poll reads and an old lastCheck is clamped to (default: 24h, ADR 0085)
 	CycleTimeLimit          time.Duration    // Reading budget per cycle, from its start through the last issue read (default: 5m, ADR 0085)
 	IssueTimeLimit          time.Duration    // Reading budget per issue (default: 2m, ADR 0085)
+	RemoveLabelTimeout      time.Duration    // Budget for removing one refused label (default: 15s, as fullsend run bounds removing the label that started it)
+	RemoveLabelsTimeout     time.Duration    // Budget for removing all of a cycle's refused labels, which also stop this long after CycleTimeLimit runs out (default: 1m)
 
 	// Authorization holds the jira authorization provider from
 	// config.yaml. The zero value (no provider entry) resolves every event
@@ -155,6 +161,8 @@ type JiraEvent struct {
 
 	// Changelog author (label changes, status changes, edits)
 	ChangeAuthor jira.User
+	// ID of the changelog entry the change was read from
+	ChangelogID string
 
 	// Issue reporter (for is_entity_author check)
 	Reporter jira.User
