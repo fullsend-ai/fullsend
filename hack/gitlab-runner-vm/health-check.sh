@@ -162,14 +162,12 @@ warnings=0
 # and carriage returns in the detail (text from GitLab or a VM) become
 # spaces, as in health-probe.sh, so the line format holds.
 report() {
-  local detail="${4//$'\t'/ }"
-  detail="${detail//$'\n'/ }"
-  detail="${detail//$'\r'/ }"
+  local target="${1//[[:cntrl:]]/ }" detail="${4//[[:cntrl:]]/ }"
   case "$3" in
     FAIL) failures=$((failures + 1)) ;;
     WARN) warnings=$((warnings + 1)) ;;
   esac
-  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${detail}"
+  printf '%s\t%s\t%s\t%s\n' "${target}" "$2" "$3" "${detail}"
 }
 
 # list_vms — print "<name> <status>" for every runner VM.
@@ -445,6 +443,10 @@ for p, n in by_project.most_common():
   total="${count}$([ "${capped}" = "1" ] && echo '+')"
   if [ "${CONTROL_WARN}" -gt 0 ] && [ "${count}" -ge "${CONTROL_WARN}" ]; then
     report "${target}" control_jobs WARN "${total} non-agent job(s) from ${nproj} project(s) in the last ${CONTROL_WINDOW_MIN}m; move them with gitlab.control_runner_tags: ${projects}"
+  elif [ "${CONTROL_WARN}" -gt 0 ] && [ "${capped}" = "1" ]; then
+    # The page cap stopped the scan inside the window, so older jobs in it
+    # were not counted and the threshold may have been reached.
+    report "${target}" control_jobs WARN "only the newest $((MAX_CONTROL_PAGES * 100)) jobs were read, which did not reach back ${CONTROL_WINDOW_MIN}m; ${total} non-agent job(s) among them${projects:+: ${projects}} (shorten FULLSEND_HEALTH_CONTROL_WINDOW_MIN to cover the window)"
   else
     report "${target}" control_jobs OK "${total} non-agent job(s) in the last ${CONTROL_WINDOW_MIN}m${projects:+: ${projects}}"
   fi

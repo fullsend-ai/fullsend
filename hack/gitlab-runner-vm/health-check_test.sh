@@ -269,6 +269,37 @@ PY
 run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
 expect runner/42 control_jobs WARN "105 non-agent job(s)" "jobs on later pages of the window are counted"
 
+# The page cap reached before the window's start: the jobs not read may hold
+# control jobs, so a count under the threshold warns instead of passing.
+reset_fixture
+python3 - "${STUB}/api/runners_42_jobs" <<'PY'
+import json, sys
+from datetime import datetime, timedelta, timezone
+t = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+for p in range(1, 21):
+    jobs = [{"id": 100000 - p * 100 - i, "stage": "agent", "name": "review", "created_at": t, "project": {"id": 1, "path_with_namespace": "group/busy"}} for i in range(100)]
+    open("%s.page%d" % (sys.argv[1], p), "w").write(json.dumps(jobs))
+PY
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 control_jobs WARN "only the newest 2000 jobs were read" "a capped scan under the threshold warns instead of passing"
+
+# Terminal control characters in text from GitLab (a CI job name here) are
+# not printed: they could clear or rewrite the operator's terminal.
+reset_fixture
+python3 - >"${STUB}/api/runners_42_jobs" <<'PY'
+import json
+from datetime import datetime, timedelta, timezone
+t = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+print(json.dumps([{"id": 1, "stage": "poll", "name": "evil\u001b[2J\u001b]0;pwned\u0007poll", "created_at": t, "project": {"id": 1, "path_with_namespace": "group/evil"}}]))
+PY
+run_check NAMESPACE=ns "${GL[@]}" RUNNER_IDS=42
+expect runner/42 control_jobs WARN "group/evil 1" "a job with control characters in its name is still reported"
+if printf '%s' "${OUT}" | LC_ALL=C grep -q $'[\x01-\x08\x0b-\x1f\x7f]'; then
+  fail "terminal control characters from GitLab reached the output: $(printf '%s' "${OUT}" | od -c | head -3)"
+else
+  pass "terminal control characters from GitLab are not printed"
+fi
+
 # Tabs and newlines in text from GitLab must not break the TSV line format.
 reset_fixture
 printf '%s\n' '{"id": 42, "status": "online", "paused": false, "contacted_at": "x\ty\nINJECTED\tline"}' >"${STUB}/api/runners_42"
