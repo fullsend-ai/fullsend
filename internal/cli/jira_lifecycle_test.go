@@ -490,12 +490,12 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 
 			// 4. A user without a project role asks for code by removing
 			// ready-to-code and adding it back. Nothing dispatches, and
-			// the poller removes the label (ADR 0096).
+			// the poller asks Jira to remove the label (ADR 0096).
 			l.unlabel("ready-to-code")
 			l.label(lifecycleOutsider, "Outside User", "ready-to-code")
 			assert.Empty(t, l.mustPoll(t), "a label added by a user without a project role must not dispatch")
 			assert.Equal(t, []string{lifecycleIssueKey + " ready-to-code"}, *l.client.removed,
-				"the label of a refused request must come off")
+				"the poller must ask Jira to remove the label of a refused request")
 
 			// 5. A developer removes ready-to-code and adds it back: code
 			// dispatches. On GitLab the first pipeline creation fails: the
