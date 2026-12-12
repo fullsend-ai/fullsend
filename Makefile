@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 .PHONY: help bootstrap ensure-hooks lint lint-all check fmt \
-       go-build go-test go-fmt go-vet go-tidy \
+       go-build go-test go-fmt go-vet go-tidy generate-compat-matrix \
        lint-md-links script-test test ci-local \
        behaviour-test playback-test behaviour-test-unit \
        wasm-build wasm-stage wasm-stage-traced mint-cf-worker-test
@@ -23,6 +23,7 @@ help:
 	@echo "  go-fmt               - Format Go code"
 	@echo "  go-vet               - Run go vet"
 	@echo "  go-tidy              - Run go mod tidy"
+	@echo "  generate-compat-matrix - Regenerate the platform compatibility page from the behaviour tests"
 	@echo "  lint-md-links        - Check markdown files for broken in-repo links and anchors"
 	@echo "  script-test          - Run shell and Python script tests (including Semgrep ruleset drift)"
 	@echo "  test                 - Run all checks: lint-all, go-test, script-test"
@@ -124,6 +125,12 @@ go-vet:
 go-tidy:
 	go mod tidy
 
+# Regenerate docs/reference/platform-compatibility.md from the behaviour
+# feature files and pkg/behaviourtest/platforms.go.
+# TestPlatformCompatibilityDocUpToDate fails when the committed page is stale.
+generate-compat-matrix:
+	go run ./pkg/behaviourtest/compatmatrix/cmd/generate-compat-matrix
+
 wasm-build:
 	@echo "==> Building mintcore WASM binary (GOOS=js GOARCH=wasm)..."
 	cd cmd/mint-wasm && GOOS=js GOARCH=wasm go build -ldflags "-s -w" -o mint.wasm .
@@ -211,6 +218,7 @@ script-test:
 	$(call run-timed,bash hack/gitlab-runner-vm/executor/prepare_validation_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/executor/gateway_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/executor/cleanup_test.sh)
+	$(call run-timed,bash hack/gitlab-runner-vm/executor/run_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/lib_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/setup_test.sh)
 	$(call run-timed,bash hack/gitlab-runner-vm/vm_test.sh)

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -429,6 +430,7 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 		Name string            `yaml:"name"`
 		Env  map[string]string `yaml:"env"`
 		With map[string]any    `yaml:"with"`
+		Run  string            `yaml:"run"`
 	}
 	stepEnvKeys := func(steps []step, keep func(step) bool) []string {
 		var keys []string
@@ -438,6 +440,18 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 					keys = append(keys, k)
 				}
 			}
+		}
+		return keys
+	}
+	// githubEnvExportedNames returns the variable names a run script writes to
+	// $GITHUB_ENV, e.g. printf 'JIRA_BASE_URL=%s\n' ... >> "${GITHUB_ENV}".
+	// Those names are set on every later step in the same job, including the
+	// harness-run step, even though they do not appear in its literal env block.
+	githubEnvExport := regexp.MustCompile(`(?m)(?:echo|printf)\s+['"]?([A-Za-z_][A-Za-z0-9_]*)=[^\n]*>>\s*"?\$\{?GITHUB_ENV`)
+	githubEnvExportedNames := func(run string) []string {
+		var keys []string
+		for _, m := range githubEnvExport.FindAllStringSubmatch(run, -1) {
+			keys = append(keys, m[1])
 		}
 		return keys
 	}
@@ -452,7 +466,18 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 		}
 		require.NoError(t, yaml.Unmarshal(raw, &doc), wf)
 		for _, job := range doc.Jobs {
-			names = append(names, stepEnvKeys(job.Steps, func(st step) bool { _, ok := st.With["agent"]; return ok })...)
+			harnessRun := func(st step) bool { _, ok := st.With["agent"]; return ok }
+			names = append(names, stepEnvKeys(job.Steps, harnessRun)...)
+			// A step that exports a name to GITHUB_ENV sets it on every later
+			// step, so include exports from steps before the harness-run step.
+			for i, st := range job.Steps {
+				if !harnessRun(st) {
+					continue
+				}
+				for _, prev := range job.Steps[:i] {
+					names = append(names, githubEnvExportedNames(prev.Run)...)
+				}
+			}
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
@@ -738,15 +763,35 @@ func TestChildScriptEnv_StripsRunnerSecretsBundle(t *testing.T) {
 // declares harnessExtra and runs preScriptBody before skipping.
 func newRunnerSecretHarnessDir(t *testing.T, harnessExtra, preScriptBody string) string {
 	t.Helper()
+	return newRunnerSecretAgentHarnessDir(t, "code", harnessExtra, preScriptBody)
+}
+
+// newRunnerSecretAgentHarnessDir is newRunnerSecretHarnessDir with the agent
+// name parameterized, so a test can run its fixture harness under another
+// built-in agent name (retro, for instance) and still resolve it from the
+// local config instead of the fullsend-ai/agents fallback.
+func newRunnerSecretAgentHarnessDir(t *testing.T, agent, harnessExtra, preScriptBody string) string {
+	t.Helper()
+	return newRunnerSecretAgentHarnessDirWithRole(t, agent, "test", harnessExtra, preScriptBody)
+}
+
+// newRunnerSecretAgentHarnessDirWithRole is newRunnerSecretAgentHarnessDir
+// with the harness role parameterized, independent of the agent name:
+// dispatch keys its Jira credential forwarding on the role (matrix.role),
+// so a fixture must be able to register role: retro for the summary_only
+// exemption, or run an agent under a non-retro role to pin that the
+// exemption does not reach it (#9860 review).
+func newRunnerSecretAgentHarnessDirWithRole(t *testing.T, agent, role, harnessExtra, preScriptBody string) string {
+	t.Helper()
 	dir := t.TempDir()
 	writePolicyFixture(t, dir)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", "code.md"), []byte("You are a coding agent."), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/code.yaml\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", agent+".md"), []byte("You are a coding agent."), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/"+agent+".yaml\n"), 0o644))
 	body := preScriptBody + `echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"` + "\n"
-	harnessYAML := "agent: agents/code.md\nrole: test\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "code.yaml"), []byte(harnessYAML), 0o644))
+	harnessYAML := "agent: agents/" + agent + ".md\nrole: " + role + "\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", agent+".yaml"), []byte(harnessYAML), 0o644))
 	return dir
 }
 

@@ -2053,6 +2053,50 @@ func gitlabControlRunnerTags(m *Manifest) []string {
 	return m.GitLab.ControlRunnerTags
 }
 
+// GitLabRunnerTagOverlapWarning warns when the control runner tags would also
+// let a job run on the agent (sandbox) runners.
+//
+// In detail, it returns a warning when every effective
+// gitlab.control_runner_tags entry is also in gitlab.agent_runner_tags, or
+// "" otherwise. GitLab runs a job only on a runner that has all of the
+// job's tags, so when the control tags are a subset of the agent tags,
+// control jobs can land on the sandbox runner fleet. The check is a
+// conservative heuristic: it sees only the configured tags, not the tags
+// each runner is registered with, and assumes sandbox runners carry no tags
+// beyond agent_runner_tags. A partial overlap (control [shared, general],
+// agent [shared, sandbox]) does not warn: under that assumption a runner
+// needs both control tags, and the agent runners lack "general".
+// Control jobs on the sandbox fleet pay the full sandbox setup on every
+// poll and queue agent jobs behind them (#10200). Either set being empty
+// means no warning: an unset control_runner_tags renders as tags: [] and
+// never inherits the agent tags. This is advisory, not a validation error,
+// because some instances have no other runner pool.
+func GitLabRunnerTagOverlapWarning(m *Manifest) string {
+	agent := gitlabAgentRunnerTags(m)
+	control := gitlabControlRunnerTags(m)
+	if len(agent) == 0 || len(control) == 0 {
+		return ""
+	}
+	agentSet := make(map[string]bool, len(agent))
+	for _, tag := range agent {
+		agentSet[tag] = true
+	}
+	var tags []string
+	seen := make(map[string]bool, len(control))
+	for _, tag := range control {
+		if !agentSet[tag] {
+			return ""
+		}
+		if !seen[tag] {
+			tags = append(tags, fmt.Sprintf("%q", tag))
+			seen[tag] = true
+		}
+	}
+	return fmt.Sprintf("every gitlab.control_runner_tags entry (%s) is also in gitlab.agent_runner_tags, so poll and dispatcher jobs can run on the sandbox runner fleet: "+
+		"every control job pays the full sandbox setup and agent jobs queue behind polls. "+
+		"Point control_runner_tags at general-purpose runners or a separate control fleet", strings.Join(tags, ", "))
+}
+
 func rejectGitHubRunnerTags(p *PlatformConfig) error {
 	switch {
 	case len(p.AgentRunnerTags) > 0:

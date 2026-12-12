@@ -925,6 +925,37 @@ No fullsend code reads the signing key yet. For the whole lifecycle, see
 fullsend repos install acme/api --rotate-trace-signing-key
 ```
 
+### GitLab runner tag overlap
+
+In short: if the control runner tags would also let a job run on the agent
+(sandbox) runners, `repos install` warns.
+
+`repos install` warns when every entry in `gitlab.control_runner_tags` is also
+in `gitlab.agent_runner_tags`. GitLab runs a job only on a runner that has all
+of the job's tags, so when the control tags are a subset of the agent tags,
+control-plane jobs (the polls and the dispatcher) can land on the sandbox runner
+fleet. Every control job then pays the full sandbox setup, and agent jobs queue
+behind polls. Point `control_runner_tags` at general-purpose runners or a
+separate control fleet.
+
+The check is a conservative heuristic. It compares only the configured tags and
+cannot see the tags each runner is registered with. It assumes the sandbox
+runners carry no tags beyond `agent_runner_tags`. A sandbox runner with extra
+tags (for example `[shared, sandbox, general]`) could also take control jobs
+when the control tags only partly overlap the agent tags, and no warning is
+printed in that case.
+
+A partial overlap does not warn. With control tags `[shared, general]` and agent
+tags `[shared, sandbox]`, a control job needs a runner tagged both `shared` and
+`general`, and the agent runners lack `general`. The warning names the control
+tags.
+
+The check is a warning, not an error, because some instances have no other
+runner pool. Install continues either way. No warning is printed when either
+list is empty. An unset `control_runner_tags` renders `tags: []` (untagged)
+and never inherits the agent tags. [`repos status`](#repos-status) reports
+the same condition.
+
 ### Flags
 
 Install flags supply only secrets and sensitive provisioning inputs, local vendoring artifacts, and controls for one run. None of their values is written to `repos.yaml`. Persistent settings live in the manifest; the flags that used to set them were removed (see [Removed configuration flags](#removed-configuration-flags-breaking)).
@@ -996,8 +1027,13 @@ For GitLab repos, `repos install` also provisions the
 [ADR 0125](../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md) webhook fast
 path: a pipeline trigger token (`FULLSEND_TRIGGER_TOKEN`) and webhook secret
 (`FULLSEND_WEBHOOK_SECRET`), both stored as protected, masked CI/CD variables,
-plus a project webhook for issue, merge request, and comment events that
-triggers a pipeline on the protected default branch. The step is deferred (and
+plus a project webhook for merge request and comment events, and for issue
+events unless both triage and code are explicitly disabled
+([Which events the webhook subscribes to](../guides/getting-started/configuring-gitlab.md#which-events-the-webhook-subscribes-to)),
+that triggers a pipeline on the protected default branch. Install also writes
+the Poller and Analyst user IDs to the protected `FULLSEND_GITLAB_BOT_USER_IDS`
+variable on every run, which lets the dispatcher job end early for comments
+those accounts wrote. The step is deferred (and
 reported) until the dispatcher is on the default branch, that branch is
 protected, and `ci_pipeline_variables_minimum_override_role=no_one_allowed` is
 verified. The polling schedules stay in place as the backstop: they keep
@@ -1894,6 +1930,12 @@ reason, and its `.fullsend/config.yaml` is reported as drift rather than
 current. JSON output carries the same result in `config_compatibility`
 (`compatible`, `incompatible`, or `unknown`), `config_compatibility_reason`,
 and `config_schema_ref`.
+
+When every `gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`,
+status prints a `WARNING:` line naming the control tags (see
+[GitLab runner tag overlap](#gitlab-runner-tag-overlap)). JSON output carries
+it in `warnings`. The warning does not count as drift and does not change the
+exit code.
 
 **JSON output** (`--json`) returns the full `StatusResult` object with per-repo details and aggregate summary counts.
 

@@ -246,6 +246,16 @@ fullsend
 │   │   ├── --component <name>               #     Component to remove, matched exactly
 │   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── get-fields                           #   Print typed issue fields as JSON, several per call (jira; github/gitlab exit 14)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira is implemented
+│   │   ├── --project <key>                  #     Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --field <spec>                   #     NAME or NAME:TYPE (repeatable); string, number, or date (default: the field's own type)
+│   │   ├── --hidden                         #     Use hidden storage for every field (Jira issue entity property)
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
+│   ├── set-fields                           #   Set typed issue fields, several per call, keeping the others (idempotent); exit 15 undefined, 16 invalid
+│   │   └── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
@@ -555,6 +565,18 @@ Linux binary resolution for `fullsend run` and vendoring lives in `internal/bina
 | `ResolveForVendor` | Cross-compile → matching release (released CLI only) → fail (no latest) |
 | `ResolveExplicit` | Validate linux/{arch} ELF for `--fullsend-binary` |
 
+Cross-compiled binaries are built with `-trimpath` and `-ldflags "-s -w"`.
+The vendoring cross-compile also sets the `fullsend_runner` build tag
+(`binary.RunnerBuildTag`). With that tag, `internal/cli/root_runner.go`
+leaves out the installer and admin commands (`admin`, `github`, `mint`,
+`repos`, `self-update`), which workflows and agents never run from
+`.fullsend/bin/fullsend`. This keeps the vendored binary under the GitHub
+blob API's single-request size limit
+([#10287](https://github.com/fullsend-ai/fullsend/issues/10287)). A source
+tree that predates the tag builds the full CLI. The release-download
+fallback still vendors the full release binary. When an upload goes over
+the limit, `createBlobFromFile` reports the file size and the limit.
+
 `fullsend self-update` (`internal/selfupdate`) uses the release helpers in
 `internal/binary` (`ResolveLatestReleaseTag`, `FetchReleaseFile`,
 `ChecksumForAsset`, `ExtractFullsendFromTarGz`) for the current OS and
@@ -687,7 +709,7 @@ Vendoring commit messages use title + body (upload and stale delete). `admin ins
 │  │    --dangerously-skip-permissions        │                   │
 │  │    'Run the agent task'                  │                   │
 │  │                                          │                   │
-│  │ Background: OIDC token refresh every 4m  │                   │
+│  │ Background: OIDC refresh about every 4m  │                   │
 │  └──────────┬───────────────────────────────┘                   │
 │             ▼                                                   │
 │  ┌──────────────────┐                                           │
@@ -820,6 +842,7 @@ details, see [Agent runtimes](../../runtimes.md).
 | `ExecStreamReader()` | `openshell sandbox exec ...` | Streaming stdout reader |
 | `Upload()` | `openshell sandbox upload ...` | Copy files into sandbox |
 | `UploadDir()` | tar -czf + Upload + Exec extract | Copy directory preserving symlinks |
+| `UploadDirs()` | One archive + Upload + Exec extract | Copy several directories (the harness skills) in one round trip |
 | `Download()` | `openshell sandbox download ...` | Copy files out of sandbox |
 | `SafeDownload()` | Staged download + sanitize | Retry into a fresh staging directory, remove unsupported symlinks, hook entries and per-worktree config, rebuild Git configuration, remove ancestry overrides, restore host settings and the storage format, reject redirecting or unsupported Git layouts, then publish the sanitized tree |
 | `CollectLogs()` | Download logs dir | Extract sandbox logs |
@@ -1116,6 +1139,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
+| `internal/cli/issues_field.go` | ~330 | `fullsend issues get-fields` and `set-fields` (Jira only today): typed multi-field reads and idempotent writes through `tracker.Fielder`, `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
 | `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |

@@ -610,7 +610,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   scope is per-repo mode only. The `jira-poll` driver no longer uses those
   locks (see the next item).
 - Jira poll candidate selection: one poller per repository reads every issue
-  that changed within the 24-hour backfill window, oldest change
+  that changed within the backfill window
+  (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
   first unless the configured query sets its own order, skips issues whose
   Jira `updated` is not newer than their
   per-repository checkpoint, and dispatches up to
@@ -620,8 +621,6 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially
   superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md) and
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
-  Target state: the window length becomes a setting,
-  `tracker.jira.poll.backfill_window_hours` (default 24).
 - On Jira, a person asks for an agent by label only (target state): typed
   commands do not start agents there for now, and fullsend removes the label
   when it starts the run or refuses the request. Triage still starts by

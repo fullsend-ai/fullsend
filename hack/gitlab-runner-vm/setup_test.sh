@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # setup_test.sh — Tests for setup.sh idempotency hygiene (patch_config backup
-# and stale custom-executor path reconciliation, configured executor path
+# and stale custom-executor path and timeout reconciliation, the executor
+# version marker, configured executor path
 # verification, configure_per_job_gateway seed-start skip, setup_runner_user
 # UID drop-in),
 # the OpenShell 0.1 upgrade path (configure_gateway, install_openshell),
-# CA hook permissions for rootless Podman (install_ca_hook), and the Fedora
-# repo repair (fix_fedora_repos).
+# CA hook permissions for rootless Podman (install_ca_hook), the Fedora
+# repo repair (fix_fedora_repos), and SELinux labelling of the builds and
+# cache trees (label_job_dirs).
 #
 # Run from the repo root:
 #   bash hack/gitlab-runner-vm/setup_test.sh
@@ -433,10 +435,12 @@ grep -v '^    prepare_exec_timeout = ' "${CONFIG_TOML}" > "${WORK_DIR}/no-timeou
 cp "${WORK_DIR}/no-timeout.toml" "${CONFIG_TOML}"
 rm -f "${CONFIG_TOML}.bak"
 run_setup patch_config
-if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/no-timeout.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
-  pass "an unset prepare_exec_timeout is left unset"
+if [ "${RUN_SETUP_RC}" -eq 0 ] \
+  && [ "$(grep -A1 '^    prepare_exec = ' "${CONFIG_TOML}" | tail -n 1)" = "    prepare_exec_timeout = 1200" ] \
+  && [ "$(grep -c '^    prepare_exec_timeout = ' "${CONFIG_TOML}")" -eq 1 ]; then
+  pass "an unset prepare_exec_timeout is added"
 else
-  fail "patch_config changed a config without prepare_exec_timeout (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+  fail "patch_config did not add prepare_exec_timeout (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
 fi
 
 write_custom_config
@@ -452,8 +456,9 @@ else
 fi
 
 # Other valid TOML integer spellings below the floor are raised too; spellings
-# at or above it are kept as written.
-for spelling in 3_00 +300 0x12c 0o454 0b100101100; do
+# at or above it are kept as written. Values that are not valid TOML integers
+# (3.0, 3__00) are replaced by the floor as well.
+for spelling in 3_00 +300 0x12c 0o454 0b100101100 3.0 3__00; do
   write_custom_config
   awk -v v="${spelling}" '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = " v; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/spelled-timeout.toml"
   cp "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}"
@@ -466,7 +471,7 @@ for spelling in 3_00 +300 0x12c 0o454 0b100101100; do
   fi
 done
 
-for spelling in 1_800 +1200 0x4b0 3.0 3__00; do
+for spelling in 1_800 +1200 0x4b0; do
   write_custom_config
   awk -v v="${spelling}" '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = " v; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/spelled-timeout.toml"
   cp "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}"
@@ -479,17 +484,18 @@ for spelling in 1_800 +1200 0x4b0 3.0 3__00; do
   fi
 done
 
-# Quoted numeric strings are TOML strings, not integers: left as written.
-for spelling in '"300"' "'300'" '"0x12c"'; do
+# Quoted numeric strings are TOML strings, not integers (gitlab-runner rejects
+# them for an integer key): replaced by the floor, even when numerically larger.
+for spelling in '"300"' "'300'" '"0x12c"' '"3600"'; do
   write_custom_config
   awk -v v="${spelling}" '/^    prepare_exec_timeout = / { print "    prepare_exec_timeout = " v; next } { print }' "${CONFIG_TOML}" > "${WORK_DIR}/spelled-timeout.toml"
   cp "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}"
   rm -f "${CONFIG_TOML}.bak"
   run_setup patch_config
-  if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/spelled-timeout.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
-    pass "prepare_exec_timeout = ${spelling} is left as written"
+  if [ "${RUN_SETUP_RC}" -eq 0 ] && grep -Fxq '    prepare_exec_timeout = 1200' "${CONFIG_TOML}"; then
+    pass "prepare_exec_timeout = ${spelling} is replaced by 1200"
   else
-    fail "patch_config changed prepare_exec_timeout = ${spelling} (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+    fail "patch_config did not replace prepare_exec_timeout = ${spelling} (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
   fi
 done
 
@@ -786,6 +792,281 @@ if [ "${RUN_SETUP_RC}" -ne 0 ] \
 else
   fail "patch_config gave no diagnostic for zero runners (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
 fi
+
+echo "== patch_config: converge custom-executor timeouts (#10211) =="
+toml_parses() {
+  python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "$1" 2>/dev/null
+}
+# Lines other than the managed keys and their timeouts.
+unmanaged_or_timeout_lines() {
+  grep -Ev '^[[:space:]]*(builds_dir|cache_dir|prepare_exec|run_exec|cleanup_exec|prepare_exec_timeout|cleanup_exec_timeout) *=' "$1"
+}
+
+# A VM provisioned before the timeouts existed: current paths, no timeouts.
+write_custom_config
+grep -Ev '_exec_timeout = ' "${CONFIG_TOML}" > "${WORK_DIR}/notimeout.toml"
+cp "${WORK_DIR}/notimeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "patch_config on a config without timeouts should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif [ "$(grep -A1 '^    prepare_exec = ' "${CONFIG_TOML}" | tail -n 1)" != "    prepare_exec_timeout = 1200" ] \
+  || [ "$(grep -A1 '^    cleanup_exec = ' "${CONFIG_TOML}" | tail -n 1)" != "    cleanup_exec_timeout = 120" ]; then
+  fail "patch_config did not insert the timeouts after their exec keys: $(tr '\n' '|' < "${CONFIG_TOML}")"
+elif [ "$(unmanaged_or_timeout_lines "${WORK_DIR}/notimeout.toml")" != "$(unmanaged_or_timeout_lines "${CONFIG_TOML}")" ]; then
+  fail "patch_config changed registration or other keys while adding timeouts: $(tr '\n' '|' < "${CONFIG_TOML}")"
+elif ! cmp -s "${WORK_DIR}/notimeout.toml" "${CONFIG_TOML}.bak"; then
+  fail "patch_config did not back up the config before adding timeouts"
+elif ! toml_parses "${CONFIG_TOML}"; then
+  fail "config with inserted timeouts is not valid TOML: $(tr '\n' '|' < "${CONFIG_TOML}")"
+elif ! printf '%s' "${RUN_SETUP_OUT}" | grep -Fq 'stale prepare_exec_timeout: (unset) -> 1200'; then
+  fail "patch_config did not report the missing timeout: ${RUN_SETUP_OUT}"
+else
+  pass "missing custom-executor timeouts are inserted; registration preserved"
+fi
+
+# Converged config: a re-run changes nothing and writes no backup.
+cp "${CONFIG_TOML}" "${WORK_DIR}/converged.toml"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/converged.toml" "${CONFIG_TOML}" \
+  && [ ! -e "${CONFIG_TOML}.bak" ]; then
+  pass "patch_config re-run after adding timeouts is a no-op"
+else
+  fail "patch_config re-run changed a converged config (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+# The timeouts are minimums. A value below the managed one (the old managed
+# prepare_exec_timeout = 300, a too-small cleanup_exec_timeout) is raised in
+# place; a re-run is then a no-op.
+write_custom_config
+cp "${CONFIG_TOML}" "${WORK_DIR}/wanted.toml"
+awk '{ sub(/prepare_exec_timeout = 1200/, "prepare_exec_timeout = 300"); sub(/cleanup_exec_timeout = 120/, "cleanup_exec_timeout=60 # short") } { print }' \
+  "${WORK_DIR}/wanted.toml" > "${WORK_DIR}/lowtimeout.toml"
+cp "${WORK_DIR}/lowtimeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/wanted.toml" "${CONFIG_TOML}" \
+  && cmp -s "${WORK_DIR}/lowtimeout.toml" "${CONFIG_TOML}.bak" \
+  && printf '%s' "${RUN_SETUP_OUT}" | grep -Fq 'stale prepare_exec_timeout: 300 -> 1200' \
+  && printf '%s' "${RUN_SETUP_OUT}" | grep -Fq 'stale cleanup_exec_timeout: 60 -> 120'; then
+  pass "custom-executor timeouts below the managed values are raised (300 -> 1200)"
+else
+  fail "patch_config did not raise timeouts below the managed values (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+cp "${CONFIG_TOML}" "${WORK_DIR}/raised.toml"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/raised.toml" "${CONFIG_TOML}" \
+  && [ ! -e "${CONFIG_TOML}.bak" ]; then
+  pass "re-run after raising the timeouts is a no-op (no write, no .bak)"
+else
+  fail "re-run after raising the timeouts changed the config (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+# A larger integer an administrator set on purpose is kept (comment included),
+# for either timeout; re-running stays a no-op.
+write_custom_config
+awk '{ sub(/prepare_exec_timeout = 1200/, "prepare_exec_timeout = 3600 # slow pulls"); sub(/cleanup_exec_timeout = 120/, "cleanup_exec_timeout=600") } { print }' \
+  "${WORK_DIR}/wanted.toml" > "${WORK_DIR}/hightimeout.toml"
+cp "${WORK_DIR}/hightimeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/hightimeout.toml" "${CONFIG_TOML}" \
+  && [ ! -e "${CONFIG_TOML}.bak" ]; then
+  pass "custom-executor timeouts above the managed values are preserved (no write, no .bak)"
+else
+  fail "patch_config did not preserve larger timeouts (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
+# A larger cleanup_exec_timeout is kept while a smaller prepare_exec_timeout
+# in the same config is raised.
+write_custom_config
+awk '{ sub(/prepare_exec_timeout = 1200/, "prepare_exec_timeout = 300"); sub(/cleanup_exec_timeout = 120/, "cleanup_exec_timeout = 600") } { print }' \
+  "${WORK_DIR}/wanted.toml" > "${WORK_DIR}/mixedtimeout.toml"
+cp "${WORK_DIR}/mixedtimeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && grep -Fxq '    prepare_exec_timeout = 1200' "${CONFIG_TOML}" \
+  && grep -Fxq '    cleanup_exec_timeout = 600' "${CONFIG_TOML}" \
+  && cmp -s "${WORK_DIR}/mixedtimeout.toml" "${CONFIG_TOML}.bak"; then
+  pass "each timeout is reconciled independently as a minimum"
+else
+  fail "patch_config mishandled mixed timeouts (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
+# Integer parsing for the keep-if-larger check: TOML decimal integers with an
+# optional + sign and single underscores between digits compare by value
+# (sign and underscores stripped for the comparison only) and a kept line is
+# left verbatim. Smaller, negative, quoted and unparseable values are replaced
+# by the minimum. Checked for both managed timeouts.
+# check_timeout_spelling <key> <value> <min> <kept|replaced>
+check_timeout_spelling() {
+  local key="$1" value="$2" min="$3" want="$4"
+  write_custom_config
+  awk -v key="${key}" -v v="${value}" '$1 == key { sub(/=.*/, "= " v) } { print }' \
+    "${WORK_DIR}/wanted.toml" > "${WORK_DIR}/spelling.toml"
+  cp "${WORK_DIR}/spelling.toml" "${CONFIG_TOML}"
+  rm -f "${CONFIG_TOML}.bak"
+  run_setup patch_config
+  if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+    fail "${key} = ${value}: patch_config failed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+  elif [ "${want}" = kept ]; then
+    if cmp -s "${WORK_DIR}/spelling.toml" "${CONFIG_TOML}" && [ ! -e "${CONFIG_TOML}.bak" ]; then
+      pass "${key} = ${value} is kept as written"
+    else
+      fail "${key} = ${value} should be kept: $(tr '\n' '|' < "${CONFIG_TOML}")"
+    fi
+  elif grep -Fxq "    ${key} = ${min}" "${CONFIG_TOML}" && [ "$(grep -c "^    ${key} = " "${CONFIG_TOML}")" -eq 1 ]; then
+    pass "${key} = ${value} is replaced by ${min}"
+  else
+    fail "${key} = ${value} should be replaced by ${min}: $(tr '\n' '|' < "${CONFIG_TOML}")"
+  fi
+}
+for value in 3600 +3600 3_600; do
+  check_timeout_spelling prepare_exec_timeout "${value}" 1200 kept
+done
+for value in 600 1_000 -5 '"3600"'; do
+  check_timeout_spelling prepare_exec_timeout "${value}" 1200 replaced
+done
+for value in 600 +600 6_00; do
+  check_timeout_spelling cleanup_exec_timeout "${value}" 120 kept
+done
+for value in 60 1_0 -5 '"600"'; do
+  check_timeout_spelling cleanup_exec_timeout "${value}" 120 replaced
+done
+
+# A non-integer value (here a quoted string) is rewritten, as before.
+write_custom_config
+awk '{ sub(/prepare_exec_timeout = 1200/, "prepare_exec_timeout = \"9999\"") } { print }' \
+  "${WORK_DIR}/wanted.toml" > "${WORK_DIR}/strtimeout.toml"
+cp "${WORK_DIR}/strtimeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/wanted.toml" "${CONFIG_TOML}"; then
+  pass "a non-integer timeout value is rewritten to the managed integer"
+else
+  fail "patch_config did not rewrite a non-integer timeout (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
+# A quoted timeout equal to the managed minimum is still not an integer, so it
+# is rewritten rather than read as current (double- and single-quoted).
+for quoted_case in '"1200"|"120"' "'1200'|'120'"; do
+  qp=${quoted_case%%|*}
+  qc=${quoted_case##*|}
+  write_custom_config
+  awk -v qp="${qp}" -v qc="${qc}" '{ sub(/prepare_exec_timeout = 1200/, "prepare_exec_timeout = " qp); sub(/cleanup_exec_timeout = 120/, "cleanup_exec_timeout = " qc) } { print }' \
+    "${WORK_DIR}/wanted.toml" > "${WORK_DIR}/quotedmin.toml"
+  cp "${WORK_DIR}/quotedmin.toml" "${CONFIG_TOML}"
+  rm -f "${CONFIG_TOML}.bak"
+  run_setup patch_config
+  if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/wanted.toml" "${CONFIG_TOML}"; then
+    pass "quoted timeouts ${qp}/${qc} equal to the minimums are rewritten as integers"
+  else
+    fail "patch_config left quoted timeouts ${qp}/${qc} (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+  fi
+done
+
+# Missing timeouts in a CRLF config are inserted with CRLF endings.
+write_custom_config
+grep -Ev '_exec_timeout = ' "${CONFIG_TOML}" | awk '{ printf "%s\r\n", $0 }' > "${WORK_DIR}/crlf-notimeout.toml"
+cp "${WORK_DIR}/crlf-notimeout.toml" "${CONFIG_TOML}"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] \
+  && grep -Fxq "    prepare_exec_timeout = 1200$(printf '\r')" "${CONFIG_TOML}" \
+  && [ "$(grep -c "$(printf '\r')$" "${CONFIG_TOML}")" -eq "$(wc -l < "${CONFIG_TOML}")" ]; then
+  pass "timeouts inserted into a CRLF config keep CRLF endings"
+else
+  fail "patch_config mishandled a CRLF config without timeouts (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+# A same-named key under another table is not a [runners.custom] timeout.
+write_custom_config
+grep -Ev '_exec_timeout = ' "${CONFIG_TOML}" \
+  | awk '/^  \[runners.cache\]/ { print; print "    prepare_exec_timeout = 9"; next } { print }' > "${WORK_DIR}/othertable.toml"
+cp "${WORK_DIR}/othertable.toml" "${CONFIG_TOML}"
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && grep -Fxq '    prepare_exec_timeout = 9' "${CONFIG_TOML}" \
+  && [ "$(grep -A1 '^    prepare_exec = ' "${CONFIG_TOML}" | tail -n 1)" = "    prepare_exec_timeout = 1200" ]; then
+  pass "a timeout key under another table is left alone and the custom one is inserted"
+else
+  fail "patch_config mis-scoped a timeout key (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
+# A duplicate timeout cannot be rewritten safely: refuse, change nothing.
+write_custom_config
+awk '{ print } /^    cleanup_exec_timeout = / { print }' "${CONFIG_TOML}" > "${WORK_DIR}/duptimeout.toml"
+cp "${WORK_DIR}/duptimeout.toml" "${CONFIG_TOML}"
+rm -f "${CONFIG_TOML}.bak"
+run_setup patch_config_with_stderr
+if [ "${RUN_SETUP_RC}" -ne 0 ] && cmp -s "${WORK_DIR}/duptimeout.toml" "${CONFIG_TOML}" \
+  && [ ! -e "${CONFIG_TOML}.bak" ] \
+  && printf '%s' "${RUN_SETUP_OUT}" | grep -Fq 'expected at most 1 custom executor cleanup_exec_timeout in config.toml, found 2'; then
+  pass "duplicate custom-executor timeout fails clearly without modification"
+else
+  fail "patch_config accepted or mishandled a duplicate timeout (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+# The shell -> custom patch writes the same managed timeouts.
+write_shell_config
+run_setup patch_config
+if [ "${RUN_SETUP_RC}" -eq 0 ] && grep -Fxq '    prepare_exec_timeout = 1200' "${CONFIG_TOML}" \
+  && grep -Fxq '    cleanup_exec_timeout = 120' "${CONFIG_TOML}"; then
+  cp "${CONFIG_TOML}" "${WORK_DIR}/fresh.toml"
+  rm -f "${CONFIG_TOML}.bak"
+  run_setup patch_config
+  if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/fresh.toml" "${CONFIG_TOML}" \
+    && [ ! -e "${CONFIG_TOML}.bak" ]; then
+    pass "a freshly patched config already has the managed timeouts (re-run is a no-op)"
+  else
+    fail "re-run after the shell -> custom patch changed the config (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+  fi
+else
+  fail "shell -> custom patch did not write the managed timeouts (rc=${RUN_SETUP_RC}): $(tr '\n' '|' < "${CONFIG_TOML}")"
+fi
+
+echo "== executor version marker (#10211) =="
+print_fullsend_commit() {
+  fullsend_commit
+}
+FULLSEND_COMMIT="0123456789abcdef0123456789abcdef01234567" run_setup print_fullsend_commit
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "${RUN_SETUP_OUT}" = "0123456789abcdef0123456789abcdef01234567" ]; then
+  pass "fullsend_commit records FULLSEND_COMMIT"
+else
+  fail "fullsend_commit did not use FULLSEND_COMMIT (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+FULLSEND_COMMIT="0123456789abcdef0123456789abcdef01234567-dirty" run_setup print_fullsend_commit
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "${RUN_SETUP_OUT}" = "0123456789abcdef0123456789abcdef01234567-dirty" ]; then
+  pass "fullsend_commit keeps a -dirty suffix"
+else
+  fail "fullsend_commit dropped a -dirty suffix (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+FULLSEND_COMMIT='$(touch /tmp/x); echo hi' run_setup print_fullsend_commit
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "${RUN_SETUP_OUT}" = "unknown" ]; then
+  pass "fullsend_commit records anything but a commit id as unknown"
+else
+  fail "fullsend_commit accepted a non-commit value (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+# Without FULLSEND_COMMIT, outside a git checkout (no git on PATH): unknown.
+printf '#!/bin/sh\nexit 127\n' > "${SHIM_DIR}/git"
+chmod +x "${SHIM_DIR}/git"
+FULLSEND_COMMIT="" run_setup print_fullsend_commit
+rm -f "${SHIM_DIR}/git"
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "${RUN_SETUP_OUT}" = "unknown" ]; then
+  pass "fullsend_commit falls back to unknown without a commit"
+else
+  fail "fullsend_commit fallback was not unknown (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+
+FULLSEND_COMMIT="0123456789abcdef0123456789abcdef01234567" run_setup install_executor
+if [ "${RUN_SETUP_RC}" -eq 0 ] \
+  && [ "$(cat "${EXECUTOR_DIR}/fullsend-version" 2>/dev/null)" = "0123456789abcdef0123456789abcdef01234567" ] \
+  && printf '%s' "${RUN_SETUP_OUT}" | grep -Fq 'executor scripts installed (fullsend 0123456789abcdef0123456789abcdef01234567)'; then
+  pass "install_executor writes the fullsend-version marker"
+else
+  fail "install_executor did not write the version marker (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+fi
+rm -rf "${EXECUTOR_DIR}"
 
 echo "== verify_configured_executor_paths (#8160) =="
 # Scripts installed under EXECUTOR_DIR, but config.toml points elsewhere.
@@ -1591,6 +1872,189 @@ if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/repos.before" "${WORK_DIR}
 else
   fail "second fix_fedora_repos run was not a no-op (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
 fi
+
+echo "== label_job_dirs: SELinux labels at provisioning (#10225) =="
+# prepare.sh mounts the builds and cache trees without :z, so setup.sh must
+# label them. sudo logs every call. `semanage fcontext -a` fails for a rule
+# already in FCONTEXT_RULES, and -m succeeds only for one that is there, as
+# the real tool does.
+FCONTEXT_RULES="${WORK_DIR}/fcontext.rules"
+: > "${FCONTEXT_RULES}"
+# The level each rule carries, one "<range> <spec>" line per rule.
+FCONTEXT_RANGES="${WORK_DIR}/fcontext.ranges"
+: > "${FCONTEXT_RANGES}"
+# The expected rule path: regex metacharacters escaped, as label_job_dirs does.
+# The mktemp dirs carry a dot, so every rule below needs the escaping.
+fcontext_path() {
+  printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+cat > "${SHIM_DIR}/sudo" <<STUB
+#!/bin/sh
+echo "\$@" >> "${SUDO_LOG}"
+spec=""; rng=""; prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-r" ]; then rng="\$a"; fi
+  prev="\$a"; spec="\$a"
+done
+case "\$1 \$2 \$3" in
+  "semanage fcontext -a")
+    if grep -qxF "\${spec}" "${FCONTEXT_RULES}"; then exit 1; fi
+    echo "\${spec}" >> "${FCONTEXT_RULES}"
+    echo "\${rng:-s0} \${spec}" >> "${FCONTEXT_RANGES}" ;;
+  "semanage fcontext -m")
+    grep -qxF "\${spec}" "${FCONTEXT_RULES}" || exit 1
+    # -m without -r keeps the rule's existing range, as the real tool does.
+    if [ -n "\${rng}" ]; then
+      grep -vF -- " \${spec}" "${FCONTEXT_RANGES}" > "${FCONTEXT_RANGES}.new"
+      echo "\${rng} \${spec}" >> "${FCONTEXT_RANGES}.new"
+      mv "${FCONTEXT_RANGES}.new" "${FCONTEXT_RANGES}"
+    fi ;;
+esac
+exit 0
+STUB
+printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/semanage"
+chmod +x "${SHIM_DIR}/sudo" "${SHIM_DIR}/semanage"
+
+if grep -A2 '^patch_config$' "${SETUP}" | grep -qx 'label_job_dirs'; then
+  pass "setup.sh main runs label_job_dirs after patch_config on every run"
+else
+  fail "setup.sh main does not run label_job_dirs after patch_config"
+fi
+
+printf '#!/bin/sh\nexit 1\n' > "${SHIM_DIR}/selinuxenabled"
+chmod +x "${SHIM_DIR}/selinuxenabled"
+rm -rf "${BUILDS_DIR}" "${CACHE_DIR}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ ! -s "${SUDO_LOG}" ] \
+  && [ -d "${BUILDS_DIR}" ] && [ -d "${CACHE_DIR}" ]; then
+  pass "SELinux disabled: dirs created, nothing relabelled"
+else
+  fail "SELinux disabled: rc=${RUN_SETUP_RC}, sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+
+printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/selinuxenabled"
+for run in first second; do
+  : > "${SUDO_LOG}"
+  run_setup label_job_dirs
+  if [ "${run}" = first ]; then want_op="-a"; else want_op="-m"; fi
+  problem=""
+  [ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT}"
+  for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+    grep -qxF "semanage fcontext ${want_op} -t container_file_t -r s0 $(fcontext_path "${dir}")(/.*)?" "${SUDO_LOG}" \
+      || problem="${problem} no semanage ${want_op} for ${dir};"
+    grep -qxF "restorecon -RF ${dir}" "${SUDO_LOG}" \
+      || problem="${problem} no restorecon -RF for ${dir};"
+  done
+  if [ "$(wc -l < "${FCONTEXT_RULES}" | tr -d ' ')" -ne 2 ]; then
+    problem="${problem} want 2 fcontext rules, got $(tr '\n' '|' < "${FCONTEXT_RULES}");"
+  fi
+  if grep -q '^chcon' "${SUDO_LOG}"; then
+    problem="${problem} chcon used although semanage is present;"
+  fi
+  if [ -z "${problem}" ]; then
+    pass "semanage present, ${run} run: persistent rule (${want_op}) and restorecon -RF on both dirs"
+  else
+    fail "semanage present, ${run} run:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+  fi
+done
+
+# A hand-made rule with another level must be converged to s0: -m alone keeps
+# the old range, and restorecon would then apply it to the whole tree.
+: > "${FCONTEXT_RANGES}"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  echo "s0:c1,c2 $(fcontext_path "${dir}")(/.*)?" >> "${FCONTEXT_RANGES}"
+done
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  grep -qxF "s0 $(fcontext_path "${dir}")(/.*)?" "${FCONTEXT_RANGES}" \
+    || problem="${problem} rule for ${dir} not converged to s0;"
+done
+if [ "$(wc -l < "${FCONTEXT_RANGES}" | tr -d ' ')" -ne 2 ]; then
+  problem="${problem} want 2 range entries, got $(tr '\n' '|' < "${FCONTEXT_RANGES}");"
+fi
+if [ -z "${problem}" ]; then
+  pass "semanage present, existing rule at another level: converged to s0"
+else
+  fail "existing rule level:${problem} ranges: $(tr '\n' '|' < "${FCONTEXT_RANGES}")"
+fi
+
+# A home path with regex metacharacters must be escaped in the fcontext rule,
+# so it matches only that literal tree.
+ORIG_BUILDS_DIR="${BUILDS_DIR}"
+ORIG_CACHE_DIR="${CACHE_DIR}"
+DOT_HOME="${WORK_DIR}/ci.runner+1"
+BUILDS_DIR="${DOT_HOME}/builds"
+CACHE_DIR="${DOT_HOME}/cache"
+: > "${FCONTEXT_RULES}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+ESC_HOME="$(fcontext_path "${WORK_DIR}")/ci\\.runner\\+1"
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for name in builds cache; do
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 ${ESC_HOME}/${name}(/.*)?" "${SUDO_LOG}" \
+    || problem="${problem} no escaped rule for ${name};"
+  grep -qxF "restorecon -RF ${DOT_HOME}/${name}" "${SUDO_LOG}" \
+    || problem="${problem} restorecon not run on the literal ${name} path;"
+done
+if [ -z "${problem}" ]; then
+  pass "semanage present, home with regex metacharacters: fcontext rules are escaped"
+else
+  fail "regex metacharacters:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+BUILDS_DIR="${ORIG_BUILDS_DIR}"
+CACHE_DIR="${ORIG_CACHE_DIR}"
+
+# prepare.sh mounts the realpath -m paths. With HOME a symlink, the rule and
+# the relabel must use the resolved paths, or the rule misses the mounted tree
+# and a later relabel resets it.
+REAL_HOME_DIR="$(realpath -m -- "${WORK_DIR}")/real"
+mkdir -p "${REAL_HOME_DIR}"
+ln -s "${REAL_HOME_DIR}" "${WORK_DIR}/linkhome"
+BUILDS_DIR="${WORK_DIR}/linkhome/builds"
+CACHE_DIR="${WORK_DIR}/linkhome/cache"
+: > "${FCONTEXT_RULES}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for name in builds cache; do
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 $(fcontext_path "${REAL_HOME_DIR}/${name}")(/.*)?" "${SUDO_LOG}" \
+    || problem="${problem} no rule for the resolved ${name} path;"
+  grep -qxF "restorecon -RF ${REAL_HOME_DIR}/${name}" "${SUDO_LOG}" \
+    || problem="${problem} restorecon not run on the resolved ${name} path;"
+done
+if grep -q "linkhome" "${SUDO_LOG}"; then
+  problem="${problem} the symlinked path reached sudo;"
+fi
+if [ -z "${problem}" ]; then
+  pass "semanage present, symlinked HOME: rule and restorecon use the resolved paths"
+else
+  fail "symlinked HOME:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+BUILDS_DIR="${ORIG_BUILDS_DIR}"
+CACHE_DIR="${ORIG_CACHE_DIR}"
+
+rm -f "${SHIM_DIR}/semanage"
+if command -v semanage >/dev/null 2>&1; then
+  echo "skip     semanage absent: a semanage outside the test shims is on PATH"
+else
+  : > "${SUDO_LOG}"
+  run_setup label_job_dirs
+  if [ "${RUN_SETUP_RC}" -eq 0 ] \
+    && grep -qxF "chcon -R -h -t container_file_t -l s0 ${BUILDS_DIR}" "${SUDO_LOG}" \
+    && grep -qxF "chcon -R -h -t container_file_t -l s0 ${CACHE_DIR}" "${SUDO_LOG}" \
+    && ! grep -q '^semanage\|^restorecon' "${SUDO_LOG}"; then
+    pass "semanage absent: chcon labels both dirs container_file_t:s0"
+  else
+    fail "semanage absent: rc=${RUN_SETUP_RC}, sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+  fi
+fi
+rm -f "${SHIM_DIR}/selinuxenabled"
 
 if [ "${FAILURES}" -ne 0 ]; then
   echo "${FAILURES} case(s) failed" >&2

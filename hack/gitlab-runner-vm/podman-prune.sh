@@ -21,13 +21,18 @@
 #   tagged nor dangling) are removed too (issue #9681). A keep-file or
 #   extra-keep entry pinned to the same digest (repo@sha256:... or
 #   repo:tag@sha256:...) protects them.
-# - Official runner images (ghcr.io/fullsend-ai/fullsend-runner) that a job
-#   used recently are kept too (issue #10202): prepare.sh records each job
-#   image's last use (record_image_last_used in gateway.sh), and this script
-#   keeps the FULLSEND_PODMAN_RETAIN_MAX most recently used images that were
-#   used within FULLSEND_PODMAN_RETAIN_HOURS. Without this, every job's
-#   release image was removed when the job ended and re-pulled (~2 GB) by
-#   the next job. While free space on / stays below LOW_DISK_THRESHOLD_KIB
+# - Official Fullsend images that a job used recently are kept too (issue
+#   #10202): the runner image (ghcr.io/fullsend-ai/fullsend-runner), whose
+#   last use prepare.sh records, and the sandbox images
+#   (ghcr.io/fullsend-ai/fullsend-sandbox and fullsend-code), whose last use
+#   cleanup.sh records from the job's sandbox containers and their create events
+#   (record_image_last_used and record_sandbox_images_last_used in
+#   gateway.sh). This script keeps the FULLSEND_PODMAN_RETAIN_MAX most
+#   recently used of them, of any of the three kinds, that were used within
+#   FULLSEND_PODMAN_RETAIN_HOURS. Without this, each job's runner image
+#   (~2 GB) and sandbox image (~5 GB) were removed when the job ended and
+#   re-pulled by the next job, which could push sandbox creation past its
+#   ready timeout. While free space on / stays below LOW_DISK_THRESHOLD_KIB
 #   after the other passes, retained images are removed least recently used
 #   first, so the disk-exhaustion protection of #7663 still holds.
 # - Serializes against prepare.sh's own reclaim-then-pull-then-create window
@@ -51,13 +56,20 @@ LOW_DISK_THRESHOLD_KIB="${FULLSEND_PODMAN_LOW_DISK_KIB-10485760}" # 10 GiB
 # Last-use markers, one file per image ID, touched by prepare.sh after a
 # verified pull. Must match gateway.sh's IMAGE_LAST_USED_DIR default.
 LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
-# Keep official runner images used within this many hours, at most
-# RETAIN_MAX of them (the most recently used). 0 in either disables retention.
+# Keep official Fullsend images used within this many hours, at most
+# RETAIN_MAX of them (the most recently used, runner and sandbox images
+# counted together). 0 in either disables retention.
 RETAIN_HOURS="${FULLSEND_PODMAN_RETAIN_HOURS-24}"
 RETAIN_MAX="${FULLSEND_PODMAN_RETAIN_MAX-4}"
-# Only images from Fullsend's own runner repository are retained, so a job
-# image from anywhere else cannot hold disk space between jobs.
-RETAIN_REPO="ghcr.io/fullsend-ai/fullsend-runner"
+# Only images from Fullsend's own repositories are retained, so an image
+# from anywhere else cannot hold disk space between jobs. Must match
+# gateway.sh's FULLSEND_RETAINED_IMAGE_REPOS; gateway_test.sh fails if they
+# differ.
+RETAIN_REPOS=(
+  "ghcr.io/fullsend-ai/fullsend-runner"
+  "ghcr.io/fullsend-ai/fullsend-sandbox"
+  "ghcr.io/fullsend-ai/fullsend-code"
+)
 
 # Image IDs to retain, most recently used first, and the same IDs as a set.
 RETAINED_IDS=()
@@ -104,14 +116,16 @@ load_retained_images() {
     -mmin "-$((10#${RETAIN_HOURS} * 60))" -printf '%T@ %f\n' 2>/dev/null | sort -rn)
 }
 
-# True when ref names an official runner image whose ID is retained.
+# True when ref names an image in one of RETAIN_REPOS whose ID is retained.
 is_retained_ref() {
-  local ref="$1" id
+  local ref="$1" id repo allowed=false
   [ "${#RETAINED_IDS[@]}" -gt 0 ] || return 1
-  case "${ref}" in
-    "${RETAIN_REPO}:"*|"${RETAIN_REPO}@"*) ;;
-    *) return 1 ;;
-  esac
+  for repo in "${RETAIN_REPOS[@]}"; do
+    case "${ref}" in
+      "${repo}:"* | "${repo}@"*) allowed=true ;;
+    esac
+  done
+  [ "${allowed}" = "true" ] || return 1
   id=$(podman image inspect --format '{{.Id}}' -- "${ref}" 2>/dev/null) || return 1
   id="${id#sha256:}"
   [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -351,10 +365,10 @@ podman image prune -f || true
 # image whose moving tag was re-pulled) no longer counts as present.
 load_retained_images
 
-log "pruning unused tagged images (preserving keep-file and recently used runner images)"
+log "pruning unused tagged images (preserving keep-file and recently used Fullsend images)"
 prune_unused_tagged_images
 
-log "pruning unused digest-only images (preserving keep-file and recently used runner images)"
+log "pruning unused digest-only images (preserving keep-file and recently used Fullsend images)"
 prune_unused_digest_only_images
 
 evict_retained_images_if_low_disk

@@ -84,7 +84,9 @@ func beforeScenario(ctx context.Context, tags []string, template *world.World, n
 // and a redacted message, and logs one labelled line, via
 // recordScenarioFailure. The scenario's own error is recorded as
 // CollectFailureLogs returns it, which marks a first event on a freshly
-// installed repo that started no run as infrastructure (#9779).
+// installed repo that started no run as infrastructure (#9779), and so
+// a scenario whose agent run's sandbox could not resolve the GitHub API
+// host in its pre-flight check (#10334).
 //
 // Order: for a failed scenario, CollectFailureLogs first saves the logs
 // of the repository's workflow runs that in-scenario collection did not
@@ -123,7 +125,7 @@ func afterScenario(ctx context.Context, driver install.Driver, scenarioErr error
 	}
 	if driver != nil && w.LeasedRepoName != "" {
 		name, org := w.LeasedRepoName, w.LeasedRepoOrg
-		w.LeaseOwned = leaseOwnership(driver, org, name)
+		w.LeaseOwned = steps.LeaseOwnership(driver, org, name)
 		defer func() {
 			var deallocErr error
 			if ld, ok := driver.(install.LeaseDriver); ok && org != "" {
@@ -191,28 +193,6 @@ func recordScenarioFailure(w *world.World, err error) {
 	}
 }
 
-// leaseOwnership returns the check scenario cleanup uses to confirm the
-// slot (org, name) is still this scenario's lease, or nil when the
-// driver leases by repo name alone (no shared slot to lose). A driver
-// that leases across orgs but cannot verify yields a check that always
-// fails, so cleanup fails closed rather than mutating by name.
-func leaseOwnership(driver install.Driver, org, name string) func(context.Context) (bool, error) {
-	if org == "" {
-		return nil
-	}
-	if lv, ok := driver.(install.LeaseVerifier); ok {
-		return func(ctx context.Context) (bool, error) {
-			return lv.StillOwnsLease(ctx, org, name)
-		}
-	}
-	if _, ok := driver.(install.LeaseDriver); ok {
-		return func(context.Context) (bool, error) {
-			return false, fmt.Errorf("%T cannot verify lease ownership of %s/%s", driver, org, name)
-		}
-	}
-	return nil
-}
-
 // featureFile strips the ":line" suffix godog adds to a scenario's URI
 // when the run selected it by "path:line" (as an infra retry does), so
 // failure records always name the plain feature file.
@@ -235,6 +215,7 @@ func resetScenarioWorld(w *world.World) {
 	w.ScenarioName = ""
 	w.ScenarioURI = ""
 	w.SavedLogRunIDs = nil
+	w.SandboxDNSPreflightFailed = false
 	w.DummyOps = nil
 	w.IssueNumber = 0
 	w.IssueTitle = ""

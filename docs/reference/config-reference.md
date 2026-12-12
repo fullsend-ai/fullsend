@@ -82,6 +82,7 @@ tracker:                             # Issue tracker. At most one provider block
   #     enabled: true                # Managed poll workflow switch (see the tracker.jira section)
   #     query: 'labels = "fullsend"'  # JQL; always scoped to project
   #     max_dispatches_per_cycle: 100 # Dispatch records at which a poll cycle stops reading issues (1-250)
+  #     backfill_window_hours: 24    # Hours of changes the poller searches and can replay (1-2,562,047)
 
 # ── Authorization ────────────────────────────────────────────
 authorization:                       # Extra sources of permission for triggering agents
@@ -289,6 +290,12 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   role-selected built-in triage and code agents without an `agents:`
   registration, so `- name: <agent>` with `enabled: false` is how you opt one
   of them out of Jira dispatch (see [`roles`](#roles) for role selection).
+  On GitLab, the poller and the webhook dispatcher route every built-in agent
+  unless an `agents:` entry sets `enabled: false`, whatever `roles:` says (the
+  shared `config.RoutedAgentNames` rule). The managed project webhook's
+  `issues_events` subscription is turned off only when both `triage` and
+  `code` are explicitly disabled, and `repos install` re-syncs it. See
+  [Which events the webhook subscribes to](../guides/getting-started/configuring-gitlab.md#which-events-the-webhook-subscribes-to).
 - **`runtime`**, **`model`**, **`effort`** — Per-agent overrides. An
   override-only entry (no source, at least one setting) tunes a built-in
   agent by name.
@@ -545,6 +552,7 @@ tracker:
       enabled: true
       query: 'labels = "fullsend" AND statusCategory != Done'
       max_dispatches_per_cycle: 100
+      backfill_window_hours: 24
 ```
 
 - **`tracker.jira.base_url`** — The Jira site URL. It must be an `https` URL
@@ -601,16 +609,18 @@ tracker:
   [Jira polling](../cli/repos.md#jira-polling).
 - **`tracker.jira.poll.query`** — The JQL the poller runs. It defaults to
   `statusCategory != Done`. The query is always scoped to `project` and to
-  the 24-hour backfill window: the poller runs
-  `(project = "<project>" AND (<query>)) AND updated >= "-24h"` and keeps a
+  the backfill window, 24 hours by default: the poller runs
+  `(project = "<project>" AND (<query>)) AND updated >= "-<hours>h"` and keeps a
   trailing `ORDER BY` at the end. The parentheses in the query must be
   balanced. For example, the query above runs as
   `(project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`.
   Without an `ORDER BY` the poller sorts oldest change first
   (`ORDER BY updated ASC`), which is recommended. A query with its own
-  `ORDER BY` is searched in that order, and `ORDER BY updated DESC` logs a
-  WARNING every cycle: when more issues changed within the window than the
-  search reads, newest change first leaves the oldest requests out. See
+  `ORDER BY` is searched in that order. A query that sorts newest change
+  first logs a WARNING every cycle. That includes `ORDER BY updated DESC`,
+  and `ORDER BY updated` with no direction, which Jira sorts the same way.
+  Under a sustained backlog, newest change first can leave the older
+  requests waiting until they leave the window. See
   [Custom JQL](../guides/user/jira-integration.md#custom-jql).
 - **`tracker.jira.poll.max_dispatches_per_cycle`** — The number of dispatch
   records at which a poll cycle stops reading issues. A whole number from 1
@@ -618,12 +628,31 @@ tracker:
   and takes all of an issue's records or none, so an issue that does not fit
   in the room left waits for the next cycle, and an issue with more records
   than the limit is dispatched alone. The limit sets how fast a backlog
-  drains: a request that waits longer than the 24-hour backfill window is
+  drains: a request that waits longer than the backfill window is
   lost. 250 is GitHub's limit of 256 jobs in a matrix less a small margin.
   New after fullsend v0.58.0: a CLI or reusable workflow of that release or
-  an older one rejects a config that sets it, and stops polling, so set it
-  after the upgrade. A config that declares `connections.jira` directly has
-  no `tracker.jira.poll` block, so it polls with the default. See
+  an older one can't load a config that sets it, so polling and every other
+  command that reads the config stop. Set it after the upgrade. A config
+  that declares `connections.jira` directly has no `tracker.jira.poll`
+  block, so it polls with the default. See
+  [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
+- **`tracker.jira.poll.backfill_window_hours`** — The length of the poller's
+  backfill window in whole hours, from 1 to 2,562,047; it defaults to 24.
+  The window is how far back the search reaches, how far back the first poll
+  of an issue reads, and where a `lastCheck` older than the window is clamped
+  to. A request that waits longer than the window is lost, and so is activity
+  from a stop of the poller that lasts longer. Set it to the longest stop the
+  deployment must survive. A longer window has three costs: a missing or
+  rewound `lastCheck` replays requests as old as the window; an issue the
+  poller cannot write to, or cannot read in time, is retried every cycle for
+  as long as the window; and every cycle lists every issue that changed
+  within the window, so a window that holds more issues than a cycle can
+  list makes the poller fall behind while its runs still succeed, with only
+  a WARNING in the run log. New after fullsend v0.59.0: a CLI or reusable
+  workflow of that release or an older one can't load a config that sets it,
+  so polling and every other command that reads the config stop. Set it after
+  the upgrade. A config that declares `connections.jira` directly polls with
+  the default window too. See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
@@ -685,15 +714,15 @@ shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
 
 The `fullsend issues` commands (`get`, `find-duplicates`, `create`, `post-comment`, `link`, `transition`,
 `add-label`, `remove-label`, `list-components`, `add-component`,
-`remove-component`),
+`remove-component`, `get-fields`, `set-fields`),
 `fullsend run` Jira status updates, and `fullsend reconcile-status` read the
 Jira connection only from these settings, with no flag or environment
 fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
 `fullsend issues create`, `fullsend issues transition`,
 `fullsend issues add-label`, `fullsend issues remove-label`,
-`fullsend issues add-component`, and `fullsend issues remove-component` refuse
-any other Jira project unless it is listed
+`fullsend issues add-component`, `fullsend issues remove-component`, and
+`fullsend issues set-fields` refuse any other Jira project unless it is listed
 in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
@@ -1280,8 +1309,8 @@ of the `vault_*` fields:
   destinations. `fullsend issues create`, `fullsend issues add-label`, and
   `fullsend issues remove-label` enforce it for the selected connection
   (`--connection`, or the connection named after `--tracker`) before any
-  request is sent. `fullsend issues add-component` and
-  `fullsend issues remove-component` enforce the `jira` connection's
+  request is sent. `fullsend issues add-component`,
+  `fullsend issues remove-component`, and `fullsend issues set-fields` enforce the `jira` connection's
   `projects` the same way. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
 - **`jira_agent_start_label`** — Jira only. The label added at the start of

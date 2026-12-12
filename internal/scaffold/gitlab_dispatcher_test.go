@@ -1,6 +1,7 @@
 package scaffold
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,9 +81,10 @@ func TestGitLabDispatcherJobContent(t *testing.T) {
 	assert.NotContains(t, admit, `"schedule"`, "trigger-only allowlist")
 	assert.NotContains(t, admit, `"api"`, "trigger-only allowlist")
 
+	// The CLI install runs inside run-dispatcher-job.sh, after its
+	// never-routed early exit (#10174), not in before_script.
 	assert.Equal(t, []string{
 		"unset " + forge.SecretTraceSigningKey,
-		`. "${CI_PROJECT_DIR:-.}/` + gitlabInstallCLIScriptPath + `"`,
 	}, job.BeforeScript)
 	assert.Equal(t, []string{`. "${CI_PROJECT_DIR:-.}/` + gitlabRunDispatcherJobScriptPath + `"`}, job.Script)
 }
@@ -91,13 +93,23 @@ func TestGitLabDispatcherScriptContent(t *testing.T) {
 	s := gitlabPerRepoText(t, gitlabRunDispatcherJobScriptPath)
 
 	debugIdx := strings.Index(s, `case "${CI_DEBUG_TRACE:-}" in`)
+	unsetTriggerIdx := strings.Index(s, "\nunset FULLSEND_TRIGGER_TOKEN ")
+	noopIdx := strings.Index(s, `_fs_noop=$(jq -r -s --arg bot_ids "${FULLSEND_GITLAB_BOT_USER_IDS:-}" "${_fs_noop_filter}" "${TRIGGER_PAYLOAD}"`)
+	installIdx := strings.Index(s, `. "${CI_PROJECT_DIR:-.}/`+gitlabInstallCLIScriptPath+`"`)
 	pinIdx := strings.Index(s, gitlabPinCIJobIdentityScriptPath)
 	tokenIdx := strings.Index(s, "select-gitlab-role-token.sh")
 	pollIdx := strings.Index(s, "\nfullsend poll \\\n")
 	require.NotEqual(t, -1, debugIdx)
+	require.NotEqual(t, -1, unsetTriggerIdx)
+	require.NotEqual(t, -1, noopIdx)
+	require.NotEqual(t, -1, installIdx)
 	require.NotEqual(t, -1, pinIdx)
 	require.NotEqual(t, -1, tokenIdx)
 	require.NotEqual(t, -1, pollIdx)
+	assert.Less(t, debugIdx, noopIdx, "debug-trace guard must run before the never-routed early exit")
+	assert.Less(t, unsetTriggerIdx, installIdx, "webhook credentials must be cleared before the CLI install")
+	assert.Less(t, noopIdx, installIdx, "never-routed events must exit before the CLI install (#10174)")
+	assert.Less(t, installIdx, pinIdx, "the CLI install (CA trust) must run before the identity pin")
 	assert.Less(t, debugIdx, pinIdx, "debug-trace guard must run before the identity pin")
 	assert.Less(t, pinIdx, tokenIdx, "identity must be pinned before any credential is selected")
 	assert.Less(t, tokenIdx, pollIdx)
@@ -235,7 +247,17 @@ func writeDispatcherScripts(t *testing.T, root string) string {
 	writeGitLabScript(t, root, ".gitlab/ci/scripts/trust-ci-server-ca.sh")
 	writeGitLabScript(t, root, gitlabPinCIJobIdentityScriptPath)
 	writeGitLabScript(t, root, ".gitlab/ci/scripts/select-gitlab-role-token.sh")
+	writeStubInstallScript(t, root, "")
 	return writeGitLabScript(t, root, gitlabRunDispatcherJobScriptPath)
+}
+
+// writeStubInstallScript replaces install-fullsend-cli.sh, which downloads
+// the CLI, with a stub that prints a marker and runs body.
+func writeStubInstallScript(t *testing.T, root, body string) {
+	t.Helper()
+	path := filepath.Join(root, gitlabInstallCLIScriptPath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("echo CLI_INSTALL_REACHED\n"+body), 0o644))
 }
 
 func writeTriggerPayload(t *testing.T) string {
@@ -484,6 +506,190 @@ func TestRunDispatcherJobScript_SelectsDispatchRouteFromPipelineCreator(t *testi
 			out, err := cmd.CombinedOutput()
 			require.NoError(t, err, "stdout/stderr: %s", out)
 			assert.Contains(t, string(out), "ROUTE="+tc.want)
+		})
+	}
+}
+
+// --- never-routed early exit (#10174) ---
+
+// runDispatcherWithPayload runs run-dispatcher-job.sh against payload with a
+// stub CLI install that exits 3, so reaching the install is distinguishable
+// from the early exit (0). pathDir replaces PATH when non-empty.
+func runDispatcherWithPayload(t *testing.T, payload, pathDir string) (string, error) {
+	t.Helper()
+	return runDispatcherWithEnv(t, payload, pathDir)
+}
+
+// runDispatcherWithEnv is runDispatcherWithPayload with extra KEY=VALUE
+// environment entries, such as FULLSEND_GITLAB_BOT_USER_IDS.
+func runDispatcherWithEnv(t *testing.T, payload, pathDir string, extraEnv ...string) (string, error) {
+	t.Helper()
+	root := t.TempDir()
+	script := writeDispatcherScripts(t, root)
+	writeStubInstallScript(t, root, "exit 3\n")
+	p := filepath.Join(t.TempDir(), "TRIGGER_PAYLOAD")
+	require.NoError(t, os.WriteFile(p, []byte(payload), 0o600))
+	path := os.Getenv("PATH")
+	if pathDir != "" {
+		path = pathDir
+	}
+	cmd := exec.Command("bash", "-c", "set -euo pipefail; . \"$SCRIPT\"")
+	cmd.Env = []string{
+		"SCRIPT=" + script,
+		"PATH=" + path,
+		"HOME=" + t.TempDir(),
+		"CI_PROJECT_DIR=" + root,
+		"CI_JOB_TOKEN=job-token",
+		"CI_PIPELINE_SOURCE=trigger",
+		"TRIGGER_PAYLOAD=" + p,
+		"FULLSEND_GITLAB_POLLER_TOKEN=poller-pat",
+	}
+	cmd.Env = append(cmd.Env, extraEnv...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestRunDispatcherJobScript_NeverRoutedEventsExitBeforeCLIInstall(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	for _, tc := range []struct {
+		name, payload, want string
+	}{
+		{
+			name:    "merge request note edit",
+			payload: `{"object_kind":"note","user":{"id":5,"username":"project_1_bot_x"},"object_attributes":{"id":9,"action":"update","noteable_type":"MergeRequest","note":"$(touch /tmp/pwned)"},"merge_request":{"iid":2}}`,
+			want:    "ignoring note edit before the CLI install",
+		},
+		{
+			name:    "issue note edit",
+			payload: `{"object_kind":"note","user":{"id":5},"object_attributes":{"id":9,"action":"update","noteable_type":"Issue"},"issue":{"iid":2}}`,
+			want:    "ignoring note edit before the CLI install",
+		},
+		{
+			name:    "merge request update without label change",
+			payload: `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"},"changes":{"title":{"previous":"a","current":"b"}}}`,
+			want:    "ignoring merge request update without changes.labels before the CLI install",
+		},
+		{
+			name:    "merge request update without changes",
+			payload: `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"}}`,
+			want:    "ignoring merge request update without changes.labels before the CLI install",
+		},
+		{
+			name:    "merge request update with null changes",
+			payload: `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"},"changes":null}`,
+			want:    "ignoring merge request update without changes.labels before the CLI install",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runDispatcherWithPayload(t, tc.payload, "")
+			require.NoError(t, err, "stdout/stderr: %s", out)
+			assert.Contains(t, out, tc.want)
+			assert.Contains(t, out, "nothing dispatched")
+			assert.NotContains(t, out, "CLI_INSTALL_REACHED", "a never-routed event must not install the CLI")
+			assert.NotContains(t, out, "CI_JOB_TOKEN job lookup")
+			assert.NotContains(t, out, "pwned", "payload values must not be logged")
+			assert.NotContains(t, out, "project_1_bot_x", "payload values must not be logged")
+		})
+	}
+}
+
+func TestRunDispatcherJobScript_OtherEventsContinueToCLIInstall(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	for name, payload := range map[string]string{
+		"human slash-command note":                 `{"object_kind":"note","user":{"id":5},"object_attributes":{"id":9,"action":"create","noteable_type":"MergeRequest","note":"/fs-review"},"merge_request":{"iid":2}}`,
+		"bot note with changes-requested marker":   `{"object_kind":"note","user":{"id":55},"object_attributes":{"id":9,"action":"create","noteable_type":"MergeRequest","note":"<!-- fullsend:changes-requested -->"},"merge_request":{"iid":2}}`,
+		"merge request label change":               `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"},"changes":{"labels":{"previous":[],"current":[{"title":"x"}]}}}`,
+		"merge request update with null labels":    `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"},"changes":{"labels":null}}`,
+		"merge request open":                       `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"open"}}`,
+		"issue update without label change":        `{"object_kind":"issue","user":{"id":5},"object_attributes":{"iid":2,"action":"update"}}`,
+		"note edit without user id":                `{"object_kind":"note","object_attributes":{"id":9,"action":"update","noteable_type":"Issue"},"issue":{"iid":2}}`,
+		"note edit with fractional note id":        `{"object_kind":"note","user":{"id":5},"object_attributes":{"id":9.5,"action":"update","noteable_type":"Issue"},"issue":{"iid":2}}`,
+		"note edit with unsupported noteable type": `{"object_kind":"note","user":{"id":5},"object_attributes":{"id":9,"action":"update","noteable_type":"Snippet"}}`,
+		"note edit without issue iid":              `{"object_kind":"note","user":{"id":5},"object_attributes":{"id":9,"action":"update","noteable_type":"Issue"}}`,
+		"merge request update with string changes": `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"},"changes":"x"}`,
+		"merge request update with string iid":     `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":"2","action":"update"}}`,
+		"multiple JSON documents":                  `{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"}} {}`,
+		"malformed JSON":                           `{"object_kind":`,
+		"empty payload":                            ``,
+		"JSON array":                               `[{"object_kind":"merge_request","user":{"id":5},"object_attributes":{"iid":2,"action":"update"}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := runDispatcherWithPayload(t, payload, "")
+			require.Error(t, err, "stdout/stderr: %s", out)
+			assert.Contains(t, out, "CLI_INSTALL_REACHED", "the event must continue to the full dispatcher")
+			assert.NotContains(t, out, "nothing dispatched")
+		})
+	}
+}
+
+func TestRunDispatcherJobScript_EarlyExitFailsOpenWithoutJQ(t *testing.T) {
+	// An empty PATH has no jq: a note edit must still reach the full
+	// dispatcher rather than be dropped or fail the job early.
+	out, err := runDispatcherWithPayload(t,
+		`{"object_kind":"note","user":{"id":5},"object_attributes":{"id":9,"action":"update","noteable_type":"Issue"},"issue":{"iid":2}}`,
+		t.TempDir())
+	require.Error(t, err, "stdout/stderr: %s", out)
+	assert.Contains(t, out, "CLI_INSTALL_REACHED")
+	assert.NotContains(t, out, "nothing dispatched")
+}
+
+// --- bot-authored note early exit (#10174) ---
+
+func botNotePayload(userID int, body string) string {
+	return fmt.Sprintf(`{"object_kind":"note","user":{"id":%d,"username":"bot-name"},"object_attributes":{"id":9,"action":"create","noteable_type":"MergeRequest","note":%q},"merge_request":{"iid":2}}`, userID, body)
+}
+
+func TestRunDispatcherJobScript_BotNoteExitsBeforeCLIInstall(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	for _, tc := range []struct {
+		name, payload string
+	}{
+		{"managed bot note", botNotePayload(55, "status update")},
+		{"managed bot note on an issue", `{"object_kind":"note","user":{"id":66},"object_attributes":{"id":9,"action":"create","noteable_type":"Issue","note":"$(touch /tmp/pwned)"},"issue":{"iid":2}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runDispatcherWithEnv(t, tc.payload, "", "FULLSEND_GITLAB_BOT_USER_IDS=55,66")
+			require.NoError(t, err, "stdout/stderr: %s", out)
+			assert.Contains(t, out, "ignoring a note by a managed bot account before the CLI install")
+			assert.Contains(t, out, "nothing dispatched")
+			assert.NotContains(t, out, "CLI_INSTALL_REACHED")
+			assert.NotContains(t, out, "pwned", "payload values must not be logged")
+			assert.NotContains(t, out, "bot-name", "payload values must not be logged")
+			assert.NotContains(t, out, "55,66", "the user ID list is not logged")
+		})
+	}
+}
+
+func TestRunDispatcherJobScript_BotNoteContinuesToCLIInstall(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	for _, tc := range []struct {
+		name, payload, ids string
+	}{
+		{"changes-requested marker", botNotePayload(55, "fix this\n<!-- fullsend:changes-requested -->"), "55,66"},
+		{"author not in the list", botNotePayload(77, "status update"), "55,66"},
+		{"variable unset", botNotePayload(55, "status update"), ""},
+		{"variable with a non-integer entry", botNotePayload(55, "status update"), "55,x"},
+		{"variable with an empty entry", botNotePayload(55, "status update"), "55,,66"},
+		{"variable with a negative entry", botNotePayload(55, "status update"), "55,-66"},
+		{"variable with whitespace", botNotePayload(55, "status update"), "55, 66"},
+		{"note without a body", `{"object_kind":"note","user":{"id":55},"object_attributes":{"id":9,"action":"create","noteable_type":"MergeRequest"},"merge_request":{"iid":2}}`, "55"},
+		{"note with a non-string body", `{"object_kind":"note","user":{"id":55},"object_attributes":{"id":9,"action":"create","noteable_type":"MergeRequest","note":7},"merge_request":{"iid":2}}`, "55"},
+		{"note with an unsupported noteable type", `{"object_kind":"note","user":{"id":55},"object_attributes":{"id":9,"action":"create","noteable_type":"Snippet","note":"x"}}`, "55"},
+		{"note without an MR iid", `{"object_kind":"note","user":{"id":55},"object_attributes":{"id":9,"action":"create","noteable_type":"MergeRequest","note":"x"}}`, "55"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runDispatcherWithEnv(t, tc.payload, "", "FULLSEND_GITLAB_BOT_USER_IDS="+tc.ids)
+			require.Error(t, err, "stdout/stderr: %s", out)
+			assert.Contains(t, out, "CLI_INSTALL_REACHED", "the note must continue to the full dispatcher")
+			assert.NotContains(t, out, "nothing dispatched")
 		})
 	}
 }

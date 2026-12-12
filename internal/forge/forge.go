@@ -223,6 +223,16 @@ const (
 	// stage.
 	VarGitLabAnalystUserID = "FULLSEND_GITLAB_ANALYST_USER_ID"
 
+	// VarGitLabBotUserIDs is the protected, unmasked, comma-separated list of
+	// numeric GitLab user IDs of the managed accounts whose notes the
+	// dispatcher driver always ignores as bot-authored: the Poller (the job's
+	// own credential) and the Analyst. `repos install` writes it on every run
+	// (#10174). The dispatcher job script reads it before the CLI install to
+	// end the job early for such a note create. It is a drop-only hint, never
+	// a routing or admission input: a missing, empty or malformed value drops
+	// nothing, and a trigger or pipeline variable can override it.
+	VarGitLabBotUserIDs = "FULLSEND_GITLAB_BOT_USER_IDS"
+
 	// VarGitLabRoleRegistry is the administrator-controlled GitLab role
 	// registry (JSON policy and credential *references*, never raw
 	// secret values). Absent or empty means built-in roles only. Must

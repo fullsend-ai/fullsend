@@ -96,6 +96,7 @@ Each row is error text a failed run prints. `N.N` stands for the elapsed time in
 | `harness agent "pr-ping" did not complete successfully; no recent workflow runs found after trigger time; no repository artifacts listed` | The trigger started no workflow run. | Look in `stack/emulator.log` for the event and the run. If the emulator answered HTTP 4xx or 5xx to an API that GitHub supports, the bug is likely in the emulator. |
 | `"review" agent was not dispatched since <time>` | Playback: the expected agent dispatch did not happen. | Same checks as the row above. |
 | `the emulator did not start: no answer after N.Ns (CI_STACK_START_TIMEOUT=120); last lines of /home/runner/work/_temp/bt-github-emulator/stack/emulator.log:` | The emulator was still starting when the 120 s start deadline ran out. No scenario ran. | In `stack/emulator.log`, each `Startup:` line gives the time one startup step took (app import, database init, admin user seed, SSH server). Use them to see which step was slow. Re-run the failed jobs once. If it happens again, file an emulator issue with the log lines and the `Startup:` lines. |
+| `port 9443 is already in use, so the emulator cannot listen on 0.0.0.0:9443; listeners on port 9443:` | The emulator listens on port 9443, and NAT rules forward port 443 to it. Another process already held port 9443, so the emulator didn't start. No scenario ran. If another process takes the port while the emulator starts, `ci-stack.sh` launches the emulator again, up to 3 launches in all. If the port stays in use, it prints `the emulator did not start: port 9443 stayed in use after N launch(es) in N.Ns, so it could not listen on 0.0.0.0:9443; listeners on port 9443:` instead. | Re-run the failed jobs once. If it happens again, file an issue in this repository with the lines below the message: each listener on port 9443 and, where `ss` can name it, its process. `EMU_LISTEN_PORT` in `e2e/behaviour/github-emulator/run-job.sh` sets the port. |
 | `the emulator did not start: it exited after N.Ns; last lines of /home/runner/work/_temp/bt-github-emulator/stack/emulator.log:` | The emulator process exited before it answered. No scenario ran. | Read the log lines printed below the message for the error. File an emulator issue with those log lines. |
 | `! [remote rejected] HEAD -> main (shallow update not allowed)` | The agents job pushes its checkout into the emulator, and the checkout was shallow. | Only seen when editing the workflow: the agents checkout needs `fetch-depth: 0`. |
 
@@ -468,6 +469,47 @@ BEHAVIOUR_CAPABILITIES=applier-branch-namespace make behaviour-test
 
 This keeps CI green until the dependency ships; flip the capability on (locally or in the CI env) once the pinned dependency includes the behavior.
 
+### Tags that the compatibility matrix reads
+
+`make generate-compat-matrix` generates the [platform compatibility
+page](../../reference/platform-compatibility.md) from the feature files and the
+driver table in `pkg/behaviourtest/platforms.go`.
+`TestPlatformCompatibilityDocUpToDate` (run by
+`go test ./pkg/behaviourtest/compatmatrix/...`) fails when the committed page
+is out of date, so regenerate it whenever you change a tag, add a scenario,
+change a driver or change a CI capability list. The generator reads these tags:
+
+- `@skip:<platform>` marks a known gap on one platform, and `@skip:per-repo`
+  marks one on every platform. The generator rejects any other value. Platform
+  keys are `github`, `gitlab` and `forgejo` in the forge layer, and `github`,
+  `gitlab` and `jira` in the work-item tracker layer. The suite itself honours
+  only `@skip:gitlab` (and `@skip:per-repo`); the other keys affect the page
+  only.
+- `@only:<platform>` limits a scenario to one platform, such as `@only:jira` on
+  the Jira poller features. Other platforms of the layer show "not applicable".
+  A mock driver, such as the Jira mock, runs only the scenarios tagged
+  `@only:<platform>` with its own platform key, so every other scenario shows
+  "no driver" for that platform.
+- `@layer:forge` or `@layer:tracker` sets the layer of a whole feature. Put it
+  on the line above `Feature:`; the generator rejects it on a scenario or rule.
+  Features under `code/`, `review/`, `runtime/` and `platform/` default to the
+  forge layer, and features under `triage/` and `actors/` default to the tracker
+  layer. `dispatch/` mixes both layers, so every feature there needs a `@layer`
+  tag. The generator fails on a feature in a new directory until you add the
+  directory to `areaLayers` in `pkg/behaviourtest/compatmatrix/compatmatrix.go`.
+- `@requires:capability:<name>` and `@playback` appear in the page's Gate
+  column. A scenario that needs a capability no CI job declares shows "not run
+  in CI". The generator reads the declared capabilities from the
+  `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the
+  `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in
+  `.github/workflows`, so regenerate the page when you change one.
+
+The suite ignores `@only` and `@layer` tags at run time. When you add a driver
+to `newSCMDriver` or `newCIDriver`, add its entry to
+`pkg/behaviourtest/platforms.go`; `TestPlatformsCoverDriverSelection` fails
+until you do. Mark a platform `DriverReal` only when the runner config accepts
+its drivers; `TestRealPlatformsPassRunnerValidation` checks this.
+
 ## Fixture authoring
 
 Every scenario that dispatches an agent stage must include a `write_fixture` row emitting `output/agent-result.json` with content that conforms to the stage's result schema. The harness post-script validates this file before performing any post-processing (labelling, commenting, PR creation). If the fixture is missing or invalid, the harness fails with `Validation failed: FAIL: output/agent-result.json not found`.
@@ -624,7 +666,7 @@ The `playback` job mirrors the `behaviour` job in [`.github/workflows/e2e.yml`](
 - **Change detection.** Reuse the behaviour job's file filter (its `grep -qE` path list and the `push.paths` entries under the same `SYNC-WITH` comment). It already covers `e2e/behaviour/` (playback features, fixtures and results), `pkg/behaviourtest/`, `internal/runtime/` (the `dummy-playback` runtime), and `Makefile`. Keep the two filters in sync, and keep the behaviour job's fallback of running the tests when the file list cannot be fetched or may be truncated.
 - **Cancellation.** The job inherits the workflow-level `concurrency` group and `cancel-in-progress` expression. A cancelled or killed run cannot run `t.Cleanup`, so its slot repos stay occupied until the [repo-slot GC](#repo-slot-gc) reclaims them, exactly as for the behaviour job. Gate post-test steps on `always()` rather than `success()` so that redaction still runs after a failure.
 - **Artifacts.** Before uploading, redact the playback artifact directory with the base-branch `scripts/redact-behaviour-artifacts.sh`, run through `env -i` with the full secret list, as described in [Behaviour debug artifact redaction](../../contributing/ci-workflows.md#behaviour-debug-artifact-redaction). Upload only when `steps.redact.outcome == 'success'` and the suite step failed, with `if-no-files-found: ignore`. Use an artifact name distinct from `behaviour-artifacts-*`, for example `playback-artifacts-<pr-or-run-id>`.
-- **Timeout.** Set `timeout-minutes: 90` and `INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "2400"` so one infrastructure-classified retry fits: the target's second `go test` attempt keeps its own 45-minute `-timeout` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry) and [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
+- **Timeout.** Set `timeout-minutes: 100` and `INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"` so one infrastructure-classified retry fits: the target's second `go test` attempt keeps its own 45-minute `-timeout` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry) and [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
 
 To run playback from a trusted PR branch before merging, dispatch the existing E2E workflow with that branch as the ref:
 
@@ -812,15 +854,21 @@ everything else stays `scenario` — never retried, never masked.
 | Infrastructure mode | Recognized by |
 |---------------------|---------------|
 | GitHub API rate limit: 429 or secondary-rate-limit 403 | `gh.IsRateLimitError` on the forge client's `APIError` |
+| GitHub core quota exhausted — remaining 0 until after the deadline of a harness, workflow or artifact-run wait ([#10310](https://github.com/fullsend-ai/fullsend/issues/10310)) | `behaviourfail.Mark` in `quotaExhaustedError` (`drivers/ci/githubactions/githubactions.go`) |
 | GitHub server error: a REST 500–504 the client did not retry further (its retries were used up, or it did not resend because the request may already have been applied; the suite then retries the scenario, it does not resend the request), or an untyped GraphQL error whose message starts with GitHub's generic "Something went wrong while executing your query" | `gh.IsServerError` on the forge client's `APIError` or GraphQL error |
 | Pool capacity exhausted — every org rate-limited, denied or failed | `install.CapacityError` (all causes), when it reaches the classifier on its own |
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
 | Terminal setup-poll exhaustion — repo never visible after creation, or dispatch workflow never settles | `behaviourfail.Mark` in the install ensure path |
 | A not-dispatched timeout on a repo installed fresh for the scenario, where the [dispatch diagnostics](#dispatch-diagnostics) find, after the full grace wait and an untruncated listing, that the waited-for workflow has no run at all, for any event. GitHub can report the workflow `active` before Actions reacts to events, and the first event is then dropped ([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). A timeout joined with another error stays `scenario` | `behaviourfail.Mark` in `CollectFailureLogs` (`markFreshRepoNoRun` in `steps/debuglogs.go`), recorded by the After hook |
+| An agent run's GitHub API pre-flight check gives up because its sandbox cannot resolve the API host: the log of any workflow run saved for the scenario that did not succeed contains `GitHub API unreachable from sandbox (DNS resolution failed)`. The fault can outlast the pre-flight's retries on one sandbox; retrying the scenario starts a fresh one ([#10334](https://github.com/fullsend-ai/fullsend/issues/10334)). The HTTP 403 proxy-allowlist and `connection not permitted` variants are policy errors and stay `scenario`, as does a failure joined with another error | `behaviourfail.Mark` in `CollectFailureLogs` (`markSandboxDNSPreflight` in `steps/debuglogs.go`), recorded by the After hook |
+| The Cloudflare preview-mint deploy still fails after 3 attempts (10 and 30 seconds apart, each under a new preview alias) with a transient Cloudflare API error: `[code: 10013]`, or no code but a failed Cloudflare API request or network error ([#10309](https://github.com/fullsend-ai/fullsend/issues/10309)). Any other error code (an auth error, for example), a credential problem, and in-repo failures (validation, the mint-wasm build, wrangler bundling) fail at once and stay `scenario` | `behaviourfail.Mark` in `deployCFMint` (`drivers/install/repopool_cfmint_previews.go`) |
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
-| `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 4xx or validation error for example, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
+| `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
+| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout, and OpenBao does not start another tunnel: after a rate limit a new one would fail the same way, and after a missing tunnel ID the next attempt is left to the suite. The feature's Vault scenarios fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
+| A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as the shared-lock init commit or a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
+| A step-time mutation blocked by the lease guard because the scenario's leased slot was taken over mid-run; the guard fails closed before any write, and the retried scenario allocates a fresh slot. Provisioning-time lease races (see below) stay `scenario` | `behaviourfail.Mark` on the steps' `errLeaseLost` (`verifyLease` in `pkg/behaviourtest/steps/lease_guard.go`) |
 
 The bootstrap token mint is first-party, so a mint regression that answers
 5xx is also classified `infrastructure`. That trade-off is deliberate: the
@@ -838,8 +886,10 @@ Everything else classifies as `scenario`: assertion failures (expected
 state not observed), unrecognized API errors (a 4xx other than a rate
 limit, a typed GraphQL error such as `FORBIDDEN`, or an untyped GraphQL
 error whose message does not start with GitHub's "Something went wrong
-while executing your query" server-error prefix), lease races
-(`errLeaseLost`, `errForkReplaced`), unexplained failures of the test
+while executing your query" server-error prefix), provisioning-time
+lease races (the install path's `errLeaseLost`, `errForkReplaced`; a
+lease lost while a scenario holds it is in the table above), unexplained
+failures of the test
 repo's workflow runs, and errors whose message merely mentions a rate
 limit without a structural match. Unexplained workflow-run failures stay
 scenario deliberately: a dispatch workflow failing without its artifact
@@ -867,6 +917,11 @@ GitHub Actions job:
 
 The per-failure report counts these timeouts so a follow-up (#9469) can
 decide from data whether to classify them.
+
+On GitHub Actions, a wait that ends because the org's core quota is
+exhausted does not wrap `ci.ErrWorkflowNotDispatched`. Instead, the
+quota error itself is marked `infrastructure` (see the table above): the
+step does not retry the wait, and the suite retries the scenario.
 
 The **run** class is decided at completion: `infrastructure` only when at
 least one failure was recorded and none of them is scenario. A mixed run —
@@ -995,9 +1050,9 @@ place and attempt 2 reads it from there, so the classification and the
 failed scenarios are not lost.
 
 When `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` is set, the wrapper refuses the
-retry if attempt 1 ran longer than that. CI sets it to 2400 (40 minutes),
+retry if attempt 1 ran longer than that. CI sets it to 3000 (50 minutes),
 so attempt 2, with its own 45-minute `-timeout`, still finishes, writes
-its report, and releases its repos inside the job's `timeout-minutes: 90`
+its report, and releases its repos inside the job's `timeout-minutes: 100`
 (see [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
 The merge queue window is shorter than the job: a retry fits it only when
 attempt 1 plus the failed scenarios finish within 60 minutes.
@@ -1092,12 +1147,16 @@ excluded, and GC results. `Finalize` logs every org's last observed rate limit
 The After hook runs `CleanupScenario` (issues, PRs, ephemeral forks, hosting
 repos) and then `LeaseDriver.DeallocateLease(org, repo)`. Cleanup changes the
 slot repo and deletes repos by name, and the name may have been taken over by
-another holder (a lessee that outlived the slot GC deadline, for example). So
-the hook first sets `World.LeaseOwned` from the driver's `install.LeaseVerifier`
-(`StillOwnsLease`, the same ownership check the release uses). `CleanupScenario`
+another holder (a lessee that outlived the slot GC deadline, for example). The
+ownership check `World.LeaseOwned` (the driver's `install.LeaseVerifier`
+`StillOwnsLease`, the same ownership check the release uses) is installed when
+the scenario acquires its leased repository (`givenEnrolledTestRepository`), so
+guarded step-time mutations run with the check in place while the scenario
+runs, and the hook reinstalls it for cleanup. `CleanupScenario`
 checks it before every mutation and every cleanup retry, and the forge client
 checks it again before resending a request after a rate-limit wait. A lost
-lease, or one that cannot be verified, skips the mutation and logs why. A
+lease, or one that cannot be verified, fails a guarded step-time write, and
+skips a cleanup mutation, logging why. A
 `LeaseDriver` that does not implement `LeaseVerifier` is treated as
 unverifiable. Local cleanup (mock servers, artifact directories) still runs,
 and the lease is still released. `DeallocateLease` runs after
@@ -1139,7 +1198,7 @@ Scenarios that never lease a repo (for example the CLI mint status scenarios) st
 
 **Credential context separation:** The suite's e2e installation token and dispatch's per-repo `GITHUB_TOKEN` are distinct credential contexts with independent permission propagation graphs. After a pool repo is deleted and recreated, the suite can confirm the repo exists (via `GetRepo`), but it **cannot** observe or predict when dispatch-side collaborator permissions will be ready. Do not add `GetCollaboratorPermission` polling to the suite-side readiness checks — the suite's token resolves permissions through a different GitHub subsystem than dispatch's token. See the [package doc comment](../../../pkg/behaviourtest/drivers/install/doc.go) for details and the empirical evidence from [#6701](https://github.com/fullsend-ai/fullsend/issues/6701).
 
-**Suite duration:** Because each lease of `test-repo-NN` pays create + `github setup` (not only the first use in a run), serial godog suites take longer than a shared-repo model. CI budgets **45 minutes per `go test` attempt** and **90 minutes for the behaviour job** so one infrastructure-classified retry fits (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
+**Suite duration:** Because each lease of `test-repo-NN` pays create + `github setup` (not only the first use in a run), serial godog suites take longer than a shared-repo model. CI budgets **45 minutes per `go test` attempt** and **100 minutes for the behaviour job** so one infrastructure-classified retry fits (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
 
 Runner env (defaults shown):
 
@@ -1254,7 +1313,7 @@ single unsuffixed STAGE org use the same code path.
   leases plus a 15-minute margin. That limit is the Makefile `go test -timeout
   45m`, which panics the test binary, so a slot repository, which never
   outlives the process that claimed it, cannot be live 45 minutes past its
-  claim. The `behaviour` and `playback` jobs' `timeout-minutes: 90` in
+  claim. The `behaviour` and `playback` jobs' `timeout-minutes: 100` in
   `e2e.yml` exceeds it because one [infrastructure-classified
   retry](#failure-classification-and-infrastructure-retry) runs a second,
   sequential `go test` process after the first exits — each attempt keeps
@@ -1263,7 +1322,8 @@ single unsuffixed STAGE org use the same code path.
   deadline would not stop a step, so it is not the bound. The margin covers
   requests still in flight when a job is killed, and clock skew.
   `TestSlotReclaimAgeCoversJobLimits` fails if the per-attempt `-timeout`
-  rises above 45 minutes, or a job budget past the two attempts it may run.
+  rises above 45 minutes, or a job budget past the two attempts it may run
+  plus 10 minutes of setup, redaction and upload overhead.
   Raise the bound in `slotgc.go` together with them, and do not run the
   suites with a longer or disabled `-timeout` against shared orgs.
 - **One collector per org.** The lease is `collector-lease.json` in the
@@ -1814,7 +1874,7 @@ on top of the 2-minute log-collection budget. Total grace wait time across
 the test process is bounded at about 6 minutes
 ([Dispatch diagnostics](#dispatch-diagnostics)).
 
-Current budget: **45 minutes per `go test` attempt** and **90 minutes for the CI job**. The job budget carries one [infrastructure-classified retry](#failure-classification-and-infrastructure-retry): both Make targets run through `scripts/run-with-infra-retry.sh`, and a retried run executes a second `go test`, for the failed scenarios only, with its own 45-minute `-timeout`. The wrapper refuses the retry when attempt 1 ran longer than `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` (2400 in CI), so attempt 2 always has 45 minutes left in the job. Keep `go test -timeout` at or below 45 minutes — it is the per-attempt bound the [repo-slot GC](#repo-slot-gc) age guarantee rests on — and never above the job's `timeout-minutes`, or the Go process is killed mid-test with no artifact collection. If adding scenarios that lease additional repos (or increase reuse of the 12-slot pool), verify that the total provisioning overhead plus test execution time fits within one attempt's budget. The [GitHub mint scope scenarios](#github-mint-scope-scenarios) and the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios) lease one repo per Examples row. The same rule applies to the `playback-test` target and to any CI job that runs it.
+Current budget: **45 minutes per `go test` attempt** and **100 minutes for the CI job**. The job budget carries one [infrastructure-classified retry](#failure-classification-and-infrastructure-retry): both Make targets run through `scripts/run-with-infra-retry.sh`, and a retried run executes a second `go test`, for the failed scenarios only, with its own 45-minute `-timeout`. The wrapper refuses the retry when attempt 1 ran longer than `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` (3000 in CI), so attempt 2 always has 45 minutes left in the job. Keep `go test -timeout` at or below 45 minutes — it is the per-attempt bound the [repo-slot GC](#repo-slot-gc) age guarantee rests on — and never above the job's `timeout-minutes`, or the Go process is killed mid-test with no artifact collection. If adding scenarios that lease additional repos (or increase reuse of the 12-slot pool), verify that the total provisioning overhead plus test execution time fits within one attempt's budget. The [GitHub mint scope scenarios](#github-mint-scope-scenarios) and the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios) lease one repo per Examples row. The same rule applies to the `playback-test` target and to any CI job that runs it.
 
 
 Reference: [`.github/workflows/e2e.yml`](../../../.github/workflows/e2e.yml) behaviour job `timeout-minutes` and `Makefile` `behaviour-test` target.

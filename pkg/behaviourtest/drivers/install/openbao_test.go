@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/vaultsecrets"
 )
 
@@ -546,6 +547,8 @@ func TestOpenBaoStart_RetriesStalledTunnel(t *testing.T) {
 
 	cmds := p.joined()
 	assert.Equal(t, 2, countContaining(cmds, cloudflaredImage))
+	assert.Positive(t, countContaining(cmds, "podman logs --tail "+cloudflaredScanLines+" "+b.tunnelName),
+		"the stalled tunnel's output is checked for a rate limit while waiting")
 	logIdx := slices.Index(cmds, "podman logs --tail 50 "+b.tunnelName)
 	rmIdx := slices.Index(cmds, "podman rm -f "+b.tunnelName)
 	secondIdx := slices.IndexFunc(cmds[rmIdx+1:], func(c string) bool { return strings.Contains(c, cloudflaredImage) })
@@ -563,7 +566,7 @@ func TestOpenBaoStart_RetriesStalledTunnel(t *testing.T) {
 func TestOpenBaoStart_TunnelAttemptsExhausted(t *testing.T) {
 	b, p, logs := newStalledTunnelBao(t, 0)
 	b.tunnelAttempts = 2
-	p.failOn = "logs --tail"
+	p.failOn = "logs --tail " + openBaoTunnelLogLines
 	p.failOut = "storage busy"
 	err := b.Start(context.Background())
 	require.ErrorIs(t, err, errOpenBaoPollTimeout)
@@ -581,6 +584,150 @@ func TestOpenBaoStart_TunnelAttemptsExhausted(t *testing.T) {
 	joined := strings.Join(*logs, "\n")
 	assert.Contains(t, joined, "reading "+b.tunnelName+" output after attempt 1 of 2: exit status 125")
 	assert.Contains(t, joined, b.tunnelName+" output after attempt 2 of 2:\nERR failed to request quick tunnel (tunnel 2)")
+}
+
+// quickTunnelRateLimitLine is the line cloudflared logs when Cloudflare
+// rate-limits quick tunnels.
+const quickTunnelRateLimitLine = "2026-12-09T10:00:01Z ERR Error unmarshaling QuickTunnel response: error code: 1015"
+
+// quickTunnelNoIDLine is the line cloudflared logs when the quick-tunnel
+// service returns no tunnel ID.
+const quickTunnelNoIDLine = "failed to parse quick Tunnel ID: invalid UUID length: 0"
+
+// newRateLimitedTunnelBao returns a server whose quick tunnels never
+// report a hostname and whose output shows Cloudflare's 1015 rate limit.
+// The poll interval and tunnel timeout are long, so a Start that waits
+// for either is easy to tell from one that stops at once.
+func newRateLimitedTunnelBao(t *testing.T) (*openBao, *fakePodman, *[]string) {
+	t.Helper()
+	return newFailedTunnelBao(t, quickTunnelRateLimitLine)
+}
+
+// newFailedTunnelBao is newRateLimitedTunnelBao with failureLine in
+// place of the 1015 line.
+func newFailedTunnelBao(t *testing.T, failureLine string) (*openBao, *fakePodman, *[]string) {
+	t.Helper()
+	f := newFakeBao(t)
+	f.tunnelHost = ""
+	p := &fakePodman{}
+	b, logs := newTestOpenBao(t, f, p)
+	b.pollInterval = time.Minute
+	b.tunnelTimeout = 10 * time.Minute
+	b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+		out, err := p.run(ctx, env, name, args...)
+		if err == nil && strings.HasPrefix(strings.Join(args, " "), "logs --tail") {
+			return []byte("INF Requesting new quick Tunnel on trycloudflare.com...\n" + failureLine + "\n"), nil
+		}
+		return out, err
+	}
+	return b, p, logs
+}
+
+// StartRateLimitedOpenBaoForTest runs the real Start against a quick
+// tunnel that Cloudflare rate-limited and returns its error, for the
+// classification test in the external test package.
+func StartRateLimitedOpenBaoForTest(t *testing.T) error {
+	t.Helper()
+	b, _, _ := newRateLimitedTunnelBao(t)
+	return b.Start(context.Background())
+}
+
+func TestOpenBaoStart_RateLimitedTunnelStopsAtOnce(t *testing.T) {
+	b, p, logs := newRateLimitedTunnelBao(t)
+	started := time.Now()
+	err := b.Start(context.Background())
+	assert.Less(t, time.Since(started), b.pollInterval, "Start returns within one poll interval")
+
+	require.Error(t, err)
+	assert.True(t, behaviourfail.Is(err), "a rate-limited tunnel is an infrastructure failure")
+	var infra *behaviourfail.InfraError
+	require.ErrorAs(t, err, &infra)
+	assert.Equal(t, quickTunnelRateLimitReason, infra.Reason)
+	assert.NotErrorIs(t, err, errOpenBaoPollTimeout)
+	assert.Contains(t, err.Error(), "rate-limited by Cloudflare")
+	assert.Contains(t, err.Error(), "cloudflared logged: "+quickTunnelRateLimitLine)
+
+	cmds := p.joined()
+	assert.Equal(t, 1, countContaining(cmds, cloudflaredImage), "a rate-limited tunnel is not retried")
+	assert.Equal(t, 1, countContaining(cmds, "podman logs --tail "+openBaoTunnelLogLines+" "+b.tunnelName),
+		"the tunnel output is logged once")
+	assert.Contains(t, cmds, "podman rm -f "+b.tunnelName)
+	assert.Contains(t, cmds, "podman rm -f "+b.containerName)
+	assert.False(t, b.tunnelUp)
+	assert.False(t, b.containerUp)
+	assert.Empty(t, b.Address())
+
+	joined := strings.Join(*logs, "\n")
+	assert.Equal(t, 1, strings.Count(joined, quickTunnelRateLimitLine), "the tunnel output is logged once")
+	assert.Contains(t, joined, b.tunnelName+" output after attempt 1 of 3:\n")
+	assert.NotContains(t, joined, "retrying with a new tunnel")
+}
+
+func TestOpenBaoStart_NoTunnelIDStopsAtOnce(t *testing.T) {
+	b, p, logs := newFailedTunnelBao(t, quickTunnelNoIDLine)
+	started := time.Now()
+	err := b.Start(context.Background())
+	assert.Less(t, time.Since(started), b.pollInterval, "Start returns within one poll interval")
+
+	require.Error(t, err)
+	assert.True(t, behaviourfail.Is(err), "a quick tunnel without an ID is an infrastructure failure")
+	var infra *behaviourfail.InfraError
+	require.ErrorAs(t, err, &infra)
+	assert.Equal(t, quickTunnelNoIDReason, infra.Reason)
+	assert.NotErrorIs(t, err, errOpenBaoPollTimeout)
+	assert.Contains(t, err.Error(), "got no tunnel ID from the quick-tunnel service")
+	assert.Contains(t, err.Error(), "cloudflared logged: "+quickTunnelNoIDLine)
+
+	cmds := p.joined()
+	assert.Equal(t, 1, countContaining(cmds, cloudflaredImage), "a quick tunnel without an ID is not retried")
+	assert.Contains(t, cmds, "podman rm -f "+b.tunnelName)
+	assert.False(t, b.tunnelUp)
+
+	joined := strings.Join(*logs, "\n")
+	assert.Equal(t, 1, strings.Count(joined, quickTunnelNoIDLine), "the tunnel output is logged once")
+	assert.NotContains(t, joined, "retrying with a new tunnel")
+}
+
+func TestQuickTunnelServiceFailed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		line, failure, reason string
+	}{
+		"rate limit":   {quickTunnelRateLimitLine, "rate-limited by Cloudflare", quickTunnelRateLimitReason},
+		"no tunnel ID": {quickTunnelNoIDLine, "got no tunnel ID from the quick-tunnel service", quickTunnelNoIDReason},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged := "INF Requesting new quick Tunnel on trycloudflare.com...\n" + tc.line + "\n"
+			run := func(context.Context, []string, string, ...string) ([]byte, error) {
+				return []byte(logged), nil
+			}
+			out, err := quickTunnelServiceFailed(context.Background(), run, "bt-tunnel")
+			require.Error(t, err)
+			assert.Equal(t, logged, string(out))
+			var infra *behaviourfail.InfraError
+			require.ErrorAs(t, err, &infra)
+			assert.Equal(t, tc.reason, infra.Reason)
+			assert.Contains(t, err.Error(), "cloudflared quick tunnel "+tc.failure+", not retrying; cloudflared logged: "+tc.line)
+		})
+	}
+	t.Run("output without a service failure", func(t *testing.T) {
+		run := func(context.Context, []string, string, ...string) ([]byte, error) {
+			return []byte("ERR failed to request quick tunnel: error code: 1033\nERR failed to parse response\n"), nil
+		}
+		out, err := quickTunnelServiceFailed(context.Background(), run, "bt-tunnel")
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "1033")
+	})
+	t.Run("unreadable output", func(t *testing.T) {
+		var got []string
+		run := func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+			got = append([]string{name}, args...)
+			return []byte(quickTunnelRateLimitLine), errors.New("exit status 125")
+		}
+		out, err := quickTunnelServiceFailed(context.Background(), run, "bt-tunnel")
+		require.NoError(t, err, "a failed read leaves the wait to its timeout")
+		assert.Nil(t, out)
+		assert.Equal(t, []string{"podman", "logs", "--tail", cloudflaredScanLines, "bt-tunnel"}, got)
+	})
 }
 
 func TestOpenBaoStart_StalledTunnelRemovalFailure(t *testing.T) {

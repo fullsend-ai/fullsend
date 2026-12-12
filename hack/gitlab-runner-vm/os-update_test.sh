@@ -653,7 +653,7 @@ LIBEXEC="${WORK_DIR}/libexec/os-update.sh"
 INSTALL_STATE="${WORK_DIR}/install-state"
 
 # The assignments below override setup.sh globals read by install_os_update.
-# shellcheck disable=SC2034
+# shellcheck disable=SC2034,SC2030
 run_install() {
   INSTALL_RC=0
   INSTALL_OUT=$(
@@ -730,6 +730,206 @@ if [ "${INSTALL_RC}" -eq 0 ] && printf '%s' "${INSTALL_OUT}" | grep -Fq -- '--re
   pass "install_os_update tells the operator how to release a held runner"
 else
   fail "held-runner hint missing: ${INSTALL_OUT}"
+fi
+
+echo "== setup.sh restore_drain_shutdown_timeout (#10211) =="
+RESTORE_STATE="${WORK_DIR}/restore-state"
+RESTORE_CONFIG="${WORK_DIR}/restore-config.toml"
+RESTORE_ORIG="${RESTORE_STATE}/os-update.shutdown-timeout.orig"
+RESTORE_HOLD="${RESTORE_STATE}/os-update.hold"
+RESTORE_LOCK="${WORK_DIR}/restore-os-update.lock"
+# os-update.sh's fixture config, used by the end-to-end case below (run_restore
+# overrides CONFIG_TOML only inside its subshell).
+UPDATE_CONFIG="${CONFIG_TOML}"
+
+# The assignments below override setup.sh globals read by the function, in a
+# subshell, as run_install does.
+# shellcheck disable=SC2034,SC2030,SC2031
+run_restore() {
+  RESTORE_RC=0
+  RESTORE_OUT=$(
+    export PATH="${SHIM_DIR}:${PATH}"
+    # shellcheck source=setup.sh
+    source "${SETUP}"
+    CONFIG_TOML="${RESTORE_CONFIG}"
+    OS_UPDATE_STATE_DIR="${RESTORE_STATE}"
+    OS_UPDATE_LOCK_FILE="${RESTORE_LOCK}"
+    restore_drain_shutdown_timeout 2>&1
+  ) || RESTORE_RC=$?
+}
+
+# A config as a deferred drain leaves it: the raised value first.
+write_restore_config() {
+  cat > "${RESTORE_CONFIG}" <<'TOML'
+shutdown_timeout = 108000
+concurrent = 1
+
+[[runners]]
+  name = "test"
+  url = "https://gitlab.example.com"
+  token = "glrt-test"
+  executor = "custom"
+TOML
+}
+restore_body() { grep -Ev '^[[:space:]]*shutdown_timeout[[:space:]]*=' "${RESTORE_CONFIG}"; }
+
+rm -rf "${RESTORE_STATE}"; mkdir -p "${RESTORE_STATE}"
+write_restore_config
+before_body=$(restore_body)
+printf 'shutdown_timeout = 30\n' > "${RESTORE_ORIG}"
+chmod 640 "${RESTORE_CONFIG}"
+run_restore
+if [ "${RESTORE_RC}" -eq 0 ] && [ "$(head -n1 "${RESTORE_CONFIG}")" = "shutdown_timeout = 30" ] \
+  && [ "$(grep -c 'shutdown_timeout' "${RESTORE_CONFIG}")" -eq 1 ] \
+  && [ "$(restore_body)" = "${before_body}" ] && [ ! -e "${RESTORE_ORIG}" ]; then
+  pass "a leftover drain shutdown_timeout is restored to the saved original"
+else
+  fail "saved shutdown_timeout not restored (rc=${RESTORE_RC}): ${RESTORE_OUT} | $(tr '\n' '|' < "${RESTORE_CONFIG}")"
+fi
+
+if [ "$(stat -c '%a' "${RESTORE_CONFIG}")" = "640" ] \
+  && ! ls "${RESTORE_CONFIG}".?????? >/dev/null 2>&1; then
+  pass "the restored config keeps its mode and leaves no temp file beside it"
+else
+  fail "restored config lost its mode or left a temp file: $(stat -c '%a' "${RESTORE_CONFIG}") $(find "$(dirname "${RESTORE_CONFIG}")" -maxdepth 1 -name "$(basename "${RESTORE_CONFIG}")*" | tr '\n' ' ')"
+fi
+
+cp "${RESTORE_CONFIG}" "${WORK_DIR}/restored.toml"
+run_restore
+if [ "${RESTORE_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/restored.toml" "${RESTORE_CONFIG}" \
+  && printf '%s' "${RESTORE_OUT}" | grep -Fq 'no saved shutdown_timeout to restore'; then
+  pass "restore re-run is a no-op"
+else
+  fail "restore re-run changed the config (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+
+write_restore_config
+printf '\n' > "${RESTORE_ORIG}"
+run_restore
+if [ "${RESTORE_RC}" -eq 0 ] && ! grep -q 'shutdown_timeout' "${RESTORE_CONFIG}" \
+  && [ "$(restore_body)" = "${before_body}" ] && [ ! -e "${RESTORE_ORIG}" ]; then
+  pass "the raised shutdown_timeout is removed when none was set before the drain"
+else
+  fail "unset original not restored (rc=${RESTORE_RC}): ${RESTORE_OUT} | $(tr '\n' '|' < "${RESTORE_CONFIG}")"
+fi
+
+write_restore_config
+cp "${RESTORE_CONFIG}" "${WORK_DIR}/failed-install.toml"
+printf 'shutdown_timeout = 30\n' > "${RESTORE_ORIG}"
+FAIL_MV_DIR="${WORK_DIR}/fail-mv"
+mkdir -p "${FAIL_MV_DIR}"
+printf '#!/bin/sh\nexit 1\n' > "${FAIL_MV_DIR}/mv"
+chmod +x "${FAIL_MV_DIR}/mv"
+SHIM_DIR_SAVED="${SHIM_DIR}"
+SHIM_DIR="${FAIL_MV_DIR}:${SHIM_DIR}"
+run_restore
+SHIM_DIR="${SHIM_DIR_SAVED}"
+if [ "${RESTORE_RC}" -ne 0 ] && cmp -s "${WORK_DIR}/failed-install.toml" "${RESTORE_CONFIG}" \
+  && [ -e "${RESTORE_ORIG}" ] && ! ls "${RESTORE_CONFIG}".?????? >/dev/null 2>&1; then
+  pass "a failed install leaves config.toml, the saved timeout and no temp file"
+else
+  fail "failed install damaged state (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+rm -f "${RESTORE_ORIG}"
+
+write_restore_config
+cp "${RESTORE_CONFIG}" "${WORK_DIR}/held.toml"
+printf 'shutdown_timeout = 30\n' > "${RESTORE_ORIG}"
+: > "${RESTORE_HOLD}"
+run_restore
+rm -f "${RESTORE_HOLD}"
+if [ "${RESTORE_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/held.toml" "${RESTORE_CONFIG}" \
+  && [ -e "${RESTORE_ORIG}" ] && printf '%s' "${RESTORE_OUT}" | grep -Fq 'left unchanged'; then
+  pass "shutdown_timeout is left to os-update.sh while the hold file exists"
+else
+  fail "restore ran during a drain/hold (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+
+rm -f "${RESTORE_ORIG}"
+
+# An os-update.sh run holds the lock for its whole run, including the busy wait
+# before a drain: setup.sh must not rewrite config.toml or delete the saved
+# original under it, and must restore once the lock is free.
+write_restore_config
+cp "${RESTORE_CONFIG}" "${WORK_DIR}/locked.toml"
+printf 'shutdown_timeout = 30\n' > "${RESTORE_ORIG}"
+exec {HOLD_LOCK_FD}> "${RESTORE_LOCK}"
+flock -n "${HOLD_LOCK_FD}"
+run_restore
+exec {HOLD_LOCK_FD}>&-
+if [ "${RESTORE_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/locked.toml" "${RESTORE_CONFIG}" \
+  && [ -e "${RESTORE_ORIG}" ] && printf '%s' "${RESTORE_OUT}" | grep -Fq 'left unchanged'; then
+  pass "shutdown_timeout is left to an os-update.sh run that holds the lock"
+else
+  fail "restore ran while os-update.sh held the lock (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+run_restore
+if [ "${RESTORE_RC}" -eq 0 ] && [ "$(head -n1 "${RESTORE_CONFIG}")" = "shutdown_timeout = 30" ] \
+  && [ ! -e "${RESTORE_ORIG}" ]; then
+  pass "restore proceeds once the os-update.sh lock is released"
+else
+  fail "restore did not run after the lock was released (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+rm -f "${RESTORE_ORIG}"
+
+# On a fresh VM the lock does not exist and setup.sh runs as the runner user
+# under umask 077; sudo keeps that umask, so a bare touch would leave the lock
+# root-owned 0600 and the runner user's read-only open would be denied. The
+# sudo shim applies umask 077 to model that, and the lock must end up readable.
+UMASK_SUDO_DIR="${WORK_DIR}/umask-sudo"
+mkdir -p "${UMASK_SUDO_DIR}"
+printf '#!/bin/sh\numask 077\nexec "$@"\n' > "${UMASK_SUDO_DIR}/sudo"
+chmod +x "${UMASK_SUDO_DIR}/sudo"
+write_restore_config
+printf 'shutdown_timeout = 30\n' > "${RESTORE_ORIG}"
+rm -f "${RESTORE_LOCK}"
+SHIM_DIR_SAVED="${SHIM_DIR}"
+SHIM_DIR="${UMASK_SUDO_DIR}:${SHIM_DIR}"
+run_restore
+SHIM_DIR="${SHIM_DIR_SAVED}"
+if [ "${RESTORE_RC}" -eq 0 ] && [ "$(stat -c '%a' "${RESTORE_LOCK}")" = "644" ] \
+  && [ "$(head -n1 "${RESTORE_CONFIG}")" = "shutdown_timeout = 30" ]; then
+  pass "an absent lock is created readable under sudo's umask 077"
+else
+  fail "lock not readable after creation under umask 077 (rc=${RESTORE_RC}, mode=$(stat -c '%a' "${RESTORE_LOCK}" 2>/dev/null)): ${RESTORE_OUT}"
+fi
+rm -f "${RESTORE_ORIG}"
+
+write_restore_config
+cp "${RESTORE_CONFIG}" "${WORK_DIR}/operator.toml"
+run_restore
+if [ "${RESTORE_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/operator.toml" "${RESTORE_CONFIG}"; then
+  pass "a shutdown_timeout with no saved original is left alone"
+else
+  fail "restore changed shutdown_timeout without a saved original (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+
+write_restore_config
+printf 'concurrent = 99\n' > "${RESTORE_ORIG}"
+run_restore
+if [ "${RESTORE_RC}" -ne 0 ] && cmp -s "${WORK_DIR}/operator.toml" "${RESTORE_CONFIG}" \
+  && [ -e "${RESTORE_ORIG}" ] && printf '%s' "${RESTORE_OUT}" | grep -Fq 'does not hold a shutdown_timeout line'; then
+  pass "an unexpected saved original is refused without changing config.toml"
+else
+  fail "restore accepted a bad saved original (rc=${RESTORE_RC}): ${RESTORE_OUT}"
+fi
+rm -f "${RESTORE_ORIG}"
+
+# End to end with os-update.sh's own save: a deferred drain leaves the raised
+# value, and setup.sh's restore brings back exactly what os-update.sh saved.
+reset_fixtures
+printf 'shutdown_timeout = 45\n' | cat - "${UPDATE_CONFIG}" > "${UPDATE_CONFIG}.new"
+mv "${UPDATE_CONFIG}.new" "${UPDATE_CONFIG}"
+cp "${UPDATE_CONFIG}" "${WORK_DIR}/pre-drain.toml"
+DNF_CHECK_RC=100 QUIT_KEEPS_RUNNING=1 FULLSEND_OS_UPDATE_DRAIN_TIMEOUT_SEC=0 run_update
+deferred_value=$(grep -E '^shutdown_timeout' "${UPDATE_CONFIG}" || true)
+RESTORE_CONFIG="${UPDATE_CONFIG}" RESTORE_STATE="${STATE_DIR}" run_restore
+if [ "${deferred_value}" = "shutdown_timeout = 86400" ] && [ "${RESTORE_RC}" -eq 0 ] \
+  && cmp -s "${WORK_DIR}/pre-drain.toml" "${UPDATE_CONFIG}" \
+  && [ ! -e "${STATE_DIR}/os-update.shutdown-timeout.orig" ]; then
+  pass "restore undoes the shutdown_timeout a deferred os-update.sh drain left raised"
+else
+  fail "restore did not undo a deferred drain (left '${deferred_value}', rc=${RESTORE_RC}): ${RESTORE_OUT} | $(tr '\n' '|' < "${UPDATE_CONFIG}")"
 fi
 
 RANDOM_TIMES=$(
