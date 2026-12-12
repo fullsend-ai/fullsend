@@ -44,6 +44,13 @@ export PODMAN_LOG PS_A_FILE IMAGES_FILE DIGEST_IMAGES_FILE IN_USE_FILE \
   IMAGE_IDS_FILE DF_FREE_FILE
 
 mkdir -p "${FAKE_HOME}/.config/fullsend-gitlab-runner"
+# Image-pull staging dir for the abandoned-pull cases. Exported for the whole
+# suite, so every invocation of the prune (run_prune or a direct
+# `bash "${PRUNE}"`) scans this directory and never the real /var/tmp. Only
+# the podman-info discovery case unsets it, and points PULL_TMP_INFO here.
+PULL_TMP_DIR="${FAKE_HOME}/pull-tmp"
+mkdir -p "${PULL_TMP_DIR}"
+export FULLSEND_PODMAN_PULL_TMP_DIR="${PULL_TMP_DIR}"
 
 write_podman_stub() {
   cat > "${SHIM_DIR}/podman" <<'STUB'
@@ -106,6 +113,10 @@ case "$cmd" in
     exit 0
     ;;
   container)
+    exit 0
+    ;;
+  info)
+    printf '%s\n' "${PULL_TMP_INFO:-}"
     exit 0
     ;;
   *)
@@ -900,6 +911,217 @@ else
   pass "cleanup.sh protects the job's own image and still prunes others"
 fi
 rm -f "${FAKE_HOME:?}/.local/lib/fullsend/podman-prune.sh" "${SHIM_DIR:?}/systemctl" "${SHIM_DIR:?}/openshell"
+
+echo "== abandoned image pulls =="
+# make_pull <name> <age: old|fresh-file> — a staging dir with one layer
+# file. "old" backdates everything; "fresh-file" backdates the directories
+# but leaves the layer file just written, as during a long download.
+make_pull() {
+  local dir="${PULL_TMP_DIR}/$1"
+  mkdir -p "${dir}/layers"
+  printf 'layer' > "${dir}/layers/blob"
+  touch -t 202001010000 "${dir}/layers" "${dir}"
+  if [ "$2" = "old" ]; then
+    touch -t 202001010000 "${dir}/layers/blob"
+  fi
+}
+
+write_podman_stub
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage111 old
+make_pull container_images_storage222 fresh-file
+make_pull unrelated-dir old
+run_prune
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "abandoned-pull run should succeed (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif [ -e "${PULL_TMP_DIR}/container_images_storage111" ]; then
+  fail "abandoned pull dir was not removed: ${RUN_PRUNE_OUT}"
+elif [ ! -e "${PULL_TMP_DIR}/container_images_storage222" ]; then
+  fail "pull dir with a recently written layer was removed (pull in progress)"
+elif [ ! -e "${PULL_TMP_DIR}/unrelated-dir" ]; then
+  fail "a directory not named container_images* was removed"
+else
+  pass "removes abandoned pulls, keeps a pull still writing and unrelated dirs"
+fi
+if printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "keeping ${PULL_TMP_DIR}/container_images_storage222"; then
+  pass "logs why a pull in progress is kept"
+else
+  fail "no keep log for the pull in progress: ${RUN_PRUNE_OUT}"
+fi
+
+# A configured directory containing .. is scanned and removed under the
+# path it resolves to, and the resolution is logged.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage555 old
+mkdir -p "${PULL_TMP_DIR}/sub"
+run_prune_env FULLSEND_PODMAN_PULL_TMP_DIR="${PULL_TMP_DIR}/sub/.."
+resolved_pull_tmp=$(realpath -e -- "${PULL_TMP_DIR}")
+if [ -e "${PULL_TMP_DIR}/container_images_storage555" ]; then
+  fail "abandoned pull under a .. path was not removed: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "removing abandoned image pull ${resolved_pull_tmp}/container_images_storage555"; then
+  fail "removal was not logged under the resolved path ${resolved_pull_tmp}: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "resolves to ${resolved_pull_tmp}"; then
+  fail "the resolution of a .. path was not logged: ${RUN_PRUNE_OUT}"
+else
+  pass "a configured pull directory with .. is resolved before scanning, and logged"
+fi
+rmdir "${PULL_TMP_DIR}/sub"
+
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage333 old
+printf 'runner-42|running\n' > "${PS_A_FILE}"
+run_prune
+if [ -e "${PULL_TMP_DIR}/container_images_storage333" ]; then
+  fail "abandoned pull was kept while a job was in flight: ${RUN_PRUNE_OUT}"
+elif logged 'container prune' || logged 'rmi'; then
+  fail "in-flight job still ran container/image prune: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "an in-flight job still gets abandoned pulls removed, but skips the rest"
+fi
+
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+OUTSIDE=$(mktemp -d)
+make_pull keep-target old
+mv "${PULL_TMP_DIR}/keep-target" "${OUTSIDE}/target"
+ln -s "${OUTSIDE}/target" "${PULL_TMP_DIR}/container_images_storage444"
+run_prune
+if [ ! -e "${OUTSIDE}/target/layers/blob" ]; then
+  fail "a symlink named container_images* led prune to remove its target"
+else
+  pass "a symlink named container_images* is not followed"
+fi
+rm -rf "${OUTSIDE}"
+
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage555 old
+RUN_PRUNE_RC=0
+RUN_PRUNE_OUT=$(FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
+  FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=soon \
+  bash "${PRUNE}") || RUN_PRUNE_RC=$?
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "invalid max age should not fail the prune (rc=${RUN_PRUNE_RC})"
+elif [ ! -e "${PULL_TMP_DIR}/container_images_storage555" ]; then
+  fail "invalid max age still removed a pull dir"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'must be a positive integer'; then
+  fail "invalid max age not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "an invalid max age skips abandoned-pull removal and says why"
+fi
+
+# Empty is invalid too: the default applies only when the variable is unset.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage556 old
+RUN_PRUNE_RC=0
+RUN_PRUNE_OUT=$(FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
+  FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN='' \
+  bash "${PRUNE}") || RUN_PRUNE_RC=$?
+if [ ! -e "${PULL_TMP_DIR}/container_images_storage556" ]; then
+  fail "an empty max age fell back to the default and removed a pull dir"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'must be a positive integer (got: )'; then
+  fail "an empty max age was not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "an empty max age skips abandoned-pull removal, like any invalid value"
+fi
+
+# A direct invocation, with no per-call override, still uses the exported
+# fixture directory: the suite must never fall back to the real /var/tmp.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage888 old
+FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 bash "${PRUNE}" > /dev/null 2>&1 || true
+if [ -e "${PULL_TMP_DIR}/container_images_storage888" ]; then
+  fail "a direct prune invocation did not use the exported fixture dir"
+else
+  pass "a direct prune invocation scans the fixture dir, never the real /var/tmp"
+fi
+
+# A find that fails while checking a directory must keep it: its empty
+# answer may hide a recent file. The shim fails only for that directory and
+# hands every other call to the real find.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage777 old
+REAL_FIND=$(command -v find)
+cat > "${SHIM_DIR}/find" <<STUB
+#!/bin/sh
+case "\$1" in
+  */container_images_storage777) echo "find: permission denied" >&2; exit 1 ;;
+esac
+exec "${REAL_FIND}" "\$@"
+STUB
+chmod +x "${SHIM_DIR}/find"
+run_prune
+rm -f "${SHIM_DIR}/find"
+if [ ! -e "${PULL_TMP_DIR}/container_images_storage777" ]; then
+  fail "a pull dir find could not check was removed: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'could not check it for recent changes'; then
+  fail "a find failure was not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "a pull dir find cannot fully check is kept, and the run says why"
+fi
+
+# An age below the floor is raised to it: a pull silent for 5 minutes (a
+# stall, not abandonment) survives FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=1.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+mkdir -p "${PULL_TMP_DIR}/container_images_storage999/layers"
+printf 'layer' > "${PULL_TMP_DIR}/container_images_storage999/layers/blob"
+touch -d '5 minutes ago' "${PULL_TMP_DIR}/container_images_storage999/layers/blob" \
+  "${PULL_TMP_DIR}/container_images_storage999/layers" "${PULL_TMP_DIR}/container_images_storage999"
+RUN_PRUNE_RC=0
+RUN_PRUNE_OUT=$(FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
+  FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=1 \
+  bash "${PRUNE}") || RUN_PRUNE_RC=$?
+if [ ! -e "${PULL_TMP_DIR}/container_images_storage999" ]; then
+  fail "a pull silent for 5 minutes was removed with a 1-minute max age: ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq 'is below 30'; then
+  fail "raising a too-short max age was not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "a max age below 30 minutes is raised to 30, so a stalled pull is kept"
+fi
+
+# A staging root that cannot be listed is reported, and the prune goes on.
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+REAL_FIND=$(command -v find)
+cat > "${SHIM_DIR}/find" <<STUB
+#!/bin/sh
+if [ "\$1" = "${PULL_TMP_DIR}" ]; then echo "find: '${PULL_TMP_DIR}': Permission denied" >&2; exit 1; fi
+exec "${REAL_FIND}" "\$@"
+STUB
+chmod +x "${SHIM_DIR}/find"
+run_prune
+rm -f "${SHIM_DIR}/find"
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "a failed staging scan failed the prune (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "could not fully list ${PULL_TMP_DIR}"; then
+  fail "a failed staging scan was not reported: ${RUN_PRUNE_OUT}"
+elif ! logged 'image prune'; then
+  fail "a failed staging scan stopped the image prune: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "a staging root that cannot be listed is reported, and the prune continues"
+fi
+
+# Without the override the directory comes from podman info's
+# ImageCopyTmpDir (the stub answers with PULL_TMP_INFO).
+reset_prune_fixtures
+rm -rf "${PULL_TMP_DIR:?}"/*
+make_pull container_images_storage666 old
+RUN_PRUNE_RC=0
+RUN_PRUNE_OUT=$(env -u FULLSEND_PODMAN_PULL_TMP_DIR PULL_TMP_INFO="${PULL_TMP_DIR}" \
+  FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
+  bash "${PRUNE}") || RUN_PRUNE_RC=$?
+if [ -e "${PULL_TMP_DIR}/container_images_storage666" ]; then
+  fail "pull dir under podman info's ImageCopyTmpDir was not removed: ${RUN_PRUNE_OUT}"
+else
+  pass "finds the staging dir through podman info's ImageCopyTmpDir"
+fi
 
 echo "== install_podman_prune =="
 # Reuse setup_test.sh's pattern: source setup.sh and call the function with
