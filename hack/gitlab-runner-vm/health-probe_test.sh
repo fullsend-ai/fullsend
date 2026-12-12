@@ -363,7 +363,7 @@ run_probe
 expect pull_tmp OK "1 abandoned image pull dir(s)" "a small abandoned pull is counted but OK"
 
 FULLSEND_HEALTH_PULL_TMP_WARN_GIB=0 run_probe
-expect pull_tmp WARN "removed only at boot" "abandoned pulls over the threshold warn"
+expect pull_tmp WARN "podman-prune.sh should have removed them" "abandoned pulls over the threshold warn"
 
 reset_fixture
 mkdir -p "${WORK}/vartmp/container_images_storage456"

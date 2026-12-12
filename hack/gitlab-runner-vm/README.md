@@ -828,9 +828,13 @@ jobs created since, which the check does see. See the header of
 Podman stages each image pull in a `container_images*` directory under
 `/var/tmp`. When a pull is killed part-way, for example because the job
 was cancelled during prepare, the directory stays behind: about 2 GiB for
-the runner image. `podman-prune.sh` does not remove these directories, and
-Fedora's tmpfiles rule for them (`R! /var/tmp/container_images*`) runs only
-at boot, so they pile up on a VM that rarely reboots.
+the runner image. `podman-prune.sh` removes them once no file in them has
+changed for `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` minutes (see
+[Disk / image prune](#disk--image-prune)); Fedora's tmpfiles rule for them
+(`R! /var/tmp/container_images*`) runs only at boot. So if `pull_tmp` finds
+them, the prune is not removing them: the VM's `setup.sh` predates that
+step (re-run it per [Upgrading an existing fleet](#upgrading-an-existing-fleet)),
+or the prune timer is failing (see `podman_prune`).
 
 `pull_tmp` looks in the directory the runner user's Podman reports as its
 `ImageCopyTmpDir` (`/var/tmp` unless configured otherwise). It counts a

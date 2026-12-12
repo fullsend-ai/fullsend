@@ -26,7 +26,7 @@
 #                   and its service has not failed
 #   disk            free space on /
 #   pull_tmp        the runner user's abandoned Podman image pulls in
-#                   /var/tmp, which Fedora removes only at boot
+#                   /var/tmp, which podman-prune.sh should have removed
 #   podman          rootless podman works as the runner user
 #   secret_store    Podman's secrets.json and filedriver/secretsdata.json are
 #                   absent or non-empty valid JSON
@@ -397,8 +397,9 @@ check_leftovers() {
 # check_pull_tmp — Podman stages each image pull in a container_images*
 # directory under /var/tmp. A pull that is killed part-way (for example when
 # a job is cancelled during prepare) leaves its directory behind, ~2 GiB for
-# the runner image, and Fedora's tmpfiles rule for it
-# (R! /var/tmp/container_images*) runs only at boot. A directory counts as
+# the runner image. Fedora's tmpfiles rule for it
+# (R! /var/tmp/container_images*) runs only at boot, so podman-prune.sh
+# removes them; finding one here means that has not happened. A directory counts as
 # abandoned on the same test podman-prune.sh uses to remove it: owned by the
 # runner user, a real directory (not a symlink), and no file in it changed
 # for PULL_TMP_MIN_AGE_SEC. The newest file decides, not the directory's own
@@ -445,7 +446,7 @@ print(count, total, int((now - oldest) // 86400))
   if [ "${count}" -eq 0 ]; then
     report pull_tmp OK "no abandoned image pulls in ${PULL_TMP_DIR}"
   elif [ "${bytes}" -ge $((PULL_TMP_WARN_GIB * 1073741824)) ]; then
-    report pull_tmp WARN "${count} abandoned image pull dir(s) in ${PULL_TMP_DIR} use ${gib} GiB (unchanged for ${oldest_days}d at most); removed only at boot — see README 'Abandoned image pulls'"
+    report pull_tmp WARN "${count} abandoned image pull dir(s) in ${PULL_TMP_DIR} use ${gib} GiB (unchanged for ${oldest_days}d at most); podman-prune.sh should have removed them — re-run setup.sh if it predates that, see README 'Abandoned image pulls'"
   else
     report pull_tmp OK "${count} abandoned image pull dir(s), ${gib} GiB"
   fi
