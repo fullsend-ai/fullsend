@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -492,4 +493,32 @@ func TestVerifyRecord(t *testing.T) {
 	notJSON := "{"
 	_, err = VerifyRecord("s3cret", "acme/widgets", notJSON, SignRecord("s3cret", "acme/widgets", expires, []byte(notJSON)), before)
 	assert.ErrorContains(t, err, "parse signed record")
+}
+
+// TestDocsStateTheLimits keeps the `fullsend poll` row of docs/cli/README.md
+// and the Jira guide on the dispatcher's two limits: a change to either
+// constant fails here until both documents say the new number.
+func TestDocsStateTheLimits(t *testing.T) {
+	require.Zero(t, RecordValidity%time.Hour, "the documents state RecordValidity in whole hours")
+	inputs := fmt.Sprintf("may take at most %d,%03d bytes", maxDispatchInputs/1000, maxDispatchInputs%1000)
+	hours := int(RecordValidity / time.Hour)
+	for doc, phrases := range map[string][]string{
+		filepath.Join("..", "..", "docs", "cli", "README.md"): {
+			inputs, fmt.Sprintf("refuses a record signed more than %d hours earlier", hours),
+		},
+		filepath.Join("..", "..", "docs", "guides", "user", "jira-integration.md"): {
+			inputs,
+			fmt.Sprintf("%d hours after the poll signs the record", hours),
+			fmt.Sprintf("%d hours after the poll signs it", hours),
+			fmt.Sprintf("within %d hours of the poll", hours),
+		},
+	} {
+		raw, err := os.ReadFile(doc)
+		require.NoError(t, err)
+		// The guide wraps its lines, some of them in a block quote.
+		text := strings.Join(strings.Fields(strings.ReplaceAll(string(raw), "\n>", "\n")), " ")
+		for _, want := range phrases {
+			assert.True(t, strings.Contains(text, want), "%s does not say %q", doc, want)
+		}
+	}
 }

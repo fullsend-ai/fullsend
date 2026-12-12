@@ -3,6 +3,8 @@ package repos
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -40,6 +42,10 @@ type jiraPollRequest struct {
 	// The GitHub caller forwards those in scaffold.JiraAuthorizationSecrets
 	// to the poll job and cannot pass any other. Only meaningful for Ensure.
 	AuthorizationEnv []string
+	// DirectDispatch selects the GitHub caller of the direct path (#9746),
+	// which the pinned reusable-poll-jira.yml supports. Only meaningful for
+	// Ensure.
+	DirectDispatch bool
 	// Warn reports a problem that does not fail the run, such as a list
 	// variable the managed caller cannot pass. It is nil when nothing
 	// listens.
@@ -125,6 +131,9 @@ type jiraPollState struct {
 	// authEnv names the environment variables the effective jira
 	// authorization lists read with groups_from and accounts_from, sorted.
 	authEnv []string
+	// directDispatch reports that the reusable poll workflow at the GitHub
+	// caller's ref has the direct path (see checkGitHubJiraPollWorkflow).
+	directDispatch bool
 }
 
 // jiraTokenSecrets and jiraOAuthSecrets are the two mutually exclusive Jira
@@ -454,8 +463,9 @@ func jiraSecretValues(cfg ConvergeConfig) map[string]string {
 // convergeJiraPoll converges the repository's Jira polling to its effective
 // Jira discovery setting (see effectiveJiraPollState): a Jira entity source
 // with discovery enabled, including the source normalized in memory from
-// tracker.jira with poll.enabled: true. Enabled: the supplied credential secrets are
-// written (an omitted flag keeps the existing secret), existing secrets of
+// tracker.jira with poll.enabled: true. Enabled: on the direct path
+// FULLSEND_DISPATCH_SECRET is written first when missing, then the supplied
+// credential secrets are written (an omitted flag keeps the existing secret), existing secrets of
 // the other credential set are removed (see jiraUsesOAuth), then the
 // forge's poll resources are ensured. Disabled or omitted: the forge's poll
 // resources are removed, and the credentials are left untouched because
@@ -494,6 +504,23 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 	}
 
 	var actions []ComponentAction
+	// The caller of the direct path signs and checks its records with
+	// FULLSEND_DISPATCH_SECRET, so the secret is written before the caller.
+	// It is also written before the credentials, so a failure here leaves
+	// them and the caller as they were.
+	if d.jira.directDispatch {
+		action := ensureGitHubDispatchSecret(ctx, client, resolved.Owner, resolved.Repo, cfg.DryRun)
+		actions = append(actions, action)
+		if action.Action == "error" {
+			// Without the key, every run of the caller would fail.
+			return actions
+		}
+		if action.Action == "add" && cfg.DryRun {
+			progress(repoFullName, "dry-run", "Would add secret "+forge.SecretDispatch)
+		} else if action.Action == "add" {
+			progress(repoFullName, "sync", "Set secret "+forge.SecretDispatch)
+		}
+	}
 	values := jiraSecretValues(cfg)
 	exists := map[string]bool{
 		forge.SecretJiraToken:        d.jira.tokenExists,
@@ -590,6 +617,7 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 	}
 	_, emailSupplied := values[forge.SecretJiraEmail]
 	req.EmailConfigured = !useOAuth && (d.jira.emailExists || emailSupplied)
+	req.DirectDispatch = d.jira.directDispatch
 	req.OAuthConfigured = useOAuth
 	req.AuthorizationEnv = d.jira.authEnv
 	req.Warn = func(detail string) { progress(repoFullName, "warning", detail) }
@@ -603,4 +631,39 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 		})
 	}
 	return actions
+}
+
+// ensureGitHubDispatchSecret writes FULLSEND_DISPATCH_SECRET, the key that
+// signs and checks the records of the direct path (#9746), when the
+// repository has none: 32 random bytes as hex, like the GitLab secret of the
+// same name. An existing secret is kept, because a new key would fail the
+// check of every record run already started.
+func ensureGitHubDispatchSecret(ctx context.Context, client forge.Client, owner, repo string, dryRun bool) ComponentAction {
+	action := ComponentAction{Component: "secret:" + forge.SecretDispatch}
+	exists, err := client.RepoSecretExists(ctx, owner, repo, forge.SecretDispatch)
+	if err != nil {
+		action.Action, action.Detail = "error", fmt.Sprintf("failed to check %s: %v", forge.SecretDispatch, err)
+		return action
+	}
+	if exists {
+		action.Action, action.Detail = "none", forge.SecretDispatch+" exists"
+		return action
+	}
+	if dryRun {
+		action.Action, action.Detail = "add", "would add "+forge.SecretDispatch
+		return action
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		action.Action, action.Detail = "error", fmt.Sprintf("failed to generate %s: %v", forge.SecretDispatch, err)
+		return action
+	}
+	secret := hex.EncodeToString(key)
+	if err := client.CreateRepoSecret(ctx, owner, repo, forge.SecretDispatch, secret); err != nil {
+		action.Action, action.Detail = "error", fmt.Sprintf("failed to set %s: %s", forge.SecretDispatch,
+			redactSecretValues(err.Error(), map[string]string{forge.SecretDispatch: secret}))
+		return action
+	}
+	action.Action, action.Detail = "add", "set "+forge.SecretDispatch
+	return action
 }

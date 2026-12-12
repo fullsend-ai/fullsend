@@ -264,8 +264,9 @@ func TestManagedInferenceSecrets_SharedByUninstallAndOrphanDetection(t *testing.
 	jira := []string{forge.SecretJiraToken, forge.SecretJiraEmail, forge.SecretJiraClientID, forge.SecretJiraClientSecret}
 	trace := []string{forge.SecretTraceSigningKey}
 	// Uninstall also removes the Jira polling credentials and the trace
-	// signing key (ADR 0154).
-	assert.Equal(t, slices.Concat(want, jira, trace), UninstallSecretsForForge(ForgeGitHub))
+	// signing key (ADR 0154), and on GitHub the key of the direct Jira poll
+	// path (#9746).
+	assert.Equal(t, slices.Concat(want, jira, trace, []string{forge.SecretDispatch}), UninstallSecretsForForge(ForgeGitHub))
 	// GitLab uninstall also removes the webhook fast-path credentials.
 	assert.Equal(t, slices.Concat(want, []string{forge.SecretTriggerToken, forge.SecretWebhookSecret}, jira, trace), UninstallSecretsForForge(ForgeGitLab))
 	for _, auth := range ValidInferenceAuths() {

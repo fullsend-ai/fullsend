@@ -14,8 +14,19 @@ import (
 const JiraPollCallerPath = ".github/workflows/fullsend-poll-jira.yml"
 
 // jiraPollCallerTemplate is the embedded template rendered to
-// JiraPollCallerPath.
+// JiraPollCallerPath when the pinned reusable-poll-jira.yml has no direct
+// path: the poll returns the cycle's records as one dispatch matrix.
 const jiraPollCallerTemplate = "templates/jira-poll-per-repo.yaml"
+
+// jiraPollDirectCallerTemplate is the template rendered instead when the
+// pinned reusable-poll-jira.yml declares JiraPollDirectDispatchInput: the
+// poll sends each record back to the caller as a workflow_dispatch event,
+// and the run it starts checks the record and dispatches it (#9746).
+const jiraPollDirectCallerTemplate = "templates/jira-poll-direct-per-repo.yaml"
+
+// JiraPollDirectDispatchInput is the workflow_call input of
+// reusable-poll-jira.yml that selects the direct path.
+const JiraPollDirectDispatchInput = "direct_dispatch"
 
 // JiraPollCallerMarker is the line that marks a workflow at
 // JiraPollCallerPath as Fullsend-managed. A file there without it is
@@ -65,9 +76,15 @@ func jiraPollSecretLine(name string) string {
 // ref that predates OAuth support. authorizationSecrets lists the
 // JiraAuthorizationSecrets the poll job receives; the others are omitted for
 // the same reason, so a caller whose config reads none of them is unchanged.
-// Any other name is ignored: the caller cannot forward it.
-func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured bool, authorizationSecrets []string) ([]byte, error) {
-	raw, err := FullsendRepoFile(jiraPollCallerTemplate)
+// Any other name is ignored: the caller cannot forward it. directDispatch
+// selects the caller of the direct path, which only a reusable workflow
+// that declares JiraPollDirectDispatchInput accepts.
+func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured bool, authorizationSecrets []string, directDispatch bool) ([]byte, error) {
+	template := jiraPollCallerTemplate
+	if directDispatch {
+		template = jiraPollDirectCallerTemplate
+	}
+	raw, err := FullsendRepoFile(template)
 	if err != nil {
 		return nil, fmt.Errorf("loading Jira poll caller template: %w", err)
 	}
@@ -100,7 +117,7 @@ func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured b
 	out = strings.ReplaceAll(out, "__REUSABLE_WORKFLOW__", upstreamReusableWorkflowUses("reusable-poll-jira.yml", upstream))
 	out = strings.ReplaceAll(out, "__REUSABLE_DISPATCH__", reusableDispatchUses(upstream))
 	out = strings.ReplaceAll(out, "__GH_RUNNER__", resolvedRunner(upstream))
-	return PrependManagedHeader(jiraPollCallerTemplate, []byte(out)), nil
+	return PrependManagedHeader(template, []byte(out)), nil
 }
 
 // IsManagedJiraPollCaller reports whether content is a Fullsend-managed Jira

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -366,6 +367,59 @@ func TestPollCmd_JiraRecord(t *testing.T) {
 	cmd.SetArgs([]string{"--input-driver", "jira-record", "--output", out, "--fullsend-dir", t.TempDir()})
 	require.NoError(t, cmd.ExecuteContext(context.Background()))
 	data, err := os.ReadFile(out)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"agent": "triage"`)
+}
+
+// The record's run calls the CLI the way the Check record step of the
+// reusable poll workflow does: with that step's env names and arguments.
+func TestPollCmd_JiraRecordWorkflowStep(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-poll-jira.yml"))
+	require.NoError(t, err)
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(content, &wf))
+	var env map[string]string
+	var args []string
+	for _, step := range wf.Jobs["poll"].Steps {
+		if step.Name != "Check record" {
+			continue
+		}
+		env = step.Env
+		for _, line := range strings.Split(strings.ReplaceAll(step.Run, "\\\n", " "), "\n") {
+			if f := strings.Fields(line); len(f) > 1 && f[0] == "fullsend" && f[1] == "poll" {
+				args = f[2:]
+			}
+		}
+	}
+	require.NotEmpty(t, args, "the Check record step runs fullsend poll")
+
+	clearPollEnv(t)
+	raw := `{"agent":"triage","event_type":"changelog","event_payload":{}}`
+	values := map[string]string{
+		"${{ inputs.record }}":                    raw,
+		"${{ inputs.signature }}":                 jiradispatch.SignRecord("s3cret", "acme/widgets", time.Now().Add(jiradispatch.RecordValidity), []byte(raw)),
+		"${{ secrets.FULLSEND_DISPATCH_SECRET }}": "s3cret",
+	}
+	for name, expr := range env {
+		value, ok := values[expr]
+		require.True(t, ok, "%s takes %s, which this test does not set", name, expr)
+		t.Setenv(name, value)
+	}
+	t.Setenv("GITHUB_REPOSITORY", "acme/widgets")
+	t.Chdir(t.TempDir())
+
+	cmd := newPollCmd()
+	cmd.SetArgs(args)
+	require.NoError(t, cmd.ExecuteContext(context.Background()))
+	data, err := os.ReadFile("dispatches.json")
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"agent": "triage"`)
 }

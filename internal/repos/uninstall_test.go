@@ -111,9 +111,10 @@ func TestUninstall_InstalledRepo(t *testing.T) {
 	// that never set it is not an error) so a repo that did set it
 	// doesn't keep a long-lived key around after teardown, plus the four
 	// Jira polling credentials (token, email, OAuth client ID and
-	// secret) and the trace signing key, deleted the same way.
-	if r.SecretsDeleted != 8 {
-		t.Errorf("SecretsDeleted = %d, want 8", r.SecretsDeleted)
+	// secret), the trace signing key and FULLSEND_DISPATCH_SECRET, deleted
+	// the same way.
+	if r.SecretsDeleted != 9 {
+		t.Errorf("SecretsDeleted = %d, want 9", r.SecretsDeleted)
 	}
 
 	deleted := collectDeletedPaths(client)
@@ -135,8 +136,8 @@ func TestUninstall_InstalledRepo(t *testing.T) {
 	if len(client.DeletedVariables) != 6 {
 		t.Errorf("deleted %d variables, want 6", len(client.DeletedVariables))
 	}
-	if len(client.DeletedSecrets) != 8 {
-		t.Errorf("deleted %d secrets, want 8", len(client.DeletedSecrets))
+	if len(client.DeletedSecrets) != 9 {
+		t.Errorf("deleted %d secrets, want 9", len(client.DeletedSecrets))
 	}
 	for _, ref := range client.DeletedRefs {
 		if strings.Contains(ref, poll.PollStateBranchSlash) || strings.Contains(ref, poll.PollStateBranchEvents) {
