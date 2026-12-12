@@ -153,13 +153,13 @@ func TestRunJiraPoll_DispatchWorkflow(t *testing.T) {
 	const lastCheckKey = "fullsend.poll.acme.widgets.lastCheck"
 	const jiraToken = "jira-token-for-the-screen"
 	for name, tc := range map[string]struct {
-		comment     string
+		holdsToken  bool
 		dispatchErr error
 		disabled    bool
 	}{
 		"sent":                 {},
 		"rejected":             {dispatchErr: errors.New("workflow not found")},
-		"holds the Jira token": {comment: "/fs-triage " + jiraToken},
+		"holds the Jira token": {holdsToken: true},
 		"polling disabled":     {disabled: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -170,10 +170,11 @@ func TestRunJiraPoll_DispatchWorkflow(t *testing.T) {
 			t.Setenv("FULLSEND_JIRA_TOKEN", jiraToken)
 			l := newJiraLifecycle(t, jirapoll.TargetForgeGitHub)
 			setJiraPollTracker(t, l.configDir, !tc.disabled)
-			if tc.comment == "" {
-				tc.comment = "/fs-triage"
+			if tc.holdsToken {
+				// The issue's labels are in every record it starts.
+				l.label(lifecycleDeveloper, "Dev One", jiraToken)
 			}
-			l.comment(lifecycleDeveloper, "Dev One", tc.comment)
+			l.label(lifecycleDeveloper, "Dev One", "ready-for-triage")
 
 			checkpointed := func() bool {
 				raw, err := l.client.GetEntityProperty(context.Background(), lifecycleIssueKey, lastCheckKey)
@@ -198,8 +199,8 @@ func TestRunJiraPoll_DispatchWorkflow(t *testing.T) {
 				assert.Empty(t, client.calls)
 				return
 			}
-			if tc.comment != "/fs-triage" {
-				assert.ErrorContains(t, err, "FULLSEND_JIRA_TOKEN")
+			if tc.holdsToken {
+				require.ErrorContains(t, err, "FULLSEND_JIRA_TOKEN")
 				assert.NotContains(t, err.Error(), jiraToken)
 				assert.Empty(t, client.calls, "a record holding the Jira token is not sent")
 				assert.False(t, checkpointed(), "a held issue keeps its lastCheck")
