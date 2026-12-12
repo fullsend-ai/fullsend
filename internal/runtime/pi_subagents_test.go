@@ -15,12 +15,12 @@ func TestFoldPiSubagentUsage(t *testing.T) {
 	t.Parallel()
 	const parent = "anthropic-vertex/claude-opus-4-6"
 	const child = "anthropic-vertex/claude-sonnet-4-6"
-	lines := `{"seq":1,"model":"` + child + `","provider":"anthropic-vertex","description":"security pass","durationMs":1000,"usage":{"input":100,"output":20,"cacheRead":5,"cacheWrite":3,"cost":0.25},"stopReason":"stop","isError":false}
+	lines := `{"seq":1,"model":"` + child + `","provider":"anthropic-vertex","description":"security pass","durationMs":1000,"usage":{"input":100,"output":20,"cacheRead":5,"cacheWrite":3,"reasoning":8,"cost":0.25},"stopReason":"stop","isError":false}
 not json
-{"seq":2,"model":"` + child + `","usage":{"input":10,"output":2,"cost":0.05},"stopReason":"error","isError":true}
+{"seq":2,"model":"` + child + `","usage":{"input":10,"output":2,"reasoning":1,"cost":0.05},"stopReason":"error","isError":true}
 {"seq":3,"model":"","usage":{"input":7,"output":1,"cost":0.01}}
 `
-	m := &RunMetrics{TotalCostUSD: 1.5, InputTokens: 1000, OutputTokens: 200, CacheReadInputTokens: 50, CacheCreationInputTokens: 30}
+	m := &RunMetrics{TotalCostUSD: 1.5, InputTokens: 1000, OutputTokens: 200, CacheReadInputTokens: 50, CacheCreationInputTokens: 30, ReasoningTokens: 40}
 	n, skipped := foldPiSubagentUsage([]byte(lines), parent, m)
 
 	assert.Equal(t, 3, n, "every well-formed record counts, including the failed one and the one with no model")
@@ -30,6 +30,7 @@ not json
 	assert.Equal(t, 200+20+2+1, m.OutputTokens)
 	assert.Equal(t, 50+5, m.CacheReadInputTokens)
 	assert.Equal(t, 30+3, m.CacheCreationInputTokens)
+	assert.Equal(t, 40+8+1, m.ReasoningTokens, "child reasoning lands in the run total; a record without one adds 0")
 
 	require := assert.New(t)
 	require.Equal(ModelUsage{Requests: 1, InputTokens: 1000, OutputTokens: 200, CacheReadInputTokens: 50, CacheCreationInputTokens: 30, CostUSD: 1.5},
@@ -91,10 +92,10 @@ func TestFoldPiSubagentUsage_ClampsNegativeAndNonFinite(t *testing.T) {
 	t.Parallel()
 	const parent = "anthropic-vertex/claude-opus-4-6"
 	const child = "anthropic-vertex/claude-sonnet-4-6"
-	lines := `{"seq":1,"model":"` + child + `","usage":{"input":-1000,"output":-5,"cacheRead":-7,"cacheWrite":-9,"cost":-100}}
-{"seq":2,"model":"` + child + `","usage":{"input":10,"output":2,"cacheRead":1,"cacheWrite":1,"cost":0.05}}
+	lines := `{"seq":1,"model":"` + child + `","usage":{"input":-1000,"output":-5,"cacheRead":-7,"cacheWrite":-9,"reasoning":-50,"cost":-100}}
+{"seq":2,"model":"` + child + `","usage":{"input":10,"output":2,"cacheRead":1,"cacheWrite":1,"reasoning":3,"cost":0.05}}
 `
-	m := &RunMetrics{TotalCostUSD: 2, InputTokens: 100, OutputTokens: 20, CacheReadInputTokens: 3, CacheCreationInputTokens: 4}
+	m := &RunMetrics{TotalCostUSD: 2, InputTokens: 100, OutputTokens: 20, CacheReadInputTokens: 3, CacheCreationInputTokens: 4, ReasoningTokens: 6}
 	n, skipped := foldPiSubagentUsage([]byte(lines), parent, m)
 	assert.Equal(t, 2, n)
 	assert.Zero(t, skipped)
@@ -103,6 +104,7 @@ func TestFoldPiSubagentUsage_ClampsNegativeAndNonFinite(t *testing.T) {
 	assert.Equal(t, 22, m.OutputTokens)
 	assert.Equal(t, 4, m.CacheReadInputTokens)
 	assert.Equal(t, 5, m.CacheCreationInputTokens)
+	assert.Equal(t, 6+3, m.ReasoningTokens, "a negative reasoning count cannot reduce the run total")
 	assert.Equal(t, ModelUsage{Requests: 2, InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: 1, CacheCreationInputTokens: 1, CostUSD: 0.05},
 		m.PerModelUsage[child], "the clamped record still counts as a request, with zeroed figures")
 
