@@ -19,6 +19,7 @@ To update an installed binary later, run [`fullsend self-update`](self-update.md
 | [`fullsend agent`](agent.md) | Generate a custom agent and manage agent registrations — new, add, list, set, update, remove |
 | [`fullsend github`](github.md) | Configure GitHub repos — setup and single-value config updates |
 | [`fullsend inference`](inference.md) | Manage inference credentials — GCP Workload Identity Federation for Agent Platform, OpenAI WIF enrolment for GPT on pi or codex, and `gateway status` to check an inference gateway block and its authentication |
+| [`fullsend jira`](jira.md) | Configure Jira projects for the Jira gateway — add, show, and remove repositories' grants in the `fullsend.grants` project property, and manage the gateway service account's Developers role membership |
 | [`fullsend mint`](mint.md) | Deploy and manage the OIDC token mint service |
 | [`fullsend repos`](repos.md) | Manage per-repo installations at scale via declarative manifest |
 
