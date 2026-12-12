@@ -2237,6 +2237,30 @@ func TestDoInjectClaudeMDPointer_Success(t *testing.T) {
 	assert.Contains(t, cmds[1], "CLAUDE.md")
 }
 
+// TestDoInjectClaudeMDPointer_WritesExactBytes runs the generated write
+// command in a real shell and checks the file bytes match the constant,
+// including the trailing newline.
+func TestDoInjectClaudeMDPointer_WritesExactBytes(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	dir := t.TempDir()
+	var cmds []string
+	mockExec := func(_ string, cmd string, _ time.Duration) (string, string, int, error) {
+		cmds = append(cmds, cmd)
+		return "", "", 0, nil
+	}
+
+	doInjectClaudeMDPointer("test-sandbox", dir, ui.New(io.Discard), mockExec)
+
+	require.NotEmpty(t, cmds)
+	out, err := exec.Command("sh", "-c", cmds[0]).CombinedOutput()
+	require.NoError(t, err, string(out))
+	got, err := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
+	require.NoError(t, err)
+	assert.Equal(t, claudeMDPointerContent, string(got))
+}
+
 func TestDoInjectClaudeMDPointer_WriteFails(t *testing.T) {
 	var cmds []string
 	mockExec := func(_ string, cmd string, _ time.Duration) (string, string, int, error) {
