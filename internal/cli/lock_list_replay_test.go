@@ -12,6 +12,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/fetch"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/lock"
+	"github.com/fullsend-ai/fullsend/internal/resolve"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -58,10 +59,13 @@ func TestResolveFromLock_OverlayRepinsSkillURL(t *testing.T) {
 	// An independent copy: no slice, map or pointer is shared with h.
 	want := newHarness()
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	res, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "skills[0]")
 	assert.Contains(t, err.Error(), skillURL)
+	assert.Contains(t, err.Error(), "the lock records sha256=",
+		"the list guard's pin arm is what refuses a skills re-pin")
+	assert.Equal(t, resolve.ResolveResult{}, res, "the refusal returns no partial result")
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
@@ -107,14 +111,68 @@ func TestResolveFromLock_OverlayRepinsTransitiveParentSkillURL(t *testing.T) {
 	h := newHarness()
 	want := newHarness()
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	res, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "skills[1]")
 	assert.Contains(t, err.Error(), parentURL)
+	assert.Contains(t, err.Error(), "the lock records sha256=",
+		"the list guard's pin arm is what refuses a skills re-pin")
+	assert.Equal(t, resolve.ResolveResult{}, res, "the refusal returns no partial result")
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
-// Re-pin: the same on a providers URL.
+// Kept pins: the twin of the re-pin row above with the parent's pin kept —
+// an overlay inserts the locked transitive dep ahead of its parent, shifting
+// the file-type parent's slot with every pin left at what the lock records.
+// The list guard passes both entries (the dep through its transitive field,
+// the parent through its own entry), so the write path must rebuild the
+// shifted parent by its recorded URL: replay succeeds and the locked
+// content of both entries runs, never a silent drop.
+func TestResolveFromLock_OverlayInsertsLockedSkillBeforeParentSkillURL(t *testing.T) {
+	parentContent := []byte("v1 parent body")
+	parentHash := fetch.ComputeSHA256(parentContent)
+	depContent := []byte("dep skill body")
+	depHash := fetch.ComputeSHA256(depContent)
+	const parentURL = "https://example.com/skills/parent.md"
+	const depURL = "https://example.com/skills/dep.md"
+
+	root := t.TempDir()
+	require.NoError(t, fetch.CachePut(root, parentURL, parentContent))
+	require.NoError(t, fetch.CachePut(root, depURL, depContent))
+
+	// The lock's no-event composition held the parent at skills[0]. The
+	// overlay matched only at run time and inserted the dep before it.
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "skills[0]", URL: parentURL, SHA256: parentHash},
+		{Field: "skills[https://example.com/skills/parent.md:dep0]", URL: depURL, SHA256: depHash},
+	}}
+
+	h := &harness.Harness{
+		Agent: "agents/code.md",
+		Skills: []harness.SkillEntry{
+			{Source: depURL + "#sha256=" + depHash},
+			{Source: parentURL + "#sha256=" + parentHash},
+		},
+		AllowedRemoteResources: []string{"https://example.com/"},
+	}
+
+	result, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	require.Len(t, result.Deps, 2)
+
+	// The shifted parent is rebuilt from the locked content and the
+	// transitive dep runs beside it: neither entry is dropped.
+	require.Len(t, h.Skills, 2)
+	assert.False(t, harness.IsURL(h.Skills[0].Source), "the shifted parent resolves to its cache path")
+	got, err := os.ReadFile(h.Skills[0].Source)
+	require.NoError(t, err)
+	assert.Equal(t, parentContent, got, "the parent runs the locked revision")
+}
+
+// Re-pin: the same on a providers URL. For providers and profiles the
+// per-dependency selected-entry check in the deps loop errors first — its
+// message ends "(sha256=" where the list guard says "the lock records
+// sha256=" — so this row pins the check that actually refuses.
 func TestResolveFromLock_OverlayRepinsProviderURL(t *testing.T) {
 	lockedContent := []byte("name: my-provider\ntype: anthropic\n")
 	lockedHash := fetch.ComputeSHA256(lockedContent)
@@ -138,14 +196,19 @@ func TestResolveFromLock_OverlayRepinsProviderURL(t *testing.T) {
 	h := newHarness()
 	want := newHarness()
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	res, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "providers[0]")
 	assert.Contains(t, err.Error(), providerURL)
+	assert.Contains(t, err.Error(), "records (sha256=",
+		"the deps-loop selected-entry check errors before the list guard for providers")
+	assert.Equal(t, resolve.ResolveResult{}, res, "the refusal returns no partial result")
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
-// Re-pin: the same on an openshell.profiles URL.
+// Re-pin: the same on an openshell.profiles URL; as on providers, the
+// per-dependency selected-entry check in the deps loop errors first, so
+// this row pins the check that actually refuses.
 func TestResolveFromLock_OverlayRepinsProfileURL(t *testing.T) {
 	lockedContent := []byte("id: anthropic\nname: Anthropic\n")
 	lockedHash := fetch.ComputeSHA256(lockedContent)
@@ -171,10 +234,13 @@ func TestResolveFromLock_OverlayRepinsProfileURL(t *testing.T) {
 	h := newHarness()
 	want := newHarness()
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	res, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell.profiles[0]")
 	assert.Contains(t, err.Error(), profileURL)
+	assert.Contains(t, err.Error(), "records (sha256=",
+		"the deps-loop selected-entry check errors before the list guard for profiles")
+	assert.Equal(t, resolve.ResolveResult{}, res, "the refusal returns no partial result")
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
@@ -207,10 +273,13 @@ func TestResolveFromLock_OverlayAddedSkillURLFails(t *testing.T) {
 	h := newHarness()
 	want := newHarness()
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	res, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "skills[1]")
 	assert.Contains(t, err.Error(), addedURL)
+	assert.Contains(t, err.Error(), "has no entry in the lock file",
+		"the list guard's no-entry arm is what refuses an added URL")
+	assert.Equal(t, resolve.ResolveResult{}, res, "the refusal returns no partial result")
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
@@ -239,10 +308,13 @@ func TestResolveFromLock_OverlayAddedProviderURLFails(t *testing.T) {
 	h := newHarness()
 	want := newHarness()
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	res, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "providers[1]")
 	assert.Contains(t, err.Error(), addedURL)
+	assert.Contains(t, err.Error(), "has no entry in the lock file",
+		"the list guard's no-entry arm is what refuses an added URL")
+	assert.Equal(t, resolve.ResolveResult{}, res, "the refusal returns no partial result")
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
@@ -273,10 +345,13 @@ func TestResolveFromLock_OverlayAddedProfileURLFails(t *testing.T) {
 	h := newHarness()
 	want := newHarness()
 
-	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	res, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell.profiles[1]")
 	assert.Contains(t, err.Error(), addedURL)
+	assert.Contains(t, err.Error(), "has no entry in the lock file",
+		"the list guard's no-entry arm is what refuses an added URL")
+	assert.Equal(t, resolve.ResolveResult{}, res, "the refusal returns no partial result")
 	assert.Equal(t, want, h, "the harness is unchanged so run falls back to normal resolution")
 }
 
@@ -384,8 +459,14 @@ func TestRunningAgentsGuideDescribesListFieldLockFallback(t *testing.T) {
 		section = rest[:end]
 	}
 
-	for _, token := range []string{"overlay", "skills", "providers", "openshell", "fall"} {
-		assert.Contains(t, section, token,
-			"the Lock files section must describe the list-field lock fallback (missing %q)", token)
+	flat := func(t string) string { return strings.Join(strings.Fields(t), " ") }
+	flatSection := flat(section)
+	for _, sentence := range []string{
+		"lock replay fails naming the field and URL, and `fullsend run` falls back to normal resolution",
+		"an overlay that adds a second pin for a URL the base still holds does not replace the base reference, and the run fails on the conflicting integrity hashes",
+		"With `--offline` the fallback resolves from the cache, so the revision the overlay picked must already be cached or the run fails",
+	} {
+		assert.Contains(t, flatSection, flat(sentence),
+			"the Lock files section must carry the list-field lock fallback sentence %q", sentence)
 	}
 }
