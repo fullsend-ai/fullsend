@@ -10,5 +10,8 @@ useDefault = true
 
 [[allowlists]]
 description = "SHA256 checksum pins in Containerfile ARGs"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''images/.*/Containerfile$''']
 regexTarget = "line"
-regexes = ['''ARG [A-Z0-9_]+_SHA256(_[A-Z0-9]+)?=[0-9a-f]{64}(\s|$)''']
+regexes = ['''(?m)^ARG [A-Z0-9_]+_SHA256(_[A-Z0-9]+)?=[0-9a-f]{64}[ \t\r]*$''']
