@@ -139,6 +139,9 @@ func registerJiraPollSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^fullsend poll fails with "([^"]*)" and writes no dispatch output$`, func(ctx context.Context, text string) (context.Context, error) {
 		return ctx, thenJiraPollCLIFails(world.FromContext(ctx), text)
 	})
+	sc.Step(`^the dispatch output holds (\d+) dispatch records?$`, func(ctx context.Context, n int) (context.Context, error) {
+		return ctx, thenDispatchCount(world.FromContext(ctx), n)
+	})
 	sc.Step(`^the dispatch output contains a "([^"]+)" stage for issue "([^"]+)"$`, func(ctx context.Context, stage, key string) (context.Context, error) {
 		return ctx, thenDispatchContains(world.FromContext(ctx), stage, key)
 	})
@@ -246,10 +249,12 @@ func whenJiraPollerRuns(ctx context.Context, w *world.World) error {
 	return whenJiraPollerRunsWithLimit(ctx, w, config.DefaultJiraPollMaxDispatchesPerCycle)
 }
 
-// whenJiraPollerRunsWithLimit runs one poll cycle with MaxDispatchesPerCycle
-// (tracker.jira.poll.max_dispatches_per_cycle) set to limit, which must be
-// in the range the configuration accepts. Each cycle rewrites the dispatch
-// output, so the Then steps check the latest cycle.
+// whenJiraPollerRunsWithLimit runs one poll cycle with the poller's
+// MaxDispatchesPerCycle option set to limit, which must be in the range
+// tracker.jira.poll.max_dispatches_per_cycle accepts. The limit comes from
+// the step, never from that key, so the step does not cover how the key
+// reaches the poller. Each cycle rewrites the dispatch output, so the Then
+// steps check the latest cycle.
 func whenJiraPollerRunsWithLimit(ctx context.Context, w *world.World, limit int) error {
 	if limit < config.MinJiraPollMaxDispatchesPerCycle || limit > config.MaxJiraPollMaxDispatchesPerCycle {
 		return fmt.Errorf("limit %d is outside the range tracker.jira.poll.max_dispatches_per_cycle accepts, %d to %d", limit, config.MinJiraPollMaxDispatchesPerCycle, config.MaxJiraPollMaxDispatchesPerCycle)
@@ -411,6 +416,18 @@ func thenDispatchContains(w *world.World, stage, issueKey string) error {
 	}
 	return fmt.Errorf("dispatch output missing agent=%q for %s; got %d dispatches: %v",
 		stage, issueKey, len(dispatches), dispatches)
+}
+
+// thenDispatchCount checks how many dispatch records the latest cycle wrote.
+func thenDispatchCount(w *world.World, want int) error {
+	dispatches, err := readDispatches(w)
+	if err != nil {
+		return err
+	}
+	if len(dispatches) != want {
+		return fmt.Errorf("dispatch output has %d records, want %d: %v", len(dispatches), want, dispatches)
+	}
+	return nil
 }
 
 func givenRoleBackedByGroup(w *world.World, role, group string) error {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
@@ -34,6 +36,10 @@ type State struct {
 
 // jiraTimeLayout is the timestamp format Jira Cloud serves.
 const jiraTimeLayout = "2006-01-02T15:04:05.000-0700"
+
+// updatedOrderRe matches an ORDER BY clause whose first key is updated,
+// unquoted and not its updatedDate alias, and captures its direction.
+var updatedOrderRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(?:\s+(asc|desc))?\s*(?:,|$)`)
 
 // AddIssue inserts an issue with the given key and labels. A synthetic
 // numeric ID and creation time are assigned automatically, and updated
@@ -289,8 +295,9 @@ func handleSearch(w http.ResponseWriter, r *http.Request, s *State) {
 	}
 
 	// Like Jira, return each requested entity property an issue has. A
-	// body the mock cannot read names no properties, as before.
+	// body the mock cannot read names no properties and no order.
 	var req struct {
+		JQL        string   `json:"jql"`
 		Properties []string `json:"properties"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -311,16 +318,26 @@ func handleSearch(w http.ResponseWriter, r *http.Request, s *State) {
 	}
 	s.mu.Unlock()
 
-	// Serve the rows oldest change first, as Jira answers the poller's
-	// ORDER BY updated ASC. Rows with the same updated come in byte order
-	// of the key, the mock's own choice: Jira documents no order for them.
-	// The mock serves this order for every query, whatever ORDER BY it
-	// names.
-	slices.SortFunc(issues, func(a, b jira.Issue) int {
-		ta, _ := time.Parse(jiraTimeLayout, a.Fields.Updated)
-		tb, _ := time.Parse(jiraTimeLayout, b.Fields.Updated)
-		return cmp.Or(ta.Compare(tb), strings.Compare(a.Key, b.Key))
-	})
+	// Like Jira, sort the rows by updated when the first key of the
+	// query's ORDER BY is an unquoted updated: oldest change first for
+	// ASC, and newest first for DESC or no direction, which Jira sorts
+	// newest first (see newestChangeFirstRe in internal/jirapoll). The
+	// mock ignores any second sort key: rows with the same updated come in
+	// byte order of the key, the mock's own choice. Any other query,
+	// including one that sorts by "updated" or updatedDate, gets the rows
+	// in map order, which Go randomizes on every search.
+	_, orderBy := config.SplitJQLOrderBy(req.JQL)
+	if m := updatedOrderRe.FindStringSubmatch(orderBy); m != nil {
+		dir := -1
+		if strings.EqualFold(m[1], "asc") {
+			dir = 1
+		}
+		slices.SortFunc(issues, func(a, b jira.Issue) int {
+			ta, _ := time.Parse(jiraTimeLayout, a.Fields.Updated)
+			tb, _ := time.Parse(jiraTimeLayout, b.Fields.Updated)
+			return cmp.Or(dir*ta.Compare(tb), strings.Compare(a.Key, b.Key))
+		})
+	}
 
 	writeJSON(w, http.StatusOK, jira.SearchResult{
 		Issues: issues,

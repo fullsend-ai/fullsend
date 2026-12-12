@@ -184,7 +184,7 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | [Jira comment from a group-backed role member resolves the correct role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L32) | — | — | ✅ |  |
 | [Jira event that fails normalized-event validation is skipped](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L41) | — | — | ✅ |  |
 | [Jira poll cycle stops at its dispatch record limit and the next cycle serves the rest](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L52) | — | — | ✅ |  |
-| [fullsend poll refuses a target repo whose path contains ..](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L68) | — | — | ✅ |  |
+| [fullsend poll refuses a target repo whose path contains ..](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L70) | — | — | ✅ |  |
 | [A trigger keyed on a label past the transport bound does not fire](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L35) | — | — | ✅ |  |
 | [An oversized /fs-\* command produces no run](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L49) | — | — | ✅ |  |
 | [Triage dispatches via OWNERS approver path when enabled](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L19) | ✅ | ❌ | ❌ |  |

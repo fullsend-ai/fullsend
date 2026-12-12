@@ -59,10 +59,11 @@ func TestSearchReturnsRequestedProperties(t *testing.T) {
 	}
 }
 
-// Search serves the rows oldest change first, as Jira answers the poller's
-// ORDER BY updated ASC, and rows with the same updated in byte order of the
-// key, the mock's own choice.
-func TestSearchServesOldestChangeFirst(t *testing.T) {
+// Search sorts the rows by updated when the first key of the query's ORDER BY
+// is an unquoted updated: oldest change first for ASC, and newest first for
+// DESC or no direction. A second sort key is ignored: rows with the same
+// updated come in byte order of the key, the mock's own choice.
+func TestSearchSortsByUpdated(t *testing.T) {
 	t.Parallel()
 	srv, state := NewServer()
 	defer srv.Close()
@@ -70,9 +71,8 @@ func TestSearchServesOldestChangeFirst(t *testing.T) {
 	for _, key := range []string{"PROJ-3", "PROJ-2", "PROJ-1", "PROJ-4"} {
 		state.AddIssue(key, nil)
 	}
-	// PROJ-4 keeps its creation time, the oldest updated value, so it comes
-	// first despite its key. The other three tie, and were added in reverse
-	// key order.
+	// PROJ-4 keeps its creation time, the oldest updated value. The other
+	// three tie, and were added in reverse key order.
 	at := time.Now().Add(-30 * time.Minute)
 	for _, key := range []string{"PROJ-3", "PROJ-2", "PROJ-1"} {
 		state.AddLabelChangeAt(key, "ready-to-code", at)
@@ -80,13 +80,25 @@ func TestSearchServesOldestChangeFirst(t *testing.T) {
 
 	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
 	require.NoError(t, err)
-	issues, err := client.SearchIssues(context.Background(), "project = PROJ", 0)
-	require.NoError(t, err)
-	var keys []string
-	for _, issue := range issues {
-		keys = append(keys, issue.Key)
+	oldestFirst := []string{"PROJ-4", "PROJ-1", "PROJ-2", "PROJ-3"}
+	newestFirst := []string{"PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4"}
+	for _, tc := range []struct {
+		jql  string
+		want []string
+	}{
+		{"project = PROJ ORDER BY updated ASC", oldestFirst},
+		{"project = PROJ order by updated asc, key", oldestFirst},
+		{"project = PROJ ORDER BY updated DESC", newestFirst},
+		{"project = PROJ ORDER BY updated", newestFirst},
+	} {
+		issues, err := client.SearchIssues(context.Background(), tc.jql, 0)
+		require.NoError(t, err)
+		var keys []string
+		for _, issue := range issues {
+			keys = append(keys, issue.Key)
+		}
+		assert.Equal(t, tc.want, keys, tc.jql)
 	}
-	assert.Equal(t, []string{"PROJ-4", "PROJ-1", "PROJ-2", "PROJ-3"}, keys)
 }
 
 // An issue without labels is served with "labels": [], as Jira serves it,
