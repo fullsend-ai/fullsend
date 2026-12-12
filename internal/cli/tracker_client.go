@@ -161,10 +161,14 @@ func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, 
 	maskActionsValue(creds.Token)
 	maskActionsValue(creds.ClientID)
 	maskActionsValue(creds.ClientSecret)
+	var opts []jira.Option
+	if cloudID := exportedJiraCloudID(conn); cloudID != "" {
+		opts = append(opts, jira.WithCloudID(cloudID))
+	}
 	jc, err := jira.NewScoped(jira.ScopedConfig{
 		BaseURL: conn.BaseURL,
 		APIURL:  conn.EffectiveAPIURL(),
-	}, creds, jiraScopedTestOptions...)
+	}, creds, append(opts, jiraScopedTestOptions...)...)
 	if err != nil {
 		return nil, fmt.Errorf("creating Jira client: %w", err)
 	}
@@ -173,6 +177,29 @@ func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, 
 		return nil, fmt.Errorf("creating Jira tracker client: %w", err)
 	}
 	return tc, nil
+}
+
+// exportedJiraCloudID returns the cloud ID in the JIRA_API_URL a parent
+// fullsend run exported for conn's site (see resolveJiraRunEnv), so a
+// post-script's Jira client reuses it instead of looking it up again. Each
+// lookup is another request that can fail. It returns "" when JIRA_API_URL
+// is unset, when JIRA_BASE_URL does not name conn's site, or when
+// JIRA_API_URL is not {api_url}/ex/jira/{cloudId} under conn's api_url
+// with a valid cloud ID; the client then discovers the cloud ID itself.
+// The match keeps requests on the configured gateway and site.
+func exportedJiraCloudID(conn config.ResolvedConnection) string {
+	apiURL := os.Getenv(envJiraAPIURL)
+	if apiURL == "" {
+		return ""
+	}
+	if strings.TrimRight(os.Getenv(envJiraBaseURL), "/") != strings.TrimRight(conn.BaseURL, "/") {
+		return ""
+	}
+	cloudID, ok := strings.CutPrefix(apiURL, strings.TrimRight(conn.EffectiveAPIURL(), "/")+"/ex/jira/")
+	if !ok || validateJiraCloudID(cloudID) != nil {
+		return ""
+	}
+	return cloudID
 }
 
 // resolveEntityConfig resolves the canonical entity-source model of the
