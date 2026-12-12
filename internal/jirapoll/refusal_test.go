@@ -334,3 +334,29 @@ func TestRun_RefusedLabelRemovalsStopAfterReadingBudget(t *testing.T) {
 		t.Errorf("log missing %q:\n%s", want, logs.String())
 	}
 }
+
+// TestRun_RefusedRequestAnsweredByNextCycle pins #10143's second point
+// across two cycles: a cycle whose checkpoint commit fails removes nothing,
+// and the next cycle reads the request again and removes the label.
+func TestRun_RefusedRequestAnsweredByNextCycle(t *testing.T) {
+	logs := captureLog(t)
+	mc := withLabelAdded(noMatchClient("thanks"), "ready-to-code")
+	first := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
+	mc.propertySetErr[first.lastCheckKey()] = errors.New("write refused")
+	if err := first.Run(context.Background()); err == nil {
+		t.Fatal("first Run() error = nil, want the failed commit")
+	}
+	if len(mc.removedLabels) != 0 {
+		t.Fatalf("first cycle removed %q, want nothing", mc.removedLabels)
+	}
+	delete(mc.propertySetErr, first.lastCheckKey())
+	if err := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t).Run(context.Background()); err != nil {
+		t.Fatalf("second Run() error: %v", err)
+	}
+	if got := strings.Join(mc.removedLabels, ","); got != "PROJ-123 ready-to-code" {
+		t.Errorf("removed labels = %q, want the label removed by the second cycle", got)
+	}
+	if want := `may not start code, so label "ready-to-code" is not on PROJ-123`; !strings.Contains(logs.String(), want) {
+		t.Errorf("log missing %q:\n%s", want, logs.String())
+	}
+}
