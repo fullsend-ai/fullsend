@@ -960,6 +960,28 @@ func TestNewerAgentRun_SameSecondDispatches(t *testing.T) {
 	if !newerAgentRun(done, second) {
 		t.Error("a later pipeline must replace a resolved record of the earlier one")
 	}
+
+	// A different pipeline outranks the attempt count: a retry (attempt 1) of
+	// an older pipeline loses to a newer pipeline at a new SHA (attempt 0)
+	// dispatched in the same second, in both merge directions.
+	retry := first
+	retry.SHA, retry.Attempt = "abc", 1
+	newSHA := second
+	newSHA.SHA, newSHA.Attempt = "def", 0
+	if !newerAgentRun(retry, newSHA) || newerAgentRun(newSHA, retry) {
+		t.Error("a newer pipeline with a lower attempt must win the same-second merge")
+	}
+	key := newSHA.key()
+	now := time.Unix(200, 0)
+	for name, tc := range map[string]struct{ existing, add agentRunRecord }{
+		"stale write over newer": {existing: newSHA, add: retry},
+		"newer write over stale": {existing: retry, add: newSHA},
+	} {
+		got := mergeAgentRuns(map[string]agentRunRecord{key: tc.existing}, map[string]agentRunRecord{key: tc.add}, now)
+		if r := got[key]; r.PipelineID != newSHA.PipelineID || r.SHA != "def" || r.Attempt != 0 {
+			t.Errorf("%s: merge = %+v, want the newer pipeline at the new SHA", name, r)
+		}
+	}
 }
 
 func TestInheritAgentRunRetries(t *testing.T) {
