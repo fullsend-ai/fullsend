@@ -136,7 +136,8 @@ func TestUploadFiles_ModesSurviveRestrictiveUmask(t *testing.T) {
 	bin := t.TempDir()
 	script := "#!/bin/sh\n" +
 		"if [ \"$2\" = upload ]; then cp -- \"$5\" \"$6\"; exit $?; fi\n" +
-		"if [ \"$2\" = exec ]; then for last; do :; done; umask 0077; sh -c \"$last\"; exit $?; fi\n" +
+		"prelude='" + mvFTPrelude + "'\n" +
+		"if [ \"$2\" = exec ]; then for last; do :; done; umask 0077; sh -c \"$prelude\n$last\"; exit $?; fi\n" +
 		"exit 1\n"
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
