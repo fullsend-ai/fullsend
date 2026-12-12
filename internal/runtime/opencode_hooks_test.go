@@ -290,7 +290,7 @@ func TestOpenCodeBootstrapHookFailure(t *testing.T) {
 		want    string
 	}{
 		{"rm -rf -- '/sandbox/opencode-config/hooks'", "resetting OpenCode hook scripts"},
-		{"/sandbox/opencode-config/hooks/hook_io.py", "copying hook hook_io.py to sandbox"},
+		{"/sandbox/opencode-config/hooks/hook_io.py", "copying hook scripts to sandbox"},
 		{hookInterpreterSep, "resolving python3 for the hooks"},
 		{"sys.version_info", "checking the hook interpreter version"},
 		{"fullsend-env-sep", "reading the harness hook environment"},

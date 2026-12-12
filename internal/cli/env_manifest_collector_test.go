@@ -755,6 +755,9 @@ func envManifestOpenshell(t *testing.T) (execLog string) {
 		"  for last; do :; done\n" +
 		"  printf '%s\\0' \"$last\" >> '" + execLog + "'\n" +
 		"  case \"$last\" in\n" +
+		// A sandbox.UploadFiles extraction: the archive was not kept, and
+		// the files it carries are not env writes.
+		"    \"mkdir -m 700 -- '/tmp/fs-upload-\"*\"tar -xf\"*) exit 0 ;;\n" +
 		"    \"mkdir -m 700 -- \"*|\"rm -f -- \"*) sh -c \"$last\"; exit $? ;;\n" +
 		"    \"test -f \"*) exit 0 ;;\n" +
 		"    *\"|fullsend-hook-sep|\"*) printf '%s|fullsend-hook-sep|%s\\n' /usr/bin/python3 /usr/local/bin:/usr/bin:/bin; exit 0 ;;\n" +

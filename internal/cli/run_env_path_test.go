@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"archive/tar"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -175,29 +177,166 @@ func TestEnvFilePath_EnvDCannotShadowRunnerPath(t *testing.T) {
 	}
 }
 
-// TestHostFileChmodCommand executes the chmod the runner sends for a host
-// file landing in a bin/ directory: a dest holding `;`, spaces and quotes is
-// one argument, not shell.
-func TestHostFileChmodCommand(t *testing.T) {
-	t.Parallel()
-	tmp := t.TempDir()
-	marker := filepath.Join(tmp, "marker")
-	binDir := filepath.Join(tmp, "bin")
-	require.NoError(t, os.MkdirAll(binDir, 0o755))
-	// The file name itself carries the injection; the marker is relative to
-	// the shell's working directory.
-	dest := filepath.Join(binDir, "my tool; touch marker; it's")
-	require.NoError(t, os.WriteFile(dest, []byte("#!/bin/sh\n"), 0o644))
-
-	c := exec.Command("/bin/sh", "-c", hostFileChmodCommand(dest))
-	c.Dir = tmp
-	out, err := c.CombinedOutput()
-	require.NoError(t, err, string(out))
-	_, statErr := os.Stat(marker)
-	assert.True(t, os.IsNotExist(statErr), "the dest ran as shell")
-	info, err := os.Stat(dest)
+// TestBootstrapEnv_HostFilesInOneUpload runs the host-file install for real
+// on the host (dests under /tmp are valid host_files dests): every host file
+// goes up in one archive and one exec, a file landing in a bin/ directory is
+// made executable, an expanded file carries its expanded content, and a dest
+// holding `;`, spaces and quotes is one path, not shell.
+func TestBootstrapEnv_HostFilesInOneUpload(t *testing.T) {
+	tmp, err := os.MkdirTemp("/tmp", "fullsend-hostfiles-*")
 	require.NoError(t, err)
-	assert.NotZero(t, info.Mode()&0o111, "the file itself is made executable")
+	t.Cleanup(func() { os.RemoveAll(tmp) })
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+
+	// Only the batched host-file install runs on the host; the .env upload
+	// (UploadFile to /sandbox/workspace) is logged and ignored. The marker
+	// an injected dest would create is relative to the shell's directory.
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> " + shellQuoteForTest(logPath) + "\n" +
+		"if [ \"$2\" = upload ]; then case \"$5\" in *.tar) cp -- \"$5\" \"$6\" ;; esac; exit $?; fi\n" +
+		"if [ \"$2\" = exec ]; then for last; do :; done; case \"$last\" in *'tar -xf'*) cd " + shellQuoteForTest(tmp) + " && sh -c \"$last\"; exit $? ;; esac; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FULLSEND_TEST_HOSTFILE_VALUE", "expanded-value")
+
+	src := t.TempDir()
+	tool := filepath.Join(src, "tool.sh")
+	require.NoError(t, os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o644))
+	plain := filepath.Join(src, "plain.json")
+	require.NoError(t, os.WriteFile(plain, []byte(`{"a":1}`), 0o640))
+	tmpl := filepath.Join(src, "vars.env")
+	require.NoError(t, os.WriteFile(tmpl, []byte("export V=\"${FULLSEND_TEST_HOSTFILE_VALUE}\"\n"), 0o644))
+
+	toolDest := tmp + "/bin/my tool; touch marker; it's"
+	plainDest := tmp + "/conf/plain.json"
+	envDest := tmp + "/env.d/vars.env"
+	h := &harness.Harness{Agent: "agents/test.md", HostFiles: []harness.HostFile{
+		{Src: tool, Dest: toolDest},
+		{Src: plain, Dest: plainDest},
+		{Src: tmpl, Dest: envDest, Expand: true},
+		{Src: "${FULLSEND_TEST_HOSTFILE_UNSET}", Dest: tmp + "/skipped", Optional: true},
+	}}
+	require.NoError(t, bootstrapEnv("test-sandbox", "/workspace/repo", h, nil))
+
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	var archives, extracts int
+	for line := range strings.SplitSeq(string(logBytes), "\n") {
+		if strings.HasPrefix(line, "sandbox upload ") && strings.HasSuffix(strings.Fields(line)[4], ".tar") {
+			archives++
+		}
+		if strings.HasPrefix(line, "sandbox exec ") && strings.Contains(line, "tar -xf") {
+			extracts++
+		}
+	}
+	assert.Equal(t, 1, archives, "one archive for every host file")
+	assert.Equal(t, 1, extracts, "one extraction for every host file")
+	assert.NotContains(t, string(logBytes), "chmod", "modes travel in the archive")
+
+	_, statErr := os.Stat(filepath.Join(tmp, "marker"))
+	assert.True(t, os.IsNotExist(statErr), "the dest ran as shell")
+	info, err := os.Stat(toolDest)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm(), "a bin/ host file is made executable")
+	info, err = os.Stat(plainDest)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o640), info.Mode().Perm(), "other host files keep their mode")
+	got, err := os.ReadFile(envDest)
+	require.NoError(t, err)
+	assert.Equal(t, "export V=\"expanded-value\"\n", string(got))
+	info, err = os.Stat(envDest)
+	require.NoError(t, err)
+	assert.Equal(t, sandbox.StagedFileMode, info.Mode().Perm())
+	_, statErr = os.Stat(tmp + "/skipped")
+	assert.True(t, os.IsNotExist(statErr), "an optional host file with an empty src is skipped")
+}
+
+func TestBootstrapEnv_HostFilesUploadFailure(t *testing.T) {
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$2\" = upload ]; then case \"$5\" in *.tar) echo boom >&2; exit 1 ;; esac; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+
+	src := filepath.Join(t.TempDir(), "tool.sh")
+	require.NoError(t, os.WriteFile(src, []byte("#!/bin/sh\n"), 0o644))
+	h := &harness.Harness{Agent: "agents/test.md", HostFiles: []harness.HostFile{
+		{Src: src, Dest: "/tmp/fullsend-test/bin/tool.sh"},
+	}}
+	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "copying host files to sandbox")
+
+	h.HostFiles[0].Src = filepath.Join(t.TempDir(), "missing")
+	err = bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reading host file")
+}
+
+// TestBootstrapCommon_BinaryAndCheckScriptInOneArchive pins the runner
+// binary install: the fullsend binary and fullsend-check-output go up in
+// one uncompressed archive with executable modes, with no chmod exec, and
+// land at their usual paths.
+func TestBootstrapCommon_BinaryAndCheckScriptInOneArchive(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	captured := filepath.Join(t.TempDir(), "upload.tar")
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> " + shellQuoteForTest(logPath) + "\n" +
+		"if [ \"$2\" = upload ]; then cp -- \"$5\" " + shellQuoteForTest(captured) + "; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+
+	bin := fakeSandboxBinary(t)
+	require.NoError(t, bootstrapCommon("test-sandbox", bin, &harness.Harness{}))
+
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	log := string(logBytes)
+	assert.Equal(t, 1, strings.Count(log, "sandbox upload "), "one upload for the binary and the check script")
+	assert.Equal(t, 2, strings.Count(log, "sandbox exec "), "workspace mkdir and one extraction")
+	assert.NotContains(t, log, "chmod")
+	assert.Contains(t, log, "'/sandbox/workspace/bin/fullsend'")
+	assert.Contains(t, log, "'/sandbox/workspace/bin/fullsend-check-output'")
+
+	f, err := os.Open(captured)
+	require.NoError(t, err)
+	defer f.Close()
+	want, err := os.ReadFile(bin)
+	require.NoError(t, err)
+	tr := tar.NewReader(f) // fails on a gzip stream: the archive is not compressed
+	modes := map[string]int64{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		modes[hdr.Name] = hdr.Mode
+		if hdr.Name == "f0" {
+			got, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			assert.Equal(t, want, got, "the binary is uploaded unchanged")
+		}
+	}
+	assert.Equal(t, map[string]int64{"f0": 0o755, "f1": int64(sandbox.StagedFileMode | 0o111)}, modes)
+}
+
+func TestBootstrapCommon_UploadFailure(t *testing.T) {
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$2\" = upload ]; then echo boom >&2; exit 1; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+
+	err := bootstrapCommon("test-sandbox", fakeSandboxBinary(t), &harness.Harness{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "copying fullsend binary to sandbox")
 }
 
 func TestBootstrapEnv_RefusesReservedHostFileDest(t *testing.T) {

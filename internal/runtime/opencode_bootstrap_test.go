@@ -37,6 +37,7 @@ if [ "$2" = "upload" ]; then
     case "$6" in *"$FULLSEND_OPENCODE_TEST_FAIL"*) exit 41 ;; esac
   fi
   case "$6" in /tmp/fs-upload-*/) cp -- "$5" "$6/"; exit $? ;; esac
+  ` + fakeUploadFilesUploadArm + `
   cp "$5" '` + storeDir + `'/"$(printf '%s' "$6" | tr '/' '_')"
   exit 0
 fi
@@ -47,6 +48,7 @@ if [ "$2" = "exec" ]; then
   fi
   case "$last" in
     *"--format json"*) exit "${FULLSEND_OPENCODE_TEST_RUN_EXIT:-0}" ;;
+    ` + fakeUploadFilesExecArm(storeDir) + `
     "mkdir -m 700 -- /tmp/"*|"mkdir -m 700 -- '/tmp/"*|"rm -f -- '/tmp/fs-upload-"*) sh -c "$last"; exit $? ;;
     "test -f '/tmp/fs-upload-"*)
       sh -c 'mkdir() { :; }; mv() { shift; shift; cp -- "$1" '\''` + storeDir + `/'\''"$(printf "%s" "$2" | tr / _)"; }; '"$last"

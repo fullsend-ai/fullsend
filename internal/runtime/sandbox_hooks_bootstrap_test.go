@@ -45,9 +45,10 @@ func TestClaudeRuntime_Bootstrap_InstallsSandboxHooks(t *testing.T) {
 	require.NoError(t, err)
 	log := string(logBytes)
 
-	// Hook scripts are uploaded to the Claude hooks dir and chmod'ed.
-	assert.Contains(t, log, "/sandbox/claude-config/hooks/tirith_check.py")
-	assert.Contains(t, log, "chmod +x '/sandbox/claude-config/hooks/tirith_check.py'")
+	// Hook scripts are moved into the Claude hooks dir from one archive,
+	// which carries their executable mode (no chmod per script).
+	assert.Contains(t, log, "'/sandbox/claude-config/hooks/tirith_check.py'")
+	assert.NotContains(t, log, "chmod +x '/sandbox/claude-config/hooks/")
 	// Claude-specific wiring (hooks.json, loaded via --settings) is installed.
 	assert.Contains(t, log, "/sandbox/claude-config/hooks.json")
 	// Hook env is appended to the workspace .env.
@@ -131,6 +132,74 @@ func TestInstallHookScripts_ExecFailure(t *testing.T) {
 	fakeOpenshellFailing(t, "exec")
 	hooks := security.SandboxHookConfigFromHarness(&harness.Harness{})
 	err := installHookScripts("sb", "/sandbox/x/hooks", hooks)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "copying hook scripts")
+}
+
+// TestInstallHookScripts_OneUploadWithExecutableModes pins the batched
+// install: every hook script lands at hooksDir/<name> with its content and
+// an executable mode, and the openshell calls do not grow with the number
+// of hooks.
+func TestInstallHookScripts_OneUploadWithExecutableModes(t *testing.T) {
+	work := t.TempDir()
+	logPath := filepath.Join(work, "openshell.log")
+	store := filepath.Join(work, "store")
+	fakeOpenshellPi(t, logPath, store, "/dev/null")
+
+	h := &harness.Harness{Security: &harness.SecurityConfig{SandboxHooks: &harness.SandboxHooks{
+		Tirith: &harness.TirithConfig{FailOn: "high"},
+	}}}
+	hooks := security.SandboxHookConfigFromHarness(h)
+	files := security.HookFiles(hooks)
+	require.Greater(t, len(files), 1, "the test needs several hooks to show batching")
+	require.NoError(t, installHookScripts("sb", "/sandbox/x/hooks", hooks))
+
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	var uploads, execs int
+	for line := range strings.SplitSeq(strings.TrimSpace(string(logBytes)), "\n") {
+		switch {
+		case strings.HasPrefix(line, "sandbox upload "):
+			uploads++
+		case strings.HasPrefix(line, "sandbox exec "):
+			execs++
+		}
+	}
+	assert.Equal(t, 1, uploads, "one upload for every hook script")
+	assert.Equal(t, 1, execs, "one extraction for every hook script, with no chmod per script")
+
+	for name, content := range files {
+		remote := "/sandbox/x/hooks/" + name
+		assert.Equal(t, content, storedUpload(t, store, remote), name)
+		fi, err := os.Stat(filepath.Join(store, strings.ReplaceAll(remote, "/", "_")))
+		require.NoError(t, err)
+		assert.Equal(t, hookScriptMode, fi.Mode().Perm(), "%s must be executable", name)
+	}
+}
+
+func TestInstallHookScripts_NoHooksStillCreatesDir(t *testing.T) {
+	off := false
+	hooks := security.SandboxHookConfigFromHarness(&harness.Harness{Security: &harness.SecurityConfig{SandboxHooks: &harness.SandboxHooks{
+		Tirith:                  &harness.TirithConfig{Enabled: &off},
+		SSRFPreTool:             &off,
+		SecretRedactPostTool:    &off,
+		UnicodePostTool:         &off,
+		ContextSuppressPostTool: &off,
+		CanaryPreTool:           &off,
+		CanaryPostTool:          &off,
+	}}})
+	require.Empty(t, security.HookFiles(hooks), "the test needs every hook disabled")
+
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	fakeOpenshellBootstrap(t, logPath, filepath.Join(t.TempDir(), "unused.tar.gz"))
+	require.NoError(t, installHookScripts("sb", "/sandbox/x/hooks", hooks))
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(logBytes), "mkdir -p '/sandbox/x/hooks'")
+	assert.NotContains(t, string(logBytes), "sandbox upload")
+
+	fakeOpenshellFailing(t, "exec")
+	err = installHookScripts("sb", "/sandbox/x/hooks", hooks)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating hooks dir")
 }
@@ -237,13 +306,13 @@ func TestAppendHookEnv_ForgeEgressEntryNonStandardPort(t *testing.T) {
 	assert.Contains(t, log, "FULLSEND_EGRESS_ALLOWLIST=gitlab.company.com:8443")
 }
 
-func TestClaudeRuntime_Bootstrap_HooksChmodFailure(t *testing.T) {
+func TestClaudeRuntime_Bootstrap_HooksExtractFailure(t *testing.T) {
 	// Agent upload happens first, so make only later steps fail: time out
-	// (exit 124, the only exec failure sandbox.Exec reports) on the chmod
-	// of a hook script.
+	// (exit 124, the only exec failure sandbox.Exec reports) on the
+	// extraction of the hook scripts archive.
 	binDir := t.TempDir()
 	script := "#!/bin/sh\n" +
-		"case \"$*\" in *'chmod +x'*) echo 'boom' >&2; exit 124 ;; esac\n" +
+		"case \"$*\" in *'tar -xf'*'/claude-config/hooks/'*) echo 'boom' >&2; exit 124 ;; esac\n" +
 		"exit 0\n"
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -256,5 +325,5 @@ func TestClaudeRuntime_Bootstrap_HooksChmodFailure(t *testing.T) {
 	}
 	err := ClaudeRuntime{}.Bootstrap(in)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "chmod hook")
+	assert.Contains(t, err.Error(), "copying hook scripts")
 }

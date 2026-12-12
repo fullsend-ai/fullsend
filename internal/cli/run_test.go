@@ -234,8 +234,8 @@ func useFakeOpenshellProviders(t *testing.T) {
 // fakeSandboxBinary writes a minimal ELF header for the sandbox arch and
 // returns its path, to pass as runAgent's fullsendBinary in tests whose
 // run reaches bootstrapCommon. With no binary given, bootstrapCommon
-// copies, tars and gzips the running executable — the whole test binary,
-// tens of megabytes — which costs seconds per run.
+// archives and uploads the running executable — the whole test binary,
+// tens of megabytes.
 func fakeSandboxBinary(t *testing.T) string {
 	t.Helper()
 	machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[sandboxArch()]
