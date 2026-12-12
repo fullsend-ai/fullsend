@@ -18,7 +18,7 @@ import (
 
 func registerRunnerSecretSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^the repository has the runner secret "([A-Z][A-Z0-9_]*)"$`, func(ctx context.Context, name string) (context.Context, error) {
-		return ctx, givenRepositoryRunnerSecret(world.FromContext(ctx), name)
+		return ctx, givenRepositoryRunnerSecret(ctx, world.FromContext(ctx), name)
 	})
 	sc.Step(`^the harness "([^"]+)" workflow fails with "([^"]+)" in its logs$`, func(ctx context.Context, agent, needle string) (context.Context, error) {
 		return ctx, thenHarnessWorkflowFailsWithLog(ctx, world.FromContext(ctx), agent, needle)
@@ -42,11 +42,14 @@ func runnerSecretsBundle(name string) (bundle, value string, err error) {
 
 // givenRepositoryRunnerSecret sets the enrolled repo's
 // FULLSEND_GITHUB_RUNNER_SECRETS secret to an object holding name with a
-// random value, registered for redaction. The channel exists on GitHub
-// only. CleanupScenario deletes the secret. A second call in one scenario
-// is an error: the write replaces the whole object, so it would drop the
-// first name.
-func givenRepositoryRunnerSecret(w *world.World, name string) error {
+// random value, registered for redaction, under the step's own context,
+// so cancellation and its deadline reach the in-flight request; the
+// lease guard is installed at repository acquisition and re-installed
+// by the suite's After hook for cleanup, so step-time writes are
+// guarded too. The channel exists on GitHub only. CleanupScenario
+// deletes the secret. A second call in one scenario is an error: the
+// write replaces the whole object, so it would drop the first name.
+func givenRepositoryRunnerSecret(ctx context.Context, w *world.World, name string) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before setting a runner secret")
 	}
@@ -66,7 +69,7 @@ func givenRepositoryRunnerSecret(w *world.World, name string) error {
 	registerSecretForms(value)
 	// Mark first, so cleanup still runs after a partly failed create.
 	w.RunnerSecretsSecretSet = true
-	if err := ghDriver.Client.CreateRepoSecret(mutationCtx(w), w.Org, w.RepoName, forge.SecretGitHubRunnerSecrets, bundle); err != nil {
+	if err := ghDriver.Client.CreateRepoSecret(mutationCtx(ctx, w), w.Org, w.RepoName, forge.SecretGitHubRunnerSecrets, bundle); err != nil {
 		return fmt.Errorf("setting repository secret %s: %w", forge.SecretGitHubRunnerSecrets, err)
 	}
 	return nil
@@ -75,7 +78,7 @@ func givenRepositoryRunnerSecret(w *world.World, name string) error {
 // deleteRunnerSecretsSecret deletes the repository secret that
 // givenRepositoryRunnerSecret set. A secret that is already gone is not an
 // error.
-func deleteRunnerSecretsSecret(w *world.World) error {
+func deleteRunnerSecretsSecret(ctx context.Context, w *world.World) error {
 	if !w.RunnerSecretsSecretSet {
 		return nil
 	}
@@ -83,7 +86,7 @@ func deleteRunnerSecretsSecret(w *world.World) error {
 	if !ok {
 		return fmt.Errorf("runner secrets require the GitHub SCM driver")
 	}
-	err := ghDriver.Client.DeleteRepoSecret(mutationCtx(w), w.Org, w.RepoName, forge.SecretGitHubRunnerSecrets)
+	err := ghDriver.Client.DeleteRepoSecret(mutationCtx(ctx, w), w.Org, w.RepoName, forge.SecretGitHubRunnerSecrets)
 	if err != nil && !forge.IsNotFound(err) {
 		return err
 	}

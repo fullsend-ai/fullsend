@@ -68,7 +68,7 @@ func TestRestoreRuntime_DefaultsToDummyWhenOriginalUnset(t *testing.T) {
 	t.Parallel()
 	scmDriver := &recordingSCM{fakeCleanupSCM: fakeCleanupSCM{fileContent: []byte("version: \"1\"\nruntime: pi\nroles:\n  - triage\n")}}
 	w := &world.World{Org: "org", RepoOwner: "org", RepoName: "repo", SCM: scmDriver, RuntimeOverridden: true}
-	require.NoError(t, RestoreRuntime(w))
+	require.NoError(t, RestoreRuntime(context.Background(), w))
 	assert.Contains(t, string(scmDriver.lastContent), "runtime: dummy")
 }
 
@@ -106,7 +106,7 @@ func TestRestoreRuntime_PutsOriginalBack(t *testing.T) {
 	t.Parallel()
 	scmDriver := &recordingSCM{fakeCleanupSCM: fakeCleanupSCM{fileContent: []byte("version: \"1\"\nruntime: pi\nroles:\n  - triage\n")}}
 	w := &world.World{Org: "org", RepoOwner: "org", RepoName: "repo", SCM: scmDriver, RuntimeOverridden: true, RuntimeOriginal: "dummy"}
-	require.NoError(t, RestoreRuntime(w))
+	require.NoError(t, RestoreRuntime(context.Background(), w))
 	assert.Contains(t, string(scmDriver.lastContent), "runtime: dummy")
 	assert.NotContains(t, string(scmDriver.lastContent), "runtime: pi")
 }
@@ -114,12 +114,12 @@ func TestRestoreRuntime_PutsOriginalBack(t *testing.T) {
 func TestCleanupScenario_RestoresRuntimeOnlyWhenOverridden(t *testing.T) {
 	t.Parallel()
 	overridden := &recordingSCM{fakeCleanupSCM: fakeCleanupSCM{fileContent: []byte("version: \"1\"\nruntime: pi\nroles:\n  - triage\n")}}
-	CleanupScenario(&world.World{Org: "org", RepoOwner: "org", RepoName: "repo", SCM: overridden, RuntimeOverridden: true, RuntimeOriginal: "dummy"})
+	CleanupScenario(context.Background(), &world.World{Org: "org", RepoOwner: "org", RepoName: "repo", SCM: overridden, RuntimeOverridden: true, RuntimeOriginal: "dummy"})
 	assert.True(t, overridden.commitFileCalled)
 	assert.Contains(t, string(overridden.lastContent), "runtime: dummy")
 
 	untouched := &recordingSCM{}
-	CleanupScenario(&world.World{Org: "org", RepoOwner: "org", RepoName: "repo", SCM: untouched})
+	CleanupScenario(context.Background(), &world.World{Org: "org", RepoOwner: "org", RepoName: "repo", SCM: untouched})
 	assert.False(t, untouched.commitFileCalled, "no config commit when the runtime was not overridden")
 }
 

@@ -52,12 +52,12 @@ func registerGatewaySteps(sc *godog.ScenarioContext) {
 		return ctx, givenTestInferenceGateway(world.FromContext(ctx))
 	})
 	sc.Step(`^the test inference gateway is configured for the repository with an API key$`, func(ctx context.Context) (context.Context, error) {
-		return ctx, givenTestInferenceGatewayAPIKey(world.FromContext(ctx), "")
+		return ctx, givenTestInferenceGatewayAPIKey(ctx, world.FromContext(ctx), "")
 	})
 	// The test gateway also answers under a path prefix (#8303), through a
 	// route that strips it (hack/setup-e2e-inference-gateway.sh PATH_PREFIX).
 	sc.Step(`^the test inference gateway is configured for the repository with an API key under the path prefix "(/[A-Za-z0-9._~/-]+)"$`, func(ctx context.Context, prefix string) (context.Context, error) {
-		return ctx, givenTestInferenceGatewayAPIKey(world.FromContext(ctx), prefix)
+		return ctx, givenTestInferenceGatewayAPIKey(ctx, world.FromContext(ctx), prefix)
 	})
 	sc.Step(`^the agent's probe "([^"]+)" returned HTTP (\d{3})$`, func(ctx context.Context, description, status string) (context.Context, error) {
 		return ctx, assertProbeStatus(world.FromContext(ctx), description, status)
@@ -175,7 +175,7 @@ func givenTestInferenceGatewayAvailable(withKey bool) error {
 // (empty for the bare origin) appended to the url. It skips the scenario
 // when the URL or the test key is unset, and registers the key for
 // redaction so it never reaches the suite's logs.
-func givenTestInferenceGatewayAPIKey(w *world.World, pathPrefix string) error {
+func givenTestInferenceGatewayAPIKey(ctx context.Context, w *world.World, pathPrefix string) error {
 	gatewayURL, _, ok := testGatewayFromEnv()
 	key := strings.TrimSpace(os.Getenv(envInferenceGatewayTestKey))
 	if !ok || key == "" {
@@ -191,10 +191,11 @@ func givenTestInferenceGatewayAPIKey(w *world.World, pathPrefix string) error {
 	}
 	// Mark first, so cleanup still runs after a partly failed create.
 	w.GatewayAPIKeySecretSet = true
-	// mutationCtx, not a plain background context: the lease guard
-	// re-verifies slot ownership before this name-based write, the same
-	// protection the runner-secret step's create carries.
-	if err := ghDriver.Client.CreateRepoSecret(mutationCtx(w), w.Org, w.RepoName, forge.SecretInferenceGatewayAPIKey, key); err != nil {
+	// mutationCtx on the step's own context, not a plain background
+	// context: the lease guard re-verifies slot ownership before this
+	// name-based write, the same protection the runner-secret step's
+	// create carries.
+	if err := ghDriver.Client.CreateRepoSecret(mutationCtx(ctx, w), w.Org, w.RepoName, forge.SecretInferenceGatewayAPIKey, key); err != nil {
 		return fmt.Errorf("setting repository secret %s: %w", forge.SecretInferenceGatewayAPIKey, err)
 	}
 	return commitInferenceGateway(w, map[string]any{"url": gatewayURL + pathPrefix, "auth": config.GatewayAuthAPIKey, "models": testGatewayModels()})
@@ -203,7 +204,7 @@ func givenTestInferenceGatewayAPIKey(w *world.World, pathPrefix string) error {
 // deleteGatewayAPIKeySecret deletes the repository secret that
 // givenTestInferenceGatewayAPIKey set. A secret that is already gone is
 // not an error.
-func deleteGatewayAPIKeySecret(w *world.World) error {
+func deleteGatewayAPIKeySecret(ctx context.Context, w *world.World) error {
 	if !w.GatewayAPIKeySecretSet {
 		return nil
 	}
@@ -211,7 +212,7 @@ func deleteGatewayAPIKeySecret(w *world.World) error {
 	if !ok {
 		return fmt.Errorf("inference gateway api-key test requires GitHub SCM driver")
 	}
-	err := ghDriver.Client.DeleteRepoSecret(mutationCtx(w), w.Org, w.RepoName, forge.SecretInferenceGatewayAPIKey)
+	err := ghDriver.Client.DeleteRepoSecret(mutationCtx(ctx, w), w.Org, w.RepoName, forge.SecretInferenceGatewayAPIKey)
 	if err != nil && !forge.IsNotFound(err) {
 		return err
 	}
@@ -274,12 +275,12 @@ func withInferenceGateway(data []byte, gateway map[string]any) ([]byte, error) {
 // configured the gateway. CleanupScenario calls it first: a godog After
 // hook registered here would run after suite.afterScenario has already
 // deallocated (deleted) the leased repo.
-func restoreGatewayConfig(w *world.World) error {
+func restoreGatewayConfig(ctx context.Context, w *world.World) error {
 	if !w.GatewayConfigOverridden {
 		return nil
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	if err := w.SCM.CommitFile(mutationCtx(w), w.Org, w.RepoName, cfgPath, "behaviour: restore config after inference gateway scenario", w.GatewayConfigOriginal); err != nil {
+	if err := w.SCM.CommitFile(mutationCtx(ctx, w), w.Org, w.RepoName, cfgPath, "behaviour: restore config after inference gateway scenario", w.GatewayConfigOriginal); err != nil {
 		// Keep the original so a cleanupRetry attempt can commit it again.
 		return err
 	}

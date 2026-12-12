@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -55,18 +56,64 @@ func LeaseOwnership(driver install.Driver, org, name string) func(context.Contex
 	return nil
 }
 
+// leaseVerifyTimeout bounds one guarded ownership verification, a plain
+// read (the lease verifier's GetRepo) that normally takes a second or
+// two, so a hung forge cannot stall a step or the After hook's cleanup.
+// The read is not always quick: with the org's primary quota exhausted
+// the GitHub client waits out X-RateLimit-Reset inside the request, and
+// when the reset lands past this bound the check fails closed with the
+// rate-limit error, which cleanupRetry's short backoff cannot out-wait —
+// the mutation is skipped and logged (a "behaviour cleanup: ..." line);
+// what it leaves behind in the leased repo goes with that repo, which
+// the next lease recreates (a sibling repo the sweep did not reach — the
+// harness-hosting repo — stays; the next scenario adopts it as-is).
+// Raise this bound only if behaviour e2e logs show cleanup
+// mutations skipped by rate limiting, not by a hung forge.
+const leaseVerifyTimeout = 2 * time.Minute
+
+// verifyLeaseCtx returns the context an ownership check runs on: the
+// caller's own context's values, detached from its cancellation and
+// bounded by leaseVerifyTimeout. The check is read-only, so once it has
+// started the caller must not be able to abort it mid-flight and leave
+// the lease unverifiable; and the caller — a step, the retry guard, the
+// After hook's cleanup — cancels its own context as soon as it returns,
+// which must not relabel a check that ran live and bounded as a
+// cancelled one for anyone who inspects the check context afterwards
+// (a check that ran live and bounded must still read that way past the
+// caller's teardown: the two identically-named lease_context_test.go
+// files — pkg/behaviourtest/steps and pkg/behaviourtest/suite — pin
+// it, one holding the check context past the run, the other asserting
+// its deadline). The
+// deadline itself releases the context; holding the cancel costs one
+// timer per check, for at most leaseVerifyTimeout. Once a check has
+// started, this bound replaces the caller's own deadline, so a check
+// begun just under a caller deadline — the After hook's ten-minute
+// cleanup ceiling — can finish up to leaseVerifyTimeout past it.
+func verifyLeaseCtx(ctx context.Context) context.Context {
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseVerifyTimeout)
+	_ = cancel // released by the deadline; see above
+	return checkCtx
+}
+
 // verifyLease fails closed unless the scenario still owns its leased
-// slot. It returns nil when ownership is not tracked (World.LeaseOwned
-// is nil), errLeaseLost when the slot was taken over (marked as an
-// infrastructure failure, so the suite's single retry re-runs the
-// scenario on a fresh slot), and a wrapped error when ownership could
-// not be verified (unmarked: its class follows the verification error's
-// own cause). It changes no state.
-func verifyLease(w *world.World) error {
+// slot. It runs on ctx — the step's own context at step time, or
+// cleanup's detached one after the scenario — and observes the caller's
+// cancellation and deadline up front: a caller whose context is already
+// done fails the check with that error (wrapped so the caller can tell
+// a cancellation from a lost or unverifiable lease; no verification is
+// attempted for a step or cleanup that has no time left), while a live
+// caller's check runs detached on its own bounded context. verifyLease
+// returns nil when ownership is not tracked (World.LeaseOwned is nil),
+// errLeaseLost when the slot was taken over, and a wrapped error when
+// ownership could not be verified. It changes no state.
+func verifyLease(ctx context.Context, w *world.World) error {
 	if w.LeaseOwned == nil {
 		return nil
 	}
-	owns, err := w.LeaseOwned(context.Background())
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ownership check not run; the caller's context is done: %w", err)
+	}
+	owns, err := w.LeaseOwned(verifyLeaseCtx(ctx))
 	if err != nil {
 		return fmt.Errorf("cannot verify the leased slot is still this scenario's; refusing to mutate by name: %w", err)
 	}
@@ -77,26 +124,33 @@ func verifyLease(w *world.World) error {
 }
 
 // mutationCtx returns the context for a name-based mutation on the
-// leased slot's repositories. When lease ownership is tracked, the
-// forge client re-verifies it after every retry wait (a rate-limit wait
-// can outlast the lease), immediately before the mutating request of a
-// multi-step commit (after its preparatory reads, on the first attempt
-// too) and does not replay a request that is not safe to replay
-// (anything other than GET/HEAD) after an ambiguous failure, so a
-// replayed write never lands on a replacement holder's resources — the
-// risk is the target, not the method: a resend could land on a
-// name-based target that was replaced in the meantime; reads keep their
-// retries, each resend re-verified by the guard. Without ownership
-// tracking it is a plain background context.
-func mutationCtx(w *world.World) context.Context {
-	ctx := context.Background()
+// leased slot's repositories, derived from ctx — the step's own context
+// at step time, or cleanup's detached one after the scenario — so the
+// forge client's requests, cancellation and deadline included, observe
+// the caller's. When lease ownership is tracked, the client re-verifies
+// the lease after every retry wait (a rate-limit wait can outlast the
+// lease), immediately before the mutating request of a multi-step
+// commit (after its preparatory reads, on the first attempt too) and
+// does not replay a request that is not safe to replay (anything other
+// than GET/HEAD) after an ambiguous failure, so a replayed write never
+// lands on a replacement holder's resources — the risk is the target,
+// not the method: a resend could land on a name-based target that was
+// replaced in the meantime; reads keep their retries, each resend
+// re-verified by the guard. Without ownership tracking it is the plain
+// caller's context.
+func mutationCtx(ctx context.Context, w *world.World) context.Context {
 	if w.LeaseOwned == nil {
 		return ctx
 	}
 	return forge.WithRetryGuard(forge.WithoutAmbiguousRetry(ctx), func(context.Context) error {
-		// verifyLease uses its own context: requests made on the
-		// guarded one would be subject to the same guard.
-		return verifyLease(w)
+		// The guard verifies on the caller's own context, captured
+		// here — not the request context it was called with, which
+		// belongs to a request under the guard and may itself be
+		// cancelled after a rate-limit wait. The caller's context
+		// sits above the guard, so the verification request is not
+		// subject to it, and it still carries the step's cancellation
+		// and deadline, which fail the check closed.
+		return verifyLease(ctx, w)
 	})
 }
 
@@ -106,22 +160,25 @@ func mutationCtx(w *world.World) context.Context {
 // flight, so a verification done before the read is not enough. The
 // guard in mutationCtx repeats the check after the client's own reads
 // and before its first write, and after every retry wait; the explicit
-// check here also covers SCM drivers that ignore the guard.
-func commitVerified(w *world.World, path, message string, content []byte) error {
-	if err := verifyLease(w); err != nil {
+// check here also covers SCM drivers that ignore the guard. Both run on
+// ctx, the caller's context, so a cancelled or expired caller fails
+// before anything is sent.
+func commitVerified(ctx context.Context, w *world.World, path, message string, content []byte) error {
+	if err := verifyLease(ctx, w); err != nil {
 		return err
 	}
-	return w.SCM.CommitFile(mutationCtx(w), w.Org, w.RepoName, path, message, content)
+	return w.SCM.CommitFile(mutationCtx(ctx, w), w.Org, w.RepoName, path, message, content)
 }
 
 // guardedCleanupRetry is cleanupRetry for a name-based mutation: every
 // attempt, including each retry after a transient error, first verifies
-// the scenario still owns its lease. A lost lease is not transient, so
-// it ends the retries; an unverifiable lease is retried only when the
-// verification error itself is transient.
-func guardedCleanupRetry(w *world.World, desc string, fn func() error) error {
+// the scenario still owns its lease, on ctx (cleanup's own detached,
+// bounded context). A lost lease is not transient, so it ends the
+// retries; an unverifiable lease is retried only when the verification
+// error itself is transient.
+func guardedCleanupRetry(ctx context.Context, w *world.World, desc string, fn func() error) error {
 	return cleanupRetry(w.Logf, desc, func() error {
-		if err := verifyLease(w); err != nil {
+		if err := verifyLease(ctx, w); err != nil {
 			return err
 		}
 		return fn()

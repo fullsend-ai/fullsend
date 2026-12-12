@@ -203,7 +203,7 @@ func registerVaultSteps(sc *godog.ScenarioContext) {
 		return ctx, givenVaultTraceCollectorHeaders(ctx, world.FromContext(ctx))
 	})
 	sc.Step(`^the repository's native "OTEL_EXPORTER_OTLP_TRACES_HEADERS" secret holds a wrong token$`, func(ctx context.Context) (context.Context, error) {
-		return ctx, givenNativeTracesHeadersWrong(world.FromContext(ctx))
+		return ctx, givenNativeTracesHeadersWrong(ctx, world.FromContext(ctx))
 	})
 	sc.Step(`^the trusted base configuration selects the Vault test server for "([A-Z][A-Z0-9_]*)"$`, func(ctx context.Context, name string) (context.Context, error) {
 		return ctx, givenTrustedVaultSelection(world.FromContext(ctx), name, false)
@@ -388,9 +388,11 @@ func givenVaultTraceCollectorHeaders(ctx context.Context, w *world.World) error 
 // givenNativeTracesHeadersWrong replaces the leased repository's native
 // OTEL_EXPORTER_OTLP_TRACES_HEADERS secret, which the driver set to the
 // collector's headers, with a wrong token, so a trace reaching the
-// collector proves the Vault value was used. The repository is deleted
-// at deallocation, which removes the secret.
-func givenNativeTracesHeadersWrong(w *world.World) error {
+// collector proves the Vault value was used. The secret is set under the
+// step's own context, so cancellation and its deadline reach the
+// in-flight request. The repository is deleted at deallocation, which
+// removes the secret.
+func givenNativeTracesHeadersWrong(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' first")
 	}
@@ -404,7 +406,7 @@ func givenNativeTracesHeadersWrong(w *world.World) error {
 	}
 	wrong := "Authorization=Bearer%20wrong-" + r
 	registerSecretForms(wrong)
-	if err := ghDriver.Client.CreateRepoSecret(mutationCtx(w), w.Org, w.RepoName, vaultTracesHeadersName, wrong); err != nil {
+	if err := ghDriver.Client.CreateRepoSecret(mutationCtx(ctx, w), w.Org, w.RepoName, vaultTracesHeadersName, wrong); err != nil {
 		return fmt.Errorf("setting repository secret %s: %w", vaultTracesHeadersName, err)
 	}
 	return nil
