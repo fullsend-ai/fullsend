@@ -39,7 +39,12 @@ func (f *runnerFixture) register(t *testing.T, mux *http.ServeMux) {
 			writeJSON(t, w, f.listStatus, map[string]any{"message": "403 Forbidden"})
 			return
 		}
-		writeJSON(t, w, http.StatusOK, f.runners)
+		page := 1
+		if p, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && p > 0 {
+			page = p
+		}
+		start, end := min((page-1)*100, len(f.runners)), min(page*100, len(f.runners))
+		writeJSON(t, w, http.StatusOK, f.runners[start:end])
 	})
 	mux.HandleFunc("/api/v4/runners/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/api/v4/runners/")
@@ -135,4 +140,47 @@ func TestProjectHasUntaggedRunner_ProjectLookupFailure(t *testing.T) {
 	client, _ := setupTest(t)
 	_, err := client.ProjectHasUntaggedRunner(context.Background(), "grp", "proj")
 	require.Error(t, err)
+}
+
+// offlineRunners returns n offline project runners, which are listed but
+// never read, numbered from firstID.
+func offlineRunners(firstID, n int) []map[string]any {
+	out := make([]map[string]any, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, runner(firstID+i, "project_type", false, false))
+	}
+	return out
+}
+
+func TestProjectHasUntaggedRunner_PaginationLimit(t *testing.T) {
+	client, mux := setupTest(t)
+	// maxRunnerPages full pages of ineligible runners, then an eligible
+	// untagged runner on a page that is never scanned.
+	runners := append(offlineRunners(1, maxRunnerPages*100), runner(100000, "project_type", true, false))
+	f := &runnerFixture{runners: runners, untagged: map[int]bool{100000: true}}
+	f.register(t, mux)
+	got, err := client.ProjectHasUntaggedRunner(context.Background(), "grp", "proj")
+	require.Error(t, err)
+	assert.False(t, got)
+	assert.Empty(t, f.fetched)
+}
+
+func TestProjectHasUntaggedRunner_ExhaustedAcrossPages(t *testing.T) {
+	client, mux := setupTest(t)
+	f := &runnerFixture{runners: offlineRunners(1, 150)}
+	f.register(t, mux)
+	got, err := client.ProjectHasUntaggedRunner(context.Background(), "grp", "proj")
+	require.NoError(t, err)
+	assert.False(t, got)
+}
+
+func TestProjectHasUntaggedRunner_FoundOnLaterPage(t *testing.T) {
+	client, mux := setupTest(t)
+	runners := append(offlineRunners(1, 100), runner(5000, "project_type", true, false))
+	f := &runnerFixture{runners: runners, untagged: map[int]bool{5000: true}}
+	f.register(t, mux)
+	got, err := client.ProjectHasUntaggedRunner(context.Background(), "grp", "proj")
+	require.NoError(t, err)
+	assert.True(t, got)
+	assert.Equal(t, []string{"5000"}, f.fetched)
 }

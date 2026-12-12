@@ -19,7 +19,9 @@ const maxRunnerPages = 10
 // (GET /projects/:id), lists the runners available to the project (GET
 // /projects/:id/runners), and reads each online, unpaused runner that the
 // settings leave eligible (GET /runners/:id) until one has run_untagged set.
-// It stops at the first such runner. These calls need only project
+// It stops at the first such runner. If maxRunnerPages full pages are read
+// without finding one, the listing is not proven exhausted and an error is
+// returned instead of a negative result. These calls need only project
 // Maintainer access.
 func (c *LiveClient) ProjectHasUntaggedRunner(ctx context.Context, owner, repo string) (bool, error) {
 	proj := projectPath(owner, repo)
@@ -79,8 +81,10 @@ func (c *LiveClient) ProjectHasUntaggedRunner(ctx context.Context, owner, repo s
 		}
 
 		if len(runners) < 100 {
-			break
+			return false, nil
 		}
 	}
-	return false, nil
+	// Every scanned page was full, so the listing may hold more runners than
+	// were inspected. That is an incomplete lookup, not a negative verdict.
+	return false, fmt.Errorf("list runners of %s/%s: more than %d runners, search stopped after %d pages", owner, repo, maxRunnerPages*100, maxRunnerPages)
 }
