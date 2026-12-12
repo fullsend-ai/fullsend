@@ -346,6 +346,9 @@ func TestBuildEventPayload_WorstCaseFitsTransportBudget(t *testing.T) {
 		cp.AuthorID = strings.Repeat("<", 255)
 		cp.HeadRepo = strings.Repeat("<", 512)
 		cp.BaseRepo = strings.Repeat("<", 512)
+		// The closed author_kind enum's longest value (#7421); it
+		// travels whole past the string bound.
+		cp.AuthorKind = "human"
 	}
 	ne.Actor.ID = strings.Repeat("<", 255)
 	// The config-derived repo, entity.url and
@@ -681,6 +684,9 @@ func TestBoundTransportEventStrings_CoversEveryStringField(t *testing.T) {
 		"source.raw_type":                true,
 		"source.raw_action":              true,
 		"state.change_proposal.head_sha": true,
+		// the poller's own author classification (#7421): a closed
+		// coder/bot/human enum, not an event-author-chosen value.
+		"state.change_proposal.author_kind": true,
 	}
 	// configDerived: the operator's config, not the event author, picks the
 	// value, so these travel whole past transportStringRefLimit; a config

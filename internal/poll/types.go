@@ -14,7 +14,15 @@ type Options struct {
 	// marker notes. Only a marker note from this identity reaches the
 	// fix stage; 0 (unknown) matches no author. In a single-identity
 	// installation it equals BotUserID.
-	AnalystUserID  int
+	AnalystUserID int
+	// CoderUserID is the GitLab user ID of the registered Coder
+	// identity (#7421), which authors the MRs the fix agent may
+	// re-enter on a bot-triggered changes-requested marker without the
+	// fullsend-fix opt-in label. 0 (unknown) matches no author, so the
+	// poller classifies every MR author as bot/human and the router
+	// fails the opt-in gate closed for them — an older job script that
+	// does not export the ID cannot silently widen the gate.
+	CoderUserID    int
 	GitLabURL      string
 	PipelineRef    string // git ref for API-triggered pipelines (required; resolved at CLI wiring time)
 	PollJobURL     string // back-link to the poller CI job (optional; from CI_JOB_URL)
@@ -75,6 +83,7 @@ type RoutableEvent struct {
 	TargetBranch    string
 	MRAuthorID      int
 	MRAuthorLogin   string
+	MRAuthorBot     bool  // the MR author's bot flag from the same MR object (MR events only)
 	MRAssigneeIDs   []int // from the same MR object as MRAuthorID (MR events only)
 	MergedByLogin   string
 	// HeadSHA is the MR head commit the event is about. For a

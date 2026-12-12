@@ -37,6 +37,7 @@ func clearPollEnv(t *testing.T) {
 		forge.VarGitLabRoleRegistry,
 		forge.VarGitLabDispatchRoute, "CI_JOB_TOKEN",
 		forge.VarGitLabAnalystUserID,
+		forge.VarGitLabCoderUserID,
 		forge.SecretGitLabPollerToken, forge.SecretGitLabAnalystToken,
 		forge.SecretGitLabCoderToken,
 		"JIRA_BASE_URL", "GITHUB_REPOSITORY",
@@ -601,6 +602,67 @@ func TestGitLabAnalystUserID(t *testing.T) {
 		_, err := gitlabAnalystUserID(env(bad))
 		require.ErrorContains(t, err, forge.VarGitLabAnalystUserID, "value %q", bad)
 	}
+}
+
+// TestGitLabCoderUserID pins the Coder-ID reader (#7421): unset matches no
+// author, a valid ID parses, and a malformed value errors.
+func TestGitLabCoderUserID(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(key string) string {
+			if key == forge.VarGitLabCoderUserID {
+				return v
+			}
+			return ""
+		}
+	}
+
+	id, err := gitlabCoderUserID(env(""))
+	require.NoError(t, err)
+	assert.Zero(t, id, "unset must match no author")
+
+	id, err = gitlabCoderUserID(env("66"))
+	require.NoError(t, err)
+	assert.Equal(t, 66, id)
+
+	for _, bad := range []string{"0", "-3", "abc", "6 "} {
+		_, err := gitlabCoderUserID(env(bad))
+		require.ErrorContains(t, err, forge.VarGitLabCoderUserID, "value %q", bad)
+	}
+}
+
+// TestPollCmd_GitLabMalformedCoderUserID covers both GitLab entry paths
+// wiring the Coder ID (#7421): a malformed value fails before any event
+// is routed instead of silently disabling the coder's label-free
+// exemption.
+func TestPollCmd_GitLabMalformedCoderUserID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/user" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":100,"username":"fullsend-poller"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	t.Run("cron poll", func(t *testing.T) {
+		clearPollEnv(t)
+		t.Setenv(forge.SecretGitLabPollerToken, "poller-tok")
+		t.Setenv("CI_COMMIT_REF_NAME", "main")
+		t.Setenv(forge.VarGitLabCoderUserID, "not-a-number")
+		cmd := newPollCmd()
+		cmd.SetArgs([]string{"--forge", "gitlab", "--project", "group/project", "--gitlab-url", srv.URL, "--fullsend-dir", t.TempDir()})
+		require.ErrorContains(t, cmd.Execute(), forge.VarGitLabCoderUserID)
+	})
+
+	t.Run("webhook", func(t *testing.T) {
+		clearPollEnv(t)
+		t.Setenv(forge.SecretGitLabPollerToken, "poller-tok")
+		t.Setenv("CI_COMMIT_REF_NAME", "main")
+		t.Setenv(forge.VarGitLabCoderUserID, "not-a-number")
+		webhookPayloadFile(t, `{}`)
+		require.ErrorContains(t, runWebhookCmd(t, "--project", "group/project", "--gitlab-url", srv.URL), forge.VarGitLabCoderUserID)
+	})
 }
 
 // TestPollCmd_GitLabMalformedAnalystUserID covers both GitLab entry paths

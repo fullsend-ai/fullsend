@@ -613,4 +613,44 @@ fullsend_resolve_gitlab_analyst_user_id() {
   export FULLSEND_GITLAB_ANALYST_USER_ID="${_fs_id}"
 }
 
+# fullsend_resolve_gitlab_coder_user_id exports
+# FULLSEND_GITLAB_CODER_USER_ID, the numeric GitLab user ID of the
+# registered Coder identity, for `fullsend poll` in the poll and
+# dispatcher jobs (#7421). The coder authors the MRs the fix agent may
+# re-enter on a bot-triggered changes-requested marker without the
+# fullsend-fix opt-in label, so the poller needs the Coder ID to classify
+# an MR author as that identity. Only the numeric ID is exported: the
+# Coder credential is selected inside a subshell for a single GET /user
+# call through fullsend_gate_curl and never replaces FULLSEND_JOB_TOKEN.
+# Call it after select-gitlab-role-token.sh (so
+# fullsend_select_gitlab_role_token is defined) and before the caller
+# blanks sibling role secrets. Any inherited value is discarded first,
+# and a failed lookup only warns: the poller then classifies no author
+# as the coder, so every bot-triggered marker requires the fullsend-fix
+# label — the safe outcome — instead of stopping unrelated dispatch.
+fullsend_resolve_gitlab_coder_user_id() {
+  local _fs_resp _fs_id
+  unset FULLSEND_GITLAB_CODER_USER_ID
+  if ! _fs_resp=$(
+    # shellcheck disable=SC2034  # consumed by fullsend_select_gitlab_role_token
+    FULLSEND_JOB_KIND=agent
+    # shellcheck disable=SC2034  # consumed by fullsend_select_gitlab_role_token
+    FULLSEND_JOB_AGENT=coder
+    fullsend_select_gitlab_role_token || exit 1
+    fullsend_gate_curl "${FULLSEND_PINNED_GITLAB_URL}/api/v4/user" \
+      -H "PRIVATE-TOKEN: ${FULLSEND_JOB_TOKEN}"
+  ); then
+    echo "WARNING: could not resolve the Coder identity; every bot-triggered fix will require the fullsend-fix label in this job" >&2
+    return 0
+  fi
+  _fs_id=$(printf '%s' "${_fs_resp}" | jq -r '.id // empty' 2>/dev/null || true)
+  case "${_fs_id}" in
+    ''|0|*[!0-9]*)
+      echo "WARNING: GitLab returned no valid user ID for the Coder identity; every bot-triggered fix will require the fullsend-fix label in this job" >&2
+      return 0
+      ;;
+  esac
+  export FULLSEND_GITLAB_CODER_USER_ID="${_fs_id}"
+}
+
 fullsend_pin_ci_job_identity

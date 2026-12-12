@@ -233,6 +233,15 @@ const (
 	// nothing, and a trigger or pipeline variable can override it.
 	VarGitLabBotUserIDs = "FULLSEND_GITLAB_BOT_USER_IDS"
 
+	// VarGitLabCoderUserID is the job-local numeric GitLab user ID of the
+	// registered Coder identity, which the GitLab poll and dispatcher job
+	// scripts resolve with the Coder credential before blanking it and
+	// export for `fullsend poll` (#7421). It is never a CI/CD variable.
+	// Unset means unknown: the poller classifies no MR author as the
+	// coder, so every bot-triggered changes-requested marker requires the
+	// fullsend-fix opt-in label (fail closed).
+	VarGitLabCoderUserID = "FULLSEND_GITLAB_CODER_USER_ID"
+
 	// VarGitLabRoleRegistry is the administrator-controlled GitLab role
 	// registry (JSON policy and credential *references*, never raw
 	// secret values). Absent or empty means built-in roles only. Must

@@ -24,10 +24,18 @@ const FixStopStage = "fix-stop"
 
 // fixOptInLabel enables bot-triggered fix dispatch on human-authored PRs
 // and PRs from bots other than the fullsend code agent; see
-// docs/agents/fix.md's Control labels section (not yet enforced by this
-// router for GitLab, but kept through the transport bound so user CEL
-// triggers keyed on it see it).
+// docs/agents/fix.md's Control labels section (kept through the transport
+// bound so user CEL triggers keyed on it see it, and enforced by the
+// changes-requested gate for the coder identity's peers).
 const fixOptInLabel = "fullsend-fix"
+
+// AuthorKindCoder is ChangeProposalState.AuthorKind's value for the
+// configured fullsend coder identity, the only author class exempt from
+// the fixOptInLabel gate on bot-triggered markers. The GitLab poller's
+// classifier (mrAuthorKind) produces it; the router consumes it, so both
+// sides share this one definition the way note posting, poller retention
+// and routing share the changes-requested marker through internal/forge.
+const AuthorKindCoder = "coder"
 
 // IsControlLabel reports whether label is one of fullsend's own control
 // labels — the labels the router's gates and the shipped agent triggers
@@ -122,14 +130,13 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 		return nil, "comment event has no comment"
 	}
 
-	// Slash command: /fs-{agent}
-	if cmd := event.Transition.Comment.Command; cmd != "" {
-		return r.routeSlashCommand(event, cmd)
-	}
-
 	// Changes-requested marker on MR notes → fix stage.
 	// Only trusted (bot-authored) markers trigger fix; human comments
 	// containing the marker string are ignored to prevent spoofing.
+	// Checked before the slash-command branch: the one bot note class
+	// filterBotEvents retains is the Analyst's marker note, and one whose
+	// body leads with a command token (e.g. a prompt-injected /fs-fix
+	// echo) must meet these gates, not dispatch as a command.
 	if event.Entity.Kind == "change_proposal" &&
 		event.Actor.Kind == "bot" &&
 		strings.Contains(event.Transition.Comment.Body, changesRequestedMarker) {
@@ -140,15 +147,28 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 			return nil, "changes-requested marker: fix agent is not installed"
 		}
 		// fullsend-no-fix suppresses bot-triggered fix runs, matching
-		// GitHub's check-fix-eligibility.sh gate. GitHub also requires
-		// a fullsend-fix opt-in label for non-coder-bot/human-authored
-		// PRs; State does not yet carry enough MR-author identity to
-		// replicate that half of the gate for GitLab, so it is deferred
-		// (see docs/agents/fix.md Control labels section).
+		// GitHub's check-fix-eligibility.sh gate.
 		if slices.Contains(event.State.Labels, NoFixLabel) {
 			return nil, "changes-requested marker: " + NoFixLabel + " label is set"
 		}
+		// The GitLab half of that gate (#7421): only the configured
+		// fullsend coder identity re-enters fix label-free. A human, a
+		// non-coder bot, or an author the poller could not classify
+		// (ChangeProposalState.AuthorKind empty) must opt in with the
+		// fullsend-fix label — matching GitHub, where human-authored
+		// and non-coder-bot PRs need it. Unknown fails closed, like the
+		// fork gate above. Human slash commands (/fs-fix) are not
+		// gated here.
+		if event.State.ChangeProposal.AuthorKind != AuthorKindCoder &&
+			!slices.Contains(event.State.Labels, fixOptInLabel) {
+			return nil, "changes-requested marker: MR author is not the fullsend coder identity and carries no " + fixOptInLabel + " label (opt in with the label)"
+		}
 		return []string{"fix"}, ""
+	}
+
+	// Slash command: /fs-{agent}
+	if cmd := event.Transition.Comment.Command; cmd != "" {
+		return r.routeSlashCommand(event, cmd)
 	}
 
 	return nil, "comment is not a slash command"

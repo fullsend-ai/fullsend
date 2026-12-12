@@ -1853,13 +1853,16 @@ var jiraForgeOrEnum = map[string]bool{
 	// short /fs-* token.
 	"transition.comment.command": true,
 	// backend-native message ids (ADR 0086).
-	"transition.comment.id":              true,
-	"transition.comment.parent_id":       true,
-	"transition.review.state":            true,
-	"actor.kind":                         true,
-	"actor.role":                         true,
-	"actor.bot_role":                     true,
-	"state.change_proposal.head_sha":     true,
+	"transition.comment.id":          true,
+	"transition.comment.parent_id":   true,
+	"transition.review.state":        true,
+	"actor.kind":                     true,
+	"actor.role":                     true,
+	"actor.bot_role":                 true,
+	"state.change_proposal.head_sha": true,
+	// the poller's own author classification (#7421): a closed
+	// coder/bot/human enum, not an event-author-chosen value.
+	"state.change_proposal.author_kind":  true,
 	"state.conversation.category.id":     true,
 	"state.conversation.category.name":   true,
 	"state.conversation.category.slug":   true,

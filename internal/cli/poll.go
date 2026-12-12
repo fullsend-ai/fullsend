@@ -122,6 +122,10 @@ func newPollCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			coderUserID, err := gitlabCoderUserID(os.Getenv)
+			if err != nil {
+				return err
+			}
 
 			// Build the event router from config + agents-repo known agents.
 			router, err := buildRouter(fullsendDir)
@@ -145,6 +149,7 @@ func newPollCmd() *cobra.Command {
 			opts := poll.Options{
 				BotUserID:             botUserID,
 				AnalystUserID:         analystUserID,
+				CoderUserID:           coderUserID,
 				GitLabURL:             gitlabURL,
 				PipelineRef:           pipelineRef,
 				PollJobURL:            os.Getenv("CI_JOB_URL"),
@@ -265,6 +270,10 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 	if err != nil {
 		return err
 	}
+	coderUserID, err := gitlabCoderUserID(os.Getenv)
+	if err != nil {
+		return err
+	}
 
 	router, err := buildRouter(fullsendDir)
 	if err != nil {
@@ -279,6 +288,7 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 	opts := poll.Options{
 		BotUserID:             botUserID,
 		AnalystUserID:         analystUserID,
+		CoderUserID:           coderUserID,
 		GitLabURL:             gitlabURL,
 		PipelineRef:           pipelineRef,
 		PollJobURL:            os.Getenv("CI_JOB_URL"),
@@ -298,24 +308,55 @@ var supportedGitLabDispatchRoutes = []string{
 	forge.GitLabDispatchRouteChildPipeline,
 }
 
-// gitlabAnalystUserID reads the registered Analyst identity's numeric GitLab
-// user ID that the poll and dispatcher job scripts export (#8807). The poller
-// retains a changes-requested marker note only when the Analyst authored it,
-// because in distinct-role installations the Analyst is not the Poller whose
-// credential this command holds. Unset returns 0, which matches no author, so
-// an older job script that does not export the ID keeps the marker filtered.
-// A malformed value is an error rather than a silent 0, since the scripts
-// only export a validated positive integer.
-func gitlabAnalystUserID(getenv func(string) string) (int, error) {
-	raw := getenv(forge.VarGitLabAnalystUserID)
+// gitlabRoleUserID is the shared parameterized resolver behind the
+// Analyst (#8807) and Coder (#7421) role-ID readers: it reads a
+// registered role identity's numeric GitLab user ID from envVar, which
+// the poll and dispatcher job scripts export. Unset returns 0, which
+// matches no author; when unsetWarning is non-empty it is logged once
+// before that (pass "" for a silent unset). A malformed value is an
+// error rather than a silent 0, since the scripts only export a
+// validated positive integer.
+func gitlabRoleUserID(getenv func(string) string, envVar, unsetWarning string) (int, error) {
+	raw := getenv(envVar)
 	if raw == "" {
+		if unsetWarning != "" {
+			log.Printf("WARNING: %s", unsetWarning)
+		}
 		return 0, nil
 	}
 	id, err := strconv.Atoi(raw)
 	if err != nil || id <= 0 {
-		return 0, fmt.Errorf("%s=%q is not a positive GitLab user ID", forge.VarGitLabAnalystUserID, raw)
+		return 0, fmt.Errorf("%s=%q is not a positive GitLab user ID", envVar, raw)
 	}
 	return id, nil
+}
+
+// gitlabAnalystUserID reads the registered Analyst identity's numeric GitLab
+// user ID that the poll and dispatcher job scripts export (#8807). The poller
+// retains a changes-requested marker note only when the Analyst authored it,
+// because in distinct-role installations the Analyst is not the Poller whose
+// credential this command holds. Unset returns 0 silently, which matches no
+// author, so an older job script that does not export the ID keeps the
+// marker filtered: an installation that never had the role simply sees no
+// marker, which needs no rollout guidance.
+func gitlabAnalystUserID(getenv func(string) string) (int, error) {
+	return gitlabRoleUserID(getenv, forge.VarGitLabAnalystUserID, "")
+}
+
+// gitlabCoderUserID reads the registered Coder identity's numeric GitLab
+// user ID that the poll and dispatcher job scripts export (#7421). The
+// poller classifies an MR author as the coder identity — the one author
+// exempt from the fullsend-fix opt-in gate on bot-triggered
+// changes-requested markers — only when the author's ID matches it.
+// Unset returns 0, which matches no author, so an older job script that
+// does not export the ID keeps every MR author subject to the label
+// gate (fail closed for the coder rather than fail open for everyone),
+// and warns once: without the warning the coder's label-free review→fix
+// loop silently pausing would read like policy rather than rollout
+// skew.
+func gitlabCoderUserID(getenv func(string) string) (int, error) {
+	return gitlabRoleUserID(getenv, forge.VarGitLabCoderUserID,
+		forge.VarGitLabCoderUserID+" is unset, so no MR author classifies as the coder: every bot-triggered changes-requested marker requires the fullsend-fix label until the poll job scripts export the Coder ID (re-run fullsend repos install)")
 }
 
 // gitlabChildDispatchJobToken resolves the agent dispatch route the GitLab
