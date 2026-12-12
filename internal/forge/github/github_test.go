@@ -154,6 +154,39 @@ func TestGetRepo_ReportsIDAndDescription(t *testing.T) {
 	assert.True(t, repo.CreatedAt.IsZero(), "created_at absent from the response")
 }
 
+func TestGetRepo_Visibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		visibility any
+		private    bool
+		want       string
+	}{
+		{"private", "private", true, "private"},
+		{"internal", "internal", true, "internal"},
+		{"public", "public", false, "public"},
+		{"not reported", nil, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/myorg/slot", r.URL.Path)
+				json.NewEncoder(w).Encode(map[string]any{
+					"id":         int64(99),
+					"name":       "slot",
+					"full_name":  "myorg/slot",
+					"private":    tc.private,
+					"visibility": tc.visibility,
+				})
+			}))
+			defer srv.Close()
+
+			repo, err := newTestClient(t, srv).GetRepo(context.Background(), "myorg", "slot")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, repo.Visibility)
+			assert.Equal(t, tc.private, repo.Private)
+		})
+	}
+}
+
 func TestRepoCreatedAt(t *testing.T) {
 	created := time.Date(2026, 10, 20, 11, 0, 0, 0, time.UTC)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

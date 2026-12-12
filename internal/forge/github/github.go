@@ -1335,6 +1335,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description   string    `json:"description"`
 		DefaultBranch string    `json:"default_branch"`
 		Private       bool      `json:"private"`
+		Visibility    string    `json:"visibility"`
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
@@ -1350,6 +1351,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description:   r.Description,
 		DefaultBranch: r.DefaultBranch,
 		Private:       r.Private,
+		Visibility:    r.Visibility,
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
@@ -3923,6 +3925,16 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed"})
 	if err != nil {
 		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// UpdateIssueBody replaces the body of an issue.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d body: %w", number, wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil

@@ -3,11 +3,12 @@
 Read and write issue content across GitHub, GitLab, and Jira from
 custom agent scripts using `fullsend issues get`,
 `fullsend issues find-duplicates`,
-`fullsend issues create`, `fullsend issues post-comment`,
-`fullsend issues link`, `fullsend issues transition`,
-`fullsend issues add-label`, `fullsend issues remove-label`, and, for Jira
-project components, `fullsend issues list-components`,
-`fullsend issues add-component`, and `fullsend issues remove-component`.
+`fullsend issues create`, `fullsend issues move`,
+`fullsend issues post-comment`, `fullsend issues link`,
+`fullsend issues transition`, `fullsend issues add-label`,
+`fullsend issues remove-label`, and, for Jira project components,
+`fullsend issues list-components`, `fullsend issues add-component`, and
+`fullsend issues remove-component`.
 
 ## When to use
 
@@ -29,6 +30,8 @@ commands when:
   bug that blocks a task).
 - A planning or decomposition script needs to **create** issues,
   including Jira sub-tasks under a parent issue.
+- An agent needs to **move** an issue to another GitHub or GitLab
+  repository.
 - A triage or retro script needs to **add or remove a label** on an issue
   the same way on every tracker.
 - A script needs to **list a Jira project's components**, or **add or
@@ -498,9 +501,11 @@ an error rather than being silently ignored.
 
 ### Allowed destinations
 
-`issues create` checks the destination against the selected connection's
-`allowed_targets` before it builds a tracker client or sends any request.
-A denied create makes no call to the tracker. The settings are read from
+`issues create`, `issues move`, `issues add-label`, and
+`issues remove-label` check the destination (`--project` or `--target`)
+against the selected connection's `allowed_targets` before they build a
+tracker client or send any request. A denied destination makes no call to
+the tracker. The settings are read from
 the `config.yaml` under `--fullsend-dir` and the `config.base.yaml` it
 layers over. A connection declared under
 [`connections`](../../reference/config-reference.md#connections), a legacy
@@ -600,6 +605,75 @@ project.
 | `--parent` | Jira only | Parent issue key (e.g. `PROJ-42`) for sub-task creation |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues move`
+
+Moves an issue to another GitHub or GitLab repository by creating a
+copy at the destination and closing the source with a cross-link
+(close-and-recreate). Comments and labels are not copied. Native
+tracker transfers (`--method native`) are not implemented.
+
+```bash
+fullsend issues move \
+  --tracker github \
+  --source acme/widgets#42 \
+  --target acme/gadgets \
+  --fullsend-dir .fullsend
+```
+
+The command prints JSON naming both sides and the method:
+
+```json
+{
+  "source_project": "acme/widgets",
+  "source_number": 42,
+  "dest_project": "acme/gadgets",
+  "dest_number": 7,
+  "dest_url": "https://github.com/acme/gadgets/issues/7",
+  "method": "close-and-recreate"
+}
+```
+
+`--source` is `owner/repo#number`. GitLab uses the full project path,
+including subgroups (`group/subgroup/project#12`). `--target` is the
+destination `owner/repo` (GitLab: the full project path). The source
+and destination must be different repositories.
+
+The destination must be an [allowed destination](#allowed-destinations).
+A denied `--target` exits with status `12` and does not create, comment,
+or close anything. A tracker 403 while creating the destination also
+exits `12`. Failures after the destination exists (comment or close)
+are ordinary errors, not exit `12`.
+
+A private issue is not moved into a public repository. A GitLab
+confidential issue is refused, because destination create cannot
+preserve confidentiality. A GitHub pull request number is refused.
+
+`--dry-run` prints the plan as JSON (`dry_run: true`, no destination
+number or URL) without mutating issues.
+
+The destination issue body and a bot-authored comment on both issues
+record the move with a hidden `<!-- fullsend:move:... -->` marker. The
+marker is also appended to the source issue body right after the
+destination is created, so a later run can finish closing the source
+even if the source comment failed.
+
+Pass the canonical repository name in `--target`. If the destination
+repository resolves to a different name (for example after a rename),
+the move is refused before anything is created.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend: `github` or `gitlab` |
+| `--source` | Yes | Source issue as `owner/repo#number` |
+| `--target` | Yes | Destination repository as `owner/repo`. Must be an [allowed destination](#allowed-destinations) |
+| `--method` | No | `close-and-recreate` (default). `native` is not implemented |
+| `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
+| `--token` | No | API token (default: env var per tracker) |
+| `--dry-run` | No | Print the plan as JSON without moving the issue |
+| `--fullsend-dir` | GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker` and the connection's [`allowed_targets`](#allowed-destinations) |
 
 ## `fullsend issues post-comment`
 
@@ -1082,8 +1156,8 @@ is posted. To recover:
 | `FULLSEND_JIRA_TOKEN` | Jira | Scoped Jira API token (required unless the OAuth client credentials are set) |
 | `FULLSEND_JIRA_EMAIL` | Jira | Bot user account email. When it is set, the token is sent with Basic auth. When it is unset, the token is a service-account token sent as a Bearer token |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Jira | A service account's OAuth 2.0 client credentials, used instead of `FULLSEND_JIRA_TOKEN` |
-| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create`, `add-label`, and `remove-label` always allow, and its instance (default `https://github.com`) |
-| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create`, `add-label`, and `remove-label` always allow, and its instance |
+| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create`, `issues move`, `add-label`, and `remove-label` always allow as a destination, and its instance (default `https://github.com`) |
+| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create`, `issues move`, `add-label`, and `remove-label` always allow as a destination, and its instance |
 
 Jira site and project settings are never read from the environment; see
 [Jira connection settings](#jira-connection-settings).

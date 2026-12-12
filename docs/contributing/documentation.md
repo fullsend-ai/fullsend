@@ -304,7 +304,7 @@ The `admin` command group's `uninstall`/`analyze`/`enable`/`disable` subcommands
 |----------|-------|
 | CLI reference | _(no dedicated page)_ |
 | Guides | `docs/guides/user/issues-commands.md`, `docs/guides/user/jira-integration.md`, `docs/guides/infrastructure/layered-config-reference.md`, `docs/guides/dev/cli-internals.md` |
-| Go source | `internal/cli/issues.go`, `internal/cli/issues_find_duplicates.go`, `internal/cli/issues_transition.go`, `internal/cli/issues_label.go`, `internal/cli/issues_component.go` |
+| Go source | `internal/cli/issues.go`, `internal/cli/issues_move.go`, `internal/cli/issues_find_duplicates.go`, `internal/cli/issues_target.go`, `internal/cli/issues_transition.go`, `internal/cli/issues_label.go`, `internal/cli/issues_component.go` |
 
 ## Minor commands
 
