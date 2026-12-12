@@ -207,6 +207,9 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 	if w := GitLabRunnerTagOverlapWarning(manifest); w != "" {
 		warnings = append(warnings, w)
 	}
+	if w := GitLabControlRunnerTagsUnsetWarning(manifest); w != "" {
+		warnings = append(warnings, w)
+	}
 	if len(repoFilter) > 0 {
 		// Select exactly what repos install selects, including concrete
 		// glob-covered repositories that glob expansion does not list. A

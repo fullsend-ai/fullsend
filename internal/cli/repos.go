@@ -741,6 +741,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	if w := repos.GitLabRunnerTagOverlapWarning(manifest); w != "" {
 		printer.StepWarn(w)
 	}
+	if w := repos.GitLabControlRunnerTagsUnsetWarning(manifest); w != "" {
+		printer.StepWarn(w)
+	}
 
 	// Forgejo selectors resolve first: an ambiguous, unknown-alias or
 	// undeclared selector fails before any credential lookup or write.

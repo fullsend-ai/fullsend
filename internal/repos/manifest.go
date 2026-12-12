@@ -2097,6 +2097,25 @@ func GitLabRunnerTagOverlapWarning(m *Manifest) string {
 		"Point control_runner_tags at general-purpose runners or a separate control fleet", strings.Join(tags, ", "))
 }
 
+// GitLabControlRunnerTagsUnsetWarning warns when gitlab.agent_runner_tags is
+// set but gitlab.control_runner_tags is not, or returns "" otherwise.
+//
+// control_runner_tags never inherits agent_runner_tags, so this combination
+// renders the poll and dispatcher jobs with tags: [] while the agent job
+// keeps its tags. On a tag-restricted runner fleet with no untagged pool,
+// those control jobs queue forever or land on a shared runner without
+// fullsend tooling, and the agent job hides the breakage (#9529). This is
+// advisory, not a validation error, because untagged control jobs are the
+// intended default on instances with a general-purpose untagged pool.
+func GitLabControlRunnerTagsUnsetWarning(m *Manifest) string {
+	if len(gitlabAgentRunnerTags(m)) == 0 || len(gitlabControlRunnerTags(m)) > 0 {
+		return ""
+	}
+	return "gitlab.agent_runner_tags is set but gitlab.control_runner_tags is not, so control-plane jobs (poll and dispatcher) render with tags: [] (untagged). " +
+		"If your runners are tag-restricted with no untagged pool, those jobs never start. " +
+		"Set control_runner_tags, for example: fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'"
+}
+
 func rejectGitHubRunnerTags(p *PlatformConfig) error {
 	switch {
 	case len(p.AgentRunnerTags) > 0:

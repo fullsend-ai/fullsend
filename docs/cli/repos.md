@@ -951,10 +951,29 @@ tags `[shared, sandbox]`, a control job needs a runner tagged both `shared` and
 tags.
 
 The check is a warning, not an error, because some instances have no other
-runner pool. Install continues either way. No warning is printed when either
-list is empty. An unset `control_runner_tags` renders `tags: []` (untagged)
-and never inherits the agent tags. [`repos status`](#repos-status) reports
-the same condition.
+runner pool. Install continues either way. No overlap warning is printed when
+either list is empty. An unset `control_runner_tags` renders `tags: []`
+(untagged) and never inherits the agent tags. [`repos status`](#repos-status)
+reports the same condition.
+
+### GitLab control runner tags unset
+
+`repos install` also warns when `gitlab.agent_runner_tags` is set but
+`gitlab.control_runner_tags` is not. In that case the agent job keeps its tags,
+but control-plane jobs (the polls and the dispatcher) render with `tags: []`
+(untagged). On a runner fleet that is entirely tag-restricted with no untagged
+pool, those jobs never start, or they land on a shared runner without fullsend
+tooling. The agent job keeps working, so the failure is easy to miss. Set
+`control_runner_tags` to the tag of the runners that should run control jobs:
+
+```bash
+fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'
+```
+
+The check is a warning, not an error, because untagged control jobs are the
+intended default on instances with a general-purpose untagged runner pool.
+Install continues either way. [`repos status`](#repos-status) reports the same
+condition.
 
 ### Flags
 
@@ -1936,6 +1955,11 @@ status prints a `WARNING:` line naming the control tags (see
 [GitLab runner tag overlap](#gitlab-runner-tag-overlap)). JSON output carries
 it in `warnings`. The warning does not count as drift and does not change the
 exit code.
+
+When `gitlab.agent_runner_tags` is set but `gitlab.control_runner_tags` is not,
+status prints a `WARNING:` line that control-plane jobs render untagged (see
+[GitLab control runner tags unset](#gitlab-control-runner-tags-unset)). It is
+reported in `warnings` the same way and does not count as drift.
 
 **JSON output** (`--json`) returns the full `StatusResult` object with per-repo details and aggregate summary counts.
 
