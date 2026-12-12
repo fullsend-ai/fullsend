@@ -148,8 +148,14 @@ than depending on either.
   carried whole through normalization so the door measures the complete
   body; the GitHub target's transport has no fail-closed budget door
   (its records travel whole through the dispatch file into the poll
-  job's matrix output), so there every body, command or not, keeps the
-  schema's 4096-code-point cap at normalization. A raw non-command body
+  job's matrix output), so there the poller applies the schema's
+  4096-code-point cap itself: a command body past it is refused, not
+  cut. No record is dispatched for that comment, the poller posts one
+  Jira comment saying the command was not run, and the checkpoint moves
+  past it. Triggers are matched on the whole command first, so only a
+  command that matched an agent gets the reply. On the GitLab target a
+  `comment.instruction` cut at the cap ends in a ` […truncated]` marker,
+  counted within the cap. A raw non-command body
   past that cap is cut at normalization on both targets, before the
   dispatch door sees it, so that guarantee covers what the schema
   carries. Body-keyed triggers see the

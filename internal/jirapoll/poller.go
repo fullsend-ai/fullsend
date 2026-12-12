@@ -42,6 +42,12 @@ type DispatchRecord struct {
 	TriggerSource string          `json:"trigger_source,omitempty"`
 	StatusRepo    string          `json:"status_repo"`
 	StatusNumber  string          `json:"status_number"`
+
+	// SourceCommentID is the Jira comment that produced the record, empty
+	// for events that are not comments. It stays in memory (never written
+	// to dispatches.json) so the poller can reply to the comment of a
+	// refused /fs-* command by identity rather than by payload.
+	SourceCommentID string `json:"-"`
 }
 
 // maxEventsPerIssue bounds how many routable events one issue can dispatch
@@ -302,6 +308,14 @@ func (p *Poller) Run(ctx context.Context) error {
 	// dispatched again.
 	var dispatchErrors int
 	var firstDispatchErr error
+	replied := make(map[string]bool)
+	// Commands refused for a GitHub target before dispatch get their reply
+	// here, once the issue is taken into this cycle.
+	for i := range pending {
+		for _, record := range pending[i].refused {
+			p.replyCommandRefused(ctx, pending[i].issueKey, record, replied)
+		}
+	}
 	if p.opts.Dispatcher != nil {
 		for i := range pending {
 			for _, record := range pending[i].records {
@@ -317,8 +331,11 @@ func (p *Poller) Run(ctx context.Context) error {
 						// checkpoint (see dispatchFailed below), and
 						// the next cycle re-detects — and re-refuses —
 						// the refused record until that sibling
-						// succeeds.
+						// succeeds. A refused /fs-* command gets
+						// a reply, so the commenter learns it was
+						// not run.
 						log.Printf("WARNING: dispatching %s for %s: %v (the refused record never holds back lastCheck, which advances once the issue's other records dispatch; the transport-budget refusal is permanent)", record.Agent, pending[i].issueKey, err)
+						p.replyCommandRefused(ctx, pending[i].issueKey, record, replied)
 						continue
 					}
 					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)
@@ -405,6 +422,11 @@ type pendingCheckpoint struct {
 	t              time.Time
 	records        []DispatchRecord
 	dispatchFailed bool // set when Options.Dispatcher failed one of records
+
+	// refused holds one record per /fs-* command comment that matched an
+	// agent but is too long for a GitHub target (commandOverGitHubLimit).
+	// These are never dispatched: Run replies to each on the Jira issue.
+	refused []DispatchRecord
 
 	// Event counts of this look. Run adds them to the cycle's counts only
 	// when it takes the issue, so an issue left for the next cycle does not
@@ -866,7 +888,19 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
+			// A command too long for a GitHub target is refused, not
+			// dispatched: none of its records go out, and Run replies
+			// once on the Jira issue. The checkpoint moves past it,
+			// since the same comment can never fit.
+			if len(matched) > 0 && p.commandOverGitHubLimit(event) {
+				log.Printf("WARNING: not dispatching %d agent(s) for a /fs-* command on %s: the comment is over the %d-character limit for a GitHub target", len(matched), event.IssueKey, githubCommandLimit)
+				refusedRecord := matched[0]
+				refusedRecord.SourceCommentID = event.CommentID
+				pc.refused = append(pc.refused, refusedRecord)
+				continue
+			}
 			for _, record := range matched {
+				record.SourceCommentID = event.CommentID
 				records = append(records, issueRecord{record: record, at: event.UpdatedAt})
 			}
 		}

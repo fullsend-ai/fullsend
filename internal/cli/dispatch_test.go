@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,9 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
+	"github.com/fullsend-ai/fullsend/internal/harnessdispatch/input"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 func TestRunDispatch_JSONDriver(t *testing.T) {
@@ -378,4 +383,65 @@ trigger: |
 	data, err := yaml.Marshal(cfg)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), data, 0o644))
+}
+
+func TestRefuseOverLongCommand(t *testing.T) {
+	writeEvent := func(t *testing.T, body string) string {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{"action": "created", "comment": map[string]any{"body": body}})
+		require.NoError(t, err)
+		path := filepath.Join(t.TempDir(), "event.json")
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		return path
+	}
+	refs := []harnessdispatch.ExecutionRef{{Agent: "alpha"}, {Agent: "beta"}}
+	printer := ui.New(io.Discard)
+	atLimit := "/fs-alpha " + strings.Repeat("y", input.CommandCommentLimit-len("/fs-alpha "))
+
+	t.Run("command at the limit is dispatched", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "output")
+		got, err := refuseOverLongCommand(refs, writeEvent(t, atLimit), out, printer)
+		require.NoError(t, err)
+		assert.Equal(t, refs, got)
+		assert.NoFileExists(t, out)
+	})
+
+	t.Run("command over the limit is refused and reported", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "output")
+		got, err := refuseOverLongCommand(refs, writeEvent(t, atLimit+"y"), out, printer)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		data, err := os.ReadFile(out)
+		require.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf("command_too_long=true\ncommand_chars=%d\ncommand_limit=%d\ncommand_agents=alpha,beta\n",
+			input.CommandCommentLimit+1, input.CommandCommentLimit), string(data))
+	})
+
+	t.Run("refused without an output file", func(t *testing.T) {
+		got, err := refuseOverLongCommand(refs, writeEvent(t, atLimit+"y"), "", printer)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("long comment that is not a command is dispatched", func(t *testing.T) {
+		got, err := refuseOverLongCommand(refs, writeEvent(t, "note "+strings.Repeat("y", 9000)), "", printer)
+		require.NoError(t, err)
+		assert.Equal(t, refs, got)
+	})
+
+	t.Run("no matched agent means nothing to refuse or read", func(t *testing.T) {
+		got, err := refuseOverLongCommand(nil, filepath.Join(t.TempDir(), "missing.json"), "", printer)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("unreadable event fails closed", func(t *testing.T) {
+		_, err := refuseOverLongCommand(refs, filepath.Join(t.TempDir(), "missing.json"), "", printer)
+		require.Error(t, err)
+	})
+
+	t.Run("unwritable output fails closed", func(t *testing.T) {
+		_, err := refuseOverLongCommand(refs, writeEvent(t, atLimit+"y"), t.TempDir(), printer)
+		require.ErrorContains(t, err, "reporting the refused command")
+	})
 }

@@ -143,7 +143,13 @@ jobs:
       issues: read
       pull-requests: read
     outputs:
-      stage: ${{ steps.review-skip-publish.outputs.skipped != 'true' && steps.agent-check.outputs.skipped != 'true' && steps.route.outputs.stage || '' }}
+      stage: ${{ steps.review-skip-publish.outputs.skipped != 'true' && steps.agent-check.outputs.skipped != 'true' && steps.payload.outputs.command_too_long != 'true' && steps.route.outputs.stage || '' }}
+      # 'true' when a /fs-* command comment was over the length cap: no stage
+      # runs and the command-too-long job replies on the issue or PR (#10345).
+      command_too_long: ${{ steps.review-skip-publish.outputs.skipped != 'true' && steps.agent-check.outputs.skipped != 'true' && steps.payload.outputs.command_too_long || '' }}
+      command_chars: ${{ steps.payload.outputs.command_chars }}
+      command_limit: ${{ steps.payload.outputs.command_limit }}
+      command_agent: ${{ steps.route.outputs.stage }}
       trigger_source: ${{ steps.route.outputs.trigger_source }}
       event_payload: ${{ steps.payload.outputs.event_payload }}
       # The fork PR number for workflow_run events, whose payload has none;
@@ -1683,12 +1689,54 @@ jobs:
           PR_HEAD_JSON: ${{ steps.pr-head.outputs.pr_json || steps.fork-pr.outputs.pr_json }}
         run: |
           set -euo pipefail
-          EVENT_PAYLOAD=$(jq -c '{
+          # Command length cap, in Unicode code points (#10345).
+          #
+          # A /fs-* command comment is the instruction the code, fix and
+          # retro jobs act on. One over 8192 code points is refused, not
+          # cut: no stage runs, and the command-too-long job replies on the
+          # issue or pull request. A cut instruction can lose the part that
+          # says what not to do, and nobody can tell what was lost.
+          #
+          # Why 8192 and not GitHub's own 65536 comment limit:
+          # - The fix agent's pre-script (pre-fix.sh in fullsend-ai/agents)
+          #   refuses to start when HUMAN_INSTRUCTION, the text after
+          #   /fs-fix, is over 10000. 8192 leaves room below that, as long
+          #   as that script counts characters as this step does (it uses
+          #   the shell's string length, which is characters in a UTF-8
+          #   locale and bytes otherwise).
+          # - Later steps receive this payload as one environment variable,
+          #   and Linux refuses a single variable over 128 KiB. 8192 code
+          #   points stay under that in the worst case (about 48 KiB when
+          #   every code point needs a six-byte JSON escape).
+          #
+          # Any other comment body is cut to 4096: no job reads its text.
+          COMMAND_CHARS=$(jq -r '
+            .comment.body // "" |
+            if type == "string" and test("^\\s*/fs-") then length else 0 end
+          ' "$GITHUB_EVENT_PATH") || {
+            echo "::error::Failed to read the comment body from GITHUB_EVENT_PATH"
+            exit 1
+          }
+          COMMAND_LIMIT=8192
+          if (( COMMAND_CHARS > COMMAND_LIMIT )); then
+            echo "::warning::/fs-* command comment is ${COMMAND_CHARS} characters (limit ${COMMAND_LIMIT}): not dispatching"
+            {
+              echo "command_too_long=true"
+              echo "command_chars=${COMMAND_CHARS}"
+              echo "command_limit=${COMMAND_LIMIT}"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          EVENT_PAYLOAD=$(jq -c '
+            def cap_body:
+              if type != "string" or test("^\\s*/fs-") then . else .[:4096] end;
+            {
             issue: (.issue // null | if . then {number, html_url} else null end),
             pull_request: (.pull_request // null | if . then {number, html_url,
               head: {ref: .head.ref, sha: .head.sha, repo: {full_name: .head.repo.full_name}},
               base: {ref: .base.ref, repo: {full_name: .base.repo.full_name}}} else null end),
-            comment: (.comment // null | if . then {id, body: .body[:4096]} else null end)
+            comment: (.comment // null | if . then {id, body: (.body | cap_body)} else null end)
           }' "$GITHUB_EVENT_PATH") || {
             echo "::error::Failed to extract event payload from GITHUB_EVENT_PATH"
             exit 1
@@ -1710,6 +1758,83 @@ jobs:
             echo "${EVENT_PAYLOAD}"
             echo "${DELIM}"
           } >> "${GITHUB_OUTPUT}"
+
+  command-too-long:
+    name: Command too long
+    # Replies when a /fs-* command comment was refused for being over the
+    # length cap (#10345): by the route job for a built-in agent (8192), or
+    # by `fullsend dispatch` in harness-dispatch for the agents it matched
+    # (4096). Either job may be skipped, so this one always evaluates.
+    needs: [route, harness-dispatch]
+    if: ${{ always() && !cancelled() && (needs.route.outputs.command_too_long == 'true' || needs.harness-dispatch.outputs.command_too_long == 'true') }}
+    runs-on: ${{ inputs.runner_image }}
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Reply that the command was not run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          COMMENT_URL: ${{ github.event.comment.html_url }}
+          ROUTE_TOO_LONG: ${{ needs.route.outputs.command_too_long }}
+          ROUTE_CHARS: ${{ needs.route.outputs.command_chars }}
+          ROUTE_LIMIT: ${{ needs.route.outputs.command_limit }}
+          ROUTE_AGENT: ${{ needs.route.outputs.command_agent }}
+          HARNESS_TOO_LONG: ${{ needs.harness-dispatch.outputs.command_too_long }}
+          HARNESS_CHARS: ${{ needs.harness-dispatch.outputs.command_chars }}
+          HARNESS_LIMIT: ${{ needs.harness-dispatch.outputs.command_limit }}
+          HARNESS_AGENTS: ${{ needs.harness-dispatch.outputs.command_agents }}
+        run: |
+          set -euo pipefail
+          # Both jobs report a command as too long only after choosing an
+          # agent for it, so the commenter was authorized to run it. The
+          # reply never repeats the command text, which the commenter
+          # controls: every value used below is checked to be a number or a
+          # list of agent names.
+          CHARS=""
+          REFUSED=()
+          if [[ "${ROUTE_TOO_LONG}" == "true" ]]; then
+            CHARS="${ROUTE_CHARS}"
+            if [[ ! "${ROUTE_LIMIT}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Cannot reply: missing route command limit"
+              exit 1
+            fi
+            if [[ "${ROUTE_AGENT}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              REFUSED+=("- the \`${ROUTE_AGENT}\` agent (limit ${ROUTE_LIMIT} characters)")
+            else
+              REFUSED+=("- the built-in agent (limit ${ROUTE_LIMIT} characters)")
+            fi
+          fi
+          if [[ "${HARNESS_TOO_LONG}" == "true" ]]; then
+            CHARS="${CHARS:-${HARNESS_CHARS}}"
+            if [[ ! "${HARNESS_LIMIT}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Cannot reply: missing harness command limit"
+              exit 1
+            fi
+            if [[ "${HARNESS_AGENTS}" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]]; then
+              IFS=',' read -ra NAMES <<< "${HARNESS_AGENTS}"
+              for name in "${NAMES[@]}"; do
+                REFUSED+=("- the \`${name}\` agent (limit ${HARNESS_LIMIT} characters)")
+              done
+            else
+              REFUSED+=("- the matched agents (limit ${HARNESS_LIMIT} characters)")
+            fi
+          fi
+          if [[ ! "${NUMBER}" =~ ^[1-9][0-9]*$ || ! "${CHARS}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Cannot reply: missing issue number or command length"
+            exit 1
+          fi
+          BODY="$(printf '%s\n' \
+            '<!-- fullsend:command-too-long -->' \
+            "This [command comment](${COMMENT_URL}) is ${CHARS} characters long, which is over the limit for a \`/fs-*\` command, so it was **not run** for:" \
+            '' \
+            "${REFUSED[@]}" \
+            '' \
+            'Post a shorter command. If the agent needs more detail, put it in the issue or pull request description, or in a separate comment, and point to it from the command.')"
+          gh api "repos/${REPOSITORY}/issues/${NUMBER}/comments" -f body="${BODY}" --silent
+          echo "Posted the command-too-long reply on #${NUMBER}"
 
   triage:
     name: Triage
@@ -2990,6 +3115,13 @@ jobs:
       pull-requests: read
     outputs:
       matrix: ${{ steps.dispatch.outputs.matrix }}
+      # Written by `fullsend dispatch` when it refused an over-long /fs-*
+      # command instead of dispatching agents on a cut one (#10345); the
+      # command-too-long job replies on the issue or pull request.
+      command_too_long: ${{ steps.dispatch.outputs.command_too_long }}
+      command_chars: ${{ steps.dispatch.outputs.command_chars }}
+      command_limit: ${{ steps.dispatch.outputs.command_limit }}
+      command_agents: ${{ steps.dispatch.outputs.command_agents }}
     steps:
       - name: Validate event_action
         if: ${{ inputs.event_action == '' }}

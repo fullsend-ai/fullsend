@@ -77,15 +77,23 @@ func (p *Poller) toNormalizedEvent(event JiraEvent) normevent.Event {
 		// command or not — keeps the schema's 4096-code-point adapter
 		// cap there, keeping the transported event inside the schema's
 		// machine-readable comment.body maxLength and the matrix
-		// output bounded as before this bound existed.
+		// output bounded as before this bound existed. A command over
+		// that cap on the GitHub target is refused, not cut
+		// (commandOverGitHubLimit, #10345): its event keeps the whole
+		// text so triggers are matched on what the commenter wrote,
+		// and processIssue never dispatches it.
 		body := event.CommentBody
-		if cmd == "" || p.opts.TargetForge != TargetForgeGitLab {
-			body = truncate(event.CommentBody, 4096)
+		instruction = truncateMarked(instruction, githubCommandLimit)
+		switch {
+		case cmd == "":
+			body = truncate(event.CommentBody, githubCommandLimit)
+		case p.commandOverGitHubLimit(event):
+			_, instruction = extractCommand(event.CommentBody)
 		}
 		ne.Transition.Comment = &normevent.Comment{
 			Body:        body,
 			Command:     cmd,
-			Instruction: truncate(instruction, 4096),
+			Instruction: instruction,
 		}
 	case "label_changed":
 		ne.Transition.Label = &normevent.LabelChange{
@@ -326,4 +334,23 @@ func truncate(s string, maxLen int) string {
 		return s
 	}
 	return string(r[:maxLen])
+}
+
+// commandTruncationNotice ends a /fs-* command body or instruction that
+// truncateMarked had to cut, the same marker the GitLab dispatch door
+// appends to a cut note body.
+const commandTruncationNotice = " […truncated]"
+
+// truncateMarked truncates s to at most maxLen runes like truncate, but
+// when s is actually cut it ends the result with commandTruncationNotice,
+// counted against maxLen, so a consumer reading a cut command can tell it
+// is incomplete instead of acting on a fragment.
+func truncateMarked(s string, maxLen int) string {
+	r := []rune(s)
+	if len(r) <= maxLen {
+		return s
+	}
+	notice := []rune(commandTruncationNotice)
+	keep := max(maxLen-len(notice), 0)
+	return string(r[:keep]) + string(notice[:min(len(notice), maxLen-keep)])
 }

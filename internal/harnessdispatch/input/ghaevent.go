@@ -22,6 +22,12 @@ type GHAEventOptions struct {
 	Repository  string
 	GitHubActor string
 	Forge       forge.Client
+	// Untruncated keeps an issue_comment's body and instruction whole
+	// instead of cutting them to commentTextLimit. It is for matching
+	// triggers against what the commenter wrote, in the dispatch command's
+	// refusal of an over-long /fs-* command (#10345); never run an agent on
+	// such an event.
+	Untruncated bool
 }
 
 // LoadGHAEvent reads GITHUB_EVENT_PATH and maps to NormalizedEvent.
@@ -352,8 +358,16 @@ func mapIssueCommentEvent(ctx context.Context, opts GHAEventOptions, raw map[str
 	}
 	ev.Transition.Comment = &normevent.Comment{
 		Command:     cmd,
-		Body:        truncateRunes(body, 4096),
-		Instruction: truncateRunes(instr, 4096),
+		Body:        truncateRunes(body, commentTextLimit),
+		Instruction: truncateRunes(instr, commentTextLimit),
+	}
+	if opts.Untruncated {
+		ev.Transition.Comment.Body = body
+		ev.Transition.Comment.Instruction = instr
+	} else if strings.HasPrefix(cmd, "/fs-") {
+		// A command is an instruction to an agent, so a cut one is marked.
+		ev.Transition.Comment.Body = truncateRunesMarked(body, commentTextLimit)
+		ev.Transition.Comment.Instruction = truncateRunesMarked(instr, commentTextLimit)
 	}
 	return ev, nil
 }
@@ -529,6 +543,68 @@ func intField(m map[string]any, key string) int {
 func boolField(m map[string]any, key string) bool {
 	v, _ := m[key].(bool)
 	return v
+}
+
+// commentTextLimit is the code-point cap on a comment's body and instruction.
+//
+// It stays at 4096 here even though reusable-dispatch.yml's route job carries
+// a /fs-* command body up to 8192 code points (#10345). This driver's event
+// reaches the harness-run job as one JSON-encoded environment variable that
+// holds the text up to three times (comment.body, and the normalized event's
+// body and instruction), and Linux refuses a single variable over 128 KiB.
+// In the worst case, where every code point needs a six-byte JSON escape,
+// three copies of 8192 code points are about 144 KiB; three copies of 4096
+// are about 72 KiB.
+const commentTextLimit = 4096
+
+// CommandCommentLimit is the largest /fs-* command comment, in code points,
+// an agent dispatched from a gha-event may run on: commentTextLimit. The
+// dispatch command refuses a longer one instead of running agents on the cut
+// text (#10345).
+const CommandCommentLimit = commentTextLimit
+
+// GHACommandCommentLength returns the code-point length of the comment in
+// the GitHub event file at eventPath (GITHUB_EVENT_PATH when empty) when the
+// comment's command is a /fs-* command, and 0 for any other event or
+// comment. It measures the raw comment, before the cut LoadGHAEvent applies.
+func GHACommandCommentLength(eventPath string) (int, error) {
+	if eventPath == "" {
+		eventPath = os.Getenv("GITHUB_EVENT_PATH")
+	}
+	if eventPath == "" {
+		return 0, fmt.Errorf("GITHUB_EVENT_PATH is not set")
+	}
+	data, err := os.ReadFile(eventPath)
+	if err != nil {
+		return 0, fmt.Errorf("reading event file: %w", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return 0, fmt.Errorf("parsing event JSON: %w", err)
+	}
+	body := stringField(nestedMap(raw, "comment"), "body")
+	if cmd, _ := extractCommentCommand(body); !strings.HasPrefix(cmd, "/fs-") {
+		return 0, nil
+	}
+	return utf8.RuneCountInString(body), nil
+}
+
+// commandTruncationNotice ends a /fs-* command body or instruction that
+// truncateRunesMarked had to cut, the same marker the GitLab dispatch door
+// and the Jira poller use. The dispatch command refuses such an event (see
+// CommandCommentLimit), so the marker is a second line of defence for any
+// other consumer of the event.
+const commandTruncationNotice = " […truncated]"
+
+// truncateRunesMarked truncates s to at most max code points like
+// truncateRunes, but a string that is actually cut ends in
+// commandTruncationNotice, counted within max, so an agent reading a cut
+// command can tell it is incomplete instead of acting on a fragment.
+func truncateRunesMarked(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	return truncateRunes(s, max-utf8.RuneCountInString(commandTruncationNotice)) + commandTruncationNotice
 }
 
 func truncateRunes(s string, max int) string {

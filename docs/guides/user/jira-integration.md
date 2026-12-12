@@ -1484,8 +1484,12 @@ WARNING): the refusal is deterministic — the same record re-marshals to the
 same oversized payload — so the refused record never holds the checkpoint
 back; the checkpoint advances past it once the issue's other records have
 dispatched. That event's activity is lost, not repeated: an
-oversized `/fs-*` command, for example, never runs and leaves only the
-WARNING log line. The largest one-line `/fs-*` command that still dispatches
+oversized `/fs-*` command, for example, never runs. The poller posts one Jira
+comment on the issue saying the command was too long and was not run, so the
+commenter can post a shorter one. The comment does not repeat the command
+text, and ends with a `fullsend-ref: command-too-long-…` reference that stops
+a later cycle from posting it again. Posting needs the Jira permission to add
+comments; without it, the WARNING log line is the only trace. The largest one-line `/fs-*` command that still dispatches
 is about 3,000 ASCII characters — fewer when the text is escape-heavy, since
 JSON encoding expands `<`, `>`, and `&` sixfold — because the event carries a
 one-line command's text twice (as `comment.body` and as the re-derived
@@ -1496,6 +1500,13 @@ longer than 800 characters with the shortening ladder — 800, 400, 200, 100,
 then only the `[…truncated]` marker — and ran it shortened. A one-line
 command up to about 3,000 ASCII characters now runs whole, and a longer one
 is refused instead of dispatched.
+
+For a GitHub repository the limit is 4,096 characters for the whole `/fs-*`
+comment. A longer one is not run: no agent is dispatched for it, and the
+poller posts the same kind of Jira comment saying so. Nothing is cut and run
+on the first part. The built-in triage and code agents read the Jira issue
+and its comments directly, so the detail can go in the issue or in a
+separate comment, with a short command after it.
 
 GitLab targets keep their checkpoint and write-check properties in their own
 namespace, `fullsend.poll.gitlab.{instance}.{group path}.{project}.*`, where

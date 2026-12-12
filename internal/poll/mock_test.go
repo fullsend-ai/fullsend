@@ -157,6 +157,10 @@ type mockClient struct {
 	// keyed by MR IID.
 	postedMRNotes   map[int][]string
 	postedMRNoteErr error
+	// postedIssueNotes holds note bodies posted by CreateIssueNote, keyed
+	// by issue IID.
+	postedIssueNotes   map[int][]string
+	postedIssueNoteErr error
 
 	authenticatedUser string
 	authErr           error
@@ -190,29 +194,30 @@ type mockClient struct {
 
 func newMockClient() *mockClient {
 	return &mockClient{
-		notes:          make(map[int][]Note),
-		noteErr:        make(map[int]error),
-		mrNotes:        make(map[int][]Note),
-		mrNoteErr:      make(map[int]error),
-		labelEvents:    make(map[int][]ResourceLabelEvent),
-		labelEventsErr: make(map[int]error),
-		files:          make(map[string]map[string][]byte),
-		pendingSign:    make(map[string]persistedPollState),
-		issue:          make(map[int]*Issue),
-		issueErr:       make(map[int]error),
-		mr:             make(map[int]*MergeRequest),
-		mrErr:          make(map[int]error),
-		mrVersions:     make(map[int][]MergeRequestDiffVersion),
-		mrVersionsErr:  make(map[int]error),
-		wrapperContent: typedWrapperFixture(),
-		memberLevel:    make(map[int]int),
-		memberErr:      make(map[int]error),
-		userBot:        make(map[int]bool),
-		userBotErr:     make(map[int]error),
-		projectPaths:   make(map[int]string),
-		branchGen:      make(map[string]int),
-		mrLabels:       make(map[int][]string),
-		postedMRNotes:  make(map[int][]string),
+		notes:            make(map[int][]Note),
+		noteErr:          make(map[int]error),
+		mrNotes:          make(map[int][]Note),
+		mrNoteErr:        make(map[int]error),
+		labelEvents:      make(map[int][]ResourceLabelEvent),
+		labelEventsErr:   make(map[int]error),
+		files:            make(map[string]map[string][]byte),
+		pendingSign:      make(map[string]persistedPollState),
+		issue:            make(map[int]*Issue),
+		issueErr:         make(map[int]error),
+		mr:               make(map[int]*MergeRequest),
+		mrErr:            make(map[int]error),
+		mrVersions:       make(map[int][]MergeRequestDiffVersion),
+		mrVersionsErr:    make(map[int]error),
+		wrapperContent:   typedWrapperFixture(),
+		memberLevel:      make(map[int]int),
+		memberErr:        make(map[int]error),
+		userBot:          make(map[int]bool),
+		userBotErr:       make(map[int]error),
+		projectPaths:     make(map[int]string),
+		branchGen:        make(map[string]int),
+		mrLabels:         make(map[int][]string),
+		postedMRNotes:    make(map[int][]string),
+		postedIssueNotes: make(map[int][]string),
 	}
 }
 
@@ -647,6 +652,16 @@ func (m *mockClient) CreateMergeRequestNote(_ context.Context, _, _ string, mrII
 		return m.postedMRNoteErr
 	}
 	m.postedMRNotes[mrIID] = append(m.postedMRNotes[mrIID], body)
+	return nil
+}
+
+func (m *mockClient) CreateIssueNote(_ context.Context, _, _ string, issueIID int, body string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.postedIssueNoteErr != nil {
+		return m.postedIssueNoteErr
+	}
+	m.postedIssueNotes[issueIID] = append(m.postedIssueNotes[issueIID], body)
 	return nil
 }
 

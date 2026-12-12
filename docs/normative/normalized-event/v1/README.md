@@ -223,10 +223,28 @@ For `comment_added`, adapters extract `command` and `instruction` from the
 **raw** comment body before applying the 4096-character truncation stored in
 `comment.body` (a `/fs-*` command body is exempt on the GitLab target: the
 Jira source carries it whole past the cap there so the dispatch door can
-measure and refuse it, while the GitHub target keeps the cap for command
-bodies too — its transport has no chunk budget; JSON Schema `maxLength` counts
-Unicode code points). This keeps slash-command routing and
+measure and refuse it, while on the GitHub target the Jira source refuses a
+command past the cap before dispatch and replies on the Jira issue; JSON
+Schema `maxLength` counts Unicode code points). When the Jira source cuts an
+instruction at the cap on the GitLab target, it ends the cut text with a
+` […truncated]` marker, counted within the cap. The `gha-event` driver does
+the same for a `/fs-*` command body and instruction, and `fullsend dispatch` then refuses to dispatch any agent on it:
+it writes an empty matrix and reports the refusal, and the workflow replies
+on the issue or pull request. This keeps slash-command routing and
 fix instructions intact even when the stored body is truncated for transport.
+
+The GitHub route job's own payload (`comment.body` in `reusable-dispatch.yml`,
+read by the built-in code, fix and retro jobs) is not a NormalizedEvent and is
+not bound by this schema. It carries a `/fs-*` command body whole up to 8192
+code points and any other body up to 4096. A longer command is refused: no
+stage runs and a reply on the issue or pull request says so. 8192 leaves room
+under the 10000 the fix agent's pre-script accepts as an instruction, as long
+as that script counts characters (it uses the shell's string length, which is
+bytes outside a UTF-8 locale). The
+larger cap stops at the route job because a NormalizedEvent reaches the
+harness-run job as one environment variable holding the text up to three
+times, and Linux refuses a single variable over 128 KiB. Agents dispatched
+from a `gha-event` are therefore refused above 4096.
 
 This moves instruction extraction from downstream workflow steps (e.g.
 `reusable-fix.yml`) into the input adapter — a behavioral change called out in
@@ -587,8 +605,8 @@ the `/fs-fix` instruction and the retro comment.
 
 A body that starts with `/fs-` is carried untruncated through this door, and
 dispatch fails closed when the payload exceeds the chunk budget; the
-Jira-sourced GitHub target keeps the 4096-code-point adapter cap for command
-bodies instead, its transport having no chunk budget. Any other body is bounded to 270
+Jira-sourced GitHub target instead refuses a command body past the
+4096-code-point adapter cap before dispatch. Any other body is bounded to 270
 Unicode code points, with a truncation marker appended when it is cut. The
 bound came down from the 800 of earlier releases. The chunk budget is the sum
 of every attacker-controlled field plus the config: an escape-heavy body, a

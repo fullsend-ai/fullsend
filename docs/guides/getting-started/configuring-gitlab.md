@@ -182,7 +182,10 @@ for a command). A `/fs-*` command body is carried
 untruncated, and the dispatcher fails closed before a pipeline is created
 when a command payload exceeds the nine-chunk budget; that refusal is
 permanent, so the poller drops the event with a WARNING log line and advances
-past it — the command is never retried and never runs. The largest `/fs-*`
+past it — the command is never retried and never runs. The poller also posts
+one note on the issue or merge request saying the command was too long and
+was not run, so the commenter can post a shorter one; the note does not repeat
+the command text, and a failure to post it is only logged. The largest `/fs-*`
 command that still dispatches is about 3,000 ASCII characters — fewer when
 the text is escape-heavy, since JSON encoding expands `<`, `>`, and `&`
 sixfold — because the complete event carries the command text twice (as
@@ -191,7 +194,8 @@ between that boundary and the roughly 6,550 ASCII characters the
 comment-only fallback used to carry whole are now refused instead of
 dispatched. The webhook dispatcher
 job takes the same refusal differently: its dispatch step fails, and a re-run
-or payload replay re-refuses the event; the refusal is permanent there too.
+or payload replay re-refuses the event; the refusal is permanent there too,
+and the next poll cycle picks the command up, drops it, and posts the note.
 A non-command event that would not fit is not refused: it is sent in the
 comment-only form with a WARNING. The nine-chunk budget follows from
 GitLab's 20-input pipeline-contract limit ([ADR
