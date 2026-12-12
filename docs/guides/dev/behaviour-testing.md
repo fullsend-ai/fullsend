@@ -2323,4 +2323,27 @@ these steps are removed:
 This is deliberately not treated as a breaking change: no external suite is
 known to use the Jira poll steps.
 
+**`jiramock` search order change and Jira cycle limit steps:** the search
+endpoint now sorts its rows by `updated` when the first key of the query's
+`ORDER BY` is an unquoted `updated`: oldest change first for `ASC`, and
+newest first for `DESC` or no direction, which Jira sorts newest first. The
+mock ignores any second sort key: rows with the same `updated` come in byte
+order of the issue key, the mock's own choice. Any other query, including
+one that sorts by `"updated"` or `updatedDate`, still gets its rows in map
+order, which Go randomizes on every search.
+`the label "<label>" was added to Jira issue "<key>" <n> minutes ago` adds a
+label change in the past. The step refuses 60 minutes or more, because the
+mock creates each issue an hour ago. A scenario that polls more than once
+adds its labels this way, because a label added less than ten seconds
+before the poller reads the issue is found again by the next cycle.
+`the Jira poller runs with a limit of <n> dispatch records per cycle` runs a
+cycle with the poller's `MaxDispatchesPerCycle` option set to `<n>`. It
+refuses a value outside 1 to 250, the range
+`tracker.jira.poll.max_dispatches_per_cycle` accepts. The limit comes from
+the step, never from that key, so the step does not cover how the key
+reaches the poller.
+`the dispatch output holds <n> dispatch records` checks how many records the
+latest cycle wrote.
+Non-breaking changes.
+
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.
