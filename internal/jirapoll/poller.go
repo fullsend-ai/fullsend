@@ -936,9 +936,10 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		// label past the bound must not launch an agent whose
 		// transported event lacks that label — the silent
 		// trigger/payload mismatch the transport bounds exist to
-		// prevent. The GitHub target is unchanged: its transport
-		// carries the event unbounded, so matching on the full label
-		// set stays correct there.
+		// prevent. The GitHub target is unchanged: each of its
+		// transports carries a record's event whole or not at all (a
+		// record over its limit is dropped or refused), so matching on
+		// the full label set stays correct there.
 		if p.opts.TargetForge == TargetForgeGitLab {
 			where := fmt.Sprintf("%s event on %s", event.Type, event.IssueKey)
 			ne.State.Labels = dispatch.LogBoundTransportLabels(where, ne.State.Labels)
