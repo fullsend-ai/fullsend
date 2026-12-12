@@ -6,6 +6,9 @@ Run this audit **before** tagging. The goal is to verify that moving
 the `v0` reusable-workflow tag will not break downstream consumers,
 and to identify what needs post-flight verification.
 
+Complete the tool check (SKILL.md step 0) first: this audit runs `git`
+and `gh`.
+
 Start by fetching the latest remote state:
 
 ```
