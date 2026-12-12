@@ -189,17 +189,20 @@ func (r agentRunRecord) progress() int {
 // attempt. Concurrent writers merge records with it, so a stale copy never
 // replaces a resolved or re-dispatched one.
 //
-// The dispatch time has one-second resolution, so two dispatches can share it.
-// A different pipeline then is a different generation, whatever the attempts
-// say (a dispatch for a new SHA starts over at attempt 0), and the higher
-// pipeline ID (GitLab assigns them in increasing order) is the later one.
-// Attempt and progress only order states of the same pipeline.
+// A different pipeline is a different generation, whatever the other fields
+// say, and the higher pipeline ID (GitLab assigns them in increasing order,
+// retries included) is the later one. The dispatch time is the poller's local
+// clock stamped after the API response, with one-second resolution: a delayed
+// response or a skewed clock can give an older pipeline the later time, and a
+// dispatch for a new SHA starts over at attempt 0. So the pipeline ID is
+// compared first. Dispatch time, attempt, and progress only order states of
+// the same pipeline.
 func newerAgentRun(cur, cand agentRunRecord) bool {
-	if cand.DispatchedAt != cur.DispatchedAt {
-		return cand.DispatchedAt > cur.DispatchedAt
-	}
 	if cand.PipelineID != cur.PipelineID {
 		return cand.PipelineID > cur.PipelineID
+	}
+	if cand.DispatchedAt != cur.DispatchedAt {
+		return cand.DispatchedAt > cur.DispatchedAt
 	}
 	if cand.Attempt != cur.Attempt {
 		return cand.Attempt > cur.Attempt

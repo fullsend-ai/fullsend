@@ -948,6 +948,34 @@ func TestMergeAgentRuns_KeepsSpentRetries(t *testing.T) {
 
 // Two dispatches of one stage and target within the same second share
 // DispatchedAt and Attempt; the later pipeline wins whichever is merged first.
+func TestNewerAgentRun_PipelineIDOutranksDispatchTime(t *testing.T) {
+	// The older pipeline's API response was delayed, so it carries the later
+	// local dispatch time than the newer pipeline.
+	older := agentRunRecord{Stage: "fix", IID: 3, MR: true, PipelineID: 10, DispatchedAt: 105}
+	newer := older
+	newer.PipelineID, newer.DispatchedAt = 11, 100
+	if !newerAgentRun(older, newer) || newerAgentRun(newer, older) {
+		t.Error("the higher pipeline ID must win despite an earlier dispatch time")
+	}
+	// Updates to the same pipeline are still ordered by dispatch time.
+	redispatched := older
+	redispatched.DispatchedAt = 110
+	if !newerAgentRun(older, redispatched) || newerAgentRun(redispatched, older) {
+		t.Error("the later dispatch time must win for the same pipeline")
+	}
+	key := newer.key()
+	now := time.Unix(200, 0)
+	for name, tc := range map[string]struct{ existing, add agentRunRecord }{
+		"stale write over newer": {existing: newer, add: older},
+		"newer write over stale": {existing: older, add: newer},
+	} {
+		got := mergeAgentRuns(map[string]agentRunRecord{key: tc.existing}, map[string]agentRunRecord{key: tc.add}, now)
+		if r := got[key]; r.PipelineID != newer.PipelineID {
+			t.Errorf("%s: merge = %+v, want pipeline %d", name, r, newer.PipelineID)
+		}
+	}
+}
+
 func TestNewerAgentRun_SameSecondDispatches(t *testing.T) {
 	first := agentRunRecord{Stage: "fix", IID: 3, MR: true, PipelineID: 10, DispatchedAt: 100}
 	second := first
