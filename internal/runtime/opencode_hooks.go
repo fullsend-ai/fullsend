@@ -114,7 +114,10 @@ func openCodeHookPolicy(dir, workspace string, def *piAgentDef, rules []openCode
 	}
 }
 
-func (r OpenCodeRuntime) installOpenCodeHooks(input BootstrapInput, def *piAgentDef, rules []openCodePermissionRule) (*openCodeHookConfig, error) {
+// installOpenCodeHooks resets and fills the hook directories and uploads the
+// hook adapter together with agentUpload, Bootstrap's agent definition, in one
+// archive.
+func (r OpenCodeRuntime) installOpenCodeHooks(input BootstrapInput, def *piAgentDef, rules []openCodePermissionRule, agentUpload sandbox.FileUpload) (*openCodeHookConfig, error) {
 	name := input.SandboxName()
 	cfg := openCodeHookPolicy(r.ConfigDir()+"/hooks", sandbox.SandboxWorkspace, def, rules)
 	// Match pi's bootstrap deployment instead of introducing image-owned hook
@@ -161,8 +164,9 @@ func (r OpenCodeRuntime) installOpenCodeHooks(input BootstrapInput, def *piAgent
 	if err := codexExecOK(name, "rm -rf -- "+shellQuote(plugins)+" && mkdir -p "+shellQuote(plugins), "resetting OpenCode hook plugins"); err != nil {
 		return nil, err
 	}
-	if err := uploadBytes(name, r.openCodeHooksExtensionPath(), openCodeHookAdapter); err != nil {
-		return nil, fmt.Errorf("installing OpenCode hook adapter: %w", err)
+	adapterUpload := sandbox.FileUpload{Data: openCodeHookAdapter, RemotePath: r.openCodeHooksExtensionPath()}
+	if err := sandbox.UploadFiles(name, []sandbox.FileUpload{agentUpload, adapterUpload}); err != nil {
+		return nil, fmt.Errorf("installing OpenCode agent definition and hook adapter: %w", err)
 	}
 	stdout, stderr, code, err := sandbox.Exec(name, `printf '%s' "$HOME"`, 10*time.Second)
 	if err != nil || code != 0 || !filepath.IsAbs(strings.TrimSpace(stdout)) {

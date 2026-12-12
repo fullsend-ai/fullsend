@@ -267,9 +267,10 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 	if err != nil {
 		return err
 	}
-	if err := uploadBytes(sandboxName, cfg+"/"+piSettingsFile, settings); err != nil {
-		return fmt.Errorf("writing %s: %w", piSettingsFile, err)
-	}
+	// Every file Bootstrap writes goes up in one archive at the end (see
+	// sandbox.UploadFiles), in the order it is queued here. Nothing before
+	// that point reads one of them back from the sandbox.
+	uploads := []sandbox.FileUpload{{Data: settings, RemotePath: cfg + "/" + piSettingsFile}}
 
 	if err := uploadHarnessSkills(sandboxName, cfg+"/skills", input.SkillDirs()); err != nil {
 		return err
@@ -313,14 +314,10 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 
 	// The runner-rendered inference-gateway.json (only when an
 	// inference.gateway block applies); Run guards its digest.
-	if err := r.piWriteGatewayConfig(sandboxName); err != nil {
-		return err
-	}
+	uploads = append(uploads, r.piGatewayConfigUploads(sandboxName)...)
 
 	if piEditRepairEnabled(tools) {
-		if err := uploadBytes(sandboxName, cfg+"/"+piEditRepairExtensionFile, piEditRepairExtensionJS); err != nil {
-			return fmt.Errorf("installing edit-repair extension: %w", err)
-		}
+		uploads = append(uploads, sandbox.FileUpload{Data: piEditRepairExtensionJS, RemotePath: cfg + "/" + piEditRepairExtensionFile})
 	}
 
 	if hooksEnabled {
@@ -338,9 +335,7 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 			return err
 		}
 		recordPiHookEnv(sandboxName, securityEnv)
-		if err := uploadBytes(sandboxName, cfg+"/"+piHooksExtensionFile, piHooksExtensionJS); err != nil {
-			return fmt.Errorf("installing hook extension: %w", err)
-		}
+		uploads = append(uploads, sandbox.FileUpload{Data: piHooksExtensionJS, RemotePath: cfg + "/" + piHooksExtensionFile})
 		manifest.Hooks = piHooksManifestFor(r.piHooksDir(), hooks)
 		if agentTool {
 			// The adapter hands the scripts Claude-vocabulary names; the
@@ -351,9 +346,7 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 	}
 
 	if agentTool {
-		if err := uploadBytes(sandboxName, cfg+"/"+piAgentExtensionFile, piAgentExtensionJS); err != nil {
-			return fmt.Errorf("installing agent extension: %w", err)
-		}
+		uploads = append(uploads, sandbox.FileUpload{Data: piAgentExtensionJS, RemotePath: cfg + "/" + piAgentExtensionFile})
 		block, err := r.piAgentManifestFor(sandboxName, def, tools, hooksEnabled, input.ModelAliases(), personas, skipped, input.AgentSubagents(), input.ParentModel(), input.OpenAIProviderAttached())
 		if err != nil {
 			return err
@@ -372,9 +365,9 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 	if manifest.Agent != nil {
 		registered = registeredPersonaNames(manifest.Agent.Personas)
 	}
-	if err := uploadBytes(sandboxName, cfg+"/"+piAppendSystemFile, piAppendSystem(agentName, def, agentTool, registered)); err != nil {
-		return fmt.Errorf("writing %s: %w", piAppendSystemFile, err)
-	}
+	uploads = append(uploads, sandbox.FileUpload{
+		Data: piAppendSystem(agentName, def, agentTool, registered), RemotePath: cfg + "/" + piAppendSystemFile,
+	})
 
 	version, err := piPreflightVersion(sandboxName)
 	if err != nil {
@@ -386,8 +379,9 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 	if err != nil {
 		return fmt.Errorf("encoding pi manifest: %w", err)
 	}
-	if err := uploadBytes(sandboxName, r.piManifestPath(), manifestJSON); err != nil {
-		return fmt.Errorf("writing %s: %w", piManifestFile, err)
+	uploads = append(uploads, sandbox.FileUpload{Data: manifestJSON, RemotePath: r.piManifestPath()})
+	if err := sandbox.UploadFiles(sandboxName, uploads); err != nil {
+		return fmt.Errorf("writing pi settings, extensions, system prompt and manifest: %w", err)
 	}
 	recordPiManifestHash(sandboxName, manifestJSON)
 	return nil
