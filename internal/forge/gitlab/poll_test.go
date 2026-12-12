@@ -1293,7 +1293,9 @@ func TestPollCreateIssueNote(t *testing.T) {
 	pc, mux := setupPollTest(t)
 	ctx := context.Background()
 
+	handlerCalled := false
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
 		assert.Equal(t, http.MethodPost, r.Method)
 		var body map[string]string
 		readJSONBody(t, r, &body)
@@ -1302,18 +1304,22 @@ func TestPollCreateIssueNote(t *testing.T) {
 	})
 
 	require.NoError(t, pc.CreateIssueNote(ctx, "myorg", "myrepo", 7, "agent did not start"))
+	assert.True(t, handlerCalled)
 }
 
 func TestPollCreateIssueNote_APIError(t *testing.T) {
 	pc, mux := setupPollTest(t)
 	ctx := context.Background()
 
+	handlerCalled := false
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
 		writeJSON(t, w, http.StatusForbidden, map[string]any{"message": "403 Forbidden"})
 	})
 
 	err := pc.CreateIssueNote(ctx, "myorg", "myrepo", 7, "agent did not start")
 	require.Error(t, err)
+	assert.True(t, handlerCalled)
 	assert.Contains(t, err.Error(), "create note on issue #7")
 }
 
@@ -1321,7 +1327,9 @@ func TestListPipelineJobs(t *testing.T) {
 	pc, mux := setupPollTest(t)
 	ctx := context.Background()
 
+	handlerCalled := false
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/pipelines/55/jobs", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, "100", r.URL.Query().Get("per_page"))
 		page := r.URL.Query().Get("page")
@@ -1340,6 +1348,7 @@ func TestListPipelineJobs(t *testing.T) {
 
 	jobs, err := pc.ListPipelineJobs(ctx, "myorg", "myrepo", 55)
 	require.NoError(t, err)
+	assert.True(t, handlerCalled)
 	require.Len(t, jobs, 101)
 	assert.Equal(t, "failed", jobs[0].Status)
 	assert.Equal(t, "runner_system_failure", jobs[0].FailureReason)
@@ -1353,12 +1362,15 @@ func TestListPipelineJobs_Error(t *testing.T) {
 	pc, mux := setupPollTest(t)
 	ctx := context.Background()
 
+	handlerCalled := false
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/pipelines/55/jobs", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
 		writeJSON(t, w, http.StatusNotFound, map[string]any{"message": "404 Not Found"})
 	})
 
 	_, err := pc.ListPipelineJobs(ctx, "myorg", "myrepo", 55)
 	require.Error(t, err)
+	assert.True(t, handlerCalled)
 	assert.Contains(t, err.Error(), "list pipeline 55 jobs page 1")
 }
 
@@ -1366,12 +1378,15 @@ func TestListPipelineJobs_DecodeError(t *testing.T) {
 	pc, mux := setupPollTest(t)
 	ctx := context.Background()
 
+	handlerCalled := false
 	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/pipelines/55/jobs", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte("{not json"))
 	})
 
 	_, err := pc.ListPipelineJobs(ctx, "myorg", "myrepo", 55)
 	require.Error(t, err)
+	assert.True(t, handlerCalled)
 	assert.Contains(t, err.Error(), "decode pipeline 55 jobs page 1")
 }

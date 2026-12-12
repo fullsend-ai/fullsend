@@ -187,6 +187,42 @@ func TestAgentRuns_PrepareFailureRetriedTwiceThenExhausted(t *testing.T) {
 	h.wantNotes(3)
 }
 
+// A note that keeps failing holds the due retry instead of being dropped with
+// the pipeline it names; it is posted once GitLab accepts it, and the retry
+// follows.
+func TestAgentRuns_FailedNoteHoldsRetry(t *testing.T) {
+	h := newAgentRunHarness(t)
+	h.dispatchOriginal()
+	h.failBeforeScript(1)
+	h.mc.postedMRNoteErr = errors.New("gitlab unavailable")
+	h.run(time.Minute)
+	h.wantNotes(0)
+
+	// The retry is due, but its note is still owed.
+	h.run(13 * time.Minute)
+	h.wantPipelines(1)
+	h.wantNotes(0)
+	if r := h.record(); !r.NotePending || r.Attempt != 0 || r.PipelineID != 1 {
+		t.Fatalf("record = %+v, want the note still owed on pipeline 1", r)
+	}
+
+	h.mc.postedMRNoteErr = nil
+	h.run(14 * time.Minute)
+	notes := h.wantNotes(1)
+	if !strings.Contains(notes[0], "pipeline=1;attempt=0 -->") {
+		t.Fatalf("note = %q, want the attempt-0 note for the failed pipeline", notes[0])
+	}
+	h.wantPipelines(2)
+	if r := h.record(); r.NotePending || r.Attempt != 1 || r.PipelineID != 2 {
+		t.Fatalf("record = %+v, want the note delivered and retry 1 on pipeline 2", r)
+	}
+
+	// The replacement succeeds; the original failure was still reported.
+	h.succeed(2)
+	h.run(20 * time.Minute)
+	h.wantNotes(1)
+}
+
 // A retry that succeeds stops further retries.
 func TestAgentRuns_SuccessAfterRetryStops(t *testing.T) {
 	h := newAgentRunHarness(t)
@@ -514,8 +550,8 @@ func TestAgentRuns_NewerDispatchSupersedesPendingRetry(t *testing.T) {
 // rejectedError is a forge response that refused a request without acting on it.
 type rejectedError struct{}
 
-func (rejectedError) Error() string             { return "gitlab api: 400 bad request" }
-func (rejectedError) DefinitiveRejection() bool { return true }
+func (rejectedError) Error() string               { return "gitlab api: 400 bad request" }
+func (rejectedError) IsDefinitiveRejection() bool { return true }
 
 // A re-dispatch the forge definitively rejected fails the cycle and keeps the
 // retry due: nothing was created, so no retry is spent.
@@ -878,6 +914,51 @@ func TestMergeAgentRuns(t *testing.T) {
 	}
 	if got := mergeAgentRuns(map[string]agentRunRecord{old.key(): old}, nil, now); got != nil {
 		t.Fatalf("merge = %+v, want nil once every record is pruned", got)
+	}
+}
+
+// A writer that loaded its state before a retry ran persists a newer dispatch
+// with a stale Attempt; the merge keeps the retries already spent (and a claimed
+// retry) at the same SHA, so the per-SHA cap is not reset.
+func TestMergeAgentRuns_KeepsSpentRetries(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	spent := agentRunRecord{Stage: "review", IID: 3, MR: true, SHA: "abc", PipelineID: 2, Attempt: 1, DispatchedAt: now.Add(-time.Minute).Unix()}
+	stale := agentRunRecord{Stage: "review", IID: 3, MR: true, SHA: "abc", PipelineID: 3, Attempt: 0, DispatchedAt: now.Unix()}
+	key := spent.key()
+
+	got := mergeAgentRuns(map[string]agentRunRecord{key: spent}, map[string]agentRunRecord{key: stale}, now)
+	if r := got[key]; r.PipelineID != 3 || r.Attempt != 1 {
+		t.Errorf("merge = %+v, want the newer pipeline carrying the 1 retry already spent", r)
+	}
+
+	claimed := spent
+	claimed.Attempt, claimed.RetryAt, claimed.ClaimedAt = 0, now.Add(-time.Minute).Unix(), now.Add(-time.Minute).Unix()
+	got = mergeAgentRuns(map[string]agentRunRecord{key: claimed}, map[string]agentRunRecord{key: stale}, now)
+	if r := got[key]; r.PipelineID != 3 || r.Attempt != 1 {
+		t.Errorf("merge over a claimed retry = %+v, want the claimed retry counted as spent", r)
+	}
+
+	otherSHA := stale
+	otherSHA.SHA = "def"
+	got = mergeAgentRuns(map[string]agentRunRecord{key: spent}, map[string]agentRunRecord{key: otherSHA}, now)
+	if r := got[key]; r.Attempt != 0 {
+		t.Errorf("merge for a new SHA = %+v, want a fresh budget", r)
+	}
+}
+
+// Two dispatches of one stage and target within the same second share
+// DispatchedAt and Attempt; the later pipeline wins whichever is merged first.
+func TestNewerAgentRun_SameSecondDispatches(t *testing.T) {
+	first := agentRunRecord{Stage: "fix", IID: 3, MR: true, PipelineID: 10, DispatchedAt: 100}
+	second := first
+	second.PipelineID = 11
+	if !newerAgentRun(first, second) || newerAgentRun(second, first) {
+		t.Error("the higher pipeline ID must be the later dispatch")
+	}
+	// A different pipeline outranks progress of the older one.
+	done := first.finished()
+	if !newerAgentRun(done, second) {
+		t.Error("a later pipeline must replace a resolved record of the earlier one")
 	}
 }
 

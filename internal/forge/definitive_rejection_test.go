@@ -13,8 +13,8 @@ type fakeRejectionErr struct {
 	rejected bool
 }
 
-func (e *fakeRejectionErr) Error() string             { return "fake rejection" }
-func (e *fakeRejectionErr) DefinitiveRejection() bool { return e.rejected }
+func (e *fakeRejectionErr) Error() string               { return "fake rejection" }
+func (e *fakeRejectionErr) IsDefinitiveRejection() bool { return e.rejected }
 
 func TestIsDefinitiveRejection(t *testing.T) {
 	tests := []struct {

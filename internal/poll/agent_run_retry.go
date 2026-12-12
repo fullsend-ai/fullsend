@@ -188,6 +188,11 @@ func (r agentRunRecord) progress() int {
 // cur: a later dispatch, a later attempt, or a later state of the same
 // attempt. Concurrent writers merge records with it, so a stale copy never
 // replaces a resolved or re-dispatched one.
+//
+// The dispatch time has one-second resolution, so two dispatches can share it
+// and the attempt. A different pipeline then is a different generation, and
+// the higher pipeline ID (GitLab assigns them in increasing order) is the
+// later one; progress only orders states of the same pipeline.
 func newerAgentRun(cur, cand agentRunRecord) bool {
 	if cand.DispatchedAt != cur.DispatchedAt {
 		return cand.DispatchedAt > cur.DispatchedAt
@@ -195,11 +200,34 @@ func newerAgentRun(cur, cand agentRunRecord) bool {
 	if cand.Attempt != cur.Attempt {
 		return cand.Attempt > cur.Attempt
 	}
+	if cand.PipelineID != cur.PipelineID {
+		return cand.PipelineID > cur.PipelineID
+	}
 	return cand.progress() > cur.progress()
 }
 
+// carryAgentRunRetries returns cand with its Attempt raised to the retries cur
+// already spent at the same commit SHA, counting a retry cur has claimed but
+// not yet recorded as spent. A writer that loaded its state before a retry
+// ran (a webhook dispatch, for one) holds a stale Attempt; without this its
+// newer record would win the merge and hand the stage a fresh retry budget.
+func carryAgentRunRetries(cur, cand agentRunRecord) agentRunRecord {
+	if cur.SHA != cand.SHA {
+		return cand
+	}
+	spent := cur.Attempt
+	if cur.ClaimedAt != 0 && !cur.Done {
+		spent++
+	}
+	if spent > cand.Attempt {
+		cand.Attempt = spent
+	}
+	return cand
+}
+
 // mergeAgentRuns applies add onto existing (newer state wins per key; see
-// newerAgentRun) and drops records whose latest dispatch is older than
+// newerAgentRun, and the retries spent in the record it replaces are kept; see
+// carryAgentRunRetries) and drops records whose latest dispatch is older than
 // agentRunRetention at now. It returns nil when no record remains.
 func mergeAgentRuns(existing, add map[string]agentRunRecord, now time.Time) map[string]agentRunRecord {
 	merged := make(map[string]agentRunRecord, len(existing)+len(add))
@@ -207,8 +235,12 @@ func mergeAgentRuns(existing, add map[string]agentRunRecord, now time.Time) map[
 		merged[k] = r
 	}
 	for k, r := range add {
-		if cur, ok := merged[k]; !ok || newerAgentRun(cur, r) {
+		cur, ok := merged[k]
+		switch {
+		case !ok:
 			merged[k] = r
+		case newerAgentRun(cur, r):
+			merged[k] = carryAgentRunRetries(cur, r)
 		}
 	}
 	cutoff := now.Add(-agentRunRetention).Unix()
@@ -529,6 +561,15 @@ func (p *Poller) reconcileAgentRuns(ctx context.Context, runs, skip map[string]a
 // retryAgentRun re-dispatches r's stage with its signed variables, unless
 // the attempt was superseded. It reports whether r changed.
 func (p *Poller) retryAgentRun(ctx context.Context, r agentRunRecord, now time.Time) (agentRunRecord, bool, error) {
+	// The retry replaces the pipeline the record names, and the note owed for
+	// that pipeline is keyed to it, so a redispatch would drop the note for good
+	// (if the replacement then succeeds, nothing else reports the failure).
+	// Hold the retry until the note is delivered; reconcileAgentRuns tries
+	// again each cycle.
+	if r.NotePending {
+		log.Printf("  → holding the retry of %s on %s: the agent-not-started note for pipeline %d is not posted yet", r.Stage, r.ref(), r.PipelineID)
+		return r, false, nil
+	}
 	t, err := p.loadAgentRunTarget(ctx, r)
 	if err != nil {
 		log.Printf("  ⚠ could not check %s on %s before its retry, trying again next cycle: %v", r.Stage, r.ref(), err)
@@ -608,9 +649,7 @@ func (p *Poller) retryAgentRun(ctx context.Context, r agentRunRecord, now time.T
 	r.PipelineURL = webURL
 	r.RetryAt = 0
 	r.ClaimedAt = 0
-	// A note still owed for the superseded pipeline is dropped: the new
-	// attempt gets its own.
-	r.NotePending = false
+	// No note is owed here: retryAgentRun holds the retry while one is.
 	r.DispatchedAt = now.Unix()
 	return r, true, nil
 }

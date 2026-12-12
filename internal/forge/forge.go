@@ -526,17 +526,17 @@ func IsTransient(err error) bool {
 // (a timeout, a dropped connection, a 5xx, an undecodable response) is
 // ambiguous: the forge may have completed the operation before the caller
 // lost the answer. Forge-specific error types implement
-// DefinitiveRejection() bool to report this.
+// IsDefinitiveRejection() bool to report this.
 func IsDefinitiveRejection(err error) bool {
 	if err == nil {
 		return false
 	}
 	type rejectionReporter interface {
-		DefinitiveRejection() bool
+		IsDefinitiveRejection() bool
 	}
 	var re rejectionReporter
 	if errors.As(err, &re) {
-		return re.DefinitiveRejection()
+		return re.IsDefinitiveRejection()
 	}
 	return false
 }

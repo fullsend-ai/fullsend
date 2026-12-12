@@ -3649,7 +3649,7 @@ func TestDeleteIssueComment_MRNoteTarget_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "could not find merge request containing this note")
 }
 
-func TestAPIError_DefinitiveRejection(t *testing.T) {
+func TestAPIError_IsDefinitiveRejection(t *testing.T) {
 	cases := map[int]bool{
 		http.StatusBadRequest:          true,
 		http.StatusForbidden:           true,

@@ -2500,7 +2500,9 @@ Each comment carries a hidden marker with the stage, commit SHA, pipeline ID
 and attempt number (`<!-- fullsend:agent-not-started:... -->`). The poller
 uses the marker to post each comment once, and the comments show how many
 retries ran. If posting a comment fails, the poller tries again on later
-cycles, including the final "retries are used up" comment.
+cycles, including the final "retries are used up" comment. A scheduled
+retry waits until its comment is posted, so a failed comment is never lost to
+the retry that replaces the pipeline it names.
 
 Just before a scheduled retry the poller reads the failed pipeline again. It
 drops the retry when the pipeline has recovered, for example because someone
