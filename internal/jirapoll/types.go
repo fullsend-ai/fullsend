@@ -72,7 +72,7 @@ type Options struct {
 
 	// Authorization holds the jira authorization provider from
 	// config.yaml. The zero value (no provider entry) resolves every event
-	// through the Jira project role roster.
+	// but a comment through the Jira project role roster.
 	Authorization Authorization
 }
 
@@ -96,7 +96,7 @@ type ActorList struct {
 type Authorization struct {
 	// Configured records that a jira provider entry is present in
 	// config.yaml; the zero value means no entry and selects the
-	// project-role model for every event.
+	// project-role model for every event but a comment.
 	Configured bool
 	Write      ActorList
 	Triage     ActorList
@@ -113,7 +113,8 @@ type Authorization struct {
 // HasLists reports whether the jira lists are authoritative: the provider
 // configured a write or triage list (ListsConfigured), or a list names at
 // least one group or account. When it does, the lists decide every event
-// that does not use the label rule, and an actor they do not name is denied.
+// that is not a comment and does not use the label rule, and an actor they
+// do not name is denied.
 func (a Authorization) HasLists() bool {
 	return a.ListsConfigured ||
 		len(a.Write.Groups)+len(a.Write.Accounts)+len(a.Triage.Groups)+len(a.Triage.Accounts) > 0

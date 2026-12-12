@@ -97,7 +97,9 @@ func TestJiraTransport_LabelPastBoundDoesNotFire(t *testing.T) {
 // starts no agent, even when a trigger matches it": on Jira only a label
 // asks for an agent (ADR 0096), so neither the typed /fs-triage command the
 // triage trigger reads nor a comment the custom acceptance rule reads
-// creates a pipeline, while the triage trigger's label does.
+// creates a pipeline, while the triage trigger's label does. A Jira comment
+// has no role, so the dispatch gate refuses it before any trigger runs;
+// TestMatcher_MatchJiraCommentStartsNothing covers the matcher's own check.
 func TestJiraTransport_CommentStartsNoAgent(t *testing.T) {
 	t.Parallel()
 	w := newTransportWorld(t)

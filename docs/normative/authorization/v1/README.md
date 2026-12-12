@@ -126,10 +126,10 @@ from the default branch otherwise, so a PR cannot add its author. See the
 On Jira the `jira` provider under `authorization` in `.fullsend/config.yaml`
 ([ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md))
 is opt-in. It applies only to events with `source.system: jira`. With no
-`jira` entry, every Jira event, label-added included, takes its role from the
-project role roster (see **Without lists** below), and a label-added event
-takes the ordinary per-harness threshold. With a `jira` entry, the mapping
-source for each event is chosen by the provider:
+`jira` entry, every Jira event but a comment, label-added included, takes its
+role from the project role roster (see **Without lists** below), and a
+label-added event takes the ordinary per-harness threshold. With a `jira`
+entry, the mapping source for each event is chosen by the provider:
 
 - **Label-added events** follow the provider's `labels` rule. Under
   `jira_editors`, the default once the entry is present, the
@@ -137,7 +137,7 @@ source for each event is chosen by the provider:
   [label exception](#label-application) instead. Under `allowlist` the role
   comes from the provider's lists, and under `project_roles` from the
   project role roster.
-- **Every other event** takes its role from the
+- **Every other event but a comment** takes its role from the
   provider's `write` and `triage` lists when the provider sets either list
   (an empty list counts as set). The lists are then authoritative: the project role roster is not
   consulted. An actor named under `write` (by account ID, or by membership in
@@ -154,8 +154,8 @@ source for each event is chosen by the provider:
   `external` (fail-closed). When a `jira` entry exists but sets no lists, the
   role of every event other than a label addition is not resolved, except
   that an entry with `labels: project_roles` and no lists
-  resolves every event through the roster, exactly as with no `jira` entry.
-  That entry is the explicit way to keep the no-entry behavior.
+  resolves every event but a comment through the roster, exactly as with no
+  `jira` entry. That entry is the explicit way to keep the no-entry behavior.
 
 An event whose role is not resolved carries `actor.role: none`, which no
 threshold admits. Reading the roster (`GET /rest/api/3/project/<KEY>/role`)
@@ -164,9 +164,12 @@ poll cycle without advancing checkpoints. See the
 [Jira integration guide](../../../guides/user/jira-integration.md) for
 details on the name-based matching limitation.
 
-Whatever its role, a Jira comment starts no agent, even one that holds a typed
-command such as `/fs-triage`: on Jira a person asks for an agent by adding a
-label ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)).
+A Jira comment starts no agent, even one that holds a typed command such as
+`/fs-triage`: on Jira a person asks for an agent by adding a label
+([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)). So
+its role is not resolved (`actor.role: none`), with or without a `jira`
+entry, and a comment makes the poller read neither the roster nor the
+user-groups API.
 
 ### Bot identity fields
 

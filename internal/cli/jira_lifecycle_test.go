@@ -475,7 +475,8 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 			// 3. A comment starts no agent on Jira (ADR 0096): a
 			// developer's /fs-code and /fs-triage comments dispatch
 			// nothing, although the code and triage triggers each have an
-			// arm for them.
+			// arm for them. A comment has no role, so the dispatch gate
+			// refuses it before those arms run.
 			l.comment(lifecycleDeveloper, "Test Commenter", "/fs-code keep the change small")
 			l.comment(lifecycleDeveloper, "Test Commenter", "/fs-triage check acceptance criteria")
 			assert.Empty(t, l.mustPoll(t), "typed commands must not dispatch on Jira")

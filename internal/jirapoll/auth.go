@@ -20,17 +20,17 @@ const (
 	// roleFromLists resolves the actor against the jira authorization
 	// provider's write and triage lists.
 	roleFromLists
-	// roleNotResolved leaves the role unresolved. It applies only when a
-	// jira provider entry is present (and does not select labels:
-	// project_roles with no lists, which resolves every event through the
-	// roster): to label-added events under the
+	// roleNotResolved leaves the role unresolved. It applies to every
+	// comment: a comment, typed command or not, starts no agent on Jira
+	// (ADR 0096), so it needs no role. To other events it applies only
+	// when a jira provider entry is present (and does not select labels:
+	// project_roles with no lists, which resolves every other event
+	// through the roster): to label-added events under the
 	// jira_editors rule, which the dispatch gate authorizes by Jira's Edit
 	// Issues permission, not by actor.role; and, when the entry sets no
 	// lists, to every event that is not a label addition, so that none
-	// requires the admin-only project role roster. A comment, typed
-	// command or not, starts no agent on Jira (ADR 0096), so it needs no
-	// role. With no jira entry the roster resolves every event, so
-	// nothing is left unresolved.
+	// requires the admin-only project role roster. With no jira entry the
+	// roster resolves every event but a comment.
 	roleNotResolved
 )
 
@@ -42,9 +42,10 @@ const unresolvedRole = "none"
 // roleSourceFor picks the role source for event per the jira
 // authorization provider:
 //
-//   - with no jira entry (Authorization.Configured false), every event
-//     uses the project role roster;
-//   - with labels: project_roles and no lists, every event uses the
+//   - a comment is not resolved, whatever the provider says;
+//   - with no jira entry (Authorization.Configured false), every other
+//     event uses the project role roster;
+//   - with labels: project_roles and no lists, every other event uses the
 //     project role roster, exactly as with no jira entry (the explicit
 //     way to keep that behaviour);
 //   - otherwise a label-added event follows the labels: rule (jira_editors: not
@@ -52,10 +53,14 @@ const unresolvedRole = "none"
 //   - any other event uses the lists when any are configured;
 //   - otherwise the event is not resolved.
 //
-// Only roleFromProjectRoles events make the poller load the roster, so a
-// setup whose jira entry does not select labels: project_roles never calls
-// GET /project/{key}/role.
+// Only roleFromProjectRoles events make the poller load the roster, and
+// only they and roleFromLists events can make it look up an actor's
+// groups, so a comment makes neither call, and a setup whose jira entry
+// does not select labels: project_roles never calls GET /project/{key}/role.
 func (p *Poller) roleSourceFor(event JiraEvent) roleSource {
+	if event.Type == "comment_added" {
+		return roleNotResolved
+	}
 	if !p.opts.Authorization.Configured {
 		return roleFromProjectRoles
 	}

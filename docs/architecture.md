@@ -630,13 +630,14 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under
-  `authorization:`. With no `jira` entry, every Jira event resolves through the
-  admin-only project role roster. The entry lists Jira groups and account IDs
-  for the `write` and `triage` roles, which are authoritative for non-label
-  events, and Jira label-added events are authorized by Jira's Edit Issues
-  permission by default. With an entry, the roster is loaded only under
-  `labels: project_roles` (which, with no lists, resolves every event through
-  the roster, as with no entry)
+  `authorization:`. With no `jira` entry, every Jira event but a comment, which
+  needs no role, resolves through the admin-only project role roster. The entry
+  lists Jira groups and account IDs for the `write` and `triage` roles, which
+  are authoritative for the other non-label events, and Jira label-added events
+  are authorized by Jira's Edit Issues permission by default. With an entry,
+  the roster is loaded only under `labels: project_roles` (which, with no
+  lists, resolves every event but a comment through the roster, as with no
+  entry)
   ([ADR 0153](ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)).
   Running the `jira-poll` driver with no `jira` entry is deprecated: the
   poller warns at start, and a later release requires the entry, with the

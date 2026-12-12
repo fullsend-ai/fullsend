@@ -105,12 +105,12 @@ allowed to ask for that agent. See
      `.fullsend/config.yaml`. The poller account then also needs the
      Browse users and groups global permission, but only if the lists name
      groups.
-   - **Project roles:** with no `jira` entry, every Jira event is authorized by
-     the actor's Jira project role. Reading project roles needs the
-     **Administrators** project role (Administer Projects). A `jira` entry
+   - **Project roles:** with no `jira` entry, every Jira event but a comment is
+     authorized by the actor's Jira project role. Reading project roles needs
+     the **Administrators** project role (Administer Projects). A `jira` entry
      that does not select `labels: project_roles` never reads them. With
      `labels: project_roles`, label-added events go through project roles,
-     and with no lists every event does. See
+     and with no lists every event but a comment does. See
      [Keeping project roles](#keeping-project-roles-as-today).
 
    With no `jira` entry, label-added events also go through project roles, so
@@ -1678,8 +1678,8 @@ The `_normalized_event.entity.key` field is required when `source.system` is `"j
 The `jira` provider under `authorization:` in `.fullsend/config.yaml` is
 opt-in
 ([ADR 0153](../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)).
-With no `jira` entry, the poller resolves every event, label-added events
-included, through the Jira project roles (see
+With no `jira` entry, the poller resolves every event but a comment,
+label-added events included, through the Jira project roles (see
 [Project role mapping](#project-role-mapping)), which needs Administer
 Projects. To authorize actors without that permission, add a `jira` entry:
 
@@ -1705,10 +1705,10 @@ authorization:
   against the lists below, or `labels: project_roles` to keep the
   project-role rule described below.
 - **Other activity, with lists.** When the `jira` entry sets a `write` or
-  `triage` list, the lists decide every event other than a label addition,
-  such as an issue being opened or edited. Jira project roles are not read
-  for those events. A list left empty (for example after removing its last
-  entry) still counts as set, so everyone is denied; remove the `write` and
+  `triage` list, the lists decide every event other than a label addition or
+  a comment, such as an issue being opened or edited. Jira project roles are
+  not read for those events. A list left empty (for example after removing
+  its last entry) still counts as set, so everyone is denied; remove the `write` and
   `triage` keys entirely to stop using the lists (see the next bullet for
   what then decides). An actor listed under `write` (by account ID,
   or through a listed group) can run every agent. An actor listed only under
@@ -1719,17 +1719,18 @@ authorization:
   label addition is left unresolved. Issues being opened, edited, closed, or
   reopened, and label removals, are then not authorized for any agent. With
   no `jira` entry, or with `labels: project_roles` and no lists, every event
-  takes the project-role rule (see
+  but a comment takes the project-role rule (see
   [Project role mapping](#project-role-mapping)).
 
 A `jira` entry that does not select `labels: project_roles` never reads the
 project roles, so the poller account needs no Administer Projects.
-Whatever the rule, a comment starts no agent on Jira. See
+Whatever the rule, a comment starts no agent on Jira, so it needs no role:
+the poller reads no project roles and looks up no groups for a comment. See
 [Ask for an agent with a label](#ask-for-an-agent-with-a-label).
 
 ### Keeping project roles as today
 
-To keep authorizing every Jira event through project roles, as with no
+To keep authorizing Jira events through project roles, as with no
 `jira` entry, write the two-line entry:
 
 ```yaml
@@ -1739,7 +1740,7 @@ authorization:
 ```
 
 It needs no lists. If you add a `write` or `triage` list to it, the lists
-decide every event except label-added ones.
+decide every event except label-added ones and comments.
 
 Group entries match a Jira group's name or group ID and are checked with
 Jira's user-groups API, once per actor per poll cycle. Account entries are
@@ -1945,7 +1946,7 @@ The poller reads the project role list only in a cycle that has an event
 needing it. A setup whose `jira` entry does not select
 `labels: project_roles` never reads it, so it never needs Administer
 Projects. With no `jira` entry,
-or with `labels: project_roles` and no lists, every event needs the role list.
+or with `labels: project_roles` and no lists, every event but a comment needs the role list.
 
 ### Project role mapping
 
@@ -2231,7 +2232,7 @@ Three edge cases of checkpoint tracking are worth knowing:
   no agent on Jira: the poller processes the issue and advances its
   checkpoint, and dispatches nothing for the comment.
 
-Because each cron run is a fresh process, per-cycle Jira API cost is worth sizing for: a cycle loads the project's role structure (a role-list call plus one detail call per role) only when some issue it reads has an event that needs project-role resolution (no `jira` entry, or `labels: project_roles`), then, in such a cycle, makes one additional call for each distinct actor below the highest role priority the first time they're seen that cycle, to check their group memberships (cached per actor for the rest of the cycle, but not across cron runs). Cost scales with the number of distinct actors per cycle rather than the size of the groups backing a role. The search returns each candidate's `lastCheck` with its row, so the activity filter makes no call of its own; a candidate with nothing new costs no property read or write and no comment or changelog listing. An issue's `lastCheck` is still read from the issue before it is processed. Each issue the poller reads costs one property write for the write-access check.
+Because each cron run is a fresh process, per-cycle Jira API cost is worth sizing for: a cycle loads the project's role structure (a role-list call plus one detail call per role) only when some issue it reads has an event that needs project-role resolution (no `jira` entry, or `labels: project_roles`), then, in such a cycle, makes one additional call for each distinct actor of those events below the highest role priority the first time they're seen that cycle, to check their group memberships (cached per actor for the rest of the cycle, but not across cron runs). A comment adds none of these calls. Cost scales with the number of distinct actors of those events per cycle rather than the size of the groups backing a role. The search returns each candidate's `lastCheck` with its row, so the activity filter makes no call of its own; a candidate with nothing new costs no property read or write and no comment or changelog listing. An issue's `lastCheck` is still read from the issue before it is processed. Each issue the poller reads costs one property write for the write-access check.
 
 Two more scaling limits:
 

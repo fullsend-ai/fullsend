@@ -162,10 +162,10 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 		// Attribute the event to whoever's action surfaced it. For an
 		// edit-detected comment that is the editor (updateAuthor), NOT the
 		// original author: a user with Edit-All-Comments can rewrite
-		// someone else's comment, and that text must not carry the
-		// original author's role (ADR 0054). Fall back to the author
-		// when updateAuthor is unset (Jira omits it on unedited
-		// comments) or when the edit baseline was unusable.
+		// someone else's comment, so the event names whoever wrote its
+		// current text. Fall back to the author when updateAuthor is unset
+		// (Jira omits it on unedited comments) or when the edit baseline was
+		// unusable.
 		author := comment.Author
 		if edited && comment.UpdateAuthor.AccountID != "" {
 			author = comment.UpdateAuthor

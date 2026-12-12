@@ -867,6 +867,8 @@ GitLab authorization
 - **Comments:** on Jira, a person asks for an agent by adding a label, so a
   comment starts no agent, even one that holds a typed command such as
   `/fs-code` ([ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md)).
+  A comment needs no role either: the poller reads no project roles and looks
+  up no groups for it.
 - **Other non-label events:** when the entry sets a
   `write` or `triage` list (an empty list counts as set, so it denies
   everyone), the lists decide. An actor listed
@@ -876,8 +878,8 @@ GitLab authorization
   Jira project roles are not consulted. When neither list is set, these
   events, such as an issue being opened or edited, are not authorized for
   any agent, unless the entry sets `labels: project_roles`: with that value
-  and no lists, every event (labels, opened, edited, closed, reopened,
-  comments, label removals) resolves through the project role lookup,
+  and no lists, every event but a comment (labels, opened, edited, closed,
+  reopened, label removals) resolves through the project role lookup,
   exactly as with no `jira` entry. That lookup needs Administer Projects.
 - **Label-added events**: `jira_editors` authorizes anyone who could add the
   label, which needs Jira's Edit Issues permission. `allowlist` checks the
@@ -909,16 +911,16 @@ GitLab authorization
 To keep today's behavior explicitly, use the two-line entry
 `- provider: jira` with `labels: project_roles` and no lists.
 
-The provider is opt-in. Without a `jira` entry, every Jira event, including
-label-added events, resolves through the project role lookup and takes the
-per-harness role threshold, which needs Administer Projects. Unknown keys in a `jira` entry, an
+The provider is opt-in. Without a `jira` entry, every Jira event but a
+comment, including label-added events, resolves through the project role
+lookup and takes the per-harness role threshold, which needs Administer Projects. Unknown keys in a `jira` entry, an
 unknown `labels` value, empty group or account entries, and an empty or
 invalid `*_from` variable name fail config loading. See
 [Jira integration](../guides/user/jira-integration.md#actor-role-resolution)
 for the permissions each setting needs.
 
-Default: absent (`owners_file` off; Jira resolves every event through the
-project role lookup). The field is
+Default: absent (`owners_file` off; Jira resolves every event but a comment
+through the project role lookup). The field is
 not inherited from `config.base.yaml`: each repo opts in in its own
 `config.yaml`. Unknown or duplicate providers fail config validation, and also fail
 `jira-poll` and harness dispatch at load time, and

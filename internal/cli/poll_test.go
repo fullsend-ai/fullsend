@@ -835,7 +835,7 @@ authorization:
 	assert.Contains(t, logs.String(), "triage.accounts_from: TRIAGE_ACCOUNTS is unset or empty")
 
 	// With no jira entry both forges get the zero value: project roles for
-	// every event, as before the provider existed.
+	// every event but a comment.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`version: "1"
 `), 0o644))
 	m, err = newCELMatcher(context.Background(), dir)

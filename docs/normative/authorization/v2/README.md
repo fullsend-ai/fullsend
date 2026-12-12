@@ -124,12 +124,13 @@ On Jira the `jira` provider under `authorization` in `.fullsend/config.yaml`
 ([ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md))
 is opt-in, exactly as specified in
 [v1](../v1/README.md#forge-native-permission-mapping). With no `jira` entry,
-every Jira event resolves through the project role roster. With an entry, the
+every Jira event but a comment resolves through the project role roster; a
+comment event's `actor.role` is never resolved (`none`). With an entry, the
 mapping source for each event is the provider's `write` and `triage` lists
 (authoritative once either list is set), the project role roster, or no
 resolved role (`none`), per event type and the provider's `labels` rule. The
 rest of this paragraph describes the project role roster, the source used for
-every event when no `jira` entry exists (or when an entry sets
+every event but a comment when no `jira` entry exists (or when an entry sets
 `labels: project_roles` and no list) and for label additions under
 `labels: project_roles`.
 The roster is the project's role membership for the
