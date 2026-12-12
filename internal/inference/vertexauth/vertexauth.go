@@ -5,6 +5,7 @@ package vertexauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,12 +46,70 @@ type Config struct {
 	// OnSubjectToken, when set, receives the fetched GitHub OIDC token so
 	// the caller can mask it in its log before the token is used.
 	OnSubjectToken func(token string)
+	// OnRetry, when set, is called before each retry of the GitHub OIDC
+	// token request with the failed attempt's number (starting at 1), its
+	// error, and the backoff before the next attempt, so the caller can
+	// make retries visible in its log.
+	OnRetry func(attempt int, err error, delay time.Duration)
 }
 
 type prepareOptions struct {
 	stsEndpoint string
 	httpClient  *http.Client
+	// oidcRetry overrides defaultOIDCRetry when its maxAttempts is positive.
+	oidcRetry retryPolicy
 }
+
+// retryPolicy bounds how long fetchOIDCTokenWithRetry keeps retrying
+// transient failures. Backoff doubles from baseDelay after each failed
+// attempt, capped at maxDelay.
+type retryPolicy struct {
+	// maxAttempts is the most attempts made, including the first.
+	maxAttempts int
+	baseDelay   time.Duration
+	maxDelay    time.Duration
+	// window, when positive, starts no attempt more than window after the
+	// first attempt began. The last backoff is shortened so one final
+	// attempt starts at the window boundary.
+	window time.Duration
+}
+
+// defaultOIDCRetry mirrors the mint client's OIDC retry policy (#8276):
+// GitHub's OIDC endpoint has been seen returning 503s for about a minute
+// at a time, so retries span roughly that long. With fast failures,
+// attempts start at 0, 1, 3, 7, 15, 23, ..., 55 and a final one at 60s.
+var defaultOIDCRetry = retryPolicy{
+	maxAttempts: 15,
+	baseDelay:   time.Second,
+	maxDelay:    8 * time.Second,
+	window:      60 * time.Second,
+}
+
+// nextDelay returns the backoff before the next attempt, given how many
+// attempts have been made and how long ago the first one began. ok is
+// false once the window has run out.
+func (p retryPolicy) nextDelay(attempts int, elapsed time.Duration) (delay time.Duration, ok bool) {
+	delay = p.baseDelay << uint(attempts-1)
+	if p.maxDelay > 0 && (delay > p.maxDelay || delay < 0) {
+		delay = p.maxDelay
+	}
+	if p.window > 0 {
+		remaining := p.window - elapsed
+		if remaining <= 0 {
+			return 0, false
+		}
+		if delay > remaining {
+			delay = remaining
+		}
+	}
+	return delay, true
+}
+
+// retryableError marks a failure worth retrying: a transport error or a
+// 5xx response from the GitHub OIDC endpoint.
+type retryableError struct{ error }
+
+func (e *retryableError) Unwrap() error { return e.error }
 
 type oidcResponse struct {
 	Value string `json:"value"`
@@ -122,7 +181,11 @@ func prepareGitHubWIF(ctx context.Context, cfg Config, opts prepareOptions) (map
 	if err != nil {
 		return nil, nil, fmt.Errorf("preparing GitHub OIDC request: %w", err)
 	}
-	subjectToken, tokenJSON, err := fetchOIDCToken(ctx, client, oidcURL, cfg.OIDCRequestToken)
+	retry := opts.oidcRetry
+	if retry.maxAttempts <= 0 {
+		retry = defaultOIDCRetry
+	}
+	subjectToken, tokenJSON, err := fetchOIDCTokenWithRetry(ctx, client, oidcURL, cfg.OIDCRequestToken, retry, cfg.OnRetry)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -250,6 +313,44 @@ func requireGitHubOIDCURL(raw string) error {
 	return nil
 }
 
+// fetchOIDCTokenWithRetry calls fetchOIDCToken until it succeeds, fails
+// with a non-retryable error, or p is exhausted. Only transport errors and
+// 5xx responses are retried; 4xx and invalid responses fail at once.
+func fetchOIDCTokenWithRetry(ctx context.Context, client *http.Client, endpoint, requestToken string, p retryPolicy, onRetry func(int, error, time.Duration)) (string, []byte, error) {
+	start := time.Now()
+	attempts := 0
+	for {
+		token, tokenJSON, err := fetchOIDCToken(ctx, client, endpoint, requestToken)
+		attempts++
+		if err == nil {
+			return token, tokenJSON, nil
+		}
+		var re *retryableError
+		if !errors.As(err, &re) {
+			return "", nil, err
+		}
+		if attempts >= p.maxAttempts {
+			return "", nil, fmt.Errorf("%w (gave up after %d attempts)", err, attempts)
+		}
+		delay, ok := p.nextDelay(attempts, time.Since(start))
+		if !ok {
+			return "", nil, fmt.Errorf("%w (gave up after %d attempts)", err, attempts)
+		}
+		if onRetry != nil {
+			onRetry(attempts, err, delay)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", nil, fmt.Errorf("%w (cancelled after %d attempts: %w)", err, attempts, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// fetchOIDCToken makes a single GitHub OIDC token request. Transport
+// errors and 5xx responses are returned as *retryableError.
 func fetchOIDCToken(ctx context.Context, client *http.Client, endpoint, requestToken string) (string, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -258,9 +359,12 @@ func fetchOIDCToken(ctx context.Context, client *http.Client, endpoint, requestT
 	req.Header.Set("Authorization", "Bearer "+requestToken)
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("requesting GitHub OIDC token failed")
+		return "", nil, &retryableError{fmt.Errorf("requesting GitHub OIDC token failed")}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= http.StatusInternalServerError {
+		return "", nil, &retryableError{fmt.Errorf("GitHub OIDC endpoint returned HTTP %d", resp.StatusCode)}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", nil, fmt.Errorf("GitHub OIDC endpoint returned HTTP %d", resp.StatusCode)
 	}
