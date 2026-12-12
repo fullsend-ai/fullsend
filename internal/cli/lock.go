@@ -1610,6 +1610,26 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 			skillPaths[d.URL] = d.LocalPath
 		}
 	}
+	// A file-type skills[N] entry is consumed by slot alone, and an overlay
+	// that matched only at run time can insert another locked skill ahead of
+	// it and shift that slot: the recorded slot then holds another skill, so
+	// slot-indexed application misses it and the trailing URL filter would
+	// drop a kept-pin entry the list guard passed. Place those by URL too,
+	// like directory entries, so the shifted skill is rebuilt from the
+	// locked content instead of vanishing while replay reports success.
+	for _, d := range deps {
+		var idx int
+		if d.Type == "directory" || d.URL == "" {
+			continue
+		}
+		if n, err := fmt.Sscanf(d.Field, "skills[%d]", &idx); err != nil || n != 1 ||
+			d.Field != fmt.Sprintf("skills[%d]", idx) {
+			continue
+		}
+		if _, taken := skillPaths[d.URL]; !taken {
+			skillPaths[d.URL] = d.LocalPath
+		}
+	}
 	for i, s := range h.Skills {
 		if !harness.IsURL(s.Source) {
 			continue
