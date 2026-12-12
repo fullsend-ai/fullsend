@@ -1,8 +1,8 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -48,21 +48,55 @@ func parseWorkflowRef(raw string) (workflowRef, error) {
 	return workflowRef{owner: owner, repo: repo, file: file, branch: branch}, nil
 }
 
+// jiraPollClients makes the clients a jira-poll cycle talks to. runJiraPoll
+// takes them as a parameter, so a test runs the command's own composition
+// with fakes; the command passes defaultJiraPollClients.
+type jiraPollClients struct {
+	jira     func(jiraPollSettings) (jirapoll.JiraClient, error)
+	dispatch func() (jiradispatch.WorkflowDispatcher, error) // the GitHub client --dispatch-workflow sends with
+}
+
+func defaultJiraPollClients() jiraPollClients {
+	return jiraPollClients{
+		jira:     func(s jiraPollSettings) (jirapoll.JiraClient, error) { return buildJiraClient(s, os.Getenv) },
+		dispatch: newDispatchClient,
+	}
+}
+
+// newDispatchClient is the GitHub client --dispatch-workflow sends with:
+// the token the CLI resolves (GH_TOKEN in the poll job), on the API of the
+// GitHub instance the runner names. A runner that names an instance whose
+// API the CLI cannot use, such as an emulator over plain HTTP, is refused:
+// the client would otherwise send the records and the token to
+// api.github.com in its place.
+func newDispatchClient() (jiradispatch.WorkflowDispatcher, error) {
+	if server := strings.TrimSpace(os.Getenv("GITHUB_SERVER_URL")); server != "" && configuredGitHubAPIURL() == "" {
+		if u, err := url.Parse(server); err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+			return nil, fmt.Errorf("GITHUB_SERVER_URL %q names a GitHub instance whose API this CLI cannot use (it needs https and GITHUB_API_URL set to that instance's API), so the records are not sent to api.github.com instead", server)
+		}
+	}
+	token, err := resolveToken()
+	if err != nil {
+		return nil, err
+	}
+	return newConfiguredHostGitHubClient(token), nil
+}
+
 // newGitHubRecordDispatcher builds the output driver --dispatch-workflow
 // selects: each record goes, signed with FULLSEND_DISPATCH_SECRET, to the
-// workflow in ref as a workflow_dispatch event, sent with the GitHub token
-// the CLI resolves (GH_TOKEN in the poll job).
-func newGitHubRecordDispatcher(ref workflowRef, getenv func(string) string) (jiradispatch.GitHubDispatcher, error) {
+// workflow in ref as a workflow_dispatch event, sent with the client
+// newClient makes.
+func newGitHubRecordDispatcher(ref workflowRef, getenv func(string) string, newClient func() (jiradispatch.WorkflowDispatcher, error)) (jiradispatch.GitHubDispatcher, error) {
 	secret := getenv(forge.SecretDispatch)
 	if secret == "" {
 		return jiradispatch.GitHubDispatcher{}, fmt.Errorf("%s is required with --dispatch-workflow: the record's run rejects an unsigned record", forge.SecretDispatch)
 	}
-	token, err := resolveToken()
+	client, err := newClient()
 	if err != nil {
-		return jiradispatch.GitHubDispatcher{}, fmt.Errorf("--dispatch-workflow sends records with a GitHub token: %w", err)
+		return jiradispatch.GitHubDispatcher{}, fmt.Errorf("--dispatch-workflow sends records to GitHub: %w", err)
 	}
 	return jiradispatch.GitHubDispatcher{
-		Client:   newConfiguredHostGitHubClient(token),
+		Client:   client,
 		Owner:    ref.owner,
 		Repo:     ref.repo,
 		Workflow: ref.file,
@@ -91,9 +125,10 @@ func jiraPollGitHubOptions(args jiraPollArgs, matcher *celMatcher, dispatcher ji
 }
 
 // runJiraRecord is the jira-record input driver, the record's run's side
-// of --dispatch-workflow: it checks the record's signature with
-// FULLSEND_DISPATCH_SECRET for GITHUB_REPOSITORY and writes the record to
-// outputPath as a one-record dispatch file, the format jira-poll writes.
+// of --dispatch-workflow: it checks the record's signature, which must not
+// have expired, with FULLSEND_DISPATCH_SECRET for GITHUB_REPOSITORY and
+// writes the record to outputPath as a one-record dispatch file, the format
+// jira-poll writes.
 func runJiraRecord(outputPath string, getenv func(string) string) error {
 	if outputPath == "" {
 		return fmt.Errorf("--output is required for --input-driver jira-record")
@@ -102,10 +137,9 @@ func runJiraRecord(outputPath string, getenv func(string) string) error {
 	if secret == "" || repo == "" {
 		return fmt.Errorf("--input-driver jira-record needs %s and GITHUB_REPOSITORY", forge.SecretDispatch)
 	}
-	record, err := jiradispatch.VerifyRecord(secret, repo, getenv(jiraRecordEnv), getenv(jiraRecordSignatureEnv))
+	record, err := jiradispatch.VerifyRecord(secret, repo, getenv(jiraRecordEnv), getenv(jiraRecordSignatureEnv), time.Now())
 	if err != nil {
 		return fmt.Errorf("%s: %w", jiraRecordEnv, err)
 	}
-	data, _ := json.MarshalIndent([]jirapoll.DispatchRecord{record}, "", "  ") // decoded from JSON, so it encodes
-	return os.WriteFile(outputPath, append(data, '\n'), 0o644)
+	return jirapoll.WriteDispatchFile(outputPath, []jirapoll.DispatchRecord{record})
 }

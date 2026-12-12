@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -119,7 +120,8 @@ const (
 
 // maxDispatchInputs is GitHub's limit on the inputs of one
 // workflow_dispatch event: 65,535 characters. The dispatcher counts the
-// bytes of the inputs' JSON encoding against it.
+// bytes of the inputs' JSON encoding against it (the record, its signature
+// and the JSON around them): text never has fewer bytes than characters.
 const maxDispatchInputs = 65535
 
 // GitHubDispatcher is the jirapoll output driver for GitHub targets. It
@@ -136,15 +138,31 @@ type GitHubDispatcher struct {
 	Deadline time.Time // no dispatch call runs past it; zero means none
 }
 
-// Dispatch implements jirapoll.RecordDispatcher. A record whose inputs
-// exceed GitHub's limit is refused with dispatch.ErrTransportBudget. A rate
-// limit, or a call that ends because the deadline or the cycle passed,
-// wraps jirapoll.ErrStopDispatch: every later call would fail the same way.
-// The client resends after a 5xx or a timeout, so one call can start the
-// record's run more than once.
+// Dispatch implements jirapoll.RecordDispatcher. Once the deadline or the
+// cycle has passed, a call sends nothing and wraps jirapoll.ErrStopDispatch,
+// whatever the record: every later call would fail the same way. A record
+// whose inputs exceed GitHub's limit is refused with
+// dispatch.ErrTransportBudget. The client retries a rate limit inside the
+// deadline, so an issue with more records than one burst can still go out
+// whole in one cycle. A limit it gives up on after its retries, or one the
+// deadline cuts short, wraps jirapoll.ErrStopDispatch and the poll stops
+// sending for the cycle. The issue is then sent again from its first
+// record in the next cycle, so an issue that meets such a limit every
+// cycle is never committed. The client waits only seconds for a secondary
+// limit sent as a 429 without Retry-After, and does not honour a
+// Retry-After over five minutes. The client resends after a 5xx or a
+// timeout, so one call can start the record's run more than once.
 func (d GitHubDispatcher) Dispatch(ctx context.Context, record jirapoll.DispatchRecord) error {
 	if d.Secret == "" {
 		return errors.New("no dispatch secret: the record's run would reject it unsigned")
+	}
+	if !d.Deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, d.Deadline)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", jirapoll.ErrStopDispatch, err)
 	}
 	raw, err := json.Marshal(record)
 	if err != nil {
@@ -152,16 +170,11 @@ func (d GitHubDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	}
 	inputs := map[string]string{
 		RecordInput:    string(raw),
-		SignatureInput: SignRecord(d.Secret, d.Owner+"/"+d.Repo, raw),
+		SignatureInput: SignRecord(d.Secret, d.Owner+"/"+d.Repo, time.Now().Add(RecordValidity), raw),
 	}
 	encoded, _ := json.Marshal(inputs) // a map of strings always encodes
 	if len(encoded) > maxDispatchInputs {
 		return fmt.Errorf("its inputs take %d bytes, over GitHub's limit of %d: %w", len(encoded), maxDispatchInputs, dispatch.ErrTransportBudget)
-	}
-	if !d.Deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, d.Deadline)
-		defer cancel()
 	}
 	err = d.Client.DispatchWorkflow(ctx, d.Owner, d.Repo, d.Workflow, d.Ref, inputs)
 	if err != nil && (gh.IsRateLimitError(err) || ctx.Err() != nil) {
@@ -170,17 +183,34 @@ func (d GitHubDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	return err
 }
 
+// RecordValidity is how long a record's signature verifies after the poll
+// signs it, so a captured record cannot start a run later than that. GitHub
+// cancels a job that has waited 24 hours for a self-hosted runner; the
+// extra hour covers the rest of the time from signing to the record's check
+// (resends, creating the run, the job's steps before the check), so a
+// record's own run is not turned away for waiting in the queue.
+const RecordValidity = 25 * time.Hour
+
 // recordSigningDomain starts every signed message, so a record signature
 // can never verify a message of another kind signed with the same secret.
 const recordSigningDomain = "fullsend-jira-record-v1"
 
-// SignRecord returns the hex HMAC-SHA256, under secret, of record bound
-// to repo, the owner/repo slug of the repository whose workflow runs it.
-// GitHub names are case-insensitive, so repo is lower-cased: the poll and
-// the record's run read it from different GitHub values.
-func SignRecord(secret, repo string, record []byte) string {
+// SignRecord returns the signature of record that verifies until expires:
+// the expiry in Unix seconds, a dot, and the hex HMAC-SHA256 under secret of
+// the record bound to that expiry and to repo, the owner/repo slug of the
+// repository whose workflow runs it. GitHub names are case-insensitive, so
+// repo is lower-cased: the poll and the record's run read it from different
+// GitHub values.
+func SignRecord(secret, repo string, expires time.Time, record []byte) string {
+	exp := strconv.FormatInt(expires.Unix(), 10)
+	return exp + "." + recordMAC(secret, repo, exp, record)
+}
+
+// recordMAC is the hex HMAC-SHA256 SignRecord signs with, over the expiry
+// as written in the signature.
+func recordMAC(secret, repo, exp string, record []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(recordSigningDomain + "\n" + strings.ToLower(repo) + "\n"))
+	mac.Write([]byte(recordSigningDomain + "\n" + strings.ToLower(repo) + "\n" + exp + "\n"))
 	mac.Write(record)
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -189,15 +219,25 @@ func SignRecord(secret, repo string, record []byte) string {
 // does not match the record.
 var ErrBadRecordSignature = errors.New("the record's signature does not match")
 
+// ErrRecordExpired is returned by VerifyRecord for a record whose signature
+// matches but whose expiry has passed.
+var ErrRecordExpired = errors.New("the record's signature has expired")
+
 // VerifyRecord checks that signature is SignRecord's for record and repo
-// under secret, and returns the record. The record's run calls it with
-// its own repository, so a record signed for another repository fails.
-func VerifyRecord(secret, repo, record, signature string) (jirapoll.DispatchRecord, error) {
+// under secret and has not expired at now, and returns the record. The
+// record's run calls it with its own repository, so a record signed for
+// another repository fails.
+func VerifyRecord(secret, repo, record, signature string, now time.Time) (jirapoll.DispatchRecord, error) {
 	if secret == "" || repo == "" {
 		return jirapoll.DispatchRecord{}, errors.New("verify record: the dispatch secret and the repository are required")
 	}
-	if !hmac.Equal([]byte(SignRecord(secret, repo, []byte(record))), []byte(signature)) {
+	exp, mac, _ := strings.Cut(signature, ".")
+	expires, err := strconv.ParseInt(exp, 10, 64)
+	if err != nil || !hmac.Equal([]byte(recordMAC(secret, repo, exp, []byte(record))), []byte(mac)) {
 		return jirapoll.DispatchRecord{}, ErrBadRecordSignature
+	}
+	if at := time.Unix(expires, 0); now.After(at) {
+		return jirapoll.DispatchRecord{}, fmt.Errorf("%w (at %s)", ErrRecordExpired, at.UTC().Format(time.RFC3339))
 	}
 	var r jirapoll.DispatchRecord
 	if err := json.Unmarshal([]byte(record), &r); err != nil {

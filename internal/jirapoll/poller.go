@@ -184,7 +184,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// anywhere. An issue that times out, that the cycle limit cuts off, or
 	// that does not fit contributes neither records nor a checkpoint, so
 	// its requests stay eligible next cycle.
-	sized := p.opts.TargetForge != TargetForgeGitLab
+	sized := p.matrixSized()
 	limits := fmt.Sprintf("%d records", p.opts.MaxDispatchesPerCycle)
 	if sized {
 		limits += fmt.Sprintf(" and %d KB of GitHub job output", maxMatrixOutputBytes/1024)
@@ -294,7 +294,7 @@ func (p *Poller) Run(ctx context.Context) error {
 
 	// Step 4: Write dispatch records.
 	if p.opts.OutputPath != "" {
-		if err := p.writeDispatches(p.opts.OutputPath); err != nil {
+		if err := WriteDispatchFile(p.opts.OutputPath, p.dispatches); err != nil {
 			return fmt.Errorf("write dispatches: %w", err)
 		}
 	}
@@ -431,7 +431,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// GitLab keeps a refused record's run green; on GitHub the refusal
 	// fails it, so the lost request is seen.
 	if refused > 0 && p.opts.TargetForge != TargetForgeGitLab {
-		errs = append(errs, fmt.Errorf("%d dispatch record(s) exceeded the transport budget and were not sent; they do not hold back lastCheck, so they are not retried: %w", refused, firstRefusal))
+		errs = append(errs, fmt.Errorf("%d dispatch record(s) exceeded the transport budget and were not sent; a refused record never holds back its issue's lastCheck, so it is dropped once that lastCheck advances: %w", refused, firstRefusal))
 	}
 	if advanceErrors > 0 {
 		errs = append(errs, fmt.Errorf("failed to commit lastCheck for %d of %d issues; their activity will be re-detected (and re-dispatched) next cycle", advanceErrors, advanceAttempts))
@@ -439,18 +439,30 @@ func (p *Poller) Run(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// credentialIn returns the name of the first credential, in name order,
-// whose value is in a string of records, object keys included, or "" when
-// none is. Values are trimmed as the Jira client trims them, and an empty
-// value is skipped: every string contains it.
+// credentialIn returns the name of a credential whose value is in one of
+// the records' strings, decoded and object keys included, or numbers, as
+// written; "" when none is. Records are checked in order, each against the
+// credentials in name order, and the first match wins. Values are trimmed
+// as the Jira client trims them, and an empty value is skipped: every
+// string contains it.
 func credentialIn(records []DispatchRecord, credentials map[string]string) string {
+	var names, values []string
+	for _, name := range slices.Sorted(maps.Keys(credentials)) {
+		if value := strings.TrimSpace(credentials[name]); value != "" {
+			names, values = append(names, name), append(values, value)
+		}
+	}
+	if len(names) == 0 {
+		return "" // nothing to screen for, so no record is encoded
+	}
 	for _, record := range records {
 		raw, err := json.Marshal(record)
 		if err != nil {
 			continue // not sendable either: the dispatcher fails to encode it
 		}
 		// Walk the bytes the dispatcher sends: unlike a decoded copy, the
-		// walk sees every repeated key and has no nesting limit.
+		// walk sees every repeated key and has no nesting limit. A number
+		// is screened as written, so a value made of digits is found in it.
 		var strs []string
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber() // a number beyond float64 would end the walk early
@@ -462,14 +474,16 @@ func credentialIn(records []DispatchRecord, credentials map[string]string) strin
 				}
 				break
 			}
-			if s, ok := tok.(string); ok {
-				strs = append(strs, s)
+			switch tok := tok.(type) {
+			case string:
+				strs = append(strs, tok)
+			case json.Number:
+				strs = append(strs, tok.String())
 			}
 		}
-		for _, name := range slices.Sorted(maps.Keys(credentials)) {
-			value := strings.TrimSpace(credentials[name])
-			if value != "" && slices.ContainsFunc(strs, func(s string) bool { return strings.Contains(s, value) }) {
-				return name
+		for i, value := range values {
+			if slices.ContainsFunc(strs, func(s string) bool { return strings.Contains(s, value) }) {
+				return names[i]
 			}
 		}
 	}
@@ -953,7 +967,7 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		}
 	}
 
-	// One issue contributes at most 250 records and, on the GitHub target,
+	// One issue contributes at most 250 records and, in the dispatch file,
 	// 768 KB (ADR 0085, Decision item 3). The checkpoint advances past
 	// whatever is dropped, as with the event cap above.
 	pc.records = p.capIssueRecords(issue.Key, records)
@@ -989,18 +1003,17 @@ func (p *Poller) filterBotEvents(events []JiraEvent) []JiraEvent {
 	return filtered
 }
 
-// writeDispatches marshals the accumulated dispatch records as a JSON array
-// and writes them to the given file path. The output format is execution
-// refs compatible with the workflow_call shim (reusable-dispatch.yml).
-func (p *Poller) writeDispatches(path string) error {
-	dispatches := p.dispatches
-	if len(dispatches) == 0 {
-		return os.WriteFile(path, []byte("[]\n"), 0o644)
+// WriteDispatchFile writes records to path as a dispatch file: a JSON array
+// of execution refs, "[]" when there are none, in the format the
+// workflow_call shim (reusable-dispatch.yml) reads. The poll and the CLI's
+// other writers of the file all use it, so the format has one home.
+func WriteDispatchFile(path string, records []DispatchRecord) error {
+	if records == nil {
+		records = []DispatchRecord{}
 	}
-	data, err := json.MarshalIndent(dispatches, "", "  ")
+	data, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal dispatches: %w", err)
 	}
-	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	return os.WriteFile(path, append(data, '\n'), 0o644)
 }

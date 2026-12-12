@@ -83,7 +83,7 @@ func newPollCmd() *cobra.Command {
 				if targetForge != jirapoll.TargetForgeGitHub {
 					return fmt.Errorf("--target-forge must be %q or %q (got %q)", jirapoll.TargetForgeGitHub, jirapoll.TargetForgeGitLab, targetForge)
 				}
-				return runJiraPoll(cmd, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow)
+				return runJiraPoll(cmd, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow, defaultJiraPollClients())
 			}
 
 			if inputDriver == "gitlab-webhook" {
@@ -198,7 +198,7 @@ func newPollCmd() *cobra.Command {
 	return cmd
 }
 
-func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow string) error {
+func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow string, clients jiraPollClients) error {
 	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride)
 	if err != nil {
 		return err
@@ -212,12 +212,12 @@ func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRe
 	}
 	var dispatcher jirapoll.RecordDispatcher
 	if args.workflow != (workflowRef{}) {
-		if dispatcher, err = newGitHubRecordDispatcher(args.workflow, os.Getenv); err != nil {
+		if dispatcher, err = newGitHubRecordDispatcher(args.workflow, os.Getenv, clients.dispatch); err != nil {
 			return err
 		}
 	}
 
-	jiraClient, err := buildJiraClient(args.jira, os.Getenv)
+	jiraClient, err := clients.jira(args.jira)
 	if err != nil {
 		return fmt.Errorf("create Jira client: %w", err)
 	}
@@ -478,7 +478,7 @@ func skipDisabledJiraPoll(cmd *cobra.Command, outputPath string) error {
 	if outputPath == "" {
 		return nil
 	}
-	if err := os.WriteFile(outputPath, []byte("[]\n"), 0o644); err != nil {
+	if err := jirapoll.WriteDispatchFile(outputPath, nil); err != nil {
 		return fmt.Errorf("write dispatches: %w", err)
 	}
 	return nil

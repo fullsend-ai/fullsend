@@ -25,11 +25,21 @@ type recordingDispatcher struct {
 	failFor    map[string]bool
 	stopFor    map[string]bool
 	refuseFor  map[string]bool
+	maxBytes   int                        // when set, refuses a record whose JSON is longer, as GitHubDispatcher does
+	errFor     func(DispatchRecord) error // when set, answers before the maps
 	dispatched []DispatchRecord
 }
 
 func (d *recordingDispatcher) Dispatch(_ context.Context, record DispatchRecord) error {
 	d.dispatched = append(d.dispatched, record)
+	if d.errFor != nil {
+		if err := d.errFor(record); err != nil {
+			return err
+		}
+	}
+	if raw, _ := json.Marshal(record); d.maxBytes > 0 && len(raw) > d.maxBytes {
+		return fmt.Errorf("dispatch %s for %s: its %d bytes are over %d: %w", record.Agent, record.StatusNumber, len(raw), d.maxBytes, dispatch.ErrTransportBudget)
+	}
 	if d.failFor[record.StatusNumber] {
 		return errDispatchRejected
 	}

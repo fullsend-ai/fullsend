@@ -9,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 )
@@ -72,25 +75,170 @@ func TestNewGitHubRecordDispatcher(t *testing.T) {
 		return func(k string) string { return vars[k] }
 	}
 
-	_, err = newGitHubRecordDispatcher(ref, env(nil))
+	client := &recordingWorkflowClient{}
+	newClient := func() (jiradispatch.WorkflowDispatcher, error) { return client, nil }
+
+	_, err = newGitHubRecordDispatcher(ref, env(nil), newClient)
 	assert.ErrorContains(t, err, forge.SecretDispatch)
 
-	clearPollEnv(t)
-	t.Setenv("GH_TOKEN", "")
-	t.Setenv("GITHUB_TOKEN", "")
-	orig := ghAuthTokenFn
-	t.Cleanup(func() { ghAuthTokenFn = orig })
-	ghAuthTokenFn = func() ([]byte, error) { return nil, errors.New("not logged in") }
-	_, err = newGitHubRecordDispatcher(ref, env(map[string]string{forge.SecretDispatch: "s3cret"}))
-	assert.ErrorContains(t, err, "GitHub token")
+	noToken := func() (jiradispatch.WorkflowDispatcher, error) { return nil, errGitHubTokenMissing }
+	_, err = newGitHubRecordDispatcher(ref, env(map[string]string{forge.SecretDispatch: "s3cret"}), noToken)
+	assert.ErrorIs(t, err, errGitHubTokenMissing)
 
-	t.Setenv("GH_TOKEN", "gh-token")
 	before := time.Now()
-	d, err := newGitHubRecordDispatcher(ref, env(map[string]string{forge.SecretDispatch: "s3cret"}))
+	d, err := newGitHubRecordDispatcher(ref, env(map[string]string{forge.SecretDispatch: "s3cret"}), newClient)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"acme", "widgets", "fullsend-jira-poll.yml", "main", "s3cret"}, []string{d.Owner, d.Repo, d.Workflow, d.Ref, d.Secret})
-	assert.NotNil(t, d.Client)
+	assert.Equal(t, client, d.Client)
 	assert.WithinDuration(t, before.Add(githubDispatchWindow), d.Deadline, time.Minute)
+}
+
+// TestNewDispatchClient pins where --dispatch-workflow sends: the runner's
+// GitHub instance, and never api.github.com in place of an instance the CLI
+// cannot use, such as an emulator over plain HTTP.
+func TestNewDispatchClient(t *testing.T) {
+	clearPollEnv(t)
+	t.Setenv("GH_TOKEN", "gh-token")
+	for name, tc := range map[string]struct{ server, api, base string }{
+		"no server named":            {base: "https://api.github.com"},
+		"github.com":                 {server: "https://github.com", base: "https://api.github.com"},
+		"enterprise server":          {server: "https://ghe.example.com", api: "https://ghe.example.com/api/v3", base: "https://ghe.example.com/api/v3"},
+		"emulator over plain HTTP":   {server: "http://127.0.0.1:3000", api: "http://127.0.0.1:3000/api/v3"},
+		"enterprise server, no API":  {server: "https://ghe.example.com"},
+		"API of another server":      {server: "https://ghe.example.com", api: "https://api.github.com"},
+		"unparseable server address": {server: "https://%zz"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GITHUB_SERVER_URL", tc.server)
+			t.Setenv("GITHUB_API_URL", tc.api)
+			client, err := newDispatchClient()
+			if tc.base == "" {
+				assert.ErrorContains(t, err, "not sent to api.github.com instead")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.base, client.(*gh.LiveClient).BaseURL())
+		})
+	}
+}
+
+// recordingWorkflowClient is a GitHub client that records each
+// workflow_dispatch call, with whether the issue's lastCheck had been
+// written when it came (checkpointed), and answers with err.
+type recordingWorkflowClient struct {
+	calls        []map[string]string
+	targets      []string
+	checkpointed func() bool
+	atCall       []bool
+	err          error
+}
+
+func (c *recordingWorkflowClient) DispatchWorkflow(_ context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
+	c.calls = append(c.calls, inputs)
+	c.targets = append(c.targets, owner+"/"+repo+"/"+workflowFile+"@"+ref)
+	if c.checkpointed != nil {
+		c.atCall = append(c.atCall, c.checkpointed())
+	}
+	return c.err
+}
+
+// TestRunJiraPoll_DispatchWorkflow runs the command's own composition
+// (runJiraPoll) against the jiramock Jira server and the production CEL
+// matcher: with --dispatch-workflow the matched record goes, signed, to the
+// caller workflow before the issue's lastCheck is written, a dispatch GitHub
+// rejects leaves the lastCheck unwritten, and a record holding the Jira
+// token is not sent. With polling disabled nothing is built or sent, and no
+// secret is needed.
+func TestRunJiraPoll_DispatchWorkflow(t *testing.T) {
+	const lastCheckKey = "fullsend.poll.acme.widgets.lastCheck"
+	const jiraToken = "jira-token-for-the-screen"
+	for name, tc := range map[string]struct {
+		comment     string
+		dispatchErr error
+		disabled    bool
+	}{
+		"sent":                 {},
+		"rejected":             {dispatchErr: errors.New("workflow not found")},
+		"holds the Jira token": {comment: "/fs-triage " + jiraToken},
+		"polling disabled":     {disabled: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearPollEnv(t)
+			if !tc.disabled {
+				t.Setenv(forge.SecretDispatch, "s3cret")
+			}
+			t.Setenv("FULLSEND_JIRA_TOKEN", jiraToken)
+			l := newJiraLifecycle(t, jirapoll.TargetForgeGitHub)
+			setJiraPollTracker(t, l.configDir, !tc.disabled)
+			if tc.comment == "" {
+				tc.comment = "/fs-triage"
+			}
+			l.comment(lifecycleDeveloper, "Dev One", tc.comment)
+
+			checkpointed := func() bool {
+				raw, err := l.client.GetEntityProperty(context.Background(), lifecycleIssueKey, lastCheckKey)
+				return err == nil && len(raw) > 0
+			}
+			client := &recordingWorkflowClient{err: tc.dispatchErr, checkpointed: checkpointed}
+			var built bool
+			clients := jiraPollClients{
+				jira: func(jiraPollSettings) (jirapoll.JiraClient, error) { return l.client, nil },
+				dispatch: func() (jiradispatch.WorkflowDispatcher, error) {
+					built = true
+					return client, nil
+				},
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(context.Background())
+			err := runJiraPoll(cmd, "", "", "", "acme/widgets", "", l.configDir, testWorkflowRef, clients)
+
+			if tc.disabled {
+				require.NoError(t, err)
+				assert.False(t, built, "no GitHub client is built while polling is disabled")
+				assert.Empty(t, client.calls)
+				return
+			}
+			if tc.comment != "/fs-triage" {
+				assert.ErrorContains(t, err, "FULLSEND_JIRA_TOKEN")
+				assert.NotContains(t, err.Error(), jiraToken)
+				assert.Empty(t, client.calls, "a record holding the Jira token is not sent")
+				assert.False(t, checkpointed(), "a held issue keeps its lastCheck")
+				return
+			}
+			require.Len(t, client.calls, 1)
+			assert.Equal(t, []string{"acme/widgets/fullsend-jira-poll.yml@main"}, client.targets)
+			assert.Equal(t, []bool{false}, client.atCall, "the record is sent before lastCheck is written")
+			record, verr := jiradispatch.VerifyRecord("s3cret", "acme/widgets", client.calls[0][jiradispatch.RecordInput], client.calls[0][jiradispatch.SignatureInput], time.Now())
+			require.NoError(t, verr)
+			assert.Equal(t, "triage", record.Agent)
+			if tc.dispatchErr != nil {
+				assert.ErrorIs(t, err, tc.dispatchErr)
+				assert.False(t, checkpointed(), "a rejected record leaves lastCheck unwritten")
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, checkpointed(), "lastCheck is written once the record is sent")
+		})
+	}
+}
+
+// setJiraPollTracker adds to the config in dir the tracker.jira settings
+// runJiraPoll reads, with polling enabled or not.
+func setJiraPollTracker(t *testing.T, dir string, enabled bool) {
+	t.Helper()
+	path := filepath.Join(dir, "config.yaml")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var cfg map[string]any
+	require.NoError(t, yaml.Unmarshal(data, &cfg))
+	cfg["tracker"] = map[string]any{"jira": map[string]any{
+		"base_url": lifecycleJiraBaseURL,
+		"project":  "PROJ",
+		"poll":     map[string]any{"enabled": enabled},
+	}}
+	data, err = yaml.Marshal(cfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o644))
 }
 
 // TestJiraPollGitHubOptions pins that the dispatch path screens records
@@ -125,7 +273,7 @@ func TestRunJiraRecord(t *testing.T) {
 		forge.SecretDispatch:   "s3cret",
 		"GITHUB_REPOSITORY":    "acme/widgets",
 		jiraRecordEnv:          string(raw),
-		jiraRecordSignatureEnv: jiradispatch.SignRecord("s3cret", "acme/widgets", raw),
+		jiraRecordSignatureEnv: jiradispatch.SignRecord("s3cret", "acme/widgets", time.Now().Add(time.Hour), raw),
 	}
 	getenv := func(k string) string { return env[k] }
 
@@ -144,6 +292,7 @@ func TestRunJiraRecord(t *testing.T) {
 	for name, change := range map[string][2]string{
 		"other repository": {"GITHUB_REPOSITORY", "acme/other"},
 		"bad signature":    {jiraRecordSignatureEnv, "00"},
+		"expired":          {jiraRecordSignatureEnv, jiradispatch.SignRecord("s3cret", "acme/widgets", time.Now().Add(-time.Second), raw)},
 		"no secret":        {forge.SecretDispatch, ""},
 		"no repository":    {"GITHUB_REPOSITORY", ""},
 	} {
@@ -176,6 +325,12 @@ func TestPollCmd_DispatchWorkflowPreflight(t *testing.T) {
 			env:     map[string]string{forge.SecretDispatch: "s3cret", "GH_TOKEN": "gh-token"},
 			wantErr: "create Jira client",
 		},
+		{
+			// The command's own client factory refuses before any send.
+			name:    "emulator over plain HTTP",
+			env:     map[string]string{forge.SecretDispatch: "s3cret", "GH_TOKEN": "gh-token", "GITHUB_SERVER_URL": "http://127.0.0.1:3000"},
+			wantErr: "not sent to api.github.com instead",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -203,7 +358,7 @@ func TestPollCmd_JiraRecord(t *testing.T) {
 	t.Setenv(forge.SecretDispatch, "s3cret")
 	t.Setenv("GITHUB_REPOSITORY", "acme/widgets")
 	t.Setenv(jiraRecordEnv, string(raw))
-	t.Setenv(jiraRecordSignatureEnv, jiradispatch.SignRecord("s3cret", "acme/widgets", raw))
+	t.Setenv(jiraRecordSignatureEnv, jiradispatch.SignRecord("s3cret", "acme/widgets", time.Now().Add(time.Hour), raw))
 	out := filepath.Join(t.TempDir(), "dispatches.json")
 
 	cmd := newPollCmd()
