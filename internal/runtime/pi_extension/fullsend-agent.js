@@ -666,7 +666,10 @@ function newStreamState() {
     // call or result, or an assistant message carrying a tool call or
     // thinking. A child with activity is never retried on another model.
     activity: false,
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    // costReported is set once an assistant message carries a cost object.
+    // The runner decides from it, the cost and the tokens whether a cost of
+    // 0 is real or a model with no price.
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, costReported: false },
   };
 }
 
@@ -710,6 +713,7 @@ export function consumeLine(state, line) {
       state.usage.cacheRead += Number(u.cacheRead) || 0;
       state.usage.cacheWrite += Number(u.cacheWrite) || 0;
       state.usage.cost += Number(u.cost?.total) || 0;
+      if (typeof u.cost === "object" && u.cost !== null) state.usage.costReported = true;
       noteAssistant(state, msg);
     }
   } else if (evt.type === "agent_end") {

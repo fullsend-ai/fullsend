@@ -38,14 +38,16 @@ type piCost struct {
 	Total float64 `json:"total"`
 }
 
-// piUsage matches packages/ai/src/types.ts Usage (camelCase).
+// piUsage matches packages/ai/src/types.ts Usage (camelCase). Cost is nil
+// when the message's usage has no cost object, so a missing cost is not read
+// as $0.
 type piUsage struct {
-	Input      int    `json:"input"`
-	Output     int    `json:"output"`
-	CacheRead  int    `json:"cacheRead"`
-	CacheWrite int    `json:"cacheWrite"`
-	Reasoning  *int   `json:"reasoning"`
-	Cost       piCost `json:"cost"`
+	Input      int     `json:"input"`
+	Output     int     `json:"output"`
+	CacheRead  int     `json:"cacheRead"`
+	CacheWrite int     `json:"cacheWrite"`
+	Reasoning  *int    `json:"reasoning"`
+	Cost       *piCost `json:"cost"`
 }
 
 func (u piUsage) reasoningTokens() int {
@@ -450,6 +452,8 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	var (
 		numTurns        int
 		totalCostUSD    float64
+		sawCost         bool
+		sawUnpriced     bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -503,7 +507,18 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		}
 		emitInit(msg.Model)
 		numTurns++
-		totalCostUSD += msg.Usage.Cost.Total
+		msgCost := 0.0
+		if msg.Usage.Cost != nil {
+			msgCost = msg.Usage.Cost.Total
+			totalCostUSD += msgCost
+			sawCost = true
+		}
+		msgTokens := msg.Usage.Input + msg.Usage.Output + msg.Usage.CacheRead +
+			msg.Usage.CacheWrite + msg.Usage.reasoningTokens()
+		if msgTokens > 0 && msgCost <= 0 {
+			// A model with no price, for example after a fallback.
+			sawUnpriced = true
+		}
 		totalInput += msg.Usage.Input
 		totalOutput += msg.Usage.Output
 		totalReasoning += msg.Usage.reasoningTokens()
@@ -547,9 +562,13 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	}
 
 	buildResult := func(isErr bool, errMsg, subtype string) *ResultEvent {
+		allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite + totalReasoning
+		reported := priceListCostReported(sawCost, totalCostUSD, allTokens)
 		return &ResultEvent{
 			NumTurns:                 numTurns,
 			TotalCostUSD:             totalCostUSD,
+			CostReported:             reported,
+			CostMissing:              reported && sawUnpriced,
 			IsError:                  isErr,
 			ErrorMessage:             errMsg,
 			Subtype:                  subtype,

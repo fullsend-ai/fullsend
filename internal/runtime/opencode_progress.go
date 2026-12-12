@@ -63,10 +63,11 @@ type ocReasoningEvent struct {
 	Part ocReasoningPart `json:"part"`
 }
 
-// step_finish event payload.
+// step_finish event payload. Cost is nil when the step has no cost field, so
+// a missing cost is not read as $0.
 type ocStepFinishPart struct {
 	Reason string       `json:"reason"`
-	Cost   float64      `json:"cost"`
+	Cost   *float64     `json:"cost"`
 	Tokens ocStepTokens `json:"tokens"`
 }
 
@@ -115,6 +116,8 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 		// Accumulated state for ResultEvent synthesis.
 		numTurns        int
 		totalCostUSD    float64
+		sawCost         bool
+		sawUnpriced     bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -195,7 +198,17 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 			}
 			numTurns++
 			lastReason = evt.Part.Reason
-			totalCostUSD += evt.Part.Cost
+			stepCost := 0.0
+			if evt.Part.Cost != nil {
+				stepCost = *evt.Part.Cost
+				totalCostUSD += stepCost
+				sawCost = true
+			}
+			t := evt.Part.Tokens
+			if t.Input+t.Output+t.Reasoning+t.Cache.Read+t.Cache.Write > 0 && stepCost <= 0 {
+				// A model with no price, for example after a fallback.
+				sawUnpriced = true
+			}
 			totalInput += evt.Part.Tokens.Input
 			totalOutput += evt.Part.Tokens.Output
 			totalReasoning += evt.Part.Tokens.Reasoning
@@ -239,9 +252,13 @@ func parseOpenCodeStream(r io.Reader, onEvent func(AgentEvent)) (sessionID strin
 	// cleanly truncated stream can look successful; callers also check the
 	// exit code.
 	isError := sawError || numTurns == 0
+	allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite + totalReasoning
+	reported := priceListCostReported(sawCost, totalCostUSD, allTokens)
 	onEvent(ResultEvent{
 		NumTurns:                 numTurns,
 		TotalCostUSD:             totalCostUSD,
+		CostReported:             reported,
+		CostMissing:              reported && sawUnpriced,
 		IsError:                  isError,
 		ErrorMessage:             lastErrorMsg,
 		Subtype:                  lastReason,

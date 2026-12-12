@@ -34,10 +34,193 @@ not json
 	require := assert.New(t)
 	require.Equal(ModelUsage{Requests: 1, InputTokens: 1000, OutputTokens: 200, CacheReadInputTokens: 50, CacheCreationInputTokens: 30, CostUSD: 1.5},
 		m.PerModelUsage[parent], "the parent's own iteration is one entry, keyed by its model spec")
-	require.Equal(ModelUsage{Requests: 2, InputTokens: 110, OutputTokens: 22, CacheReadInputTokens: 5, CacheCreationInputTokens: 3, CostUSD: 0.30},
+	// A cost above 0 is reported even on a record without the flag.
+	require.Equal(ModelUsage{Requests: 2, InputTokens: 110, OutputTokens: 22, CacheReadInputTokens: 5, CacheCreationInputTokens: 3, CostUSD: 0.30, CostReported: true},
 		m.PerModelUsage[child])
-	require.Equal(ModelUsage{Requests: 1, InputTokens: 7, OutputTokens: 1, CostUSD: 0.01},
+	require.Equal(ModelUsage{Requests: 1, InputTokens: 7, OutputTokens: 1, CostUSD: 0.01, CostReported: true},
 		m.PerModelUsage[piSubagentUnknownModel], "a record without a model spec is still accounted for")
+}
+
+// TestFoldPiSubagentUsage_CostReportedPerRecord: each per-model entry says
+// whether its own records reported a cost, since a sub-agent's cost comes
+// from its own process, not the parent's (#10006). A child whose messages
+// carried no cost, or a cost of 0 for tokens it used (a model with no price),
+// is not reported even though the parent's was. A child that started no
+// request reported a real $0, so it leaves the parent's entry reported.
+func TestFoldPiSubagentUsage_CostReportedPerRecord(t *testing.T) {
+	t.Parallel()
+	const parent = "anthropic-vertex/claude-opus-4-6"
+	const priced, unpriced, silent = "xai-vertex/xai/grok-4.6", "gateway/custom-model", "google-vertex/gemini-3.8-flash"
+	lines := `{"seq":1,"model":"` + priced + `","usage":{"input":10,"output":2,"cost":0.02,"costReported":true}}
+{"seq":2,"model":"` + unpriced + `","usage":{"input":10,"output":2,"cost":0,"costReported":true}}
+{"seq":3,"model":"` + silent + `","usage":{"input":10,"output":2,"cost":0}}
+{"seq":4,"model":"` + parent + `","usage":{"input":0,"output":0,"cost":0,"costReported":true}}
+`
+	m := &RunMetrics{InputTokens: 100, TotalCostUSD: 1.5, CostReported: true}
+	n, skipped := foldPiSubagentUsage([]byte(lines), parent, m)
+	assert.Equal(t, 4, n)
+	assert.Zero(t, skipped)
+
+	assert.True(t, m.PerModelUsage[priced].CostReported, "a child that reported a cost")
+	assert.False(t, m.PerModelUsage[unpriced].CostReported, "a child whose model has no price: 0 for tokens it used")
+	assert.False(t, m.PerModelUsage[silent].CostReported, "a child whose messages carried no cost")
+	assert.True(t, m.PerModelUsage[parent].CostReported, "a same-model child that used nothing leaves the parent's entry reported")
+	assert.False(t, m.PerModelUsage[parent].CostMissing)
+	assert.True(t, m.CostReported)
+	assert.True(t, m.CostMissing, "the unpriced and silent children leave the iteration partial")
+	assert.InDelta(t, 1.52, m.TotalCostUSD, 1e-9)
+}
+
+// TestFoldPiSubagentUsage_IterationCostReported: the iteration's cost is
+// reported when the parent's or any child's was, so an iteration that is not
+// reported always has a total of 0 (#10006). A child that used no tokens,
+// such as one whose first request failed, does not make an unpriced parent
+// reported, on its own model or the parent's.
+func TestFoldPiSubagentUsage_IterationCostReported(t *testing.T) {
+	t.Parallel()
+	const parent = "anthropic-vertex/claude-opus-4-6"
+	const child = "xai-vertex/xai/grok-4.6"
+	rec := func(model, usage string) string {
+		return `{"seq":1,"model":"` + model + `","usage":` + usage + `}` + "\n"
+	}
+	priced := rec(child, `{"input":10,"output":2,"cost":0.02,"costReported":true}`)
+	unpriced := rec(child, `{"input":10,"output":2,"cost":0,"costReported":true}`)
+	const empty = `{"input":0,"output":0,"cost":0,"costReported":true}`
+	// partial: reported for some usage that used tokens, but not all.
+	for _, tc := range []struct {
+		name           string
+		parentReported bool
+		lines          string
+		want           bool
+		partial        bool
+	}{
+		{"the parent alone, reported", true, "", true, false},
+		{"the parent alone, not reported", false, "", false, false},
+		{"a reported parent, with a child that did", true, priced, true, false},
+		{"a parent that reported none, with a child that did", false, priced, true, true},
+		{"a reported parent, with a child that reported none", true, unpriced, true, true},
+		{"neither reported", false, unpriced, false, false},
+		{"an unpriced parent, with a child that used nothing on another model", false, rec(child, empty), false, false},
+		{"an unpriced parent, with a child that used nothing on the parent's model", false, rec(parent, empty), false, false},
+		{"a parent that reported none, with a child whose cost has no flag", false,
+			rec(child, `{"input":10,"output":2,"cost":0.02}`), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := &RunMetrics{InputTokens: 100, CostReported: tc.parentReported}
+			if tc.parentReported {
+				m.TotalCostUSD = 1.5
+			}
+			foldPiSubagentUsage([]byte(tc.lines), parent, m)
+			assert.Equal(t, tc.want, m.CostReported)
+			assert.Equal(t, tc.partial, m.CostMissing, "partial")
+			if !m.CostReported {
+				assert.Zero(t, m.TotalCostUSD, "an iteration that is not reported has a total of 0")
+				assert.False(t, m.PerModelUsage[parent].CostReported, "the parent's entry")
+			}
+		})
+	}
+}
+
+// TestModelUsageAdd_CostReported: an entry's cost is reported when a record
+// added to it that used tokens or cost was; one that was not adds a cost of
+// 0. A record that used nothing counts only while no record has used any. A
+// reported entry with a record that used tokens and reported no cost is
+// partial.
+func TestModelUsageAdd_CostReported(t *testing.T) {
+	t.Parallel()
+	reported := ModelUsage{Requests: 1, InputTokens: 10, CostUSD: 0.5, CostReported: true}
+	unreported := ModelUsage{Requests: 1, InputTokens: 10}
+	partial := ModelUsage{Requests: 1, InputTokens: 20, CostUSD: 0.5, CostReported: true, CostMissing: true}
+	emptyReported := ModelUsage{Requests: 1, CostReported: true}
+	emptyUnreported := ModelUsage{Requests: 1}
+	for _, tc := range []struct {
+		name    string
+		records []ModelUsage
+		want    bool
+		partial bool
+	}{
+		{"one reported record", []ModelUsage{reported}, true, false},
+		{"one unreported record", []ModelUsage{unreported}, false, false},
+		{"all reported", []ModelUsage{reported, reported}, true, false},
+		{"an unreported record first", []ModelUsage{unreported, reported}, true, true},
+		{"an unreported record last", []ModelUsage{reported, unreported}, true, true},
+		{"none reported", []ModelUsage{unreported, unreported}, false, false},
+		{"an empty reported record first, then an unreported one", []ModelUsage{emptyReported, unreported}, false, false},
+		{"an unreported record, then an empty reported one", []ModelUsage{unreported, emptyReported}, false, false},
+		{"an empty reported record, then a reported one", []ModelUsage{emptyReported, reported}, true, false},
+		{"a reported record, then an empty unreported one", []ModelUsage{reported, emptyUnreported}, true, false},
+		{"only an empty reported record", []ModelUsage{emptyReported}, true, false},
+		{"empty records, one reported", []ModelUsage{emptyUnreported, emptyReported}, true, false},
+		{"only an empty unreported record", []ModelUsage{emptyUnreported}, false, false},
+		{"a partial record stays partial", []ModelUsage{partial}, true, true},
+		{"a reported record, then a partial one", []ModelUsage{reported, partial}, true, true},
+		{"a partial record, then a reported one", []ModelUsage{partial, reported}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var u ModelUsage
+			for _, r := range tc.records {
+				u.Add(r)
+			}
+			assert.Equal(t, tc.want, u.CostReported)
+			assert.Equal(t, tc.partial, u.CostMissing, "partial")
+			assert.Equal(t, len(tc.records), u.Requests)
+			if !u.CostReported {
+				assert.Zero(t, u.CostUSD, "an entry that is not reported has a cost of 0")
+			}
+		})
+	}
+}
+
+// TestModelUsageUsed pins what counts as usage: any token counter, reasoning
+// included, or a cost above 0.
+func TestModelUsageUsed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		u    ModelUsage
+		want bool
+	}{
+		{"nothing", ModelUsage{}, false},
+		{"requests only", ModelUsage{Requests: 1}, false},
+		{"input", ModelUsage{InputTokens: 1}, true},
+		{"output", ModelUsage{OutputTokens: 1}, true},
+		{"cache creation", ModelUsage{CacheCreationInputTokens: 1}, true},
+		{"cache read", ModelUsage{CacheReadInputTokens: 1}, true},
+		{"reasoning only", ModelUsage{ReasoningTokens: 1}, true},
+		{"cost only", ModelUsage{CostUSD: 0.01}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, tc.u.used())
+		})
+	}
+}
+
+// TestPriceListCostReported: a cost of 0 for tokens used is a missing price;
+// a cost above 0 is reported even when no cost object was seen.
+func TestPriceListCostReported(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		sawCost bool
+		cost    float64
+		tokens  int
+		want    bool
+	}{
+		{"a cost above 0", true, 0.5, 10, true},
+		{"a cost above 0 with no cost object", false, 0.5, 10, true},
+		{"a cost of 0 for tokens: an unpriced model", true, 0, 10, false},
+		{"a cost of 0 for no tokens", true, 0, 0, true},
+		{"no cost object, no tokens", false, 0, 0, false},
+		{"no cost object, tokens", false, 0, 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, priceListCostReported(tc.sawCost, tc.cost, tc.tokens))
+		})
+	}
 }
 
 // An empty or absent usage file is the common case (no sub-agent was
@@ -103,7 +286,7 @@ func TestFoldPiSubagentUsage_ClampsNegativeAndNonFinite(t *testing.T) {
 	assert.Equal(t, 22, m.OutputTokens)
 	assert.Equal(t, 4, m.CacheReadInputTokens)
 	assert.Equal(t, 5, m.CacheCreationInputTokens)
-	assert.Equal(t, ModelUsage{Requests: 2, InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: 1, CacheCreationInputTokens: 1, CostUSD: 0.05},
+	assert.Equal(t, ModelUsage{Requests: 2, InputTokens: 10, OutputTokens: 2, CacheReadInputTokens: 1, CacheCreationInputTokens: 1, CostUSD: 0.05, CostReported: true},
 		m.PerModelUsage[child], "the clamped record still counts as a request, with zeroed figures")
 
 	// JSON has no NaN or Infinity literal and the decoder rejects a number

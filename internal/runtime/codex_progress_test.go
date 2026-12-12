@@ -552,6 +552,26 @@ func TestParseCodexStream_ReadErrorStillEmitsResult(t *testing.T) {
 	assert.Equal(t, codexSubtypeIncomplete, result.Subtype)
 }
 
+func TestParseCodexStream_ReportsNoCost(t *testing.T) {
+	t.Parallel()
+
+	stream := `{"type":"thread.started","thread_id":"t1"}` + "\n" +
+		`{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}` + "\n"
+	var events []AgentEvent
+	_, err := parseCodexStream(strings.NewReader(stream), func(evt AgentEvent) {
+		events = append(events, evt)
+	})
+	require.NoError(t, err)
+
+	result := codexOnlyResult(t, events)
+	assert.Zero(t, result.TotalCostUSD)
+	assert.False(t, result.CostReported, "codex reports tokens but no cost, so its 0 is not a real $0")
+
+	var m RunMetrics
+	applyCodexMetrics(&m, result)
+	assert.False(t, m.CostReported)
+}
+
 func TestParseCodexStream_OverlongLineIsSkipped(t *testing.T) {
 	t.Parallel()
 

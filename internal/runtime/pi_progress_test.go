@@ -287,6 +287,89 @@ func TestParsePiStream_SessionID(t *testing.T) {
 	assert.Len(t, events, 4) // InitEvent + TextEvent + TokensEvent + ResultEvent
 }
 
+// TestParsePiStream_CostMissing: a stream where one message was priced and
+// another used tokens for a cost of 0, such as after a fallback to a model
+// with no price, is partial (#10006).
+func TestParsePiStream_CostMissing(t *testing.T) {
+	t.Parallel()
+
+	msg := func(usage string) string {
+		return `{"type":"message_end","message":{"role":"assistant","model":"m","usage":` + usage + `,"stopReason":"stop"}}` + "\n"
+	}
+	const agentEnd = `{"type":"agent_end","messages":[],"willRetry":false}` + "\n"
+	priced := msg(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.25}}`)
+	unpriced := msg(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`)
+	empty := msg(`{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`)
+	for _, tc := range []struct {
+		name              string
+		input             string
+		reported, missing bool
+	}{
+		{"every message priced", priced + priced + agentEnd, true, false},
+		{"a priced and an unpriced message", priced + unpriced + agentEnd, true, true},
+		{"an unpriced and a priced message", unpriced + priced + agentEnd, true, true},
+		{"a priced message and one that used no tokens", priced + empty + agentEnd, true, false},
+		{"only unpriced messages", unpriced + unpriced + agentEnd, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var results []ResultEvent
+			_, err := parsePiStream(strings.NewReader(tc.input), func(evt AgentEvent) {
+				if r, ok := evt.(ResultEvent); ok {
+					results = append(results, r)
+				}
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, tc.reported, results[0].CostReported)
+			assert.Equal(t, tc.missing, results[0].CostMissing)
+		})
+	}
+}
+
+// TestParsePiStream_CostReported: pi reports a cost when an assistant
+// message's cost is above 0, or carries a cost object for no tokens. A cost
+// of 0 for tokens the model used, as for a model with no price, no cost
+// object, and no assistant message report none (#10006).
+func TestParsePiStream_CostReported(t *testing.T) {
+	t.Parallel()
+
+	end := func(usage string) string {
+		return `{"type":"message_end","message":{"role":"assistant","model":"m","usage":` + usage + `,"stopReason":"stop"}}` + "\n" +
+			`{"type":"agent_end","messages":[],"willRetry":false}` + "\n"
+	}
+	for _, tc := range []struct {
+		name     string
+		input    string
+		cost     float64
+		reported bool
+	}{
+		{"a cost", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.25}}`), 0.25, true},
+		{"a cost of 0 for no tokens", end(`{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`), 0, true},
+		// pi prices from its model list, so a model with no price there
+		// gets 0 for tokens it did use.
+		{"a cost of 0 for tokens: an unpriced model", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}}`), 0, false},
+		{"a cost of 0 for reasoning tokens only", end(`{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"reasoning":8,"cost":{"total":0}}`), 0, false},
+		// Defensive: the pinned pi always sends a cost object.
+		{"no cost object", end(`{"input":10,"output":5,"cacheRead":0,"cacheWrite":0}`), 0, false},
+		{"no assistant message", `{"type":"agent_end","messages":[],"willRetry":false}` + "\n", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var results []ResultEvent
+			_, err := parsePiStream(strings.NewReader(tc.input), func(evt AgentEvent) {
+				if r, ok := evt.(ResultEvent); ok {
+					results = append(results, r)
+				}
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, tc.cost, results[0].TotalCostUSD)
+			assert.Equal(t, tc.reported, results[0].CostReported)
+		})
+	}
+}
+
 func TestParsePiStream_ReadError(t *testing.T) {
 	t.Parallel()
 

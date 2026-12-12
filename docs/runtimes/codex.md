@@ -290,7 +290,8 @@ serve, and native children have not been run on that route.
 | Not supported | `plugins:`, fallback chains, non-OpenAI providers (other than through a Responses-capable inference gateway), Chat Completions or Messages on a gateway, delegation from a `gateway/` parent, or from a V2 parent with a V2 child model (see [Sub-agents](#sub-agents)) |
 
 Cost is recorded as **zero** in `metrics.json` on codex: the
-`codex exec --json` stream carries no cost field, so the value stays `0`.
+`codex exec --json` stream carries no cost field, so the value stays `0`
+and `cost_status` is `not_reported` (`fullsend.cost_status` on spans).
 Token counts are recorded normally on the direct route and include native children; through a gateway
 they can read 0 (see [Models through an inference gateway](#models-through-an-inference-gateway-experimental)).
 See [Computing dollar cost from token telemetry](../guides/infrastructure/distributed-tracing.md#computing-dollar-cost-from-token-telemetry)

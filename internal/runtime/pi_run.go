@@ -1261,6 +1261,8 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		case ResultEvent:
 			metrics.NumTurns = e.NumTurns
 			metrics.TotalCostUSD = e.TotalCostUSD
+			metrics.CostReported = e.CostReported
+			metrics.CostMissing = e.CostMissing
 			metrics.InputTokens = e.InputTokens
 			metrics.OutputTokens = e.OutputTokens
 			metrics.ReasoningTokens = e.ReasoningTokens

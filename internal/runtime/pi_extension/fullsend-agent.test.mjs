@@ -529,7 +529,7 @@ test("run: success returns the child's final text, trimmed, and records usage", 
   assert.equal(usage[0].description, "unit child");
   assert.equal(usage[0].stopReason, "stop");
   assert.equal(usage[0].isError, false);
-  assert.deepEqual(usage[0].usage, { input: 200, output: 40, cacheRead: 60, cacheWrite: 10, cost: 0.5 }, "usage sums every assistant message");
+  assert.deepEqual(usage[0].usage, { input: 200, output: 40, cacheRead: 60, cacheWrite: 10, cost: 0.5, costReported: true }, "usage sums every assistant message");
   assert.ok(typeof usage[0].durationMs === "number" && usage[0].durationMs >= 0);
   assert.match(usage[0].startedAt, /^\d{4}-\d{2}-\d{2}T/);
 
@@ -2118,7 +2118,7 @@ test("run: a child pinned to a fallback-chain id dispatches on its Vertex spec",
 });
 
 test("consumeLine: tool executions, tool results and tool-call or thinking blocks count as activity", () => {
-  const fresh = () => ({ text: "", stopReason: "", errorMessage: "", ended: false, assistantLost: false, activity: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } });
+  const fresh = () => ({ text: "", stopReason: "", errorMessage: "", ended: false, assistantLost: false, activity: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, costReported: false } });
   for (const evt of [
     { type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: {} },
     { type: "tool_execution_end", toolCallId: "c1", toolName: "bash", result: {}, isError: false },
@@ -2134,6 +2134,17 @@ test("consumeLine: tool executions, tool results and tool-call or thinking block
   for (const evt of notServedStream()) consumeLine(s, JSON.stringify(evt));
   assert.equal(s.activity, false, "a not-served error is no activity");
   assert.equal(s.ended, true);
+});
+
+test("consumeLine: usage says whether an assistant message carried a cost", () => {
+  const state = { text: "", stopReason: "", errorMessage: "", ended: false, assistantLost: false, activity: false, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, costReported: false } };
+  const end = (usage) => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], usage } });
+  consumeLine(state, end({ input: 5, output: 1 }));
+  assert.equal(state.usage.costReported, false, "a message with no cost object reports none");
+  consumeLine(state, end({ input: 5, output: 1, cost: { total: 0 } }));
+  assert.equal(state.usage.costReported, true, "a cost of 0 is a reported cost");
+  assert.equal(state.usage.cost, 0);
+  assert.equal(state.usage.input, 10);
 });
 
 test("run: no fallback once the child showed tool activity", async () => {

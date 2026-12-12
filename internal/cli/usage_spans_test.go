@@ -352,6 +352,56 @@ func TestFinalizeAgentSpan_CancellationKeepsUsageComponents(t *testing.T) {
 	assert.Equal(t, 3, components)
 }
 
+// TestEmitPerModelUsageSpans_CarryCostStatus: each component carries its own
+// entry's fullsend.cost_status, not the iteration's: a pi sub-agent's cost
+// comes from its own process (#10006). Here the parent reported and one
+// child did not.
+func TestEmitPerModelUsageSpans_CarryCostStatus(t *testing.T) {
+	pinSpanLimitEnv(t)
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	_, parent := tp.Tracer("test").Start(context.Background(), "agent")
+
+	m := mixedVertexXAIGoogleMetrics()
+	m.CostReported, m.CostMissing = true, true
+	want := map[string]CostStatus{
+		"anthropic-vertex/claude-sonnet-5": costStatusReported,
+		"xai-vertex/xai/grok-4.6":          costStatusPartial,
+		"google-vertex/gemini-3.8-flash":   costStatusNotReported,
+	}
+	wantCost := map[string]float64{}
+	for spec, status := range want {
+		u := m.PerModelUsage[spec]
+		u.CostReported = status != costStatusNotReported
+		u.CostMissing = status == costStatusPartial
+		if !u.CostReported {
+			// A cost that was not reported is 0.
+			m.TotalCostUSD -= u.CostUSD
+			u.CostUSD = 0
+		}
+		m.PerModelUsage[spec] = u
+		wantCost[spec] = roundUSD(u.CostUSD)
+	}
+	emitPerModelUsageSpans(parent, "anthropic-vertex", "pi", m, nil)
+	parent.End()
+
+	got := map[string]CostStatus{}
+	gotCost := map[string]float64{}
+	for _, sp := range rec.Ended() {
+		if sp.Name() == "agent" {
+			continue
+		}
+		attrs := spanAttrMap(sp)
+		spec := attrs[attrUsageModelSpec].AsString()
+		got[spec] = CostStatus(attrs[attrCostStatus].AsString())
+		gotCost[spec] = attrs["fullsend.cost_usd"].AsFloat64()
+	}
+	assert.Equal(t, want, got)
+	assert.Equal(t, wantCost, gotCost, "each component's cost goes with its status")
+	assert.Zero(t, gotCost["google-vertex/gemini-3.8-flash"])
+}
+
 func TestUsageSpanName_BoundsModel(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "usage claude-sonnet-5", usageSpanName("claude-sonnet-5"))

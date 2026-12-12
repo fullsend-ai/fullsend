@@ -1943,6 +1943,147 @@ const claudeModelUsageResult = `{"type":"result","num_turns":5,"total_cost_usd":
 	`"claude-opus-4-6":{"inputTokens":1000,"outputTokens":2000,"cacheReadInputTokens":3000,"cacheCreationInputTokens":4000,"thinkingTokens":10,"costUSD":0.5,"canonicalModel":"claude-opus-4-6","provider":"vertex","costBasis":"list"},` +
 	`"claude-haiku-4-5@20251001":{"inputTokens":15,"outputTokens":182,"cacheReadInputTokens":43982,"cacheCreationInputTokens":9023,"thinkingTokens":79,"costUSD":0.0166,"canonicalModel":"claude-haiku-4-5","provider":"vertex","costBasis":"list"}}}`
 
+// TestParseClaudeStreamResultModelUsageWithoutTotalCost: a result with
+// modelUsage but no total_cost_usd reports no cost, so each model's cost is
+// 0 like the iteration's, and its tokens still count (#10006).
+func TestParseClaudeStreamResultModelUsageWithoutTotalCost(t *testing.T) {
+	line := strings.Replace(claudeModelUsageResult, `"total_cost_usd":0.5166,`, "", 1)
+	events := collectEvents(t, line)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	res, ok := events[0].(ResultEvent)
+	if !ok {
+		t.Fatalf("expected ResultEvent, got %T", events[0])
+	}
+	if res.CostReported || res.TotalCostUSD != 0 {
+		t.Errorf("cost = %v, reported = %v; want 0, false", res.TotalCostUSD, res.CostReported)
+	}
+	if len(res.PerModelUsage) != 2 {
+		t.Fatalf("PerModelUsage has %d entries, want 2", len(res.PerModelUsage))
+	}
+	for model, u := range res.PerModelUsage {
+		if u.CostReported || u.CostUSD != 0 {
+			t.Errorf("%s: cost = %v, reported = %v; want 0, false", model, u.CostUSD, u.CostReported)
+		}
+		if u.InputTokens == 0 {
+			t.Errorf("%s: tokens must still be counted", model)
+		}
+	}
+}
+
+// TestParseClaudeStreamResultCostBasis: a model whose costBasis is unknown
+// had no price, so its cost is not reported for the tokens it used. The
+// iteration is partial next to a priced model and not reported alone. Its
+// costUSD, Claude Code's guess at the default model's rate, is kept, so the
+// models' costs still sum to the total. With no tokens, or no costBasis
+// (Claude Code before 2.1.246), the cost is reported (#10006).
+func TestParseClaudeStreamResultCostBasis(t *testing.T) {
+	entry := func(tokens int, cost float64, basis string) string {
+		s := fmt.Sprintf(`{"inputTokens":%d,"outputTokens":%d,"costUSD":%v`, tokens, tokens, cost)
+		if basis != "" {
+			s += `,"costBasis":"` + basis + `"`
+		}
+		return s + "}"
+	}
+	priced := entry(100, 0.5, "list")
+	for _, tc := range []struct {
+		name              string
+		total             float64
+		gateway           string
+		reported, missing bool
+		gatewayReported   bool
+	}{
+		{"a model with no price next to a priced one", 0.8, entry(100, 0.3, "unknown"), true, true, false},
+		{"a model with no price that used no tokens", 0.5, entry(0, 0, "unknown"), true, false, true},
+		{"a model priced by a modelPricing table", 0.75, entry(100, 0.25, "managed"), true, false, true},
+		{"no costBasis", 0.75, entry(100, 0.25, ""), true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := fmt.Sprintf(`{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":%v,"modelUsage":{"opus":%s,"gateway":%s}}`,
+				tc.total, priced, tc.gateway)
+			events := collectEvents(t, line)
+			if len(events) != 1 {
+				t.Fatalf("expected 1 event, got %d", len(events))
+			}
+			res := events[0].(ResultEvent)
+			if res.CostReported != tc.reported || res.CostMissing != tc.missing || res.TotalCostUSD != tc.total {
+				t.Errorf("cost = %v, reported = %v, missing = %v; want %v, %v, %v",
+					res.TotalCostUSD, res.CostReported, res.CostMissing, tc.total, tc.reported, tc.missing)
+			}
+			if u := res.PerModelUsage["opus"]; !u.CostReported || u.CostUSD != 0.5 {
+				t.Errorf("opus: cost = %v, reported = %v; want 0.5, true", u.CostUSD, u.CostReported)
+			}
+			if u := res.PerModelUsage["gateway"]; u.CostReported != tc.gatewayReported {
+				t.Errorf("gateway: reported = %v, want %v", u.CostReported, tc.gatewayReported)
+			}
+			var sum float64
+			for _, u := range res.PerModelUsage {
+				sum += u.CostUSD
+			}
+			if math.Abs(sum-res.TotalCostUSD) > 1e-9 {
+				t.Errorf("models' costs sum to %v, total is %v: Claude Code's values must be kept", sum, res.TotalCostUSD)
+			}
+		})
+	}
+
+	t.Run("every model with no price", func(t *testing.T) {
+		line := `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.3,"modelUsage":{"gateway":` +
+			entry(100, 0.3, "unknown") + `}}`
+		res := collectEvents(t, line)[0].(ResultEvent)
+		if res.CostReported || res.CostMissing || res.TotalCostUSD != 0.3 {
+			t.Errorf("cost = %v, reported = %v, missing = %v; want 0.3 (Claude Code's guess, kept), false, false",
+				res.TotalCostUSD, res.CostReported, res.CostMissing)
+		}
+		if u := res.PerModelUsage["gateway"]; u.CostReported || u.CostUSD != 0.3 {
+			t.Errorf("gateway: cost = %v, reported = %v; want 0.3, false", u.CostUSD, u.CostReported)
+		}
+		if res.InputTokens != 100 {
+			t.Errorf("input tokens = %d, want 100: the tokens still count", res.InputTokens)
+		}
+	})
+}
+
+// TestProgressParserCrashResult: a crashed Claude Code process ends with an
+// error_during_execution result whose usage and cost may be zeroed. The
+// totals of an earlier result are kept and the iteration is partial; with no
+// earlier result the cost is not reported. A crash result with a cost is
+// read as usual (#10006).
+func TestProgressParserCrashResult(t *testing.T) {
+	const (
+		earlier = `{"type":"result","subtype":"success","num_turns":3,"total_cost_usd":0.42,"usage":{"input_tokens":10,"output_tokens":5}}`
+		zeroed  = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}}`
+		priced  = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0.5,"usage":{"input_tokens":12,"output_tokens":6}}`
+	)
+	for _, tc := range []struct {
+		name              string
+		stream            string
+		cost              float64
+		reported, missing bool
+		turns, output     int
+	}{
+		{"a zeroed crash after a result with a cost", earlier + "\n" + zeroed, 0.42, true, true, 4, 5},
+		{"a zeroed crash with no earlier result", zeroed, 0, false, false, 1, 0},
+		{"a crash with a cost", earlier + "\n" + priced, 0.5, true, false, 4, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			metrics := &RunMetrics{}
+			if err := progressParser(strings.NewReader(tc.stream), ui.New(&buf), metrics); err != nil {
+				t.Fatalf("progressParser returned error: %v", err)
+			}
+			if metrics.TotalCostUSD != tc.cost || metrics.CostReported != tc.reported || metrics.CostMissing != tc.missing {
+				t.Errorf("cost = %v, reported = %v, missing = %v; want %v, %v, %v",
+					metrics.TotalCostUSD, metrics.CostReported, metrics.CostMissing, tc.cost, tc.reported, tc.missing)
+			}
+			if metrics.NumTurns != tc.turns || metrics.OutputTokens != tc.output {
+				t.Errorf("turns = %d, output = %d; want %d, %d",
+					metrics.NumTurns, metrics.OutputTokens, tc.turns, tc.output)
+			}
+		})
+	}
+}
+
 func TestParseClaudeStreamResultModelUsageSumsTotals(t *testing.T) {
 	events := collectEvents(t, claudeModelUsageResult)
 	if len(events) != 1 {
@@ -1963,10 +2104,12 @@ func TestParseClaudeStreamResultModelUsageSumsTotals(t *testing.T) {
 		"claude-opus-4-6": {
 			InputTokens: 1000, OutputTokens: 2000,
 			CacheReadInputTokens: 3000, CacheCreationInputTokens: 4000, CostUSD: 0.5,
+			CostReported: true,
 		},
 		"claude-haiku-4-5@20251001": {
 			InputTokens: 15, OutputTokens: 182,
 			CacheReadInputTokens: 43982, CacheCreationInputTokens: 9023, CostUSD: 0.0166,
+			CostReported: true,
 		},
 	}
 	if len(res.PerModelUsage) != len(want) {
@@ -2107,6 +2250,37 @@ func TestProgressParserMultiResultSumsTurns(t *testing.T) {
 	}
 }
 
+// TestProgressParserCostReported: a result that carries total_cost_usd
+// reports the cost, even a cost of 0. A result without it, and a stream that
+// stops before its result (a cancelled run), report none (#10006).
+func TestProgressParserCostReported(t *testing.T) {
+	const usage = `"usage":{"input_tokens":1,"output_tokens":1}`
+	for _, tc := range []struct {
+		name     string
+		line     string
+		cost     float64
+		reported bool
+	}{
+		{"a cost", `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0.42,` + usage + `}`, 0.42, true},
+		{"a cost of 0", `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":0,` + usage + `}`, 0, true},
+		{"no cost field", `{"type":"result","subtype":"success","num_turns":1,` + usage + `}`, 0, false},
+		{"a null cost", `{"type":"result","subtype":"success","num_turns":1,"total_cost_usd":null,` + usage + `}`, 0, false},
+		{"no result", `{"type":"system","subtype":"init","model":"claude-opus-4-6"}`, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			metrics := &RunMetrics{}
+			if err := progressParser(strings.NewReader(tc.line), ui.New(&buf), metrics); err != nil {
+				t.Fatalf("progressParser returned error: %v", err)
+			}
+			if metrics.TotalCostUSD != tc.cost || metrics.CostReported != tc.reported {
+				t.Errorf("cost = %v, reported = %v; want %v, %v",
+					metrics.TotalCostUSD, metrics.CostReported, tc.cost, tc.reported)
+			}
+		})
+	}
+}
+
 // TestProgressParserMultiResultWithoutModelUsageKeepsLastUsage: a result with
 // no modelUsage falls back to usage, which Claude Code 2.1.306 reports per
 // segment and 2.1.334 as a running total. Either way the last result's usage
@@ -2164,7 +2338,7 @@ func TestProgressParserMultiResultModelUsageNotDoubleCounted(t *testing.T) {
 		t.Errorf("expected num_turns 6 (2+4, per segment), got %d", metrics.NumTurns)
 	}
 	want := map[string]ModelUsage{
-		"claude-opus-4-6": {InputTokens: 150, OutputTokens: 250, CacheReadInputTokens: 350, CacheCreationInputTokens: 450, CostUSD: 0.3},
+		"claude-opus-4-6": {InputTokens: 150, OutputTokens: 250, CacheReadInputTokens: 350, CacheCreationInputTokens: 450, CostUSD: 0.3, CostReported: true},
 	}
 	if len(metrics.PerModelUsage) != len(want) || metrics.PerModelUsage["claude-opus-4-6"] != want["claude-opus-4-6"] {
 		t.Errorf("PerModelUsage = %+v, want %+v (replaced, not merged)", metrics.PerModelUsage, want)

@@ -463,6 +463,8 @@ func TestOpenCodeRuntimeRun_HappyPath(t *testing.T) {
 	// Metrics captured from the stream.
 	assert.Equal(t, 1, metrics.NumTurns)
 	assert.InDelta(t, 0.02, metrics.TotalCostUSD, 1e-9)
+	assert.True(t, metrics.CostReported, "Run keeps the parser's cost status")
+	assert.False(t, metrics.CostMissing)
 	assert.Equal(t, 100, metrics.InputTokens)
 	assert.Equal(t, 50, metrics.OutputTokens)
 	assert.EqualValues(t, 1, metrics.ToolCalls.Load())

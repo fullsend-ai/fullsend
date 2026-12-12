@@ -43,6 +43,19 @@ type RunMetrics struct {
 	// example "claude_code:last_resort"). Add entries with recordFallback
 	// so the two stay aligned.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
+	// CostReported is true when the runtime reported TotalCostUSD (see
+	// ResultEvent.CostReported). It stays false for an iteration that ended
+	// before its runtime reported a cost, and on codex. On pi it is true
+	// when the parent's or any sub-agent's cost was reported; each
+	// PerModelUsage entry carries its own. metrics.json states it once, as
+	// the run's cost_status.
+	CostReported bool `json:"-"`
+	// CostMissing is true when the cost was reported for some of the
+	// iteration's usage but not for other usage that used tokens, so
+	// TotalCostUSD covers only part of it (see ResultEvent.CostMissing). On
+	// pi it also covers the sub-agents. Like CostReported, it is not written
+	// to metrics.json.
+	CostMissing bool `json:"-"`
 }
 
 // ModelUsage is one model's token and cost contribution to a run. Requests
@@ -62,10 +75,52 @@ type ModelUsage struct {
 	// leave it zero.
 	ReasoningTokens int     `json:"reasoning_tokens,omitempty"`
 	CostUSD         float64 `json:"cost_usd"`
+	// CostReported is true when a record added to this entry carried a cost
+	// from its runtime (#10006). A record that carried none has a cost of 0,
+	// except a Claude model with no price, which keeps Claude Code's guess
+	// at the default model's rate. A pi sub-agent's record says so for its
+	// own process, so it can differ from the parent's. Like
+	// RunMetrics.CostReported, it is not written to metrics.json.
+	CostReported bool `json:"-"`
+	// CostMissing is true when the cost was reported for some records added
+	// to this entry but not for others that used tokens, so CostUSD covers
+	// only part of the usage. Not written to metrics.json.
+	CostMissing bool `json:"-"`
 }
 
-// Add accumulates other into u.
+// used is whether u counts any tokens or cost.
+func (u ModelUsage) used() bool {
+	tokens := u.InputTokens + u.OutputTokens + u.CacheCreationInputTokens +
+		u.CacheReadInputTokens + u.ReasoningTokens
+	return tokens > 0 || u.CostUSD > 0
+}
+
+// costMissing is whether u has usage that used tokens with no cost
+// reported.
+func (u ModelUsage) costMissing() bool {
+	return u.CostMissing || (u.used() && !u.CostReported)
+}
+
+// Add accumulates other into u. The sum's cost is reported when a record
+// added to it that used tokens or cost was: one that was not adds a cost of
+// 0. A record that used nothing, such as a pi sub-agent whose first request
+// failed, reported a real $0 for itself but says nothing about the tokens
+// of the others, so it counts only while no record added has used any. A
+// reported sum is missing part of its cost when either side had usage with
+// no cost reported.
 func (u *ModelUsage) Add(other ModelUsage) {
+	missing := u.costMissing() || other.costMissing()
+	switch {
+	case !other.used():
+		if !u.used() {
+			u.CostReported = u.CostReported || other.CostReported
+		}
+	case !u.used():
+		u.CostReported = other.CostReported
+	default:
+		u.CostReported = u.CostReported || other.CostReported
+	}
+	u.CostMissing = u.CostReported && missing
 	u.Requests += other.Requests
 	u.InputTokens += other.InputTokens
 	u.OutputTokens += other.OutputTokens
@@ -73,6 +128,19 @@ func (u *ModelUsage) Add(other ModelUsage) {
 	u.CacheReadInputTokens += other.CacheReadInputTokens
 	u.ReasoningTokens += other.ReasoningTokens
 	u.CostUSD += other.CostUSD
+}
+
+// priceListCostReported says whether a cost from pi or OpenCode was
+// reported. Both price usage from their own model price list and always send
+// a cost: pi 1.7.0's Usage.cost and OpenCode 1.19.1's StepFinishPart.cost
+// are required fields (pinned in images/sandbox/Containerfile). A model with
+// no price-list entry, such as a custom or inference-gateway model, gets 0.
+// So a cost of 0 for non-zero tokens is a missing price, not a real $0
+// (#10006). sawCost is whether any message or step carried a cost at all. A
+// cost above 0 is reported even without it, so a cost that is not reported
+// is always 0.
+func priceListCostReported(sawCost bool, cost float64, tokens int) bool {
+	return cost > 0 || (sawCost && tokens == 0)
 }
 
 // DefaultAgentPrompt is the prompt handed to the agent CLI when RunParams

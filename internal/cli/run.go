@@ -231,7 +231,14 @@ type statusOpts struct {
 type aggregateMetrics struct {
 	NumTurns     int     `json:"num_turns"`
 	TotalCostUSD float64 `json:"total_cost_usd"`
-	TokenUsage   struct {
+	// CostStatus says whether the runtime reported the cost of the
+	// iterations aggregated: "reported" when every one reported all of it,
+	// "partial" when only part was reported (TotalCostUSD covers that
+	// part), "not_reported" for none, when TotalCostUSD is 0 because no
+	// cost was reported, not because the run was free (#10006). Empty until
+	// an iteration is aggregated.
+	CostStatus CostStatus `json:"cost_status,omitempty"`
+	TokenUsage struct {
 		Input         int `json:"input"`
 		Output        int `json:"output"`
 		Reasoning     int `json:"reasoning"`
@@ -276,6 +283,14 @@ type aggregateMetrics struct {
 	// at the same index (see agentruntime.RunMetrics.FallbackReasons), from
 	// the same iteration. Absent when none fell back.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
+	// costIterations counts the iterations aggregated that used tokens or
+	// cost, costReportedIterations those whose whole cost the runtime
+	// reported, and costNotReportedIterations those where it reported none;
+	// CostStatus is derived from the three. emptyCostReported is whether an
+	// iteration that used nothing reported a cost, which sets CostStatus
+	// only while no iteration has used anything.
+	costIterations, costReportedIterations, costNotReportedIterations int
+	emptyCostReported                                                 bool
 }
 
 func writeMetricsJSON(dir string, m aggregateMetrics) error {
@@ -5907,12 +5922,49 @@ func agentSpanStartAttrs(iteration int, agentName string) []attribute.KeyValue {
 }
 
 func rootSpanEndAttrs(agg aggregateMetrics, runCount int) []attribute.KeyValue {
-	return []attribute.KeyValue{
+	attrs := []attribute.KeyValue{
 		attribute.Int("fullsend.num_turns", agg.NumTurns),
 		attribute.Int("fullsend.tool_calls", agg.ToolCalls),
 		attribute.Float64("fullsend.cost_usd", roundUSD(agg.TotalCostUSD)),
 		attribute.Int("fullsend.iterations", runCount),
 	}
+	if agg.CostStatus != "" {
+		attrs = append(attrs, agg.CostStatus.attr())
+	}
+	return attrs
+}
+
+// CostStatus is the value of fullsend.cost_status and of cost_status in
+// metrics.json (#10006). A runtime that reports no cost leaves
+// fullsend.cost_usd at 0, so this is how a reader tells a missing cost from a
+// real $0.
+type CostStatus string
+
+const (
+	costStatusReported    CostStatus = "reported"
+	costStatusNotReported CostStatus = "not_reported"
+	costStatusPartial     CostStatus = "partial"
+)
+
+const attrCostStatus = "fullsend.cost_status"
+
+// attr is s as the fullsend.cost_status span attribute.
+func (s CostStatus) attr() attribute.KeyValue {
+	return attribute.String(attrCostStatus, string(s))
+}
+
+// costStatus is the fullsend.cost_status of one iteration or one per-model
+// usage entry: not_reported when none of its cost was reported, partial when
+// it was for some usage but missing for other usage that used tokens, and
+// reported otherwise.
+func costStatus(reported, missing bool) CostStatus {
+	switch {
+	case !reported:
+		return costStatusNotReported
+	case missing:
+		return costStatusPartial
+	}
+	return costStatusReported
 }
 
 func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *agentruntime.RunMetrics) []attribute.KeyValue {
@@ -5935,6 +5987,7 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 		boundedStringAttr("gen_ai.request.model", m.Model),
 		stringAttr("fullsend.runtime", runtimeName),
 		attribute.Float64("fullsend.cost_usd", roundUSD(m.TotalCostUSD)),
+		costStatus(m.CostReported, m.CostMissing).attr(),
 		attribute.Int("fullsend.tool_calls", int(m.ToolCalls.Load())),
 	}
 	// Mixed-model iterations emit gen_ai.usage.* on per-model usage
@@ -5975,12 +6028,45 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 	return attrs
 }
 
+// runMetricsUsed is whether m counts any tokens or cost. An iteration that
+// used nothing, such as one that failed before the agent started, has no
+// cost to miss, so it leaves the run's cost status alone, like a record that
+// used nothing in agentruntime.ModelUsage.Add.
+func runMetricsUsed(m *agentruntime.RunMetrics) bool {
+	tokens := m.InputTokens + m.OutputTokens + m.ReasoningTokens +
+		m.CacheCreationInputTokens + m.CacheReadInputTokens
+	return tokens > 0 || m.TotalCostUSD > 0
+}
+
 // aggregateRunMetrics folds one iteration's metrics into the cross-iteration
 // aggregate: tokens/cost/turns/tool calls are summed; the last non-empty model
-// wins. iteration records the highest iteration reached.
+// wins. iteration records the highest iteration reached. CostStatus is
+// recomputed from the cost status of the iterations that used tokens or
+// cost (see runMetricsUsed), or of all of them while none has.
 func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iteration int) {
 	agg.NumTurns += m.NumTurns
 	agg.TotalCostUSD += m.TotalCostUSD
+	if runMetricsUsed(m) {
+		agg.costIterations++
+		switch costStatus(m.CostReported, m.CostMissing) {
+		case costStatusReported:
+			agg.costReportedIterations++
+		case costStatusNotReported:
+			agg.costNotReportedIterations++
+		}
+	} else {
+		agg.emptyCostReported = agg.emptyCostReported || m.CostReported
+	}
+	switch agg.costIterations {
+	case 0:
+		agg.CostStatus = costStatus(agg.emptyCostReported, false)
+	case agg.costReportedIterations:
+		agg.CostStatus = costStatusReported
+	case agg.costNotReportedIterations:
+		agg.CostStatus = costStatusNotReported
+	default:
+		agg.CostStatus = costStatusPartial
+	}
 	agg.TokenUsage.Input += m.InputTokens
 	agg.TokenUsage.Output += m.OutputTokens
 	agg.TokenUsage.Reasoning += m.ReasoningTokens
@@ -6286,11 +6372,12 @@ func transcriptErrorMessage(te agentruntime.TranscriptError) string {
 // artifact upload step (if: always()) captures the partial usage data
 // (#6936).
 //
-// NOTE: TotalCostUSD will be zero in the persisted metrics because dollar
-// cost is only available from the terminal ResultEvent, which a cancelled
-// run never emits. Token counts (input, output, cache_read, cache_creation)
-// are captured via the deferred TokensEvent and will be non-zero. See #6936
-// for background.
+// NOTE: on claude, the cancelled iteration's TotalCostUSD is zero in the
+// persisted metrics because dollar cost is only available from the terminal
+// ResultEvent, which a cancelled run never emits; cost_status marks it
+// not_reported (#10006). Token counts (input, output, cache_read,
+// cache_creation) are captured via the deferred TokensEvent and will be
+// non-zero. See #6936 for background.
 //
 // cancelled is false when ctx is still live, in which case the caller's
 // normal control flow continues unchanged; the other return values are

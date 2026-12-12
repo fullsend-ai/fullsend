@@ -31,15 +31,19 @@ const piSubagentUnknownModel = "unknown"
 
 // piSubagentUsageRecord is the line shape fullsend-agent.js writes. Fields
 // the runner does not aggregate (description, stopReason, durationMs) are
-// left out: the child session transcript carries them.
+// left out: the child session transcript carries them. CostReported is true
+// when one of the child's assistant messages carried a cost object; the
+// runner decides with priceListCostReported whether its Cost was reported
+// (#10006).
 type piSubagentUsageRecord struct {
 	Model string `json:"model"`
 	Usage struct {
-		Input      int     `json:"input"`
-		Output     int     `json:"output"`
-		CacheRead  int     `json:"cacheRead"`
-		CacheWrite int     `json:"cacheWrite"`
-		Cost       float64 `json:"cost"`
+		Input        int     `json:"input"`
+		Output       int     `json:"output"`
+		CacheRead    int     `json:"cacheRead"`
+		CacheWrite   int     `json:"cacheWrite"`
+		Cost         float64 `json:"cost"`
+		CostReported bool    `json:"costReported"`
 	} `json:"usage"`
 }
 
@@ -97,14 +101,25 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 	if parentSpec == "" {
 		parentSpec = piSubagentUnknownModel
 	}
-	addUsage(parentSpec, ModelUsage{
+	parentUsage := ModelUsage{
 		Requests:                 1,
 		InputTokens:              m.InputTokens,
 		OutputTokens:             m.OutputTokens,
 		CacheCreationInputTokens: m.CacheCreationInputTokens,
 		CacheReadInputTokens:     m.CacheReadInputTokens,
 		CostUSD:                  m.TotalCostUSD,
-	})
+		CostReported:             m.CostReported,
+		CostMissing:              m.CostMissing,
+	}
+	addUsage(parentSpec, parentUsage)
+	// The iteration's status merges the same way as an entry's: reported
+	// when the parent's or any child's cost was, leaving out a record that
+	// used nothing while another used tokens, and missing part of its cost
+	// when one that used tokens was not reported. One that was not reported
+	// has a cost of 0, so an iteration that is not reported still has a
+	// total of 0, and each usage <model> span shows which model's cost is
+	// missing.
+	iteration := parentUsage
 	for _, rec := range records {
 		key := strings.TrimSpace(rec.Model)
 		if key == "" {
@@ -123,6 +138,9 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 			CacheReadInputTokens:     nonNegative(rec.Usage.CacheRead),
 			CostUSD:                  nonNegativeCost(rec.Usage.Cost),
 		}
+		u.CostReported = priceListCostReported(rec.Usage.CostReported, u.CostUSD,
+			u.InputTokens+u.OutputTokens+u.CacheCreationInputTokens+u.CacheReadInputTokens)
+		iteration.Add(u)
 		addUsage(key, u)
 		m.InputTokens += u.InputTokens
 		m.OutputTokens += u.OutputTokens
@@ -131,6 +149,8 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		m.TotalCostUSD += u.CostUSD
 	}
 	m.PerModelUsage = per
+	m.CostReported = iteration.CostReported
+	m.CostMissing = iteration.CostMissing
 	return len(records), skipped
 }
 
