@@ -93,8 +93,8 @@ func (s *State) AddComment(issueKey, body string) {
 }
 
 // AddCommentFromActor appends a comment to the given issue, authored by
-// the given account. Used to test role resolution for actors other than
-// the default canned commenter.
+// the given account, for tests that need a comment from an actor other
+// than the default canned commenter.
 func (s *State) AddCommentFromActor(issueKey, body, accountID, displayName string) {
 	s.AddCommentFromActorAt(issueKey, body, accountID, displayName, time.Now())
 }

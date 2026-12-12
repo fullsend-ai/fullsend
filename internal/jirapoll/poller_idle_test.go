@@ -721,13 +721,29 @@ func TestRunTimedOutIssueStaysOutOfNoMatchWarning(t *testing.T) {
 	annotations := captureAnnotations(t)
 	mc := newMockClient()
 	p := timeLimitPoller(t, mc, nil, time.Hour, 250*time.Millisecond)
-	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	// Label additions, not comments: a label change counts as a request
+	// with or without ADR 0096, while a /fs- comment stops counting once
+	// Jira comments start nothing. PROJ-1's first label is matched and
+	// its second holds until the issue times out.
+	now := time.Now().Truncate(time.Second)
+	mc.comments = map[string][]jira.Comment{}
+	addLabel := func(key, id, from, to string, at time.Time) {
+		mc.changelog[key] = append(mc.changelog[key], jira.ChangelogEntry{
+			ID:      id,
+			Created: at.Format(jiraTimeLayout),
+			Author:  jira.User{AccountID: "dev-account", AccountType: "atlassian"},
+			Items:   []jira.ChangeItem{{Field: "labels", FromString: from, ToString: to}},
+		})
+	}
+	addLabel("PROJ-1", "601", "", "ready-for-triage", now.Add(-2*time.Minute))
+	addLabel("PROJ-1", "602", "ready-for-triage", "ready-for-triage needs-info", now.Add(-30*time.Second))
+	addLabel("PROJ-2", "603", "", "ready-for-triage", now.Add(-time.Minute))
 	p.matcher = &slowMatcher{slow: "10001"}
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
 	got := annotations.String()
-	if want := "PROJ-2 (comment_added /fs-triage)"; !strings.Contains(got, want) {
+	if want := "PROJ-2 (label_changed ready-for-triage added)"; !strings.Contains(got, want) {
 		t.Errorf("warning lacks %q:\n%s", want, got)
 	}
 	if strings.Contains(got, "PROJ-1") {
