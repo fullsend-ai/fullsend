@@ -1692,8 +1692,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var statusFinalizer func()
 	var statusFinalizerOnce sync.Once
 
-	// Label independently of comment settings or status-notifier failures.
+	// Label independently of comment settings or status-notifier failures:
+	// the run label goes on, and the label that asked for this run comes off.
 	addJiraRunLabel(ctx, runJiraConn, sOpts, printer)
+	removeJiraRequestLabel(ctx, runJiraConn, sOpts, eventMap, printer)
 
 	// 1c. Set up status notifications (comments on the issue/PR).
 	// Lives in the CLI layer (not harness or post-script) so it wraps the
