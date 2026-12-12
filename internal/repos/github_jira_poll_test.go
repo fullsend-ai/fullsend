@@ -170,7 +170,7 @@ func TestConverge_GitHubJiraPoll_EstablishedInstallAddsThenIsIdempotent(t *testi
 
 func TestConverge_GitHubJiraPoll_StaleManagedCallerUpdated(t *testing.T) {
 	fc := installedJiraRepo(forge.SecretJiraToken)
-	stale, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v0.9.0"}, true, false, nil)
+	stale, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v0.9.0"}, true, false, nil, false)
 	require.NoError(t, err)
 	fc.FileContents[jiraCallerKey] = stale
 
@@ -197,7 +197,7 @@ func TestConverge_GitHubJiraPoll_DisabledRemovesManagedCaller(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fc := installedJiraRepo(forge.SecretJiraToken, forge.SecretJiraEmail)
-			managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil)
+			managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, false)
 			require.NoError(t, err)
 			fc.FileContents[jiraCallerKey] = managed
 			fc.FileContents[unrelatedKey] = []byte(unrelatedFlow)
@@ -264,7 +264,7 @@ func TestConverge_GitHubJiraPoll_DryRunStagesNothing(t *testing.T) {
 
 	t.Run("remove", func(t *testing.T) {
 		fc := installedJiraRepo()
-		managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil)
+		managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, false)
 		require.NoError(t, err)
 		fc.FileContents[jiraCallerKey] = managed
 		cr, spy := runJiraConverge(t, fc, "", func(c *ConvergeConfig) { c.DryRun = true })
@@ -355,37 +355,68 @@ func TestCheckGitHubJiraPollWorkflowRefResolution(t *testing.T) {
 	t.Run("default ref", func(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@main"] = []byte("workflow")
-		err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), ConvergeConfig{}, NewRefResolver(fc))
+		_, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), ConvergeConfig{}, NewRefResolver(fc))
 		require.NoError(t, err)
 	})
 
 	t.Run("explicit pin needs upstream client", func(t *testing.T) {
 		fc := forge.NewFakeClient()
-		err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "v0.9.0", true), ConvergeConfig{}, nil)
+		_, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "v0.9.0", true), ConvergeConfig{}, nil)
 		require.ErrorContains(t, err, "without an upstream GitHub client")
 	})
 
 	t.Run("default ref trusts running source when no upstream client exists", func(t *testing.T) {
 		fc := forge.NewFakeClient()
-		err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), ConvergeConfig{}, nil)
+		_, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), ConvergeConfig{}, nil)
 		require.NoError(t, err)
 	})
 
 	t.Run("upstream read error", func(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.Errors["GetFileContentAtRef"] = errors.New("upstream unavailable")
-		err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), ConvergeConfig{}, NewRefResolver(fc))
+		_, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), ConvergeConfig{}, NewRefResolver(fc))
 		require.ErrorContains(t, err, "upstream unavailable")
 	})
 
 	t.Run("disabled Jira polling skips the check", func(t *testing.T) {
-		err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(nil, ForgeGitHub, "v0.9.0", false), ConvergeConfig{}, nil)
+		_, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(nil, ForgeGitHub, "v0.9.0", false), ConvergeConfig{}, nil)
 		require.NoError(t, err)
 	})
 
 	t.Run("GitLab polling skips the GitHub workflow check", func(t *testing.T) {
-		err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(nil, ForgeGitLab, "v0.9.0", true), ConvergeConfig{}, nil)
+		_, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(nil, ForgeGitLab, "v0.9.0", true), ConvergeConfig{}, nil)
 		require.NoError(t, err)
+	})
+
+	// GitHub rejects a caller that passes an undeclared input, so only a
+	// workflow that declares direct_dispatch gets the direct caller.
+	for _, tc := range []struct {
+		name, workflow string
+		cfg            ConvergeConfig
+		want           bool
+	}{
+		{name: "workflow with the direct path", workflow: jiraDirectDispatchWorkflowFixture, want: true},
+		{name: "OAuth install on a workflow with the direct path", workflow: jiraDirectDispatchWorkflowFixture,
+			cfg: ConvergeConfig{JiraClientID: testJiraClientID, JiraClientSecret: testJiraClientSecret}, want: true},
+		{name: "workflow without it", workflow: jiraAuthListsWorkflowFixture},
+		{name: "workflow without inputs", workflow: jiraPreOAuthWorkflowFixture},
+		{name: "workflow that does not parse", workflow: "workflow"},
+		{name: "workflow without a workflow_call mapping", workflow: "on: [workflow_call]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := forge.NewFakeClient()
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@main"] = []byte(tc.workflow)
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableDispatchWorkflowPath+"@main"] = []byte(jiraOAuthWorkflowFixture)
+			direct, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), tc.cfg, NewRefResolver(fc))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, direct)
+		})
+	}
+
+	t.Run("no upstream client keeps the matrix", func(t *testing.T) {
+		direct, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(forge.NewFakeClient(), ForgeGitHub, "", true), ConvergeConfig{}, nil)
+		require.NoError(t, err)
+		assert.False(t, direct)
 	})
 }
 
@@ -420,14 +451,17 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 		{name: "forwarding caller pinned to pre-OAuth dispatch workflow rejected", caller: userJiraCaller + "jobs:\n  poll:\n" + pollUses + oauthSecrets + "  dispatch:\n" + dispatchUses + oauthSecrets, cfg: oauth, upstream: jiraPreOAuthWorkflowFixture, wantErr: "does not declare"},
 		{name: "reference without a pinned ref rejected", caller: userJiraCaller + "jobs:\n  poll:\n    uses: fullsend-ai/fullsend/.github/workflows/reusable-poll-jira.yml\n    secrets: inherit\n", cfg: oauth, wantErr: "cannot be verified"},
 		{name: "upstream workflow missing at pinned ref rejected", caller: userJiraCaller + "jobs:\n  poll:\n    uses: fullsend-ai/fullsend/.github/workflows/reusable-poll-jira.yml@v0.0.1\n    secrets: inherit\n", cfg: oauth, wantErr: "could not be verified"},
-		{name: "local workflow declaring OAuth secrets accepted", caller: userJiraCaller + "jobs:\n  poll:\n    uses: ./.github/workflows/reusable-poll-jira.yml\n    secrets: inherit\n", cfg: oauth, local: jiraOAuthWorkflowFixture},
+		{name: "local workflow declaring OAuth secrets accepted", caller: userJiraCaller + "jobs:\n  poll:\n    uses: ./.github/workflows/reusable-poll-jira.yml\n    secrets: inherit\n", cfg: oauth, local: jiraDirectDispatchWorkflowFixture},
 		{name: "local pre-OAuth workflow rejected", caller: userJiraCaller + "jobs:\n  poll:\n    uses: ./.github/workflows/reusable-poll-jira.yml\n    secrets: inherit\n", cfg: oauth, local: jiraPreOAuthWorkflowFixture, wantErr: "does not declare"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fc := forge.NewFakeClient()
 			fc.FileContents[jiraCallerKey] = []byte(tt.caller)
-			upstream := jiraOAuthWorkflowFixture
+			// By default the pinned workflows have the direct path, so
+			// direct is false only because the caller is user-owned (the
+			// two rows that set upstream override that).
+			upstream := jiraDirectDispatchWorkflowFixture
 			if tt.upstream != "" {
 				upstream = tt.upstream
 			}
@@ -440,7 +474,8 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 				resolved: ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, ForgeConfig: ForgeConfig{Client: fc}},
 				jira:     jiraPollState{enabled: true},
 			}
-			err := checkGitHubJiraPollWorkflow(context.Background(), d, tt.cfg, NewRefResolver(fc))
+			direct, err := checkGitHubJiraPollWorkflow(context.Background(), d, tt.cfg, NewRefResolver(fc))
+			assert.False(t, direct, "a user-owned caller keeps its own path")
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -453,7 +488,7 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 
 func TestGitHubJiraPollReconciler_RequiresScaffoldCommit(t *testing.T) {
 	fc := forge.NewFakeClient()
-	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil)
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, false)
 	require.NoError(t, err)
 	req := jiraPollRequest{Client: fc, Owner: "acme", Repo: "api"}
 
@@ -468,7 +503,7 @@ func TestGitHubJiraPollReconciler_RequiresScaffoldCommit(t *testing.T) {
 }
 
 func TestUninstall_RemovesManagedJiraPollCaller(t *testing.T) {
-	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, true, false, nil)
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, true, false, nil, false)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -646,5 +681,159 @@ func TestConverge_GitHubJiraPoll_WarnsAboutListVariableItCannotForward(t *testin
 				}
 			})
 		}
+	})
+}
+
+// directJiraRepo serves the current release's reusable poll workflow with
+// the direct path (#9746) at the test pin.
+func directJiraRepo(fc *forge.FakeClient) *forge.FakeClient {
+	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@v1.0.0"] = []byte(jiraDirectDispatchWorkflowFixture)
+	return fc
+}
+
+// dispatchSecretWrites returns the values written to FULLSEND_DISPATCH_SECRET.
+func dispatchSecretWrites(fc *forge.FakeClient) []string {
+	var out []string
+	for _, s := range fc.CreatedSecrets {
+		if s.Name == forge.SecretDispatch {
+			out = append(out, s.Value)
+		}
+	}
+	return out
+}
+
+func TestConverge_GitHubJiraPoll_DirectDispatch(t *testing.T) {
+	const secretComponent = "secret:" + forge.SecretDispatch
+
+	t.Run("fresh install writes the key and the direct caller", func(t *testing.T) {
+		fc := directJiraRepo(newFakeClientForBatch("acme/api"))
+		cfg := convergeCfgWithDefaults(jiraManifest(t, jiraPollEnabledConfig))
+		cfg.JiraToken = testJiraToken
+		spy := &spyScaffoldCommit{}
+		result, err := Converge(context.Background(), cfg, newTestClientFactory(fc), spy.fn(), noopProgress)
+		require.NoError(t, err)
+		require.Empty(t, result.Failed(), "results: %+v", result.Results)
+		cr := result.Results[0]
+		keys := dispatchSecretWrites(fc)
+		require.Len(t, keys, 1)
+		assert.Regexp(t, `^[0-9a-f]{64}$`, keys[0], "32 random bytes as hex, like the GitLab key")
+		a, ok := findAction(cr.Actions, secretComponent)
+		require.True(t, ok)
+		assert.Equal(t, "add", a.Action)
+		assert.NotContains(t, a.Detail, keys[0])
+		f, ok := stagedJiraCaller(t, spy)
+		require.True(t, ok)
+		var caller renderedJiraPollCaller
+		require.NoError(t, yaml.Unmarshal(f.Content, &caller))
+		assert.Contains(t, caller.Jobs, "check", "the direct caller checks each record's run")
+		assert.Contains(t, caller.Jobs["poll"].Secrets, forge.SecretDispatch)
+	})
+
+	t.Run("an existing key is kept", func(t *testing.T) {
+		fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken, forge.SecretDispatch))
+		cr, spy := runJiraConverge(t, fc, jiraPollEnabledConfig, nil)
+		require.NoError(t, cr.Error)
+		assert.Empty(t, dispatchSecretWrites(fc), "a new key would fail the record runs already started")
+		a, ok := findAction(cr.Actions, secretComponent)
+		require.True(t, ok)
+		assert.Equal(t, "none", a.Action)
+		_, ok = stagedJiraCaller(t, spy)
+		assert.True(t, ok)
+	})
+
+	t.Run("dry run writes nothing", func(t *testing.T) {
+		fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken))
+		cr, spy := runJiraConverge(t, fc, jiraPollEnabledConfig, func(c *ConvergeConfig) { c.DryRun = true })
+		require.NoError(t, cr.Error)
+		assert.Empty(t, fc.CreatedSecrets)
+		assert.Empty(t, spy.files)
+		a, ok := findAction(cr.Actions, secretComponent)
+		require.True(t, ok)
+		assert.Equal(t, "add", a.Action)
+		assert.Contains(t, a.Detail, "would add")
+	})
+
+	t.Run("a key that cannot be written stops the caller", func(t *testing.T) {
+		fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken))
+		fc.Errors["CreateRepoSecret"] = errors.New("forbidden")
+		cr, spy := runJiraConverge(t, fc, jiraPollEnabledConfig, nil)
+		a, ok := findAction(cr.Actions, secretComponent)
+		require.True(t, ok)
+		assert.Equal(t, "error", a.Action)
+		assert.Contains(t, a.Detail, "forbidden")
+		_, ok = stagedJiraCaller(t, spy)
+		assert.False(t, ok, "without its key, every run of the caller would fail")
+	})
+
+	t.Run("a key that cannot be written leaves the credentials as they were", func(t *testing.T) {
+		fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken, forge.SecretJiraEmail))
+		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableDispatchWorkflowPath+"@v1.0.0"] = []byte(jiraOAuthWorkflowFixture)
+		cfg := withoutInferenceInputs(convergeCfgWithDefaults(jiraManifest(t, jiraPollEnabledConfig)))
+		cfg.JiraClientID = testJiraClientID
+		cfg.JiraClientSecret = testJiraClientSecret
+		spy := &spyScaffoldCommit{}
+		result, err := Converge(context.Background(), cfg, newTestClientFactory(dispatchKeyFailClient{fc}), spy.fn(), noopProgress)
+		require.NoError(t, err)
+		require.Len(t, result.Results, 1)
+		a, ok := findAction(result.Results[0].Actions, secretComponent)
+		require.True(t, ok)
+		assert.Equal(t, "error", a.Action)
+		assert.Empty(t, jiraSecretWrites(fc), "the OAuth secrets wait for the key")
+		assert.Empty(t, fc.DeletedSecrets, "the caller still forwards the token secrets")
+		_, ok = stagedJiraCaller(t, spy)
+		assert.False(t, ok)
+	})
+
+	t.Run("the matrix caller gets no key", func(t *testing.T) {
+		fc := installedJiraRepo(forge.SecretJiraToken)
+		cr, _ := runJiraConverge(t, fc, jiraPollEnabledConfig, nil)
+		require.NoError(t, cr.Error)
+		assert.Empty(t, dispatchSecretWrites(fc))
+		_, ok := findAction(cr.Actions, secretComponent)
+		assert.False(t, ok)
+	})
+}
+
+// dispatchKeyFailClient refuses only the FULLSEND_DISPATCH_SECRET write.
+type dispatchKeyFailClient struct{ *forge.FakeClient }
+
+func (c dispatchKeyFailClient) CreateRepoSecret(ctx context.Context, owner, repo, name, value string) error {
+	if name == forge.SecretDispatch {
+		return errors.New("forbidden")
+	}
+	return c.FakeClient.CreateRepoSecret(ctx, owner, repo, name, value)
+}
+
+// leakyCreateClient fails every secret write with an error that quotes the
+// value, as a forge error might.
+type leakyCreateClient struct {
+	*forge.FakeClient
+	value string
+}
+
+func (c *leakyCreateClient) CreateRepoSecret(_ context.Context, _, _, _, value string) error {
+	c.value = value
+	return errors.New("rejected " + value)
+}
+
+func TestEnsureGitHubDispatchSecret(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("check error", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.Errors["RepoSecretExists"] = errors.New("unavailable")
+		a := ensureGitHubDispatchSecret(ctx, fc, "acme", "api", false)
+		assert.Equal(t, "error", a.Action)
+		assert.Contains(t, a.Detail, "unavailable")
+		assert.Empty(t, fc.CreatedSecrets)
+	})
+
+	t.Run("write error does not print the key", func(t *testing.T) {
+		client := &leakyCreateClient{FakeClient: forge.NewFakeClient()}
+		a := ensureGitHubDispatchSecret(ctx, client, "acme", "api", false)
+		require.NotEmpty(t, client.value)
+		assert.Equal(t, "error", a.Action)
+		assert.Contains(t, a.Detail, "rejected")
+		assert.NotContains(t, a.Detail, client.value)
 	})
 }

@@ -36,8 +36,9 @@ var uninstallVariables = slices.Concat([]string{forge.PerRepoGuardVar}, required
 // long-lived Jira credential behind.
 //
 // It also deletes the trace signing key (FULLSEND_TRACE_SIGNING_KEY,
-// ADR 0154), so a torn-down repository keeps no private key.
-var uninstallSecrets = slices.Concat(managedInferenceSecrets(), jiraManagedSecrets, []string{forge.SecretTraceSigningKey})
+// ADR 0154), so a torn-down repository keeps no private key, and
+// FULLSEND_DISPATCH_SECRET, the key of the direct Jira poll path (#9746).
+var uninstallSecrets = slices.Concat(managedInferenceSecrets(), jiraManagedSecrets, []string{forge.SecretTraceSigningKey, forge.SecretDispatch})
 
 // jiraManagedSecrets are the Jira polling credentials written by install
 // (convergeJiraPoll) outside installSecretsForForge.

@@ -10,17 +10,34 @@
 #   FULLSEND_JIRA_TRIAGE_GROUPS and FULLSEND_JIRA_TRIAGE_ACCOUNTS: the jira
 #   authorization lists that .fullsend/config.yaml reads with groups_from and
 #   accounts_from, so the lists stay out of a public repository (#9132).
+# - Optional secret FULLSEND_DISPATCH_SECRET: the key that signs and checks
+#   the records of the direct path (see below).
 # - Optional inputs: runner_image (runner for both jobs) and timeout_minutes
 #   (timeout of each job; defaults to 15 minutes and can be raised by the
-#   caller).
+#   caller); direct_dispatch, record and signature for the direct path.
+# - Permissions: neither this workflow nor its poll job sets a permissions
+#   block, so the poll job holds what the caller's job grants. Grant the
+#   caller's job contents: read, plus actions: write with direct_dispatch,
+#   and nothing more (see the comment on the poll job).
 # - Output: matrix is the JSON include matrix for reusable-dispatch.yml; an
-#   empty include array means there were no Jira issues to dispatch. The matrix
-#   job sets it, not the poll job (see the comment on that job).
+#   empty include array means there were no Jira issues to dispatch or, with
+#   direct_dispatch, that the poll sent the records itself. The matrix job
+#   sets it, not the poll job (see the comment on that job).
 # Runs `fullsend poll --input-driver jira-poll` against the caller's
 # .fullsend/config.yaml and returns the dispatch matrix to the caller. The
 # caller passes it to reusable-dispatch.yml at the same ref (ADR 62).
 # The poll normally completes within 15 minutes; the caller controls the job
 # timeout through timeout_minutes to account for its runner and Jira latency.
+#
+# Direct path (#9746): with direct_dispatch, the poll sends each dispatch
+# record to the caller workflow (github.workflow_ref) as a workflow_dispatch
+# event signed with FULLSEND_DISPATCH_SECRET, and moves an issue's Jira
+# checkpoint only once GitHub has accepted every record of the issue that it
+# sends (a record over GitHub's input limit is not sent). The returned matrix
+# is then empty. The caller's job must grant actions: write.
+# In the run that a record starts, the caller passes the record and its
+# signature as record and signature: the poll job checks the signature
+# instead of polling and returns the record as a one-record matrix.
 #
 # Security: Jira credentials reach only the poll and check steps. They are
 # never forwarded to agents or the runner-secret bundle.
@@ -39,7 +56,30 @@ on:
         type: number
         required: false
         default: 15
+      direct_dispatch:
+        description: >-
+          Send each dispatch record to the caller workflow as a signed
+          workflow_dispatch event instead of returning it in the matrix. The
+          caller's job must grant actions: write.
+        type: boolean
+        required: false
+        default: false
+      record:
+        description: >-
+          A record that a direct_dispatch poll sent. When set, the workflow
+          checks its signature and returns it as a one-record matrix instead
+          of polling.
+        type: string
+        required: false
+        default: ""
+      signature:
+        description: The signature sent with record.
+        type: string
+        required: false
+        default: ""
     secrets:
+      FULLSEND_DISPATCH_SECRET:
+        required: false
       FULLSEND_JIRA_TOKEN:
         required: false
       FULLSEND_JIRA_EMAIL:
@@ -66,8 +106,10 @@ jobs:
     name: Poll Jira
     runs-on: ${{ inputs.runner_image }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
-    permissions:
-      contents: read
+    # No permissions block: the job holds what the caller's job grants,
+    # contents: read, plus actions: write for direct_dispatch. A called job
+    # cannot ask for more than its caller grants, so a block here would drop
+    # actions: write or fail the callers that grant only contents: read.
     outputs:
       dispatch_count: ${{ steps.check.outputs.count }}
       artifact_suffix: ${{ steps.check.outputs.artifact_suffix }}
@@ -114,6 +156,7 @@ jobs:
           github_token: ${{ github.token }}
 
       - name: Poll Jira
+        if: ${{ inputs.record == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}
@@ -127,11 +170,40 @@ jobs:
           FULLSEND_JIRA_TRIAGE_GROUPS: ${{ secrets.FULLSEND_JIRA_TRIAGE_GROUPS }}
           FULLSEND_JIRA_TRIAGE_ACCOUNTS: ${{ secrets.FULLSEND_JIRA_TRIAGE_ACCOUNTS }}
           TARGET_REPO: ${{ github.repository }}
+          # In a called workflow, github.workflow_ref names the caller.
+          DISPATCH_WORKFLOW: ${{ inputs.direct_dispatch && github.workflow_ref || '' }}
+          FULLSEND_DISPATCH_SECRET: ${{ secrets.FULLSEND_DISPATCH_SECRET }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${DISPATCH_WORKFLOW}" ]]; then
+            fullsend poll \
+              --input-driver jira-poll \
+              --target-repo "${TARGET_REPO}" \
+              --dispatch-workflow "${DISPATCH_WORKFLOW}" \
+              --fullsend-dir .fullsend
+            # Every record went to the caller, so none is left for the matrix.
+            echo '[]' > dispatches.json
+          else
+            fullsend poll \
+              --input-driver jira-poll \
+              --target-repo "${TARGET_REPO}" \
+              --output dispatches.json \
+              --fullsend-dir .fullsend
+          fi
+
+      # A run that a direct_dispatch poll started: check the record's
+      # signature and write the record as the dispatch file. The record and
+      # signature reach the CLI through env, so no shell parses their text.
+      - name: Check record
+        if: ${{ inputs.record != '' }}
+        env:
+          FULLSEND_JIRA_RECORD: ${{ inputs.record }}
+          FULLSEND_JIRA_RECORD_SIGNATURE: ${{ inputs.signature }}
+          FULLSEND_DISPATCH_SECRET: ${{ secrets.FULLSEND_DISPATCH_SECRET }}
         run: |
           set -euo pipefail
           fullsend poll \
-            --input-driver jira-poll \
-            --target-repo "${TARGET_REPO}" \
+            --input-driver jira-record \
             --output dispatches.json \
             --fullsend-dir .fullsend
 

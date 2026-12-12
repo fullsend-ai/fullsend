@@ -733,7 +733,8 @@ Install does not provision credentials for that connection, and the
   every Jira entity source sets `discovery: false`).** Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
   and `FULLSEND_JIRA_EMAIL` (or the client credentials) are left in place
   because other Jira consumers may still need them. `repos uninstall` deletes
-  all four.
+  all four. On GitHub, install also leaves `FULLSEND_DISPATCH_SECRET` in
+  place, and `repos uninstall` deletes it.
 - **GitLab job exposure.** GitLab injects project-wide CI/CD variables into
   every protected-branch job. The scaffolded webhook dispatcher job, and the
   poll job in slash and event mode, clear the Jira variables (token, email,
@@ -759,12 +760,19 @@ Install does not provision credentials for that connection, and the
   `repos install` again to create the schedule.
 - **GitHub poll workflow.** On GitHub the managed resource is the scheduled
   caller `.github/workflows/fullsend-poll-jira.yml`. It runs every five
-  minutes and on manual dispatch. It calls Fullsend's `reusable-poll-jira.yml`
-  and hands the resulting dispatch matrix to `reusable-dispatch.yml`, both
-  pinned to the same ref as the rest of the scaffold. The poll job receives
-  selected token credentials or OAuth client credentials. Install adds,
-  updates, or removes the caller in the scaffold commit,
-  so `--direct` and pull-request delivery apply to it as they do to the shim.
+  minutes and on manual dispatch. It calls fullsend's `reusable-poll-jira.yml`,
+  which sends each dispatch record back to the caller as a signed
+  `workflow_dispatch` event; the run each record starts hands it to
+  `reusable-dispatch.yml`. Both are pinned to the same ref as the rest of the
+  scaffold. When the `reusable-poll-jira.yml` at that ref has no
+  `direct_dispatch` input, install writes the matrix caller, which hands one
+  dispatch matrix per cycle to `reusable-dispatch.yml`. For the direct caller,
+  install writes the `FULLSEND_DISPATCH_SECRET` repository secret when the
+  repository has none (32 random bytes as hex) and keeps an existing one;
+  `--dry-run` reports it as `would add`, and `repos uninstall` deletes it. The
+  poll job receives selected token credentials or OAuth client credentials.
+  Install adds, updates, or removes the caller in the scaffold commit, so
+  `--direct` and pull-request delivery apply to it as they do to the shim.
   When install manages the caller, it checks that its upstream ref contains
   `reusable-poll-jira.yml`. An older pin fails with no credential or workflow
   changes; upgrade the pin to a ref that includes the workflow.
