@@ -161,10 +161,11 @@ func (r OpenCodeRuntime) Bootstrap(input BootstrapInput) error {
 	if err != nil {
 		return err
 	}
-	if err := uploadBytes(sandboxName, r.openCodeAgentPath(agentName), agentMD); err != nil {
-		return fmt.Errorf("writing opencode agent definition: %w", err)
-	}
-	trustedEnv.Hooks, err = r.installOpenCodeHooks(input, def, trustedRules)
+	// The agent file goes up with the hook adapter in one archive, after the
+	// hook directories are reset (see installOpenCodeHooks). Nothing before
+	// that point reads it back from the sandbox.
+	agentUpload := sandbox.FileUpload{Data: agentMD, RemotePath: r.openCodeAgentPath(agentName)}
+	trustedEnv.Hooks, err = r.installOpenCodeHooks(input, def, trustedRules, agentUpload)
 	if err != nil {
 		return err
 	}

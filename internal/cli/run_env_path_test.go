@@ -188,14 +188,18 @@ func TestBootstrapEnv_HostFilesInOneUpload(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(tmp) })
 	logPath := filepath.Join(t.TempDir(), "openshell.log")
 
-	// Only the batched host-file install runs on the host; the .env upload
-	// (UploadFile to /sandbox/workspace) is logged and ignored. The marker
-	// an injected dest would create is relative to the shell's directory.
+	// The extraction runs on the host. The archive also carries the .env,
+	// bound for /sandbox/workspace: that path is rewritten to a directory
+	// under tmp so the test never writes outside it. The marker an injected
+	// dest would create is relative to the shell's directory.
+	workspace := tmp + "/workspace"
 	binDir := t.TempDir()
 	script := "#!/bin/sh\n" +
 		"echo \"$@\" >> " + shellQuoteForTest(logPath) + "\n" +
 		"if [ \"$2\" = upload ]; then case \"$5\" in *.tar) cp -- \"$5\" \"$6\" ;; esac; exit $?; fi\n" +
-		"if [ \"$2\" = exec ]; then for last; do :; done; case \"$last\" in *'tar -xf'*) cd " + shellQuoteForTest(tmp) + " && sh -c \"$last\"; exit $? ;; esac; fi\n" +
+		"if [ \"$2\" = exec ]; then for last; do :; done; case \"$last\" in *'tar -xf'*) " +
+		"last=$(printf '%s' \"$last\" | sed 's#/sandbox/workspace#" + workspace + "#g'); " +
+		"cd " + shellQuoteForTest(tmp) + " && sh -c \"$last\"; exit $? ;; esac; fi\n" +
 		"exit 0\n"
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
@@ -231,8 +235,11 @@ func TestBootstrapEnv_HostFilesInOneUpload(t *testing.T) {
 			extracts++
 		}
 	}
-	assert.Equal(t, 1, archives, "one archive for every host file")
-	assert.Equal(t, 1, extracts, "one extraction for every host file")
+	assert.Equal(t, 1, archives, "one archive for the .env and every host file")
+	assert.Equal(t, 1, extracts, "one extraction for the .env and every host file")
+	envInfo, err := os.Stat(workspace + "/.env")
+	require.NoError(t, err, "the .env goes up in the same archive")
+	assert.Equal(t, sandbox.StagedFileMode, envInfo.Mode().Perm())
 	assert.NotContains(t, string(logBytes), "chmod", "modes travel in the archive")
 
 	_, statErr := os.Stat(filepath.Join(tmp, "marker"))
@@ -268,7 +275,7 @@ func TestBootstrapEnv_HostFilesUploadFailure(t *testing.T) {
 	}}
 	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying host files to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 
 	h.HostFiles[0].Src = filepath.Join(t.TempDir(), "missing")
 	err = bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
@@ -348,5 +355,5 @@ func TestBootstrapEnv_RefusesReservedHostFileDest(t *testing.T) {
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `host_files[0]: dest "/sandbox/workspace/bin/claude" is reserved for the runner`)
-	assert.NotContains(t, err.Error(), "copying .env file", "refused before anything is uploaded")
+	assert.NotContains(t, err.Error(), "copying .env", "refused before anything is uploaded")
 }

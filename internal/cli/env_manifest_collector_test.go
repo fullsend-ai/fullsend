@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"archive/tar"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -500,7 +502,8 @@ func collectSandboxEnvManifest(t *testing.T) *envmanifest.Manifest {
 // its emission is unconditional in practice.
 func bootstrapEnvExportKeys(t *testing.T, gated bool) map[string]bool {
 	t.Helper()
-	captureDir := envManifestCaptureDir(envManifestOpenshell(t))
+	execLog := envManifestOpenshell(t)
+	captureDir := envManifestCaptureDir(execLog)
 	h := &harness.Harness{Role: envManifestAgentName}
 	var fetch []fetchServiceEnv
 	// GH_HOST is gated on the run's GitHub server, read from the host
@@ -518,7 +521,7 @@ func bootstrapEnvExportKeys(t *testing.T, gated bool) map[string]bool {
 	}
 	require.NoError(t, bootstrapEnv(envManifestSandboxName, "/workspace/repo", h, nil, fetch...))
 	keys := map[string]bool{}
-	for _, key := range envmanifest.ExportedNames(envManifestCapturedEnv(t, captureDir)) {
+	for _, key := range envmanifest.ExportedNames(envManifestCapturedEnv(t, execLog, captureDir)) {
 		keys[key] = true
 	}
 	return keys
@@ -747,7 +750,8 @@ func envManifestOpenshell(t *testing.T) (execLog string) {
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"sandbox\" ] && [ \"$2\" = \"upload\" ]; then\n" +
 		"  case \"$5\" in\n" +
-		"    *fullsend-env-*) cp \"$5\" '" + captureDir + "/' ;;\n" +
+		// The .env travels in a sandbox.UploadFiles archive.
+		"    *openshell-upload-*.tar) cp \"$5\" '" + captureDir + "/' ;;\n" +
 		"  esac\n" +
 		"  exit 0\n" +
 		"fi\n" +
@@ -824,16 +828,43 @@ func sandboxEnvFileKeys(t *testing.T, cmds ...string) []string {
 	return envmanifest.ExportedNames(files...)
 }
 
+// envManifestMvRe matches the move of one archive member into place in a
+// sandbox.UploadFiles extraction command, capturing the member and its
+// destination.
+var envManifestMvRe = regexp.MustCompile(`mv -fT -- '[^']*/(f\d+)' '([^']*)'`)
+
 // envManifestCapturedEnv returns the .env content bootstrapEnv uploaded, and
-// fails when more or fewer than one env file was captured.
-func envManifestCapturedEnv(t *testing.T, captureDir string) string {
+// fails unless exactly one archive was captured and it holds the .env. The
+// .env shares its archive with the output schema and the host files, so the
+// member is found through the extraction command's destination.
+func envManifestCapturedEnv(t *testing.T, execLog, captureDir string) string {
 	t.Helper()
 	entries, err := os.ReadDir(captureDir)
 	require.NoError(t, err)
-	require.Len(t, entries, 1, "bootstrapEnv must upload exactly one .env file")
-	data, err := os.ReadFile(filepath.Join(captureDir, entries[0].Name()))
+	require.Len(t, entries, 1, "bootstrapEnv must upload exactly one archive")
+	logData, err := os.ReadFile(execLog)
 	require.NoError(t, err)
-	return string(data)
+	var member string
+	for _, m := range envManifestMvRe.FindAllStringSubmatch(string(logData), -1) {
+		if m[2] == sandbox.SandboxWorkspace+"/.env" {
+			member = m[1]
+		}
+	}
+	require.NotEmpty(t, member, "bootstrapEnv must extract a .env file")
+
+	f, err := os.Open(filepath.Join(captureDir, entries[0].Name()))
+	require.NoError(t, err)
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		require.NoError(t, err, "the archive holds member %s", member)
+		if hdr.Name == member {
+			data, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			return string(data)
+		}
+	}
 }
 
 // envManifestBootstrapInput implements runtime.BootstrapInput and

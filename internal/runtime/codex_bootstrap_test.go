@@ -128,10 +128,12 @@ func TestCodexRuntimeBootstrap_WritesConfigAndManifest(t *testing.T) {
 	assert.Contains(t, cfg, "never skip the back half", "the runtime note's retry rule must not silently drop lines on retry (#7831)")
 
 	// The auth script is uploaded byte-identical to the embedded copy — the
-	// run guard pins its SHA-256 — and made executable, which uploadBytes
-	// does not do on its own.
+	// run guard pins its SHA-256 — and made executable by its archive mode,
+	// with no separate chmod.
 	assert.Equal(t, codexAuthScriptSH, storedUpload(t, storeDir, r.codexAuthScriptPath()))
-	assert.Contains(t, readFileString(t, logPath), "chmod 755 '"+r.codexAuthScriptPath()+"'")
+	assert.Equal(t, os.FileMode(0o755), storedUploadMode(t, storeDir, r.codexAuthScriptPath()))
+	assert.Equal(t, os.FileMode(0o600), storedUploadMode(t, storeDir, r.codexConfigPath()))
+	assert.NotContains(t, readFileString(t, logPath), "chmod")
 
 	var m codexManifest
 	require.NoError(t, json.Unmarshal(storedUpload(t, storeDir, r.codexManifestPath()), &m))
@@ -411,10 +413,10 @@ func TestCodexRuntimeBootstrap_ReportsInfrastructureFailures(t *testing.T) {
 	r := CodexRuntime{}
 	for name, tc := range map[string]struct{ match, want string }{
 		"config dirs": {"mkdir -p", "creating codex config dirs"},
-		"config.toml": {codexConfigFile, "writing " + codexConfigFile},
-		"auth script": {codexAuthScriptFile, "writing " + codexAuthScriptFile},
+		"config.toml": {codexConfigFile, codexBootstrapFilesError},
+		"auth script": {codexAuthScriptFile, codexBootstrapFilesError},
 		"version":     {"codex --version", "codex preflight"},
-		"manifest":    {codexManifestFile, "writing " + codexManifestFile},
+		"manifest":    {codexManifestFile, codexBootstrapFilesError},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fakeOpenshellCodex(t, filepath.Join(t.TempDir(), "log"), t.TempDir(), "codex-cli 0.152.1")
@@ -444,7 +446,64 @@ func TestCodexRuntimeBootstrap_HookInstallFailureIsReported(t *testing.T) {
 		hooks: security.SandboxHookConfigFromHarness(&harness.Harness{}),
 	})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "installing hook adapter")
+	assert.Contains(t, err.Error(), codexBootstrapFilesError, "the adapter is one file of the bootstrap archive")
+	assert.Contains(t, err.Error(), codexAdapterFile)
+}
+
+// codexBootstrapFilesError is the message for a failed upload of Bootstrap's
+// one archive of files.
+const codexBootstrapFilesError = "writing codex config, scripts, hooks, roles and manifest"
+
+// Every file Bootstrap writes goes up in one archive and one exec, with the
+// hook adapter, hooks.json and role files in the same archive as the config
+// and the manifest. The hook scripts are installed by installHookScripts in
+// their own archive, and the skills go up through their own upload.
+func TestCodexRuntimeBootstrap_FilesInOneUpload(t *testing.T) {
+	t.Run("plain", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "openshell.log")
+		storeDir := t.TempDir()
+		fakeOpenshellCodex(t, logPath, storeDir, "codex-cli 0.152.1")
+
+		r := CodexRuntime{}
+		require.NoError(t, r.Bootstrap(bootstrapInput{
+			sandboxName: "sb",
+			agentPath:   writeAgentFile(t, codexTestAgentDef),
+			agentName:   "triage",
+		}))
+
+		uploads, extracts := bootstrapFilesUploads(readFileString(t, logPath))
+		assert.Equal(t, 1, uploads, "config, auth script and manifest go up in one archive")
+		assert.Equal(t, 1, extracts, "and are extracted by one exec")
+		for _, path := range []string{r.codexConfigPath(), r.codexAuthScriptPath(), r.codexManifestPath()} {
+			assert.NotEmpty(t, storedUpload(t, storeDir, path), path)
+		}
+	})
+
+	t.Run("hooks and roles", func(t *testing.T) {
+		t.Setenv(codexSubagentModelEnv, "")
+		logPath := filepath.Join(t.TempDir(), "openshell.log")
+		storeDir := t.TempDir()
+		fakeOpenshellCodex(t, logPath, storeDir, "codex-cli 0.152.1")
+		forgetRunnerHeldDigests("sb")
+		t.Cleanup(func() { forgetRunnerHeldDigests("sb") })
+		skill := t.TempDir()
+		writePersonaFile(t, skill, "correctness", codexTestPersona)
+
+		r := CodexRuntime{}
+		require.NoError(t, r.Bootstrap(codexDelegatingHooksInput(t, skill)))
+
+		uploads, extracts := bootstrapFilesUploads(readFileString(t, logPath))
+		// The hook scripts' archive is the one other; the skill upload is not
+		// a sandbox.UploadFiles archive.
+		assert.Equal(t, 2, uploads, "one archive for the hook scripts and one for every other file")
+		assert.Equal(t, 2, extracts)
+		for _, path := range []string{
+			r.codexConfigPath(), r.codexAuthScriptPath(), r.codexAdapterPath(), r.codexHooksPath(),
+			r.codexRolesDir() + "/default.toml", r.codexManifestPath(),
+		} {
+			assert.NotEmpty(t, storedUpload(t, storeDir, path), path)
+		}
+	})
 }
 
 // An agent definition with no frontmatter name and no harness-supplied name
@@ -924,7 +983,7 @@ func TestCodexRuntimeBootstrap_WritesRoleFilesForADelegatingAgent(t *testing.T) 
 	require.NoError(t, r.Bootstrap(codexDelegatingHooksInput(t, skill)))
 
 	log := readFileString(t, logPath)
-	assert.Contains(t, log, "mkdir -p "+shellQuote(r.codexRolesDir()), "the roles directory is created only when the gate passes")
+	assert.Contains(t, log, shellQuote(r.codexRolesDir()+"/default.toml"), "the role files are written only when the gate passes")
 	assert.Contains(t, log, "codex debug models --bundled", "the catalog preflight runs for a delegating agent")
 
 	held, ok := lookupRunnerHeldDigests("sb")
@@ -1025,8 +1084,7 @@ func TestCodexRuntimeBootstrap_ReportsRoleFileFailures(t *testing.T) {
 	t.Setenv(codexSubagentModelEnv, "")
 	r := CodexRuntime{}
 	for name, tc := range map[string]struct{ match, want string }{
-		"roles dir":         {"mkdir -p " + shellQuote(r.codexRolesDir()), "creating codex roles dir"},
-		"role file":         {r.codexRolesDir() + "/default.toml", `writing role "default"`},
+		"role file":         {r.codexRolesDir() + "/default.toml", codexBootstrapFilesError},
 		"catalog preflight": {"codex debug models --bundled", "codex preflight: `codex debug models --bundled` exited 1"},
 	} {
 		t.Run(name, func(t *testing.T) {

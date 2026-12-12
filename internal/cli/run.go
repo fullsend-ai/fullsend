@@ -5057,6 +5057,9 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 	// back to the legacy RunnerEnv path for backward compatibility.
 	remoteSchemaPath := sandbox.SandboxWorkspace + "/.fullsend/output-schema.json"
 	var schemaHost string
+	// uploads collects the output schema, the .env and the host files: they
+	// all go up in one archive at the end (see sandbox.UploadFiles).
+	var uploads []sandbox.FileUpload
 	if h.ValidationLoop != nil && h.ValidationLoop.Schema != "" {
 		schemaHost = h.ValidationLoop.Schema
 	} else if v, ok := h.RunnerEnv["FULLSEND_OUTPUT_SCHEMA"]; ok && v != "" {
@@ -5066,13 +5069,8 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 		if _, statErr := os.Stat(schemaHost); statErr != nil {
 			fmt.Fprintf(os.Stderr, "WARNING: schema file not found on host: %s\n", schemaHost)
 		} else {
-			mkdirCmd := fmt.Sprintf("mkdir -p %s/.fullsend", sandbox.SandboxWorkspace)
-			if _, _, _, execErr := sandbox.Exec(sandboxName, mkdirCmd, 10*time.Second); execErr != nil {
-				return fmt.Errorf("creating .fullsend dir for output schema: %w", execErr)
-			}
-			if uploadErr := sandbox.UploadFile(sandboxName, schemaHost, remoteSchemaPath); uploadErr != nil {
-				return fmt.Errorf("uploading output schema %s: %w", schemaHost, uploadErr)
-			}
+			// UploadFiles creates the .fullsend directory.
+			uploads = append(uploads, sandbox.FileUpload{LocalPath: schemaHost, RemotePath: remoteSchemaPath})
 			// Safe: remoteSchemaPath is built from the SandboxWorkspace constant.
 			lines = append(lines, fmt.Sprintf("export FULLSEND_OUTPUT_SCHEMA=%s", remoteSchemaPath))
 		}
@@ -5093,26 +5091,16 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 
 	content := strings.Join(lines, "\n") + "\n"
 
-	tmpFile, err := os.CreateTemp("", "fullsend-env-*.sh")
-	if err != nil {
-		return fmt.Errorf("creating temp env file: %w", err)
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := tmpFile.WriteString(content); err != nil {
-		tmpFile.Close()
-		return fmt.Errorf("writing temp env file: %w", err)
-	}
-	tmpFile.Close()
-
-	if err := sandbox.UploadFile(sandboxName, tmpFile.Name(), remoteEnvFile); err != nil {
-		return fmt.Errorf("copying .env file to sandbox: %w", err)
-	}
+	// The .env keeps sandbox.StagedFileMode, the mode of the temp file it used
+	// to be uploaded from. Host files cannot target it (see
+	// harness.ValidateHostFileDest), so the order below only matters for
+	// readability.
+	uploads = append(uploads, sandbox.FileUpload{Data: []byte(content), RemotePath: remoteEnvFile})
 
 	// Copy host files into the sandbox: every entry is checked and staged
-	// first, then all of them go up in one archive (see
-	// sandbox.UploadFiles), so the cost does not grow with their number.
-	var hostUploads []sandbox.FileUpload
+	// first, then all of them go up in one archive with the .env and the
+	// output schema (see sandbox.UploadFiles), so the cost does not grow with
+	// their number.
 	for i, hf := range h.HostFiles {
 		hostPath, copied := hostFileSource(hf)
 		if !copied {
@@ -5164,11 +5152,11 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 			}
 			upload.Mode = mode | 0o111
 		}
-		hostUploads = append(hostUploads, upload)
+		uploads = append(uploads, upload)
 	}
 
-	if err := sandbox.UploadFiles(sandboxName, hostUploads); err != nil {
-		return fmt.Errorf("copying host files to sandbox: %w", err)
+	if err := sandbox.UploadFiles(sandboxName, uploads); err != nil {
+		return fmt.Errorf("copying .env, output schema and host files to sandbox: %w", err)
 	}
 	return nil
 }

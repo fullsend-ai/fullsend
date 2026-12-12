@@ -79,6 +79,30 @@ func storedUpload(t *testing.T, storeDir, remotePath string) []byte {
 	return data
 }
 
+// storedUploadMode is the permission bits of the file a fake openshell stored
+// for remotePath.
+func storedUploadMode(t *testing.T, storeDir, remotePath string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(storeDir, strings.ReplaceAll(remotePath, "/", "_")))
+	require.NoError(t, err, "expected an upload to %s", remotePath)
+	return info.Mode().Perm()
+}
+
+// bootstrapFilesUploads counts the sandbox.UploadFiles archives uploaded and
+// extracted in a fake openshell log: the bootstrap files of a runtime must
+// take one of each, however many files there are.
+func bootstrapFilesUploads(log string) (uploads, extracts int) {
+	for line := range strings.SplitSeq(log, "\n") {
+		if strings.HasPrefix(line, "sandbox upload ") && strings.Contains(line, "/tmp/fs-upload-openshell-upload-") {
+			uploads++
+		}
+		if strings.HasPrefix(line, "sandbox exec ") && strings.Contains(line, "tar -xf '/tmp/fs-upload-openshell-upload-") {
+			extracts++
+		}
+	}
+	return uploads, extracts
+}
+
 type piHooksBootstrapInput struct {
 	bootstrapInput
 	hooks security.SandboxHookConfig
@@ -219,6 +243,59 @@ func TestPiRuntimeBootstrap_NoSecurityNoHooks(t *testing.T) {
 	assert.Equal(t, "enforce", m.BashAllowlistMode, "FULLSEND_PI_BASH_ALLOWLIST=enforce opts into blocking")
 	_, err := os.Stat(filepath.Join(store, strings.ReplaceAll(PiRuntime{}.ConfigDir()+"/fullsend-hooks.js", "/", "_")))
 	assert.True(t, os.IsNotExist(err), "no hook extension without security config")
+}
+
+// Every file Bootstrap writes goes up in one archive and one exec: settings,
+// the system prompt and the manifest, plus the hook extension when hooks are
+// on. The hook scripts are installed by installHookScripts in their own
+// archive; the skills go up through their own upload.
+func TestPiRuntimeBootstrap_FilesInOneUpload(t *testing.T) {
+	cfg := PiRuntime{}.ConfigDir()
+
+	t.Run("plain", func(t *testing.T) {
+		work := t.TempDir()
+		logPath := filepath.Join(work, "openshell.log")
+		store := filepath.Join(work, "store")
+		fakeOpenshellPi(t, logPath, store, "/dev/null")
+
+		require.NoError(t, PiRuntime{}.Bootstrap(bootstrapInput{
+			sandboxName: "sb",
+			agentPath:   writeAgentFile(t, "---\nname: code\n---\nbody"),
+			agentName:   "code",
+		}))
+
+		uploads, extracts := bootstrapFilesUploads(readFileString(t, logPath))
+		assert.Equal(t, 1, uploads)
+		assert.Equal(t, 1, extracts)
+		for _, name := range []string{"settings.json", "APPEND_SYSTEM.md", "fullsend-manifest.json"} {
+			assert.NotEmpty(t, storedUpload(t, store, cfg+"/"+name), name)
+			assert.Equal(t, os.FileMode(0o600), storedUploadMode(t, store, cfg+"/"+name), name)
+		}
+	})
+
+	t.Run("hooks", func(t *testing.T) {
+		work := t.TempDir()
+		logPath := filepath.Join(work, "openshell.log")
+		store := filepath.Join(work, "store")
+		fakeOpenshellPi(t, logPath, store, "/dev/null")
+
+		h := &harness.Harness{Security: &harness.SecurityConfig{SandboxHooks: &harness.SandboxHooks{}}}
+		require.NoError(t, PiRuntime{}.Bootstrap(piHooksBootstrapInput{
+			bootstrapInput: bootstrapInput{
+				sandboxName: "sb",
+				agentPath:   writeAgentFile(t, testAgentDef),
+				agentName:   "triage",
+			},
+			hooks: security.SandboxHookConfigFromHarness(h),
+		}))
+
+		uploads, extracts := bootstrapFilesUploads(readFileString(t, logPath))
+		assert.Equal(t, 2, uploads, "one archive for the hook scripts and one for every other file")
+		assert.Equal(t, 2, extracts)
+		for _, name := range []string{"settings.json", "fullsend-hooks.js", "APPEND_SYSTEM.md", "fullsend-manifest.json"} {
+			assert.NotEmpty(t, storedUpload(t, store, cfg+"/"+name), name)
+		}
+	})
 }
 
 func TestPiRuntimeBootstrap_AgentNameMismatch(t *testing.T) {

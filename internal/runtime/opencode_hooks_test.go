@@ -258,6 +258,44 @@ func TestOpenCodeBootstrapHookPlan(t *testing.T) {
 	assert.Contains(t, hookEnv, `"FULLSEND_TRACE_ID":"trace-id"`)
 }
 
+// The agent definition and the hook adapter go up in one archive and one exec,
+// after the hook directories are reset. With hooks on, the hook scripts'
+// archive (installHookScripts) is the only other one.
+func TestOpenCodeBootstrapFilesInOneUpload(t *testing.T) {
+	r := OpenCodeRuntime{}
+	for name, tc := range map[string]struct {
+		input func(sb string) BootstrapInput
+		want  int
+	}{
+		"no hooks": {func(sb string) BootstrapInput {
+			return bootstrapInput{sandboxName: sb, agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef)}
+		}, 1},
+		"hooks": {func(sb string) BootstrapInput {
+			return hooksBootstrapInput{
+				bootstrapInput: bootstrapInput{sandboxName: sb, agentName: "triage", agentPath: writeAgentFile(t, openCodeTestAgentDef)},
+				hooks:          security.SandboxHookConfig{},
+			}
+		}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sb := openCodeTestSandbox(t)
+			work := t.TempDir()
+			logPath := filepath.Join(work, "log")
+			store := filepath.Join(work, "store")
+			fakeOpenshellOpenCode(t, logPath, store)
+
+			require.NoError(t, r.Bootstrap(tc.input(sb)))
+
+			uploads, extracts := bootstrapFilesUploads(readFileString(t, logPath))
+			assert.Equal(t, tc.want, uploads)
+			assert.Equal(t, tc.want, extracts)
+			assert.NotEmpty(t, storedUpload(t, store, r.openCodeAgentPath("triage")))
+			assert.Equal(t, openCodeHookAdapter, storedUpload(t, store, r.openCodeHooksExtensionPath()))
+			assert.Equal(t, os.FileMode(0o600), storedUploadMode(t, store, r.openCodeAgentPath("triage")))
+		})
+	}
+}
+
 func TestReadOpenCodeTraceID(t *testing.T) {
 	work := t.TempDir()
 	fakeOpenshellOpenCode(t, filepath.Join(work, "log"), filepath.Join(work, "store"))
@@ -299,7 +337,7 @@ func TestOpenCodeBootstrapHookFailure(t *testing.T) {
 		{"rm -rf -- '/sandbox/opencode-config/plugins'", "resetting OpenCode hook plugins"},
 		{"rm -rf -- '/sandbox/opencode-config/agent'", "clearing OpenCode bootstrap overrides"},
 		{"OpenCode plugin SDK missing", "preparing OpenCode plugin SDK cache"},
-		{"'/sandbox/opencode-config/plugins/fullsend-hooks.ts'", "installing OpenCode hook adapter"},
+		{"'/sandbox/opencode-config/plugins/fullsend-hooks.ts'", "installing OpenCode agent definition and hook adapter"},
 		{"refusing to run unhooked", "verifying OpenCode hooks before agent verification"},
 		{"debug agent", "opencode debug agent"},
 	} {
