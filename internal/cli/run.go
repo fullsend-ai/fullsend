@@ -606,36 +606,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		return err
 	}
 
-	// Resolve runner secrets the trusted config selects from Vault
-	// (ADR 0155) before any consumer reads them. With no Vault selection
-	// this makes no network request and native delivery is unchanged.
-	var secretCfg config.ConfigReader
-	if orgCfg != nil {
-		secretCfg = orgCfg
-	}
-	vaultValues, err := resolveVaultRunnerSecrets(ctx, secretCfg, forgePlatform)
-	if err != nil {
-		printer.StepFail("Failed to resolve Vault-backed runner secrets")
-		return err
-	}
-	// A Vault-supplied bundle replaces the native one, so the native
-	// contents are neither parsed nor required to be valid then.
-	var runnerSecrets map[string]string
-	if _, vaultBundle := vaultValues[forge.SecretGitHubRunnerSecrets]; !vaultBundle {
-		runnerSecrets, err = nativeBundle.parse()
-		if err != nil {
-			printer.StepFail("Invalid runner secrets bundle")
-			return err
-		}
-	}
-	if len(vaultValues) > 0 {
-		runnerSecrets, err = applyVaultRunnerSecrets(vaultValues, runnerSecrets)
-		if err != nil {
-			printer.StepFail("Invalid Vault-backed runner secret")
-			return err
-		}
-		printer.StepDone("Resolved runner secrets from Vault: " + strings.Join(sortedStringKeys(vaultValues), ", "))
-	}
 	// Fallback for absent config; EnsureDefaultAllowedRemoteResources
 	// handles the omitted-field case when a config is present.
 	orgAllowlist := config.DefaultAllowedRemoteResources()
@@ -726,6 +696,65 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	workItemEnv, err := resolveWorkItemIdentity(eventMap, sOpts.trackerSource, forgePlatform, os.Getenv)
 	if err != nil {
 		return err
+	}
+
+	// The dispatch workflows and the Jira poller check the kill switch
+	// before they start a run; checking it here too stops a run on any path
+	// that reaches fullsend run (#5416). Status routing is known by now, but
+	// the regular status notifier is not set up yet, so report the stop here.
+	killSwitch := orgCfg != nil && orgCfg.IsKillSwitchActive()
+	if !killSwitch {
+		// Runtime selection reads its own config (loadRunConfig), which can
+		// be the sibling .fullsend/ config when --fullsend-dir has no
+		// config.yaml: honor a switch there too. One that cannot be loaded
+		// stops the run here, as runtime selection would.
+		rc, rcErr := loadRunConfig(orgConfigPath)
+		if rcErr != nil {
+			printer.StepFail("Failed to load config.yaml")
+			return rcErr
+		}
+		killSwitch = rc.perRepo != nil && rc.perRepo.IsKillSwitchActive()
+	}
+	if killSwitch {
+		printer.StepFail("Kill switch is active — all agent dispatch halted")
+		killErr := errors.New("kill switch active; set kill_switch: false in config.yaml to resume")
+		// Like the run's other status comments, this one takes its settings
+		// from the config in --fullsend-dir.
+		reportRunStoppedEarly(ctx, agentName, absFullsendDir, forgePlatform, sOpts, killErr.Error(), "Kill switch stop", printer)
+		return killErr
+	}
+
+	// Resolve runner secrets the trusted config selects from Vault
+	// (ADR 0155) before any consumer reads them, and after the kill switch
+	// check, so a stopped run makes no Vault request. With no Vault
+	// selection this makes no network request and native delivery is
+	// unchanged.
+	var secretCfg config.ConfigReader
+	if orgCfg != nil {
+		secretCfg = orgCfg
+	}
+	vaultValues, err := resolveVaultRunnerSecrets(ctx, secretCfg, forgePlatform)
+	if err != nil {
+		printer.StepFail("Failed to resolve Vault-backed runner secrets")
+		return err
+	}
+	// A Vault-supplied bundle replaces the native one, so the native
+	// contents are neither parsed nor required to be valid then.
+	var runnerSecrets map[string]string
+	if _, vaultBundle := vaultValues[forge.SecretGitHubRunnerSecrets]; !vaultBundle {
+		runnerSecrets, err = nativeBundle.parse()
+		if err != nil {
+			printer.StepFail("Invalid runner secrets bundle")
+			return err
+		}
+	}
+	if len(vaultValues) > 0 {
+		runnerSecrets, err = applyVaultRunnerSecrets(vaultValues, runnerSecrets)
+		if err != nil {
+			printer.StepFail("Invalid Vault-backed runner secret")
+			return err
+		}
+		printer.StepDone("Resolved runner secrets from Vault: " + strings.Join(sortedStringKeys(vaultValues), ", "))
 	}
 
 	composeOpts := newRunComposeOpts(absFullsendDir, policy, forgePlatform, orgAllowlist, rFlags.treeFetcher, composeGitToken, eventMap, orgCfg)
