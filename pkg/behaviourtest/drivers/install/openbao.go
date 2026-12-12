@@ -45,6 +45,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/vaultsecrets"
+	"github.com/fullsend-ai/fullsend/internal/workflowcmd"
 )
 
 const (
@@ -129,9 +130,10 @@ var (
 )
 
 // annotationOut is where StartVaultServer prints its GitHub Actions
-// annotation: the process's stdout, replaceable in tests. An annotation
-// must start at column 0 of its own line, so it is never printed
-// through t.Logf or a scenario logger, which indent their output.
+// annotation: the process's stdout, replaceable in tests. The runner
+// reads a line as a workflow command only when it starts with "::"
+// after any leading whitespace, so the annotation is never printed
+// through t.Logf or a scenario logger, which prefix their output.
 var annotationOut io.Writer = os.Stdout
 
 // openBaoAuditedHeaders are the W3C trace context headers the audit
@@ -353,9 +355,10 @@ func (b *openBao) skipUnavailableTunnel(failure string) (skip string, ok bool) {
 	}
 	skip = fmt.Sprintf("the Cloudflare quick-tunnel service is unavailable from this runner (%s); Vault scenarios skipped", failure)
 	b.logf("[openbao] %s", skip)
-	// The leading newline keeps the annotation at column 0 even when
-	// other output left the current line unfinished.
-	_, _ = fmt.Fprintf(annotationOut, "\n::warning title=%s::%s\n", openBaoSkipAnnotationTitle, skip)
+	// The leading newline puts the annotation on a line of its own even
+	// when other output left the current line unfinished. A failed
+	// write only loses the annotation; the skip reason is logged above.
+	_, _ = fmt.Fprintf(annotationOut, "\n::warning title=%s::%s\n", openBaoSkipAnnotationTitle, workflowcmd.SanitizeAnnotation(skip))
 	return skip, true
 }
 
@@ -673,11 +676,21 @@ func (b *openBao) request(ctx context.Context, method, path, token string, body 
 // after openBaoTunnelServiceRetryDelay, replaced once; the replacement
 // is one of the tunnelAttempts. A second service failure, one on the
 // last attempt, or any other failure, such as an unexpected hostname,
-// is logged with the container's output and returned at once.
+// is logged with the container's output and returned at once. Once a
+// service failure was retried, every later failure is returned joined
+// with it, so a start that began with a service failure stays a
+// service failure (infrastructure, and a skip in auto mode) even when
+// the replacement tunnel stalls or fails in another way.
 func (b *openBao) startTunnel(ctx context.Context, metricsPort int) (string, error) {
 	metricsURL := fmt.Sprintf("http://127.0.0.1:%d", metricsPort)
 	attempts := max(b.tunnelAttempts, 1)
-	serviceRetried := false
+	var serviceErr error
+	fail := func(err error) (string, error) {
+		if serviceErr != nil {
+			return "", fmt.Errorf("%w (after an earlier quick-tunnel service failure: %w)", err, serviceErr)
+		}
+		return "", err
+	}
 	for attempt := 1; ; attempt++ {
 		b.tunnelUp = true
 		if out, err := b.run(ctx, nil, "podman", "run", "-d",
@@ -688,7 +701,7 @@ func (b *openBao) startTunnel(ctx context.Context, metricsPort int) (string, err
 			"--metrics", fmt.Sprintf("127.0.0.1:%d", metricsPort),
 			"--url", b.localURL,
 		); err != nil {
-			return "", fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out)))
+			return fail(fmt.Errorf("starting tunnel container: %w: %s", err, strings.TrimSpace(string(out))))
 		}
 		host, err := b.awaitTunnel(ctx, metricsURL)
 		if err == nil {
@@ -697,23 +710,24 @@ func (b *openBao) startTunnel(ctx context.Context, metricsPort int) (string, err
 		b.logTunnelOutput(attempt, attempts)
 		_, serviceFailed := quickTunnelServiceUnavailable(err)
 		switch {
-		case serviceFailed && !serviceRetried && attempt < attempts:
-			serviceRetried = true
+		case serviceFailed && serviceErr == nil && attempt < attempts:
+			serviceErr = err
+			b.logf("[openbao] cloudflared quick tunnel attempt %d of %d hit a quick-tunnel service failure; replacing the tunnel once after %s: %v", attempt, attempts, openBaoTunnelServiceRetryDelay, err)
 		case !errors.Is(err, errOpenBaoPollTimeout):
-			return "", err
+			return fail(err)
 		case attempt >= attempts:
-			return "", fmt.Errorf("%w (%d attempts)", err, attempts)
+			return fail(fmt.Errorf("%w (%d attempts)", err, attempts))
+		default:
+			b.logf("[openbao] cloudflared quick tunnel attempt %d of %d failed: %v; retrying with a new tunnel", attempt, attempts, err)
 		}
-		b.logf("[openbao] cloudflared quick tunnel attempt %d of %d failed: %v; retrying with a new tunnel", attempt, attempts, err)
 		if out, err := b.run(ctx, nil, "podman", "rm", "-f", b.tunnelName); err != nil &&
 			!strings.Contains(strings.ToLower(string(out)), "no such container") {
-			return "", fmt.Errorf("removing stalled tunnel container %s: %w: %s", b.tunnelName, err, strings.TrimSpace(string(out)))
+			return fail(fmt.Errorf("removing stalled tunnel container %s: %w: %s", b.tunnelName, err, strings.TrimSpace(string(out))))
 		}
 		b.tunnelUp = false
 		if serviceFailed {
-			b.logf("[openbao] waiting %s before the new tunnel, after the quick-tunnel service failure", openBaoTunnelServiceRetryDelay)
 			if err := b.sleep(ctx, openBaoTunnelServiceRetryDelay); err != nil {
-				return "", fmt.Errorf("waiting to retry the quick tunnel: %w", err)
+				return fail(fmt.Errorf("waiting to retry the quick tunnel: %w", err))
 			}
 		}
 	}

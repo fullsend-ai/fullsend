@@ -824,7 +824,7 @@ everything else stays `scenario` — never retried, never masked.
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
 | `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
-| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one new quick tunnel; a second service failure ends the start. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row does not apply: as a stopgap until the server uses a named tunnel ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
+| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts; after that, the start fails as a service failure however it ends. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap until the server uses a named tunnel ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
 | A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as the shared-lock init commit or a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
 | A step-time mutation blocked by the lease guard because the scenario's leased slot was taken over mid-run; the guard fails closed before any write, and the retried scenario allocates a fresh slot. Provisioning-time lease races (see below) stay `scenario` | `behaviourfail.Mark` on the steps' `errLeaseLost` (`verifyLease` in `pkg/behaviourtest/steps/lease_guard.go`) |
@@ -1388,41 +1388,51 @@ instead of a skip, or `false` to turn the scenarios off.
 
 The Cloudflare quick-tunnel service can be unavailable from GitHub-hosted
 runners for long stretches: it rate-limits the tunnel (`error code: 1015`) or
-returns no tunnel ID. When the tunnel container logs either failure, `Start`
-removes the tunnel, waits 15 seconds and starts one new quick tunnel. A second
-service failure ends the start. A tunnel that stalls without either line is
-still retried up to 3 times, each attempt given 2 minutes. If the service
-failure survives the retry:
+returns no tunnel ID. `Start` tries up to 3 quick tunnels in total, each given
+2 minutes:
+
+- A tunnel that stalls without either line is replaced at once.
+- When the tunnel container logs either failure, `Start` removes the tunnel,
+  waits 15 seconds and starts one replacement tunnel. The replacement counts
+  toward the 3 attempts, so a service failure on the last attempt is not
+  retried.
+- Once a service failure has been retried, the start counts as a service
+  failure however it ends: a second service failure, a stall on the
+  remaining attempts, or any other error.
+
+When the start fails with a service failure:
 
 - In auto mode (`BEHAVIOUR_OPENBAO` unset, what CI uses), `StartVaultServer`
-  stops the server and its containers and returns a skip reason such as
-  `the Cloudflare quick-tunnel service is unavailable from this runner (rate
-  limited); Vault scenarios skipped`. Every Vault scenario of the feature
-  skips with that reason. The suite prints one
+  makes sure the server and tunnel containers are removed and returns a skip
+  reason such as `the Cloudflare quick-tunnel service is unavailable from this
+  runner (rate limited); Vault scenarios skipped`. Every Vault scenario of the
+  feature skips with that reason. The suite prints one
   `::warning title=Vault scenarios skipped::<reason>` annotation per feature
-  to stdout, so the skip shows on the workflow run summary.
+  to stdout, so the skip shows on the workflow run summary. If the containers
+  cannot be removed, there is no skip: the `infrastructure` error is returned
+  with the server, so job cleanup can retry `Stop`.
 - With `BEHAVIOUR_OPENBAO=true`, the failure is returned as an
   `infrastructure` error, as listed in the
   [infrastructure table](#failure-classification-and-infrastructure-retry).
 
 This skip is a stopgap until the server is reached through a named tunnel
 ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)). While it is
-in place, a run whose quick tunnel fails passes without checking Vault, and the
-annotation is the only sign that the Vault scenarios were skipped.
+in place, a run whose quick-tunnel service fails can pass without checking
+Vault. The annotation is the only sign on the workflow run summary that the
+Vault scenarios were skipped.
 
 `features/platform/vault-runner-secrets.feature` exercises the server. Its
 steps live in `pkg/behaviourtest/steps/vault.go`:
 
 - `Given the Vault test server is running` binds the feature's server to the
   scenario. The registry is keyed by feature file. The first scenario of a
-  feature starts the server, and the feature's later scenarios reuse it. A
-  failed start is remembered, so later scenarios do not retry it.
+  feature starts the server, and the feature's later scenarios reuse it.
   `steps.StopVaultServers`, registered with `t.Cleanup` in the suite runner,
   stops every server at job cleanup. The step skips the scenario when
   `BEHAVIOUR_OPENBAO` disables the Vault scenarios, when a prerequisite is
   missing in auto mode, or when the quick-tunnel service is unavailable in
-  auto mode. A skip is remembered like a failed start, so the server is not
-  started again for the feature's later scenarios.
+  auto mode. A failed start or a skip is remembered, so later scenarios do not
+  start the server again.
 - `the Vault test server holds a synthetic "<NAME>"` stores a random value
   shaped for the secret's consumer, under a per-scenario prefix.
   `the trusted base configuration selects the Vault test server for "<NAME>"`

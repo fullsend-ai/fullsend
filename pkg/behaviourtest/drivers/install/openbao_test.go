@@ -147,8 +147,13 @@ func TestNewOpenBao_Defaults(t *testing.T) {
 	assert.Equal(t, openBaoTunnelAttempts, b.tunnelAttempts)
 	assert.Equal(t, openBaoTunnelTimeout, b.tunnelTimeout)
 	assert.NotNil(t, b.sleep)
+	// The per-attempt tunnel log reads (openBaoTunnelLogWait each) are
+	// not counted: they normally return at once and are not bounded by
+	// the start context. If a slow read pushes the start past its
+	// budget after a service failure, the error stays a service failure
+	// (TestOpenBaoStart_ServiceFailureIdentitySurvivesLaterFailures).
 	assert.LessOrEqual(t, b.readyTimeout+time.Duration(b.tunnelAttempts)*b.tunnelTimeout+openBaoTunnelServiceRetryDelay, openBaoStartTimeout,
-		"the API wait, every tunnel attempt and the service-failure delay fit in the start budget")
+		"the API wait, every tunnel attempt and the service-failure delay fit in the start budget (log reads excluded)")
 	assert.Empty(t, b.Address())
 }
 
@@ -699,8 +704,8 @@ func TestOpenBaoStart_RateLimitedTunnelRetriesOnce(t *testing.T) {
 		"each tunnel's output is logged once, and the retry message quotes the first failure")
 	assert.Contains(t, joined, b.tunnelName+" output after attempt 1 of 3:\n")
 	assert.Contains(t, joined, b.tunnelName+" output after attempt 2 of 3:\n")
-	assert.Equal(t, 1, strings.Count(joined, "retrying with a new tunnel"))
-	assert.Contains(t, joined, "waiting 15s before the new tunnel")
+	assert.Equal(t, 1, strings.Count(joined, "replacing the tunnel once after 15s"))
+	assert.NotContains(t, joined, "retrying with a new tunnel", "the stall message is not used for a service failure")
 }
 
 func TestOpenBaoStart_NoTunnelIDRetriesOnce(t *testing.T) {
@@ -811,7 +816,10 @@ func TestQuickTunnelServiceUnavailable(t *testing.T) {
 // Cloudflare always rate-limits. With failServerRemoval, removing the
 // OpenBao container always fails. It returns the server's handle and
 // the annotation output alongside StartVaultServer's results.
-func startVaultServerTunnelDown(t *testing.T, mode string, failServerRemoval bool) (*openBao, *fakePodman, string, VaultServer, string, error) {
+// startVaultServerTunnelDown runs StartVaultServer against quick tunnels
+// Cloudflare always rate-limits. serverRemovalFailures is how many times
+// removing the OpenBao container fails: 0 never, -1 every time.
+func startVaultServerTunnelDown(t *testing.T, mode string, serverRemovalFailures int) (*openBao, *fakePodman, string, VaultServer, string, error) {
 	t.Helper()
 	prevEnv, prevLook, prevNew, prevOut := getenvFunc, lookPathFunc, newOpenBaoFunc, annotationOut
 	t.Cleanup(func() { getenvFunc, lookPathFunc, newOpenBaoFunc, annotationOut = prevEnv, prevLook, prevNew, prevOut })
@@ -828,10 +836,13 @@ func startVaultServerTunnelDown(t *testing.T, mode string, failServerRemoval boo
 	var out strings.Builder
 	annotationOut = &out
 	b, p, _ := newRateLimitedTunnelBao(t)
-	if failServerRemoval {
+	if serverRemovalFailures != 0 {
 		run := b.run
 		b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
-			if strings.Join(args, " ") == "rm -f "+b.containerName {
+			if strings.Join(args, " ") == "rm -f "+b.containerName && serverRemovalFailures != 0 {
+				if serverRemovalFailures > 0 {
+					serverRemovalFailures--
+				}
 				_, _ = p.run(ctx, env, name, args...)
 				return []byte("storage busy"), errors.New("exit status 1")
 			}
@@ -849,13 +860,13 @@ func startVaultServerTunnelDown(t *testing.T, mode string, failServerRemoval boo
 // package.
 func StartVaultServerTunnelDownForTest(t *testing.T, mode string) (VaultServer, string, error) {
 	t.Helper()
-	_, _, _, server, skip, err := startVaultServerTunnelDown(t, mode, false)
+	_, _, _, server, skip, err := startVaultServerTunnelDown(t, mode, 0)
 	return server, skip, err
 }
 
 func TestStartVaultServer_TunnelServiceDown(t *testing.T) {
 	t.Run("auto mode skips", func(t *testing.T) {
-		b, p, annotations, server, skip, err := startVaultServerTunnelDown(t, "", false)
+		b, p, annotations, server, skip, err := startVaultServerTunnelDown(t, "", 0)
 		require.NoError(t, err)
 		assert.Nil(t, server)
 		assert.Equal(t, "the Cloudflare quick-tunnel service is unavailable from this runner (rate limited); Vault scenarios skipped", skip)
@@ -867,10 +878,20 @@ func TestStartVaultServer_TunnelServiceDown(t *testing.T) {
 
 		assert.Equal(t, 1, strings.Count(annotations, "::warning"), "the annotation is printed once")
 		assert.Contains(t, annotations, "\n::warning title=Vault scenarios skipped::"+skip+"\n",
-			"the annotation is on a line of its own at column 0")
+			"the annotation is on a line of its own")
+	})
+	t.Run("auto mode skips when the cleanup retry succeeds", func(t *testing.T) {
+		b, p, annotations, server, skip, err := startVaultServerTunnelDown(t, "", 1)
+		require.NoError(t, err)
+		assert.Nil(t, server)
+		assert.NotEmpty(t, skip)
+		assert.False(t, b.cleanupPending(), "the retried Stop removed every container")
+		assert.Equal(t, 2, countContaining(p.joined(), "podman rm -f "+b.containerName),
+			"Start's cleanup failed once, the skip's Stop removed it")
+		assert.Equal(t, 1, strings.Count(annotations, "::warning"))
 	})
 	t.Run("auto mode keeps the handle when cleanup fails", func(t *testing.T) {
-		b, _, annotations, server, skip, err := startVaultServerTunnelDown(t, "", true)
+		b, _, annotations, server, skip, err := startVaultServerTunnelDown(t, "", -1)
 		require.Error(t, err)
 		assert.True(t, behaviourfail.Is(err))
 		assert.Empty(t, skip)
@@ -879,7 +900,7 @@ func TestStartVaultServer_TunnelServiceDown(t *testing.T) {
 		assert.Empty(t, annotations, "no skip, no annotation")
 	})
 	t.Run("required mode fails", func(t *testing.T) {
-		b, _, annotations, server, skip, err := startVaultServerTunnelDown(t, "true", false)
+		b, _, annotations, server, skip, err := startVaultServerTunnelDown(t, "true", 0)
 		require.Error(t, err)
 		assert.Nil(t, server)
 		assert.Empty(t, skip)
@@ -931,6 +952,58 @@ func TestQuickTunnelServiceFailed(t *testing.T) {
 		require.NoError(t, err, "a failed read leaves the wait to its timeout")
 		assert.Nil(t, out)
 		assert.Equal(t, []string{"podman", "logs", "--tail", cloudflaredScanLines, "bt-tunnel"}, got)
+	})
+}
+
+// TestOpenBaoStart_ServiceFailureIdentitySurvivesLaterFailures pins that
+// once a service failure was retried, a later failure of another kind
+// is returned joined with it, so the start stays an infrastructure
+// service failure (and a skip in auto mode).
+func TestOpenBaoStart_ServiceFailureIdentitySurvivesLaterFailures(t *testing.T) {
+	assertServiceFailure := func(t *testing.T, err error) {
+		t.Helper()
+		require.Error(t, err)
+		var infra *behaviourfail.InfraError
+		require.ErrorAs(t, err, &infra)
+		assert.Equal(t, quickTunnelRateLimitReason, infra.Reason)
+		failure, ok := quickTunnelServiceUnavailable(fmt.Errorf("starting OpenBao: %w", err))
+		assert.True(t, ok, "StartVaultServer still sees a quick-tunnel service failure")
+		assert.Equal(t, "rate limited", failure)
+		assert.Contains(t, err.Error(), "after an earlier quick-tunnel service failure")
+	}
+
+	t.Run("replacement tunnels stall", func(t *testing.T) {
+		b, p, _ := newStalledTunnelBao(t, 0)
+		sleeps := recordSleeps(b)
+		run := b.run
+		tunnels := 0
+		b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, cloudflaredImage) {
+				tunnels++
+			}
+			if tunnels == 1 && strings.HasPrefix(joined, "logs --tail") {
+				_, _ = p.run(ctx, env, name, args...)
+				return []byte(quickTunnelRateLimitLine + "\n"), nil
+			}
+			return run(ctx, env, name, args...)
+		}
+		err := b.Start(context.Background())
+		assertServiceFailure(t, err)
+		assert.ErrorIs(t, err, errOpenBaoPollTimeout, "the last attempt's stall is kept too")
+		assert.Equal(t, 3, countContaining(p.joined(), cloudflaredImage), "the stalls still use every attempt")
+		assert.Len(t, *sleeps, 1, "only the service failure is delayed")
+	})
+
+	t.Run("removing the failed tunnel fails", func(t *testing.T) {
+		b, p, _ := newRateLimitedTunnelBao(t)
+		recordSleeps(b)
+		p.failOn = "rm -f bt-openbao-tunnel-"
+		p.failOut = "storage busy"
+		err := b.Start(context.Background())
+		assertServiceFailure(t, err)
+		require.ErrorContains(t, err, "removing stalled tunnel container "+b.tunnelName)
+		assert.Equal(t, 1, countContaining(p.joined(), cloudflaredImage))
 	})
 }
 
