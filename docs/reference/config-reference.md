@@ -304,7 +304,13 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   [Codex › Child models](../runtimes/codex.md#child-models). On Claude Code,
   a block with a live entry registers each persona as a Claude Code agent
   with the runner-resolved model; see
-  [Claude Code › Models](../runtimes/claude.md#models).
+  [Claude Code › Models](../runtimes/claude.md#models). On Claude Code a
+  key that names no persona, or a `default` for an agent whose skills
+  register no persona, fails the run before the sandbox is created.
+  Personas are the `sub-agents/*.md` files in the agent's skills, and not
+  every built-in agent has them, so do not copy a `subagents` block from
+  one agent to another without checking. `repos install` does not check
+  this yet.
 - **`trigger`** — A [CEL trigger](../guides/user/cel-triggers-reference.md)
   (a boolean over the normalized `event`). It decides routing for the
   built-in review, retro, triage and prioritize agents only: on one of those
