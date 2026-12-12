@@ -825,6 +825,23 @@ const (
 	claudeNonessentialSettings   = `{"env":{"` + claudeNonessentialTrafficEnv + `":"1"}}`
 )
 
+// claudeHeadlessDeniedTools are the session-scheduling tools every run denies
+// with --disallowedTools (#9231). They only make sense in an interactive
+// session: in a one-shot --print run a pending ScheduleWakeup keeps the
+// process alive after the final result until the wakeup fires. A
+// command-line deny removes them from the model's tool list whatever the
+// agent definition's tools: or the repository's permissions allow, so an
+// agent definition without its own disallowedTools: is covered too.
+var claudeHeadlessDeniedTools = []string{
+	"ScheduleWakeup",
+	"CronCreate",
+	"CronDelete",
+	"CronList",
+	"Monitor",
+	"RemoteTrigger",
+	"PushNotification",
+}
+
 // buildRunCommand renders the in-sandbox command line. When sandbox hooks are
 // enabled (params.HooksSettingsPath set), the launch refuses to start claude
 // unless hooks.json and the hook scripts still match the runner-held digests
@@ -896,6 +913,9 @@ func buildRunCommandWithDigests(params RunParams, hookDigests claudeHookDigests)
 		// exported value.
 		parts = append(parts, "--settings "+shellQuote(claudeNonessentialSettings))
 	}
+	// The option takes a variadic list, so it is followed by another flag,
+	// never by the positional prompt.
+	parts = append(parts, "--disallowedTools "+shellQuote(strings.Join(claudeHeadlessDeniedTools, ",")))
 
 	if params.Debug != "" {
 		parts = append(parts, fmt.Sprintf("--debug-file '%s/%s'", sandbox.SandboxWorkspace, claudeDebugLog))
