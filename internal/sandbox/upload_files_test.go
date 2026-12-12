@@ -125,6 +125,41 @@ func TestUploadFiles_ArchiveIsNotCompressed(t *testing.T) {
 	assert.Equal(t, "ustar", string(b[257:262]), "the upload is a plain tar archive")
 }
 
+// TestUploadFiles_ModesSurviveRestrictiveUmask runs the sandbox command under
+// a umask that would strip group and other bits from the archived modes.
+func TestUploadFiles_ModesSurviveRestrictiveUmask(t *testing.T) {
+	src := t.TempDir()
+	local := filepath.Join(src, "local.txt")
+	require.NoError(t, os.WriteFile(local, []byte("local"), 0o660))
+	require.NoError(t, os.Chmod(local, 0o660))
+
+	bin := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$2\" = upload ]; then cp -- \"$5\" \"$6\"; exit $?; fi\n" +
+		"if [ \"$2\" = exec ]; then for last; do :; done; umask 0077; sh -c \"$last\"; exit $?; fi\n" +
+		"exit 1\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	root := t.TempDir()
+	require.NoError(t, UploadFiles("test", []FileUpload{
+		{LocalPath: local, RemotePath: root + "/local.txt"},
+		{Data: []byte("x"), RemotePath: root + "/new/exec.sh", Mode: 0o755},
+		{Data: []byte("y"), RemotePath: root + "/data.txt", Mode: 0o664},
+	}))
+
+	perm := func(p string) os.FileMode {
+		t.Helper()
+		fi, err := os.Lstat(p)
+		require.NoError(t, err, p)
+		return fi.Mode().Perm()
+	}
+	assert.Equal(t, os.FileMode(0o660), perm(root+"/local.txt"), "a local file keeps its mode")
+	assert.Equal(t, os.FileMode(0o755), perm(root+"/new/exec.sh"), "an explicit Mode is not narrowed")
+	assert.Equal(t, os.FileMode(0o664), perm(root+"/data.txt"), "an explicit Mode is not narrowed")
+	assert.Equal(t, os.FileMode(0o700), perm(root+"/new"), "created parents still follow the caller's umask")
+}
+
 func TestUploadFiles_DirectoryDestinationFails(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "taken")

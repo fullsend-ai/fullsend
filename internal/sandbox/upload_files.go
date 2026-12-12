@@ -109,7 +109,11 @@ func uploadFilesCommand(remoteTar, stage string, dests []string) string {
 	}
 	steps := []string{
 		"mkdir -m 700 -- " + shellQuote(stage),
-		fmt.Sprintf("tar -xf %s -C %s", shellQuote(remoteTar), shellQuote(stage)),
+		// tar applies the umask to a member's archived mode when it runs as a
+		// non-root user, so clear it in a subshell: the members land in the
+		// private staging directory with exactly the mode the archive holds,
+		// and mkdir -p below still creates parents under the caller's umask.
+		fmt.Sprintf("(umask 0 && tar -xf %s -C %s)", shellQuote(remoteTar), shellQuote(stage)),
 		"mkdir -p -- " + strings.Join(parents, " "),
 	}
 	for i, dest := range dests {
