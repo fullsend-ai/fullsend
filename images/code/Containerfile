@@ -9,6 +9,12 @@
 # #6464), jq, gitleaks, tirith, pre-commit, and gitlint.
 # See images/sandbox/Containerfile in fullsend-ai/fullsend for the base definition.
 #
+# Layer order: steps run from least to most frequently bumped (CA bundle and
+# git config, Go, lychee, gitsign, scan-secrets, then gopls), so a pin bump
+# rebuilds only its own layer and the ones after it. Keep new steps in that
+# order; see "Layer order" in images/README.md. A rebuild of the base image
+# still rebuilds every layer here.
+#
 # This image is built AUTOMATICALLY by .github/workflows/sandbox-image.yml
 # (build-code job) on every push to main that touches images/code/.
 # You can also trigger it manually via workflow_dispatch.

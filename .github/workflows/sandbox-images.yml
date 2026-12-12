@@ -140,7 +140,7 @@ jobs:
           file: images/sandbox/Containerfile
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.BASE_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          outputs: type=image,name=${{ env.BASE_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }},compression=zstd,force-compression=true,oci-mediatypes=true
           cache-from: type=gha,scope=sandbox-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=sandbox-${{ matrix.arch }}
 
@@ -404,7 +404,7 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ needs.merge-base.outputs.image-ref }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.CODE_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+          outputs: type=image,name=${{ env.CODE_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }},compression=zstd,force-compression=true,oci-mediatypes=true
           cache-from: type=gha,scope=code-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=code-${{ matrix.arch }}
 

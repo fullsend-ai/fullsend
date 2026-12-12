@@ -145,6 +145,70 @@ This builds and pushes `:dev` (and `:sha`) without touching `:latest`.
 Subsequent PR builds on the feature branch can then resolve the `:dev`
 base image for both platforms.
 
+## Layer order
+
+Each `RUN`/`COPY` step is one image layer. Changing a step rebuilds that
+layer and every layer after it, and consumers then download each rebuilt
+layer again, even when its files did not change. To keep that cost low,
+the Containerfiles order their steps from least to most frequently
+changed. Among steps that change about as often, the larger one goes first.
+Each tool installs in its own step, so a bump of one tool does not rebuild
+the tools before it.
+
+| Image | Order (first to last) |
+|-------|-----------------------|
+| `fullsend-runner` | ProtectAI model, dnf base packages, gcloud, gh, gitleaks, Go, pip tools, ONNX Runtime, OpenShell CLI, `fullsend` binary |
+| `fullsend-sandbox` | apt base packages, pip tools, gitleaks, acli, ripgrep + fd, tirith, Codex, OpenCode + SDK, pi, pi extensions, Claude Code |
+| `fullsend-code` | CA bundle and git config, Go, lychee, gitsign, scan-secrets, gopls |
+
+The order follows how often each pin has been bumped (Claude Code and
+OpenShell most often). When you add a step, put it after the steps that
+change less often than it does.
+
+The runner's ProtectAI model is one ~740 MB file, the largest layer, and
+cannot be split across layers. Its pin rarely moves, so it is the first step
+of the runtime stage, before the dnf packages: no tool bump rebuilds it. It
+uses only the base image's own `curl`, `mkdir` and `sha256sum`, so
+it does not depend on the dnf step.
+
+Order cannot help with two cases. A base image digest bump rebuilds every
+layer in that image. Any rebuild of `fullsend-sandbox` also rebuilds every
+layer of `fullsend-code`, which is built `FROM` it.
+
+## Layer compression
+
+The images are published with zstd layers. gzip decompresses on one
+thread, so pulling the gzip-layered runner image was limited by CPU rather
+than bandwidth (#10215). The pushing image exporters in
+`.github/workflows/runner-image.yml` and
+`.github/workflows/sandbox-images.yml` set
+`compression=zstd,force-compression=true,oci-mediatypes=true`.
+`force-compression=true` makes BuildKit recompress layers it restores from
+the gha cache, which are stored gzip, and zstd layers need OCI media types.
+
+Because the images ship zstd layers (`application/vnd.oci.image.layer.v1.tar+zstd`),
+every consumer that pulls them must support that media type. A runtime that
+does not will fail the pull. Minimum versions:
+
+| Consumer | zstd layers |
+|----------|-------------|
+| Podman, Buildah, Skopeo, CRI-O (containers/image + containers/storage) | Podman 4.0 or newer |
+| Docker Engine | 23.0 or newer |
+| containerd (for example Kubernetes nodes) | 1.5 or newer |
+
+The fullsend consumers already meet these minimums. GitLab runner VMs from
+[`hack/gitlab-runner-vm/`](../hack/gitlab-runner-vm/) run Fedora 43
+(Podman 5.x), and GitHub-hosted `ubuntu-24.04` runners ship Podman 4.9 and
+Docker Engine newer than 23.0.
+
+`zstd:chunked` layers are valid zstd streams with an extra file index.
+Every runtime above can pull them, but it downloads each layer whole.
+Fetching only the files that changed (a partial pull) needs Podman with
+`enable_partial_images = "true"` under `[storage.options.pull_options]` in
+`storage.conf`. BuildKit cannot write `zstd:chunked`, so it needs an
+extra post-build step (for example `skopeo copy --dest-compress-format
+zstd:chunked` or `podman push --compression-format zstd:chunked`).
+
 ## Supply chain security
 
 Every binary downloaded during the build is **version-pinned** and
