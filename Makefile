@@ -3,6 +3,7 @@
        go-build go-test go-fmt go-vet go-tidy generate-compat-matrix \
        lint-md-links script-test test ci-local \
        behaviour-test playback-test behaviour-test-unit \
+       forgejo-local-up forgejo-local-down forgejo-local-reset forgejo-local-behaviour-test \
        wasm-build wasm-stage wasm-stage-traced mint-cf-worker-test
 
 # Let Go automatically download the toolchain version required by go.mod.
@@ -31,6 +32,10 @@ help:
 	@echo "  behaviour-test       - Run Gherkin behaviour tests (installs fullsend per-repo; CI: OIDC mint)"
 	@echo "  playback-test        - Run @playback behaviour scenarios on the dummy-playback runtime (CI: OIDC mint)"
 	@echo "  behaviour-test-unit  - Run behaviour-tagged pkg/behaviourtest and internal/forge unit tests (mirrors lint.yml)"
+	@echo "  forgejo-local-up     - Start (or restart) the persistent local Forgejo + Runner stack and wait until ready"
+	@echo "  forgejo-local-down   - Stop the local Forgejo stack, keeping its state"
+	@echo "  forgejo-local-reset  - Remove the local Forgejo stack's state and reseed it"
+	@echo "  forgejo-local-behaviour-test - Run behaviour-test with ENVIRONMENT=forgejo-ext against the local Forgejo stack"
 	@echo "  wasm-build           - Build mintcore WASM binary and report gzip size vs Workers limits"
 	@echo "  wasm-stage           - Build and stage WASM + wasm_exec.js into CF Worker source tree"
 	@echo "  mint-cf-worker-test  - Build WASM, install deps, and run CF Worker bridge smoke tests"
@@ -338,3 +343,33 @@ behaviour-test-unit:
 	GH_TOKEN= GITHUB_TOKEN= \
 	GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false \
 	go test -race -tags behaviour ./pkg/behaviourtest/... ./internal/forge/...
+
+# Persistent local Forgejo + Forgejo Runner stack for ENVIRONMENT=forgejo-ext
+# runs (hack/forgejo-local; pinned versions and engine handling come from
+# pkg/behaviourtest/drivers/install/forgejostack). It runs on the Docker or
+# Podman engine selected by DOCKER_HOST, CONTAINER_HOST, or the default
+# sockets. Its data lives in named engine volumes and its generated local
+# credentials in FORGEJO_LOCAL_STATE_DIR (git-ignored): up keeps both, down
+# keeps both, and only reset removes them and reseeds. The behaviour suite
+# itself never starts, stops, or resets a forgejo-ext instance. See
+# docs/guides/dev/behaviour-drivers.md#local-forgejo-ext-stack.
+FORGEJO_LOCAL_STATE_DIR ?= .forgejo-local
+FORGEJO_LOCAL_PORT ?= 3917
+FORGEJO_LOCAL = go run ./hack/forgejo-local --state-dir "$(FORGEJO_LOCAL_STATE_DIR)" --port "$(FORGEJO_LOCAL_PORT)"
+
+forgejo-local-up:
+	$(FORGEJO_LOCAL) up
+
+forgejo-local-down:
+	$(FORGEJO_LOCAL) down
+
+forgejo-local-reset:
+	$(FORGEJO_LOCAL) reset
+
+# Brings the local stack up (restarting it on its kept state), then runs
+# the standard behaviour-test target with the stack's forgejo-ext settings
+# (ENVIRONMENT, BEHAVIOUR_FORGEJO_URL, BEHAVIOUR_FORGEJO_TOKEN). GODOG_TAGS
+# defaults to @forgejo, the scenarios the Forgejo drivers support.
+forgejo-local-behaviour-test: forgejo-local-up
+	set -a && . "$(abspath $(FORGEJO_LOCAL_STATE_DIR))/env" && set +a && \
+	GODOG_TAGS="$${GODOG_TAGS:-@forgejo}" $(MAKE) behaviour-test
