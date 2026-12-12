@@ -99,9 +99,10 @@ prune_unused_podman_storage() {
   fi
 }
 
-# Last-use markers for podman-prune.sh's retention of recently used runner
-# images (#10202): one file per image ID, its mtime the last use. Must match
-# podman-prune.sh's LAST_USED_DIR default.
+# Last-use markers for podman-prune.sh's retention of recently used Fullsend
+# images (#10202): runner images recorded by prepare.sh, sandbox and code
+# images by cleanup.sh. One file per image ID, its mtime the last use. Must
+# match podman-prune.sh's LAST_USED_DIR default.
 IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
 
 # Fullsend's runner image repository on GHCR. Only Fullsend's release workflow
@@ -111,24 +112,71 @@ IMAGE_LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state
 # them.
 FULLSEND_RUNNER_IMAGE_REPO="fullsend-ai/fullsend-runner"
 
+# Fullsend's image repositories on GHCR whose recently used images
+# podman-prune.sh retains (#10202): the runner image, and the sandbox images
+# the OpenShell gateway pulls for a job's agent (fullsend-sandbox and the
+# fullsend-code image built on it, ~5 GB). Only Fullsend's release workflows
+# (runner-image.yml, sandbox-images.yml) push to them. Must match
+# podman-prune.sh's RETAIN_REPOS; gateway_test.sh fails if they differ.
+FULLSEND_RETAINED_IMAGE_REPOS=(
+  "${FULLSEND_RUNNER_IMAGE_REPO}"
+  "fullsend-ai/fullsend-sandbox"
+  "fullsend-ai/fullsend-code"
+)
+
 # Record that a job just used image $1, so podman-prune.sh keeps it for the
-# next job instead of removing it once this job's container is gone (each
-# runner image is ~2 GB to re-pull). prepare.sh calls this after the pull and
-# the image's provenance check, inside the prune lock. Only images named in
-# Fullsend's runner repository are recorded, the only ones podman-prune.sh
+# next job instead of removing it once this job's containers are gone (a
+# runner image is ~2 GB to re-pull, a sandbox image ~5 GB). prepare.sh calls
+# this for the job image after its pull and provenance check, inside the
+# prune lock; cleanup.sh calls it for the job's sandbox images through
+# record_sandbox_images_last_used. Only images named in one of
+# FULLSEND_RETAINED_IMAGE_REPOS are recorded, the only ones podman-prune.sh
 # retains, so other images cannot take one of its FULLSEND_PODMAN_RETAIN_MAX
 # slots. Best effort: never fails the job stage.
 record_image_last_used() {
-  local image="$1" id
-  case "${image}" in
-    "ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}:"*|"ghcr.io/${FULLSEND_RUNNER_IMAGE_REPO}@"*) ;;
-    *) return 0 ;;
-  esac
+  local image="$1" id repo allowed=false
+  for repo in "${FULLSEND_RETAINED_IMAGE_REPOS[@]}"; do
+    case "${image}" in
+      "ghcr.io/${repo}:"* | "ghcr.io/${repo}@"*) allowed=true ;;
+    esac
+  done
+  [ "${allowed}" = "true" ] || return 0
   id=$(podman image inspect --format '{{.Id}}' -- "${image}" 2>/dev/null) || return 0
   id="${id#sha256:}"
   [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 0
   mkdir -p "${IMAGE_LAST_USED_DIR}" 2>/dev/null || return 0
   touch -- "${IMAGE_LAST_USED_DIR}/${id}" 2>/dev/null || true
+}
+
+# Record the images of this job's sandbox containers (labeled
+# openshell.managed=true by the OpenShell Podman driver, the same selection
+# reap_openshell_sandboxes uses). The gateway pulls these itself, so
+# prepare.sh never sees them.
+#
+# By the time cleanup.sh runs, `fullsend run` has normally deleted its
+# sandbox already, so the live listing alone would find nothing for a normal
+# job. With $1, the Unix time the job started (prepare.sh's state file),
+# the images also come from Podman's event log: the create event of each
+# sandbox container keeps its image after the container is gone. The query
+# reads the stored events with --stream=false and exits, rather than
+# waiting for new ones; --until would round down to a whole second and drop
+# a create in the current second. timeout bounds it. Best effort.
+record_sandbox_images_last_used() {
+  command -v podman >/dev/null 2>&1 || return 0
+  local since_epoch="${1:-}" since image
+  {
+    podman ps -a --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
+    if [[ "${since_epoch}" =~ ^[0-9]+$ ]] \
+      && since=$(date -u -d "@${since_epoch}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null); then
+      timeout 30 podman events --stream=false --since "${since}" \
+        --filter type=container --filter event=create \
+        --filter label=openshell.managed=true --format '{{.Image}}' 2>/dev/null
+    fi
+  } | sort -u | while IFS= read -r image; do
+    [ -n "${image}" ] || continue
+    record_image_last_used "${image}"
+  done
+  return 0
 }
 
 # Well-known lock serializing the hourly podman-prune.sh timer against
@@ -157,10 +205,23 @@ PODMAN_PRUNE_LOCK_FILE="${FULLSEND_PODMAN_PRUNE_LOCK_FILE:-${HOME}/.local/state/
 # `set -e`, or a signal — even if release_podman_prune_lock below is never
 # reached. That is why cleanup.sh needs no matching unlock call for
 # prepare.sh's failure paths.
+#
+# With $1, waits at most that many seconds and returns 1 without the lock
+# (and without FULLSEND_PODMAN_PRUNE_LOCK_HELD) if it is still held, for a
+# caller such as cleanup.sh that has a stage deadline to meet.
 acquire_podman_prune_lock() {
+  local wait="${1:-}"
   mkdir -p "$(dirname "${PODMAN_PRUNE_LOCK_FILE}")"
   exec {PODMAN_PRUNE_LOCK_FD}>"${PODMAN_PRUNE_LOCK_FILE}"
-  flock -x "${PODMAN_PRUNE_LOCK_FD}"
+  if [ -n "${wait}" ]; then
+    if ! flock -x -w "${wait}" "${PODMAN_PRUNE_LOCK_FD}"; then
+      exec {PODMAN_PRUNE_LOCK_FD}>&-
+      unset PODMAN_PRUNE_LOCK_FD
+      return 1
+    fi
+  else
+    flock -x "${PODMAN_PRUNE_LOCK_FD}"
+  fi
   export FULLSEND_PODMAN_PRUNE_LOCK_HELD=1
 }
 
@@ -260,10 +321,107 @@ openshell_supervisor_image() {
 FULLSEND_SOURCE_REPO="fullsend-ai/fullsend"
 FULLSEND_SOURCE_BRANCH="main"
 
+# Longest total time, in seconds, fullsend_github_get waits between attempts of
+# one request (rate-limit resets and network-error backoff together).
+FULLSEND_GITHUB_MAX_RETRY_WAIT=60
+
+# Print the value of header $2 (case-insensitive) from the header block $1, or
+# empty. Never fails.
+http_header_value() {
+  local value
+  value="$(grep -i "^$2:" <<< "$1" | head -1 | cut -d: -f2- | tr -d '[:space:]')" || true
+  printf '%s' "${value}"
+}
+
 # curl wrapper for the GitHub endpoints below. $1 is the Accept header,
-# $2 the URL (built only from validated tags and 40-hex SHAs).
+# $2 the URL (built only from validated tags and 40-hex SHAs). Prints the body
+# and returns 0 on HTTP 2xx. Returns 1 when GitHub answers 404 or 422 (no such
+# commit, tag or file), and 2 when the lookup itself failed (network error,
+# rate limit, or any other HTTP status), so callers can tell "does not exist"
+# from "could not check". On failure it prints why to stderr: curl's error, or
+# the HTTP status and, for a rate limit, the x-ratelimit-* headers and reset
+# time. curl does not retry on its own (its --retry would honor a Retry-After
+# above the budget and sleep outside it); this wrapper retries network errors
+# and HTTP 408/5xx with backoff, and a rate-limited answer (403 or 429 with
+# x-ratelimit-remaining: 0 or Retry-After; unauthenticated requests share
+# 60/hour per source IP and GitHub may answer 403) once the limit resets, all
+# within FULLSEND_GITHUB_MAX_RETRY_WAIT seconds of waiting.
 fullsend_github_get() {
-  curl -fsSL --retry 3 --retry-delay 2 --max-time 30 -H "Accept: $1" "$2"
+  local accept="$1" url="$2" tmp code curl_rc headers reason wait
+  local remaining reset retry_after reset_at rc=2 attempt=1 max_attempts=3 waited=0
+  tmp="$(mktemp -d)" || return 2
+  while :; do
+    curl_rc=0
+    code="$(curl -sSL --max-time 30 \
+      -D "${tmp}/headers" -o "${tmp}/body" -w '%{http_code}' \
+      -H "Accept: ${accept}" "${url}" 2>"${tmp}/err")" || curl_rc=$?
+    wait=""
+    if [ "${curl_rc}" -ne 0 ]; then
+      # curl's text comes from the network side: drop control characters
+      # (newlines, ESC, CR) before it reaches the log.
+      reason="$(tr '[:cntrl:]' ' ' < "${tmp}/err" 2>/dev/null | sed 's/[[:space:]]*$//')" || true
+      reason="network error (curl exit ${curl_rc}${reason:+: ${reason}})"
+      wait=$((attempt * 2))
+    else
+      case "${code}" in
+        2??)
+          cat "${tmp}/body"
+          rc=0
+          break
+          ;;
+        404 | 422)
+          reason="HTTP ${code} (not found)"
+          rc=1
+          break
+          ;;
+      esac
+      # With -L the file holds every response's headers; keep the last block.
+      headers="$(tr -d '\r' < "${tmp}/headers" 2>/dev/null \
+        | awk '/^HTTP\// { h = "" } { h = h $0 "\n" } END { printf "%s", h }')" || true
+      remaining="$(http_header_value "${headers}" x-ratelimit-remaining)"
+      reset="$(http_header_value "${headers}" x-ratelimit-reset)"
+      retry_after="$(http_header_value "${headers}" retry-after)"
+      if { [ "${code}" = 403 ] || [ "${code}" = 429 ]; } \
+        && { [ "${code}" = 429 ] || [ "${remaining}" = 0 ] || [ -n "${retry_after}" ]; }; then
+        reason="GitHub API rate limit exceeded (HTTP ${code}"
+        if printf '%s' "${remaining}" | grep -Eq '^[0-9]+$'; then
+          reason="${reason}, x-ratelimit-remaining: ${remaining}"
+        fi
+        if printf '%s' "${reset}" | grep -Eq '^[0-9]+$'; then
+          reset_at="$(date -u -d "@${reset}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)" || reset_at="${reset}"
+          reason="${reason}, resets at ${reset_at}"
+          wait=$((reset - $(date +%s) + 1))
+          [ "${wait}" -ge 1 ] || wait=1
+        fi
+        if printf '%s' "${retry_after}" | grep -Eq '^[0-9]+$'; then
+          reason="${reason}, retry-after: ${retry_after}s"
+          wait="${retry_after}"
+        fi
+        reason="${reason}; unauthenticated requests are limited per source IP)"
+      else
+        reason="HTTP ${code:-unknown}"
+        # Transient server-side statuses are retried with backoff here, not
+        # by curl, so every wait counts against the budget.
+        case "${code}" in
+          408 | 5??) wait=$((attempt * 2)) ;;
+        esac
+      fi
+    fi
+    if [ -n "${wait}" ] && [ "${attempt}" -lt "${max_attempts}" ] \
+      && [ $((waited + wait)) -le "${FULLSEND_GITHUB_MAX_RETRY_WAIT}" ]; then
+      echo "WARN: GitHub request ${url} failed: ${reason}; retrying in ${wait}s" >&2
+      sleep "${wait}"
+      waited=$((waited + wait))
+      attempt=$((attempt + 1))
+      continue
+    fi
+    break
+  done
+  rm -rf -- "${tmp}"
+  if [ "${rc}" -ne 0 ]; then
+    echo "ERROR: GitHub request ${url} failed: ${reason}" >&2
+  fi
+  return "${rc}"
 }
 
 # Print the job image's org.opencontainers.image.revision label (a 40-hex
@@ -301,35 +459,57 @@ job_image_release_version() {
   printf '%s' "${tag}"
 }
 
+# How long, in seconds, a verified (release version, commit) pair is trusted
+# without asking GitHub again. Release tags are not expected to move; the TTL
+# bounds how long a moved tag could go unnoticed.
+FULLSEND_RELEASE_TAG_CACHE_TTL=86400
+
 # A release image must agree with its Fullsend Git tag: succeed only when
-# tag v$1 (peeled to its commit) resolves to commit $2.
+# tag v$1 (peeled to its commit) resolves to commit $2. Successes are cached
+# per (version, commit) for FULLSEND_RELEASE_TAG_CACHE_TTL, so repeat jobs with
+# the same image skip the rate-limited API call; a mismatch is never cached.
+# Returns 1 when the tag does not exist or names another commit, and 2 when
+# the lookup failed (see fullsend_github_get).
 verify_fullsend_release_tag() {
-  local version="$1" rev="$2" tag_sha
-  if ! tag_sha="$(fullsend_github_get 'application/vnd.github.sha' \
-    "https://api.github.com/repos/${FULLSEND_SOURCE_REPO}/commits/v${version}" 2>/dev/null)"; then
+  local version="$1" rev="$2" tag_sha cache_dir marker mtime rc=0
+  cache_dir="${HOME}/.local/state/fullsend/verified-release-tags"
+  marker="${cache_dir}/v${version}@${rev}"
+  if mtime="$(stat -c %Y -- "${marker}" 2>/dev/null)" \
+    && [ $(($(date +%s) - mtime)) -lt "${FULLSEND_RELEASE_TAG_CACHE_TTL}" ]; then
+    return 0
+  fi
+  tag_sha="$(fullsend_github_get 'application/vnd.github.sha' \
+    "https://api.github.com/repos/${FULLSEND_SOURCE_REPO}/commits/v${version}")" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
     echo "ERROR: could not resolve Git tag v${version} in ${FULLSEND_SOURCE_REPO}" >&2
-    return 1
+    return "${rc}"
   fi
   tag_sha="$(printf '%s' "${tag_sha}" | tr -d '[:space:]')"
   if [ "${tag_sha}" != "${rev}" ]; then
     echo "ERROR: release image ${version} was built from ${rev}, but Git tag v${version} resolves to ${tag_sha}" >&2
     return 1
   fi
+  if mkdir -p "${cache_dir}" 2>/dev/null; then
+    : > "${marker}" 2>/dev/null || true
+  fi
+  return 0
 }
 
 # Succeed only when commit $1 is on the Fullsend default branch. raw.github
 # usercontent and the API serve fork commits under the parent repository's
 # path, so without this a fork commit could supply the pin. A verified commit
 # stays on the branch, so successes are cached (also spares the API rate limit).
+# Returns 2 when the lookup failed (see fullsend_github_get), 1 otherwise.
 verify_fullsend_commit_on_default_branch() {
-  local rev="$1" cache_dir marker body
+  local rev="$1" cache_dir marker body rc=0
   cache_dir="${HOME}/.local/state/fullsend/verified-revisions"
   marker="${cache_dir}/${rev}"
   [ -e "${marker}" ] && return 0
-  if ! body="$(fullsend_github_get 'application/vnd.github+json' \
-    "https://api.github.com/repos/${FULLSEND_SOURCE_REPO}/compare/${FULLSEND_SOURCE_BRANCH}...${rev}?per_page=1" 2>/dev/null)"; then
+  body="$(fullsend_github_get 'application/vnd.github+json' \
+    "https://api.github.com/repos/${FULLSEND_SOURCE_REPO}/compare/${FULLSEND_SOURCE_BRANCH}...${rev}?per_page=1")" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
     echo "ERROR: could not compare commit ${rev} with ${FULLSEND_SOURCE_REPO}@${FULLSEND_SOURCE_BRANCH}" >&2
-    return 1
+    return "${rc}"
   fi
   if ! grep -Eq '"status"[[:space:]]*:[[:space:]]*"(behind|identical)"' <<< "${body}"; then
     echo "ERROR: commit ${rev} is not on ${FULLSEND_SOURCE_REPO}@${FULLSEND_SOURCE_BRANCH}; refusing to trust its OpenShell pin" >&2
@@ -363,12 +543,12 @@ fullsend_ghcr_pull_token() {
   if ! token_json="$(curl -fsSL --retry 3 --retry-delay 2 --max-time 30 \
     "https://ghcr.io/token?service=ghcr.io&scope=repository:${FULLSEND_RUNNER_IMAGE_REPO}:pull" 2>/dev/null)"; then
     echo "ERROR: could not get a GHCR pull token for ${FULLSEND_RUNNER_IMAGE_REPO}" >&2
-    return 1
+    return 2
   fi
   token="$(grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' <<< "${token_json}" | head -1 | cut -d'"' -f4)" || true
   if [ -z "${token}" ]; then
     echo "ERROR: GHCR returned no pull token for ${FULLSEND_RUNNER_IMAGE_REPO}" >&2
-    return 1
+    return 2
   fi
   printf '%s' "${token}"
 }
@@ -418,11 +598,12 @@ fullsend_registry_has_digest() {
 # image's digests (manifest or multi-arch index) held by the repository is
 # proof Fullsend published it; none refuses it. A registry lookup that failed
 # (rather than answering "not found") is reported as unverifiable, not as an
-# unpublished image, so the operator retries instead of replacing the image.
+# unpublished image, so the operator retries instead of replacing the image;
+# it returns 2 (as does a failed token request), a refusal returns 1.
 verify_image_published_by_fullsend() {
   local image="$1" rev="$2" local_digests="$3" digest token rc lookup_failed=0
   if [ -n "${local_digests}" ]; then
-    token="$(fullsend_ghcr_pull_token)" || return 1
+    token="$(fullsend_ghcr_pull_token)" || return 2
     while IFS= read -r digest; do
       [ -n "${digest}" ] || continue
       rc=0
@@ -438,7 +619,7 @@ verify_image_published_by_fullsend() {
     done <<< "${local_digests}"
     if [ "${lookup_failed}" -eq 1 ]; then
       echo "ERROR: could not verify that job image ${image} was published by Fullsend: a lookup in ${FULLSEND_RUNNER_IMAGE_REPO} on ghcr.io failed (network error or unexpected HTTP status); retry the job" >&2
-      return 1
+      return 2
     fi
   fi
   echo "ERROR: job image ${image} is not an image Fullsend published for commit ${rev} (no digest of the pulled image is held by ${FULLSEND_RUNNER_IMAGE_REPO}); refusing to trust its OpenShell pin" >&2
@@ -447,13 +628,15 @@ verify_image_published_by_fullsend() {
 
 # Print "VERSION SHA": the OpenShell pin at Fullsend commit $1, read from
 # .github/scripts/openshell-version.sh at that exact commit. The file is
-# parsed, never sourced.
+# parsed, never sourced. Returns 2 when the fetch failed (see
+# fullsend_github_get), 1 otherwise.
 fetch_fullsend_openshell_pin() {
-  local rev="$1" body ver sha
-  if ! body="$(fullsend_github_get 'text/plain' \
-    "https://raw.githubusercontent.com/${FULLSEND_SOURCE_REPO}/${rev}/.github/scripts/openshell-version.sh" 2>/dev/null)"; then
+  local rev="$1" body ver sha rc=0
+  body="$(fullsend_github_get 'text/plain' \
+    "https://raw.githubusercontent.com/${FULLSEND_SOURCE_REPO}/${rev}/.github/scripts/openshell-version.sh")" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
     echo "ERROR: could not fetch .github/scripts/openshell-version.sh at ${FULLSEND_SOURCE_REPO}@${rev}" >&2
-    return 1
+    return "${rc}"
   fi
   ver="$(printf '%s\n' "${body}" | grep -E '^OPENSHELL_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' | head -1 | cut -d= -f2)" || true
   sha="$(printf '%s\n' "${body}" | grep -E '^OPENSHELL_SHA=[0-9a-f]{40}$' | head -1 | cut -d= -f2)" || true
@@ -524,22 +707,24 @@ cache_fullsend_openshell_pin() {
 # The publish check and pin fetch are skipped when one of the image's digests
 # already has a cached success for the same commit (see fullsend_pin_cache_dir).
 # The commit checks above them still run first, and the caller still compares
-# the pin with the image's version.
+# the pin with the image's version. Returns 2 when a GitHub or GHCR lookup
+# failed (the image may be fine; retry the job), 1 when the image was refused.
+# A failed lookup is never cached.
 resolve_fullsend_openshell_pin() {
   local image="$1" rev release digests digest pin
   rev="$(job_image_revision "${image}")" || return 1
   if release="$(job_image_release_version "${image}")"; then
-    verify_fullsend_release_tag "${release}" "${rev}" || return 1
+    verify_fullsend_release_tag "${release}" "${rev}" || return $?
   else
-    verify_fullsend_commit_on_default_branch "${rev}" || return 1
+    verify_fullsend_commit_on_default_branch "${rev}" || return $?
   fi
   digests="$(job_image_digests "${image}")" || return 1
   if pin="$(cached_fullsend_openshell_pin "${rev}" "${digests}")"; then
     printf '%s' "${pin}"
     return 0
   fi
-  digest="$(verify_image_published_by_fullsend "${image}" "${rev}" "${digests}")" || return 1
-  pin="$(fetch_fullsend_openshell_pin "${rev}")" || return 1
+  digest="$(verify_image_published_by_fullsend "${image}" "${rev}" "${digests}")" || return $?
+  pin="$(fetch_fullsend_openshell_pin "${rev}")" || return $?
   cache_fullsend_openshell_pin "${digest}" "${rev}" "${pin}"
   printf '%s' "${pin}"
 }
@@ -929,7 +1114,7 @@ install_openshell_at_version() {
 # pull so `podman run --entrypoint openshell` can read the pin.
 ensure_job_openshell_gateway() {
   local image="$1"
-  local job_ver host_ver pin want_ver want_sha installed_ver
+  local job_ver host_ver pin want_ver want_sha installed_ver pin_rc=0
   job_ver="$(job_image_openshell_version "${image}")" || return 1
   host_ver="$(host_openshell_version)"
 
@@ -943,11 +1128,16 @@ ensure_job_openshell_gateway() {
   # the version to install, and the commit its installer comes from, are the
   # pin at the image's verified Fullsend source commit, and the image's CLI
   # must agree with it. This runs on every path, including when the host
-  # already has the job's version.
-  pin="$(resolve_fullsend_openshell_pin "${image}")" || {
+  # already has the job's version. A failed lookup is not evidence against the
+  # image, so it is reported as retryable rather than as an untrusted image.
+  pin="$(resolve_fullsend_openshell_pin "${image}")" || pin_rc=$?
+  if [ "${pin_rc}" -eq 2 ]; then
+    echo "ERROR: could not verify the OpenShell version required by job image ${image}: a lookup on GitHub or ghcr.io failed (see the errors above); this does not mean the image is untrusted, retry the job (see hack/gitlab-runner-vm/README.md#openshell-version-per-job)" >&2
+    return 1
+  elif [ "${pin_rc}" -ne 0 ]; then
     echo "ERROR: could not verify the OpenShell version required by job image ${image}; use an official Fullsend runner image (see hack/gitlab-runner-vm/README.md#openshell-version-per-job)" >&2
     return 1
-  }
+  fi
   read -r want_ver want_sha <<< "${pin}"
   if [ "${job_ver}" != "${want_ver}" ]; then
     echo "ERROR: job image ${image} reports OpenShell ${job_ver}, but the Fullsend commit it was built from pins ${want_ver}" >&2

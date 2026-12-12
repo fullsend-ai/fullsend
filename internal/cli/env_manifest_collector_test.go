@@ -64,9 +64,9 @@ var sandboxEnvGates = map[string]string{
 	"FULLSEND_TRACE_ID":           "trace-ID injection succeeds; the run warns and continues when it fails",
 	"GH_ENTERPRISE_TOKEN":         "GITHUB_SERVER_URL points to a GitHub server other than github.com; it carries the same GH_TOKEN placeholder, since gh reads only GH_ENTERPRISE_TOKEN on such a host",
 	"GH_HOST":                     "GITHUB_SERVER_URL points to a GitHub server other than github.com (GitHub Enterprise Server or a GitHub-compatible API)",
-	"TIRITH_FAIL_ON":              "security.sandbox_hooks.tirith.fail_on is set; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode",
-	"TIRITH_REQUIRED":             "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode",
-	"FULLSEND_EGRESS_ALLOWLIST":   "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode",
+	"TIRITH_FAIL_ON":              "security.sandbox_hooks.tirith.fail_on is set; OpenCode passes hook env to hook subprocesses through the plugin config",
+	"TIRITH_REQUIRED":             "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); OpenCode passes hook env to hook subprocesses through the plugin config",
+	"FULLSEND_EGRESS_ALLOWLIST":   "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; OpenCode passes hook env to hook subprocesses through the plugin config",
 	"FULLSEND_ITERATION_DEADLINE": "writeIterationEnv succeeds; the run warns and continues when it fails",
 	"FULLSEND_TIMEOUT_MINUTES":    "writeIterationEnv succeeds; the run warns and continues when it fails",
 	"TRACEPARENT":                 "writeIterationEnv succeeds; the run warns and continues when it fails",
@@ -140,6 +140,14 @@ func TestEnvManifestCollector(t *testing.T) {
 		}
 	})
 
+	t.Run("hook environment reaches OpenCode without becoming unconditional", func(t *testing.T) {
+		for _, key := range []string{"TIRITH_FAIL_ON", "TIRITH_REQUIRED", "FULLSEND_EGRESS_ALLOWLIST"} {
+			assert.Contains(t, m.Exports.ConditionalRuntimes[key], "opencode", "hook variable %s", key)
+			assert.NotEmpty(t, m.Exports.Conditional[key], "hook variable %s must retain its gate", key)
+			assert.NotContains(t, m.Exports.Always, key)
+		}
+	})
+
 	t.Run("runtime specific", func(t *testing.T) {
 		for _, tc := range []struct {
 			runtime string
@@ -162,6 +170,8 @@ func TestEnvManifestCollector(t *testing.T) {
 				"RUST_LOG",
 			}},
 			{"opencode", []string{
+				"BUN_RUNTIME_TRANSPILER_CACHE_PATH",
+				"FULLSEND_OPENCODE_HOOK_CONFIG",
 				"FULLSEND_RUNTIME",
 				"GOOGLE_APPLICATION_CREDENTIALS",
 				"GOOGLE_CLOUD_LOCATION",
@@ -169,7 +179,9 @@ func TestEnvManifestCollector(t *testing.T) {
 				"HOME",
 				"OPENCODE_CONFIG_CONTENT",
 				"OPENCODE_CONFIG_DIR",
+				"OPENCODE_DISABLE_DEFAULT_PLUGINS",
 				"OPENCODE_DISABLE_EXTERNAL_SKILLS",
+				"OPENCODE_DISABLE_MODELS_FETCH",
 				"OPENCODE_DISABLE_PROJECT_CONFIG",
 			}},
 			{"pi", []string{
@@ -418,7 +430,8 @@ func collectSandboxEnvManifest(t *testing.T) *envmanifest.Manifest {
 		}
 	}
 	// Hook env is appended by the runtime bootstrap, not by bootstrapEnv,
-	// so only the runtimes whose Bootstrap reaches appendHookEnv emit it.
+	// so only runtimes whose Bootstrap reaches appendHookEnv or configHookEnv
+	// emit it. OpenCode carries configHookEnv in the adapter's plugin config.
 	// A hook key no shared emitter also produces is restricted to those
 	// runtimes.
 	sharedConditional := maps.Clone(conditional)
@@ -549,7 +562,7 @@ func hookEnvExportKeys(t *testing.T) []string {
 }
 
 // hookEnvRuntimes returns the production runtimes whose Bootstrap reaches
-// appendHookEnv, sorted. appendHookEnv is package-private to
+// appendHookEnv or configHookEnv, sorted. Both are package-private to
 // internal/runtime and some runtimes' bootstraps need a live sandbox to
 // drive, so the set comes from the package's static call graph: every
 // function and method body in internal/runtime, walked from
@@ -612,7 +625,7 @@ func hookEnvRuntimes(t *testing.T) []string {
 		for len(stack) > 0 {
 			fn := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			if fn == "appendHookEnv" {
+			if fn == "appendHookEnv" || fn == "configHookEnv" {
 				return true
 			}
 			if seen[fn] {

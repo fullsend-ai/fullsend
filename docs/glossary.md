@@ -138,9 +138,9 @@ This is the part that reasons and acts; the rest of the architecture supports,
 constrains or coordinates it. Claude Code is the default runtime.
 [pi](https://github.com/earendil-works/pi) and
 [Codex](https://github.com/openai/codex) are opt-in runtimes (`runtime: pi`,
-`runtime: codex`). [OpenCode](https://opencode.ai) is an experimental opt-in
-runtime (`runtime: opencode`). Use it only for read-only agents until the
-security-hook adapter lands; fullsend does not enforce that limit. Other
+`runtime: codex`). [OpenCode](https://opencode.ai) is an opt-in runtime with
+shared sandbox hooks on version 1.19.1 (`runtime: opencode`; security must
+remain enabled). Other
 projects call this layer a [harness](#harness); see that entry for the naming
 difference.
 See [runtimes.md](runtimes.md), [architecture.md](architecture.md) and
@@ -175,7 +175,8 @@ as confidence grows. Automerge is opt-in and off by default. When
 `CODE_AUTO_MERGE` is `"true"`, the code agent turns on the forge's native
 auto-merge for the PRs and merge requests it opens, so the forge merges them
 when its merge requirements are met. A dedicated auto-merge agent for a narrow
-class of low-risk work is on the [roadmap](roadmap.md).
+class of low-risk work was planned in the
+[September 2026 roadmap](archived-roadmaps/2026-09.md#auto-merge).
 See [autonomy-spectrum.md](problems/autonomy-spectrum.md) and
 [Progressive auto-merge](guides/user/adoption.md#progressive-auto-merge).
 

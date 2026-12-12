@@ -354,11 +354,11 @@ type jiraPollSettings struct {
 	query    string   // the selected sources' query; for tracker.jira, poll.query or the default
 	enabled  bool     // a selected source permits discovery (discovery: true, or tracker.jira.poll.enabled: true)
 	sources  []string // the selected entity source names, for diagnostics
-	// maxDispatches is tracker.jira.poll.max_dispatches_per_cycle, or its
-	// default. It is a setting of the poller, not of a source.
+	// maxDispatches is the Jira connection's poll.max_dispatches_per_cycle,
+	// or its default. It is a setting of the poller, not of a source.
 	maxDispatches int
-	// backfillWindow is tracker.jira.poll.backfill_window_hours, or its
-	// default, as a duration. It is a setting of the poller too.
+	// backfillWindow is the Jira connection's poll.backfill_window_hours, or
+	// its default, as a duration. It is a setting of the poller too.
 	backfillWindow time.Duration
 }
 
@@ -407,14 +407,11 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 			return jiraPollSettings{}, err
 		}
 	}
-	// The per-cycle limit and the backfill window are read from
-	// tracker.jira.poll only when tracker selects Jira alone. Only that block
-	// is translated and validated, and JiraDiscoveryScope above returns its
-	// error. Any other config gets the defaults.
-	var tracker *config.JiraTrackingConfig
-	if tracking := cfg.IssueTracking(); tracking.Provider() == config.TrackingProviderJira {
-		tracker = tracking.Jira
-	}
+	// The per-cycle limit and the backfill window are the scope connection's.
+	// ResolveEntityConfig rejects out-of-range values on an explicit
+	// connection, and JiraDiscoveryScope above returns the error of a
+	// tracker.jira block with out-of-range values.
+	maxDispatches, backfillHours := scope.Connection.JiraPollLimits()
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -423,8 +420,8 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
 
-		maxDispatches:  tracker.PollMaxDispatchesPerCycle(),
-		backfillWindow: time.Duration(tracker.PollBackfillWindowHours()) * time.Hour,
+		maxDispatches:  maxDispatches,
+		backfillWindow: time.Duration(backfillHours) * time.Hour,
 	}, nil
 }
 
@@ -539,27 +536,7 @@ func buildRouter(fullsendDir string) (*dispatch.HarnessRouter, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	seen := make(map[string]bool)
-	var names []string
-
-	entries := cfg.AgentEntries()
-	for i := len(entries) - 1; i >= 0; i-- {
-		name := entries[i].DerivedName()
-		lower := strings.ToLower(name)
-		if !seen[lower] {
-			seen[lower] = true
-			if entries[i].IsEnabled() {
-				names = append(names, name)
-			}
-		}
-	}
-
-	for name := range defaultAgentsRepoKnownAgents {
-		if !seen[name] && !config.IsAgentExplicitlyDisabled(entries, name) {
-			seen[name] = true
-			names = append(names, name)
-		}
-	}
+	names := config.RoutedAgentNames(cfg.AgentEntries())
 
 	return dispatch.NewHarnessRouter(names), nil
 }

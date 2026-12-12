@@ -246,6 +246,16 @@ fullsend
 │   │   ├── --component <name>               #     Component to remove, matched exactly
 │   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── get-fields                           #   Print typed issue fields as JSON, several per call (jira; github/gitlab exit 14)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira is implemented
+│   │   ├── --project <key>                  #     Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --field <spec>                   #     NAME or NAME:TYPE (repeatable); string, number, or date (default: the field's own type)
+│   │   ├── --hidden                         #     Use hidden storage for every field (Jira issue entity property)
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
+│   ├── set-fields                           #   Set typed issue fields, several per call, keeping the others (idempotent); exit 15 undefined, 16 invalid
+│   │   └── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
@@ -255,6 +265,7 @@ fullsend
 │       ├── --transition <name>              #     Exact Jira transition name
 │       ├── --status <name>                  #     Exact Jira destination status
 │       ├── --resolution <id-or-name>        #     Jira resolution allowed by the transition
+│       ├── --if-issue-type <name-or-id,...>  #     Jira-only allowlist; a mismatch skips the transition and comment
 │       ├── --comment <text>                 #     Optional Markdown explanation
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
@@ -699,7 +710,7 @@ Vendoring commit messages use title + body (upload and stale delete). `admin ins
 │  │    --dangerously-skip-permissions        │                   │
 │  │    'Run the agent task'                  │                   │
 │  │                                          │                   │
-│  │ Background: OIDC token refresh every 4m  │                   │
+│  │ Background: OIDC refresh about every 4m  │                   │
 │  └──────────┬───────────────────────────────┘                   │
 │             ▼                                                   │
 │  ┌──────────────────┐                                           │
@@ -1129,6 +1140,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
+| `internal/cli/issues_field.go` | ~330 | `fullsend issues get-fields` and `set-fields` (Jira only today): typed multi-field reads and idempotent writes through `tracker.Fielder`, `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
 | `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |

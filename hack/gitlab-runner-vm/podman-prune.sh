@@ -7,9 +7,13 @@
 #
 # Safety:
 # - Never stops or force-removes a running container.
-# - Skips the whole run when a job-related container is in-flight
-#   (running, created, paused, restarting) so we cannot race prepare.sh's
-#   create→start window or contend with an active job.
+# - Skips container and image pruning when a job-related container is
+#   in-flight (running, created, paused, restarting) so we cannot race
+#   prepare.sh's create→start window or contend with an active job.
+#   Abandoned image-pull removal (below) still runs. A run that finds the
+#   prune lock held (see below) skips everything, that removal included;
+#   prepare.sh and cleanup.sh run this script inside the lock, so their
+#   runs remove abandoned pulls then.
 # - Does not pass -f to podman rmi, so an image that becomes in-use
 #   between listing and removal is left alone.
 # - Tagged images listed in the keep-file (the warm cache setup.sh
@@ -21,19 +25,36 @@
 #   tagged nor dangling) are removed too (issue #9681). A keep-file or
 #   extra-keep entry pinned to the same digest (repo@sha256:... or
 #   repo:tag@sha256:...) protects them.
-# - Official runner images (ghcr.io/fullsend-ai/fullsend-runner) that a job
-#   used recently are kept too (issue #10202): prepare.sh records each job
-#   image's last use (record_image_last_used in gateway.sh), and this script
-#   keeps the FULLSEND_PODMAN_RETAIN_MAX most recently used images that were
-#   used within FULLSEND_PODMAN_RETAIN_HOURS. Without this, every job's
-#   release image was removed when the job ended and re-pulled (~2 GB) by
-#   the next job. While free space on / stays below LOW_DISK_THRESHOLD_KIB
+# - Official Fullsend images that a job used recently are kept too (issue
+#   #10202): the runner image (ghcr.io/fullsend-ai/fullsend-runner), whose
+#   last use prepare.sh records, and the sandbox images
+#   (ghcr.io/fullsend-ai/fullsend-sandbox and fullsend-code), whose last use
+#   cleanup.sh records from the job's sandbox containers and their create events
+#   (record_image_last_used and record_sandbox_images_last_used in
+#   gateway.sh). This script keeps the FULLSEND_PODMAN_RETAIN_MAX most
+#   recently used of them, of any of the three kinds, that were used within
+#   FULLSEND_PODMAN_RETAIN_HOURS. Without this, each job's runner image
+#   (~2 GB) and sandbox image (~5 GB) were removed when the job ended and
+#   re-pulled by the next job, which could push sandbox creation past its
+#   ready timeout. While free space on / stays below LOW_DISK_THRESHOLD_KIB
 #   after the other passes, retained images are removed least recently used
 #   first, so the disk-exhaustion protection of #7663 still holds.
 # - Serializes against prepare.sh's own reclaim-then-pull-then-create window
 #   via a well-known flock (see acquire_podman_prune_lock in gateway.sh):
 #   this timer-driven run skips entirely, the same as the in-flight skip
 #   below, when prepare.sh already holds the lock (review on #7669).
+# - Removes abandoned image-pull staging directories
+#   (<image copy tmp dir>/container_images*, ~2 GiB for the runner image).
+#   A pull killed part-way, for example when a job is cancelled during
+#   prepare, leaves its directory behind, and Fedora's tmpfiles rule for
+#   them (R! /var/tmp/container_images*) runs only at boot. Only this
+#   user's directories in which no file changed for
+#   FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN minutes (at least 30, longer than
+#   any pull timeout) are removed, so a pull still downloading or stalled is
+#   left alone, and so is one find cannot fully check.
+#   This runs before the in-flight skip:
+#   the age test, not the container state, keeps it safe, and a busy runner
+#   almost always has a job in flight.
 #
 # Idempotent: safe to re-run; a clean host is a no-op.
 set -euo pipefail
@@ -51,13 +72,20 @@ LOW_DISK_THRESHOLD_KIB="${FULLSEND_PODMAN_LOW_DISK_KIB-10485760}" # 10 GiB
 # Last-use markers, one file per image ID, touched by prepare.sh after a
 # verified pull. Must match gateway.sh's IMAGE_LAST_USED_DIR default.
 LAST_USED_DIR="${FULLSEND_PODMAN_IMAGE_LAST_USED_DIR:-${HOME}/.local/state/fullsend-gitlab-runner/image-last-used}"
-# Keep official runner images used within this many hours, at most
-# RETAIN_MAX of them (the most recently used). 0 in either disables retention.
+# Keep official Fullsend images used within this many hours, at most
+# RETAIN_MAX of them (the most recently used, runner and sandbox images
+# counted together). 0 in either disables retention.
 RETAIN_HOURS="${FULLSEND_PODMAN_RETAIN_HOURS-24}"
 RETAIN_MAX="${FULLSEND_PODMAN_RETAIN_MAX-4}"
-# Only images from Fullsend's own runner repository are retained, so a job
-# image from anywhere else cannot hold disk space between jobs.
-RETAIN_REPO="ghcr.io/fullsend-ai/fullsend-runner"
+# Only images from Fullsend's own repositories are retained, so an image
+# from anywhere else cannot hold disk space between jobs. Must match
+# gateway.sh's FULLSEND_RETAINED_IMAGE_REPOS; gateway_test.sh fails if they
+# differ.
+RETAIN_REPOS=(
+  "ghcr.io/fullsend-ai/fullsend-runner"
+  "ghcr.io/fullsend-ai/fullsend-sandbox"
+  "ghcr.io/fullsend-ai/fullsend-code"
+)
 
 # Image IDs to retain, most recently used first, and the same IDs as a set.
 RETAINED_IDS=()
@@ -67,6 +95,16 @@ declare -A RETAINED=()
 RETAINED_REFS=()
 # Set by is_retained_ref to the image ID of the ref it matched.
 RETAINED_REF_ID=""
+# A pull staging directory in which no file changed for this many minutes
+# is abandoned. A pull in progress keeps writing the layer it downloads.
+# Default only when unset (like the other knobs here): an empty value is
+# invalid and skips abandoned-pull removal, as documented.
+PULL_TMP_MAX_AGE_MIN="${FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN-60}"
+# Lower ages are raised to this. A pull the gateway runs does not hold the
+# prune lock, and one that stalls writes nothing; 30 minutes is longer than
+# prepare.sh's pull timeout (15 minutes) and the gateway's (10 minutes), so
+# a pull that has written nothing for that long is dead, not paused.
+PULL_TMP_MIN_AGE_MIN=30
 
 log() { echo "==> $*"; }
 
@@ -104,14 +142,16 @@ load_retained_images() {
     -mmin "-$((10#${RETAIN_HOURS} * 60))" -printf '%T@ %f\n' 2>/dev/null | sort -rn)
 }
 
-# True when ref names an official runner image whose ID is retained.
+# True when ref names an image in one of RETAIN_REPOS whose ID is retained.
 is_retained_ref() {
-  local ref="$1" id
+  local ref="$1" id repo allowed=false
   [ "${#RETAINED_IDS[@]}" -gt 0 ] || return 1
-  case "${ref}" in
-    "${RETAIN_REPO}:"*|"${RETAIN_REPO}@"*) ;;
-    *) return 1 ;;
-  esac
+  for repo in "${RETAIN_REPOS[@]}"; do
+    case "${ref}" in
+      "${repo}:"* | "${repo}@"*) allowed=true ;;
+    esac
+  done
+  [ "${allowed}" = "true" ] || return 1
   id=$(podman image inspect --format '{{.Id}}' -- "${ref}" 2>/dev/null) || return 1
   id="${id#sha256:}"
   [[ "${id}" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -310,6 +350,75 @@ forget_unretained_markers() {
   done
 }
 
+# Remove this user's abandoned pull staging directories under Podman's image
+# copy tmp dir (podman info's ImageCopyTmpDir, /var/tmp by default;
+# FULLSEND_PODMAN_PULL_TMP_DIR overrides it). A directory counts as
+# abandoned only when no file anywhere in it changed in the last
+# PULL_TMP_MAX_AGE_MIN minutes.
+prune_abandoned_pulls() {
+  local tmp_dir dir recent find_rc list_file err_file list_rc
+  if ! [[ "${PULL_TMP_MAX_AGE_MIN}" =~ ^[1-9][0-9]*$ ]]; then
+    log "FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN must be a positive integer (got: ${PULL_TMP_MAX_AGE_MIN}) — skipping abandoned-pull removal"
+    return 0
+  fi
+  if [ "$((10#${PULL_TMP_MAX_AGE_MIN}))" -lt "${PULL_TMP_MIN_AGE_MIN}" ]; then
+    log "FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN=${PULL_TMP_MAX_AGE_MIN} is below ${PULL_TMP_MIN_AGE_MIN} — using ${PULL_TMP_MIN_AGE_MIN} so a stalled pull is not removed"
+    PULL_TMP_MAX_AGE_MIN="${PULL_TMP_MIN_AGE_MIN}"
+  fi
+  # FULLSEND_PODMAN_PULL_TMP_DIR comes only from the runner user's own
+  # environment (the timer unit, or the executor hooks' shell), the same
+  # trust as any other setting here.
+  tmp_dir="${FULLSEND_PODMAN_PULL_TMP_DIR:-}"
+  if [ -z "${tmp_dir}" ]; then
+    # Discarding stderr is safe: a failed `podman info` leaves tmp_dir
+    # empty, which falls back to /var/tmp just below.
+    tmp_dir=$(podman info --format '{{.Store.ImageCopyTmpDir}}' 2>/dev/null || true)
+  fi
+  tmp_dir="${tmp_dir:-/var/tmp}"
+  [ -d "${tmp_dir}" ] || return 0
+  # Scan and remove under the resolved path, so a value with .. or a
+  # symlink in it is logged as the directory it really names.
+  local resolved
+  if ! resolved=$(realpath -e -- "${tmp_dir}" 2>&1); then
+    log "could not resolve ${tmp_dir} (${resolved}) — skipping abandoned-pull removal"
+    return 0
+  fi
+  if [ "${resolved}" != "${tmp_dir}" ]; then
+    log "abandoned-pull directory ${tmp_dir} resolves to ${resolved}"
+  fi
+  tmp_dir="${resolved}"
+  # List the candidates into a file first, so a scan that fails (an
+  # unreadable staging root, say) is reported instead of looking like a scan
+  # that found nothing. Entries listed before the failure are still checked.
+  list_file=$(mktemp) || return 0
+  err_file=$(mktemp) || { rm -f "${list_file}"; return 0; }
+  list_rc=0
+  find "${tmp_dir}" -mindepth 1 -maxdepth 1 -type d -name 'container_images*' \
+    -user "$(id -u)" -print0 >"${list_file}" 2>"${err_file}" || list_rc=$?
+  if [ "${list_rc}" -ne 0 ]; then
+    log "could not fully list ${tmp_dir} for abandoned pulls (find exit ${list_rc}): $(head -c 200 "${err_file}" | tr '\n' ' ')"
+  fi
+  while IFS= read -r -d '' dir; do
+    # A find that fails part-way (an unreadable subdirectory, say) may have
+    # missed a recent file, so its empty answer proves nothing: keep the
+    # directory rather than treat it as abandoned. Its stderr is discarded
+    # because that failure is acted on through find_rc, not its message.
+    find_rc=0
+    recent=$(find "${dir}" -mmin "-${PULL_TMP_MAX_AGE_MIN}" -print -quit 2>/dev/null) || find_rc=$?
+    if [ "${find_rc}" -ne 0 ]; then
+      log "keeping ${dir}: could not check it for recent changes (find exit ${find_rc})"
+      continue
+    fi
+    if [ -n "${recent}" ]; then
+      log "keeping ${dir}: changed in the last ${PULL_TMP_MAX_AGE_MIN}m (pull in progress?)"
+      continue
+    fi
+    log "removing abandoned image pull ${dir}"
+    rm -rf -- "${dir}" || log "could not fully remove ${dir}"
+  done <"${list_file}"
+  rm -f "${list_file}" "${err_file}"
+}
+
 if ! command -v podman >/dev/null 2>&1; then
   echo "ERROR: podman not found in PATH" >&2
   exit 1
@@ -332,6 +441,9 @@ if [ -z "${FULLSEND_PODMAN_PRUNE_LOCK_HELD:-}" ]; then
   fi
 fi
 
+log "removing abandoned image pulls (no change in ${PULL_TMP_MAX_AGE_MIN}m)"
+prune_abandoned_pulls
+
 if job_in_flight; then
   exit 0
 fi
@@ -351,10 +463,10 @@ podman image prune -f || true
 # image whose moving tag was re-pulled) no longer counts as present.
 load_retained_images
 
-log "pruning unused tagged images (preserving keep-file and recently used runner images)"
+log "pruning unused tagged images (preserving keep-file and recently used Fullsend images)"
 prune_unused_tagged_images
 
-log "pruning unused digest-only images (preserving keep-file and recently used runner images)"
+log "pruning unused digest-only images (preserving keep-file and recently used Fullsend images)"
 prune_unused_digest_only_images
 
 evict_retained_images_if_low_disk

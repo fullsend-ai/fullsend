@@ -32,11 +32,22 @@ const (
 )
 
 // checkOutputPath is where the runner installs fullsend-check-output on
-// every runtime. Generated agents call it by this absolute path, not by
-// name: codex and OpenCode runs do not have /sandbox/workspace/bin on PATH,
-// so the bare name exits 127 there (#9943). pi's Bash allowlist accepts a
-// path only when it is listed as written, so the allowlist uses it too.
+// every runtime. Generated agents call it by this absolute path: codex runs do
+// not have /sandbox/workspace/bin on PATH, so the bare name exits 127 there
+// (#9943), and pi's Bash allowlist accepts a path only when it is listed as
+// written. OpenCode is the exception (checkOutputCommand).
 const checkOutputPath = sandbox.SandboxWorkspace + "/bin/fullsend-check-output"
+
+// checkOutputCommand is how the generated agent names fullsend-check-output.
+// OpenCode's Bash allowlist accepts only bare program names, and its hook
+// adapter appends /sandbox/workspace/bin to the tool PATH, so OpenCode agents
+// use the bare name.
+func checkOutputCommand(runtime string) string {
+	if runtime == "opencode" {
+		return "fullsend-check-output"
+	}
+	return checkOutputPath
+}
 
 // File is one generated file. Shared is true for scaffold assets that are
 // written only when absent and are never overwritten, even with --force:
@@ -322,7 +333,7 @@ func renderAgentDefinition(opts Options) ([]byte, error) {
 	// always fails, so the instruction is rendered only when it will work.
 	if opts.ValidationLoop {
 		buf.WriteString("\nBefore you finish, run " +
-			"`" + checkOutputPath + " \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`\n" +
+			"`" + checkOutputCommand(opts.Runtime) + " \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`\n" +
 			"to catch schema violations while you can still fix them.\n")
 	}
 	return buf.Bytes(), nil
@@ -388,12 +399,11 @@ func renderPostScript(name string) ([]byte, error) {
 
 // toolsFor returns the frontmatter tools list matching the rendered body.
 // fullsend-check-output is only instructed when the validation loop is on,
-// so it only appears in the Bash allowlist then, by the same absolute path
-// the body uses.
+// so it only appears in the Bash allowlist then, named as the body names it.
 func toolsFor(opts Options) string {
 	bash := "gh,jq"
 	if opts.ValidationLoop {
-		bash = "gh,jq," + checkOutputPath
+		bash = "gh,jq," + checkOutputCommand(opts.Runtime)
 	}
 	// codex has no Read, Grep or Glob tool: it does that work through its
 	// shell, so on codex those entries would only print a "no codex tool"

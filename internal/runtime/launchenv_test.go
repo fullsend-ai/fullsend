@@ -54,9 +54,16 @@ func launchCommandVariants(t *testing.T, rt Runtime) []string {
 		}
 	case OpenCodeRuntime:
 		params := RunParams{SandboxName: "fs-launchenv-opencode", AgentBaseName: "triage", Model: "opus", Effort: "high", RepoDir: "/r"}
-		return []string{
-			buildOpenCodeRunCommand(params, "triage", openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, CredentialsPath: "/runner/adc.json"}),
+		trusted := openCodeTrustedEnv{ConfigContent: `{"permission":{"*":"deny"}}`, CredentialsPath: "/runner/adc.json"}
+		withHooks := trusted
+		withHooks.Hooks = &openCodeHookConfig{}
+		var cmds []string
+		for _, env := range []openCodeTrustedEnv{trusted, withHooks} {
+			cmd, err := buildOpenCodeRunCommand(params, "triage", env)
+			require.NoError(t, err)
+			cmds = append(cmds, cmd)
 		}
+		return cmds
 	case PiRuntime:
 		var cmds []string
 		for _, model := range []string{"opus", piXaiVertexProvider + "/xai/grok-4.6", piOpenAIProvider + "/gpt-5.6-luna"} {

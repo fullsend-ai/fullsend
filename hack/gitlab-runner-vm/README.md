@@ -11,7 +11,8 @@ put `RUNNER_TAG` (default `fullsend-gitlab-runner`) in
 dispatcher) only call APIs, but the executor's prepare stage runs the full
 sandbox setup for every job it receives: Podman storage prune, secret store
 probe, runner image pull, and a per-job OpenShell gateway with image
-provenance checks, including unauthenticated GitHub API lookups (#10196).
+provenance checks, which can need unauthenticated GitHub API lookups (cached
+after the first successful check; see "When version resolution fails" below).
 Control jobs on these runners therefore run slower, can fail, and hold job
 slots that agent jobs from other projects wait for. Send control jobs to a
 general-purpose shared runner or a separate lightweight control fleet. See
@@ -36,8 +37,8 @@ Each runner VM runs:
   cannot fill with superseded job layers (#7663). In-flight `runner-*` /
   `openshell-*` containers are never stopped; the warm-cache runner and
   supervisor images listed in `~/.config/fullsend-gitlab-runner/keep-images`
-  are never removed, and recently used runner images are kept for the next
-  job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
+  are never removed, and recently used runner and sandbox images are kept
+  for the next job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
 - **OpenShell gateway** — started per job in `prepare.sh`, torn down in
   `cleanup.sh`. The VM does **not** keep a long-lived `systemd --user`
   gateway: that accumulated a stale profile registry, a baked-in OpenShell
@@ -527,7 +528,11 @@ pre-pulls a warm cache; it does not choose the job image.
    Git tag `vX.Y.Z` must resolve to the same commit; for any other
    reference, the commit must be on `main` (fork commits are served under
    the parent repository's URLs, so this check is what ties the commit to
-   Fullsend).
+   Fullsend). Successful checks are cached under
+   `~/.local/state/fullsend/` (release tags per version and commit for
+   24 hours, commits on `main` indefinitely), so later jobs with the same
+   image skip the unauthenticated, rate-limited GitHub API call. A tag that
+   resolves to another commit is never cached.
 3. Verifies that the pulled image is one Fullsend published for that
    commit: at least one of the digests podman recorded for the pulled image
    must be held by `ghcr.io/fullsend-ai/fullsend-runner` (only Fullsend's
@@ -537,7 +542,11 @@ pre-pulls a warm cache; it does not choose the job image.
    another build. Without this check, an image could name any real commit,
    including one with an older OpenShell pin, and so steer the host to an
    older version. This check needs `ghcr.io` (token and manifest
-   endpoints) during job preparation, and runs on every job.
+   endpoints) during job preparation. A success is cached by the image's
+   content digest (see "When version resolution fails" below), so only the
+   first job that uses an image asks the registry; the commit checks in step 2
+   still run on every job. A registry lookup that fails is reported as
+   retryable, not as an untrusted image, and is never cached.
 4. Reads `OPENSHELL_VERSION` and `OPENSHELL_SHA` from
    `.github/scripts/openshell-version.sh` at that exact commit.
 5. Requires the image's own `openshell --version` (run hardened like the job
@@ -574,12 +583,19 @@ keeps its current OpenShell version and gateway config.
   `main`. Use the release-tagged image, or an image built from `main`
   (a `:latest` image tagged from a commit outside `main` fails here too;
   use its `X.Y.Z` tag).
-- `could not resolve`, `could not compare`, `could not fetch`, `could not get
+- `a lookup on GitHub or ghcr.io failed ... retry the job`, together with
+  `could not resolve`, `could not compare`, `could not fetch`, `could not get
   a GHCR pull token`, `GHCR returned no pull token`, or `could not verify
   that job image`: the VM could not reach `api.github.com`,
   `raw.githubusercontent.com`, or `ghcr.io`
-  (outage, rate limit, or egress policy). Retry the job; no VM change is
-  needed. Commits on `main` that were verified once are cached under
+  (outage, rate limit, or egress policy). The preceding `GitHub request ...
+  failed:` line gives the cause: curl's network error, the HTTP status, or
+  `GitHub API rate limit exceeded` with `x-ratelimit-remaining` and the reset
+  time. Network errors, HTTP 408/5xx answers, and rate limits that reset
+  within 60 seconds, are retried before the job fails; the waits between
+  attempts add up to at most 60 seconds. Retry the job; no VM change is needed.
+  Verified release tags and commits on `main` are cached under
+  `~/.local/state/fullsend/verified-release-tags` and
   `~/.local/state/fullsend/verified-revisions` to avoid repeat API calls.
   Images verified once (the GHCR digest lookup and the pin fetched at their
   commit) are cached by content digest under
@@ -657,8 +673,8 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 - `setup_test.sh` — unit tests for setup.sh idempotency hygiene (backup, executor path and timeout reconciliation and verification, executor version marker, gateway seed skip, Fedora repo repair)
 - `create-openshift-vm_test.sh` — end-to-end tests for create-openshift-vm.sh against stubbed `oc`/`virtctl`/GitLab API (shared-token path, cloud-init package repair, `--resume`)
 - `create-gcp-vm_test.sh` — end-to-end tests for create-gcp-vm.sh against stubbed `gcloud`/GitLab API (fresh create, `--resume` disk growth, service-user detection, both registration modes)
-- `podman-prune.sh` — reclaims unused rootless Podman containers and images; installed as a user systemd timer by setup.sh and invoked from prepare/cleanup
-- `podman-prune_test.sh` — unit tests for the prune script and timer install
+- `podman-prune.sh` — reclaims unused rootless Podman containers and images, and abandoned image-pull staging directories; installed as a user systemd timer by setup.sh and invoked from prepare/cleanup
+- `podman-prune_test.sh` — unit tests for the prune script (including abandoned-pull removal) and timer install
 - `os-update.sh` — applies Fedora package updates within the installed
   release without interrupting jobs; installed as a daily system timer by
   setup.sh (see [Daily Fedora package updates](#daily-fedora-package-updates))
@@ -876,29 +892,43 @@ accumulate until `podman pull` fails with `no space left on device`.
    pre-pulled `RUNNER_IMAGE` and OpenShell supervisor tag.
 2. Installs `~/.local/lib/fullsend/podman-prune.sh` and a user systemd
    timer (`fullsend-podman-prune.timer`, hourly, Nice=19) that skips
-   the run when a `runner-*`, `openshell-*`, or `openshell.managed` agent sandbox
-   container (`fs-*`) is in-flight.
+   container and image pruning when a `runner-*`, `openshell-*`, or
+   `openshell.managed` agent sandbox container (`fs-*`) is in-flight.
+   Abandoned image pulls are still removed (see below).
 3. Invokes the same helper from `prepare.sh` (before the job image pull)
    and `cleanup.sh` (after the job container is gone) so a busy runner
    still reclaims space between jobs. Both calls protect the job's own
    image (`CUSTOM_ENV_CI_JOB_IMAGE`) for that run.
 
-### Recently used runner images
+### Recently used Fullsend images
 
-Each runner image is about 2 GB. Projects usually pin a release image
-(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), which is not in the
-keep-file. If the prune removed it after every job, the next job on the
-VM would pull it again (#10202). So the prune keeps recently used runner
-images:
+Each runner image is about 2 GB and each sandbox image about 5 GB. Projects
+usually pin a release runner image
+(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), and the OpenShell gateway
+pulls the matching sandbox image by digest
+(`ghcr.io/fullsend-ai/fullsend-sandbox@sha256:...` or
+`ghcr.io/fullsend-ai/fullsend-code@sha256:...`). Neither is in the
+keep-file. If the prune removed them after every job, the next job on the
+VM would pull them again (#10202), and a sandbox image pull alone can take
+longer than the sandbox ready timeout. So the prune keeps recently used
+images from these three repositories:
 
 - After the job image is pulled and its provenance is verified,
   `prepare.sh` records its last use in
-  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`. Only
-  images named `ghcr.io/fullsend-ai/fullsend-runner:<tag>` or
-  `ghcr.io/fullsend-ai/fullsend-runner@<digest>` are recorded and kept.
+  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`.
+- `cleanup.sh` records the last use of the job's sandbox images the same
+  way. `fullsend run` has normally deleted its sandbox by then, so it reads
+  them from Podman's event log: the create events, since the job started,
+  of containers labeled `openshell.managed=true`. Any sandbox container
+  still present is included too.
+- Only images named `ghcr.io/fullsend-ai/fullsend-runner`,
+  `ghcr.io/fullsend-ai/fullsend-sandbox` or `ghcr.io/fullsend-ai/fullsend-code`
+  (by tag or digest) are recorded and kept. Only Fullsend's release
+  workflows push to these repositories.
 - The prune keeps the `FULLSEND_PODMAN_RETAIN_MAX` most recently used of
-  these images, as long as their last use is within
-  `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use records are deleted.
+  these images, runner and sandbox images counted together, as long as
+  their last use is within `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use
+  records are deleted.
 - If free space on `/` is still below `FULLSEND_PODMAN_LOW_DISK_KIB` after
   the other images are removed, the prune removes kept images least
   recently used first. It checks free space again after each removal and
@@ -935,19 +965,38 @@ that already uses the custom executor, `setup.sh` raises a
 non-integer value alone. Restart the `gitlab-runner` service afterwards so
 the runner reads the new value.
 
+Each run also removes abandoned image-pull staging directories,
+`container_images*` under Podman's image copy tmp dir (`/var/tmp` by
+default). A pull killed part-way, for example when a job is cancelled
+during prepare, leaves its directory behind: about 2 GiB for the runner
+image. Fedora's tmpfiles rule for them (`R! /var/tmp/container_images*`)
+runs only at boot, so on a VM that rarely reboots they fill the disk. The
+prune removes only the runner user's directories in which no file changed
+for `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` minutes, so a pull still
+downloading is kept. Values below 30 are raised to 30, longer than both the
+`prepare.sh` and the gateway pull timeouts, so a pull that has stalled
+without writing is not mistaken for an abandoned one. This step runs even when a job is in flight, since the
+age test, not the container state, is what keeps it safe.
+
 ### Configuration environment variables
 
-`podman-prune.sh` supports the following configuration environment variables:
+`podman-prune.sh` supports the following configuration environment variables.
+It runs in two environments: the hourly `fullsend-podman-prune.service` user
+unit, and `prepare.sh` and `cleanup.sh` under the `gitlab-runner` service. To
+apply an override to every run, set it in both, for example with a drop-in
+for the user unit and in the `gitlab-runner` service's environment.
 
 | Variable | Default | Description |
 |---|---|---|
 | `FULLSEND_PODMAN_LOW_DISK_KIB` | `10485760` (10 GiB) | Available disk space threshold on `/` in KiB. When free space drops below this threshold, the script bypasses the grace window and prunes stopped containers immediately with `until=0s`. Setting this to `0` or empty (`""`) disables low-disk checking; non-numeric values fall back cleanly to disabled. |
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
+| `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` | `60` | Minutes without a change to any file in a `container_images*` pull staging directory before the prune removes it as abandoned. Values below 30 are raised to 30. Must be a positive integer; any other value skips abandoned-pull removal for that run. |
+| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. Resolved with `realpath` before it is scanned. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
-| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
-| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |
-| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner and sandbox images used within this many hours (see [Recently used Fullsend images](#recently-used-fullsend-images)). `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner and sandbox images together, the most recently used first. `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them for runner images and `cleanup.sh` for the job's sandbox images; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
 
 The pull timeout applies to `prepare.sh` only:
 

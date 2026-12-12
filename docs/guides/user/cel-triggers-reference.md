@@ -115,7 +115,7 @@ This table covers the most common trigger fields. For the complete field list �
 | `closed` | Issue or PR closed |
 | `merged` | PR merged into target branch |
 | `marked_ready` | Draft PR marked ready for review |
-| `label_changed` | Label added or removed — check `event.transition.label.name` and `.action` (`"added"` or `"removed"`) |
+| `label_changed` | Label added or removed — check `event.transition.label.name` and `.action` (`"added"` or `"removed"`). On Jira the label whose add starts a run comes off when the run starts, so compare `.name` with exact names ([details](jira-integration.md#the-label-that-asks-for-a-run-comes-off)) |
 | `comment_added` | Comment posted — check `event.transition.comment.command` for slash commands |
 | `review_submitted` | PR review submitted — check `event.transition.review.state` (`"approved"`, `"changes_requested"`, `"commented"`, `"dismissed"`) |
 
@@ -139,6 +139,13 @@ trigger: >
     && event.transition.label.name == "ready-for-my-agent"
     && event.transition.label.action == "added"
 ```
+
+On Jira, fullsend removes the label that started a run as the run starts. See
+[The label that asks for a run comes
+off](jira-integration.md#the-label-that-asks-for-a-run-comes-off). So on Jira,
+with a trigger that matches any added label, or any name that starts with a
+prefix, each label the trigger matches comes off. Name each label exactly, as
+this example does.
 
 **Run on a slash command (issues and non-fork PRs):**
 ```yaml

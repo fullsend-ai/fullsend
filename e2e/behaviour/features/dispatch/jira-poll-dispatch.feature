@@ -1,3 +1,4 @@
+@layer:tracker @only:jira
 Feature: Jira poll dispatch
 
   The Jira poll input driver discovers events on Jira issues and produces

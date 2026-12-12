@@ -84,7 +84,9 @@ func beforeScenario(ctx context.Context, tags []string, template *world.World, n
 // and a redacted message, and logs one labelled line, via
 // recordScenarioFailure. The scenario's own error is recorded as
 // CollectFailureLogs returns it, which marks a first event on a freshly
-// installed repo that started no run as infrastructure (#9779).
+// installed repo that started no run as infrastructure (#9779), and so
+// a scenario whose agent run's sandbox could not resolve the GitHub API
+// host in its pre-flight check (#10334).
 //
 // Order: for a failed scenario, CollectFailureLogs first saves the logs
 // of the repository's workflow runs that in-scenario collection did not
@@ -213,6 +215,7 @@ func resetScenarioWorld(w *world.World) {
 	w.ScenarioName = ""
 	w.ScenarioURI = ""
 	w.SavedLogRunIDs = nil
+	w.SandboxDNSPreflightFailed = false
 	w.DummyOps = nil
 	w.IssueNumber = 0
 	w.IssueTitle = ""

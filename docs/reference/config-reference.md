@@ -225,14 +225,18 @@ removal release is scheduled yet.
 ### `runtime`
 
 Default agent runtime for all agents in this repository. Valid values:
-`claude`, `pi`, `codex`, `opencode`. `opencode` is opt-in and limited to
-read-only agents (`triage`, `prioritize`) until the security-hook adapter
-lands ([#7824](https://github.com/fullsend-ai/fullsend/issues/7824)).
+`claude`, `pi`, `codex`, `opencode`. `opencode` is opt-in, supports read-only and
+write-capable agents on version 1.19.1, and requires `security.enabled: true` for every role.
 Per-agent overrides in the `agents:` list take
 precedence. Per-run overrides via `--runtime` flag or `FULLSEND_RUNTIME` env
 var take precedence over both. See
 [Choose a Runtime](../guides/getting-started/choosing-a-runtime.md) for
 runtime comparison.
+
+If an OpenCode harness still sets `security.enabled: false` as a workaround,
+remove that setting or set it to `true`. See
+[OpenCode troubleshooting](../runtimes/opencode.md#troubleshooting) for the
+validation error and other migration checks.
 
 ### `roles`
 
@@ -286,6 +290,12 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   role-selected built-in triage and code agents without an `agents:`
   registration, so `- name: <agent>` with `enabled: false` is how you opt one
   of them out of Jira dispatch (see [`roles`](#roles) for role selection).
+  On GitLab, the poller and the webhook dispatcher route every built-in agent
+  unless an `agents:` entry sets `enabled: false`, whatever `roles:` says (the
+  shared `config.RoutedAgentNames` rule). The managed project webhook's
+  `issues_events` subscription is turned off only when both `triage` and
+  `code` are explicitly disabled, and `repos install` re-syncs it. See
+  [Which events the webhook subscribes to](../guides/getting-started/configuring-gitlab.md#which-events-the-webhook-subscribes-to).
 - **`runtime`**, **`model`**, **`effort`** — Per-agent overrides. An
   override-only entry (no source, at least one setting) tunes a built-in
   agent by name.
@@ -576,10 +586,14 @@ tracker:
   (disabled, with a skip log). Use a nonempty name without whitespace or control
   characters, for example `fs-code-agent`; no product-branded label is supplied.
   Configuration validation rejects invalid names. At runtime, an invalid name
-  produces a warning and skips labeling without blocking Jira runs or polling.
-  Existing labels are preserved, and an issue that already has the label is not
-  updated. This runs independently of status-comment settings. API failures
-  warn without failing the run. The label remains after cancellation or failure.
+  produces a warning and skips the run label without blocking Jira runs or
+  polling. Other labels are preserved, except the label that asked for the run,
+  which fullsend removes whether or not a run label is set, unless the run
+  label has the same name (see
+  [the Jira guide](../guides/user/jira-integration.md#the-label-that-asks-for-a-run-comes-off)).
+  Adding the run label sends no update when the issue already has it. This
+  runs independently of status-comment settings. API failures warn without
+  failing the run. The label remains after cancellation or failure.
   Choose a name that does not collide with your poll query's trigger/exclusion
   labels. See [Tracking runs in Jira](../guides/user/jira-integration.md#tracking-runs-with-an-optional-label).
 - **`tracker.jira.poll.enabled`** — Controls the managed poll workflow. `true`
@@ -623,8 +637,9 @@ tracker:
   New after fullsend v0.58.0: a CLI or reusable workflow of that release or
   an older one can't load a config that sets it, so polling and every other
   command that reads the config stop. Set it after the upgrade. A config
-  that declares `connections.jira` directly has no `tracker.jira.poll`
-  block, so it polls with the default. See
+  that declares `connections.jira` directly sets it as
+  [`connections.jira.poll.max_dispatches_per_cycle`](#connections), on a
+  release after v0.59.0. See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 - **`tracker.jira.poll.backfill_window_hours`** — The length of the poller's
   backfill window in whole hours, from 1 to 2,562,047; it defaults to 24.
@@ -641,8 +656,8 @@ tracker:
   a WARNING in the run log. New after fullsend v0.59.0: a CLI or reusable
   workflow of that release or an older one can't load a config that sets it,
   so polling and every other command that reads the config stop. Set it after
-  the upgrade. A config that declares `connections.jira` directly polls with
-  the default window too. See
+  the upgrade. A config that declares `connections.jira` directly sets it as
+  [`connections.jira.poll.backfill_window_hours`](#connections). See
   [Poll coordination](../guides/user/jira-integration.md#poll-coordination).
 
 `base_url` and `project` are required once `base_url`, `api_url`, `project`,
@@ -704,15 +719,15 @@ shared Jira client: `FULLSEND_JIRA_TOKEN` is required and
 
 The `fullsend issues` commands (`get`, `find-duplicates`, `create`, `post-comment`, `link`, `transition`,
 `add-label`, `remove-label`, `list-components`, `add-component`,
-`remove-component`),
+`remove-component`, `get-fields`, `set-fields`),
 `fullsend run` Jira status updates, and `fullsend reconcile-status` read the
 Jira connection only from these settings, with no flag or environment
 fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
 `fullsend issues create`, `fullsend issues transition`,
 `fullsend issues add-label`, `fullsend issues remove-label`,
-`fullsend issues add-component`, and `fullsend issues remove-component` refuse
-any other Jira project unless it is listed
+`fullsend issues add-component`, `fullsend issues remove-component`, and
+`fullsend issues set-fields` refuse any other Jira project unless it is listed
 in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
@@ -1299,8 +1314,8 @@ of the `vault_*` fields:
   destinations. `fullsend issues create`, `fullsend issues add-label`, and
   `fullsend issues remove-label` enforce it for the selected connection
   (`--connection`, or the connection named after `--tracker`) before any
-  request is sent. `fullsend issues add-component` and
-  `fullsend issues remove-component` enforce the `jira` connection's
+  request is sent. `fullsend issues add-component`,
+  `fullsend issues remove-component`, and `fullsend issues set-fields` enforce the `jira` connection's
   `projects` the same way. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
@@ -1309,6 +1324,16 @@ of the `vault_*` fields:
   the work item before sandbox setup, on a best-effort basis, from
   `connections.jira` (declared explicitly or translated from
   `tracker.jira.run_label`).
+- **`poll`** — Jira only. The `jira-poll` driver's limits, the replacement
+  for the same keys under `tracker.jira.poll`, with the same bounds and
+  defaults: `max_dispatches_per_cycle`, a whole number from 1 to 250 (default
+  100), and `backfill_window_hours`, a whole number of hours from 1 to
+  2,562,047 (default 24). [`tracker.jira`](#trackerjira-connection-and-polling-settings)
+  says what each one does. Any other key is rejected. The driver reads them
+  from `connections.jira` (declared explicitly or translated from
+  `tracker.jira.poll`). New after fullsend v0.59.0: a CLI or reusable
+  workflow of that release ignores `poll` and polls with the defaults, and
+  `fullsend repos` of that release rejects a `repos.yaml` that sets it.
 
 Each Jira connection has its own set of credential secret names. Credential
 values are repository secrets and are never written to `config.yaml`:
@@ -1398,7 +1423,9 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   (`github`, `gitlab`, or `jira`), carrying the block's `allowed_targets`.
   GitHub and GitLab blocks create no entity source. A Jira block also carries
   its `base_url` and `api_url`, its primary `project` stays an implicit
-  creation grant, and its `run_label` becomes `jira_agent_start_label`. A
+  creation grant, its `run_label` becomes `jira_agent_start_label`, and its
+  `poll.max_dispatches_per_cycle` and `poll.backfill_window_hours` become the
+  connection's `poll` keys of the same names. A
   Jira `base_url` or `api_url` that is not an https URL without credentials
   fails translation.
 - A complete `tracker.jira` block also becomes the `jira` source on

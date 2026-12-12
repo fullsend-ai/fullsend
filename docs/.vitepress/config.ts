@@ -362,6 +362,7 @@ export default defineConfig({
             { text: "Config Reference", link: "/reference/config-reference" },
             { text: "Harness Field Reference", link: "/reference/harness-reference" },
             { text: "Trace Context Reference", link: "/reference/trace-context" },
+            { text: "Platform Compatibility", link: "/reference/platform-compatibility" },
           ],
         },
         {

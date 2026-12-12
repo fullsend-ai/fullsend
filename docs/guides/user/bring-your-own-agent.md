@@ -1075,11 +1075,17 @@ WIF provider with your secret manager. Integrations fullsend owns, such as the
 inference gateway, keep their own named secrets. If your repository has the
 Jira secrets `FULLSEND_JIRA_TOKEN` and optional `FULLSEND_JIRA_EMAIL`
 ([Jira integration](jira-integration.md)), the reusable workflow passes them
-to Jira-sourced runs only. Declare them in `env.runner` of an overlay
-guarded on `event.source.system == "jira"`
-(`FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`) and your `harness-run`
-scripts receive them. Do not declare them at the top level: on every other
-run they are unset, so the reference fails the run.
+to Jira-sourced runs and to the retro stage. Declare them in `env.runner` of
+an overlay guarded on `event.source.system == "jira"`
+(`JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`, plus the optional
+`JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"`) and your `harness-run`
+scripts receive them. A Jira-sourced run requires the token. On a GitHub- or
+GitLab-originated run the reference resolves empty and the entry is dropped,
+unless the overlay sets `FULLSEND_TRACKER: jira` to file results in Jira; that
+opt-in makes the token required again, and it must be mapped in `env.runner`
+so the scripts can read it. See
+[Retro proposals in Jira](jira-integration.md#retro-proposals-in-jira) for the
+retro case and its required variables.
 
 For every other secret and every other stage, use runner secrets. On GitHub, store
 all such tokens in one secret, `FULLSEND_GITHUB_RUNNER_SECRETS`, as a JSON
