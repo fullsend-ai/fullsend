@@ -67,6 +67,7 @@ fullsend repos install acme/api --verbose
 | `fullsend repos uninstall <repos...>` | Tear down fullsend from repos and remove from manifest |
 | `fullsend repos status` | Compare manifest against actual repo state |
 | `fullsend repos set <path> <value>` | Set or remove any field in repos.yaml (replaces `repos set-default`) |
+| `fullsend repos migrate-tracker` | Move legacy `tracker` settings in repos.yaml to `connections` and `entity_sources` |
 
 The former `repos migrate <org>` command (per-org to per-repo migration) has been removed along with per-org installation.
 
@@ -2208,6 +2209,136 @@ Differences to watch for in scripts:
 - `gitlab.runner_tags` can no longer be set; set `gitlab.agent_runner_tags` instead.
 - Keys outside the old list, including `defaults.config.*`, `github.config.*`, `gitlab.config.*`, and repository entries, can now be set directly.
 - `repos set` edits the file in place and validates the whole result, so it rejects an edit that leaves the manifest invalid (for example adding a GitLab entry before `gitlab.url` is set).
+
+## `repos migrate-tracker`
+
+Move the legacy `tracker` settings in `repos.yaml` to
+[entity-source configuration v1](../normative/entity-source-configuration/v1/).
+The command reads the managed `config:` layers: `defaults.config`,
+`github.config`, `gitlab.config`, and the `config` of every concrete or glob
+repository entry.
+
+```bash
+fullsend repos migrate-tracker [-f repos.yaml] [--write]
+```
+
+Each layer that declares a `tracker` block is converted in place, using the
+same translation that runtime loading applies to `tracker`
+([Legacy `tracker` translation](../reference/config-reference.md#legacy-tracker-translation)):
+
+| Before | After |
+|--------|-------|
+| `tracker.github` or `tracker.gitlab` | `connections.github` or `connections.gitlab` with the same `allowed_targets`. No entity source is created. |
+| `tracker.jira` | `connections.jira` (`kind: jira`) with the same `base_url` and `api_url`. Its `allowed_targets.projects` also lists the primary `project`. `run_label` becomes `jira_agent_start_label`. |
+| `tracker.jira.project` and `poll` | `entity_sources.jira` with `projects: [<project>]`, the poll query (or the default query, written out), and `discovery` set from `poll.enabled` |
+
+Layer precedence, unrelated values, comments, and ordering are kept. Jira
+credentials keep their existing `FULLSEND_JIRA_*` secret names, because they
+stay bound to the connection named `jira`. Secret values are never read or
+written. The command creates no agent `entities` bindings, does not enable
+entity-based dispatch, and does not change workflow files or poll checkpoints.
+
+By default the command only previews the migration. It prints each layer's
+`tracker` block and the entries that replace it, and leaves the file
+byte-identical. `--write` applies the migration by writing a temporary file
+and renaming it over the manifest, which keeps the file's permission bits and
+replaces a symlinked manifest at its target. A manifest without `tracker`
+settings is left unchanged, so running the command again does nothing. The
+manifest must be a local file; for a manifest served over HTTPS, run the
+command on a local copy of its source.
+
+### Prerequisites
+
+Deploy compatible Fullsend and agent versions before you migrate. The migrated
+configuration depends on consumers that read the canonical model:
+
+- Fullsend must include
+  [#10133](https://github.com/fullsend-ai/fullsend/pull/10133) (the CLI enforces
+  effective issue-creation permissions, so `allowed_targets` on a connection
+  apply),
+  [#10134](https://github.com/fullsend-ai/fullsend/pull/10134) (Jira polling
+  does not require `agents[].entities.source` bindings), and
+  [#10135](https://github.com/fullsend-ai/fullsend/pull/10135) (tracker-agnostic
+  issue label commands).
+- The agent definitions must include
+  [fullsend-ai/agents#2324](https://github.com/fullsend-ai/agents/pull/2324).
+  The triage and retro agents then create issues and change labels through the
+  Fullsend CLI instead of reading `tracker.allowed_targets` themselves. An
+  installation pinned to older agents is not upgraded because that change
+  merged, so update the pin first.
+
+The command does not check which versions a repository runs.
+
+### What is preserved
+
+- **Creation permissions.** `allowed_targets` and Jira's implicit
+  primary-project grant move to the connection without dropping or widening
+  any grant.
+- **Jira polling.** Enabled polling stays enabled and creates no agent
+  bindings. Omitted or `false` `poll.enabled` stays disabled, written as
+  `discovery: false`.
+- **Endpoints and defaults.** Endpoint resolution, credential scope, the
+  existing Jira secret names, `fullsend issues` defaults, project and query
+  semantics, and the run-label mapping are unchanged.
+
+### Refusals
+
+The migration is all or nothing. If any check below fails, the command lists
+every problem with the change that resolves it, exits non-zero, and does not
+write the manifest:
+
+- **Harness overlays.** An agent `harness:` block in an affected layer or
+  `config_base` preset references `config.tracker`. `config.tracker` is only
+  the raw legacy block and is absent once `tracker` is migrated, and the
+  command does not recreate it. Remove the references before migrating. To
+  identify a Jira event, use `event.source.system == "jira"`; to condition on
+  configuration, use `config.connections` or `config.entity_sources`. The
+  command does not rewrite expressions.
+- **`config_base` presets.** An affected repository's `config_base` preset
+  declares `tracker`, or cannot be read. The repository would inherit the
+  preset's `tracker` next to the migrated connections. Migrate the preset at
+  its source first. The blocker prints the source without its credentials
+  and only a fixed reason (for example the HTTP status or a line number),
+  never the loader's or parser's error text, which can echo secrets.
+- **Changed effective configuration.** A repository's effective connections,
+  entity sources, `fullsend issues` default tracker or Jira project, or Jira
+  polling would differ after the migration. For example, `tracker` blocks
+  replace each other across layers, but `connections` entries merge by name.
+  So `tracker.github` in `defaults.config` and `tracker.gitlab` in
+  `gitlab.config` would leave GitLab repositories with both connections.
+- **Conflicts and unsupported values.** A layer already declares
+  `connections.<provider>` or `entity_sources.jira` next to `tracker`. Or a
+  `tracker` block has no explicit equivalent, for example a Jira block without
+  `base_url` and `project`. Or a layer uses YAML aliases or merge keys that
+  cannot be edited in place, or still uses the removed scalar `tracker` or
+  `create_issues` form. Or the migrated manifest would fail validation.
+
+The command does not read harness files outside `repos.yaml`, such as the
+harnesses of custom agent sources. Check those for `config.tracker` before
+you run `--write`. Repositories that inherit no migrated layer are not
+checked, because their configuration does not change.
+
+`entity_sources` and entity connection kinds need a Fullsend release that
+reads managed configuration schema 4. After the migration, `repos install`
+refuses to render the configuration of a repository whose `fullsend_ref` reads
+an older schema, so upgrade those repositories first.
+
+### Flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-f`, `--manifest` | `repos.yaml` | Path to repos.yaml |
+| `--write` | `false` | Apply the migration instead of previewing it |
+
+### Examples
+
+```bash
+# Preview the migration
+fullsend repos migrate-tracker
+
+# Apply it
+fullsend repos migrate-tracker -f path/to/repos.yaml --write
+```
 
 ## Forgejo instances
 

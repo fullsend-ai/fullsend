@@ -1437,6 +1437,19 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   `config.tracker` is only the raw legacy block and is absent once `tracker`
   is migrated.
 
+**Explicit migration of `repos.yaml`.**
+[`fullsend repos migrate-tracker`](../cli/repos.md#repos-migrate-tracker)
+moves the `tracker` blocks of the managed `config:` layers in `repos.yaml` to
+the same provider-named `connections` entries and `entity_sources.jira`. By
+default it only previews the changes; `--write` applies them atomically. It
+refuses, and leaves the manifest unchanged, when any affected repository would
+behave differently, when a harness overlay references `config.tracker`, or
+when a `config_base` preset declares `tracker`. Creation `allowed_targets` and
+enabled Jira polling migrate without agent bindings. Deploy a Fullsend release
+that includes #10133, #10134, and #10135 and agent definitions that include
+fullsend-ai/agents#2324 before migrating; see
+[Prerequisites](../cli/repos.md#prerequisites).
+
 **Compatibility.** `entity_sources`, entity connection kinds, and
 `agents[].entities` need a Fullsend release that reads managed configuration
 schema 4. `fullsend repos` refuses to render them for a repository whose
