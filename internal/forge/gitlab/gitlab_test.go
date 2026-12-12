@@ -3648,3 +3648,20 @@ func TestDeleteIssueComment_MRNoteTarget_NotFound(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not find merge request containing this note")
 }
+
+func TestAPIError_DefinitiveRejection(t *testing.T) {
+	cases := map[int]bool{
+		http.StatusBadRequest:          true,
+		http.StatusForbidden:           true,
+		http.StatusUnprocessableEntity: true,
+		http.StatusTooManyRequests:     true,
+		http.StatusRequestTimeout:      false,
+		http.StatusInternalServerError: false,
+		http.StatusBadGateway:          false,
+		http.StatusGatewayTimeout:      false,
+	}
+	for code, want := range cases {
+		err := fmt.Errorf("create pipeline: %w", &APIError{StatusCode: code})
+		assert.Equal(t, want, forge.IsDefinitiveRejection(err), "status %d", code)
+	}
+}
