@@ -482,7 +482,8 @@ variables is deployed.
 (`config.yaml` over `config.base.yaml`). It also reads the config that
 runtime selection uses, which can be the sibling `.fullsend/` config when
 `--fullsend-dir` has no `config.yaml`. If the switch is on in either, the
-run stops before it resolves the harness and fails with
+run stops before it resolves Vault-backed runner secrets or the harness, and
+fails with
 `kill switch active; set kill_switch: false in config.yaml to resume`.
 
 Before it stops, the run tries to post that reason as a failure status

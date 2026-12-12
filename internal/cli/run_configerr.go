@@ -65,11 +65,11 @@ func reportRunStoppedEarly(ctx context.Context, agentName, fullsendDir, forgePla
 	if err := notifier.PostStart(pCtx, description); err != nil {
 		printer.StepWarn("Failed to post start status: " + err.Error())
 	}
+	// A nil error also means status_notifications suppressed the comment,
+	// so only a failure is logged, as for the regular completion.
 	if err := notifier.PostCompletionWithDetail(pCtx, description, "failure", detail); err != nil {
 		printer.StepWarn("Failed to post " + strings.ToLower(what) + " status: " + err.Error())
-		return
 	}
-	printer.StepDone("Posted " + strings.ToLower(what) + " status comment")
 }
 
 // configErrEventClaimsJira reports whether the run's event (from

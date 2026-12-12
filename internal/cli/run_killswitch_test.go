@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -92,8 +94,8 @@ func TestRunAgent_KillSwitch(t *testing.T) {
 // selection reads (loadRunConfig), which can be the sibling .fullsend/
 // config when --fullsend-dir has no config.yaml: its kill switch stops the
 // run as well, and it cannot turn off a switch the root config turns on. A
-// sibling next to a root config.yaml is not read by the run, so its switch
-// does not count.
+// sibling next to a root config.yaml, or a base-only sibling next to a root
+// config.base.yaml, is not read by the run, so its switch does not count.
 func TestRunAgent_KillSwitchInSiblingConfig(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -110,6 +112,7 @@ func TestRunAgent_KillSwitchInSiblingConfig(t *testing.T) {
 		{name: "off in config.yaml next to a root config.base.yaml", overlay: "-", file: "config.yaml", content: "kill_switch: false\n"},
 		{name: "off in config.yaml next to a root config.base.yaml that turns it on", overlay: "-", base: "kill_switch: true\n", file: "config.yaml", content: "kill_switch: false\n", wantStop: true},
 		{name: "config.yaml next to a root config.yaml", file: "config.yaml", content: "kill_switch: true\n"},
+		{name: "base-only config.base.yaml next to a root config.base.yaml", overlay: "-", file: "config.base.yaml", content: "kill_switch: true\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			useFakeOpenshell(t)
@@ -131,6 +134,91 @@ func TestRunAgent_KillSwitchInSiblingConfig(t *testing.T) {
 			assert.NotContains(t, buf.String(), "Loading harness", "the run stops before harness resolution")
 		})
 	}
+}
+
+// TestRunAgent_UnloadableRunConfigStopsBeforeHarness checks that a config
+// runtime selection cannot load stops the run at the kill switch check,
+// before harness resolution: it may be the one that turns the switch on.
+func TestRunAgent_UnloadableRunConfigStopsBeforeHarness(t *testing.T) {
+	useFakeOpenshell(t)
+	dir := writeKillSwitchFixture(t, "-", "")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".fullsend"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".fullsend", "config.yaml"), []byte("kill_switch: [\n"), 0o644))
+
+	var buf bytes.Buffer
+	err := runKillSwitchAgent(t, dir, statusOpts{}, &buf)
+	require.ErrorIs(t, err, errParsingConfigRuntime)
+	assert.NotContains(t, buf.String(), "Loading harness", "the run stops before harness resolution")
+}
+
+// TestRunAgent_KillSwitchStopsBeforeVault checks that a stopped run makes no
+// Vault request: with no job identity, Vault resolution would fail, yet the
+// run stops on the kill switch and posts its comment.
+func TestRunAgent_KillSwitchStopsBeforeVault(t *testing.T) {
+	useFakeOpenshell(t)
+	withVaultEnv(t, map[string]string{})
+	fc, _ := stubConfigErrStatus(t, nil)
+	dir := writeKillSwitchFixture(t, `kill_switch: true
+connections:
+  corp:
+    kind: vault
+    vault_address: https://vault.example.com
+    vault_audience: https://vault.example.com/fullsend
+secrets:
+  JIRA_TOKEN:
+    connection: corp
+    vault_secrets: [kv/data/fullsend/repos/github.com/acme/repo/jira]
+`, "")
+
+	var buf bytes.Buffer
+	err := runKillSwitchAgent(t, dir, configErrStatusOpts, &buf)
+	require.Error(t, err)
+	assert.Equal(t, "kill switch active; set kill_switch: false in config.yaml to resume", err.Error())
+	assert.Len(t, fc.IssueComments["org/my-repo/42"], 1, "output: %s", buf.String())
+}
+
+// TestRunAgent_KillSwitchStopsBeforeBundleParse checks the same for the
+// native runner secrets bundle: an invalid one would fail its parse, yet the
+// run stops on the kill switch and posts its comment.
+func TestRunAgent_KillSwitchStopsBeforeBundleParse(t *testing.T) {
+	useFakeOpenshell(t)
+	fc, _ := stubConfigErrStatus(t, nil)
+	writeRunnerSecretsFile(t, `{"A": 42}`)
+	dir := writeKillSwitchFixture(t, "kill_switch: true\n", "")
+
+	var buf bytes.Buffer
+	err := runKillSwitchAgent(t, dir, configErrStatusOpts, &buf)
+	require.Error(t, err)
+	assert.Equal(t, "kill switch active; set kill_switch: false in config.yaml to resume", err.Error())
+	assert.Len(t, fc.IssueComments["org/my-repo/42"], 1, "output: %s", buf.String())
+}
+
+// TestRunAgent_KillSwitchCustomAgentPostsNoComment checks the documented
+// limit: the stop comment's token is minted for the agent name, so a custom
+// agent whose name is not a mint role gets no comment, and the run still
+// stops with the reason in the job log.
+func TestRunAgent_KillSwitchCustomAgentPostsNoComment(t *testing.T) {
+	useFakeOpenshell(t)
+	fc, _ := stubConfigErrStatus(t, nil)
+	var roles []string
+	statusMintToken = func(_ context.Context, req mintclient.MintRequest) (*mintclient.MintResult, error) {
+		roles = append(roles, req.Role)
+		return nil, errors.New("role not allowed")
+	}
+	dir := writeKillSwitchFixture(t, "kill_switch: true\n", "")
+
+	var buf bytes.Buffer
+	err := runAgent(context.Background(), "qualityflow", dir, "", t.TempDir(), "", nil, false, "", "github", "",
+		resolveFlags{maxDepth: 10, maxResources: 50}, configErrStatusOpts, ui.New(&buf), false, runOverrideFlags{})
+	require.Error(t, err)
+	assert.Equal(t, "kill switch active; set kill_switch: false in config.yaml to resume", err.Error())
+	require.NotEmpty(t, roles)
+	for _, role := range roles {
+		assert.Equal(t, "qualityflow", role, "the token is minted for the agent name")
+	}
+	assert.Empty(t, fc.IssueComments)
+	assert.Contains(t, buf.String(), "Kill switch is active")
+	assert.Contains(t, buf.String(), "Failed to post kill switch stop status")
 }
 
 // TestRunAgent_KillSwitchStatusUsesFullsendDirConfig checks that a stop
@@ -161,6 +249,9 @@ func TestRunAgent_KillSwitchStatusUsesFullsendDirConfig(t *testing.T) {
 			assert.Equal(t, "kill switch active; set kill_switch: false in config.yaml to resume", err.Error())
 			assert.Len(t, fc.IssueComments["org/my-repo/42"], tt.wantComments, "output: %s", buf.String())
 			assert.Equal(t, tt.wantComments > 0, *mintCalls > 0, "a token is minted only for a comment that is posted")
+			if tt.wantComments == 0 {
+				assert.NotContains(t, buf.String(), "Posted kill switch stop status comment", "no comment, so none is logged")
+			}
 		})
 	}
 }
@@ -183,7 +274,6 @@ func TestRunAgent_KillSwitchPostsFailureStatus(t *testing.T) {
 	assert.Contains(t, body, "Finished Code")
 	assert.Contains(t, body, "Failure")
 	assert.Contains(t, body, "kill switch active; set kill_switch: false in config.yaml to resume")
-	assert.Contains(t, buf.String(), "Posted kill switch stop status comment")
 }
 
 func TestRunAgent_KillSwitchWithoutStatusOptsPostsNothing(t *testing.T) {
@@ -248,5 +338,4 @@ func TestRunAgent_KillSwitchPostsJiraStatus(t *testing.T) {
 	// the reason is matched; the GitHub test pins the whole text.
 	assert.Contains(t, joined, "Failure (kill switch active")
 	assert.Contains(t, joined, `"terminal":true`)
-	assert.Contains(t, buf.String(), "Posted kill switch stop status comment")
 }
