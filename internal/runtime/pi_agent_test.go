@@ -72,6 +72,42 @@ func TestParsePiAgent_UnrestrictedBashAndEmptyTools(t *testing.T) {
 	assert.Equal(t, []string{}, def.Tools, "explicitly empty tools is a restriction, not the default")
 }
 
+// Entries other than Bash that carry arguments are kept as written. The pi
+// runtime applies none of them: its Bootstrap refuses one on an exact
+// extension tool name and warns about the rest.
+func TestParsePiAgent_ToolArgSpecs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, tools               string
+		wantTools, wantBash, want []string
+	}{
+		{name: "Bash arguments are the allowlist", tools: `"Bash(gh,jq), Skill"`,
+			wantTools: []string{"Bash", "Skill"}, wantBash: []string{"gh", "jq"}},
+		{name: "exact extension tool", tools: `"inspect_record(read_only)"`,
+			wantTools: []string{"inspect_record"}, want: []string{"inspect_record(read_only)"}},
+		{name: "Claude permission syntax beside Bash", tools: `"WebFetch(domain:example.com), Read(src/**), Bash(gh)"`,
+			wantTools: []string{"WebFetch", "Read", "Bash"}, wantBash: []string{"gh"},
+			want: []string{"WebFetch(domain:example.com)", "Read(src/**)"}},
+		{name: "empty argument list", tools: `"Agent(), Task( ), Read"`,
+			wantTools: []string{"Agent", "Task", "Read"}, want: []string{"Agent()", "Task( )"}},
+		{name: "after a bare entry, listed once", tools: `"Read, Read(src/**), Read(src/**)"`,
+			wantTools: []string{"Read"}, want: []string{"Read(src/**)"}},
+		{name: "an entry with no name is dropped", tools: `"(x), Read"`,
+			wantTools: []string{"Read"}},
+		{name: "list form", tools: "\n  - mcp__docs__search(query)\n  - Bash(go, make)\n  - Agent(Explore, worker)",
+			wantTools: []string{"mcp__docs__search", "Bash", "Agent"}, wantBash: []string{"go", "make"},
+			want: []string{"mcp__docs__search(query)", "Agent(Explore, worker)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def, err := parsePiAgent([]byte("---\nname: x\ntools: " + tc.tools + "\n---\nb"))
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTools, def.Tools)
+			assert.Equal(t, tc.wantBash, def.BashAllowlist)
+			assert.Equal(t, tc.want, def.ToolArgSpecs)
+		})
+	}
+}
+
 func TestParsePiAgent_FenceIsExactLine(t *testing.T) {
 	t.Parallel()
 	// CRLF, a "---" that only starts a line inside the YAML, and a "---"
@@ -150,8 +186,8 @@ func TestPiToolsFor(t *testing.T) {
 	assert.Nil(t, unsupported)
 
 	tools, unsupported = piToolsFor([]string{"Read", "Edit", "MultiEdit", "Glob", "WebFetch", "Task", "LS"})
-	assert.Equal(t, []string{"read", "edit", "find", "Agent", "Task", "ls"}, tools, "Task is the legacy alias of Agent; both pi tool names are activated, in place")
-	assert.Equal(t, []string{"WebFetch"}, unsupported)
+	assert.Equal(t, []string{"read", "edit", "find", "WebFetch", "Agent", "Task", "ls"}, tools, "Task is the legacy alias of Agent; both pi tool names are activated, in place")
+	assert.Empty(t, unsupported)
 
 	tools, unsupported = piToolsFor([]string{"Agent", "Task", "Bash"})
 	assert.Equal(t, []string{"Agent", "Task", "bash"}, tools, "Agent and Task activate the same pair once")

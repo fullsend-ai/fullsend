@@ -76,15 +76,16 @@ type piAgentManifest struct {
 	SessionsDir string `json:"sessionsDir"`
 	// Extensions are the -e paths every child gets, in order: the provider
 	// extensions present in the image, then the hook adapter when security
-	// is enabled. childArgs separately adds this extension in child-only mode
-	// when it must restore the inherited active-tool subset.
+	// is enabled. childArgs adds the strict selector separately.
 	Extensions []string `json:"extensions"`
 	// DeclaredExtensions are the vetted harness plugins inherited by children.
 	// The dispatcher rechecks their tree hashes before every child launch.
 	DeclaredExtensions []piManifestExtension `json:"declaredExtensions,omitempty"`
+	ToolSelector       string                `json:"toolSelector,omitempty"`
 	MCPResourceTools   []string              `json:"mcpResourceTools"`
 	// ExtensionDigests holds sha256 (hex) digests for runner-written child
-	// extensions: always fullsend-agent.js, plus hook/repair adapters when used.
+	// extensions and the dispatcher: always fullsend-tools.js and
+	// fullsend-agent.js, plus hook/repair adapters when used.
 	// The dispatcher re-hashes them before every dispatch; see
 	// piAgentExtensionDigests for why the vendored ones are absent.
 	ExtensionDigests map[string]string `json:"extensionDigests,omitempty"`
@@ -154,7 +155,9 @@ type piManifest struct {
 	Model string `json:"model,omitempty"`
 	// Tools are pi tool names for --tools; nil means the settings.json
 	// defaultTools set (piDefaultTools).
-	Tools []string `json:"tools"`
+	Tools       []string `json:"tools"`
+	StrictTools bool     `json:"strictTools"`
+	NativeTools []string `json:"nativeTools,omitempty"`
 	// BashAllowlist is the Bash(a,b) first-token allowlist from the agent
 	// definition. Under Claude Code it is steering, not a security control
 	// (ADR 0027: the sandbox is the boundary and tool-level restrictions are
@@ -291,8 +294,33 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 	}
 
 	tools, unsupported := piToolsFor(def.Tools)
-	for _, u := range unsupported {
-		fmt.Fprintf(os.Stderr, "Agent tool %q has no pi equivalent and is dropped from the allowlist\n", u)
+	if len(unsupported) != 0 {
+		for _, name := range unsupported {
+			if claude, builtin := claudeToolForPi[name]; builtin {
+				return fmt.Errorf("reserved Pi tool name %q: use Claude spelling %q in tools:", name, claude)
+			}
+			if piReservedUnmappedToolName(name) {
+				return fmt.Errorf("reserved Pi tool name %q has no supported Claude spelling", name)
+			}
+		}
+		return fmt.Errorf("pi tool selections must be exact names (MCP selectors may use supported patterns): %q", unsupported)
+	}
+	// pi's --tools takes whole tool names, and this runtime reads an
+	// argument list only on Bash (the first-token allowlist). On an exact
+	// extension tool name the entry would grant the whole tool, where an
+	// unmapped name granted nothing before exact selection existed, so it
+	// is refused. Any other entry runs without its arguments, as it always
+	// has on pi. Nothing said so before, so warn.
+	nativeArgs, otherArgs := piToolArgSpecs(def.ToolArgSpecs)
+	if len(otherArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: tools: arguments on %q are not applied on the pi runtime; each entry is read without them\n", otherArgs)
+	}
+	if len(nativeArgs) > 0 {
+		return fmt.Errorf("pi extension tool selections take no arguments: %q; each entry would grant the whole tool, so remove the arguments or drop the entry", nativeArgs)
+	}
+	// Children always have an explicit selection, even for a default-mode parent.
+	if err := uploadBytes(sandboxName, cfg+"/"+piToolSelectionExtensionFile, piToolSelectionExtensionJS); err != nil {
+		return fmt.Errorf("installing tool selector: %w", err)
 	}
 	// pi's skills are prompt-driven: the system prompt tells the model to
 	// `read` a skill's SKILL.md, and that section is only emitted when the
@@ -306,6 +334,8 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 		Description:       def.Description,
 		Model:             def.Model,
 		Tools:             tools,
+		StrictTools:       def.Tools != nil,
+		NativeTools:       piNativeToolsFor(def.Tools),
 		BashAllowlist:     def.BashAllowlist,
 		BashAllowlistMode: piBashAllowlistMode(),
 		Extensions:        extensions,
@@ -358,12 +388,14 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 		if err != nil {
 			return err
 		}
+		block.ToolSelector = cfg + "/" + piToolSelectionExtensionFile
 		block.DeclaredExtensions = extensions
 		block.MCPResourceTools = append([]string{}, piMCPResourceTools...)
 		if block.ExtensionDigests == nil {
 			block.ExtensionDigests = map[string]string{}
 		}
 		sum := sha256.Sum256(piAgentExtensionJS)
+		block.ExtensionDigests[block.ToolSelector] = piToolSelectionDigest()
 		block.ExtensionDigests[cfg+"/"+piAgentExtensionFile] = hex.EncodeToString(sum[:])
 		manifest.Agent = block
 	}
@@ -399,17 +431,10 @@ func (r PiRuntime) Bootstrap(input BootstrapInput) error {
 // map is the seam — no Runtime interface method, and nothing on disk in
 // the sandbox for the agent to reach.
 //
-// Run turns the digest into the shell guard that refuses to start pi on a
-// modified manifest. Without an entry (Run reached without this process
-// having bootstrapped that sandbox) the guard is simply not emitted:
-// failing closed there would break any caller that bootstraps separately,
-// and the agent cannot cause the entry to be missing.
-//
-// So the guard exists only when Bootstrap and Run run in one process. The
-// CLI's `run` path does, which is why this is a seam and not a gap — but a
-// caller that bootstrapped in one process and ran in another would lose
-// both the manifest guard and the FULLSEND_PI_MANIFEST_SHA256 export the
-// hook adapter re-checks in every sub-agent, with nothing to say so.
+// Run uses the digest to guard the manifest and exports it for extensions
+// that verify the manifest at load time. An explicit tool list or a child
+// selector requires this entry. Other runs omit the manifest digest guard
+// and export when Bootstrap ran in another process.
 var piManifestHashes sync.Map // sandboxName -> hex sha256 of the manifest bytes
 
 func recordPiManifestHash(sandboxName string, manifestJSON []byte) {
@@ -701,9 +726,8 @@ func piApplyChildFallbacks(m *piAgentManifest, personas []piPersona, subagentsCf
 }
 
 // piAgentExtensionDigests records hook/repair digests. Bootstrap additionally
-// records fullsend-agent.js, whose child-only mode restores the active loadout.
-// Together they cover runner-written child -e files: the dispatcher itself,
-// the hook adapter (piHooksGuard's bytes) and the edit-repair extension
+// records the dispatcher and strict selector digests. Together they cover
+// the dispatcher, selector, hook adapter (piHooksGuard's bytes), and edit-repair extension
 // (piEditRepairGuard's bytes). The dispatcher digest is present even with
 // hooks off and no edit tool. fullsend-agent.js re-hashes all these files
 // immediately before every dispatch: the launch guard
