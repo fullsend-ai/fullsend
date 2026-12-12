@@ -995,6 +995,12 @@ intended default on instances with a general-purpose untagged runner pool.
 Install continues either way. [`repos status`](#repos-status) runs the same
 check.
 
+The same condition also selects the control jobs' image. Control jobs normally
+run the slim `fullsend-control` image. When the warning applies, install
+renders the full `fullsend-runner` image for them instead, because the sandbox
+runners accept only that image. See
+[Runner image version](../guides/getting-started/configuring-gitlab.md#runner-image-version).
+
 ### Flags
 
 Install flags supply only secrets and sensitive provisioning inputs, local vendoring artifacts, and controls for one run. None of their values is written to `repos.yaml`. Persistent settings live in the manifest; the flags that used to set them were removed (see [Removed configuration flags](#removed-configuration-flags-breaking)).
