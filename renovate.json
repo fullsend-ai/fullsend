@@ -524,6 +524,28 @@
       "depNameTemplate": "sigstore/gitsign",
       "datasourceTemplate": "github-releases",
       "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the ruff pin in the code image (#10223). The depName matches the existing ruff packageRule, so this pin moves in the same PR as the ruff-pre-commit rev and the Makefile uvx ruff pin.",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG RUFF_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "ruff",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the mypy pin in the code image (#10223).",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG MYPY_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "mypy",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
     }
   ]
 }

@@ -17,7 +17,7 @@ ghcr.io/nvidia/openshell-community/sandboxes/base  (upstream, multi-arch)
 | Image | Directory | Description |
 |-------|-----------|-------------|
 | `fullsend-sandbox` | [`images/sandbox/`](sandbox/) | Base sandbox with Claude Code, pi, Codex, ripgrep + fd (pi grep/find backends), jq, acli, gitleaks, tirith, pre-commit, and gitlint. |
-| `fullsend-code` | [`images/code/`](code/) | Extends `fullsend-sandbox` with Go toolchain and scan-secrets wrapper. Used by the code-implementation agent. |
+| `fullsend-code` | [`images/code/`](code/) | Extends `fullsend-sandbox` with Go toolchain, build-essential + Kerberos headers, JDK + Maven, ruff, mypy, and scan-secrets wrapper. Used by the code-implementation agent. |
 
 Both images are built for **linux/amd64** and **linux/arm64**.
 
