@@ -236,6 +236,72 @@ release_podman_prune_lock() {
   unset FULLSEND_PODMAN_PRUNE_LOCK_HELD
 }
 
+# Per-phase executor timings (#10220). GitLab reports everything from job
+# pickup to cleanup as "running", so a slow pull or cleanup looks like a slow
+# job. prepare.sh appends one `<phase>=<seconds>` line per finished phase,
+# plus `cached=yes|no`, to a per-job file in its state dir. cleanup.sh, a
+# separate process, adds its own duration, prints the summary line and writes
+# it to the journal under FULLSEND_TIMING_TAG. Best effort: none of these
+# helpers fails a job stage. See "Executor phase timings" in ../README.md.
+# shellcheck disable=SC2034 # used by prepare.sh and cleanup.sh
+FULLSEND_TIMING_TAG="fullsend-executor-timing"
+FULLSEND_TIMING_PREPARE_PHASES=(prune pull provenance gateway start)
+
+# Wall-clock time in microseconds since the epoch.
+fullsend_timing_now() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    printf '%s\n' "${EPOCHREALTIME/[.,]/}"
+  else
+    printf '%s\n' "$(($(date +%s%N) / 1000))"
+  fi
+}
+
+# Seconds, to one decimal, between two fullsend_timing_now values.
+fullsend_timing_seconds() {
+  local start="$1" end="$2" tenths
+  [[ "${start}" =~ ^[0-9]+$ && "${end}" =~ ^[0-9]+$ ]] || return 1
+  tenths=$(((10#${end} - 10#${start} + 50000) / 100000))
+  [ "${tenths}" -ge 0 ] || tenths=0
+  printf '%d.%d\n' "$((tenths / 10))" "$((tenths % 10))"
+}
+
+# fullsend_timing_record <file> <phase> <start> [<end>]: append
+# `<phase>=<seconds>` for a phase that ran from <start> to <end> (default now).
+fullsend_timing_record() {
+  local file="$1" phase="$2" start="$3" end="${4:-}" seconds
+  [ -n "${end}" ] || end=$(fullsend_timing_now)
+  seconds=$(fullsend_timing_seconds "${start}" "${end}") || return 0
+  printf '%s=%s\n' "${phase}" "${seconds}" >> "${file}" 2>/dev/null || true
+}
+
+# fullsend_timing_summary <file> <image> [<phase>=<seconds>...]: print the
+# summary fields `<phase>=<seconds>` for each prepare phase read from <file>,
+# then the extra pairs given, then `image=<ref> cached=yes|no`. A phase or
+# cache result missing from the file (prepare failed early, or the file is
+# gone) prints `-`. Only well-formed values are read back. The image
+# reference is job-controlled, so anything outside the characters of an image
+# reference becomes `_`.
+fullsend_timing_summary() {
+  local file="$1" image="${2:--}"
+  shift 2
+  local -A got=()
+  local key value phase out=""
+  if [ -n "${file}" ] && [ -r "${file}" ]; then
+    while IFS='=' read -r key value; do
+      if [[ "${value}" =~ ^[0-9]+\.[0-9]$ ]] || { [ "${key}" = cached ] && [[ "${value}" =~ ^(yes|no)$ ]]; }; then
+        got["${key}"]="${value}"
+      fi
+    done < "${file}"
+  fi
+  for phase in "${FULLSEND_TIMING_PREPARE_PHASES[@]}"; do
+    out+="${phase}=${got[${phase}]:--} "
+  done
+  for phase in "$@"; do
+    out+="${phase} "
+  done
+  printf '%simage=%s cached=%s\n' "${out}" "${image//[^A-Za-z0-9._:\/@+-]/_}" "${got[cached]:--}"
+}
+
 # OpenShell's systemd user unit sets StateDirectory=openshell/gateway, which
 # for a user service is ~/.local/state/openshell/gateway (SQLite). TLS
 # material lives in ~/.local/state/openshell/tls. Wiping both and restarting
@@ -1150,6 +1216,11 @@ ensure_job_openshell_gateway() {
     echo "ERROR: job image ${image} pins OpenShell ${want_ver}, but this runner supports OpenShell ${OPENSHELL_MIN_JOB_VERSION} or newer; OpenShell 0.0.x images are no longer supported. Use a Fullsend runner image that pins OpenShell ${OPENSHELL_MIN_JOB_VERSION} or newer (see hack/gitlab-runner-vm/README.md#openshell-version-per-job)" >&2
     return 1
   fi
+
+  # The image's provenance is verified: prepare.sh times the checks above and
+  # the gateway work below as separate phases (#10220).
+  # shellcheck disable=SC2034 # read by prepare.sh
+  OPENSHELL_PROVENANCE_VERIFIED_AT="$(fullsend_timing_now)"
 
   if openshell_versions_differ "${job_ver}" "${host_ver}"; then
     echo "OpenShell host ${host_ver:-none} != job image ${job_ver}; installing the version pinned by the image's Fullsend commit"

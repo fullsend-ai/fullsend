@@ -75,6 +75,10 @@ CACHE_DIR=$(require_under_root CACHE_DIR "${CACHE_ROOT}" \
 STATE_DIR="${HOME}/.local/state/gitlab-runner"
 mkdir -p "${STATE_DIR}"
 STATE_FILE="${STATE_DIR}/container-${JOB_ID}"
+# Per-phase timings, read back by cleanup.sh for the job's summary line
+# (#10220). Truncated so a re-run of this stage starts the record over.
+TIMING_FILE="${STATE_DIR}/timing-${JOB_ID}"
+: 2>/dev/null > "${TIMING_FILE}" || true
 
 # Reap leftovers from a killed prior job before prune/pull: an OpenShell
 # sandbox cannot pin image layers, and a leftover runner-* container stuck
@@ -114,13 +118,22 @@ fi
 # by the kernel even if this script dies mid-window, so no separate
 # cleanup.sh unlock is needed on failure paths.
 acquire_podman_prune_lock
-trap release_podman_prune_lock EXIT
+
+# GitLab prints cleanup.sh's output only to the runner's own log, so also put
+# this stage's phase timings in the job log, on success and on failure alike
+# (#10220). Never fails: it runs from the EXIT trap under set -e.
+print_prepare_timing() {
+  echo "${FULLSEND_TIMING_TAG}-prepare $(fullsend_timing_summary "${TIMING_FILE}" "${IMAGE}")" || true
+}
+trap 'release_podman_prune_lock; print_prepare_timing' EXIT
 
 # Reclaim unused images so this pull has disk headroom (#7663). Protect this
 # job's own image: the keep-file only lists the provision-time warm cache,
 # and `podman images` lists newest-first, so a cached copy of ${IMAGE} could
 # otherwise be the first rmi target right before the pull below needs it.
+phase_start=$(fullsend_timing_now)
 prune_unused_podman_storage "${IMAGE}"
+fullsend_timing_record "${TIMING_FILE}" prune "${phase_start}"
 
 # OpenShell creates a Podman secret for every sandbox. If Podman's secret
 # store is unreadable — e.g. secrets/secrets.json or
@@ -160,9 +173,20 @@ if ! [[ "${PULL_TIMEOUT_SECONDS}" =~ ^[0-9]+$ ]]; then
   PULL_TIMEOUT_SECONDS=900
 fi
 PULL_TIMEOUT_SECONDS=$((10#${PULL_TIMEOUT_SECONDS}))
+# cached=yes: the image was already in local storage before the pull (a
+# moved tag can still fetch new layers).
+if podman image exists -- "${IMAGE}" >/dev/null 2>&1; then
+  echo "cached=yes" 2>/dev/null >> "${TIMING_FILE}" || true
+else
+  echo "cached=no" 2>/dev/null >> "${TIMING_FILE}" || true
+fi
 echo "Pulling image: ${IMAGE}"
 pull_rc=0
+phase_start=$(fullsend_timing_now)
 timeout --kill-after=30 "${PULL_TIMEOUT_SECONDS}" podman pull -- "${IMAGE}" || pull_rc=$?
+# Recorded before the result is checked: a slow or timed-out pull is the
+# case the timing exists for.
+fullsend_timing_record "${TIMING_FILE}" pull "${phase_start}"
 if [ "${pull_rc}" -eq 124 ] || [ "${pull_rc}" -eq 137 ]; then
   echo "ERROR: image pull did not finish in ${PULL_TIMEOUT_SECONDS} seconds (FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS); retry the job" >&2
   exit "${SYSTEM_FAILURE_EXIT_CODE:-1}"
@@ -170,10 +194,23 @@ elif [ "${pull_rc}" -ne 0 ]; then
   exit "${pull_rc}"
 fi
 
-ensure_job_openshell_gateway "${IMAGE}" || {
+# ensure_job_openshell_gateway sets OPENSHELL_PROVENANCE_VERIFIED_AT once the
+# image's provenance checks pass; time before it as provenance and after it
+# as gateway. A failed check times the whole call as provenance.
+phase_start=$(fullsend_timing_now)
+OPENSHELL_PROVENANCE_VERIFIED_AT=""
+gateway_rc=0
+ensure_job_openshell_gateway "${IMAGE}" || gateway_rc=$?
+if [ -n "${OPENSHELL_PROVENANCE_VERIFIED_AT}" ]; then
+  fullsend_timing_record "${TIMING_FILE}" provenance "${phase_start}" "${OPENSHELL_PROVENANCE_VERIFIED_AT}"
+  fullsend_timing_record "${TIMING_FILE}" gateway "${OPENSHELL_PROVENANCE_VERIFIED_AT}"
+else
+  fullsend_timing_record "${TIMING_FILE}" provenance "${phase_start}"
+fi
+if [ "${gateway_rc}" -ne 0 ]; then
   echo "ERROR: failed to start a per-job OpenShell gateway" >&2
   exit 1
-}
+fi
 
 # The image passed the provenance check above: record its use so
 # podman-prune.sh keeps it for the next job (#10202).
@@ -215,6 +252,7 @@ fi
 # creates would carry that job's categories, and the next job could not read
 # them.
 echo "Creating container: ${CONTAINER_NAME}"
+phase_start=$(fullsend_timing_now)
 # Record the name before creating it: if prepare.sh dies between create and
 # the write, cleanup.sh has no way to find the container and it leaks.
 echo "${CONTAINER_NAME}" > "${STATE_FILE}"
@@ -235,6 +273,7 @@ podman create \
   sleep infinity
 
 podman start "${CONTAINER_NAME}"
+fullsend_timing_record "${TIMING_FILE}" start "${phase_start}"
 
 # The job container is up: release the prune lock so the hourly timer (or a
 # concurrent cleanup.sh) can run again. The EXIT trap makes this a no-op

@@ -10,6 +10,7 @@ set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/job_id.sh"
 # shellcheck source=gateway.sh
 source "$(dirname "${BASH_SOURCE[0]}")/gateway.sh"
+CLEANUP_STARTED=$(fullsend_timing_now)
 
 JOB_ID=$(resolve_job_id) || JOB_ID=""
 STATE_DIR="${HOME}/.local/state/gitlab-runner"
@@ -88,3 +89,18 @@ record_sandbox_images_last_used "${JOB_STARTED_EPOCH}" 2>/dev/null || true
 # needs it, and reclaiming it is left to podman-prune.sh's retention rule for
 # recently used Fullsend images (#10202).
 prune_unused_podman_storage "${CUSTOM_ENV_CI_JOB_IMAGE:-}"
+
+# One timing summary line per job (#10220): prepare.sh's phases from its
+# per-job timing file, plus this stage's duration. GitLab prints cleanup
+# output only to the runner's own log, so also write the line to the journal
+# (tag fullsend-executor-timing), where operators can aggregate it across
+# jobs and VMs. Bounded and best-effort: cleanup always succeeds, with or
+# without the saved prepare timings.
+TIMING_FILE=""
+[ -n "${JOB_ID}" ] && TIMING_FILE="${STATE_DIR}/timing-${JOB_ID}"
+cleanup_seconds=$(fullsend_timing_seconds "${CLEANUP_STARTED}" "$(fullsend_timing_now)") || cleanup_seconds="-"
+timing_line="${FULLSEND_TIMING_TAG} job=${JOB_ID:--} $(fullsend_timing_summary "${TIMING_FILE}" \
+  "${CUSTOM_ENV_CI_JOB_IMAGE:-}" "cleanup=${cleanup_seconds}")"
+echo "${timing_line}"
+timeout 5 logger -t "${FULLSEND_TIMING_TAG}" -- "${timing_line}" >/dev/null 2>&1 || true
+[ -z "${TIMING_FILE}" ] || rm -f -- "${TIMING_FILE}" 2>/dev/null || true

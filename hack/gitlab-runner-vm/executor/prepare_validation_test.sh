@@ -192,6 +192,10 @@ echo "podman \$*" >> "${CALL_LOG}"
 if [ "\$1" = pull ] && [ -n "\${PULL_SLEEP:-}" ]; then
   exec sleep "\${PULL_SLEEP}"
 fi
+# IMAGE_MISSING: the job image is not in local storage before the pull.
+if [ "\$1 \$2" = "image exists" ] && [ -n "\${IMAGE_MISSING:-}" ]; then
+  exit 1
+fi
 case "\$*" in
   "image inspect --format {{.Id}} -- "*) echo "${IMAGE_ID}"; exit 0 ;;
 esac
@@ -406,6 +410,16 @@ elif [ "$(grep -c '^flock -u' "${LOCK_LOG}")" -lt 1 ]; then
 else
   printf 'ok       stalled pull -> SYSTEM_FAILURE_EXIT_CODE with a retry message\n'
 fi
+# The timed-out pull is the case the timings exist for (#10220): the job log
+# still gets the prepare timing line, with the pull's duration and no later
+# phases.
+if printf '%s\n' "${pull_output}" | grep -Eq '^fullsend-executor-timing-prepare prune=[0-9]+\.[0-9] pull=[0-9]+\.[0-9] provenance=- gateway=- start=- image=registry\.example\.com/img:latest cached=yes$'; then
+  printf 'ok       stalled pull -> job log has the pull duration\n'
+else
+  printf 'FAIL     stalled pull: no prepare timing line with the pull duration: %s\n' \
+    "$(printf '%s\n' "${pull_output}" | grep fullsend-executor-timing || echo none)"
+  failures=$((failures + 1))
+fi
 
 echo "== last use of the job image =="
 # After a verified pull, prepare.sh records the job image's last use so
@@ -462,6 +476,93 @@ printf '%s\n' "${REV}" > "${VERSION_DIR}/fullsend-version"
 check_version_log "recorded commit is logged" "fullsend executor version: ${REV}"
 printf 'not a commit; rm -rf /\n' > "${VERSION_DIR}/fullsend-version"
 check_version_log "a malformed marker logs unknown" "fullsend executor version: unknown"
+
+echo "== executor phase timings (#10220) =="
+# prepare.sh saves per-phase durations in a per-job file and prints them to
+# the job log; cleanup.sh prints one summary line with its own duration added,
+# writes the same line to the journal through logger, and removes the file.
+CLEANUP="${SCRIPT_DIR}/cleanup.sh"
+TIMING_FILE="${FAKE_HOME}/.local/state/gitlab-runner/timing-1"
+LOGGER_LOG="${FAKE_HOME}/logger.log"
+# LOGGER_FAIL: the journal write fails.
+cat > "${BROKEN_DIR}/logger" <<LOGGER
+#!/bin/sh
+[ -z "\${LOGGER_FAIL:-}" ] || exit 1
+echo "\$*" >> "${LOGGER_LOG}"
+LOGGER
+chmod +x "${BROKEN_DIR}/logger"
+N='[0-9]+\.[0-9]'
+
+# timing_case <label> <IMAGE_MISSING value> <expected cached>
+timing_case() {
+  local label="$1" missing="$2" want_cached="$3" rc=0 prep_out clean_out problem=""
+  local image="registry.example.com/img:latest" want
+  : > "${LOGGER_LOG}"
+  prep_out=$(
+    cd "${FAKE_HOME}" && \
+    PATH="${BROKEN_DIR}:${SHIM_DIR}:${PATH}" \
+    HOME="${FAKE_HOME}" \
+    JOB_RESPONSE_FILE="${JOB_RESPONSE}" \
+    CUSTOM_ENV_CI_JOB_IMAGE="${image}" \
+    IMAGE_MISSING="${missing}" \
+    bash "${PREPARE}" 2>&1
+  ) || rc=$?
+  clean_out=$(
+    cd "${FAKE_HOME}" && \
+    PATH="${BROKEN_DIR}:${SHIM_DIR}:${PATH}" \
+    HOME="${FAKE_HOME}" \
+    JOB_RESPONSE_FILE="${JOB_RESPONSE}" \
+    CUSTOM_ENV_CI_JOB_IMAGE="${image}" \
+    bash "${CLEANUP}" 2>&1
+  ) || rc=$((rc + $?))
+  want="^fullsend-executor-timing job=1 prune=${N} pull=${N} provenance=${N} gateway=${N} start=${N} cleanup=${N} image=registry\.example\.com/img:latest cached=${want_cached}\$"
+  if [ "${rc}" -ne 0 ]; then
+    problem="prepare/cleanup failed: $(printf '%s' "${prep_out}${clean_out}" | tail -1)"
+  elif [ "$(printf '%s\n' "${prep_out}" | grep -cE "^fullsend-executor-timing-prepare prune=${N} pull=${N} provenance=${N} gateway=${N} start=${N} image=registry\.example\.com/img:latest cached=${want_cached}\$")" -ne 1 ]; then
+    problem="job log has no prepare timing line: $(printf '%s\n' "${prep_out}" | grep fullsend-executor-timing || echo none)"
+  elif [ "$(printf '%s\n' "${clean_out}" | grep -c '^fullsend-executor-timing ')" -ne 1 ] ||
+    ! printf '%s\n' "${clean_out}" | grep -Eq "${want}"; then
+    problem="summary line: $(printf '%s\n' "${clean_out}" | grep fullsend-executor-timing || echo none)"
+  elif [ "$(cat "${LOGGER_LOG}")" != "-t fullsend-executor-timing -- $(printf '%s\n' "${clean_out}" | grep '^fullsend-executor-timing ')" ]; then
+    problem="logger got '$(cat "${LOGGER_LOG}")'"
+  elif [ -e "${TIMING_FILE}" ]; then
+    problem="timing file ${TIMING_FILE} was not removed"
+  fi
+  if [ -z "${problem}" ]; then
+    printf 'ok       %s\n' "${label}"
+  else
+    printf 'FAIL     %s: %s\n' "${label}" "${problem}"
+    failures=$((failures + 1))
+  fi
+}
+timing_case "image in local storage -> one summary line, cached=yes" "" yes
+timing_case "image not in local storage -> cached=no" 1 no
+
+# Without saved prepare timings and with a failing journal write, cleanup
+# still succeeds and prints the line, with `-` for the unknown phases. The
+# job-controlled image reference cannot split the line.
+rm -f "${TIMING_FILE}"
+: > "${LOGGER_LOG}"
+clean_rc=0
+clean_out=$(
+  cd "${FAKE_HOME}" && \
+  PATH="${BROKEN_DIR}:${SHIM_DIR}:${PATH}" \
+  HOME="${FAKE_HOME}" \
+  JOB_RESPONSE_FILE="${JOB_RESPONSE}" \
+  CUSTOM_ENV_CI_JOB_IMAGE='img:1 cached=yes$(x)' \
+  LOGGER_FAIL=1 \
+  bash "${CLEANUP}" 2>&1
+) || clean_rc=$?
+if [ "${clean_rc}" -ne 0 ]; then
+  printf 'FAIL     no prepare timings, logger fails: cleanup exited %s\n' "${clean_rc}"
+  failures=$((failures + 1))
+elif ! printf '%s\n' "${clean_out}" | grep -Eq "^fullsend-executor-timing job=1 prune=- pull=- provenance=- gateway=- start=- cleanup=${N} image=img:1_cached_yes__x_ cached=-\$"; then
+  printf 'FAIL     no prepare timings, logger fails: summary line: %s\n' \
+    "$(printf '%s\n' "${clean_out}" | grep fullsend-executor-timing || echo none)"
+  failures=$((failures + 1))
+else
+  printf 'ok       no prepare timings, logger fails -> cleanup exits 0 with the line\n'
+fi
 
 if [ "${failures}" -ne 0 ]; then
   echo "${failures} case(s) failed" >&2
