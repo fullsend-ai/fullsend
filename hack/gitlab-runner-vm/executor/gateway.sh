@@ -124,20 +124,58 @@ FULLSEND_RETAINED_IMAGE_REPOS=(
   "fullsend-ai/fullsend-code"
 )
 
+# Parse FULLSEND_PODMAN_RETAIN_EXTRA_REPOS ($1): image repositories the
+# operator trusts, whose recently used images are recorded and retained like
+# Fullsend's own (#10364), for example a project's own sandbox image. Prints
+# one repository per line. Entries are separated by whitespace or commas and
+# must be plain, fully qualified repositories: a registry host (with a dot or
+# a port, or localhost), then a path, with no tag, digest or wildcard. A
+# malformed entry makes the whole setting ignored, with a warning on stderr,
+# so a typo cannot widen the allowlist and never fails the caller. Must be
+# identical in gateway.sh and podman-prune.sh; gateway_test.sh fails if they
+# differ.
+parse_retain_extra_repos() {
+  local value="${1:-}" entry host
+  local host_re='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+  local path_re='[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*'
+  local -a entries=() repos=()
+  IFS=$' \t\n,' read -r -d '' -a entries <<< "${value}" || true
+  for entry in "${entries[@]}"; do
+    [ -n "${entry}" ] || continue
+    host="${entry%%/*}"
+    if ! [[ "${entry}" =~ ^${host_re}(\.${host_re})*(:[0-9]+)?(/${path_re})+$ ]] \
+      || ! [[ "${host}" == *.* || "${host}" == *:* || "${host}" == localhost ]]; then
+      echo "WARN: FULLSEND_PODMAN_RETAIN_EXTRA_REPOS entry '${entry}' is not an image repository such as registry.example.com/team/image; ignoring the setting" >&2
+      return 0
+    fi
+    repos+=("${entry}")
+  done
+  [ "${#repos[@]}" -eq 0 ] || printf '%s\n' "${repos[@]}"
+}
+
 # Record that a job just used image $1, so podman-prune.sh keeps it for the
 # next job instead of removing it once this job's containers are gone (a
 # runner image is ~2 GB to re-pull, a sandbox image ~5 GB). prepare.sh calls
 # this for the job image after its pull and provenance check, inside the
 # prune lock; cleanup.sh calls it for the job's sandbox images through
 # record_sandbox_images_last_used. Only images named in one of
-# FULLSEND_RETAINED_IMAGE_REPOS are recorded, the only ones podman-prune.sh
-# retains, so other images cannot take one of its FULLSEND_PODMAN_RETAIN_MAX
-# slots. Best effort: never fails the job stage.
+# FULLSEND_RETAINED_IMAGE_REPOS or the operator's
+# FULLSEND_PODMAN_RETAIN_EXTRA_REPOS are recorded, the only ones
+# podman-prune.sh retains, so other images cannot take one of its
+# FULLSEND_PODMAN_RETAIN_MAX slots. A repository matches exactly: the image
+# must be <repo>:<tag> or <repo>@<digest>. Best effort: never fails the job
+# stage.
 record_image_last_used() {
   local image="$1" id repo allowed=false
+  local -a repos=() extra=()
   for repo in "${FULLSEND_RETAINED_IMAGE_REPOS[@]}"; do
+    repos+=("ghcr.io/${repo}")
+  done
+  mapfile -t extra < <(parse_retain_extra_repos "${FULLSEND_PODMAN_RETAIN_EXTRA_REPOS:-}")
+  repos+=("${extra[@]}")
+  for repo in "${repos[@]}"; do
     case "${image}" in
-      "ghcr.io/${repo}:"* | "ghcr.io/${repo}@"*) allowed=true ;;
+      "${repo}:"* | "${repo}@"*) allowed=true ;;
     esac
   done
   [ "${allowed}" = "true" ] || return 0

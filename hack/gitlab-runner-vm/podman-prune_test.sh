@@ -103,6 +103,14 @@ case "$cmd" in
     fi
     if [ "$2" = inspect ]; then
       for a in "$@"; do last="$a"; done
+      case "$*" in
+        *RepoTags*)
+          # Every name of the given image ID, one per line.
+          awk -v i="$last" '{id=$2; sub(/^sha256:/, "", id)} id == i {print $1}' \
+            "${IMAGE_IDS_FILE}" 2>/dev/null
+          exit 0
+          ;;
+      esac
       id=$(awk -v r="$last" '$1 == r {print $2}' "${IMAGE_IDS_FILE}" 2>/dev/null)
       if [ -z "$id" ]; then
         echo "Error: $last: image not known" >&2
@@ -873,6 +881,130 @@ elif [ -e "${LAST_USED_DIR}/${ID_OLD}" ] || [ -e "${LAST_USED_DIR}/${ID_NEW}" ];
   fail "the marker of an evicted image was not dropped"
 else
   pass "persistent low disk evicts retained images oldest first, never keep-file images, never with -f"
+fi
+
+echo "== FULLSEND_PODMAN_RETAIN_EXTRA_REPOS images are retained within the same limits (#10364) =="
+EXTRA_REPO="registry.example.com/team/image"
+ID_EXTRA_TAG=$(printf '6%.0s' $(seq 1 64))
+ID_EXTRA_DIGEST=$(printf '7%.0s' $(seq 1 64))
+ID_EXTRA_SIBLING=$(printf '8%.0s' $(seq 1 64))
+
+# extra_fixture: a recent runner image and fullsend-code image, and a
+# project's own sandbox image by moving tag and by digest, plus a sibling
+# repository's image. All but the sibling have a recent marker, as
+# cleanup.sh records them.
+extra_fixture() {
+  reset_prune_fixtures
+  : > "${PS_A_FILE}"
+  cat > "${IMAGES_FILE}" <<IMAGES
+${RUNNER}:v1
+${RUNNER}:0.59.0
+${EXTRA_REPO}:latest
+${EXTRA_REPO}-other:latest
+ghcr.io/nvidia/openshell/supervisor:0.1.1
+IMAGES
+  cat > "${DIGEST_IMAGES_FILE}" <<IMAGES
+<none>|${CODE}@sha256:code,
+<none>|${EXTRA_REPO}@sha256:extra,
+IMAGES
+  cat > "${IMAGE_IDS_FILE}" <<IDS
+${RUNNER}:0.59.0 ${ID_NEW}
+${CODE}@sha256:code ${ID_CODE}
+${EXTRA_REPO}:latest ${ID_EXTRA_TAG}
+${EXTRA_REPO}@sha256:extra ${ID_EXTRA_DIGEST}
+${EXTRA_REPO}-other:latest ${ID_EXTRA_SIBLING}
+IDS
+  mark_used "${ID_EXTRA_TAG}" '10 minutes ago'
+  mark_used "${ID_NEW}" '20 minutes ago'
+  mark_used "${ID_CODE}" '30 minutes ago'
+  mark_used "${ID_EXTRA_DIGEST}" '40 minutes ago'
+}
+
+extra_fixture
+# A marker for the sibling too (with room for it under the cap), so only the
+# repository match decides whether it is kept.
+mark_used "${ID_EXTRA_SIBLING}" '5 minutes ago'
+run_prune_env FULLSEND_PODMAN_RETAIN_EXTRA_REPOS="other.example.com/x/y,${EXTRA_REPO}" \
+  FULLSEND_PODMAN_RETAIN_MAX=10
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "extra-repository retention prune should succeed (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif logged "rmi -- ${EXTRA_REPO}:latest" || logged "rmi -- ${EXTRA_REPO}@sha256:extra" \
+  || logged "rmi -- ${RUNNER}:0.59.0" || logged "rmi -- ${CODE}@sha256:code"; then
+  fail "a recently used extra-repository or Fullsend image was removed: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "keeping recently used ${EXTRA_REPO}:latest" \
+  || ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "also retaining recently used images from FULLSEND_PODMAN_RETAIN_EXTRA_REPOS: other.example.com/x/y ${EXTRA_REPO}"; then
+  fail "the extra repositories or the kept image were not reported: ${RUN_PRUNE_OUT}"
+else
+  pass "recently used images from an extra repository survive the prune, by tag and by digest"
+fi
+if ! logged "rmi -- ${EXTRA_REPO}-other:latest"; then
+  fail "a recently used image from a sibling of an extra repository was retained: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "an extra repository matches exactly: a sibling repository's image is removed"
+fi
+
+extra_fixture
+run_prune_env FULLSEND_PODMAN_RETAIN_EXTRA_REPOS="${EXTRA_REPO}" FULLSEND_PODMAN_RETAIN_MAX=2
+if logged "rmi -- ${EXTRA_REPO}:latest" || logged "rmi -- ${RUNNER}:0.59.0"; then
+  fail "RETAIN_MAX=2 removed one of the 2 most recently used images: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif ! logged "rmi -- ${CODE}@sha256:code" || ! logged "rmi -- ${EXTRA_REPO}@sha256:extra"; then
+  fail "RETAIN_MAX=2 kept more than 2 images across extra and Fullsend repositories: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "extra-repository and Fullsend images share FULLSEND_PODMAN_RETAIN_MAX, most recent first"
+fi
+
+extra_fixture
+# The extra repository's digest image is the least recently used: low disk
+# space evicts it first and stops once space is free. No sibling image: its
+# ordinary removal would free the stub's space before eviction starts.
+grep -Fvx "${EXTRA_REPO}-other:latest" "${IMAGES_FILE}" > "${IMAGES_FILE}.new"
+mv "${IMAGES_FILE}.new" "${IMAGES_FILE}"
+echo 100 > "${DF_FREE_FILE}"
+run_prune_env FULLSEND_PODMAN_RETAIN_EXTRA_REPOS="${EXTRA_REPO}" \
+  FULLSEND_PODMAN_LOW_DISK_KIB=1000 DF_FREED_KIB=5000
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "low-disk eviction with extra repositories should succeed (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif ! logged "rmi -- ${EXTRA_REPO}@sha256:extra"; then
+  fail "low disk did not evict the least recently used extra-repository image: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif logged "rmi -- ${EXTRA_REPO}:latest" || logged "rmi -- ${RUNNER}:0.59.0" \
+  || logged "rmi -- ${CODE}@sha256:code"; then
+  fail "low disk evicted more than the least recently used image: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "low disk evicts an extra-repository image when it is the least recently used"
+fi
+
+extra_fixture
+RUN_PRUNE_RC=0
+RUN_PRUNE_OUT=$(
+  env FULLSEND_PODMAN_KEEP_IMAGES="${KEEP_FILE}" FULLSEND_PODMAN_LOW_DISK_KIB=0 \
+    FULLSEND_PODMAN_RETAIN_EXTRA_REPOS="${EXTRA_REPO} ${EXTRA_REPO}:latest" \
+    bash "${PRUNE}" 2>&1
+) && RUN_PRUNE_RC=0 || RUN_PRUNE_RC=$?
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "a malformed FULLSEND_PODMAN_RETAIN_EXTRA_REPOS failed the prune (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif ! printf '%s' "${RUN_PRUNE_OUT}" | grep -Fq "FULLSEND_PODMAN_RETAIN_EXTRA_REPOS entry '${EXTRA_REPO}:latest'"; then
+  fail "a malformed FULLSEND_PODMAN_RETAIN_EXTRA_REPOS was not reported: ${RUN_PRUNE_OUT}"
+elif ! logged "rmi -- ${EXTRA_REPO}:latest" || ! logged "rmi -- ${EXTRA_REPO}@sha256:extra"; then
+  fail "a malformed setting still retained extra-repository images: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif logged "rmi -- ${RUNNER}:0.59.0" || logged "rmi -- ${CODE}@sha256:code"; then
+  fail "a malformed setting stopped Fullsend images being retained: $(tr '\n' '|' < "${PODMAN_LOG}")"
+else
+  pass "a malformed FULLSEND_PODMAN_RETAIN_EXTRA_REPOS is ignored with a warning; only Fullsend images are retained"
+fi
+# A marker for an extra-repository image must not take a retention slot once
+# the repository is no longer listed (here: RETAIN_MAX=1, the custom image is
+# the most recently used and cannot be removed because a keep-file lists it).
+extra_fixture
+echo "${EXTRA_REPO}:latest" >> "${KEEP_FILE}"
+run_prune_env FULLSEND_PODMAN_RETAIN_MAX=1
+if [ "${RUN_PRUNE_RC}" -ne 0 ]; then
+  fail "prune after removing the extra repository setting should succeed (rc=${RUN_PRUNE_RC}): ${RUN_PRUNE_OUT}"
+elif logged "rmi -- ${RUNNER}:0.59.0"; then
+  fail "a delisted extra-repository image took the only retention slot from a Fullsend image: $(tr '\n' '|' < "${PODMAN_LOG}")"
+elif [ -e "${LAST_USED_DIR}/${ID_EXTRA_TAG}" ]; then
+  fail "the marker of an image outside the retained repositories was kept"
+else
+  pass "an image of a delisted extra repository does not take a FULLSEND_PODMAN_RETAIN_MAX slot"
 fi
 rm -f "${SHIM_DIR:?}/df"
 
