@@ -1136,7 +1136,7 @@ func TestRunCommentsDoNotCapOutLabelAdd(t *testing.T) {
 		mc.comments["PROJ-123"] = append(mc.comments["PROJ-123"], jira.Comment{
 			ID:      fmt.Sprintf("%d", i),
 			Body:    "/fs-triage go",
-			Created: now.Add(-time.Duration(i+2) * time.Minute).Format(jiraTimeLayout),
+			Created: now.Add(-time.Duration(i+2) * time.Second).Format(jiraTimeLayout),
 			Author:  author,
 		})
 	}

@@ -221,10 +221,7 @@ cross-field equality.
 
 For `comment_added`, adapters extract `command` and `instruction` from the
 **raw** comment body before applying the 4096-character truncation stored in
-`comment.body` (on the GitLab target the Jira source carries a `/fs-*` command
-body whole past the cap, while the GitHub target keeps the cap for command
-bodies too: see [Jira poll adapter](jira-poll-adapter.md); JSON Schema
-`maxLength` counts Unicode code points). This keeps slash-command routing and
+`comment.body` (JSON Schema `maxLength` counts Unicode code points). This keeps slash-command routing and
 fix instructions intact even when the stored body is truncated for transport.
 
 This moves instruction extraction from downstream workflow steps (e.g.
