@@ -7,7 +7,7 @@
   && event.actor.kind == "human")
 || (event.entity.kind == "work_item"
   && event.transition.kind == "label_changed"
-  && event.transition.label.name == "ready-for-triage"
+  && event.transition.label.name in ["ready-for-triage", "fs:triage:ready"]
   && event.transition.label.action == "added")
 || (event.entity.kind in ["work_item", "change_proposal"]
   && event.transition.kind == "comment_added"

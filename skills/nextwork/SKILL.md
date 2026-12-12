@@ -75,6 +75,12 @@ them); actionable statuses always appear under "Do now".
 `assigned_elsewhere` win over in-flight automation waits. Catalog sections
 below are grouped for reading, not evaluation order.
 
+The label names below are legacy aliases. The classifier also accepts their
+canonical `fs:<agent>:<purpose>` counterparts (including mixed lists), without
+rewriting labels in displayed items. For orphaned `blocked` or
+`fs:triage:blocked`, cleanup removes the actual label present and retains the
+same ownership checks; it does not treat arbitrary `fs:*` labels as built-ins.
+
 **Eliminated — waiting on automation** (launch label or `/fs-*`, or non-terminal
 agent-status start). `--stale-hours` flips these to the Stale → column when the
 **start comment** or **launch signal** is that old. Slash commands are parsed

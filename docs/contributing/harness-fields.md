@@ -333,9 +333,13 @@ same way for a non-command note (see
 complete event does not fit the budget fails the dispatch closed instead of
 falling back.
 In the complete form the
-event's `state.labels` is bounded to a 1024-byte JSON prefix; entries past
-the bound are dropped, except fullsend's own control labels (`fullsend-fix`,
-`fullsend-no-fix`), which the bound keeps so the fix kill switch survives it.
+event's `state.labels` is bounded to 1024 JSON bytes. Fitting lists stay
+unchanged. Overflow reserves the exact fix stop/opt-in and triage-skip
+controls, including legacy aliases, plus the smallest valid fix budget;
+other valid budgets and then an ordinary-label prefix fill remaining space,
+keeping retained labels in input order. Arbitrary `fs:*` labels
+get no reservation. The [dispatch payload contract](../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)
+defines the finite control set and budget grammar.
 A non-command comment body is bounded to 270 runes.
 Each other attacker-shaped single string (branch refs, the
 head_repo/base_repo paths, logins, the label name) is bounded to a 258-byte

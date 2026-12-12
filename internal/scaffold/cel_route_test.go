@@ -86,6 +86,91 @@ func requireYQ(t *testing.T) {
 	}
 }
 
+func TestDetermineStageQueueAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	for stage, labels := range map[string][]string{
+		"triage": {"ready-for-triage", "fs:triage:ready"},
+		"code":   {"ready-to-code", "fs:code:ready"},
+		"review": {"ready-for-review", "fs:review:ready"},
+	} {
+		for _, label := range labels {
+			for _, tc := range []struct {
+				name, sender, role, isPR string
+			}{
+				{"writer", "writer", "write", "false"},
+				{"triager", "triager", "triage", "false"},
+				{"reader", "reader", "read", "false"},
+				{"bot", "handoff[bot]", "read", "false"},
+				{"PR", "reader", "read", "true"},
+			} {
+				t.Run(label+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "issues", "EVENT_ACTION": "labeled",
+						"TRIGGERING_LABEL": label, "EVENT_SENDER_LOGIN": tc.sender,
+						"ISSUE_IS_PR": tc.isPR, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if stage == "triage" || (stage == "code" && (tc.role == "write" || tc.name == "bot")) || (stage == "review" && tc.isPR == "true") {
+						want = stage
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+}
+
+func TestDetermineStageFixControlAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	for _, optIn := range []string{"fullsend-fix", "fs:fix:opt-in"} {
+		for _, stop := range []string{"", "fullsend-no-fix", "fs:fix:no-fix"} {
+			for _, tc := range []struct {
+				name, author, role, head string
+				allowed                  bool
+			}{
+				{"human writer", "writer", "write", "acme/widgets", true},
+				{"human triager", "triager", "triage", "acme/widgets", false},
+				{"human reader", "reader", "read", "acme/widgets", false},
+				{"bot", "coder[bot]", "read", "acme/widgets", true},
+				{"fork", "writer", "write", "fork/widgets", false},
+				{"unknown origin", "writer", "write", "", false},
+			} {
+				t.Run(optIn+"/"+stop+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "pull_request_review", "EVENT_ACTION": "submitted",
+						"REVIEW_STATE": "changes_requested", "REVIEW_USER_LOGIN": "fullsend-ai-review[bot]",
+						"ORG_NAME": "acme", "PR_USER_LOGIN": tc.author,
+						"PR_HEAD_REPO": tc.head, "PR_BASE_REPO": "acme/widgets",
+						"PR_LABELS": optIn + "," + stop, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if tc.allowed && stop == "" {
+						want = "fix"
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
+		t.Run("human manual/"+stop, func(t *testing.T) {
+			env := map[string]string{
+				"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created",
+				"COMMENT_BODY": "/fs-fix", "COMMENT_USER_TYPE": "User",
+				"COMMENT_USER_LOGIN": "writer", "ISSUE_IS_PR": "true",
+				"ISSUE_LABELS": stop, "GITHUB_REPOSITORY": "acme/widgets",
+			}
+			got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": "#!/usr/bin/env bash\nprintf '%s\\n' write\n"})
+			assert.Equal(t, "fix", got.outputs["stage"])
+		})
+	}
+}
+
 // Events the bash router decides without calling the GitHub API.
 var (
 	celRouteReviewLabel = map[string]string{
