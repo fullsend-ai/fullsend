@@ -21,6 +21,11 @@ The GitLab scaffold (`internal/scaffold/fullsend-repo-gitlab/`) uses the same ex
 Image Containerfiles live in `images/sandbox/` and `images/code/`.
 The CI build pipeline is `.github/workflows/sandbox-images.yml`.
 
+**When adding or moving a build step:** keep each image's layer order,
+from least to most frequently changed, so a pin bump does not make every
+consumer download unchanged layers again. See
+[Layer order](../../images/README.md#layer-order).
+
 **When reviewing CI changes:** If a PR modifies image pulling, caching,
 or pre-warming logic in `action.yml`, consider which agent types are
 affected. Changes that only benefit `fullsend-code` have a smaller blast
