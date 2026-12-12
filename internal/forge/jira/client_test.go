@@ -276,23 +276,41 @@ func TestSearchIssues_TruncatedAtPageCap(t *testing.T) {
 }
 
 // SearchIssues asks for the named entity properties on every page and
-// decodes them into Issue.Properties; without names it asks for none.
+// decodes them into Issue.Properties; without names its request bodies
+// carry no "properties" key at all (not "properties": null).
 func TestSearchIssues_Properties(t *testing.T) {
 	t.Parallel()
 	client, mux := setupTest(t)
 	ctx := context.Background()
 
-	var asked [][]string
+	// pageRequest records what one page's raw request body asked for.
+	type pageRequest struct {
+		token      string
+		hasKey     bool
+		properties []string
+	}
+	var asked []pageRequest
 	mux.HandleFunc("/rest/api/3/search/jql", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]json.RawMessage
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		var props []string
-		if raw, ok := body["properties"]; ok {
-			require.NoError(t, json.Unmarshal(raw, &props))
+		var req pageRequest
+		if raw, ok := body["nextPageToken"]; ok {
+			require.NoError(t, json.Unmarshal(raw, &req.token))
 		}
-		asked = append(asked, props)
+		if raw, ok := body["properties"]; ok {
+			req.hasKey = true
+			require.NoError(t, json.Unmarshal(raw, &req.properties))
+		}
+		asked = append(asked, req)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"issues":[{"id":"1","key":"PROJ-1","fields":{},"properties":{"fullsend.poll.acme.platform.lastCheck":"2026-11-25T10:00:00Z"}},{"id":"2","key":"PROJ-2","fields":{}}],"isLast":true}`))
+		switch req.token {
+		case "":
+			_, _ = w.Write([]byte(`{"issues":[{"id":"1","key":"PROJ-1","fields":{},"properties":{"fullsend.poll.acme.platform.lastCheck":"2026-11-25T10:00:00Z"}}],"nextPageToken":"page-2-token"}`))
+		case "page-2-token":
+			_, _ = w.Write([]byte(`{"issues":[{"id":"2","key":"PROJ-2","fields":{}}],"isLast":true}`))
+		default:
+			t.Errorf("unexpected nextPageToken: %s", req.token)
+		}
 	})
 
 	issues, err := client.SearchIssues(ctx, "project = PROJ", 0, "fullsend.poll.acme.platform.lastCheck")
@@ -300,10 +318,18 @@ func TestSearchIssues_Properties(t *testing.T) {
 	require.Len(t, issues, 2)
 	assert.JSONEq(t, `"2026-11-25T10:00:00Z"`, string(issues[0].Properties["fullsend.poll.acme.platform.lastCheck"]))
 	assert.Nil(t, issues[1].Properties)
+	assert.Equal(t, []pageRequest{
+		{token: "", hasKey: true, properties: []string{"fullsend.poll.acme.platform.lastCheck"}},
+		{token: "page-2-token", hasKey: true, properties: []string{"fullsend.poll.acme.platform.lastCheck"}},
+	}, asked)
 
+	asked = nil
 	_, err = client.SearchIssues(ctx, "project = PROJ", 0)
 	require.NoError(t, err)
-	assert.Equal(t, [][]string{{"fullsend.poll.acme.platform.lastCheck"}, nil}, asked)
+	assert.Equal(t, []pageRequest{
+		{token: ""},
+		{token: "page-2-token"},
+	}, asked)
 }
 
 // ---------------------------------------------------------------------------

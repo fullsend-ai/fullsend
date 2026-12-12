@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"maps"
 	"os"
@@ -1792,6 +1794,43 @@ func TestRunSearchWarnings(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "WARNING: the poll query sorts newest change first"); n != 1 {
 		t.Errorf("newest-first warning logged %d times, want once per cycle:\n%s", n, logs)
+	}
+}
+
+// A search that fails before the cycle time limit fails the cycle with the
+// search error rather than being folded into the time-limit warning, and
+// nothing is dispatched or committed, so the next run retries.
+func TestRunSearchFailure(t *testing.T) {
+	logs := captureLog(t)
+	mc := newMockClient()
+	searchErr := errors.New("jira api: 500 internal server error")
+	mc.searchErr = searchErr
+	out := filepath.Join(t.TempDir(), "dispatches.json")
+	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   out,
+	})
+
+	err := p.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "search candidates") {
+		t.Fatalf("Run() error = %v, want the search candidates error", err)
+	}
+	if !errors.Is(err, searchErr) {
+		t.Errorf("Run() error = %v, want it to wrap the search error", err)
+	}
+	if strings.Contains(logs.String(), "cycle time limit") {
+		t.Errorf("search failure logged as a time-limit warning:\n%s", logs)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("dispatched %d, want none after a failed search", len(p.dispatches))
+	}
+	if _, statErr := os.Stat(out); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("dispatch file stat = %v, want no dispatch file after a failed search", statErr)
+	}
+	if len(mc.propertySetCalls) != 0 {
+		t.Errorf("committed checkpoints %v after a failed search", mc.propertySetCalls)
 	}
 }
 
