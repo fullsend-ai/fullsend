@@ -283,7 +283,7 @@ func TestMatcher_RefusedAgents(t *testing.T) {
 		{name: "labels by edit permission", role: normevent.RoleNone, auth: harnessdispatch.AuthOptions{JiraLabelsByEditPermission: true}},
 		{name: "kill switch", role: normevent.RoleRead, noCand: true},
 		{name: "GitLab", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Source.System = normevent.SystemGitLab }},
-		{name: "trigger fails for an agent the actor may start", role: normevent.RoleTriage, cands: withFailing("triage"), wantErr: "agent custom, which the actor may start, failed to evaluate"},
+		{name: "trigger fails for an agent the actor may start", role: normevent.RoleTriage, cands: withFailing("triage"), wantErr: `agent "custom", which the actor may start, failed to evaluate`},
 		{name: "trigger fails for an agent the actor may not start", role: normevent.RoleTriage, cands: withFailing("coder"), want: []string{"code"}},
 		{name: "trigger fails and nothing else matches", role: normevent.RoleTriage, cands: withFailing("triage")[:1]},
 	}

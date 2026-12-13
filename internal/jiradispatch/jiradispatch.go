@@ -92,9 +92,10 @@ var _ jirapoll.RefusalReporter = (*Matcher)(nil)
 // does a label added by a bot or by an actor whose role lookup failed. It
 // is for an event Match returned no record for: when the actor may start
 // an agent the label matches, the run removes the label instead. Match
-// skips an agent whose trigger fails to evaluate, so when the actor may
-// start such an agent, the refusal is not proven: RefusedAgents returns an
-// error, and the label stays on.
+// skips an agent whose trigger fails to evaluate, so when the trigger of
+// an agent the actor may start fails while another agent is refused, the
+// refusal is not proven: RefusedAgents returns an error, and the label
+// stays on.
 func (m *Matcher) RefusedAgents(event *normevent.Event) ([]string, error) {
 	if event.Source.System != normevent.SystemJira ||
 		event.Transition.Label == nil || event.Transition.Label.Action != "added" ||
@@ -102,27 +103,36 @@ func (m *Matcher) RefusedAgents(event *normevent.Event) ([]string, error) {
 		(event.Actor.RoleVerified != nil && !*event.Actor.RoleVerified) {
 		return nil, nil
 	}
+	var allowed, refused []harnessdispatch.TriggeredHarness
+	for _, h := range m.Candidates {
+		role := ""
+		if h.Harness != nil {
+			role = h.Harness.Role
+		}
+		if harnessdispatch.IsHarnessAuthorizedWith(event, role, m.Auth) {
+			allowed = append(allowed, h)
+		} else {
+			refused = append(refused, h)
+		}
+	}
+	// MatchHarnesses also reports a refused agent's trigger that fails to
+	// evaluate, which Match, evaluating only allowed agents, never sees.
+	matched, err := harnessdispatch.MatchHarnesses(refused, event)
+	if err != nil || len(matched) == 0 {
+		return nil, err
+	}
 	eventMap, err := event.ToMap()
 	if err != nil {
 		return nil, err
 	}
-	var names []string
-	var unproven error
-	for _, h := range m.Candidates {
-		if h.Harness == nil {
-			continue
-		}
-		matched, err := harness.EvaluateTrigger(h.Harness.Trigger, eventMap)
-		authorized := harnessdispatch.IsHarnessAuthorizedWith(event, h.Harness.Role, m.Auth)
-		switch {
-		case err != nil && authorized:
-			unproven = fmt.Errorf("the trigger of agent %s, which the actor may start, failed to evaluate: %w", h.Name, err)
-		case matched && !authorized:
-			names = append(names, h.Name)
+	for _, h := range allowed {
+		if _, err := harness.EvaluateTrigger(h.Harness.Trigger, eventMap); err != nil {
+			return nil, fmt.Errorf("the trigger of agent %q, which the actor may start, failed to evaluate: %w", h.Name, err)
 		}
 	}
-	if unproven != nil && len(names) > 0 {
-		return nil, unproven
+	var names []string
+	for _, h := range matched {
+		names = append(names, h.Name)
 	}
 	return names, nil
 }
