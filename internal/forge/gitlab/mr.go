@@ -686,7 +686,7 @@ func (c *LiveClient) postInlineComments(ctx context.Context, proj string, number
 				// No error here is an expected fallback trigger, and every one
 				// downgrades the whole batch of inline discussions to notes, so
 				// always leave a diagnostic trail.
-				log.Printf("get merge request !%d diff refs failed, falling back to notes: %v", number, err)
+				log.Printf("get merge request !%d diff refs failed, falling back to notes: %q", number, err)
 			}
 			break
 		}
@@ -694,15 +694,19 @@ func (c *LiveClient) postInlineComments(ctx context.Context, proj string, number
 
 	for _, rc := range comments {
 		if rc.Line > 0 && refs.usable(commitSHA) {
-			if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
+			err := c.postDiffDiscussion(ctx, proj, number, refs, rc)
+			if err == nil {
 				continue
-			} else if apiErr := (*APIError)(nil); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
-				// Only a 400 (GitLab rejecting the diff position) is the
-				// expected, silent fallback. Everything else — 401/403/429,
-				// 5xx, network or decode failures — is logged before the
-				// note path below. forge.IsTransient and
-				// forge.IsDefinitiveRejection are both too coarse here.
-				log.Printf("post diff discussion on !%d (%s:%d) failed, falling back to note: %v", number, rc.Path, rc.Line, err)
+			}
+			// Only a 400 (GitLab rejecting the diff position) is the
+			// expected, silent fallback. Everything else — 401/403/429,
+			// 5xx, transport failures, context cancellation — is logged
+			// before the note path below. forge.IsTransient and
+			// forge.IsDefinitiveRejection are both too coarse here.
+			// %q keeps server-controlled text on one log line.
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+				log.Printf("post diff discussion on !%d (%q:%d) failed, falling back to note: %q", number, rc.Path, rc.Line, err)
 			}
 		}
 		if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
