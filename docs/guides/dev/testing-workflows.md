@@ -77,8 +77,8 @@ the desired release or branch before deleting or rewriting the test ref.
 On GitHub, the matrix path of the Jira poll workflow passes a cycle's
 dispatch records from the poll job to the dispatch job as one job output, and
 runs each record as one job of a matrix. Install writes that workflow
-(`jira-poll-per-repo.yaml`) when the pinned `reusable-poll-jira.yml` has no
-`direct_dispatch` input, and custom pollers use the same path. GitHub limits
+(`jira-poll-per-repo.yaml`) when the pinned ref lacks the direct poll
+workflow or record check. Custom pollers can also use this path. GitHub limits
 a job's outputs to 1 MB and a matrix to 256 jobs. A batch over either limit
 is lost whole, so the jira-poll driver keeps a cycle to at most 250 records
 and 768 KB (ADR 0085). The managed workflow of the direct path
