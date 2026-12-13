@@ -227,7 +227,10 @@ func renderMarkdownHTML(t *testing.T, body string) string {
 // merged-result closer needs, and the container rule: a fence inside a
 // list item ends at the first non-blank line dedented below the item's
 // content column, while the scan continues so a later delimiter that
-// opens a top-level fence is still found (#9335).
+// opens a top-level fence is still found (#9335). The documented
+// shortcuts — blockquote lines and a tab after a list marker — are
+// pinned as rejection cases so the non-goals stay asserted as the
+// renderer evolves.
 func TestOpenCodeFence(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -321,6 +324,16 @@ func TestOpenCodeFence(t *testing.T) {
 		{
 			name: "four-space indent is not an opener",
 			body: "    ```go\nfunc c() {",
+			open: false,
+		},
+		{
+			name: "blockquote lines are not tracked as containers",
+			body: "> ```go\n> func main() {",
+			open: false,
+		},
+		{
+			name: "list marker followed by a tab is not recognized",
+			body: "-\t```go\n\tx",
 			open: false,
 		},
 		{
