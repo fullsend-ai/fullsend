@@ -54,11 +54,21 @@ const (
 	// StorageJiraEntityProperty is a Jira issue entity property, which is
 	// not shown in the Jira UI.
 	StorageJiraEntityProperty = "jira-entity-property"
+	// StorageGitHubIssueField is a native GitHub issue field, defined for
+	// the repository's organization by an organization administrator.
+	StorageGitHubIssueField = "github-issue-field"
+	// StorageGitHubProjectField is a field of a GitHub Project (v2),
+	// defined by a project administrator, on the issue's project item.
+	StorageGitHubProjectField = "github-project-field"
+	// StorageGitHubIssueBody is fullsend's hidden block in a GitHub issue
+	// body, an HTML comment the rendered issue does not show.
+	StorageGitHubIssueBody = "github-issue-body"
 )
 
 // ErrFieldUndefined indicates the field must be defined by a tracker
 // administrator before it can be read or written (e.g. a Jira custom
-// field that does not exist, or is not on the issue's edit screen).
+// field that does not exist, or is not on the issue's edit screen, or a
+// GitHub issue field or project field that does not exist).
 var ErrFieldUndefined = errors.New("field is not defined")
 
 // IsFieldUndefined reports whether err satisfies ErrFieldUndefined.
@@ -151,7 +161,9 @@ type FieldAssignment struct {
 }
 
 // Fielder is an optional capability for reading and writing typed fields
-// of an issue, several fields per call. JiraClient implements it.
+// of an issue, several fields per call. JiraClient implements it, and so
+// does a ForgeClient over a GitHub forge client (see
+// ForgeClient.WithGitHubProject).
 // Consumers should type-assert their tracker.Client to Fielder and report
 // ErrNotSupported when the tracker does not implement it, never a
 // successful no-op.
@@ -170,15 +182,17 @@ type FieldAssignment struct {
 //
 // SetIssueFields changes only the named fields and is idempotent: a value
 // equal to the current one is not written again. Every value is validated
-// before the first update is sent. Visible fields are written in one
-// request, so they are never partially applied; hidden fields are stored
-// one by one, so an update that fails midway leaves the earlier ones
-// written, and the error is a *PartialFieldsError naming the fields
+// before the first update is sent. Jira visible fields, GitHub issue
+// fields, and GitHub hidden fields are written in one request, so they are
+// never partially applied. Jira hidden fields and GitHub project fields
+// are stored one by one, so an update that fails midway leaves the earlier
+// ones written, and the error is a *PartialFieldsError naming the fields
 // written and the one that failed.
 //
 // Authorizing the issue's project against the caller's allowlist is the
 // caller's job. SetIssueFields calls a non-nil authorize with the project
-// reported by the read the change is resolved from, before any update.
+// reported by the read the change is resolved from, before any update:
+// the Jira project key, or the GitHub "owner/repo" the issue lives in now.
 type Fielder interface {
 	// GetIssueFields reads the fields specs name from the issue (project,
 	// number).

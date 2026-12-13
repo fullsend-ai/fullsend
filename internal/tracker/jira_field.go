@@ -34,10 +34,11 @@ var (
 	_ Fielder         = (*JiraClient)(nil)
 )
 
-// jiraHiddenValue is the JSON shape a hidden field is stored in. Jira
-// entity property values must be JSON objects for search indexing, and
-// recording the type lets a read detect a value stored as another type.
-type jiraHiddenValue struct {
+// hiddenFieldValue is the JSON shape a hidden field is stored in, on Jira
+// and in the hidden block of a GitHub issue body. Jira entity property
+// values must be JSON objects for search indexing, and recording the type
+// lets a read detect a value stored as another type.
+type hiddenFieldValue struct {
 	Type  FieldType       `json:"type"`
 	Value json.RawMessage `json:"value"`
 }
@@ -462,7 +463,7 @@ func getJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	if err != nil {
 		return nil, err
 	}
-	stored, value, err := decodeJiraHiddenValue(raw)
+	stored, value, err := decodeHiddenFieldValue(raw)
 	if err == nil && spec.Type != "" && stored != spec.Type {
 		err = fmt.Errorf("stored as a %s, not a %s", stored, spec.Type)
 	}
@@ -518,7 +519,7 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	case err != nil:
 		return nil, err
 	default:
-		if stored, current, err := decodeJiraHiddenValue(raw); err == nil && stored == spec.Type && current == parsed {
+		if stored, current, err := decodeHiddenFieldValue(raw); err == nil && stored == spec.Type && current == parsed {
 			return result, nil
 		}
 	}
@@ -526,7 +527,7 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	if err != nil {
 		return nil, fmt.Errorf("marshal hidden field %q: %w", spec.Name, err)
 	}
-	if err := fc.SetEntityProperty(ctx, key, propKey, jiraHiddenValue{Type: spec.Type, Value: encodedValue}); err != nil {
+	if err := fc.SetEntityProperty(ctx, key, propKey, hiddenFieldValue{Type: spec.Type, Value: encodedValue}); err != nil {
 		var apiErr *jira.APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
 			return nil, fmt.Errorf("Jira rejected the value of hidden field %q: %w: %w", spec.Name, err, ErrFieldInvalid)
@@ -537,10 +538,10 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	return result, nil
 }
 
-// decodeJiraHiddenValue decodes a stored hidden field into its type and
+// decodeHiddenFieldValue decodes a stored hidden field into its type and
 // value, checking the value matches the type.
-func decodeJiraHiddenValue(raw json.RawMessage) (FieldType, any, error) {
-	var stored jiraHiddenValue
+func decodeHiddenFieldValue(raw json.RawMessage) (FieldType, any, error) {
+	var stored hiddenFieldValue
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		return "", nil, fmt.Errorf("stored value is not a fullsend field")
 	}
