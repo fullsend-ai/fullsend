@@ -84,7 +84,7 @@ type Options struct {
 	FirstPollBackfillWindow time.Duration    // Length of the backfill window: how far back the search reaches, a first poll reads and an old lastCheck is clamped to (default: 24h, ADR 0085)
 	CycleTimeLimit          time.Duration    // Reading budget per cycle, from its start through the last issue read (default: 5m, ADR 0085)
 	IssueTimeLimit          time.Duration    // Reading budget per issue (default: 2m, ADR 0085)
-	RemoveLabelTimeout      time.Duration    // Budget for removing one refused label (default: 15s, as fullsend run bounds removing the label that started it)
+	RemoveLabelTimeout      time.Duration    // Budget for reading an issue and its changelog again and removing one refused label (default: 15s); a history too long to read in that time leaves the label on
 	RemoveLabelsTimeout     time.Duration    // Budget for removing all of a cycle's refused labels, which also stop this long after CycleTimeLimit runs out (default: 1m)
 
 	// Authorization holds the jira authorization provider from

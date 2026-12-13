@@ -66,11 +66,17 @@ func (p *Poller) noteRefusal(pc *pendingCheckpoint, ne *normevent.Event, entryID
 	pc.refusedLabels = append(pc.refusedLabels, refusedLabel{label: ne.Transition.Label.Name, entry: entryID, actor: ne.Actor.ID, agents: agents})
 }
 
+// errLabelOff reports that the label's last change took it off the issue,
+// for example another repository's poller answering the same request, so
+// there is nothing left to remove.
+var errLabelOff = errors.New("the label is off")
+
 // checkRefusalStands reads the issue and its changelog again just before
 // rl's label is removed. It returns nil only when the issue is still in a
 // project the poll reads, and the whole changelog shows rl's entry as the
-// label's last change. Jira lists the changelog oldest first, so the order
-// of the entries decides, also between changes in the same second.
+// label's last change, and errLabelOff when that last change took the label
+// off. Jira lists the changelog oldest first, so the order of the entries
+// decides, also between changes in the same second.
 func (p *Poller) checkRefusalStands(ctx context.Context, issueKey string, rl refusedLabel) error {
 	// Jira keeps an issue's old key after it moves to another project, so
 	// the key reaches the issue in a project this poll does not read.
@@ -88,29 +94,36 @@ func (p *Poller) checkRefusalStands(ctx context.Context, issueKey string, rl ref
 	if !complete {
 		return errors.New("the issue's history is too long to read in full")
 	}
-	last := ""
+	last, on := "", false
 	for _, e := range changelog {
 		for _, item := range e.Items {
-			if item.Field == "labels" && parseLabels(item.FromString)[rl.label] != parseLabels(item.ToString)[rl.label] {
-				last = e.ID
+			if item.Field != "labels" {
+				continue
+			}
+			if before, after := parseLabels(item.FromString)[rl.label], parseLabels(item.ToString)[rl.label]; before != after {
+				last, on = e.ID, after
 			}
 		}
 	}
-	if last == "" || last != rl.entry {
-		return errors.New("the request is not the label's last change")
+	switch {
+	case last != "" && last == rl.entry:
+		return nil
+	case last != "" && !on:
+		return errLabelOff
 	}
-	return nil
+	return errors.New("the request is not the label's last change")
 }
 
 // removeRefusedLabels removes the labels of the refused requests of
 // committed, the issues whose checkpoints Run has committed. Run calls it
 // after its last commit, so a slow removal holds back no commit. On a
-// GitHub target the poll workflow saves the cycle's dispatch records only
-// after the poll step ends, so a Jira that hangs must not run the job out
-// of time first: each removal stops after RemoveLabelTimeout, all of them
-// together after RemoveLabelsTimeout, and none runs past stop. A label
-// whose request no longer stands, that cannot be removed, or that no time
-// is left for, is left as it is with a WARNING, and the cycle carries on.
+// GitHub target without a Dispatcher the poll workflow saves the cycle's
+// dispatch records only after the poll step ends, so a Jira that hangs must
+// not run the job out of time first: each removal, with the reads that
+// check it, stops after RemoveLabelTimeout, all of them together after
+// RemoveLabelsTimeout, and none runs past stop. A label whose request no
+// longer stands, that cannot be removed, or that no time is left for, is
+// left as it is with a WARNING, and the cycle carries on.
 func (p *Poller) removeRefusedLabels(ctx context.Context, committed []pendingCheckpoint, stop time.Time) {
 	ctx, cancelAll := context.WithTimeout(ctx, p.opts.RemoveLabelsTimeout)
 	defer cancelAll()
@@ -124,18 +137,23 @@ func (p *Poller) removeRefusedLabels(ctx context.Context, committed []pendingChe
 				continue
 			}
 			rctx, cancel := context.WithTimeout(ctx, p.opts.RemoveLabelTimeout)
-			err := p.checkRefusalStands(rctx, pc.issueKey, rl)
-			if err == nil {
+			stands := p.checkRefusalStands(rctx, pc.issueKey, rl)
+			var err error
+			if stands == nil {
 				err = p.client.RemoveIssueLabel(rctx, pc.issueKey, rl.label)
 			}
 			cancel()
-			if err != nil {
+			switch {
+			case stands != nil && !errors.Is(stands, errLabelOff):
+				log.Printf("WARNING: %s may not start %s, and label %q stays on %s: %v", rl.actor, agents, rl.label, pc.issueKey, stands)
+			case err != nil:
 				log.Printf("WARNING: %s may not start %s, and removing label %q from %s failed: %v", rl.actor, agents, rl.label, pc.issueKey, err)
-				continue
+			default:
+				// The label is off, taken off now or after the request, and
+				// RemoveIssueLabel also succeeds when it is already off, so the
+				// line states the outcome, as fullsend issues remove-label does.
+				log.Printf("WARNING: %s may not start %s, so label %q is not on %s", rl.actor, agents, rl.label, pc.issueKey)
 			}
-			// RemoveIssueLabel also succeeds when the label is already off, so
-			// the line states the outcome, as fullsend issues remove-label does.
-			log.Printf("WARNING: %s may not start %s, so label %q is not on %s", rl.actor, agents, rl.label, pc.issueKey)
 		}
 	}
 }

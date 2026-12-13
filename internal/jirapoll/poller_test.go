@@ -82,7 +82,7 @@ type mockClient struct {
 	// recheckChangelog, when set, answers ListChangelogWithCompleteness,
 	// the read just before a refused label is removed, instead of
 	// changelog, so a test can change the history after the poller read it.
-	recheckChangelog func(key string) ([]jira.ChangelogEntry, bool, error)
+	recheckChangelog func(ctx context.Context, key string) ([]jira.ChangelogEntry, bool, error)
 
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
@@ -287,9 +287,9 @@ func (m *mockClient) GetUserGroups(_ context.Context, accountID string) ([]jira.
 	return nil, nil
 }
 
-func (m *mockClient) ListChangelogWithCompleteness(_ context.Context, key string) ([]jira.ChangelogEntry, bool, error) {
+func (m *mockClient) ListChangelogWithCompleteness(ctx context.Context, key string) ([]jira.ChangelogEntry, bool, error) {
 	if m.recheckChangelog != nil {
-		return m.recheckChangelog(key)
+		return m.recheckChangelog(ctx, key)
 	}
 	return m.changelog[key], true, nil
 }
@@ -342,18 +342,24 @@ func TestNew(t *testing.T) {
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
+	if p.opts.RemoveLabelTimeout != 15*time.Second || p.opts.RemoveLabelsTimeout != time.Minute {
+		t.Errorf("removal budgets = %v per label, %v in all; want the defaults 15s and 1m", p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout)
+	}
 	if p.opts.FirstPollBackfillWindow != wantWindow {
 		t.Errorf("FirstPollBackfillWindow = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
 	}
 	// A limit below zero gets the default too. Otherwise every read would
 	// start past its deadline, and a cycle would stop before its first issue.
 	// A window below zero would make a search Jira rejects, updated >= "--1h".
-	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour})
+	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour, RemoveLabelTimeout: -time.Second, RemoveLabelsTimeout: -time.Second})
 	if p.opts.MaxDispatchesPerCycle != wantMax {
 		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
 	}
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits below zero = %v per cycle, %v per issue; want the defaults", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
+	}
+	if p.opts.RemoveLabelTimeout != 15*time.Second || p.opts.RemoveLabelsTimeout != time.Minute {
+		t.Errorf("removal budgets below zero = %v per label, %v in all; want the defaults", p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout)
 	}
 	if p.opts.FirstPollBackfillWindow != wantWindow {
 		t.Errorf("FirstPollBackfillWindow below zero = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)

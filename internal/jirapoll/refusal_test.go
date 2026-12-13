@@ -3,6 +3,7 @@ package jirapoll
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -127,7 +128,8 @@ func TestRun_RemovesRefusedLabelAfterCommit(t *testing.T) {
 
 // TestRun_RefusedLabelChangedLaterStaysOn pins that only a label's last
 // change is answered: when anyone, a bot or fullsend itself included,
-// changed the label after a refused add, the poller removes nothing.
+// changed the label after a refused add in the changelog the cycle reads,
+// the poller removes nothing and logs no refusal.
 func TestRun_RefusedLabelChangedLaterStaysOn(t *testing.T) {
 	at := time.Now().Truncate(time.Second)
 	const person, self = "557058:abc123def456", "poller-service-account"
@@ -153,7 +155,7 @@ func TestRun_RefusedLabelChangedLaterStaysOn(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			captureLog(t)
+			logs := captureLog(t)
 			mc := noMatchClient("thanks")
 			mc.changelog["PROJ-123"] = append([]jira.ChangelogEntry{added("1", person, 3*time.Second)}, tt.later...)
 			if err := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t).Run(context.Background()); err != nil {
@@ -161,6 +163,9 @@ func TestRun_RefusedLabelChangedLaterStaysOn(t *testing.T) {
 			}
 			if got := strings.Join(mc.removedLabels, ","); got != tt.want {
 				t.Errorf("removed labels = %q, want %q", got, tt.want)
+			}
+			if tt.want == "" && strings.Contains(logs.String(), "may not start") {
+				t.Errorf("logged a refusal for a request a later change in the read replaced:\n%s", logs.String())
 			}
 		})
 	}
@@ -170,10 +175,12 @@ func TestRun_RefusedLabelChangedLaterStaysOn(t *testing.T) {
 // issue and its changelog again just before it removes a refused label, and
 // removes the label only while the issue is in a project it polls and the
 // whole changelog shows the request as the label's last change. The order
-// of the entries decides, also within one second: a change after the
-// request, read in the cycle or made after the read, leaves the label as it
-// is, and so do an issue moved to another project, a history cut short, a
-// read that fails and a request without a changelog ID.
+// of the entries decides, also within one second: a change of the label
+// after the request, read in the cycle or made after the read, leaves the
+// label as it is, and so do an issue moved to another project, a history
+// cut short, a read that fails and a request without a changelog ID. A
+// change of another label does not count, and a label taken off after the
+// request is reported as off.
 func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
 	at := time.Now().Truncate(time.Second)
 	const person, self, other = "557058:abc123def456", "poller-service-account", "557058:fedcba654321"
@@ -185,9 +192,12 @@ func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
 		e.Items[0].FromString, e.Items[0].ToString = "ready-to-code", ""
 		return e
 	}
+	otherLabel := added("2", other, time.Second)
+	otherLabel.Items[0].FromString, otherLabel.Items[0].ToString = "ready-to-code", "ready-to-code triaged"
 	request := added("1", person, 0)
-	const notLast = `removing label "ready-to-code" from PROJ-123 failed: the request is not the label's last change`
-	const notPolled = `removing label "ready-to-code" from PROJ-123 failed: the issue is not in a project this poll reads`
+	const isOff = `may not start code, so label "ready-to-code" is not on PROJ-123`
+	const notLast = `label "ready-to-code" stays on PROJ-123: the request is not the label's last change`
+	const notPolled = `label "ready-to-code" stays on PROJ-123: the issue is not in a project this poll reads`
 	tests := []struct {
 		name     string
 		read     []jira.ChangelogEntry // the changelog the cycle reads; nil means the request alone
@@ -199,18 +209,20 @@ func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
 		want     string
 		wantLog  string
 	}{
-		{name: "unchanged", want: "PROJ-123 ready-to-code", wantLog: `so label "ready-to-code" is not on PROJ-123`},
+		{name: "unchanged", want: "PROJ-123 ready-to-code", wantLog: isOff},
+		{name: "another label changes after the read", later: []jira.ChangelogEntry{otherLabel}, want: "PROJ-123 ready-to-code", wantLog: isOff},
+		{name: "someone takes it off after the read", later: []jira.ChangelogEntry{removed("2", other, time.Second)}, wantLog: isOff},
 		{name: "a bot adds it back after the read, in the same second", later: []jira.ChangelogEntry{removed("2", person, 0), added("3", self, 0)}, wantLog: notLast},
 		{name: "a person adds it back after the read", later: []jira.ChangelogEntry{removed("2", person, time.Second), added("3", other, 2*time.Second)}, wantLog: notLast},
 		{name: "a bot adds it back in the same second, before the read", read: []jira.ChangelogEntry{request, removed("2", person, 0), added("3", self, 0)}, wantLog: notLast},
 		{name: "a bot adds it back later in the same second, before the read", read: []jira.ChangelogEntry{request, removed("2", person, 100*time.Millisecond), added("3", self, 200*time.Millisecond)}},
 		{name: "fullsend removed it earlier in the same second", read: []jira.ChangelogEntry{removed("0", self, 0), request}, want: "PROJ-123 ready-to-code"},
 		{name: "request without a changelog ID", read: []jira.ChangelogEntry{added("", person, 0)}, wantLog: notLast},
-		{name: "history cut short by the page cap", cut: true, wantLog: "failed: the issue's history is too long to read in full"},
-		{name: "second read fails", err: errors.New("boom"), wantLog: `removing label "ready-to-code" from PROJ-123 failed: boom`},
+		{name: "history cut short by the page cap", cut: true, wantLog: `stays on PROJ-123: the issue's history is too long to read in full`},
+		{name: "second read fails", err: errors.New("boom"), wantLog: `label "ready-to-code" stays on PROJ-123: boom`},
 		{name: "the issue moved to a project this poll does not read", issue: func(i *jira.Issue) { i.Fields.Project = &jira.ProjectRef{Key: "OTHER"} }, wantLog: notPolled},
 		{name: "Jira reports no project", issue: func(i *jira.Issue) { i.Fields.Project = nil }, wantLog: notPolled},
-		{name: "reading the issue again fails", issueErr: errors.New("gone"), wantLog: `removing label "ready-to-code" from PROJ-123 failed: gone`},
+		{name: "reading the issue again fails", issueErr: errors.New("gone"), wantLog: `label "ready-to-code" stays on PROJ-123: gone`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -221,7 +233,7 @@ func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
 				read = []jira.ChangelogEntry{request}
 			}
 			mc.changelog["PROJ-123"] = read
-			mc.recheckChangelog = func(string) ([]jira.ChangelogEntry, bool, error) {
+			mc.recheckChangelog = func(context.Context, string) ([]jira.ChangelogEntry, bool, error) {
 				return slices.Concat(read, tt.later), !tt.cut, tt.err
 			}
 			p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
@@ -244,22 +256,31 @@ func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
 
 // TestRun_RemovesRefusedLabelsAfterAllCommits pins that the removals wait
 // for every checkpoint commit and that a Jira that hangs holds them back by
-// at most RemoveLabelTimeout for each and RemoveLabelsTimeout for all of
-// them, so a hanging removal holds back no commit and cannot run the poll
-// job out of time before the dispatch records are saved. Once the shared
-// bound runs out, the labels left are not sent to Jira.
+// at most RemoveLabelTimeout for each, the reads that check it included,
+// and RemoveLabelsTimeout for all of them, so a hanging removal holds back
+// no commit and cannot run the poll job out of time before the dispatch
+// records are saved. Once the shared bound runs out, the labels left are
+// not sent to Jira.
 func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 	tests := []struct {
-		name      string
-		each, all time.Duration
-		calls     int
-		wantLogs  []string
+		name         string
+		each, all    time.Duration
+		recheckHangs bool // the changelog read that checks the removal hangs, not the removal
+		calls        int
+		wantLogs     []string
 	}{
 		{
 			name: "each removal bounded", each: 10 * time.Millisecond, all: 5 * time.Second, calls: 2,
 			wantLogs: []string{
 				`removing label "ready-to-code" from PROJ-123 failed: context deadline exceeded`,
 				`removing label "ready-to-code" from PROJ-124 failed: context deadline exceeded`,
+			},
+		},
+		{
+			name: "each check bounded", each: 10 * time.Millisecond, all: 5 * time.Second, recheckHangs: true,
+			wantLogs: []string{
+				`label "ready-to-code" stays on PROJ-123: context deadline exceeded`,
+				`label "ready-to-code" stays on PROJ-124: context deadline exceeded`,
 			},
 		},
 		{
@@ -281,6 +302,16 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 			mc.changelog["PROJ-124"] = mc.changelog["PROJ-123"]
 			p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
 			p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout = tt.each, tt.all
+			if tt.recheckHangs {
+				mc.recheckChangelog = func(ctx context.Context, _ string) ([]jira.ChangelogEntry, bool, error) {
+					select {
+					case <-ctx.Done():
+						return nil, false, ctx.Err()
+					case <-time.After(3 * time.Second):
+						return nil, false, errors.New("the check was not cut off")
+					}
+				}
+			}
 			calls := 0
 			mc.removeLabelHook = func(ctx context.Context) error {
 				calls++
@@ -310,28 +341,148 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 }
 
 // TestRun_RefusedLabelRemovalsStopAfterReadingBudget pins that the removals
-// stop RemoveLabelsTimeout after the cycle's reading budget at the latest,
-// so commits that run past that point leave no time to remove a label: it
-// stays on with a WARNING, and the poll step keeps the rest of the job's
-// time for saving the dispatch records.
+// stop RemoveLabelsTimeout after the cycle's reading budget: commits that
+// end within that time leave time to remove a label, and commits that run
+// past it leave none, so the label stays on with a WARNING and the poll
+// step keeps the rest of the job's time for saving the dispatch records.
 func TestRun_RefusedLabelRemovalsStopAfterReadingBudget(t *testing.T) {
-	logs := captureLog(t)
-	mc := withLabelAdded(noMatchClient("thanks"), "ready-to-code")
-	p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
-	p.opts.CycleTimeLimit, p.opts.RemoveLabelsTimeout = 500*time.Millisecond, 50*time.Millisecond
-	mc.setPropertyHook = func(_, propKey string) {
-		if propKey == p.lastCheckKey() {
-			time.Sleep(600 * time.Millisecond)
-		}
+	tests := []struct {
+		name                string
+		budget, all, commit time.Duration
+		want, wantLog       string
+	}{
+		{name: "commits end within the time after the budget", budget: time.Second, all: 3 * time.Second, commit: 1200 * time.Millisecond, want: "PROJ-123 ready-to-code", wantLog: `so label "ready-to-code" is not on PROJ-123`},
+		{name: "commits run past it", budget: 500 * time.Millisecond, all: 50 * time.Millisecond, commit: 600 * time.Millisecond, wantLog: `label "ready-to-code" stays on PROJ-123: no time was left to remove it`},
 	}
-	if err := p.Run(context.Background()); err != nil {
-		t.Fatalf("Run() error: %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+			mc := withLabelAdded(noMatchClient("thanks"), "ready-to-code")
+			p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
+			p.opts.CycleTimeLimit, p.opts.RemoveLabelsTimeout = tt.budget, tt.all
+			mc.setPropertyHook = func(_, propKey string) {
+				if propKey == p.lastCheckKey() {
+					time.Sleep(tt.commit)
+				}
+			}
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatalf("Run() error: %v", err)
+			}
+			if got := strings.Join(mc.removedLabels, ","); got != tt.want {
+				t.Errorf("removed labels = %q, want %q", got, tt.want)
+			}
+			if !strings.Contains(logs.String(), tt.wantLog) {
+				t.Errorf("log missing %q:\n%s", tt.wantLog, logs.String())
+			}
+		})
 	}
-	if len(mc.removedLabels) != 0 {
-		t.Errorf("removed labels = %q, want none", mc.removedLabels)
+}
+
+// TestRun_RemovesEachRefusedLabelOfAnIssue pins that the last-change check
+// is per label: Jira records fullsend's removal of one refused label as a
+// labels change, and that change leaves the other refused label's request
+// its last change, so both labels come off.
+func TestRun_RemovesEachRefusedLabelOfAnIssue(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	entry := func(id, from, to string, after time.Duration) jira.ChangelogEntry {
+		e := authTestLabelAdded(id, "557058:abc123def456", "", at.Add(after))
+		e.Items[0].FromString, e.Items[0].ToString = from, to
+		return e
 	}
-	if want := `label "ready-to-code" stays on PROJ-123: no time was left to remove it`; !strings.Contains(logs.String(), want) {
-		t.Errorf("log missing %q:\n%s", want, logs.String())
+	tests := []struct {
+		name string
+		read []jira.ChangelogEntry
+	}{
+		{name: "added one after the other", read: []jira.ChangelogEntry{entry("1", "", "ready-to-code", -2*time.Second), entry("2", "ready-to-code", "ready-to-code ready-for-review", -time.Second)}},
+		{name: "added together", read: []jira.ChangelogEntry{entry("1", "", "ready-to-code ready-for-review", -time.Second)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captureLog(t)
+			mc := noMatchClient("thanks")
+			mc.changelog["PROJ-123"] = slices.Clone(tt.read)
+			on := []string{"ready-to-code", "ready-for-review"}
+			mc.removeLabelHook = func(context.Context) error {
+				removed := strings.TrimPrefix(mc.removedLabels[len(mc.removedLabels)-1], "PROJ-123 ")
+				left := slices.DeleteFunc(slices.Clone(on), func(l string) bool { return l == removed })
+				mc.changelog["PROJ-123"] = append(mc.changelog["PROJ-123"], entry(fmt.Sprintf("r%d", len(mc.removedLabels)), strings.Join(on, " "), strings.Join(left, " "), 0))
+				on = left
+				return nil
+			}
+			if err := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t).Run(context.Background()); err != nil {
+				t.Fatalf("Run() error: %v", err)
+			}
+			// Labels added together come off in either order.
+			if got, want := slices.Sorted(slices.Values(mc.removedLabels)), []string{"PROJ-123 ready-for-review", "PROJ-123 ready-to-code"}; !slices.Equal(got, want) {
+				t.Errorf("removed labels = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// labelRequestMatcher starts the code agent for a "go" label and refuses a
+// "ready-to-code" label.
+type labelRequestMatcher struct{}
+
+func (labelRequestMatcher) Match(_ context.Context, e *normevent.Event) ([]DispatchRecord, error) {
+	if e.Transition.Label != nil && e.Transition.Label.Action == "added" && e.Transition.Label.Name == "go" {
+		return []DispatchRecord{{Agent: "code", Role: "code", SourceRepo: e.Repo, StatusRepo: e.Repo, StatusNumber: e.Entity.Key}}, nil
+	}
+	return nil, nil
+}
+
+func (labelRequestMatcher) RefusedAgents(e *normevent.Event) ([]string, error) {
+	if e.Transition.Label != nil && e.Transition.Label.Action == "added" && e.Transition.Label.Name == "ready-to-code" {
+		return []string{"code"}, nil
+	}
+	return nil, nil
+}
+
+// TestRun_RefusedLabelStaysWhenDispatchHoldsCheckpoint pins that with an
+// output driver a refused label comes off only with its issue's
+// checkpoint: a rejected record, or a stop on that issue or an earlier one,
+// holds the checkpoint and so the label. An issue with no records commits
+// after a stop, and a record refused for its size holds nothing back.
+func TestRun_RefusedLabelStaysWhenDispatchHoldsCheckpoint(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	const person = "557058:abc123def456"
+	tests := []struct {
+		name   string
+		labels [][]string // the labels added to PROJ-1, PROJ-2, ..., in order
+		d      *recordingDispatcher
+		want   string
+	}{
+		{name: "rejected record", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{failFor: map[string]bool{"PROJ-1": true}}},
+		{name: "stop on an earlier issue", labels: [][]string{{"go", "ready-to-code"}, {"go", "ready-to-code"}, {"ready-to-code"}}, d: &recordingDispatcher{stopFor: map[string]bool{"PROJ-1": true}}, want: "PROJ-3 ready-to-code"},
+		{name: "record over the transport budget", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{refuseFor: map[string]bool{"PROJ-1": true}}, want: "PROJ-1 ready-to-code"},
+		{name: "dispatched", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{}, want: "PROJ-1 ready-to-code"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captureLog(t)
+			mc := newMockClient()
+			mc.roleMembership = map[string]string{person: "Developers"}
+			for i, labels := range tt.labels {
+				issue := jira.Issue{
+					ID:  fmt.Sprintf("1000%d", i+1),
+					Key: fmt.Sprintf("PROJ-%d", i+1),
+					Fields: jira.IssueFields{
+						Reporter: jira.User{AccountID: "reporter-id"},
+						Created:  at.Add(-48 * time.Hour).Format(jiraTimeLayout),
+						Project:  &jira.ProjectRef{Key: "PROJ"},
+					},
+				}
+				mc.searchResult = append(mc.searchResult, issue)
+				mc.issues[issue.Key] = &issue
+				for j, l := range labels {
+					mc.changelog[issue.Key] = append(mc.changelog[issue.Key], authTestLabelAdded(fmt.Sprintf("%d%d", i+1, j+1), person, l, at.Add(time.Duration(j-3)*time.Second)))
+				}
+			}
+			_ = newTestPoller(mc, labelRequestMatcher{}, githubTargetOptions(tt.d)).Run(context.Background())
+			if got := strings.Join(mc.removedLabels, ","); got != tt.want {
+				t.Errorf("removed labels = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 

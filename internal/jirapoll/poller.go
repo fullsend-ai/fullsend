@@ -429,7 +429,8 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 	// The removals stop RemoveLabelsTimeout after the reading budget at the
 	// latest, so they take at most that much of the time ADR 0085 leaves the
-	// poll job after reading, and none of it once the commits have used it.
+	// poll job after reading, and none of it once sending the records and
+	// committing the checkpoints have used it.
 	p.removeRefusedLabels(ctx, committed, readEnd.Add(p.opts.RemoveLabelsTimeout))
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
