@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
@@ -222,6 +224,63 @@ func TestRunJiraPoll_DispatchWorkflow(t *testing.T) {
 			assert.True(t, checkpointed(), "lastCheck is written once the record is sent")
 		})
 	}
+}
+
+func TestRunJiraPoll_OversizedLabelRequestRecovers(t *testing.T) {
+	const lastCheckKey = "fullsend.poll.acme.widgets.lastCheck"
+	clearPollEnv(t)
+	t.Setenv(forge.SecretDispatch, "s3cret")
+	t.Setenv("FULLSEND_JIRA_TOKEN", "jira-token-for-the-screen")
+	l := newJiraLifecycle(t, jirapoll.TargetForgeGitHub)
+	setJiraPollTracker(t, l.configDir, true)
+	labels := []string{"bug"}
+	for i := range 270 {
+		labels = append(labels, fmt.Sprintf("pad-%03d-%s", i, strings.Repeat("x", 240)))
+	}
+	l.state.SetIssueLabels(lifecycleIssueKey, labels)
+	l.label(lifecycleDeveloper, "Dev One", "ready-for-triage")
+
+	client := &recordingWorkflowClient{}
+	clients := jiraPollClients{
+		jira:     func(jiraPollSettings) (jirapoll.JiraClient, error) { return l.client, nil },
+		dispatch: func() (jiradispatch.WorkflowDispatcher, error) { return client, nil },
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	require.NoError(t, l.client.SetEntityProperty(cmd.Context(), lifecycleIssueKey, lastCheckKey, l.base.Format(time.RFC3339Nano)))
+	poll := func() error {
+		return runJiraPoll(cmd, "", "", "", "acme/widgets", "", l.configDir, testWorkflowRef, clients)
+	}
+
+	err := poll()
+	require.ErrorIs(t, err, dispatch.ErrTransportBudget)
+	assert.ErrorContains(t, err, lifecycleIssueKey)
+	assert.ErrorContains(t, err, "bytes")
+	assert.NotContains(t, err.Error(), labels[1], "the error contains no label data")
+	assert.Empty(t, client.calls)
+	checkpoint, err := l.client.GetEntityProperty(cmd.Context(), lifecycleIssueKey, lastCheckKey)
+	require.NoError(t, err)
+	var held time.Time
+	require.NoError(t, json.Unmarshal(checkpoint, &held))
+	require.True(t, held.Equal(l.base), "the oversized request must stay eligible")
+
+	// Only the current labels shrink. The original trigger addition is still
+	// the only changelog entry, so it must be discovered again to dispatch.
+	l.state.SetIssueLabels(lifecycleIssueKey, []string{"bug", "ready-for-triage"})
+	require.NoError(t, poll())
+	require.Len(t, client.calls, 1)
+	record, err := jiradispatch.VerifyRecord("s3cret", "acme/widgets", client.calls[0][jiradispatch.RecordInput], client.calls[0][jiradispatch.SignatureInput], time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, "triage", record.Agent)
+	assert.Equal(t, "changelog", record.EventType)
+	assert.NotContains(t, string(record.EventPayload), labels[1])
+	checkpoint, err = l.client.GetEntityProperty(cmd.Context(), lifecycleIssueKey, lastCheckKey)
+	require.NoError(t, err)
+	var advanced time.Time
+	require.NoError(t, json.Unmarshal(checkpoint, &advanced))
+	assert.True(t, advanced.After(held), "the recovered request advances lastCheck")
+	require.NoError(t, poll())
+	assert.Len(t, client.calls, 1, "the committed request is not sent again")
 }
 
 // setJiraPollTracker adds to the config in dir the tracker.jira settings
