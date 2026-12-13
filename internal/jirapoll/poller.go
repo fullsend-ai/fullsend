@@ -87,7 +87,7 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.IssueTimeLimit <= 0 {
 		opts.IssueTimeLimit = 2 * time.Minute
 	}
-	if opts.DispatchTimeLimit <= 0 {
+	if opts.TargetForge == TargetForgeGitLab && opts.DispatchTimeLimit <= 0 {
 		opts.DispatchTimeLimit = 5 * time.Minute
 	}
 	return &Poller{
@@ -105,9 +105,8 @@ func (p *Poller) Run(ctx context.Context) error {
 	// Reading (the preflight, the search, the activity filter and every
 	// issue) must finish within CycleTimeLimit of the cycle's start, and
 	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). Handing
-	// the records to an output driver (Options.Dispatcher) has its own
-	// DispatchTimeLimit (see Step 4). The checkpoint commit uses ctx, so it
-	// gets the rest of the job's time.
+	// the records to the GitLab output driver has its own DispatchTimeLimit
+	// (see Step 4). Direct GitHub dispatch and the checkpoint commit use ctx.
 	readCtx, cancelRead := p.withTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
 
@@ -342,10 +341,14 @@ func (p *Poller) Run(ctx context.Context) error {
 	var dispatchErrors, dispatchedIssues, waitingIssues, refused int
 	var firstDispatchErr, firstRefusal error
 	if p.opts.Dispatcher != nil {
-		dispatchCtx, cancelDispatch := context.WithTimeout(ctx, p.opts.DispatchTimeLimit)
-		defer cancelDispatch()
-		hardCtx, cancelHard := context.WithTimeout(ctx, 2*p.opts.DispatchTimeLimit)
-		defer cancelHard()
+		dispatchCtx, hardCtx := ctx, ctx
+		if p.opts.TargetForge == TargetForgeGitLab {
+			var cancelDispatch, cancelHard context.CancelFunc
+			dispatchCtx, cancelDispatch = context.WithTimeout(ctx, p.opts.DispatchTimeLimit)
+			defer cancelDispatch()
+			hardCtx, cancelHard = context.WithTimeout(ctx, 2*p.opts.DispatchTimeLimit)
+			defer cancelHard()
+		}
 		// limitReached reports whether a time limit, not the caller,
 		// ended c.
 		limitReached := func(c context.Context) bool { return c.Err() != nil && ctx.Err() == nil }
