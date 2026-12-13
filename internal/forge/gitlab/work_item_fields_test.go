@@ -139,13 +139,16 @@ func TestGetGitLabWorkItemFields_Errors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, mux := setupTest(t)
+			handlerCalled := false
 			mux.HandleFunc("POST /api/graphql", func(w http.ResponseWriter, r *http.Request) {
+				handlerCalled = true
 				if tc.status != 0 {
 					w.WriteHeader(tc.status)
 				}
 				fmt.Fprint(w, tc.body)
 			})
 			_, err := client.GetGitLabWorkItemFields(context.Background(), "grp/proj", 7, true)
+			assert.True(t, handlerCalled, "handler was not called — URL path mismatch")
 			require.Error(t, err)
 			assert.Equal(t, tc.notFound, forge.IsNotFound(err), err.Error())
 			assert.Equal(t, tc.denied, forge.IsForbidden(err), err.Error())
@@ -205,8 +208,9 @@ func TestUpdateWorkItem_Errors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, mux := setupTest(t)
-			handleGraphQL(t, mux, func(graphQLCall) string { return tc.body })
+			calls := handleGraphQL(t, mux, func(graphQLCall) string { return tc.body })
 			err := client.SetGitLabWorkItemDescription(context.Background(), "gid://gitlab/WorkItem/42", "x")
+			require.Len(t, *calls, 1)
 			require.Error(t, err)
 			assert.Equal(t, tc.denied, forge.IsForbidden(err))
 			assert.False(t, forge.IsNotFound(err))
