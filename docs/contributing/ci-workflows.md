@@ -173,14 +173,10 @@ When refactoring between action types, audit every `job.*` and `github.*` refere
 
 - Set `permissions: {}` at the workflow level and grant only the permissions each job needs at the job level.
 - Never use `permissions: write-all` or omit permissions (which defaults to the repo's broad default token permissions).
-- **Exception for `reusable-poll-jira.yml`:** neither the workflow nor its
-  `poll` job sets `permissions:`, so the poll job takes the grant of the job
-  that calls the workflow. GitHub rejects the call when a job of the called
-  workflow, a skipped one included, asks for more than the calling job grants.
-  With `direct_dispatch` the poll job needs `actions: write`, while the callers
-  that do not pass it grant only `contents: read`, so no one block fits both.
-  Each caller grants the calling job `contents: read`, plus `actions: write`
-  with `direct_dispatch`, and nothing more.
+- Keep elevated reusable jobs in a separate workflow when their callers
+  have different token permissions. The Jira matrix poll and record check
+  use `reusable-poll-jira.yml` with `contents: read`; the direct poll uses
+  `reusable-poll-jira-direct.yml` with `contents: read` and `actions: write`.
 - Separate jobs that need elevated permissions (e.g., `pull-requests: write`) from jobs that check out untrusted code.
 
 ## Secrets in pull_request_target jobs

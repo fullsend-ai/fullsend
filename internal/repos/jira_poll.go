@@ -43,8 +43,7 @@ type jiraPollRequest struct {
 	// to the poll job and cannot pass any other. Only meaningful for Ensure.
 	AuthorizationEnv []string
 	// DirectDispatch selects the GitHub caller of the direct path (#9746),
-	// which the pinned reusable-poll-jira.yml supports. Only meaningful for
-	// Ensure.
+	// when both pinned reusable workflows support it. Only meaningful for Ensure.
 	DirectDispatch bool
 	// Warn reports a problem that does not fail the run, such as a list
 	// variable the managed caller cannot pass. It is nil when nothing

@@ -388,16 +388,22 @@ func TestCheckGitHubJiraPollWorkflowRefResolution(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	// GitHub rejects a caller that passes an undeclared input, so only a
-	// workflow that declares direct_dispatch gets the direct caller.
+	// Direct dispatch needs both the sender and the record checker at the pin.
+	const directPath = ".github/workflows/reusable-poll-jira-direct.yml"
 	for _, tc := range []struct {
-		name, workflow string
-		cfg            ConvergeConfig
-		want           bool
+		name, workflow, directPoll string
+		cfg                        ConvergeConfig
+		want                       bool
+		wantErr                    string
 	}{
-		{name: "workflow with the direct path", workflow: jiraDirectDispatchWorkflowFixture, want: true},
-		{name: "OAuth install on a workflow with the direct path", workflow: jiraDirectDispatchWorkflowFixture,
+		{name: "workflow with the direct path", workflow: jiraRecordWorkflowFixture, directPoll: jiraDirectPollWorkflowFixture, want: true},
+		{name: "OAuth install on a workflow with the direct path", workflow: jiraRecordWorkflowFixture, directPoll: jiraDirectPollWorkflowFixture,
 			cfg: ConvergeConfig{JiraClientID: testJiraClientID, JiraClientSecret: testJiraClientSecret}, want: true},
+		{name: "OAuth install rejects a direct poll without OAuth secrets", workflow: jiraRecordWorkflowFixture, directPoll: jiraPreOAuthWorkflowFixture,
+			cfg: ConvergeConfig{JiraClientID: testJiraClientID, JiraClientSecret: testJiraClientSecret}, wantErr: directPath},
+		{name: "old combined workflow keeps the matrix", workflow: jiraDirectDispatchWorkflowFixture},
+		{name: "record checker without direct poll keeps the matrix", workflow: jiraRecordWorkflowFixture},
+		{name: "direct poll without a record checker keeps the matrix", workflow: jiraAuthListsWorkflowFixture, directPoll: jiraDirectPollWorkflowFixture},
 		{name: "workflow without it", workflow: jiraAuthListsWorkflowFixture},
 		{name: "workflow without inputs", workflow: jiraPreOAuthWorkflowFixture},
 		{name: "workflow that does not parse", workflow: "workflow"},
@@ -407,7 +413,14 @@ func TestCheckGitHubJiraPollWorkflowRefResolution(t *testing.T) {
 			fc := forge.NewFakeClient()
 			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@main"] = []byte(tc.workflow)
 			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableDispatchWorkflowPath+"@main"] = []byte(jiraOAuthWorkflowFixture)
+			if tc.directPoll != "" {
+				fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+directPath+"@main"] = []byte(tc.directPoll)
+			}
 			direct, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(fc, ForgeGitHub, "", true), tc.cfg, NewRefResolver(fc))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, direct)
 		})
@@ -659,8 +672,8 @@ func TestConverge_GitHubJiraPoll_WarnsAboutListVariableItCannotForward(t *testin
 	t.Run("user-owned caller of the reusable workflow", func(t *testing.T) {
 		const job = "jobs:\n  poll:\n    uses: fullsend-ai/fullsend/.github/workflows/reusable-poll-jira.yml@v1.0.0\n"
 		const mapping = "    secrets:\n      FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}\n"
-		const rename = "reads MY_WRITE_GROUPS, which reusable-poll-jira.yml does not pass to the poller; rename it"
-		const add = "reads FULLSEND_JIRA_WRITE_GROUPS, which " + scaffold.JiraPollCallerPath + " does not pass to reusable-poll-jira.yml; add it"
+		const rename = "reads MY_WRITE_GROUPS, which the reusable Jira poll workflow does not pass to the poller; rename it"
+		const add = "reads FULLSEND_JIRA_WRITE_GROUPS, which " + scaffold.JiraPollCallerPath + " does not pass to the reusable Jira poll workflow; add it"
 		for _, tc := range []struct{ name, variable, secrets, want string }{
 			{"other name, mapping", "MY_WRITE_GROUPS", mapping, rename},
 			{"other name, inherit", "MY_WRITE_GROUPS", "    secrets: inherit\n", rename},
@@ -687,7 +700,8 @@ func TestConverge_GitHubJiraPoll_WarnsAboutListVariableItCannotForward(t *testin
 // directJiraRepo serves the current release's reusable poll workflow with
 // the direct path (#9746) at the test pin.
 func directJiraRepo(fc *forge.FakeClient) *forge.FakeClient {
-	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@v1.0.0"] = []byte(jiraDirectDispatchWorkflowFixture)
+	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@v1.0.0"] = []byte(jiraRecordWorkflowFixture)
+	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/.github/workflows/reusable-poll-jira-direct.yml@v1.0.0"] = []byte(jiraDirectPollWorkflowFixture)
 	return fc
 }
 
@@ -727,6 +741,7 @@ func TestConverge_GitHubJiraPoll_DirectDispatch(t *testing.T) {
 		require.NoError(t, yaml.Unmarshal(f.Content, &caller))
 		assert.Contains(t, caller.Jobs, "check", "the direct caller checks each record's run")
 		assert.Contains(t, caller.Jobs["poll"].Secrets, forge.SecretDispatch)
+		assert.Contains(t, string(f.Content), "/reusable-poll-jira-direct.yml@v1.0.0")
 	})
 
 	t.Run("an existing key is kept", func(t *testing.T) {

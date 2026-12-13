@@ -7,14 +7,15 @@
 # this workflow.
 #
 # This caller owns only the schedule. In a scheduled run, the poll job calls
-# reusable-poll-jira.yml, which sends each dispatch record back to this
+# reusable-poll-jira-direct.yml, which sends each dispatch record back to this
 # workflow as a workflow_dispatch event with the record and its signature as
-# inputs (#9746). In the run each record starts, the check job checks the
-# signature and returns the record as a one-record matrix, which the dispatch
-# job hands to reusable-dispatch.yml. Both are pinned to the same ref, so each
-# run uses one Fullsend version (ADR 62). A record's run reads this file as it
-# is when GitHub accepts the record, so after an upgrade it can use a later
-# version than the poll that sent the record.
+# inputs (#9746). In the run each record starts, the read-only check job
+# uses reusable-poll-jira.yml to verify it and return a one-record matrix,
+# which the dispatch job hands to reusable-dispatch.yml. The reusable
+# workflows are pinned to the same ref, so each run uses one Fullsend
+# version (ADR 62). A record's run reads this file as it is when GitHub
+# accepts the record, so after an upgrade it can use a later version than
+# the poll that sent the record.
 #
 # Security: Jira credentials reach the poll job and are passed to the agent
 # workflow only for Jira-originated status writes. They are never put in the
@@ -58,11 +59,10 @@ jobs:
     permissions:
       actions: write
       contents: read
-    uses: __REUSABLE_WORKFLOW__
+    uses: __REUSABLE_DIRECT_POLL__
     with:
       runner_image: __GH_RUNNER__
       timeout_minutes: 15
-      direct_dispatch: true
     secrets:
       FULLSEND_DISPATCH_SECRET: ${{ secrets.FULLSEND_DISPATCH_SECRET }}
       FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}

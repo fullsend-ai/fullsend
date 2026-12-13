@@ -45,7 +45,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 		assert.Contains(t, s, "FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}")
 		assert.Contains(t, s, "FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}")
 		assert.NotContains(t, s, "FULLSEND_DISPATCH_SECRET", "the matrix caller has no direct path")
-		assert.NotContains(t, s, JiraPollDirectDispatchInput)
+		assert.NotContains(t, s, "/reusable-poll-jira-direct.yml@")
 
 		var wf struct {
 			On          map[string]any    `yaml:"on"`
@@ -61,9 +61,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 		assert.Empty(t, wf.Permissions)
 		require.Contains(t, wf.Jobs, "poll")
 		require.Contains(t, wf.Jobs, "dispatch")
-		// reusable-poll-jira.yml sets no permissions on its poll job, so this
-		// grant is the only limit on the token of the job that holds the Jira
-		// credentials.
+		// A caller must grant the reusable workflow's read-only permission.
 		assert.Equal(t, map[string]string{"contents": "read"}, wf.Jobs["poll"].Permissions)
 		assert.Equal(t, map[string]string{
 			"FULLSEND_JIRA_TOKEN":         "${{ secrets.FULLSEND_JIRA_TOKEN }}",
@@ -183,7 +181,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 		assert.Equal(t, "${{ inputs.record == '' }}", poll.If)
 		assert.Equal(t, map[string]string{"actions": "write", "contents": "read"}, poll.Permissions,
 			"the poll sends the records with the job token")
-		assert.Equal(t, "true", poll.With[JiraPollDirectDispatchInput])
+		assert.Equal(t, "fullsend-ai/fullsend/.github/workflows/reusable-poll-jira-direct.yml@"+pinned.UpstreamRef, poll.Uses)
 		require.NotNil(t, poll.Concurrency)
 		assert.Equal(t, "${{ github.workflow }}-${{ inputs.record == '' && 'poll' || github.run_id }}", poll.Concurrency.Group,
 			"a record run stays out of the poll cycles' group")
@@ -199,7 +197,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 		assert.Nil(t, check.Concurrency, "the check job waits on no group")
 		assert.Empty(t, check.Needs, "the check job waits on no other job")
 		assert.Equal(t, map[string]string{"contents": "read"}, check.Permissions)
-		assert.Equal(t, poll.Uses, check.Uses, "both jobs call the same reusable-poll-jira.yml")
+		assert.Equal(t, "fullsend-ai/fullsend/.github/workflows/reusable-poll-jira.yml@"+pinned.UpstreamRef, check.Uses)
 		assert.Equal(t, "${{ inputs.record }}", check.With["record"])
 		assert.Equal(t, "${{ inputs.signature }}", check.With["signature"])
 		assert.Equal(t, map[string]string{forge.SecretDispatch: "${{ secrets." + forge.SecretDispatch + " }}"}, check.Secrets,
@@ -278,8 +276,8 @@ func assertCallerJobAlignment(t *testing.T, job callerJob, reusable reusableWork
 	}
 }
 
-// TestJiraPollCallerPollAlignment checks both callers against the shared
-// reusable Jira poll workflow's workflow_call contract and output.
+// TestJiraPollCallerPollAlignment checks both callers against their reusable
+// Jira workflow_call contracts and the matrix output.
 func TestJiraPollCallerPollAlignment(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-poll-jira.yml"))
 	require.NoError(t, err)
@@ -299,8 +297,10 @@ func TestJiraPollCallerPollAlignment(t *testing.T) {
 		} `yaml:"jobs"`
 	}
 	require.NoError(t, yaml.Unmarshal(content, &reusable))
-	var contract reusableWorkflow
-	require.NoError(t, yaml.Unmarshal(content, &contract))
+	var matrixContract, directContract reusableWorkflow
+	require.NoError(t, yaml.Unmarshal(content, &matrixContract))
+	directWorkflow := loadRepoFile(".github/workflows/reusable-poll-jira-direct.yml")(t)
+	require.NoError(t, yaml.Unmarshal(directWorkflow, &directContract))
 
 	// The matrix caller's poll job returns the matrix; in the direct
 	// caller, the poll job sends the records and the check job returns it.
@@ -317,14 +317,17 @@ func TestJiraPollCallerPollAlignment(t *testing.T) {
 		var caller callerWorkflow
 		require.NoError(t, yaml.Unmarshal(out, &caller))
 		for _, job := range tc.jobs {
-			assert.Contains(t, caller.Jobs[job].Uses, "/reusable-poll-jira.yml@", job)
-			assertCallerJobAlignment(t, caller.Jobs[job], contract, "reusable-poll-jira.yml")
+			name, contract := "reusable-poll-jira.yml", matrixContract
+			if tc.direct && job == "poll" {
+				name, contract = "reusable-poll-jira-direct.yml", directContract
+			}
+			assert.Contains(t, caller.Jobs[job].Uses, "/"+name+"@", job)
+			assertCallerJobAlignment(t, caller.Jobs[job], contract, name)
 		}
 		assert.Equal(t, "${{ needs."+tc.matrixFrom+".outputs.matrix }}", caller.Jobs["dispatch"].With["matrix"])
 	}
-	direct := reusable.On.WorkflowCall.Inputs[JiraPollDirectDispatchInput]
-	assert.Equal(t, workflowInput{Type: "boolean", Default: "false"}, direct, "an older caller keeps the matrix")
 	assert.False(t, reusable.On.WorkflowCall.Secrets[forge.SecretDispatch].Required, "an older caller passes no key")
+	assert.True(t, directContract.On.WorkflowCall.Secrets[forge.SecretDispatch].Required, "the direct poll must sign its records")
 	assert.Equal(t, `${{ jobs.matrix.outputs.matrix || '{"include":[]}' }}`, reusable.On.WorkflowCall.Outputs["matrix"].Value)
 	assert.Equal(t, "${{ steps.matrix.outputs.matrix }}", reusable.Jobs["matrix"].Outputs["matrix"])
 	for _, job := range []string{"poll", "matrix"} {
@@ -349,42 +352,55 @@ func TestJiraPollCallerPollAlignment(t *testing.T) {
 	assert.NotContains(t, string(matrixJob), "secrets.")
 }
 
+// Permissions must be declared by the reusable jobs themselves. Otherwise
+// a custom caller can lend the poller permissions beyond its job's needs.
+func TestJiraPollWorkflowPermissionCeilings(t *testing.T) {
+	for _, tc := range []struct {
+		workflow string
+		jobs     map[string]map[string]string
+	}{
+		{"reusable-poll-jira.yml", map[string]map[string]string{
+			"poll": {"contents": "read"}, "matrix": {},
+		}},
+		{"reusable-poll-jira-direct.yml", map[string]map[string]string{
+			"poll": {"contents": "read", "actions": "write"},
+		}},
+	} {
+		t.Run(tc.workflow, func(t *testing.T) {
+			var workflow struct {
+				Jobs map[string]struct {
+					Permissions map[string]string `yaml:"permissions"`
+				} `yaml:"jobs"`
+			}
+			raw := loadRepoFile(".github/workflows/" + tc.workflow)(t)
+			require.NoError(t, yaml.Unmarshal(raw, &workflow))
+			require.Len(t, workflow.Jobs, len(tc.jobs))
+			for name, want := range tc.jobs {
+				assert.Equal(t, want, workflow.Jobs[name].Permissions, name)
+			}
+		})
+	}
+}
+
 // The install action's token does not persist into later steps. Exercise the
 // actual poll step with its own token binding so missing wiring cannot be
-// hidden by resolver tests that supply a token themselves. The step runs in
-// both modes: with DISPATCH_WORKFLOW (the direct path, #9746) and without.
+// hidden by resolver tests that supply a token themselves. Exercise both
+// the matrix workflow and the direct workflow (#9746).
 func TestJiraPollWorkflowBuiltinToken(t *testing.T) {
-	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-poll-jira.yml"))
-	require.NoError(t, err)
-	var workflow struct {
-		Permissions map[string]string `yaml:"permissions"`
-		Jobs        map[string]struct {
-			Permissions map[string]string `yaml:"permissions"`
-		} `yaml:"jobs"`
-	}
-	require.NoError(t, yaml.Unmarshal(content, &workflow))
-	// A workflow-level block would also apply to the poll job.
-	assert.Nil(t, workflow.Permissions, "the workflow must not narrow the caller's grant")
-	job, ok := workflow.Jobs["poll"]
-	require.True(t, ok, "the poll job must exist")
-	// A called job cannot hold more than its caller grants, and the direct
-	// path needs actions: write, so the job takes what the caller grants.
-	assert.Nil(t, job.Permissions, "the poll job must not narrow the caller's grant")
-
-	step := extractWorkflowStep(t, "reusable-poll-jira.yml", "poll", "Poll Jira")
-	require.Equal(t, "${{ github.token }}", step.Env["GH_TOKEN"])
-	assert.Equal(t, "${{ inputs.direct_dispatch && github.workflow_ref || '' }}", step.Env["DISPATCH_WORKFLOW"])
-	assert.Equal(t, "${{ secrets.FULLSEND_DISPATCH_SECRET }}", step.Env["FULLSEND_DISPATCH_SECRET"])
 	const ref = "acme/api/.github/workflows/fullsend-poll-jira.yml@refs/heads/main"
 	for _, tc := range []struct {
-		name, workflowRef, wantArgs, wantDispatches string
+		workflow, workflowRef, wantArgs string
 	}{
-		{name: "matrix", wantArgs: "poll --input-driver jira-poll --target-repo example/repo --output dispatches.json --fullsend-dir .fullsend\n"},
-		{name: "direct", workflowRef: ref,
-			wantArgs:       "poll --input-driver jira-poll --target-repo example/repo --dispatch-workflow " + ref + " --fullsend-dir .fullsend\n",
-			wantDispatches: "[]\n"},
+		{workflow: "reusable-poll-jira.yml", wantArgs: "poll --input-driver jira-poll --target-repo example/repo --output dispatches.json --fullsend-dir .fullsend\n"},
+		{workflow: "reusable-poll-jira-direct.yml", workflowRef: ref,
+			wantArgs: "poll --input-driver jira-poll --target-repo example/repo --dispatch-workflow " + ref + " --fullsend-dir .fullsend\n"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.workflow, func(t *testing.T) {
+			step := extractWorkflowStep(t, tc.workflow, "poll", "Poll Jira")
+			require.Equal(t, "${{ github.token }}", step.Env["GH_TOKEN"])
+			if tc.workflowRef != "" {
+				assert.Equal(t, "${{ github.workflow_ref }}", step.Env["DISPATCH_WORKFLOW"])
+			}
 			root := t.TempDir()
 			const token = "test-job-token"
 			stub := `#!/bin/sh
@@ -414,13 +430,8 @@ echo "$@" > "$POLL_ARGS"
 			got, err := os.ReadFile(args)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantArgs, string(got))
-			dispatches, err := os.ReadFile(filepath.Join(root, "dispatches.json"))
-			if tc.wantDispatches == "" {
-				assert.ErrorIs(t, err, os.ErrNotExist, "the stub poll writes no file")
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantDispatches, string(dispatches), "the matrix steps find no record")
+			_, err = os.Stat(filepath.Join(root, "dispatches.json"))
+			assert.ErrorIs(t, err, os.ErrNotExist, "the stub poll writes no file")
 		})
 	}
 }

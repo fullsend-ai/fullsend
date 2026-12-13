@@ -1291,12 +1291,12 @@ Install writes `.github/workflows/fullsend-poll-jira.yml` in the same scaffold
 commit or pull request as the rest of the installation. The workflow:
 
 - runs every five minutes and on manual dispatch (`workflow_dispatch`);
-- calls Fullsend's shared `reusable-poll-jira.yml`, which runs
+- calls Fullsend's `reusable-poll-jira-direct.yml`, which runs
   `fullsend poll --input-driver jira-poll` against the repository's
   `.fullsend/config.yaml`;
 - sends each dispatch record back to itself as a `workflow_dispatch` event,
-  and in the run that the record starts, checks the record and hands it to
-  `reusable-dispatch.yml`, which runs the agent;
+  and in the run that the record starts, checks it with
+  `reusable-poll-jira.yml` and hands it to `reusable-dispatch.yml`;
 - passes the selected Jira credential set to the poll job. For Jira-originated
   runs, it passes the same set to Fullsend's status writer; the values do not
   enter the runner-secret bundle or sandbox. The built-in agents' harnesses
@@ -1306,7 +1306,7 @@ commit or pull request as the rest of the installation. The workflow:
   [Keeping the lists out of the repository](#keeping-the-lists-out-of-the-repository)).
 
 The workflow has no Jira URL, project, or query inputs. The poller reads them
-from the configuration. Both reusable workflows are pinned to the scaffold's
+from the configuration. All reusable workflows are pinned to the scaffold's
 `fullsend_ref`, so that ref must be a Fullsend release that ships
 `reusable-poll-jira.yml`. When install manages the caller, it checks that the
 selected ref includes the reusable workflow before writing credentials or
@@ -1352,7 +1352,7 @@ record with a wrong or expired signature fails that run and starts no agent.
 The check job receives only `FULLSEND_DISPATCH_SECRET`. When the `matrix`
 input is provided, `reusable-dispatch.yml` skips its routing and dispatch
 steps and goes directly to running harness agents with the pre-computed
-matrix. Both reusable workflows are pinned to the same ref, so within one run
+matrix. All reusable workflows are pinned to the same ref, so within one run
 the check, dispatch and the agents come from one fullsend version. A record's
 run uses this workflow as it is when GitHub accepts the record, so after an
 upgrade it can run a later version than the poll that sent the record.
@@ -1370,13 +1370,12 @@ upgrade it can run a later version than the poll that sent the record.
 > check job has not started when you delete the secret fails too, and its
 > request is lost.
 
-**The matrix path.** Install writes the workflow above only when the
-`reusable-poll-jira.yml` at `fullsend_ref` has the `direct_dispatch` input. At
-an older ref it writes the matrix workflow, and so does a release of the CLI
-that predates the input, whatever the ref: re-run install with a current CLI
-and ref to switch. In the matrix workflow, the poll job saves the cycle's
-dispatch records, a second job, which receives no secrets, turns them into one
-dispatch matrix, and the workflow's dispatch job hands that matrix to
+**The matrix path.** Install writes the direct caller when `fullsend_ref`
+contains `reusable-poll-jira-direct.yml` and a `reusable-poll-jira.yml` with
+the record check. Older pins and CLI releases use the matrix caller. Re-run
+install with a current CLI and ref to switch. In the matrix workflow, the
+poll job saves the cycle's dispatch records. A second job receives no secrets
+and turns the records into one matrix, which the dispatch job hands to
 `reusable-dispatch.yml`. The poller moves the checkpoints before that dispatch
 job runs, so a batch that does not reach it is lost (see **A lost batch** in
 [Upgrading the Jira poller](#upgrading-the-jira-poller)). Custom pollers can
