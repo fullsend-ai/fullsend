@@ -389,7 +389,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends rustc \
 ```
 
 Use `ghcr.io/fullsend-ai/fullsend-code:latest` as the parent instead when you
-also need the Go toolchain. Pin the parent tag to a digest before CI use.
+also need the toolchains it adds (Go, a JDK and Maven, Kerberos headers for
+Python C extensions, ruff and mypy). Pin the parent tag to a digest before CI use.
 
 The published images run as the non-root `sandbox` user. If your image
 switches to `USER root` to install packages, switch back with `USER sandbox`

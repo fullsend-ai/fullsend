@@ -3239,8 +3239,8 @@ func TestPoller_DispatchesStructuredEventPayload(t *testing.T) {
 		},
 	}
 
-	if err := p.writeDispatches(outputPath); err != nil {
-		t.Fatalf("writeDispatches: %v", err)
+	if err := WriteDispatchFile(outputPath, p.dispatches); err != nil {
+		t.Fatalf("WriteDispatchFile: %v", err)
 	}
 
 	content, err := os.ReadFile(outputPath)

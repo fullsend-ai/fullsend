@@ -264,7 +264,7 @@ func TestBuildJiraClient_OAuthClientCredentials(t *testing.T) {
 
 func TestRunJiraPoll_RejectsRemovedFlags(t *testing.T) {
 	dir := writeJiraPollConfig(t, enabledJiraPollConfig)
-	err := runJiraPoll(nil, "", "PROJ", "", "acme/repo", "out.json", dir)
+	err := runJiraPoll(nil, "", "PROJ", "", "acme/repo", "out.json", dir, "", defaultJiraPollClients())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--jira-project no longer supported")
 
@@ -292,7 +292,7 @@ func TestRunJiraPoll_DisabledSkipsCycle(t *testing.T) {
 			cmd := &cobra.Command{}
 			cmd.SetErr(&stderr)
 			out := filepath.Join(t.TempDir(), "dispatches.json")
-			require.NoError(t, runJiraPoll(cmd, "", "", "", "acme/repo", out, dir))
+			require.NoError(t, runJiraPoll(cmd, "", "", "", "acme/repo", out, dir, "", defaultJiraPollClients()))
 			data, err := os.ReadFile(out)
 			require.NoError(t, err)
 			assert.Equal(t, "[]\n", string(data), "a disabled cycle writes no dispatches")

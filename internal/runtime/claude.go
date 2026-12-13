@@ -160,13 +160,20 @@ func (r ClaudeRuntime) Bootstrap(input BootstrapInput) error {
 
 	agentDest := agentDestName(input.AgentName(), agentPath)
 
-	if err := uploadBytes(sandboxName, fmt.Sprintf("%s/agents/%s", configDir, agentDest), agentData); err != nil {
-		return fmt.Errorf("copying agent definition: %w", err)
-	}
+	// The agent definition and every persona file go up in one archive, so
+	// the cost does not grow with the number of personas.
+	agentFiles := []sandbox.FileUpload{{
+		Data:       agentData,
+		RemotePath: fmt.Sprintf("%s/agents/%s", configDir, agentDest),
+	}}
 	for _, p := range personaFiles {
-		if err := uploadBytes(sandboxName, fmt.Sprintf("%s/agents/%s.md", configDir, p.Name), p.Data); err != nil {
-			return fmt.Errorf("copying persona %q: %w", p.Name, err)
-		}
+		agentFiles = append(agentFiles, sandbox.FileUpload{
+			Data:       p.Data,
+			RemotePath: fmt.Sprintf("%s/agents/%s.md", configDir, p.Name),
+		})
+	}
+	if err := sandbox.UploadFiles(sandboxName, agentFiles); err != nil {
+		return fmt.Errorf("copying agent definition and personas: %w", err)
 	}
 
 	if err := uploadHarnessSkills(sandboxName, configDir+"/skills", input.SkillDirs()); err != nil {

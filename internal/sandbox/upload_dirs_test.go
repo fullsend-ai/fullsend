@@ -11,6 +11,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// mvFTPrelude is shell that emulates "mv -fT -- SRC DST" portably. The sandbox
+// runs GNU coreutils, but BSD mv on macOS lacks -T, so fakes that run the
+// sandbox command on the host define this before it.
+const mvFTPrelude = `mv() {
+  if [ "$1" = -fT ] && [ "$2" = -- ] && [ "$#" -eq 4 ]; then
+    if [ -d "$4" ]; then
+      echo "mv: cannot overwrite directory $4" >&2
+      return 1
+    fi
+    command mv -f -- "$3" "$4"
+  else
+    command mv "$@"
+  fi
+}`
+
 // installLocalUploadFake installs an openshell that copies uploads to their
 // exact destination and runs exec commands on the host, so UploadDirs'
 // extraction runs for real against a temp directory. Every invocation is
@@ -21,7 +36,8 @@ func installLocalUploadFake(t *testing.T, logPath string) {
 	script := "#!/bin/sh\n" +
 		"echo \"$@\" >> " + shellQuote(logPath) + "\n" +
 		"if [ \"$2\" = upload ]; then cp -- \"$5\" \"$6\"; exit $?; fi\n" +
-		"if [ \"$2\" = exec ]; then for last; do :; done; sh -c \"$last\"; exit $?; fi\n" +
+		"prelude='" + mvFTPrelude + "'\n" +
+		"if [ \"$2\" = exec ]; then for last; do :; done; sh -c \"$prelude\n$last\"; exit $?; fi\n" +
 		"exit 1\n"
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))

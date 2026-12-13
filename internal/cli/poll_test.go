@@ -44,6 +44,7 @@ func clearPollEnv(t *testing.T) {
 		"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL",
 		"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET",
 		"TRIGGER_PAYLOAD", "FULLSEND_DISPATCH_SECRET",
+		"GITHUB_SERVER_URL", "GITHUB_API_URL",
 	} {
 		t.Setenv(v, "")
 	}
@@ -230,7 +231,7 @@ func TestValidateJiraPollArgs(t *testing.T) {
 			if outputPath == "" && tc.wantOK {
 				outputPath = "dispatches.json"
 			}
-			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir)
+			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir, "")
 
 			if tc.wantOK {
 				require.NoError(t, err)

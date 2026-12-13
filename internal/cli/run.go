@@ -3792,30 +3792,26 @@ func bootstrapCommon(sandboxName, fullsendBinary string, h *harness.Harness) err
 	if tmpBinaryDir != "" {
 		defer os.RemoveAll(tmpBinaryDir)
 	}
+	// The fullsend binary and the self-check script go up together in one
+	// uncompressed archive with their executable modes already set (see
+	// sandbox.UploadFiles). The archive is still extracted in the sandbox,
+	// so a truncated upload of the large binary fails loudly; it is not
+	// gzipped, because compressing ~57 MiB took seconds on every run and
+	// saves nothing on the local socket to the gateway.
+	var binFiles []sandbox.FileUpload
 	if localBinary != "" {
 		if err := binary.ValidateLinuxBinary(localBinary, sandboxArch()); err != nil {
 			return fmt.Errorf("fullsend binary %q is not valid for the sandbox: %w\nSet FULLSEND_SANDBOX_ARCH to override the target architecture", localBinary, err)
 		}
-		// Use UploadDir (tarball-based) instead of Upload for the binary.
-		// Upload silently fails for large files (~16MB); the tarball
-		// approach compresses and extracts reliably inside the sandbox.
-		remoteBinDir := fmt.Sprintf("%s/bin", sandbox.SandboxWorkspace)
-		remoteBinary := fmt.Sprintf("%s/fullsend", remoteBinDir)
-		tmpDir, err := os.MkdirTemp("", "fullsend-bin-upload-*")
+		info, err := os.Stat(localBinary)
 		if err != nil {
-			return fmt.Errorf("creating temp dir for binary upload: %w", err)
-		}
-		defer os.RemoveAll(tmpDir)
-		if err := copyFile(localBinary, filepath.Join(tmpDir, "fullsend")); err != nil {
 			return fmt.Errorf("staging fullsend binary: %w", err)
 		}
-		if err := sandbox.UploadDir(sandboxName, tmpDir, remoteBinDir); err != nil {
-			return fmt.Errorf("copying fullsend binary to sandbox: %w", err)
-		}
-		chmodCmd := fmt.Sprintf("chmod +x %s", remoteBinary)
-		if _, _, _, err := sandbox.Exec(sandboxName, chmodCmd, 10*time.Second); err != nil {
-			return fmt.Errorf("chmod fullsend binary: %w", err)
-		}
+		binFiles = append(binFiles, sandbox.FileUpload{
+			LocalPath:  localBinary,
+			RemotePath: sandbox.SandboxWorkspace + "/bin/fullsend",
+			Mode:       info.Mode().Perm() | 0o111,
+		})
 	}
 
 	// Copy the self-check script into the sandbox so agents can validate
@@ -3823,27 +3819,20 @@ func bootstrapCommon(sandboxName, fullsendBinary string, h *harness.Harness) err
 	checkScript, err := scaffold.FullsendRepoFile("scripts/fullsend-check-output")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "WARNING: could not load self-check script: %v\n", err)
-	} else if err := func() error {
-		tmpCheck, err := os.CreateTemp("", "fullsend-check-output-*")
-		if err != nil {
-			return fmt.Errorf("creating temp file: %w", err)
+	} else {
+		binFiles = append(binFiles, sandbox.FileUpload{
+			Data:       checkScript,
+			RemotePath: sandbox.SandboxWorkspace + "/bin/fullsend-check-output",
+			Mode:       sandbox.StagedFileMode | 0o111,
+		})
+	}
+
+	if err := sandbox.UploadFiles(sandboxName, binFiles); err != nil {
+		if localBinary != "" {
+			return fmt.Errorf("copying fullsend binary to sandbox: %w", err)
 		}
-		defer os.Remove(tmpCheck.Name())
-		if _, err := tmpCheck.Write(checkScript); err != nil {
-			tmpCheck.Close()
-			return fmt.Errorf("writing temp file: %w", err)
-		}
-		tmpCheck.Close()
-		// Safe: remoteBin is built from the SandboxWorkspace constant.
-		remoteBin := fmt.Sprintf("%s/bin/fullsend-check-output", sandbox.SandboxWorkspace)
-		if err := sandbox.UploadFile(sandboxName, tmpCheck.Name(), remoteBin); err != nil {
-			return fmt.Errorf("uploading to sandbox: %w", err)
-		}
-		if _, _, _, err := sandbox.Exec(sandboxName, fmt.Sprintf("chmod +x %s", remoteBin), 10*time.Second); err != nil {
-			return fmt.Errorf("chmod: %w", err)
-		}
-		return nil
-	}(); err != nil {
+		// Without the binary only the self-check script was uploaded,
+		// which has always been best-effort.
 		fmt.Fprintf(os.Stderr, "WARNING: could not install self-check script: %v\n", err)
 	}
 
@@ -4785,14 +4774,6 @@ const (
 	iterationEnvFile = iterationEnvDir + "/iteration.env"
 )
 
-// hostFileChmodCommand is the sandbox command that marks an uploaded host file
-// executable. dest is harness text, so it is quoted: unquoted, a dest holding
-// `;` or a space would run as shell after validation already passed it.
-// ValidateHostFileDest requires an absolute path, so it cannot start with "-".
-func hostFileChmodCommand(dest string) string {
-	return "chmod +x " + shellQuote(dest)
-}
-
 // runnerPathVar holds the PATH .env builds, captured before the .env.d loop
 // and marked read-only, so runnerPathRestoreLine can put it back in front
 // after every harness-controlled entry.
@@ -5076,6 +5057,9 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 	// back to the legacy RunnerEnv path for backward compatibility.
 	remoteSchemaPath := sandbox.SandboxWorkspace + "/.fullsend/output-schema.json"
 	var schemaHost string
+	// uploads collects the output schema, the .env and the host files: they
+	// all go up in one archive at the end (see sandbox.UploadFiles).
+	var uploads []sandbox.FileUpload
 	if h.ValidationLoop != nil && h.ValidationLoop.Schema != "" {
 		schemaHost = h.ValidationLoop.Schema
 	} else if v, ok := h.RunnerEnv["FULLSEND_OUTPUT_SCHEMA"]; ok && v != "" {
@@ -5085,13 +5069,8 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 		if _, statErr := os.Stat(schemaHost); statErr != nil {
 			fmt.Fprintf(os.Stderr, "WARNING: schema file not found on host: %s\n", schemaHost)
 		} else {
-			mkdirCmd := fmt.Sprintf("mkdir -p %s/.fullsend", sandbox.SandboxWorkspace)
-			if _, _, _, execErr := sandbox.Exec(sandboxName, mkdirCmd, 10*time.Second); execErr != nil {
-				return fmt.Errorf("creating .fullsend dir for output schema: %w", execErr)
-			}
-			if uploadErr := sandbox.UploadFile(sandboxName, schemaHost, remoteSchemaPath); uploadErr != nil {
-				return fmt.Errorf("uploading output schema %s: %w", schemaHost, uploadErr)
-			}
+			// UploadFiles creates the .fullsend directory.
+			uploads = append(uploads, sandbox.FileUpload{LocalPath: schemaHost, RemotePath: remoteSchemaPath})
 			// Safe: remoteSchemaPath is built from the SandboxWorkspace constant.
 			lines = append(lines, fmt.Sprintf("export FULLSEND_OUTPUT_SCHEMA=%s", remoteSchemaPath))
 		}
@@ -5112,23 +5091,16 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 
 	content := strings.Join(lines, "\n") + "\n"
 
-	tmpFile, err := os.CreateTemp("", "fullsend-env-*.sh")
-	if err != nil {
-		return fmt.Errorf("creating temp env file: %w", err)
-	}
-	defer os.Remove(tmpFile.Name())
+	// The .env keeps sandbox.StagedFileMode, the mode of the temp file it used
+	// to be uploaded from. Host files cannot target it (see
+	// harness.ValidateHostFileDest), so the order below only matters for
+	// readability.
+	uploads = append(uploads, sandbox.FileUpload{Data: []byte(content), RemotePath: remoteEnvFile})
 
-	if _, err := tmpFile.WriteString(content); err != nil {
-		tmpFile.Close()
-		return fmt.Errorf("writing temp env file: %w", err)
-	}
-	tmpFile.Close()
-
-	if err := sandbox.UploadFile(sandboxName, tmpFile.Name(), remoteEnvFile); err != nil {
-		return fmt.Errorf("copying .env file to sandbox: %w", err)
-	}
-
-	// Copy host files into the sandbox.
+	// Copy host files into the sandbox: every entry is checked and staged
+	// first, then all of them go up in one archive with the .env and the
+	// output schema (see sandbox.UploadFiles), so the cost does not grow with
+	// their number.
 	for i, hf := range h.HostFiles {
 		hostPath, copied := hostFileSource(hf)
 		if !copied {
@@ -5143,9 +5115,10 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 			}
 		}
 
+		upload := sandbox.FileUpload{RemotePath: hf.Dest}
 		if hf.Expand {
-			// Read file, expand ${VAR} in content, write expanded version.
-			// Uses shell-safe quoting so user-authored values (e.g.
+			// Read file, expand ${VAR} in content, upload the expanded
+			// version. Uses shell-safe quoting so user-authored values (e.g.
 			// HUMAN_INSTRUCTION) containing shell metacharacters do not
 			// cause syntax errors when the file is sourced. (#408, #615)
 			raw, err := os.ReadFile(hostPath)
@@ -5156,27 +5129,11 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 			if err := checkHostFileUpload(i, hf, hostPath, []byte(expanded)); err != nil {
 				return err
 			}
-
-			tmp, err := os.CreateTemp("", "fullsend-expand-*")
-			if err != nil {
-				return fmt.Errorf("creating temp file for expanded %s: %w", hf.Src, err)
-			}
-			if _, err := tmp.WriteString(expanded); err != nil {
-				tmp.Close()
-				os.Remove(tmp.Name())
-				return fmt.Errorf("writing expanded %s: %w", hf.Src, err)
-			}
-			tmp.Close()
-
-			if err := sandbox.UploadFile(sandboxName, tmp.Name(), hf.Dest); err != nil {
-				os.Remove(tmp.Name())
-				return fmt.Errorf("copying expanded file %s to %s: %w", hf.Src, hf.Dest, err)
-			}
-			os.Remove(tmp.Name())
+			// Mode stays sandbox.StagedFileMode, the mode of the temp
+			// file the expanded content used to be uploaded from.
+			upload.Data = []byte(expanded)
 		} else {
-			if err := sandbox.UploadFile(sandboxName, hostPath, hf.Dest); err != nil {
-				return fmt.Errorf("copying host file %s to %s: %w", hf.Src, hf.Dest, err)
-			}
+			upload.LocalPath = hostPath
 		}
 
 		// TODO(#345): remove this once admin install preserves the executable
@@ -5185,12 +5142,22 @@ func bootstrapEnv(sandboxName, remoteRepositoryDir string, h *harness.Harness, r
 		// landing in a bin/ directory.
 		// https://github.com/fullsend-ai/fullsend/issues/345#issuecomment-4300740512
 		if strings.Contains(hf.Dest, "/bin/") {
-			if _, _, _, execErr := sandbox.Exec(sandboxName, hostFileChmodCommand(hf.Dest), 10*time.Second); execErr != nil {
-				return fmt.Errorf("chmod host file %s in sandbox: %w", hf.Dest, execErr)
+			mode := sandbox.StagedFileMode
+			if !hf.Expand {
+				info, err := os.Stat(hostPath)
+				if err != nil {
+					return fmt.Errorf("reading host file %s: %w", hf.Src, err)
+				}
+				mode = info.Mode().Perm()
 			}
+			upload.Mode = mode | 0o111
 		}
+		uploads = append(uploads, upload)
 	}
 
+	if err := sandbox.UploadFiles(sandboxName, uploads); err != nil {
+		return fmt.Errorf("copying .env, output schema and host files to sandbox: %w", err)
+	}
 	return nil
 }
 

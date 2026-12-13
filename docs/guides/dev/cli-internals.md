@@ -845,6 +845,7 @@ details, see [Agent runtimes](../../runtimes.md).
 | `Upload()` | `openshell sandbox upload ...` | Copy files into sandbox |
 | `UploadDir()` | tar -czf + Upload + Exec extract | Copy directory preserving symlinks |
 | `UploadDirs()` | One archive + Upload + Exec extract | Copy several directories (the harness skills) in one round trip |
+| `UploadFiles()` | One uncompressed tar + Upload + Exec extract and `mv` | Copy several files to exact paths, with their modes, in one round trip (the fullsend binary, hook scripts, persona files, the `.env`, output schema and host files, and the Codex, pi and OpenCode bootstrap files) |
 | `Download()` | `openshell sandbox download ...` | Copy files out of sandbox |
 | `SafeDownload()` | Staged download + sanitize | Retry into a fresh staging directory, remove unsupported symlinks, hook entries and per-worktree config, rebuild Git configuration, remove ancestry overrides, restore host settings and the storage format, reject redirecting or unsupported Git layouts, then publish the sanitized tree |
 | `CollectLogs()` | Download logs dir | Extract sandbox logs |

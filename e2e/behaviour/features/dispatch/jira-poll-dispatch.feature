@@ -49,6 +49,24 @@ Feature: Jira poll dispatch
     And the poll log says the event for issue "PROJ-505" was skipped
     And the dispatch output contains a "triage" stage for issue "PROJ-506"
 
+  Scenario: Jira poll cycle stops at its dispatch record limit and the next cycle serves the rest
+    Given a Jira issue "PROJ-601" with labels "backlog"
+    And a Jira issue "PROJ-602" with labels "backlog"
+    And a Jira issue "PROJ-603" with labels "backlog"
+    And a Jira issue "PROJ-604" with labels "backlog"
+    # PROJ-601's label starts no agent: it adds no record, so it takes no room in the cycle.
+    And the label "documentation" was added to Jira issue "PROJ-601" 40 minutes ago
+    And the label "ready-to-code" was added to Jira issue "PROJ-602" 10 minutes ago
+    And the label "ready-to-code" was added to Jira issue "PROJ-603" 20 minutes ago
+    And the label "ready-to-code" was added to Jira issue "PROJ-604" 30 minutes ago
+    When the Jira poller runs with a limit of 2 dispatch records per cycle
+    Then the dispatch output holds 2 dispatch records
+    And the dispatch output contains a "code" stage for issue "PROJ-604"
+    And the dispatch output contains a "code" stage for issue "PROJ-603"
+    When the Jira poller runs with a limit of 2 dispatch records per cycle
+    Then the dispatch output holds 1 dispatch record
+    And the dispatch output contains a "code" stage for issue "PROJ-602"
+
   Scenario: fullsend poll refuses a target repo whose path contains ..
     When fullsend poll runs the Jira poller with target repo "test-org/.."
     Then fullsend poll fails with "must not contain '..'" and writes no dispatch output
