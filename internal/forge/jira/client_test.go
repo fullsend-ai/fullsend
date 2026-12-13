@@ -36,7 +36,10 @@ func writeJSON(t *testing.T, w http.ResponseWriter, status int, v any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	require.NoError(t, json.NewEncoder(w).Encode(v))
+	// assert, not require: this helper runs on the httptest server
+	// goroutine, where FailNow is not allowed (go-code.md §
+	// Assertions inside goroutines).
+	assert.NoError(t, json.NewEncoder(w).Encode(v))
 }
 
 // ---------------------------------------------------------------------------

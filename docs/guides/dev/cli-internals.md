@@ -270,6 +270,34 @@ fullsend
 │       ├── --comment <text>                 #     Optional Markdown explanation
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
+├── jira                                      # Jira project configuration for the Jira gateway
+│   ├── --jira-url <url>                      #   Jira site URL (persistent on the group, required by every subcommand; no config file is read)
+│   ├── grant                                 #   Manage the fullsend.grants project entity property
+│   │   ├── add <project-key>                 #     Grant a repository access to a Jira project (merges)
+│   │   │   ├── --property-key <key>          #       Grants property key (default fullsend.grants; must match the gateway's grants_property_key)
+│   │   │   ├── --repository <owner/name>     #       Granted repository (e.g. acme/widget)
+│   │   │   ├── --repository-id <id>          #       Repository's numeric database ID
+│   │   │   ├── --repository-owner-id <id>    #       Repository owner's numeric database ID
+│   │   │   ├── --level <read|write>          #       Access level through the gateway
+│   │   │   ├── --force                       #       Change a repository granted at other values, or overwrite an unreadable property
+│   │   │   └── --dry-run                     #       Print what would change without writing
+│   │   ├── show <project-key>                #     Print the project's grants, validating their shape
+│   │   │   └── --property-key <key>          #       Grants property key (default fullsend.grants)
+│   │   └── remove <project-key>              #     Remove one repository's grant
+│   │       ├── --property-key <key>          #       Grants property key (default fullsend.grants)
+│   │       ├── --repository <owner/name>     #       Granted repository to remove (required)
+│   │       └── --dry-run                     #       Print what would change without writing
+│   └── service-account                       #   Gateway service account's project role membership
+│       ├── add <project-key>                 #     Add the service account to a project role
+│       │   ├── --email <email>               #       Service account's email, resolved to a Jira account (this or --account-id is required)
+│       │   ├── --account-id <id>             #       Service account's Jira account ID; skips the email lookup
+│       │   ├── --role <name>                 #       Project role (default Developers, matched case-insensitively; must grant Browse Projects, and write permissions for write grants)
+│       │   └── --dry-run                     #       Print what would change without writing
+│       └── remove <project-key>              #     Remove the service account from a project role
+│           ├── --email <email>               #       Service account's email, resolved to a Jira account (this or --account-id is required)
+│           ├── --account-id <id>             #       Service account's Jira account ID; skips the email lookup
+│           ├── --role <name>                 #       Project role holding the membership (default Developers, matched case-insensitively)
+│           └── --dry-run                     #       Print what would change without writing
 ├── post-review                              # Post PR/MR review comments (formal review is best-effort)
 │   ├── --forge <forge>                      #   Forge backend: github (default) or gitlab
 │   ├── --base-url <url>                     #   Forge instance URL (e.g. https://gitlab.example.com)
@@ -570,7 +598,7 @@ Linux binary resolution for `fullsend run` and vendoring lives in `internal/bina
 Cross-compiled binaries are built with `-trimpath` and `-ldflags "-s -w"`.
 The vendoring cross-compile also sets the `fullsend_runner` build tag
 (`binary.RunnerBuildTag`). With that tag, `internal/cli/root_runner.go`
-leaves out the installer and admin commands (`admin`, `github`, `mint`,
+leaves out the installer and admin commands (`admin`, `github`, `jira`, `mint`,
 `repos`, `self-update`), which workflows and agents never run from
 `.fullsend/bin/fullsend`. This keeps the vendored binary under the GitHub
 blob API's single-request size limit
@@ -1145,6 +1173,9 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
 | `internal/cli/issues_field.go` | ~570 | `fullsend issues get-fields` and `set-fields` (Jira, GitHub, and GitLab): typed multi-field reads and idempotent writes through `tracker.Fielder` (`tracker.JiraClient`, `tracker.ForgeClient`, `tracker.GitLabFieldClient`), `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
 | `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
+| `internal/cli/jira.go` | ~115 | `jira` command group and the shared project config (Jira gateway project configuration; the `grant` and `service-account` subcommands are in their own files) |
+| `internal/cli/jira_grant.go` | ~315 | `fullsend jira grant add/show/remove` — the `fullsend.grants` project entity property, an object of grants keyed by repository |
+| `internal/cli/jira_serviceaccount.go` | ~200 | `fullsend jira service-account add/remove` — the gateway service account's project role membership |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
