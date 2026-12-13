@@ -80,10 +80,10 @@ whitespace-delimited token of the first line; `instruction` is the remainder of
 the first line after the command (same rules as
 [README — execution ref projection](README.md)).
 
-The adapter still emits a `comment_added` event for a new or edited comment
-(an edited one has `source.raw_action: updated`), with or without a
-`command`. On Jira such an event starts no agent: the poller evaluates no
-harness trigger for it
+The poller drops a Jira comment event, new or edited, after bot filtering and
+before the per-issue event cap, role resolution and normalization, so jira-poll
+emits no `comment_added` event. A comment starts no agent on Jira: the poller
+evaluates no harness trigger for it
 ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)). A
 person asks for an agent by adding a label.
 
@@ -150,13 +150,10 @@ than depending on either.
   labels past the bound never reach the harness on this transport
   (fullsend's own control labels, `fullsend-fix` and `fullsend-no-fix`,
   are kept past the bound, like on the GitLab transport). No comment
-  reaches trigger matching or the dispatch door, because a comment starts
-  no agent on Jira
+  reaches normalization, trigger matching or the dispatch door, because the
+  poller drops comments before them and a comment starts no agent on Jira
   ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)),
-  so the comment body limits apply at normalization only: on the GitLab
-  target a command body is carried whole, and on the GitHub target every
-  body, command or not, keeps the schema's 4096-code-point cap. A raw
-  non-command body past that cap is cut on both targets. On
+  so no comment body limit applies to jira-poll events. On
   the GitLab target the same labels bound is
   applied before trigger matching, so a trigger keyed on a label past the
   bound does not match: the matcher and the transported payload agree on

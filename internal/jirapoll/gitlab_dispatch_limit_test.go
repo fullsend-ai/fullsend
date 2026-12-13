@@ -141,18 +141,18 @@ func (d pipelineDispatcher) Dispatch(ctx context.Context, _ DispatchRecord) erro
 // cycle's error and log, and how long the cycle took.
 func runRateLimitedCycle(t *testing.T, accept int, limit time.Duration) (*Poller, *rateLimitedGitLab, error, string, time.Duration) {
 	t.Helper()
-	bodies := make([][]string, 100)
-	for i := range bodies {
-		bodies[i] = []string{oneRecord}
+	labels := make([][]string, 100)
+	for i := range labels {
+		labels[i] = []string{oneRecord}
 	}
-	return runRateLimitedCycleWith(t, bodies, accept, limit)
+	return runRateLimitedCycleWith(t, labels, accept, limit)
 }
 
-// runRateLimitedCycleWith is runRateLimitedCycle for the given comment
-// bodies of the active issues.
-func runRateLimitedCycleWith(t *testing.T, bodies [][]string, accept int, limit time.Duration) (*Poller, *rateLimitedGitLab, error, string, time.Duration) {
+// runRateLimitedCycleWith is runRateLimitedCycle for the given labels
+// of the active issues.
+func runRateLimitedCycleWith(t *testing.T, labels [][]string, accept int, limit time.Duration) (*Poller, *rateLimitedGitLab, error, string, time.Duration) {
 	t.Helper()
-	mc := cycleTestClient(bodies...)
+	mc := cycleTestClient(labels...)
 
 	fake := &rateLimitedGitLab{accept: accept}
 	srv := httptest.NewServer(fake)
@@ -311,7 +311,7 @@ func (d *slowFirstDispatcher) Dispatch(ctx context.Context, record DispatchRecor
 // limit passes, so the next cycle does not repeat the records this one
 // dispatched; the issues behind it wait.
 func TestRunGitLabTarget_IssueInProgressFinishesAfterTheTimeLimit(t *testing.T) {
-	mc := cycleTestClient([]string{"/fs-triage records=3 pad=0"}, []string{oneRecord})
+	mc := cycleTestClient([]string{"records=3,pad=0"}, []string{oneRecord})
 	logs := captureLog(t)
 	d := &slowFirstDispatcher{}
 	opts := gitlabCycleOptions(d)
@@ -339,7 +339,7 @@ func TestRunGitLabTarget_IssueInProgressFinishesAfterTheTimeLimit(t *testing.T) 
 // The issue keeps its lastCheck, so the next cycle retries it.
 func TestRunGitLabTarget_RateLimitedIssueInProgressStopsAtTheHardLimit(t *testing.T) {
 	const limit = 500 * time.Millisecond
-	p, fake, err, logs, took := runRateLimitedCycleWith(t, [][]string{{"/fs-triage records=5 pad=0"}, {oneRecord}}, 1, limit)
+	p, fake, err, logs, took := runRateLimitedCycleWith(t, [][]string{{"records=5,pad=0"}, {oneRecord}}, 1, limit)
 
 	if err == nil {
 		t.Fatal("Run() error = nil, want a failed cycle: no issue was fully dispatched")

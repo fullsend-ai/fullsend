@@ -106,25 +106,25 @@ func TestMatrixOutputSizeIsNotBelowJq(t *testing.T) {
 	}
 }
 
-// commentMatcher produces agents records per event. Each record carries the
-// comment's body, so a test can tell which events' records were kept, and
-// pad extra characters, or padFor[body] for the comments padFor names.
-type commentMatcher struct {
+// labelMatcher produces agents records per event. Each record carries the
+// added label, so a test can tell which events' records were kept, and pad
+// extra characters, or padFor[label] for the labels padFor names.
+type labelMatcher struct {
 	agents int
 	pad    int
 	padFor map[string]int
 }
 
-func (m commentMatcher) Match(_ context.Context, event *normevent.Event) ([]DispatchRecord, error) {
-	body := ""
-	if event.Transition.Comment != nil {
-		body = event.Transition.Comment.Body
+func (m labelMatcher) Match(_ context.Context, event *normevent.Event) ([]DispatchRecord, error) {
+	label := ""
+	if event.Transition.Label != nil {
+		label = event.Transition.Label.Name
 	}
-	pad, ok := m.padFor[body]
+	pad, ok := m.padFor[label]
 	if !ok {
 		pad = m.pad
 	}
-	payload, err := json.Marshal(map[string]string{"body": body, "pad": strings.Repeat("x", pad)})
+	payload, err := json.Marshal(map[string]string{"label": label, "pad": strings.Repeat("x", pad)})
 	if err != nil {
 		return nil, err
 	}
@@ -135,20 +135,16 @@ func (m commentMatcher) Match(_ context.Context, event *normevent.Event) ([]Disp
 	return records, nil
 }
 
-// limitsTestIssue processes an issue with n comments, listed newest first:
-// comment c000 is the newest and the last one the oldest.
+// limitsTestIssue processes an issue with n label adds, listed newest
+// first: label c000 is the newest and the last one the oldest.
 func limitsTestIssue(t *testing.T, targetForge string, n int, matcher EventMatcher) (pendingCheckpoint, string) {
 	t.Helper()
 	logs := captureLog(t)
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	for i := range n {
-		mc.comments["PROJ-123"] = append(mc.comments["PROJ-123"], jira.Comment{
-			ID:      fmt.Sprintf("%d", i),
-			Body:    fmt.Sprintf("/fs-triage c%03d", i),
-			Created: now.Add(-time.Duration(i+1) * time.Minute).Format(jiraTimeLayout),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		})
+		mc.changelog["PROJ-123"] = append(mc.changelog["PROJ-123"],
+			labelAdd(fmt.Sprintf("%d", i), jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-time.Duration(i+1)*time.Minute), fmt.Sprintf("c%03d", i)))
 	}
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 
@@ -169,20 +165,20 @@ func limitsTestIssue(t *testing.T, targetForge string, n int, matcher EventMatch
 	return pc, logs.String()
 }
 
-// bodiesOf returns the comment body each record carries.
-func bodiesOf(t *testing.T, records []DispatchRecord) []string {
+// labelsOf returns the added label each record carries.
+func labelsOf(t *testing.T, records []DispatchRecord) []string {
 	t.Helper()
-	bodies := make([]string, len(records))
+	labels := make([]string, len(records))
 	for i, record := range records {
 		var payload struct {
-			Body string `json:"body"`
+			Label string `json:"label"`
 		}
 		if err := json.Unmarshal(record.EventPayload, &payload); err != nil {
 			t.Fatalf("record %d payload: %v", i, err)
 		}
-		bodies[i] = payload.Body
+		labels[i] = payload.Label
 	}
-	return bodies
+	return labels
 }
 
 // One issue contributes at most 250 records on both targets: the oldest are
@@ -192,21 +188,21 @@ func bodiesOf(t *testing.T, records []DispatchRecord) []string {
 func TestProcessIssueKeepsOldest250Records(t *testing.T) {
 	for _, targetForge := range []string{TargetForgeGitHub, TargetForgeGitLab} {
 		t.Run(targetForge, func(t *testing.T) {
-			// 90 comments with 3 records each: 270 records.
-			pc, logs := limitsTestIssue(t, targetForge, 90, commentMatcher{agents: 3})
+			// 90 label adds with 3 records each: 270 records.
+			pc, logs := limitsTestIssue(t, targetForge, 90, labelMatcher{agents: 3})
 
 			if len(pc.records) != maxRecordsPerIssue {
 				t.Fatalf("kept %d records, want %d", len(pc.records), maxRecordsPerIssue)
 			}
-			bodies := bodiesOf(t, pc.records)
-			// The 83 oldest comments (c007 to c089) take 249 places and
+			labels := labelsOf(t, pc.records)
+			// The 83 oldest label adds (c007 to c089) take 249 places and
 			// c006 gets one. The listing order, newest first, is kept.
-			if bodies[0] != "/fs-triage c006" || bodies[1] != "/fs-triage c007" || bodies[249] != "/fs-triage c089" {
-				t.Errorf("kept %q, %q ... %q; want one record of c006, then c007 to c089", bodies[0], bodies[1], bodies[249])
+			if labels[0] != "c006" || labels[1] != "c007" || labels[249] != "c089" {
+				t.Errorf("kept %q, %q ... %q; want one record of c006, then c007 to c089", labels[0], labels[1], labels[249])
 			}
-			for _, body := range bodies {
-				if body < "/fs-triage c006" {
-					t.Fatalf("kept a record of %q, one of the newest comments", body)
+			for _, label := range labels {
+				if label < "c006" {
+					t.Fatalf("kept a record of %q, one of the newest label adds", label)
 				}
 			}
 			if want := "WARNING: PROJ-123 produced 270 dispatch records this cycle"; !strings.Contains(logs, want) {
@@ -225,7 +221,7 @@ func TestProcessIssueKeepsOldest250Records(t *testing.T) {
 func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 	// 10 records of about 200 KB each: 100,000 padding characters at two
 	// bytes each.
-	matcher := commentMatcher{agents: 1, pad: 100_000}
+	matcher := labelMatcher{agents: 1, pad: 100_000}
 
 	t.Run("github", func(t *testing.T) {
 		pc, logs := limitsTestIssue(t, TargetForgeGitHub, 10, matcher)
@@ -240,8 +236,8 @@ func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 		if next := size + 2 + recordOutputSize(pc.records[0]); next <= maxMatrixOutputBytes {
 			t.Errorf("one more record would make %d bytes, within the %d limit, yet it was dropped", next, maxMatrixOutputBytes)
 		}
-		if got, want := strings.Join(bodiesOf(t, pc.records), ","), "/fs-triage c007,/fs-triage c008,/fs-triage c009"; got != want {
-			t.Errorf("kept %s, want the three oldest comments in listing order: %s", got, want)
+		if got, want := strings.Join(labelsOf(t, pc.records), ","), "c007,c008,c009"; got != want {
+			t.Errorf("kept %s, want the three oldest label adds in listing order: %s", got, want)
 		}
 		if want := "one issue contributes at most 250 records and 768 KB of GitHub job output, so the oldest 3 are kept and 7 dropped"; !strings.Contains(logs, want) {
 			t.Errorf("log lacks %q:\n%s", want, logs)
@@ -251,7 +247,7 @@ func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 	// A record that is over the limit on its own is dropped too: dispatching
 	// it would lose the whole batch.
 	t.Run("github, one record over the limit", func(t *testing.T) {
-		pc, logs := limitsTestIssue(t, TargetForgeGitHub, 1, commentMatcher{agents: 1, pad: 400_000})
+		pc, logs := limitsTestIssue(t, TargetForgeGitHub, 1, labelMatcher{agents: 1, pad: 400_000})
 
 		if len(pc.records) != 0 {
 			t.Errorf("kept %d records, want 0", len(pc.records))
@@ -268,13 +264,13 @@ func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 		// c002, the oldest, and c001 are about 400 KB each (200,000 padding
 		// characters at two bytes each), so c001 does not fit after c002.
 		// c000, the newest, is small.
-		pc, logs := limitsTestIssue(t, TargetForgeGitHub, 3, commentMatcher{agents: 1, padFor: map[string]int{
-			"/fs-triage c001": 200_000,
-			"/fs-triage c002": 200_000,
+		pc, logs := limitsTestIssue(t, TargetForgeGitHub, 3, labelMatcher{agents: 1, padFor: map[string]int{
+			"c001": 200_000,
+			"c002": 200_000,
 		}})
 
-		if got, want := strings.Join(bodiesOf(t, pc.records), ","), "/fs-triage c002"; got != want {
-			t.Fatalf("kept %s, want only the oldest comment, %s", got, want)
+		if got, want := strings.Join(labelsOf(t, pc.records), ","), "c002"; got != want {
+			t.Fatalf("kept %s, want only the oldest label add, %s", got, want)
 		}
 		if room := maxMatrixOutputBytes - matrixOutputSize(pc.records) - 2; room < 10_000 {
 			t.Errorf("%d bytes left after the kept record; c000's small record would not fit either, so this case tests nothing", room)
@@ -298,9 +294,9 @@ func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 
 // Records within the limits keep the order they were produced in.
 func TestProcessIssueWithinLimitsKeepsOrder(t *testing.T) {
-	pc, logs := limitsTestIssue(t, TargetForgeGitHub, 3, commentMatcher{agents: 1})
+	pc, logs := limitsTestIssue(t, TargetForgeGitHub, 3, labelMatcher{agents: 1})
 
-	if got, want := strings.Join(bodiesOf(t, pc.records), ","), "/fs-triage c000,/fs-triage c001,/fs-triage c002"; got != want {
+	if got, want := strings.Join(labelsOf(t, pc.records), ","), "c000,c001,c002"; got != want {
 		t.Errorf("records = %s, want the listing order %s", got, want)
 	}
 	if strings.Contains(logs, "dispatch records this cycle") {
@@ -308,21 +304,21 @@ func TestProcessIssueWithinLimitsKeepsOrder(t *testing.T) {
 	}
 }
 
-// cycleMatcher produces what each comment asks for with a body of the form
-// "/fs-triage records=N pad=M": N records, each padded with M characters.
-// A body of "/fs-triage fail" fails the match.
+// cycleMatcher produces what each added label asks for with a name of the
+// form "records=N,pad=M": N records, each padded with M characters. A label
+// named "fail" fails the match.
 type cycleMatcher struct{}
 
 func (cycleMatcher) Match(_ context.Context, event *normevent.Event) ([]DispatchRecord, error) {
-	if event.Transition.Comment == nil {
+	if event.Transition.Label == nil {
 		return nil, nil
 	}
-	body := event.Transition.Comment.Body
-	if body == "/fs-triage fail" {
+	label := event.Transition.Label.Name
+	if label == "fail" {
 		return nil, fmt.Errorf("no route")
 	}
 	var n, pad int
-	if _, err := fmt.Sscanf(body, "/fs-triage records=%d pad=%d", &n, &pad); err != nil {
+	if _, err := fmt.Sscanf(label, "records=%d,pad=%d", &n, &pad); err != nil {
 		return nil, err
 	}
 	payload, err := json.Marshal(map[string]string{"pad": strings.Repeat("x", pad)})
@@ -337,21 +333,17 @@ func (cycleMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispatch
 }
 
 // cycleTestClient returns a client whose search lists one issue per entry of
-// bodies, PROJ-1 first, each with those comments.
-func cycleTestClient(bodies ...[]string) *mockClient {
+// labels, PROJ-1 first, each with those label adds.
+func cycleTestClient(labels ...[]string) *mockClient {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleMembership = map[string]string{"dev-account": "Developers"}
-	for i, issueBodies := range bodies {
+	for i, issueLabels := range labels {
 		key := fmt.Sprintf("PROJ-%d", i+1)
 		mc.searchResult = append(mc.searchResult, idleTestIssue(i+1, now.Add(-48*time.Hour), now.Add(-time.Minute)))
-		for j, body := range issueBodies {
-			mc.comments[key] = append(mc.comments[key], jira.Comment{
-				ID:      fmt.Sprintf("%d%02d", i+1, j),
-				Body:    body,
-				Created: now.Add(-time.Minute).Format(jiraTimeLayout),
-				Author:  jira.User{AccountID: "dev-account", AccountType: "atlassian"},
-			})
+		for j, label := range issueLabels {
+			mc.changelog[key] = append(mc.changelog[key],
+				labelAdd(fmt.Sprintf("%d%02d", i+1, j), jira.User{AccountID: "dev-account", AccountType: "atlassian"}, now.Add(-time.Minute), label))
 		}
 	}
 	return mc
@@ -377,16 +369,16 @@ func runCycleWithLimit(t *testing.T, mc *mockClient, targetForge string, limit i
 	return dispatchedKeys(p), logs.String()
 }
 
-const oneRecord = "/fs-triage records=1 pad=0"
+const oneRecord = "records=1,pad=0"
 
 // The active issues are served in the search's order, with no random pick
 // and no limit of five issues (ADR 0085, Decision item 3).
 func TestRunServesActiveIssuesInSearchOrder(t *testing.T) {
-	bodies := make([][]string, 8)
-	for i := range bodies {
-		bodies[i] = []string{oneRecord}
+	labels := make([][]string, 8)
+	for i := range labels {
+		labels[i] = []string{oneRecord}
 	}
-	served, logs := runCycleWithLimit(t, cycleTestClient(bodies...), TargetForgeGitHub, 0)
+	served, logs := runCycleWithLimit(t, cycleTestClient(labels...), TargetForgeGitHub, 0)
 
 	if got, want := strings.Join(served, ","), "10001,10002,10003,10004,10005,10006,10007,10008"; got != want {
 		t.Errorf("served %s, want all eight in search order: %s", got, want)
@@ -424,8 +416,8 @@ func TestRunStopsAtTheRecordLimit(t *testing.T) {
 // out.
 func TestRunIssueThatDoesNotFitWaits(t *testing.T) {
 	mc := cycleTestClient(
-		[]string{"/fs-triage records=2 pad=0"},
-		[]string{"/fs-triage records=2 pad=0", "/fs-triage fail"},
+		[]string{"records=2,pad=0"},
+		[]string{"records=2,pad=0", "fail"},
 		[]string{oneRecord},
 	)
 
@@ -461,7 +453,7 @@ func TestRunIssueThatDoesNotFitWaits(t *testing.T) {
 func TestRunIssueOverTheLimitGoesAlone(t *testing.T) {
 	mc := cycleTestClient(
 		[]string{oneRecord},
-		[]string{"/fs-triage records=3 pad=0"},
+		[]string{"records=3,pad=0"},
 		[]string{oneRecord},
 	)
 
@@ -478,7 +470,7 @@ func TestRunIssueOverTheLimitGoesAlone(t *testing.T) {
 // the size limit does not apply there.
 func TestRunStopsBeforeTheSizeLimit(t *testing.T) {
 	// Five issues with one record of about 200 KB each.
-	big := []string{"/fs-triage records=1 pad=100000"}
+	big := []string{"records=1,pad=100000"}
 
 	served, logs := runCycleWithLimit(t, cycleTestClient(big, big, big, big, big), TargetForgeGitHub, 0)
 	if got := strings.Join(served, ","); got != "10001,10002,10003" {

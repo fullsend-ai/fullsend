@@ -26,8 +26,8 @@ func TestRun_InvalidEventSkippedWithoutRoster(t *testing.T) {
 		id      string
 		wantLog string
 	}{
-		{"non-numeric id", "not-a-number", "WARNING: skipping event comment-1 for issue PROJ-123"},
-		{"negative id", "-1", `WARNING: skipping event comment-1 for issue PROJ-123: normalized event: entity.id must be >= 1 (Jira issue id "-1")`},
+		{"non-numeric id", "not-a-number", "WARNING: skipping event label-PROJ-123-ready-to-code-added-%d for issue PROJ-123"},
+		{"negative id", "-1", `WARNING: skipping event label-PROJ-123-ready-to-code-added-%d for issue PROJ-123: normalized event: entity.id must be >= 1 (Jira issue id "-1")`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,13 +45,8 @@ func TestRun_InvalidEventSkippedWithoutRoster(t *testing.T) {
 					},
 				},
 			}
-			mc.comments["PROJ-123"] = []jira.Comment{
-				{
-					ID:      "1",
-					Body:    "/fs-code fix it",
-					Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-					Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-				},
+			mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+				labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 			}
 
 			p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
@@ -66,8 +61,8 @@ func TestRun_InvalidEventSkippedWithoutRoster(t *testing.T) {
 			if mc.roleActorsCalls != 0 {
 				t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
 			}
-			if !strings.Contains(logBuf.String(), tc.wantLog) {
-				t.Errorf("poll log lacks %q:\n%s", tc.wantLog, logBuf.String())
+			if want := fmt.Sprintf(tc.wantLog, now.Add(-30*time.Minute).Unix()); !strings.Contains(logBuf.String(), want) {
+				t.Errorf("poll log lacks %q:\n%s", want, logBuf.String())
 			}
 			if got, err := p.readLastCheck(context.Background(), "PROJ-123"); err != nil || !got.IsZero() {
 				t.Errorf("PROJ-123 lastCheck = %v (err %v), want held at zero so the cycle retries the events", got, err)
@@ -105,13 +100,8 @@ func TestRun_MixedInvalidEventsCycleSucceeds(t *testing.T) {
 		},
 	}
 	for _, key := range []string{"PROJ-122", "PROJ-123"} {
-		mc.comments[key] = []jira.Comment{
-			{
-				ID:      "1",
-				Body:    "/fs-code fix it",
-				Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-			},
+		mc.changelog[key] = []jira.ChangelogEntry{
+			labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 		}
 	}
 
@@ -190,13 +180,8 @@ func TestRun_NilLabelsTreatedAsUnlabeled(t *testing.T) {
 		},
 	}
 	for _, key := range []string{"PROJ-122", "PROJ-123"} {
-		mc.comments[key] = []jira.Comment{
-			{
-				ID:      "1",
-				Body:    "/fs-code fix it",
-				Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-			},
+		mc.changelog[key] = []jira.ChangelogEntry{
+			labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 		}
 	}
 
@@ -277,13 +262,8 @@ func TestRun_MatcherErrEventsDroppedNotLost(t *testing.T) {
 			},
 		}
 		for _, key := range []string{"PROJ-122", "PROJ-123"} {
-			mc.comments[key] = []jira.Comment{
-				{
-					ID:      "1",
-					Body:    "/fs-code fix it",
-					Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-					Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-				},
+			mc.changelog[key] = []jira.ChangelogEntry{
+				labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 			}
 		}
 		return mc
@@ -417,13 +397,8 @@ func TestRun_MalformedKeyEventSkipped(t *testing.T) {
 		},
 	}
 	for _, key := range []string{"PROJ-122", "P-1"} {
-		mc.comments[key] = []jira.Comment{
-			{
-				ID:      "1",
-				Body:    "/fs-code fix it",
-				Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-			},
+		mc.changelog[key] = []jira.ChangelogEntry{
+			labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 		}
 	}
 
@@ -436,7 +411,7 @@ func TestRun_MalformedKeyEventSkipped(t *testing.T) {
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v, want a cycle with a valid issue to succeed", err)
 	}
-	const wantLog = `WARNING: skipping event comment-1 for issue P-1: normalized event: entity.key "P-1" is not a Jira work item key like PROJ-123`
+	wantLog := fmt.Sprintf(`WARNING: skipping event label-P-1-ready-to-code-added-%d for issue P-1: normalized event: entity.key "P-1" is not a Jira work item key like PROJ-123`, now.Add(-30*time.Minute).Unix())
 	if !strings.Contains(logBuf.String(), wantLog) {
 		t.Errorf("poll log lacks %q:\n%s", wantLog, logBuf.String())
 	}
@@ -475,13 +450,8 @@ func TestRun_LoneBadEventFailsEveryCycle(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-code fix it",
-			Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{

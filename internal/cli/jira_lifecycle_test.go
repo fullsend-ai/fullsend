@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -285,12 +284,12 @@ func (l *jiraLifecycle) label(accountID, displayName, label string) {
 	l.client.authors[strconv.Itoa(l.labelChanges)] = jira.User{AccountID: accountID, DisplayName: displayName, AccountType: "atlassian", Active: true}
 }
 
-// unlabel removes label from the issue. jiramock has no helper that
-// records a removal, so it leaves no changelog entry; a real removal is a
+// unlabel records accountID removing label from the issue: a
 // label_changed event with action removed, which no trigger here matches.
-func (l *jiraLifecycle) unlabel(label string) {
-	labels := slices.DeleteFunc(slices.Clone(l.state.Labels(lifecycleIssueKey)), func(s string) bool { return s == label })
-	l.state.SetIssueLabels(lifecycleIssueKey, labels)
+func (l *jiraLifecycle) unlabel(accountID, displayName, label string) {
+	l.state.RemoveLabelChangeAt(lifecycleIssueKey, label, l.at())
+	l.labelChanges++
+	l.client.authors[strconv.Itoa(l.labelChanges)] = jira.User{AccountID: accountID, DisplayName: displayName, AccountType: "atlassian", Active: true}
 }
 
 // options returns the jira-poll options the CLI builds for this host:
@@ -483,7 +482,7 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 
 			// 4. A user without a project role asks for code by removing
 			// ready-to-code and adding it back. Nothing dispatches.
-			l.unlabel("ready-to-code")
+			l.unlabel(lifecycleOutsider, "Outside User", "ready-to-code")
 			l.label(lifecycleOutsider, "Outside User", "ready-to-code")
 			assert.Empty(t, l.mustPoll(t), "a label added by a user without a project role must not dispatch")
 
@@ -491,7 +490,7 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 			// dispatches. On GitLab the first pipeline creation fails: the
 			// cycle fails, the issue's checkpoint stays put, and the next
 			// cycle retries it.
-			l.unlabel("ready-to-code")
+			l.unlabel(lifecycleDeveloper, "Test Commenter", "ready-to-code")
 			l.label(lifecycleDeveloper, "Test Commenter", "ready-to-code")
 			if host == jirapoll.TargetForgeGitLab {
 				l.pipelines.failStage, l.pipelines.failNext = "code", 1
@@ -531,7 +530,7 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 			// as it starts (removeJiraRequestLabel), but this test starts
 			// no run, so the step removes it first. Code dispatches once
 			// more, and the request from step 5 is not dispatched again.
-			l.unlabel("ready-to-code")
+			l.unlabel(lifecycleDeveloper, "Test Commenter", "ready-to-code")
 			l.label(lifecycleDeveloper, "Test Commenter", "ready-to-code")
 			again := l.requireSingleDispatch(t, l.mustPoll(t), "code")
 			require.NotNil(t, again.event.Transition.Label)
