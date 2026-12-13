@@ -416,7 +416,8 @@ func parseGitHubHiddenFields(issue *forge.GitHubIssueBody) (map[string]json.RawM
 	}
 	loc := locs[0]
 	stored := map[string]json.RawMessage{}
-	if err := json.Unmarshal([]byte(issue.Body[loc[2]:loc[3]]), &stored); err != nil {
+	// A JSON null decodes without error into a nil map, which is not an object.
+	if err := json.Unmarshal([]byte(issue.Body[loc[2]:loc[3]]), &stored); err != nil || stored == nil {
 		return nil, nil, fmt.Errorf("the hidden field block in the body of issue %s is not a JSON object: %w", ref, ErrFieldInvalid)
 	}
 	return stored, loc[:2], nil

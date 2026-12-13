@@ -399,6 +399,7 @@ func TestGitHubHiddenFields_EmptyBodyAndBadBlocks(t *testing.T) {
 	for name, body := range map[string]string{
 		"two blocks": issue.Body + "\n" + issue.Body,
 		"not json":   "<!-- fullsend:fields {oops -->",
+		"null":       "<!-- fullsend:fields null -->",
 	} {
 		issue.Body = body
 		writes := fake.Writes

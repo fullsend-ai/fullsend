@@ -34,15 +34,6 @@ var (
 	_ Fielder         = (*JiraClient)(nil)
 )
 
-// hiddenFieldValue is the JSON shape a hidden field is stored in, on Jira
-// and in the hidden block of a GitHub issue body. Jira entity property
-// values must be JSON objects for search indexing, and recording the type
-// lets a read detect a value stored as another type.
-type hiddenFieldValue struct {
-	Type  FieldType       `json:"type"`
-	Value json.RawMessage `json:"value"`
-}
-
 func (c *JiraClient) fieldClient() (jiraFieldClient, error) {
 	fc, ok := c.jira.(jiraFieldClient)
 	if !ok {
@@ -536,36 +527,4 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	}
 	result.Changed = true
 	return result, nil
-}
-
-// decodeHiddenFieldValue decodes a stored hidden field into its type and
-// value, checking the value matches the type.
-func decodeHiddenFieldValue(raw json.RawMessage) (FieldType, any, error) {
-	var stored hiddenFieldValue
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		return "", nil, fmt.Errorf("stored value is not a fullsend field")
-	}
-	if _, err := ParseFieldType(string(stored.Type)); err != nil || stored.Type == "" {
-		return "", nil, fmt.Errorf("stored value has unknown type %q", stored.Type)
-	}
-	if len(stored.Value) == 0 || string(stored.Value) == "null" {
-		return stored.Type, nil, nil
-	}
-	if stored.Type == FieldNumber {
-		var n float64
-		if err := json.Unmarshal(stored.Value, &n); err != nil {
-			return "", nil, fmt.Errorf("stored value %s is not a number", stored.Value)
-		}
-		return stored.Type, n, nil
-	}
-	var str string
-	if err := json.Unmarshal(stored.Value, &str); err != nil {
-		return "", nil, fmt.Errorf("stored value %s is not a string", stored.Value)
-	}
-	if stored.Type == FieldDate {
-		if _, err := ParseFieldValue(FieldDate, str); err != nil {
-			return "", nil, fmt.Errorf("stored value %q is not a date", str)
-		}
-	}
-	return stored.Type, str, nil
 }
