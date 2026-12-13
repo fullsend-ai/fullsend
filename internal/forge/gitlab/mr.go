@@ -682,13 +682,12 @@ func (c *LiveClient) postInlineComments(ctx context.Context, proj string, number
 			fetched, err := c.getMergeRequestDiffRefs(ctx, proj, number)
 			if err == nil {
 				refs = fetched
-			} else if !isExpectedPositionFallback(err) {
-				// Any unexpected failure here (5xx, rate limit, auth,
+			} else {
+				// This GET sends no diff position, so there is no expected
+				// failure case: any error here (4xx, 5xx, rate limit, auth,
 				// network, decode error, cancellation) would otherwise
 				// silently downgrade every inline discussion in this batch
-				// to a note with no diagnostic trail. Only GitLab's own
-				// 4xx rejection (e.g. 404 in test stubs) falls back
-				// silently, matching postDiffDiscussion's handling below.
+				// to a note with no diagnostic trail.
 				log.Printf("get merge request !%d diff refs failed, falling back to notes: %v", number, err)
 			}
 			break
@@ -700,9 +699,9 @@ func (c *LiveClient) postInlineComments(ctx context.Context, proj string, number
 			if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
 				continue
 			} else if !isExpectedPositionFallback(err) {
-				// A 4xx here normally means GitLab rejected the diff
-				// position, which is an expected, silent fallback case
-				// handled by the note path below. Anything else (5xx,
+				// A 400 here means GitLab rejected the diff position,
+				// which is an expected, silent fallback case handled by
+				// the note path below. Anything else (other 4xx, 5xx,
 				// rate limit, auth failure, network or decode error) may
 				// indicate a systemic Discussions API problem, so log it
 				// rather than letting it degrade unnoticed to a note.
@@ -717,23 +716,13 @@ func (c *LiveClient) postInlineComments(ctx context.Context, proj string, number
 }
 
 // isExpectedPositionFallback reports whether err is the expected trigger
-// for postInlineComments' note fallback: GitLab definitively rejecting
-// the request with a 4xx (forge.IsDefinitiveRejection). Auth failures
-// (401, 403) and rate limits (429) are 4xx too, but they mean a broken
-// token or a throttled client rather than a bad diff position, so they
-// are not treated as expected and get logged like any other error.
+// for postInlineComments' note fallback: GitLab rejecting the diff
+// position of a discussion with 400 Bad Request. Every other status
+// (404, 405, 409, 413, 415, auth, rate limit, 5xx, ...) says nothing
+// about the position, so it is not expected and gets logged.
 func isExpectedPositionFallback(err error) bool {
-	if !forge.IsDefinitiveRejection(err) {
-		return false
-	}
 	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		switch apiErr.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
-			return false
-		}
-	}
-	return true
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest
 }
 
 // discussionPosition is the GitLab Discussions API position object for

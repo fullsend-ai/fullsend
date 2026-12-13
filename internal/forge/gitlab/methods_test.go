@@ -1730,16 +1730,17 @@ func TestCreatePullRequestReview_Comment_ServerErrorFallsBackToNoteAndLogs(t *te
 
 // TestCreatePullRequestReview_Comment_DiscussionFallbackLogging verifies
 // that every Discussions API failure still falls back to a note, and that
-// only GitLab's diff-position rejection (a 4xx other than auth, rate limit,
-// or timeout) does so silently.
+// only GitLab's diff-position rejection (400 Bad Request) does so silently.
 func TestCreatePullRequestReview_Comment_DiscussionFallbackLogging(t *testing.T) {
 	cases := []struct {
 		status  int
 		wantLog bool
 	}{
 		{http.StatusBadRequest, false},
-		{http.StatusNotFound, false},
-		{http.StatusUnprocessableEntity, false},
+		{http.StatusNotFound, true},
+		{http.StatusMethodNotAllowed, true},
+		{http.StatusConflict, true},
+		{http.StatusUnprocessableEntity, true},
 		{http.StatusUnauthorized, true},
 		{http.StatusForbidden, true},
 		{http.StatusRequestTimeout, true},
@@ -1782,8 +1783,8 @@ func TestCreatePullRequestReview_Comment_DiscussionFallbackLogging(t *testing.T)
 }
 
 // TestCreatePullRequestReview_Comment_DiffRefsFallbackLogging verifies
-// that a failed diff_refs fetch always falls back to notes, and is logged
-// unless GitLab definitively rejected the request with a position-style 4xx.
+// that a failed diff_refs fetch always falls back to notes and is always
+// logged: the GET sends no diff position, so no failure is expected.
 func TestCreatePullRequestReview_Comment_DiffRefsFallbackLogging(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -1795,7 +1796,14 @@ func TestCreatePullRequestReview_Comment_DiffRefsFallbackLogging(t *testing.T) {
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				writeJSON(t, w, http.StatusNotFound, map[string]string{"message": "404 Not found"})
 			},
-			wantLog: false,
+			wantLog: true,
+		},
+		{
+			name: "bad request",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, http.StatusBadRequest, map[string]string{"message": "400 Bad request"})
+			},
+			wantLog: true,
 		},
 		{
 			name: "unauthorized",
@@ -1876,7 +1884,11 @@ func TestCreatePullRequestReview_Comment_DiffRefsFallbackLogging(t *testing.T) {
 
 func TestIsExpectedPositionFallback(t *testing.T) {
 	assert.True(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusBadRequest}))
-	assert.True(t, isExpectedPositionFallback(fmt.Errorf("wrapped: %w", &APIError{StatusCode: http.StatusNotFound})))
+	assert.True(t, isExpectedPositionFallback(fmt.Errorf("wrapped: %w", &APIError{StatusCode: http.StatusBadRequest})))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusNotFound}))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusMethodNotAllowed}))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusConflict}))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusUnprocessableEntity}))
 	assert.False(t, isExpectedPositionFallback(nil))
 	assert.False(t, isExpectedPositionFallback(errors.New("unrecognized")))
 	assert.False(t, isExpectedPositionFallback(context.Canceled))
