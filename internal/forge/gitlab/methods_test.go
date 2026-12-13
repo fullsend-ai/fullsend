@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1725,6 +1726,165 @@ func TestCreatePullRequestReview_Comment_ServerErrorFallsBackToNoteAndLogs(t *te
 	assert.Contains(t, notes[0], "`main.go:10`")
 	assert.Contains(t, logBuf.String(), "falling back to note")
 	assert.Contains(t, logBuf.String(), "main.go:10")
+}
+
+// TestCreatePullRequestReview_Comment_DiscussionFallbackLogging verifies
+// that every Discussions API failure still falls back to a note, and that
+// only GitLab's diff-position rejection (a 4xx other than auth, rate limit,
+// or timeout) does so silently.
+func TestCreatePullRequestReview_Comment_DiscussionFallbackLogging(t *testing.T) {
+	cases := []struct {
+		status  int
+		wantLog bool
+	}{
+		{http.StatusBadRequest, false},
+		{http.StatusNotFound, false},
+		{http.StatusUnprocessableEntity, false},
+		{http.StatusUnauthorized, true},
+		{http.StatusForbidden, true},
+		{http.StatusRequestTimeout, true},
+		{http.StatusTooManyRequests, true},
+		{http.StatusInternalServerError, true},
+	}
+	for _, tc := range cases {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			client, mux := setupTest(t)
+			mockMRDiffRefs(t, mux, "sha123")
+
+			var notes []string
+			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/notes", func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				readJSONBody(t, r, &body)
+				notes = append(notes, body["body"])
+				writeJSON(t, w, http.StatusCreated, map[string]any{"id": len(notes)})
+			})
+			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/discussions", func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, tc.status, map[string]string{"message": "rejected"})
+			})
+
+			var logBuf bytes.Buffer
+			log.SetOutput(&logBuf)
+			defer log.SetOutput(os.Stderr)
+
+			err := client.CreatePullRequestReview(context.Background(), "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
+				{Path: "main.go", Line: 10, Body: "Fix this"},
+			})
+			require.NoError(t, err)
+			require.Len(t, notes, 1)
+			assert.Contains(t, notes[0], "`main.go:10`")
+			if tc.wantLog {
+				assert.Contains(t, logBuf.String(), "post diff discussion on !30 (main.go:10) failed, falling back to note")
+			} else {
+				assert.NotContains(t, logBuf.String(), "falling back to note")
+			}
+		})
+	}
+}
+
+// TestCreatePullRequestReview_Comment_DiffRefsFallbackLogging verifies
+// that a failed diff_refs fetch always falls back to notes, and is logged
+// unless GitLab definitively rejected the request with a position-style 4xx.
+func TestCreatePullRequestReview_Comment_DiffRefsFallbackLogging(t *testing.T) {
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		wantLog bool
+	}{
+		{
+			name: "not found",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, http.StatusNotFound, map[string]string{"message": "404 Not found"})
+			},
+			wantLog: false,
+		},
+		{
+			name: "unauthorized",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, http.StatusUnauthorized, map[string]string{"message": "401 Unauthorized"})
+			},
+			wantLog: true,
+		},
+		{
+			name: "forbidden",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, http.StatusForbidden, map[string]string{"message": "403 Forbidden"})
+			},
+			wantLog: true,
+		},
+		{
+			name: "server error",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(t, w, http.StatusInternalServerError, map[string]string{"message": "boom"})
+			},
+			wantLog: true,
+		},
+		{
+			name: "undecodable body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("{not-json"))
+			},
+			wantLog: true,
+		},
+		{
+			name: "dropped connection",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				require.True(t, ok)
+				conn, _, err := hj.Hijack()
+				require.NoError(t, err)
+				_ = conn.Close()
+			},
+			wantLog: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupTest(t)
+			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30", tc.handler)
+
+			var notes []string
+			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/notes", func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				readJSONBody(t, r, &body)
+				notes = append(notes, body["body"])
+				writeJSON(t, w, http.StatusCreated, map[string]any{"id": len(notes)})
+			})
+			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/30/discussions", func(w http.ResponseWriter, r *http.Request) {
+				t.Fatal("failed diff_refs fetch must not create a positioned discussion")
+			})
+
+			var logBuf bytes.Buffer
+			log.SetOutput(&logBuf)
+			defer log.SetOutput(os.Stderr)
+
+			err := client.CreatePullRequestReview(context.Background(), "myorg", "myrepo", 30, "COMMENT", "", "sha123", []forge.ReviewComment{
+				{Path: "main.go", Line: 10, Body: "Fix this"},
+			})
+			require.NoError(t, err)
+			require.Len(t, notes, 1)
+			assert.Contains(t, notes[0], "`main.go:10`")
+			if tc.wantLog {
+				assert.Contains(t, logBuf.String(), "get merge request !30 diff refs failed, falling back to notes")
+			} else {
+				assert.NotContains(t, logBuf.String(), "falling back to notes")
+			}
+		})
+	}
+}
+
+func TestIsExpectedPositionFallback(t *testing.T) {
+	assert.True(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusBadRequest}))
+	assert.True(t, isExpectedPositionFallback(fmt.Errorf("wrapped: %w", &APIError{StatusCode: http.StatusNotFound})))
+	assert.False(t, isExpectedPositionFallback(nil))
+	assert.False(t, isExpectedPositionFallback(errors.New("unrecognized")))
+	assert.False(t, isExpectedPositionFallback(context.Canceled))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusUnauthorized}))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusForbidden}))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusTooManyRequests}))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusRequestTimeout}))
+	assert.False(t, isExpectedPositionFallback(&APIError{StatusCode: http.StatusBadGateway}))
 }
 
 func TestCreatePullRequestReview_Comment_MixedPositionedAndFileLevel(t *testing.T) {
