@@ -1191,11 +1191,20 @@ issue values. If a required field is missing, Jira rejects the transition and
 the command reports the API error. Complete those fields in Jira before retrying.
 
 A failure is nonzero. On GitHub/GitLab, a comment failure can leave the issue
-closed; the error reports that partial result. Network/server failures on the
-Jira transition POST are not automatically retried because the action may have
-already occurred. Inspect the issue before retrying any uncertain result; reruns
-can repeat comments or self-transition side effects. Normal rejected-request
-handling for rate limits and expired OAuth credentials remains in effect.
+closed; the error reports that partial result. When the Jira transition POST
+fails before any response arrives (a response timeout or a connection reset),
+the command re-reads the issue's status. If the issue now shows the
+transition's target status, it counts the transition as applied. Statuses
+are compared by ID, so a renamed status still matches; the name is compared
+only when an ID is missing. If the target status does not show, the command
+sends the transition once more. The check is skipped, and the failure
+reported, when the transition has no target status or the issue already had
+that status before the request, since the status cannot show whether the
+request was applied. 5xx responses are not retried because the action may
+have already occurred. Inspect the issue before retrying any uncertain
+result; reruns can repeat comments or self-transition side effects. Normal
+rejected-request handling for rate limits and expired OAuth credentials
+remains in effect.
 
 The command runs only when invoked. It does not install event handlers or
 change the built-in code or triage harnesses. It updates issue lifecycle state,

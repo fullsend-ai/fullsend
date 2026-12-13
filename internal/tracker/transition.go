@@ -152,7 +152,7 @@ func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, numbe
 
 type jiraTransitions interface {
 	ListTransitions(ctx context.Context, issueIDOrKey string) ([]jira.Transition, error)
-	ApplyTransition(ctx context.Context, issueIDOrKey, id string, fields map[string]any, comment string) error
+	ApplyTransition(ctx context.Context, issueIDOrKey string, tr jira.Transition, fields map[string]any, comment string) error
 }
 
 // jiraResolutions is the optional lookup of the site default resolution,
@@ -259,7 +259,7 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 	if err != nil {
 		return nil, err
 	}
-	if err := api.ApplyTransition(ctx, key, tr.ID, fields, string(opts.Comment)); err != nil {
+	if err := api.ApplyTransition(ctx, key, tr, fields, string(opts.Comment)); err != nil {
 		return nil, wrapNotFound(err)
 	}
 	return &TransitionResult{Changed: true, Transition: tr.Name, Status: tr.To.Name, IssueType: issueType, HierarchyLevel: hierarchyLevel}, nil
