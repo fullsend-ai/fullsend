@@ -567,8 +567,9 @@ func TestCreateCommentWithProperties(t *testing.T) {
 			Properties []CommentProperty `json:"properties"`
 		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-		require.Len(t, req.Properties, 1)
+		require.Len(t, req.Properties, 2)
 		assert.Equal(t, "fullsend.sticky-marker", req.Properties[0].Key)
+		assert.Equal(t, writeIDPropertyKey, req.Properties[1].Key, "every comment carries a write ID")
 
 		writeJSON(t, w, http.StatusCreated, Comment{
 			ID:      "10001",
