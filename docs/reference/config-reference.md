@@ -1320,7 +1320,8 @@ of the `vault_*` fields:
   destinations. `fullsend issues create`, `fullsend issues add-label`, and
   `fullsend issues remove-label` enforce it for the selected connection
   (`--connection`, or the connection named after `--tracker`) before any
-  request is sent. `fullsend issues add-component`,
+  request is sent. `fullsend issues set-fields --tracker github` enforces
+  the `github` connection's `repos` and `orgs` the same way. `fullsend issues add-component`,
   `fullsend issues remove-component`, and `fullsend issues set-fields` enforce the `jira` connection's
   `projects` the same way. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
