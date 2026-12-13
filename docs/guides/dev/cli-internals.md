@@ -1176,6 +1176,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/jira.go` | ~115 | `jira` command group and the shared project config (Jira gateway project configuration; the `grant` and `service-account` subcommands are in their own files) |
 | `internal/cli/jira_grant.go` | ~315 | `fullsend jira grant add/show/remove` — the `fullsend.grants` project entity property, an object of grants keyed by repository |
 | `internal/cli/jira_serviceaccount.go` | ~200 | `fullsend jira service-account add/remove` — the gateway service account's project role membership |
+| `internal/cli/issues_from_url.go` | ~420 | Shared `--from-url` resolution for the single-issue `issues` commands: URL shape to tracker/project/number, the configured-instance check (exit code 12 before any request), explicit-flag conflicts, and the pull/merge request refusal (exit code 14) |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |

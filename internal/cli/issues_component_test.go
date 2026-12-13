@@ -53,7 +53,7 @@ func TestIssuesComponentCmds_RequiredFlags(t *testing.T) {
 			c.SetErr(&bytes.Buffer{})
 			err := c.Execute()
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "required flag")
+			assert.Regexp(t, `required flag|\[number from-url\] is required`, err.Error())
 		}
 	}
 }
