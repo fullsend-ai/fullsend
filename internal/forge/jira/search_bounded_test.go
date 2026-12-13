@@ -230,11 +230,14 @@ func TestListChangelogWithCompleteness(t *testing.T) {
 	t.Run("failure", func(t *testing.T) {
 		t.Parallel()
 		client, mux := setupTest(t)
+		handlerCalled := false
 		mux.HandleFunc("/rest/api/3/issue/PROJ-1/changelog", func(w http.ResponseWriter, r *http.Request) {
+			handlerCalled = true
 			writeJSON(t, w, http.StatusBadRequest, map[string]any{})
 		})
 		_, _, err := client.ListChangelogWithCompleteness(context.Background(), "PROJ-1")
 		require.Error(t, err)
+		assert.True(t, handlerCalled, "the changelog handler was not called")
 		_, err = client.ListChangelog(context.Background(), "PROJ-1")
 		require.Error(t, err)
 	})
