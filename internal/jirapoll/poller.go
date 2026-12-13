@@ -499,7 +499,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// issue's records before the limit made no progress, which shows as a
 	// failed run, as when every issue read fails.
 	if waitingIssues > 0 && dispatchedIssues == 0 {
-		return fmt.Errorf("the %s dispatch time limit was reached before the records of any issue were dispatched; the %d issue(s) with records wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues)
+		errs = append(errs, fmt.Errorf("the %s dispatch time limit was reached before the records of any issue were dispatched; the %d issue(s) with records wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues))
 	}
 	if advanceErrors > 0 {
 		errs = append(errs, fmt.Errorf("failed to commit lastCheck for %d of %d issues; their activity will be re-detected (and re-dispatched) next cycle", advanceErrors, advanceAttempts))

@@ -235,6 +235,56 @@ func TestRunGitLabTarget_RateLimitedFromTheStartFails(t *testing.T) {
 	}
 }
 
+// failThenBlockDispatcher fails its first record with failErr and holds
+// every later record until its context ends, as a GitLab that stops
+// answering would.
+type failThenBlockDispatcher struct {
+	failErr error
+	calls   int
+}
+
+func (d *failThenBlockDispatcher) Dispatch(ctx context.Context, _ DispatchRecord) error {
+	d.calls++
+	if d.calls == 1 {
+		return d.failErr
+	}
+	<-ctx.Done() // bounded by the test's dispatch time limit
+	return ctx.Err()
+}
+
+// A cycle that makes no progress before the dispatch time limit still
+// reports the cycle's other failures: an ordinary dispatch failure of an
+// earlier issue stays in the error chain beside the time limit failure.
+func TestRunGitLabTarget_NoProgressTimeLimitKeepsOtherFailures(t *testing.T) {
+	mc := cycleTestClient([]string{oneRecord}, []string{oneRecord})
+	d := &failThenBlockDispatcher{failErr: errors.New("pipeline refused")}
+	opts := gitlabCycleOptions(d)
+	opts.DispatchTimeLimit = 200 * time.Millisecond
+	p := newTestPoller(mc, cycleMatcher{}, opts)
+
+	err := p.Run(context.Background())
+	if err == nil {
+		t.Fatal("Run() error = nil, want a failed cycle")
+	}
+	for _, want := range []string{
+		"failed to dispatch records for 1 issue(s)",
+		"pipeline refused",
+		"the 200ms dispatch time limit was reached before the records of any issue were dispatched; the 1 issue(s) with records wait for the next cycle",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Run() error lacks %q:\n%v", want, err)
+		}
+	}
+	if !errors.Is(err, d.failErr) {
+		t.Errorf("errors.Is(err, dispatch failure) = false, want the failure in the error chain: %v", err)
+	}
+	for key, ok := range lastCheckSet(t, p, "PROJ-1", "PROJ-2") {
+		if ok {
+			t.Errorf("%s lastCheck advanced, want it to wait for the next cycle", key)
+		}
+	}
+}
+
 // slowFirstDispatcher dispatches its first record only after the dispatch
 // time limit has passed, as a request GitLab answers late, and fails any
 // later record handed over with an ended context.
