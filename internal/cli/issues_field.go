@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -19,7 +20,8 @@ import (
 // FieldUndefinedExitCode is the process exit code of "fullsend issues
 // get-fields" and "set-fields" when a field must be defined by a tracker
 // administrator but is not (e.g. no Jira field has the name, or the field
-// is not on the issue's edit screen).
+// is not on the issue's edit screen, or no GitHub issue field or project
+// field has the name).
 const FieldUndefinedExitCode = 15
 
 // FieldInvalidExitCode is the process exit code of "fullsend issues
@@ -47,7 +49,7 @@ func (e *issueFieldError) ExitCode() int { return e.code }
 // fieldsUnsupported reports that trackerName has no field support yet.
 func fieldsUnsupported(trackerName string) error {
 	return &issueOperationUnsupportedError{
-		msg: fmt.Sprintf("issue fields are not supported by --tracker %s yet (only jira is implemented): %v", trackerName, tracker.ErrNotSupported),
+		msg: fmt.Sprintf("issue fields are not supported by --tracker %s yet (only jira and github are implemented): %v", trackerName, tracker.ErrNotSupported),
 	}
 }
 
@@ -85,6 +87,8 @@ type issuesFieldConfig struct {
 	hidden      bool
 	token       string
 	fullsendDir string
+	// githubProject is the raw --github-project value, OWNER/NUMBER.
+	githubProject string
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client or writing os.Stdout. Not set by CLI flag parsing.
@@ -104,29 +108,36 @@ most once.
 A visible field (the default) is a field shown in the tracker. On Jira it
 is an issue field looked up by display name, or by field ID such as
 "customfield_10875"; a native field wins over custom fields of the same
-name. A hidden field (--hidden) is stored where the tracker UI does not
-show it: on Jira, the issue entity property "fullsend.field.<name>".
-Hidden fields need no administrator setup.
+name. On GitHub it is a field of the GitHub Project named by
+--github-project, on the issue's item in that project, or, without
+--github-project, a native issue field of the repository's organization;
+either is looked up by name or by node ID. A hidden field (--hidden) is
+stored where the tracker UI does not show it: on Jira, the issue entity
+property "fullsend.field.<name>"; on GitHub, a JSON block inside an HTML
+comment ("<!-- fullsend:fields ... -->") in the issue body, which anyone
+who can edit the body can change. Hidden fields need no administrator
+setup.
 
 The output is a JSON object whose "fields" array has one entry per
 --field, in order. Any failure fails the whole command and names the
 field at fault.
 
-Only Jira is implemented. GitHub (visible: project fields, falling back to
-native issue fields; hidden: hidden text in the issue description) and
-GitLab (visible: work item custom fields; hidden: hidden text in the
-issue description) are planned; with --tracker github or gitlab the
-command sends no request and exits with status 14.
+Jira and GitHub are implemented. GitLab (visible: work item custom
+fields; hidden: hidden text in the issue description) is planned; with
+--tracker gitlab the command sends no request and exits with status 14.
 
 Exit status: 15 when a field must be defined by a tracker administrator
 but is not (no Jira field has the name, or the field is not on the
-issue's edit screen); 16 for a validation failure (malformed --field,
-malformed value, a value the field does not allow, a type the field cannot
-hold, or a name matching several fields); 12 when the project is denied;
-14 when the tracker does not support fields; 1 for any other failure.
+issue's edit screen; no GitHub issue field or project field has the
+name); 16 for a validation failure (malformed --field, malformed value, a
+value the field does not allow, a type the field cannot hold, or a name
+matching several fields); 12 when the project is denied; 14 when the
+tracker does not support fields; 1 for any other failure, including a
+GitHub issue that is not an item of the --github-project project.
 
---project is the Jira project key (e.g. "PROJ") and defaults to
-tracker.jira.project; the issue is PROJ-<number>. Connection settings and
+For Jira, --project is the Jira project key (e.g. "PROJ") and defaults to
+tracker.jira.project; the issue is PROJ-<number>. For GitHub, --project is
+the repository, owner/repo, and is required. Connection settings and
 credentials are resolved as for the other issues commands.`
 
 func newIssuesGetFieldsCmd() *cobra.Command {
@@ -173,18 +184,24 @@ and type, split at the last colon, so a name may contain colons but not
 type. Quote the flag so the shell keeps spaces, e.g.
 --field "RICE Score:number=12.5".
 
-Visible fields are written in one request, so the change is never
-partially applied. Hidden fields are stored one by one, because Jira has no
-batch call for entity properties; if a request fails midway, the fields
-before it stay written, the error names them and the field that failed,
-and repeating the command finishes the rest.
+Jira visible fields, GitHub issue fields, and GitHub hidden fields are
+written in one request, so the change is never partially applied. Jira
+hidden fields and GitHub project fields are stored one by one, because
+neither has a batch call; if a request fails midway, the fields before it
+stay written, the error names them and the field that failed, and
+repeating the command finishes the rest. GitHub hidden fields replace
+only the hidden block of the issue body (or append one); GitHub has no
+conditional update, so an edit made to the body at the same moment can
+be lost.
 
-The project must be allowed by the Jira connection's allowed_targets,
-checked before any request is sent. The issue's current project, which
-can differ from --project after a move, is checked on the read the
-change is resolved from, before any update is sent. A denied project,
-whether refused by allowed_targets or by Jira with HTTP 403, exits with
-status 12.
+The project must be allowed by the connection's allowed_targets, checked
+before any request is sent. The issue's current project or repository,
+which can differ from --project after a move, rename, or transfer, is
+checked on the read the change is resolved from, before any update is
+sent. On GitHub, the owner of the --github-project project must also own
+the issue's repository or be listed in allowed_targets.orgs. A denied
+project, whether refused by allowed_targets or by the tracker with HTTP
+403, exits with status 12.
 ` + issuesFieldLongCommon,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesSetFields(cmd.Context(), &cfg)
@@ -195,8 +212,9 @@ status 12.
 }
 
 func addIssuesFieldFlags(cmd *cobra.Command, cfg *issuesFieldConfig, fieldUsage string) {
-	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira (github and gitlab exit with status 14; required unless a default is set via config)")
-	cmd.Flags().StringVar(&cfg.project, "project", "", "Jira project key (default: tracker.jira.project, or the one project of the Jira sources on connections.jira)")
+	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira or github (gitlab exits with status 14; required unless a default is set via config)")
+	cmd.Flags().StringVar(&cfg.project, "project", "", "Jira project key (default: tracker.jira.project, or the one project of the Jira sources on connections.jira), or GitHub owner/repo (required)")
+	cmd.Flags().StringVar(&cfg.githubProject, "github-project", "", "GitHub only: use the fields of this GitHub Project, as OWNER/NUMBER (e.g. acme/3), as visible fields instead of native issue fields")
 	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
 	// StringArray, not StringSlice: a value may contain commas.
 	cmd.Flags().StringArrayVar(&cfg.fields, "field", nil, fieldUsage)
@@ -246,60 +264,148 @@ func parseSetFieldFlag(s string, hidden bool) (tracker.FieldAssignment, error) {
 	return tracker.FieldAssignment{Spec: tracker.FieldSpec{Name: name, Type: typ, Hidden: hidden}, Value: value}, nil
 }
 
+// issueFieldTarget is the resolved target of a field command.
+type issueFieldTarget struct {
+	trackerName string
+	project     string
+	// conn is the GitHub connection (zero for Jira, which resolves its
+	// own).
+	conn config.ResolvedConnection
+	// githubProject is the parsed --github-project, or nil.
+	githubProject *forge.GitHubProjectRef
+}
+
 // prepareIssuesField validates the flags and resolves the tracker and
 // project. authorizeTarget, when true, checks the project against
 // allowed_targets before any client is built. parse validates the --field
 // values; it runs before the tracker is resolved so a malformed flag never
 // reaches the network.
-func prepareIssuesField(cfg *issuesFieldConfig, authorizeTarget bool, parse func() error) (trackerName, project string, err error) {
+func prepareIssuesField(cfg *issuesFieldConfig, authorizeTarget bool, parse func() error) (issueFieldTarget, error) {
+	var t issueFieldTarget
 	if cfg.number <= 0 {
-		return "", "", fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
+		return t, fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}
 	if len(cfg.fields) == 0 {
-		return "", "", fieldInvalid(fmt.Errorf("at least one --field is required: %w", tracker.ErrFieldInvalid))
+		return t, fieldInvalid(fmt.Errorf("at least one --field is required: %w", tracker.ErrFieldInvalid))
 	}
 	if err := parse(); err != nil {
-		return "", "", fieldInvalid(err)
+		return t, fieldInvalid(err)
 	}
-	trackerName, err = resolveTracker(cfg.trackerName, cfg.fullsendDir, cfg.testConfigReader)
+	trackerName, err := resolveTracker(cfg.trackerName, cfg.fullsendDir, cfg.testConfigReader)
 	if err != nil {
-		return "", "", err
+		return t, err
 	}
-	if trackerName != trackerJira {
-		return "", "", fieldsUnsupported(trackerName)
+	if trackerName != trackerJira && trackerName != trackerGitHub {
+		return t, fieldsUnsupported(trackerName)
 	}
-	project, err = resolveIssueProject(trackerName, cfg.project, cfg.fullsendDir, cfg.testConfigReader)
+	if cfg.githubProject != "" && trackerName != trackerGitHub {
+		return t, fmt.Errorf("--github-project is only supported with --tracker github")
+	}
+	t.trackerName = trackerName
+	t.project, err = resolveIssueProject(trackerName, cfg.project, cfg.fullsendDir, cfg.testConfigReader)
 	if err != nil {
-		return "", "", err
+		return t, err
+	}
+	if trackerName == trackerJira {
+		if authorizeTarget {
+			if err := checkJiraIssueTarget(t.project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+				return t, err
+			}
+		}
+		return t, nil
+	}
+
+	if !validForgeProject(trackerName, t.project) {
+		return t, fmt.Errorf("--project %q must be owner/repo for --tracker github", t.project)
+	}
+	if cfg.githubProject != "" {
+		ref, err := parseGitHubProjectFlag(cfg.githubProject)
+		if err != nil {
+			return t, err
+		}
+		t.githubProject = &ref
+	}
+	ec, err := loadEntityConfig(cfg.fullsendDir, cfg.testConfigReader)
+	if err != nil {
+		return t, err
+	}
+	if t.conn, err = selectIssueConnection(ec, trackerName, ""); err != nil {
+		return t, err
 	}
 	if authorizeTarget {
-		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
-			return "", "", err
+		if err := checkGitHubFieldTarget(t, t.project); err != nil {
+			return t, err
 		}
 	}
-	return trackerName, project, nil
+	return t, nil
+}
+
+// parseGitHubProjectFlag parses a --github-project value, OWNER/NUMBER.
+func parseGitHubProjectFlag(s string) (forge.GitHubProjectRef, error) {
+	owner, num, ok := strings.Cut(s, "/")
+	number, err := strconv.Atoi(num)
+	if !ok || strings.TrimSpace(owner) != owner || owner == "" || strings.Contains(num, "/") || err != nil || number <= 0 {
+		return forge.GitHubProjectRef{}, fmt.Errorf("--github-project %q must be OWNER/NUMBER, e.g. acme/3", s)
+	}
+	return forge.GitHubProjectRef{Owner: owner, Number: number}, nil
+}
+
+// checkGitHubFieldTarget authorizes a GitHub field change on an issue in
+// repository repo: the repository must be allowed by the connection's
+// allowed_targets, and the owner of the --github-project project, if any,
+// must own repo or be listed in allowed_targets.orgs, because a project
+// write changes the project's data.
+func checkGitHubFieldTarget(t issueFieldTarget, repo string) error {
+	if err := checkForgeIssueTarget(trackerGitHub, t.conn, repo); err != nil {
+		return err
+	}
+	p := t.githubProject
+	if p == nil {
+		return nil
+	}
+	if owner, _, _ := strings.Cut(repo, "/"); strings.EqualFold(owner, p.Owner) {
+		return nil
+	}
+	for _, org := range t.conn.AllowedTargets.Orgs {
+		if strings.EqualFold(org, p.Owner) {
+			return nil
+		}
+	}
+	return issueTargetDenied("GitHub project %s/%d is not allowed for issues in %q: its owner must own the repository or be listed in %s.orgs",
+		p.Owner, p.Number, repo, allowedTargetsSetting(trackerGitHub, t.conn))
 }
 
 // issuesFielder returns the configured tracker client as a Fielder.
-func issuesFielder(cfg *issuesFieldConfig, trackerName string) (tracker.Fielder, error) {
+func issuesFielder(cfg *issuesFieldConfig, t issueFieldTarget) (tracker.Fielder, error) {
 	tc := cfg.testClient
 	if tc == nil {
 		var err error
-		tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		if t.trackerName == trackerGitHub {
+			tc, err = newForgeTrackerClient(t.trackerName, cfg.token, t.conn.BaseURL)
+		} else {
+			tc, err = newConfiguredTrackerClient(t.trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		}
 		if err != nil {
 			return nil, err
 		}
 	}
+	if t.githubProject != nil {
+		fc, ok := tc.(*tracker.ForgeClient)
+		if !ok {
+			return nil, fieldsUnsupported(t.trackerName)
+		}
+		tc = fc.WithGitHubProject(*t.githubProject)
+	}
 	fielder, ok := tc.(tracker.Fielder)
 	if !ok {
-		return nil, fieldsUnsupported(trackerName)
+		return nil, fieldsUnsupported(t.trackerName)
 	}
 	return fielder, nil
 }
 
 func runIssuesGetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	var specs []tracker.FieldSpec
-	trackerName, project, err := prepareIssuesField(cfg, false, func() error {
+	t, err := prepareIssuesField(cfg, false, func() error {
 		for _, f := range cfg.fields {
 			spec, err := parseGetFieldFlag(f, cfg.hidden)
 			if err != nil {
@@ -312,21 +418,21 @@ func runIssuesGetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	if err != nil {
 		return err
 	}
-	fielder, err := issuesFielder(cfg, trackerName)
+	fielder, err := issuesFielder(cfg, t)
 	if err != nil {
 		return err
 	}
-	ref := issueRef(trackerName, project, cfg.number)
-	values, err := fielder.GetIssueFields(ctx, project, cfg.number, specs)
+	ref := issueRef(t.trackerName, t.project, cfg.number)
+	values, err := fielder.GetIssueFields(ctx, t.project, cfg.number, specs)
 	if err != nil {
-		return issueFieldFailure("get", ref, trackerName, err)
+		return issueFieldFailure("get", ref, t.trackerName, err)
 	}
 	return writeIssueFields(cfg.testWriter, values, false)
 }
 
 func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	var assignments []tracker.FieldAssignment
-	trackerName, project, err := prepareIssuesField(cfg, true, func() error {
+	t, err := prepareIssuesField(cfg, true, func() error {
 		for _, f := range cfg.fields {
 			a, err := parseSetFieldFlag(f, cfg.hidden)
 			if err != nil {
@@ -342,23 +448,31 @@ func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	if err != nil {
 		return err
 	}
-	fielder, err := issuesFielder(cfg, trackerName)
+	fielder, err := issuesFielder(cfg, t)
 	if err != nil {
 		return err
 	}
-	ref := issueRef(trackerName, project, cfg.number)
-	// The issue's current project is authorized from the read the change
-	// is resolved from, so a move between two reads cannot bypass
-	// allowed_targets.
+	ref := issueRef(t.trackerName, t.project, cfg.number)
+	// The issue's current project (Jira) or repository (GitHub) is
+	// authorized from the read the change is resolved from, so a move,
+	// rename, or transfer between two reads cannot bypass allowed_targets.
 	authorize := func(issueProject string) error {
 		if issueProject == "" {
-			return issueTargetDenied("Jira issue %s did not report its project, so it cannot be checked against allowed_targets", ref)
+			what := "project"
+			if t.trackerName == trackerGitHub {
+				what = "repository"
+			}
+			return issueTargetDenied("%s issue %s did not report its %s, so it cannot be checked against allowed_targets",
+				trackerDisplayName(t.trackerName), ref, what)
+		}
+		if t.trackerName == trackerGitHub {
+			return checkGitHubFieldTarget(t, issueProject)
 		}
 		return checkJiraIssueTarget(issueProject, cfg.fullsendDir, cfg.testConfigReader)
 	}
-	values, err := fielder.SetIssueFields(ctx, project, cfg.number, assignments, authorize)
+	values, err := fielder.SetIssueFields(ctx, t.project, cfg.number, assignments, authorize)
 	if err != nil {
-		return issueFieldFailure("set", ref, trackerName, err)
+		return issueFieldFailure("set", ref, t.trackerName, err)
 	}
 	return writeIssueFields(cfg.testWriter, values, true)
 }
@@ -385,7 +499,7 @@ func issueFieldFailure(verb, ref, trackerName string, err error) error {
 		return &issueFieldError{msg: fmt.Sprintf("%s fields on %s: %v", verb, ref, err), code: FieldInvalidExitCode, err: err}
 	case forge.IsForbidden(err):
 		return &issueTargetDeniedError{
-			msg: fmt.Sprintf("Jira refused to %s fields on %s: %v", verb, ref, err),
+			msg: fmt.Sprintf("%s refused to %s fields on %s: %v", trackerDisplayName(trackerName), verb, ref, err),
 			err: err,
 		}
 	default:

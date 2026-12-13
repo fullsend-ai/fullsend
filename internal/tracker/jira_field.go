@@ -34,14 +34,6 @@ var (
 	_ Fielder         = (*JiraClient)(nil)
 )
 
-// jiraHiddenValue is the JSON shape a hidden field is stored in. Jira
-// entity property values must be JSON objects for search indexing, and
-// recording the type lets a read detect a value stored as another type.
-type jiraHiddenValue struct {
-	Type  FieldType       `json:"type"`
-	Value json.RawMessage `json:"value"`
-}
-
 func (c *JiraClient) fieldClient() (jiraFieldClient, error) {
 	fc, ok := c.jira.(jiraFieldClient)
 	if !ok {
@@ -462,7 +454,7 @@ func getJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	if err != nil {
 		return nil, err
 	}
-	stored, value, err := decodeJiraHiddenValue(raw)
+	stored, value, err := decodeHiddenFieldValue(raw)
 	if err == nil && spec.Type != "" && stored != spec.Type {
 		err = fmt.Errorf("stored as a %s, not a %s", stored, spec.Type)
 	}
@@ -518,7 +510,7 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	case err != nil:
 		return nil, err
 	default:
-		if stored, current, err := decodeJiraHiddenValue(raw); err == nil && stored == spec.Type && current == parsed {
+		if stored, current, err := decodeHiddenFieldValue(raw); err == nil && stored == spec.Type && current == parsed {
 			return result, nil
 		}
 	}
@@ -526,7 +518,7 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	if err != nil {
 		return nil, fmt.Errorf("marshal hidden field %q: %w", spec.Name, err)
 	}
-	if err := fc.SetEntityProperty(ctx, key, propKey, jiraHiddenValue{Type: spec.Type, Value: encodedValue}); err != nil {
+	if err := fc.SetEntityProperty(ctx, key, propKey, hiddenFieldValue{Type: spec.Type, Value: encodedValue}); err != nil {
 		var apiErr *jira.APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
 			return nil, fmt.Errorf("Jira rejected the value of hidden field %q: %w: %w", spec.Name, err, ErrFieldInvalid)
@@ -535,36 +527,4 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	}
 	result.Changed = true
 	return result, nil
-}
-
-// decodeJiraHiddenValue decodes a stored hidden field into its type and
-// value, checking the value matches the type.
-func decodeJiraHiddenValue(raw json.RawMessage) (FieldType, any, error) {
-	var stored jiraHiddenValue
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		return "", nil, fmt.Errorf("stored value is not a fullsend field")
-	}
-	if _, err := ParseFieldType(string(stored.Type)); err != nil || stored.Type == "" {
-		return "", nil, fmt.Errorf("stored value has unknown type %q", stored.Type)
-	}
-	if len(stored.Value) == 0 || string(stored.Value) == "null" {
-		return stored.Type, nil, nil
-	}
-	if stored.Type == FieldNumber {
-		var n float64
-		if err := json.Unmarshal(stored.Value, &n); err != nil {
-			return "", nil, fmt.Errorf("stored value %s is not a number", stored.Value)
-		}
-		return stored.Type, n, nil
-	}
-	var str string
-	if err := json.Unmarshal(stored.Value, &str); err != nil {
-		return "", nil, fmt.Errorf("stored value %s is not a string", stored.Value)
-	}
-	if stored.Type == FieldDate {
-		if _, err := ParseFieldValue(FieldDate, str); err != nil {
-			return "", nil, fmt.Errorf("stored value %q is not a date", str)
-		}
-	}
-	return stored.Type, str, nil
 }
