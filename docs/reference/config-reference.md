@@ -1323,7 +1323,8 @@ of the `vault_*` fields:
   request is sent. `fullsend issues set-fields --tracker github` enforces
   the `github` connection's `repos` and `orgs` the same way. `fullsend issues add-component`,
   `fullsend issues remove-component`, and `fullsend issues set-fields` enforce the `jira` connection's
-  `projects` the same way. See
+  `projects` the same way. `fullsend issues set-fields --tracker gitlab`
+  enforces the `gitlab` connection's `groups` and `repos`. See
   [Issue commands](../guides/user/issues-commands.md#allowed-destinations).
 - **`jira_agent_start_label`** — Jira only. The label added at the start of
   Jira-sourced runs, the replacement for `tracker.jira.run_label`. It must not

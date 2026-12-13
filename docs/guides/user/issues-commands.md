@@ -945,8 +945,9 @@ the tracker's encoding, the connection, and the credentials. Agents do not
 list fields, check permissions, or call the tracker's API first.
 Naming every field in one command saves API round trips: the CLI reads the
 field definitions and the issue once for all of them (on Jira, the edit
-metadata too), and writes all Jira visible fields, GitHub issue fields, or
-GitHub hidden fields in one update.
+metadata too), and writes all Jira visible fields, GitHub issue fields,
+GitHub hidden fields, GitLab visible fields, or GitLab hidden fields in one
+update.
 
 Name each field with a repeated `--field` flag. `get-fields` takes `NAME`
 or `NAME:TYPE`. `set-fields` takes `NAME:TYPE=VALUE`. Quote each flag so
@@ -966,6 +967,14 @@ fullsend issues get-fields \
   --number 42 \
   --field "RICE Score" \
   --field Confidence
+
+fullsend issues set-fields \
+  --fullsend-dir .fullsend \
+  --tracker gitlab \
+  --project my-group/my-project \
+  --number 42 \
+  --field "RICE Score:number=12.5" \
+  --field "Confidence:string=High"
 ```
 
 On GitHub, `--project` is the repository. Add `--github-project OWNER/NUMBER`
@@ -1050,21 +1059,24 @@ rather than reporting an unchecked value as valid.
   shows `"changed": false`, so you can repeat the command safely.
   `set-fields` resolves every field and validates every value before it
   writes anything. If any field fails, the command fails, names that
-  field, and writes nothing. Jira visible fields, GitHub issue fields, and
-  GitHub hidden fields are written in one request, so the change is never
-  partly applied. Jira has no batch call for entity properties, and GitHub
-  none for project fields, so Jira hidden fields and GitHub project fields
-  are stored one request each. If one of those requests fails midway, the
-  earlier fields stay written. The error says "partially applied" and
-  names the fields already written and the field that failed; it keeps the
-  exit code of the underlying cause. Repeat the command to finish the rest.
+  field, and writes nothing. Jira visible fields, GitHub issue fields,
+  GitHub hidden fields, GitLab visible fields, and GitLab hidden fields are
+  written in one request, so the change is never partly applied. Jira has
+  no batch call for entity properties, and GitHub none for project fields,
+  so Jira hidden fields and GitHub project fields are stored one request
+  each. If one of those requests fails midway, the earlier fields stay
+  written. The error says "partially applied" and names the fields already
+  written and the field that failed; it keeps the exit code of the
+  underlying cause. Repeat the command to finish the rest.
 - **Resolution inside the operation.** The CLI looks the fields up while it
   runs the command. A visible Jira field is matched by display name, or by
   a field ID such as `customfield_10875`. A native Jira field wins over a
   custom field with the same name. A visible GitHub field is matched by
-  name, or by its GraphQL node ID. Exact name matches win over matches
-  that differ only in letter case. When a name matches more than one
-  custom field, the command fails as ambiguous. Pass the field ID instead.
+  name, or by its GraphQL node ID. A visible GitLab field is matched by
+  name, or by global ID such as `gid://gitlab/Issuables::CustomField/7`.
+  Exact name matches win over matches that differ only in letter case.
+  When a name matches more than one custom field, the command fails as
+  ambiguous. Pass the field ID instead.
 
 ### Storage by tracker
 
@@ -1072,13 +1084,17 @@ rather than reporting an unchecked value as valid.
 |---------|---------------|--------------|--------|
 | Jira | Native field, or a custom field looked up by display name | Issue entity property `fullsend.field.<name>` | Implemented |
 | GitHub | Field of the GitHub Project named by `--github-project`, on the issue's item in it; without `--github-project`, a native issue field of the repository's organization | A JSON block in an HTML comment in the issue body | Implemented |
-| GitLab | Work item custom field | Hidden text in the issue description | Follow-up; exits with code `14` |
+| GitLab | Work item custom field | A JSON block in an HTML comment in the issue description | Implemented |
+
+The `storage` output is `jira-field` or `jira-entity-property` on Jira,
+`github-issue-field`, `github-project-field`, or `github-issue-body` on
+GitHub, and `gitlab-custom-field` or `gitlab-issue-description` on GitLab.
 
 Rich-text Jira fields (the description, environment, and multi-line text
 custom fields) need Atlassian Document Format, so these commands do not
 support them. Multi-value fields are not supported either. Both cases
 fail with a validation error (`16`). You can't clear a field yet, so an
-empty value for a visible Jira field also fails with `16`: Jira stores an
+empty value for a visible field also fails with `16`. Jira stores an
 empty text field as unset.
 
 On GitHub, text, number, date, and single-select fields are supported.
@@ -1103,13 +1119,52 @@ the body. GitHub has no conditional update, so if someone edits the body at
 the same moment, their edit can be lost. A body with more than one block,
 or a block that isn't a JSON object, fails with `16` and is not changed.
 
+### GitLab specifics
+
+- **Visible fields are work item custom fields.** Custom fields need
+  GitLab Premium or Ultimate, version 17.11 or later. An owner of the
+  top-level group creates them and enables them for the Issue type. The
+  CLI reads and writes them through the GitLab GraphQL API. A field that
+  is missing, inactive, or not enabled for issues fails with code `15`.
+  When GitLab offers no custom fields for the issue at all (for example
+  on GitLab Free), the command fails with code `14`.
+- **Types.** Text and single-select fields are read and written as
+  `string`, and number fields as `number`. A single-select value must be
+  the exact name of one of the field's options. The CLI writes it by
+  option ID. When a stored option is no longer one of the field's options,
+  `get-fields` reports `valid: false`. Multi-select fields, and any other
+  custom field type, fail with code `16`. GitLab custom fields cannot be
+  read or written as `date`. Hidden fields can.
+- **Hidden fields** are stored in one HTML comment in the issue
+  description: `<!-- fullsend:fields {...} -->`. It holds a JSON object
+  keyed by field name, and each entry is `{"type": ..., "value": ...}`.
+  GitLab does not show the comment in the rendered issue. A write replaces
+  only that block, or appends one to the description when there is none,
+  and keeps the rest of the description. The JSON escapes `<`, `>`, and
+  `&`, so a value cannot end the comment early. A description with several
+  blocks, or a block that is not a JSON object, fails with code `16` and is
+  not rewritten.
+- **Trust.** Anyone who can edit the issue description, including the
+  issue's author, can change hidden values. Treat hidden values as
+  untrusted input.
+- **Concurrent edits.** GitLab has no conditional description update. A
+  description edit made between the CLI's read and its write can be
+  overwritten.
+
 ### Authorization
 
-`set-fields` checks the issue's project against the Jira connection's
-`allowed_targets.projects` before it sends any request. It checks the
-project the issue belongs to now on the same read that resolves the
-change, before any update. This works the same way as
-[`add-component`](#fullsend-issues-add-component-and-remove-component).
+`set-fields` checks the issue's project against the connection's
+`allowed_targets` before it sends any request. On Jira that is the `jira`
+connection's `allowed_targets.projects`. On GitLab it is the `gitlab`
+connection's (or legacy `tracker.gitlab` block's) `allowed_targets.repos`
+and `groups`, checked like an
+[`issues create` destination](#allowed-destinations). The source
+repository is always allowed. It then checks the project the issue
+belongs to now on the same read that resolves the change, before any
+update. That project can differ from `--project` after a Jira move or a
+GitLab project rename or transfer. For GitLab, the CLI writes to the work
+item by the global ID that read returned. On Jira this works the same way
+as [`add-component`](#fullsend-issues-add-component-and-remove-component).
 `get-fields` needs no allowed target, like `issues get`.
 
 On GitHub, `set-fields` checks the repository against the `github`
@@ -1124,37 +1179,45 @@ The Jira account needs **Browse Projects**, and **Edit Issues** for
 `set-fields`, on the project. The GitHub token needs read access to the
 issue (and **Issues: write** for `set-fields`). Issue fields need
 organization access to issue fields; project fields need **Projects** read
-access (write for `set-fields`) on the project's owner.
+access (write for `set-fields`) on the project's owner. The GitLab token
+(`--token` or `GITLAB_TOKEN`) needs the `read_api` scope for `get-fields`.
+For `set-fields` it needs the `api` scope and a role that can edit issues
+(Planner, Reporter, or higher). The connection's `base_url`, or the GitLab
+URL environment fallbacks, selects the GitLab instance.
 
 ### Exit codes
 
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `12` | Denied: the project or repository is not in `allowed_targets`, the tracker does not report the issue's project or repository, the `--github-project` owner is not allowed, or the tracker refuses access (HTTP 403, or a GitHub `FORBIDDEN` error) |
-| `14` | Not supported: the tracker has no field support yet (`--tracker gitlab`). No request is sent |
-| `15` | Field not defined: a tracker administrator must define it first. No Jira field has the name, or the field is not on the issue's edit screen; no GitHub issue field (organization administrator) or project field (project administrator) has the name |
-| `16` | Validation error: a malformed `--field`, a malformed value, a select value the field doesn't allow, a type the field can't hold, an ambiguous or repeated name, a value Jira rejects with HTTP 400, or a malformed GitHub hidden block |
+| `12` | Denied: the project or repository is not in `allowed_targets`, the tracker does not report the issue's project or repository, the `--github-project` owner is not allowed, or the tracker refuses access (HTTP 403, a GitHub `FORBIDDEN` error, or a GitLab permission refusal) |
+| `14` | Not supported: the tracker or client has no field support, or GitLab offers no custom fields for the issue |
+| `15` | Field not defined: a tracker administrator must define it first. No Jira field has the name, or the field is not on the issue's edit screen; no GitHub issue field (organization administrator) or project field (project administrator) has the name; no GitLab custom field with the name is active and enabled for issues |
+| `16` | Validation error: a malformed `--field`, a malformed value, a select value the field doesn't allow, a type the field can't hold, an ambiguous or repeated name, a value Jira or GitLab rejects, or a malformed GitHub or GitLab hidden block |
 | `1` | Any other failure, such as a missing issue, a GitHub issue that is not an item of the `--github-project` project, or a network error |
+
+The exit codes are the stable interface. The text of error messages, including
+the code `14` message, can change between releases; scripts should match the
+exit code, not the message.
 
 ### Compatibility
 
-These commands, with Jira and GitHub support, first ship in the release
-after `v0.59.0`. Agents that call them need that fullsend CLI version or
-later. `fullsend issues get --fields` is unchanged.
+These commands, with Jira, GitHub, and GitLab support, first ship in the
+release after `v0.59.0`. Agents that call them need that fullsend CLI
+version or later. `fullsend issues get --fields` is unchanged.
 
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--tracker` | Yes (unless config default set) | Tracker backend: `jira` or `github`; `gitlab` exits with code `14` |
-| `--project` | No (Jira), Yes (GitHub) | Jira project key (default: `tracker.jira.project`, or the one project of the Jira sources on `connections.jira`), or GitHub `owner/repo` |
+| `--tracker` | Yes (unless config default set) | Tracker backend: `jira`, `github`, or `gitlab` |
+| `--project` | No (Jira), Yes (GitHub, GitLab) | Jira project key (default: `tracker.jira.project`, or the one project of the Jira sources on `connections.jira`), GitHub `owner/repo`, or the GitLab full project path (`group/project`) |
 | `--github-project` | No (GitHub only) | `OWNER/NUMBER` of a GitHub Project whose fields are the visible fields, instead of the repository's native issue fields |
 | `--number` | Yes | Issue number |
 | `--field` | Yes, repeatable | A field to read (`NAME` or `NAME:TYPE`) or write (`NAME:TYPE=VALUE`). `TYPE` is `string`, `number`, or `date`. Commas in a value do not split it |
 | `--hidden` | No | Use hidden storage instead of visible tracker fields, for every field of the call |
-| `--token` | No | GitHub token override. Not accepted for Jira, which reads its credentials from the environment |
-| `--fullsend-dir` | No | Path to the `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the connection settings |
+| `--token` | No | GitHub or GitLab token override (GitLab default: `GITLAB_TOKEN`). Not accepted for Jira, which reads its credentials from the environment |
+| `--fullsend-dir` | No | Path to the `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the connection settings (for GitLab, the instance `base_url`) |
 
 ## `fullsend issues transition`
 
