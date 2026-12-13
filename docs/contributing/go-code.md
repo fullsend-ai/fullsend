@@ -381,6 +381,42 @@ This matches the pattern in `internal/cli/tracker_client.go` and `internal/cli/f
 
 When multiple code paths produce errors for the same condition across different forges or providers, ensure they mention the same remediation options. For example, if one "no token found" error suggests both the environment variable and the `--token` flag, other forge-specific token errors should do the same — so users see consistent guidance regardless of which code path triggers.
 
+### Classify errors before a degraded fallback
+
+When code catches an error and takes a degraded-but-successful fallback path (for example, posting a plain note instead of a positioned discussion, or skipping an optional enrichment step), it must first tell the expected trigger for that fallback apart from unexpected errors. Log or surface the unexpected case rather than silently discarding it.
+
+Treating every error as the expected trigger hides 5xx, rate-limit, and network failures behind what looks like a normal downgrade, and leaves no diagnostic trail. Dropping the error with no `else` branch is the same anti-pattern: the fallback still runs, and unexpected failures still vanish.
+
+```go
+// WRONG — any error, including 5xx/network failures, silently
+// degrades to a plain note with no diagnostic trail.
+if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
+    continue
+}
+if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
+    return err
+}
+```
+
+Classify first. Expected fallback triggers (such as a 4xx from GitLab rejecting a diff position) may stay silent by design. Unexpected or transient failures must be logged or returned before the same degraded path runs. [`forge.IsTransient`](../../internal/forge/forge.go) is the canonical classifier for forge API calls: it separates 5xx, rate-limit, and network-timeout errors from ordinary 4xx and caller-intent context errors (see [the `Timeout() bool` pitfall](#timeout-bool-interface-and-contextdeadlineexceeded)).
+
+```go
+// CORRECT — the expected 4xx trigger stays silent; transient
+// failures are logged before taking the degraded path.
+if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
+    continue
+} else if forge.IsTransient(err) {
+    log.Printf("post diff discussion on !%d (%s:%d) failed, falling back to note: %v", number, rc.Path, rc.Line, err)
+}
+if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
+    return err
+}
+```
+
+Worked example: [`postInlineComments`](../../internal/forge/gitlab/mr.go) in the GitLab forge client (PR #7342). It fell back to plain notes on any `postDiffDiscussion` error, and it dropped `getMergeRequestDiffRefs` errors with no `else` branch. Both hid unexpected failures until they were classified with `forge.IsTransient` and the transient case was logged.
+
+**When reviewing PRs:** Flag any error-handling branch that falls back to a degraded path without either (a) checking the error against the documented/expected fallback condition, or (b) logging/surfacing unexpected errors, as a medium-severity finding.
+
 ## Go pitfalls
 
 ### `Timeout() bool` interface and `context.DeadlineExceeded`
