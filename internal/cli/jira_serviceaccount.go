@@ -267,13 +267,21 @@ func runJiraServiceAccountRemove(ctx context.Context, cfg *jiraServiceAccountCon
 		return nil
 	}
 
+	// Removing the direct membership does not revoke a role the account
+	// also holds through a group, and the command cannot see who is in a
+	// group. Say so whenever the role has group actors, so "Removed" is
+	// not read as "access revoked".
+	groupNote := ""
+	if groups := membership.GroupNames(); len(groups) > 0 {
+		groupNote = fmt.Sprintf(" The role is also granted to groups (%s): if the account is in one of them it still holds the role, and that membership must be removed in Jira.", strings.Join(groups, ", "))
+	}
 	if cfg.dryRun {
-		fmt.Fprintf(cfg.writer(), "Dry run: would remove %s from the %s role of project %s.\n", label, cfg.role, cfg.project)
+		fmt.Fprintf(cfg.writer(), "Dry run: would remove %s from the %s role of project %s.%s\n", label, cfg.role, cfg.project, groupNote)
 		return nil
 	}
 	if err := client.RemoveProjectRoleActor(ctx, cfg.project, roleID, accountID); err != nil {
 		return err
 	}
-	fmt.Fprintf(cfg.writer(), "Removed %s from the %s role of project %s; its membership in other projects is unchanged.\n", label, cfg.role, cfg.project)
+	fmt.Fprintf(cfg.writer(), "Removed %s from the %s role of project %s; its membership in other projects is unchanged.%s\n", label, cfg.role, cfg.project, groupNote)
 	return nil
 }

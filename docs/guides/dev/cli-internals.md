@@ -289,11 +289,13 @@ fullsend
 │   │       └── --dry-run                     #       Print what would change without writing
 │   └── service-account                       #   Gateway service account's project role membership
 │       ├── add <project-key>                 #     Add the service account to a project role
-│       │   ├── --email <email>               #       Service account's email, resolved to a Jira account (required)
+│       │   ├── --email <email>               #       Service account's email, resolved to a Jira account (this or --account-id is required)
+│       │   ├── --account-id <id>             #       Service account's Jira account ID; skips the email lookup
 │       │   ├── --role <name>                 #       Project role (default Developers, matched case-insensitively; must grant Browse Projects, and write permissions for write grants)
 │       │   └── --dry-run                     #       Print what would change without writing
 │       └── remove <project-key>              #     Remove the service account from a project role
-│           ├── --email <email>               #       Service account's email, resolved to a Jira account (required)
+│           ├── --email <email>               #       Service account's email, resolved to a Jira account (this or --account-id is required)
+│           ├── --account-id <id>             #       Service account's Jira account ID; skips the email lookup
 │           ├── --role <name>                 #       Project role holding the membership (default Developers, matched case-insensitively)
 │           └── --dry-run                     #       Print what would change without writing
 ├── post-review                              # Post PR/MR review comments (formal review is best-effort)
@@ -596,7 +598,7 @@ Linux binary resolution for `fullsend run` and vendoring lives in `internal/bina
 Cross-compiled binaries are built with `-trimpath` and `-ldflags "-s -w"`.
 The vendoring cross-compile also sets the `fullsend_runner` build tag
 (`binary.RunnerBuildTag`). With that tag, `internal/cli/root_runner.go`
-leaves out the installer and admin commands (`admin`, `github`, `mint`,
+leaves out the installer and admin commands (`admin`, `github`, `jira`, `mint`,
 `repos`, `self-update`), which workflows and agents never run from
 `.fullsend/bin/fullsend`. This keeps the vendored binary under the GitHub
 blob API's single-request size limit

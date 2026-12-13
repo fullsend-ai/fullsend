@@ -29,6 +29,17 @@ A grants property holding two repositories looks like this:
 
 The gateway's reader is lenient per entry: a malformed entry skips only itself, and the property's other entries still load. The commands parse the same way and preserve malformed entries verbatim — `add` merges around them, `remove` can take one out by its key, and the property is deleted only when nothing at all remains. A property the gateway skips whole (not an object, duplicate keys including case-colliding ones, invalid UTF-8, nesting past 64 levels, or over Jira's 32,768-byte cap) can only be overwritten with `grant add --force`.
 
+## Before you begin
+
+Collect these first. Nothing here needs a GitHub account.
+
+| You need | Where it comes from |
+|----------|---------------------|
+| The **Administer Projects** permission on the Jira project | You have it as the project's administrator |
+| The gateway service account's email address or Jira account ID | The gateway's operator |
+| For each repository to grant: its `owner/name`, its repository ID and its owner ID | Whoever administers the repository. One command prints all three: `gh api repos/OWNER/NAME --jq '{full_name, id, owner_id: .owner.id}'` |
+| The **Browse users and groups** global permission | Only if you name the service account by `--email`. Without it, use `--account-id` |
+
 ## Connection and credentials
 
 All a project administrator needs is the fullsend CLI and a temporary API token from their own Atlassian account — not a service account or bot user, whose use here would defeat the gateway's purpose. The token is only used while configuring the project, so give it a short expiry and revoke it when the configuration is complete:
@@ -146,6 +157,6 @@ The role is `--role`, Developers by default, matched case-insensitively; team-ma
 
 ## `jira service-account remove`
 
-Removes the gateway's service account from a Jira project role, naming the account by `--email` or `--account-id` with the same resolution and `--role` selection as `add`. Membership in the role is checked first, so an account that is not a member is reported rather than removed. The check sees direct user actors only: when the account is not a direct member but the role has group actors, the report names the groups and says the account may still hold the role through one of them — such access must be removed in Jira, since these commands cannot remove group-granted membership. The removal is project-scoped: the service account stays a member of every other project's roles.
+Removes the gateway's service account from a Jira project role, naming the account by `--email` or `--account-id` with the same resolution and `--role` selection as `add`. Membership in the role is checked first, so an account that is not a member is reported rather than removed. The check sees direct user actors only: when the account is not a direct member but the role has group actors, the report names the groups and says the account may still hold the role through one of them — such access must be removed in Jira, since these commands cannot remove group-granted membership. When the account is a direct member and the role is also granted to groups, the command removes the direct membership and prints the same note, so "Removed" is not read as "access revoked". The removal is project-scoped: the service account stays a member of every other project's roles.
 
 `--dry-run` resolves the account — by email or account ID — and the project's role, and prints what would change, without writing to Jira.

@@ -338,9 +338,26 @@ func TestJiraServiceAccountRemove(t *testing.T) {
 		assert.Empty(t, *state, "the account is removed from the role")
 		assert.Contains(t, env.out.String(), "Removed svc@example.com (5b10a2a3) from the Developers role of project PROJ")
 		assert.Contains(t, env.out.String(), "membership in other projects is unchanged")
+		// The stubbed role is also granted to the group "devs": a
+		// removed direct membership must not read as access revoked.
+		assert.Contains(t, env.out.String(), "The role is also granted to groups (devs)")
+		assert.Contains(t, env.out.String(), "must be removed in Jira")
 		assert.True(t, *userSearchCalled, "user search handler was not called — URL path mismatch")
 		assert.True(t, *developersRoleCalled, "role list handler was not called — URL path mismatch")
 		assert.True(t, *roleDetailCalled, "role detail handler was not called — URL path mismatch")
+	})
+
+	t.Run("dry run names the groups that also grant the role", func(t *testing.T) {
+		t.Parallel()
+		env := newSvcEnv(t)
+		env.cfg.dryRun = true
+		stubUserSearch(t, env.mux)
+		stubDevelopersRole(t, env.mux)
+		state, _ := stubRoleDetail(t, env.mux, "10001", "5b10a2a3")
+		require.NoError(t, runJiraServiceAccountRemove(ctx, &env.cfg))
+		assert.Equal(t, []string{"5b10a2a3"}, *state, "a dry run removes nothing")
+		assert.Contains(t, env.out.String(), "Dry run: would remove svc@example.com (5b10a2a3)")
+		assert.Contains(t, env.out.String(), "The role is also granted to groups (devs)")
 	})
 
 	t.Run("--account-id names the account without a user search", func(t *testing.T) {

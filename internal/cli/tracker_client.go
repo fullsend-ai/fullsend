@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -149,7 +150,16 @@ func newJiraTrackerClientFromConn(j jiraConn) (tracker.Client, error) {
 // gateway with Basic auth when an email is set, and Bearer auth with the
 // token or an OAuth 2.0 access token otherwise.
 func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, error) {
-	jc, err := newJiraLiveClient(conn)
+	// Only this path reuses the cloud ID a parent fullsend run exported:
+	// conn comes from the same config that run resolved. The jira grant
+	// commands take their site from --jira-url and always look the cloud
+	// ID up, so a JIRA_API_URL left in a shell cannot send a grant to
+	// another site.
+	var opts []jira.Option
+	if cloudID := exportedJiraCloudID(conn); cloudID != "" {
+		opts = append(opts, jira.WithCloudID(cloudID))
+	}
+	jc, err := newJiraLiveClient(conn, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +183,10 @@ func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, 
 // path resolves connections.jira from config, while the jira grant
 // commands pass a connection built from --jira-url (see
 // jiraProjectConfig.client for why they never read the config).
-func newJiraLiveClient(conn config.ResolvedConnection) (*jira.LiveClient, error) {
+//
+// opts are applied before jiraScopedTestOptions. The client discovers
+// the site's cloud ID itself unless a caller passes jira.WithCloudID.
+func newJiraLiveClient(conn config.ResolvedConnection, opts ...jira.Option) (*jira.LiveClient, error) {
 	creds, err := jira.CredentialsFromEnv(nil)
 	if err != nil {
 		if os.Getenv("JIRA_TOKEN") != "" && os.Getenv(jira.TokenEnvVar) == "" &&
@@ -186,14 +199,10 @@ func newJiraLiveClient(conn config.ResolvedConnection) (*jira.LiveClient, error)
 	maskActionsValue(creds.Token)
 	maskActionsValue(creds.ClientID)
 	maskActionsValue(creds.ClientSecret)
-	var opts []jira.Option
-	if cloudID := exportedJiraCloudID(conn); cloudID != "" {
-		opts = append(opts, jira.WithCloudID(cloudID))
-	}
 	jc, err := jira.NewScoped(jira.ScopedConfig{
 		BaseURL: conn.BaseURL,
 		APIURL:  conn.EffectiveAPIURL(),
-	}, creds, append(opts, jiraScopedTestOptions...)...)
+	}, creds, append(slices.Clone(opts), jiraScopedTestOptions...)...)
 	if err != nil {
 		return nil, fmt.Errorf("creating Jira client: %w", err)
 	}
