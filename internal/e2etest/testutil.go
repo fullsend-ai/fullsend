@@ -62,9 +62,7 @@ const (
 )
 
 const (
-	// LockRepo is the name of the per-org lock repository. The behaviour
-	// install driver's shared-lock bridge (#8620) coordinates through the
-	// same repository so legacy runners keep seeing its locks as held.
+	// LockRepo is the name of the per-org lock repository.
 	LockRepo = lockRepo
 
 	// StaleLockTimeout is the creation age after which legacy runners

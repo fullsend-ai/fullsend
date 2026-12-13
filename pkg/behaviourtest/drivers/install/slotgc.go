@@ -38,10 +38,9 @@
 //
 // Coordination: each org has one collector at a time across all suites.
 // The collector lease is the file slotGCLeasePath in the persistent
-// repository slotGCRepo, separate from the temporary e2e-lock bridge
-// (orglock.go). It changes only through forge.Client.UpdateFileIfMatch, so a
-// takeover, and a release, apply only against the state they read. A
-// collector:
+// repository slotGCRepo. It changes only through
+// forge.Client.UpdateFileIfMatch, so a takeover, and a release, apply only
+// against the state they read. A collector:
 //
 //  1. reads the lease and skips the org while another collector's lease is
 //     unexpired or the last collection ended less than gcCooldown ago;
