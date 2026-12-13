@@ -123,6 +123,19 @@ info()  { echo "==> $*"; }
 ok()    { echo "  OK: $*"; }
 fail()  { echo "  FAIL: $*" >&2; exit 1; }
 
+# make_world_readable MODE PATH... — chmod root-owned systemd units, drop-ins
+# and their directories in place. setup.sh runs under the umask 077 that
+# create-openshift-vm.sh / create-gcp-vm.sh set for .env, and sudo keeps the
+# more restrictive umask, so `sudo tee`, `sudo mkdir` and `gitlab-runner
+# install` create them root-only. systemd reads them as root either way, but a
+# non-root `systemctl cat gitlab-runner` then fails with Permission denied
+# (#10437). Called on skip paths too, so a re-run repairs existing VMs.
+make_world_readable() {
+  local mode="$1"
+  shift
+  sudo chmod "${mode}" "$@" || fail "could not chmod ${mode} $*"
+}
+
 # --------------------------------------------------------------------------
 # 0. Fix Fedora repo config for egress-restricted environments
 # --------------------------------------------------------------------------
@@ -266,10 +279,14 @@ install_ca_certs() {
 install_gitlab_runner() {
   info "Checking gitlab-runner"
 
+  local runner_unit="${SYSTEMD_SYSTEM_DIR}/gitlab-runner.service"
   if command -v gitlab-runner &>/dev/null; then
     local current
     current=$(gitlab-runner --version 2>&1 | head -1 | awk '{print $2}')
     if [ "${current}" = "${GITLAB_RUNNER_VERSION}" ]; then
+      if [ -f "${runner_unit}" ]; then
+        make_world_readable 0644 "${runner_unit}"
+      fi
       ok "gitlab-runner ${GITLAB_RUNNER_VERSION}"
       return
     fi
@@ -309,11 +326,12 @@ install_gitlab_runner() {
 
   sudo install -m 0755 "${tmpbin}" /usr/local/bin/gitlab-runner
   rm -f "${tmpbin}"
-  if [ ! -f /etc/systemd/system/gitlab-runner.service ]; then
+  if [ ! -f "${runner_unit}" ]; then
     sudo gitlab-runner install --user "${RUNNER_USER}" --working-directory "${HOME}"
   else
     sudo systemctl daemon-reload
   fi
+  make_world_readable 0644 "${runner_unit}"
   sudo mkdir -p /etc/gitlab-runner
   sudo chown -R "${RUNNER_USER}:${RUNNER_USER}" /etc/gitlab-runner
 
@@ -476,11 +494,14 @@ setup_runner_user() {
     && grep -q "User=${RUNNER_USER}" "${override_file}" \
     && grep -Fq "XDG_RUNTIME_DIR=/run/user/${runner_uid}" "${override_file}" \
     && grep -Fq "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${runner_uid}/bus" "${override_file}"; then
+    make_world_readable 0755 "${override_dir}"
+    make_world_readable 0644 "${override_file}"
     ok "systemd override already in place"
     return
   fi
 
   sudo mkdir -p "${override_dir}"
+  make_world_readable 0755 "${override_dir}"
   sudo tee "${override_file}" > /dev/null <<EOF
 [Service]
 User=${RUNNER_USER}
@@ -491,6 +512,7 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${runner_uid}/bus
 ExecStart=
 ExecStart=/usr/local/bin/gitlab-runner run --config ${CONFIG_TOML} --working-directory ${HOME} --service gitlab-runner
 EOF
+  make_world_readable 0644 "${override_file}"
 
   sudo systemctl daemon-reload
   ok "gitlab-runner systemd override installed for ${RUNNER_USER}"
@@ -1331,6 +1353,71 @@ restore_drain_shutdown_timeout_locked() {
 }
 
 # --------------------------------------------------------------------------
+# 7c. SELinux labels for the builds and cache trees
+# --------------------------------------------------------------------------
+# Escape regex metacharacters for a semanage fcontext spec, which is a regular
+# expression: a home such as /home/ci.runner must match only that literal path.
+escape_fcontext_regex() {
+  local in="$1" out="" ch i
+  for ((i = 0; i < ${#in}; i++)); do
+    ch="${in:i:1}"
+    case "${ch}" in
+      \\|'.'|'^'|'$'|'*'|'+'|'?'|'('|')'|'['|']'|'{'|'}'|'|') out+="\\${ch}" ;;
+      *) out+="${ch}" ;;
+    esac
+  done
+  printf '%s' "${out}"
+}
+
+# prepare.sh bind-mounts BUILDS_DIR and CACHE_DIR without :z, because :z
+# relabels the whole tree on every container start (#10225). Instead, both
+# roots are labelled container_file_t:s0 once, here. New entries inherit the
+# type. Job containers run at level s0 (label=level:s0 in prepare.sh), so the
+# files they write keep the shared level. Re-running setup.sh converges an
+# existing VM: the recursive relabel resets any file a job left at another
+# label or level.
+#
+# A semanage fcontext rule persists and survives a full filesystem relabel.
+# semanage (policycoreutils-python-utils) is not on every image. Without it,
+# fall back to chcon. A full relabel would undo chcon labels, so re-run
+# setup.sh afterwards. Relabelling uses sudo because job containers write
+# files owned by subordinate UIDs, which the runner user cannot relabel.
+label_job_dirs() {
+  info "Labelling ${BUILDS_DIR} and ${CACHE_DIR} for job containers"
+  mkdir -p "${BUILDS_DIR}" "${CACHE_DIR}"
+
+  if ! command -v selinuxenabled >/dev/null 2>&1 || ! selinuxenabled; then
+    ok "SELinux disabled — no labels needed"
+    return
+  fi
+
+  # prepare.sh mounts the realpath -m paths, and SELinux matches rules and
+  # restorecon against the canonical path. A HOME that traverses a symlink
+  # would make a rule on the unresolved path miss the mounted tree, so a later
+  # relabel would reset it. Resolve each root first.
+  local root dir spec
+  for root in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+    dir="$(realpath -m -- "${root}")" || fail "could not resolve ${root}"
+    if command -v semanage >/dev/null 2>&1; then
+      spec="$(escape_fcontext_regex "${dir}")(/.*)?"
+      # -a fails when the rule already exists (a re-run); -m then updates it.
+      # -r s0 sets the level explicitly: -m keeps an existing rule's range
+      # otherwise, and restorecon would apply it to the whole tree.
+      sudo semanage fcontext -a -t container_file_t -r s0 "${spec}" 2>/dev/null \
+        || sudo semanage fcontext -m -t container_file_t -r s0 "${spec}" \
+        || fail "could not add an SELinux file-context rule for ${dir}"
+      # -F also resets the level that a job running at another level set.
+      sudo restorecon -RF "${dir}" || fail "restorecon failed on ${dir}"
+    else
+      # -h: never follow a symlink that a job left in the tree.
+      sudo chcon -R -h -t container_file_t -l s0 "${dir}" \
+        || fail "chcon failed on ${dir}"
+    fi
+    ok "${dir} labelled container_file_t:s0"
+  done
+}
+
+# --------------------------------------------------------------------------
 # 8. Pre-pull images
 # --------------------------------------------------------------------------
 prepull_images() {
@@ -1528,6 +1615,13 @@ ExecStart=${OS_UPDATE_SCRIPT} --resume
 [Install]
 WantedBy=multi-user.target
 EOF
+
+  make_world_readable 0755 "${GITLAB_RUNNER_OVERRIDE_DIR}"
+  make_world_readable 0644 \
+    "${GITLAB_RUNNER_OVERRIDE_DIR}/os-update-hold.conf" \
+    "${SYSTEMD_SYSTEM_DIR}/fullsend-os-update.service" \
+    "${SYSTEMD_SYSTEM_DIR}/fullsend-os-update.timer" \
+    "${SYSTEMD_SYSTEM_DIR}/fullsend-os-update-resume.service"
 
   sudo systemctl daemon-reload
   sudo systemctl enable fullsend-os-update-resume.service
@@ -1748,6 +1842,7 @@ configure_per_job_gateway
 install_executor
 patch_config
 restore_drain_shutdown_timeout
+label_job_dirs
 prepull_images
 install_podman_prune
 install_os_update

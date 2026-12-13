@@ -2,6 +2,11 @@
 
 Behaviour tests isolate forge-specific code behind drivers so Gherkin scenarios stay portable.
 
+The [platform compatibility page](../../reference/platform-compatibility.md)
+shows which scenarios each driver can run. It is generated from
+`pkg/behaviourtest/platforms.go`, so update that table and run
+`make generate-compat-matrix` when you add or wire a driver.
+
 ## Interfaces
 
 | Interface | Package | Responsibility |

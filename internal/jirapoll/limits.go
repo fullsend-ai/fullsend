@@ -19,11 +19,19 @@ const (
 	// both targets, so that there is one rule.
 	maxRecordsPerIssue = config.MaxJiraPollMaxDispatchesPerCycle
 	// maxMatrixOutputBytes is three quarters of GitHub's 1 MB limit on a
-	// job's outputs, measured as matrixOutputSize measures it. It applies on
-	// the GitHub target only: GitLab starts each pipeline separately and
-	// has no batch output.
+	// job's outputs, measured as matrixOutputSize measures it. It applies
+	// only where the records go out in the dispatch file (matrixSized).
 	maxMatrixOutputBytes = 768 * 1024
 )
+
+// matrixSized reports whether the cycle's records go out together in the
+// dispatch file, which the GitHub workflow turns into one job output, so
+// they must fit maxMatrixOutputBytes. With a dispatcher (GitLab, or GitHub
+// with a dispatch workflow) each record goes out on its own and only the
+// dispatcher's limit applies: a record over it fails its dispatch.
+func (p *Poller) matrixSized() bool {
+	return p.opts.Dispatcher == nil && p.opts.TargetForge != TargetForgeGitLab
+}
 
 // matrixEnvelopeSize is the size of a matrix output that holds no records.
 const matrixEnvelopeSize = 2 * len(`{"include":[]}`)
@@ -80,8 +88,9 @@ type issueRecord struct {
 }
 
 // capIssueRecords applies the per-issue limits to the records one issue
-// produced this cycle: at most maxRecordsPerIssue records and, on the
-// GitHub target, maxMatrixOutputBytes of matrix output. Ranking the records
+// produced this cycle: at most maxRecordsPerIssue records and, when they go
+// out in the dispatch file (matrixSized), maxMatrixOutputBytes of matrix
+// output. Ranking the records
 // by the time of the event that produced them, it keeps the oldest up to the
 // first one that does not fit and drops the rest with a WARNING that names
 // the issue, so a newer record never goes out while an older one is dropped.
@@ -94,7 +103,7 @@ func (p *Poller) capIssueRecords(issueKey string, records []issueRecord) []Dispa
 	if len(records) == 0 {
 		return nil
 	}
-	sized := p.opts.TargetForge != TargetForgeGitLab
+	sized := p.matrixSized()
 
 	// Rank the records oldest first without moving them. Events are not
 	// produced in time order: comments come before changelog entries, and

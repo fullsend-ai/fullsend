@@ -7,7 +7,8 @@
 //
 // The driver is the real one: a jirapoll.Poller reads a fake Jira over HTTP
 // and each record is projected as the CLI projects it. Only the Jira content
-// and the single agent every comment matches are made up.
+// and the single agent are made up. That agent matches every comment, which
+// no agent does on a real Jira poll (ADR 0096).
 package main
 
 import (
@@ -30,7 +31,8 @@ import (
 )
 
 const (
-	// command starts every comment, so each one is an authorized request.
+	// command starts every comment body, like a typed command. The tool's
+	// agent matches every comment, whatever its text says.
 	command = "/fs-triage "
 	// maxBody is the number of code points of a comment body the driver
 	// carries on the GitHub target.
@@ -177,13 +179,14 @@ func runCycle(c batchCase, fillerLen int, targetRepo, out string) (int, error) {
 	return len(records), nil
 }
 
-// oneAgent matches every authorized event to one agent and projects the
-// record with harnessdispatch.ProjectExecutionRef, as the CLI's matcher does
-// for each harness an event triggers.
+// oneAgent matches every comment to one agent and projects the record with
+// harnessdispatch.ProjectExecutionRef, as the CLI's matcher does for each
+// harness an event triggers. It picks comments by kind, not by role: a Jira
+// comment starts no agent (ADR 0096), so its actor.role is none.
 type oneAgent struct{}
 
 func (oneAgent) Match(_ context.Context, event *normevent.Event) ([]jirapoll.DispatchRecord, error) {
-	if !harnessdispatch.IsAuthorized(event) {
+	if event.Transition.Kind != normevent.TransitionCommentAdded {
 		return nil, nil
 	}
 	ref, err := harnessdispatch.ProjectExecutionRef("triage", "triage", event)

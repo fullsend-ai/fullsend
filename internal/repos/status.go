@@ -218,6 +218,10 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 		}
 	}
 
+	// Runner lookup runs after selection so it covers exactly the projects
+	// status reports on.
+	warnings = append(warnings, GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, resolved)...)
+
 	if maxConcurrency < 1 {
 		maxConcurrency = 8
 	}

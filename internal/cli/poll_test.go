@@ -44,6 +44,7 @@ func clearPollEnv(t *testing.T) {
 		"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL",
 		"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET",
 		"TRIGGER_PAYLOAD", "FULLSEND_DISPATCH_SECRET",
+		"GITHUB_SERVER_URL", "GITHUB_API_URL",
 	} {
 		t.Setenv(v, "")
 	}
@@ -133,7 +134,7 @@ model: opus
 image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
 trigger: |
   event.source.system == "jira"
-  && event.transition.kind == "comment_added"
+  && event.transition.kind == "label_changed"
 `), 0o644))
 	cfg := config.NewPerRepoConfig(nil, "acme/platform")
 	cfg.SetAgents([]config.AgentEntry{{Name: "code", Source: "harness/code.yaml"}})
@@ -141,17 +142,11 @@ trigger: |
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), data, 0o644))
 
-	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))
-	require.NoError(t, err)
-	ev, err := normevent.ParseJSON(raw)
-	require.NoError(t, err)
-	require.Equal(t, normevent.SystemJira, ev.Source.System)
-
 	// The other built-ins resolve with no trigger, so only code matches.
 	stubJiraBuiltins(t, map[string]string{})
 	m, err := newCELMatcher(context.Background(), dir)
 	require.NoError(t, err)
-	records, err := m.Match(context.Background(), ev)
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleWrite))
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	assert.Equal(t, "code", records[0].Agent)
@@ -236,7 +231,7 @@ func TestValidateJiraPollArgs(t *testing.T) {
 			if outputPath == "" && tc.wantOK {
 				outputPath = "dispatches.json"
 			}
-			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir)
+			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir, "")
 
 			if tc.wantOK {
 				require.NoError(t, err)
@@ -841,7 +836,7 @@ authorization:
 	assert.Contains(t, logs.String(), "triage.accounts_from: TRIAGE_ACCOUNTS is unset or empty")
 
 	// With no jira entry both forges get the zero value: project roles for
-	// every event, as before the provider existed.
+	// every event but a comment.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`version: "1"
 `), 0o644))
 	m, err = newCELMatcher(context.Background(), dir)

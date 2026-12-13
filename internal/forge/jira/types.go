@@ -147,6 +147,9 @@ type IssueType struct {
 
 // Status represents the status of a Jira issue.
 type Status struct {
+	// ID is the status ID. Unlike the name, it does not change when an
+	// administrator renames the status.
+	ID             string         `json:"id,omitempty"`
 	Name           string         `json:"name"`
 	StatusCategory StatusCategory `json:"statusCategory"`
 }
