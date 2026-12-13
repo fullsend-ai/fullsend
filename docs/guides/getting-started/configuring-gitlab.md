@@ -2468,6 +2468,65 @@ or if their cadence is too slow for the instance, run `fullsend poll` on your
 external scheduler instead — see [Off-system polling](#off-system-polling)
 — and check its output for the same comment.
 
+### When an agent pipeline fails before its job runs
+
+The poller records an event as handled once it creates the agent pipeline. The
+job can still fail before its script runs, for example while the runner
+prepares the job (an image pull or a custom executor `prepare` step). Nothing
+inside the job can then report the failure. The poller watches for this case
+on its later poll cycles.
+
+The poller keeps a record of each agent pipeline it creates, including the
+ones the webhook dispatcher creates. On each cycle it reads the jobs of every
+pipeline still in its records. A job counts as "did not start" when it failed
+with the failure reason `runner_system_failure`, `unmet_prerequisites` or
+`scheduler_failure`, or when no runner ever started it. A job whose script ran
+keeps the normal in-job handling, even when it failed. A run-status comment
+for the pipeline (`<!-- fullsend:agent-status:<pipeline ID> -->`) also shows
+that the script ran.
+
+When a job did not start, the poller does three things:
+
+* It posts a comment on the merge request or issue. The comment names the
+  stage, links the failed pipeline, and says whether a retry is scheduled.
+* It starts the same stage again with the same signed dispatch values,
+  through the same route as the first pipeline. The first retry waits about
+  10 minutes and the second about 30 minutes.
+* After two retries for the same stage, target and commit, it stops. The last
+  comment says the retries are used up and names the command that runs the
+  stage by hand: `/fs-review`, `/fs-fix`, `/fs-triage` or `/fs-code`.
+
+Each comment carries a hidden marker with the stage, commit SHA, pipeline ID
+and attempt number (`<!-- fullsend:agent-not-started:... -->`). The poller
+uses the marker to post each comment once, and the comments show how many
+retries ran. If posting a comment fails, the poller tries again on later
+cycles, including the final "retries are used up" comment. A scheduled
+retry waits until its comment is posted, so a failed comment is never lost to
+the retry that replaces the pipeline it names.
+
+Just before a scheduled retry the poller reads the failed pipeline again. It
+drops the retry when the pipeline has recovered, for example because someone
+retried the failed job in GitLab, and holds it while such a job is running.
+
+The poller drops a scheduled retry when the attempt is no longer current:
+
+* A retry started, or the job ran. Only a run-status comment from a bot
+  account (a service account or project access token) counts; the same text
+  from an ordinary user does not.
+* The merge request has a new head commit.
+* The merge request or issue is closed, merged, or deleted.
+* A newer dispatch of the same stage happened, such as a new review or
+  someone with the required project role commenting the stage's `/fs-*`
+  command (Reporter for `/fs-triage` and `/fs-review`, Developer for the other
+  stages). A command from a user without that role is ignored, as routing
+  ignores it.
+
+Each poll mode keeps its records on its own poll-state branch and keeps them
+for about a day. The cap of two retries therefore applies per poll mode: a
+slash-command dispatch and an events dispatch of the same stage, target and
+commit can each use it. Retries happen on poll cycles, so a retry can start up
+to one poll interval after its wait ends.
+
 ## Differences from GitHub
 
 | Topic | GitHub | GitLab |

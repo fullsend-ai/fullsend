@@ -520,6 +520,27 @@ func IsTransient(err error) bool {
 	return false
 }
 
+// IsDefinitiveRejection reports whether err shows the forge rejected a
+// request before acting on it (for example an HTTP 4xx response), so the
+// operation certainly did not happen. Any other failure of a mutating call
+// (a timeout, a dropped connection, a 5xx, an undecodable response) is
+// ambiguous: the forge may have completed the operation before the caller
+// lost the answer. Forge-specific error types implement
+// IsDefinitiveRejection() bool to report this.
+func IsDefinitiveRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	type rejectionReporter interface {
+		IsDefinitiveRejection() bool
+	}
+	var re rejectionReporter
+	if errors.As(err, &re) {
+		return re.IsDefinitiveRejection()
+	}
+	return false
+}
+
 // ErrNotSupported indicates that the forge implementation does not
 // support the requested operation.
 var ErrNotSupported = errors.New("operation not supported by this forge")

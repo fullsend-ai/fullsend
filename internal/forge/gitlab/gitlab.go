@@ -158,6 +158,14 @@ func (e *APIError) IsTransient() bool {
 		(e.StatusCode >= 500 && e.StatusCode <= 504)
 }
 
+// IsDefinitiveRejection reports whether the response shows GitLab refused the
+// request without acting on it: a client error, except 408 (the request
+// timed out, which does not establish that nothing was processed). This
+// method satisfies the interface used by forge.IsDefinitiveRejection.
+func (e *APIError) IsDefinitiveRejection() bool {
+	return e.StatusCode >= 400 && e.StatusCode < 500 && e.StatusCode != http.StatusRequestTimeout
+}
+
 func (e *APIError) Unwrap() error {
 	if e.StatusCode == http.StatusNotFound {
 		return forge.ErrNotFound
