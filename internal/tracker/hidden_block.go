@@ -9,7 +9,7 @@ import (
 // hiddenFieldsBlockPattern matches fullsend's hidden field block in an
 // issue description: an HTML comment, which the rendered issue does not
 // show, holding a JSON object of hidden fields keyed by name. Each value
-// has the shared hidden field shape (hiddenFieldValue). The JSON is
+// has the shared hidden field shape [hiddenFieldValue]. The JSON is
 // written with HTML escaping, so it never contains the "-->" that would
 // end the comment.
 var hiddenFieldsBlockPattern = regexp.MustCompile(`(?s)<!-- fullsend:fields (.*?) -->`)

@@ -1196,6 +1196,10 @@ URL environment fallbacks, selects the GitLab instance.
 | `16` | Validation error: a malformed `--field`, a malformed value, a select value the field doesn't allow, a type the field can't hold, an ambiguous or repeated name, a value Jira or GitLab rejects, or a malformed GitHub or GitLab hidden block |
 | `1` | Any other failure, such as a missing issue, a GitHub issue that is not an item of the `--github-project` project, or a network error |
 
+The exit codes are the stable interface. The text of error messages, including
+the code `14` message, can change between releases; scripts should match the
+exit code, not the message.
+
 ### Compatibility
 
 These commands, with Jira, GitHub, and GitLab support, first ship in the
