@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -187,6 +189,77 @@ func timeLimitPoller(t *testing.T, mc *mockClient, slow map[string]bool, cycle, 
 	})
 	clock.install(p)
 	return p, clock
+}
+
+// deadlineClient leaves the first read waiting for the poller's context.
+type deadlineClient struct {
+	*mockClient
+}
+
+func (c deadlineClient) ListComments(ctx context.Context, key string) ([]jira.Comment, error) {
+	if key == "PROJ-1" {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.mockClient.ListComments(ctx, key)
+}
+
+func TestRunDefaultReadTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cycleLimit  time.Duration
+		issueLimit  time.Duration
+		serveSecond bool
+	}{
+		{"issue limit", time.Second, 250 * time.Millisecond, true},
+		{"cycle limit", 250 * time.Millisecond, time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				mc := newMockClient()
+				mc.roleMembership = map[string]string{"dev-account": "Developers"}
+				for n := 1; n <= 2; n++ {
+					updated := now.Add(-time.Duration(3-n) * time.Minute)
+					issue := idleTestIssue(n, now.Add(-48*time.Hour), updated)
+					mc.searchResult = append(mc.searchResult, issue)
+					mc.changelog[issue.Key] = []jira.ChangelogEntry{{
+						ID:      fmt.Sprint(n),
+						Created: updated.Format(jiraTimeLayout),
+						Author:  jira.User{AccountID: "dev-account", AccountType: "atlassian"},
+						Items:   []jira.ChangeItem{{Field: "labels", ToString: "ready-for-triage"}},
+					}}
+				}
+				p := New(deadlineClient{mc}, &stubMatcher{agents: []string{"triage"}}, Options{
+					TargetRepo:     "acme/platform",
+					JiraBaseURL:    "https://acme.atlassian.net",
+					JiraProjects:   []string{"PROJ"},
+					OutputPath:     filepath.Join(t.TempDir(), "dispatches.json"),
+					CycleTimeLimit: tc.cycleLimit,
+					IssueTimeLimit: tc.issueLimit,
+				})
+				if err := p.Run(context.Background()); err != nil {
+					t.Fatalf("Run() error: %v", err)
+				}
+				if got, want := time.Since(now), min(tc.cycleLimit, tc.issueLimit); got != want {
+					t.Errorf("Run() took %v, want %v", got, want)
+				}
+				if !storedLastCheckAt(t, mc, "PROJ-1").IsZero() {
+					t.Error("the first issue's lastCheck advanced")
+				}
+				var want []string
+				if tc.serveSecond {
+					want = []string{"10002"}
+				}
+				if got := dispatchedKeys(p); !slices.Equal(got, want) {
+					t.Errorf("dispatched for %v, want %v", got, want)
+				}
+				if got := !storedLastCheckAt(t, mc, "PROJ-2").IsZero(); got != tc.serveSecond {
+					t.Errorf("second issue's lastCheck advanced = %t, want %t", got, tc.serveSecond)
+				}
+			})
+		})
+	}
 }
 
 // An issue that takes longer than the per-issue limit is treated as a
