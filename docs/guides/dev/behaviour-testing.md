@@ -2346,4 +2346,10 @@ reaches the poller.
 latest cycle wrote.
 Non-breaking changes.
 
+**`jiramock` project change:** an issue added with `AddIssue` now reports
+`fields.project.key`, the part of its key before the first `-`, as Jira
+does. The Jira poller reads the issue again before it removes the label of
+a refused request, and removes it only while the issue is in a project it
+polls. A non-breaking addition.
+
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.

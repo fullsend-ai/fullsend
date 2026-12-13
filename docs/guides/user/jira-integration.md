@@ -437,10 +437,14 @@ Ask someone who may start that agent to add the label.
   Fix the cause, then add the label again.
 - A label stays on when no agent's trigger matches it, when a bot added it,
   or when the kill switch is on as fullsend handles the request.
-- The label of a refused request also stays on, and the poll step logs a
-  warning, when the label changes again before the poll step removes it,
-  when the issue moves to a project the poll does not read, or when the
-  trigger of an agent the person may start fails to evaluate.
+- fullsend answers only the last change of a label. If the label changes
+  again after a refused request, fullsend leaves it as it is, and an add
+  that comes later is a new request.
+- The label of a refused request also stays on when the issue moves to a
+  project the poll does not read, when the issue's history is too long to
+  read in full, or when the trigger of an agent the person may start fails
+  to evaluate. The poll log says why. If a trigger fails, fix it, then
+  remove the label and add it again.
 - If fullsend cannot remove the label, the run or the poll step logs a
   warning and carries on.
   A label left on the issue starts no second run: the poller reacts to a label
@@ -1621,9 +1625,9 @@ Key fields in each dispatch record:
 
 ### Dry-run tip
 
-To inspect what the poller *would* dispatch without triggering any agent workflows, run the `fullsend poll` command above and stop there — do not run the "Dispatch agent workflows" step from the [scheduled workflow](#scheduled-workflow). The poll step writes `dispatches.json` and advances Jira checkpoints, but no workflows are dispatched until the separate dispatch script reads that file and calls `gh workflow run`.
+To inspect what the poller *would* dispatch without triggering any agent workflows, run the `fullsend poll` command above and stop there — do not run the "Dispatch agent workflows" step from the [scheduled workflow](#scheduled-workflow). The poll step writes `dispatches.json`, advances Jira checkpoints and removes the label of each request it refuses, but no workflows are dispatched until the separate dispatch script reads that file and calls `gh workflow run`.
 
-If you want to avoid advancing Jira checkpoints during testing, poll against a dedicated test project or use a narrowly scoped `tracker.jira.poll.query` that selects only test issues.
+If you want to avoid advancing Jira checkpoints or removing labels during testing, poll against a dedicated test project or use a narrowly scoped `tracker.jira.poll.query` that selects only test issues.
 
 ## Dispatch record format
 
