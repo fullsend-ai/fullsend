@@ -398,14 +398,16 @@ if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
 }
 ```
 
-Classify first. Expected fallback triggers (such as a 4xx from GitLab rejecting a diff position) may stay silent by design. Unexpected or transient failures must be logged or returned before the same degraded path runs. [`forge.IsTransient`](../../internal/forge/forge.go) is the canonical classifier for forge API calls: it separates 5xx, rate-limit, and network-timeout errors from ordinary 4xx and caller-intent context errors (see [the `Timeout() bool` pitfall](#timeout-bool-interface-and-contextdeadlineexceeded)).
+Classify first: positively match the expected trigger, and log or return everything else. Only the expected trigger (such as a 4xx from GitLab rejecting a diff position) may stay silent. For forge API calls, [`forge.IsDefinitiveRejection`](../../internal/forge/forge.go) reports that the forge rejected the request before acting on it (for GitLab, any 4xx except 408). If the API tells the expected case apart more precisely (a specific status code or sentinel error), match on that instead.
+
+Do not use [`forge.IsTransient`](../../internal/forge/forge.go) as the split. It answers "is this worth retrying?", not "is this the expected trigger?". It returns false for unrecognized errors, connection-refused, decode failures, and context cancellation (see [the `Timeout() bool` pitfall](#timeout-bool-interface-and-contextdeadlineexceeded)), so an `IsTransient`-only check still drops those silently.
 
 ```go
-// CORRECT — the expected 4xx trigger stays silent; transient
-// failures are logged before taking the degraded path.
+// CORRECT — only the expected 4xx rejection stays silent; every
+// other error is logged before taking the degraded path.
 if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
     continue
-} else if forge.IsTransient(err) {
+} else if !forge.IsDefinitiveRejection(err) {
     log.Printf("post diff discussion on !%d (%s:%d) failed, falling back to note: %v", number, rc.Path, rc.Line, err)
 }
 if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
@@ -413,7 +415,7 @@ if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
 }
 ```
 
-Worked example: [`postInlineComments`](../../internal/forge/gitlab/mr.go) in the GitLab forge client (PR #7342). It fell back to plain notes on any `postDiffDiscussion` error, and it dropped `getMergeRequestDiffRefs` errors with no `else` branch. Both hid unexpected failures until they were classified with `forge.IsTransient` and the transient case was logged.
+Worked example: [`postInlineComments`](../../internal/forge/gitlab/mr.go) in the GitLab forge client (PR #7342). It fell back to plain notes on any `postDiffDiscussion` error, and it dropped `getMergeRequestDiffRefs` errors with no `else` branch. Both hid unexpected failures. The fix logs the `forge.IsTransient` case, which covers 5xx, rate-limit, and network errors, but is still narrower than the pattern above.
 
 **When reviewing PRs:** Flag any error-handling branch that falls back to a degraded path without either (a) checking the error against the documented/expected fallback condition, or (b) logging/surfacing unexpected errors, as a medium-severity finding.
 
