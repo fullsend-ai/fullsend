@@ -124,8 +124,18 @@ func TestGetGitLabWorkItemFields_Errors(t *testing.T) {
 		body     string
 		notFound bool
 		denied   bool
-		want     string
+		// unsupported is whether the error means the instance lacks custom fields.
+		unsupported bool
+		want        string
 	}{
+		{name: "custom field type unknown", unsupported: true, want: "No such type WorkItemWidgetCustomFields",
+			body: `{"errors":[{"message":"No such type WorkItemWidgetCustomFields, so it can't be a fragment condition"}]}`},
+		{name: "custom field values unknown", unsupported: true, want: "customFieldValues",
+			body: `{"errors":[{"message":"Field 'customFieldValues' doesn't exist on type 'WorkItemWidgetCustomFields'"}]}`},
+		{name: "unrelated field unknown", want: "Field 'other' doesn't exist on type 'WorkItem'",
+			body: `{"errors":[{"message":"Field 'other' doesn't exist on type 'WorkItem'"}]}`},
+		{name: "custom field mentioned in other error", want: "WorkItemWidgetCustomFields is slow",
+			body: `{"errors":[{"message":"WorkItemWidgetCustomFields is slow"}]}`},
 		{name: "no project", body: `{"data":{"project":null}}`, notFound: true, want: `gitlab project "grp/proj"`},
 		{name: "no work item", body: `{"data":{"project":{"workItems":{"nodes":[]}}}}`, notFound: true, want: "gitlab work item grp/proj#7"},
 		{name: "not available", body: `{"data":null,"errors":[{"message":"` + resourceNotAvailable + `"}]}`, notFound: true},
@@ -152,6 +162,7 @@ func TestGetGitLabWorkItemFields_Errors(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, tc.notFound, forge.IsNotFound(err), err.Error())
 			assert.Equal(t, tc.denied, forge.IsForbidden(err), err.Error())
+			assert.Equal(t, tc.unsupported, forge.IsNotSupported(err), err.Error())
 			assert.Contains(t, err.Error(), tc.want)
 		})
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -264,6 +265,62 @@ func TestRunIssuesSetFields_GitLabLegacyAndCanonicalOverHTTP(t *testing.T) {
 		`mutation {"customFieldsWidget":[{"customFieldId":"gid://gitlab/Issuables::CustomField/1","numberValue":8},` +
 			`{"customFieldId":"gid://gitlab/Issuables::CustomField/2","textValue":"ready"}],"id":"gid://gitlab/WorkItem/42"}`,
 	}, results["legacy"])
+}
+
+// TestRunIssuesField_GitLabSchemaWithoutCustomFieldsOverHTTP drives the
+// real GitLab client against an instance whose GraphQL schema rejects the
+// custom field types: reading and writing visible fields exit with the
+// unsupported-capability code, while an unrelated GraphQL error does not.
+func TestRunIssuesField_GitLabSchemaWithoutCustomFieldsOverHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		message string
+		code    int
+	}{
+		{name: "unknown type", code: IssueOperationUnsupportedExitCode,
+			message: "No such type WorkItemWidgetCustomFields, so it can't be a fragment condition"},
+		{name: "unrelated error", code: 1, message: "Internal server error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				body, _ := json.Marshal(map[string]any{"errors": []map[string]string{{"message": tc.message}}})
+				_, _ = w.Write(body)
+			}))
+			defer srv.Close()
+			setIssueSourceEnv(t, "", "")
+			t.Setenv("FULLSEND_GITLAB_URL", srv.URL)
+			t.Setenv("GITLAB_TOKEN", "gl-token")
+
+			cfg := issuesFieldConfig{
+				trackerName:      trackerGitLab,
+				project:          "grp/proj",
+				number:           5,
+				fields:           []string{"Reach:number=8"},
+				testWriter:       &bytes.Buffer{},
+				testConfigReader: parseTestConfig(t, gitlabConnectionsConfig),
+			}
+			err := runIssuesSetFields(context.Background(), &cfg)
+			if tc.code == 1 {
+				require.Error(t, err)
+				var ec interface{ ExitCode() int }
+				assert.False(t, errors.As(err, &ec), "plain operational error")
+			} else {
+				assertExitCode(t, err, tc.code)
+			}
+			assert.Contains(t, err.Error(), tc.message)
+
+			cfg.fields = []string{"Reach"}
+			err = runIssuesGetFields(context.Background(), &cfg)
+			if tc.code != 1 {
+				assertExitCode(t, err, tc.code)
+			} else {
+				require.Error(t, err)
+			}
+			assert.Equal(t, 2, calls)
+		})
+	}
 }
 
 func TestNewGitLabFieldTrackerClient(t *testing.T) {

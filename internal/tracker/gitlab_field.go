@@ -65,7 +65,7 @@ func (c *GitLabFieldClient) GetIssueFields(ctx context.Context, project string, 
 	}
 	item, err := wc.GetGitLabWorkItemFields(ctx, project, number, !hidden)
 	if err != nil {
-		return nil, wrapNotFound(err)
+		return nil, wrapGitLabReadError(err)
 	}
 	ref := fmt.Sprintf("%s#%d", project, number)
 	results := make([]*FieldValue, len(specs))
@@ -135,7 +135,7 @@ func (c *GitLabFieldClient) SetIssueFields(ctx context.Context, project string, 
 	}
 	item, err := wc.GetGitLabWorkItemFields(ctx, project, number, !hidden)
 	if err != nil {
-		return nil, wrapNotFound(err)
+		return nil, wrapGitLabReadError(err)
 	}
 	if authorize != nil {
 		if err := authorize(item.ProjectPath); err != nil {
@@ -224,6 +224,17 @@ func setGitLabHiddenFields(ctx context.Context, wc forge.GitLabWorkItemFieldClie
 		results[i].Changed = true
 	}
 	return results, nil
+}
+
+// wrapGitLabReadError maps an error from reading a work item: a GitLab
+// instance without custom field support is reported as not supported, as
+// a work item without the custom fields widget is, and a missing work item
+// as not found.
+func wrapGitLabReadError(err error) error {
+	if forge.IsNotSupported(err) {
+		return fmt.Errorf("GitLab does not offer custom fields (custom fields need GitLab Premium or Ultimate 17.11 or later): %w: %w", err, ErrNotSupported)
+	}
+	return wrapNotFound(err)
 }
 
 // resolvedGitLabField is a FieldSpec resolved to the custom field of the

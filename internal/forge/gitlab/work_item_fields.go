@@ -37,8 +37,8 @@ func (e *GraphQLError) Error() string {
 	return "gitlab graphql: " + strings.Join(e.Messages, "; ")
 }
 
-// Unwrap returns the forge sentinel the error matches (forge.ErrNotFound
-// or forge.ErrForbidden), or nil.
+// Unwrap returns the forge sentinel the error matches (forge.ErrNotFound,
+// forge.ErrForbidden, or forge.ErrNotSupported), or nil.
 func (e *GraphQLError) Unwrap() error { return e.target }
 
 // notAvailable reports whether GitLab said the resource does not exist or
@@ -47,6 +47,35 @@ func (e *GraphQLError) notAvailable() bool {
 	for _, m := range e.Messages {
 		if strings.HasPrefix(m, resourceNotAvailable) {
 			return true
+		}
+	}
+	return false
+}
+
+// customFieldSchemaNames are the GraphQL types and fields the custom
+// fields query references. A GitLab instance whose schema predates custom
+// fields does not define them.
+var customFieldSchemaNames = []string{
+	"WorkItemWidgetCustomFields",
+	"WorkItemNumberFieldValue",
+	"WorkItemTextFieldValue",
+	"WorkItemSelectFieldValue",
+	"customFieldValues",
+}
+
+// customFieldsUnavailable reports whether GitLab rejected the query during
+// schema validation because it does not define the custom field types or
+// fields, as an instance without custom field support does. Other errors,
+// even ones that mention a custom field name, are not matched.
+func (e *GraphQLError) customFieldsUnavailable() bool {
+	for _, m := range e.Messages {
+		if !strings.Contains(m, "No such type") && !strings.Contains(m, "doesn't exist on type") {
+			continue
+		}
+		for _, name := range customFieldSchemaNames {
+			if strings.Contains(m, name) {
+				return true
+			}
 		}
 	}
 	return false
@@ -183,8 +212,13 @@ func (c *LiveClient) GetGitLabWorkItemFields(ctx context.Context, projectPath st
 		"iid":      strconv.Itoa(iid),
 	}, &data)
 	var gqlErr *GraphQLError
-	if errors.As(err, &gqlErr) && gqlErr.notAvailable() {
-		gqlErr.target = forge.ErrNotFound
+	if errors.As(err, &gqlErr) {
+		switch {
+		case gqlErr.notAvailable():
+			gqlErr.target = forge.ErrNotFound
+		case customFields && gqlErr.customFieldsUnavailable():
+			gqlErr.target = forge.ErrNotSupported
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read work item %s#%d: %w", projectPath, iid, err)
