@@ -1334,6 +1334,10 @@ earlier version of this guide, it has no marker: install reports it and
 leaves it untouched. Delete that file and re-run `repos install` to switch to
 the managed workflow.
 
+If you maintain your own direct caller, supply the same
+`FULLSEND_DISPATCH_SECRET` to its poll and record-check jobs. Set the secret
+again when reinstalling after `repos uninstall` removes it.
+
 **How this works:** In a scheduled run, the poll job queries Jira and sends
 each dispatch record to this workflow as a `workflow_dispatch` event, with the
 record and its signature as the `record` and `signature` inputs. The job's

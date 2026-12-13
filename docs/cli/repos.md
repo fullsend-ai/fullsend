@@ -771,6 +771,9 @@ Install does not provision credentials for that connection, and the
   repository has none (32 random bytes as hex) and keeps an existing one;
   `--dry-run` reports it as `would add`, and `repos uninstall` deletes it. The
   poll job receives selected token credentials or OAuth client credentials.
+  For a direct caller you maintain, supply the signing secret to the poll
+  and record-check jobs yourself. Set it again if you reinstall after
+  `repos uninstall` removes it.
   Install adds, updates, or removes the caller in the scaffold commit, so
   `--direct` and pull-request delivery apply to it as they do to the shim.
   When install manages the caller, it checks that its upstream ref contains

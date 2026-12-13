@@ -162,18 +162,41 @@ func usesJiraPollWorkflow(uses string) bool {
 	return strings.HasSuffix(path, "/reusable-poll-jira.yml") || strings.HasSuffix(path, "/"+scaffold.JiraPollDirectWorkflow)
 }
 
-// userJiraCallerOAuthUses returns the sorted, de-duplicated `uses` references
-// of a user-owned Jira poll caller's jobs that call Fullsend's reusable poll or
-// dispatch workflow, and reports whether every such job hands the OAuth client
-// credentials to it: the job inherits all secrets or names both. A caller that
-// does not parse, or has no such job, cannot be verified and reports false.
-func userJiraCallerOAuthUses(caller []byte) ([]string, bool) {
-	var wf struct {
-		Jobs map[string]struct {
-			Uses    string    `yaml:"uses"`
-			Secrets yaml.Node `yaml:"secrets"`
-		} `yaml:"jobs"`
+type jiraCallerWorkflow struct {
+	Jobs map[string]jiraCallerJob `yaml:"jobs"`
+}
+
+type jiraCallerJob struct {
+	Uses    string    `yaml:"uses"`
+	If      string    `yaml:"if"`
+	With    yaml.Node `yaml:"with"`
+	Secrets yaml.Node `yaml:"secrets"`
+}
+
+// checksJiraRecord recognizes the managed caller's check job when copied into
+// a user-owned caller. Its guard and input must refer to the same record so
+// the called workflow cannot fall back to polling Jira with no credentials.
+func (j jiraCallerJob) checksJiraRecord() bool {
+	path, _, _ := strings.Cut(j.Uses, "@")
+	if !strings.HasSuffix(path, "/"+reusableJiraPollWorkflowPath) ||
+		strings.TrimSpace(j.If) != "${{ inputs.record != '' }}" ||
+		j.Secrets.Kind != yaml.MappingNode || len(j.Secrets.Content) != 2 ||
+		j.Secrets.Content[0].Value != forge.SecretDispatch {
+		return false
 	}
+	var with struct {
+		Record string `yaml:"record"`
+	}
+	return j.With.Kind == yaml.MappingNode && j.With.Decode(&with) == nil &&
+		strings.TrimSpace(with.Record) == "${{ inputs.record }}"
+}
+
+// userJiraCallerOAuthUses returns the sorted, de-duplicated `uses` references
+// of a user-owned caller's Jira poll and dispatch jobs. It reports whether
+// every such job inherits secrets or names both OAuth credentials. A job that
+// only verifies a dispatch record uses the signing key instead.
+func userJiraCallerOAuthUses(caller []byte) ([]string, bool) {
+	var wf jiraCallerWorkflow
 	if err := yaml.Unmarshal(caller, &wf); err != nil {
 		return nil, false
 	}
@@ -181,6 +204,9 @@ func userJiraCallerOAuthUses(caller []byte) ([]string, bool) {
 	var uses []string
 	for _, job := range wf.Jobs {
 		if !usesJiraPollWorkflow(job.Uses) && !strings.Contains(job.Uses, "reusable-dispatch.yml") {
+			continue
+		}
+		if job.checksJiraRecord() {
 			continue
 		}
 		if !jiraJobForwardsOAuth(job.Secrets) {
@@ -278,20 +304,16 @@ func checkUserJiraCallerAuthorizationEnv(ctx context.Context, d convergeDiscover
 }
 
 // userJiraCallerPollUses returns the sorted, de-duplicated `uses` references
-// of a user-owned caller's jobs that call the reusable Jira poll workflow. A
-// caller that does not parse returns none.
+// of a user-owned caller's jobs that poll Jira. Record checks do not load the
+// authorization lists. A caller that does not parse returns none.
 func userJiraCallerPollUses(caller []byte) []string {
-	var wf struct {
-		Jobs map[string]struct {
-			Uses string `yaml:"uses"`
-		} `yaml:"jobs"`
-	}
+	var wf jiraCallerWorkflow
 	if err := yaml.Unmarshal(caller, &wf); err != nil {
 		return nil
 	}
 	var uses []string
 	for _, job := range wf.Jobs {
-		if usesJiraPollWorkflow(job.Uses) && !slices.Contains(uses, job.Uses) {
+		if usesJiraPollWorkflow(job.Uses) && !job.checksJiraRecord() && !slices.Contains(uses, job.Uses) {
 			uses = append(uses, job.Uses)
 		}
 	}
@@ -364,17 +386,12 @@ func jiraJobUnforwarded(secrets yaml.Node, names []string) []string {
 // or does not parse, returns none: only its owner knows what its
 // environment sets.
 func userJiraCallerUnforwarded(caller []byte, names []string) (missing []string, calls bool) {
-	var wf struct {
-		Jobs map[string]struct {
-			Uses    string    `yaml:"uses"`
-			Secrets yaml.Node `yaml:"secrets"`
-		} `yaml:"jobs"`
-	}
+	var wf jiraCallerWorkflow
 	if err := yaml.Unmarshal(caller, &wf); err != nil {
 		return nil, false
 	}
 	for _, job := range wf.Jobs {
-		if !usesJiraPollWorkflow(job.Uses) {
+		if !usesJiraPollWorkflow(job.Uses) || job.checksJiraRecord() {
 			continue
 		}
 		calls = true

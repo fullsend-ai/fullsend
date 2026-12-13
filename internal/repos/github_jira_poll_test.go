@@ -439,6 +439,9 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 	const dispatchUses = "    uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@main\n"
 	const oauthSecrets = "    secrets:\n      FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}\n      FULLSEND_JIRA_CLIENT_SECRET: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}\n"
 	forwarding := userJiraCaller + "jobs:\n  poll:\n" + pollUses + oauthSecrets
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "main"}, false, true, nil, true)
+	require.NoError(t, err)
+	userDirect := strings.Replace(string(managed), scaffold.JiraPollCallerMarker+"\n", "", 1)
 	tests := []struct {
 		name    string
 		caller  string
@@ -447,6 +450,7 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 		// upstream overrides the content served for both Fullsend reusable
 		// workflows at @main; local is served from the caller's own repo.
 		upstream string
+		dispatch string // overrides only the dispatch workflow at @main
 		local    string
 	}{
 		{name: "token-only caller rejected for OAuth", caller: userJiraCaller + "jobs:\n  poll:\n" + pollUses + "    secrets:\n      FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}\n", cfg: oauth, wantErr: "does not forward"},
@@ -454,6 +458,10 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 		{name: "forwarding caller accepted", caller: forwarding, cfg: oauth},
 		{name: "inherit accepted", caller: userJiraCaller + "jobs:\n  poll:\n" + pollUses + "    secrets: inherit\n", cfg: oauth},
 		{name: "forwarding in both poll and dispatch accepted", caller: userJiraCaller + "jobs:\n  poll:\n" + pollUses + oauthSecrets + "  dispatch:\n" + dispatchUses + oauthSecrets, cfg: oauth},
+		{name: "user-owned copy of the direct caller accepted", caller: userDirect, cfg: oauth},
+		{name: "direct caller with a pre-OAuth dispatch pin rejected", caller: userDirect, cfg: oauth, dispatch: jiraPreOAuthWorkflowFixture, wantErr: "does not declare"},
+		{name: "unguarded record input can fall back to polling", caller: strings.Replace(userDirect, "    if: ${{ inputs.record != '' }}\n", "", 1), cfg: oauth, wantErr: "does not forward"},
+		{name: "guarded check that passes an empty record can poll", caller: strings.Replace(userDirect, "      record: ${{ inputs.record }}\n", "      record: ''\n", 1), cfg: oauth, wantErr: "does not forward"},
 		{name: "forwarding in only the poll job rejected", caller: userJiraCaller + "jobs:\n  poll:\n" + pollUses + oauthSecrets + "  dispatch:\n" + dispatchUses + "    secrets:\n      FULLSEND_JIRA_TOKEN: x\n", cfg: oauth, wantErr: "does not forward"},
 		{name: "names only in comments rejected", caller: userJiraCaller + "# FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET\njobs:\n  poll:\n" + pollUses + "    secrets:\n      FULLSEND_JIRA_TOKEN: x\n", cfg: oauth, wantErr: "does not forward"},
 		{name: "inherit on an unrelated job rejected", caller: userJiraCaller + "jobs:\n  other:\n    uses: ./.github/workflows/other.yml\n    secrets: inherit\n  poll:\n" + pollUses + "    secrets:\n      FULLSEND_JIRA_TOKEN: x\n", cfg: oauth, wantErr: "does not forward"},
@@ -479,7 +487,12 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 				upstream = tt.upstream
 			}
 			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@main"] = []byte(upstream)
-			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableDispatchWorkflowPath+"@main"] = []byte(upstream)
+			dispatch := upstream
+			if tt.dispatch != "" {
+				dispatch = tt.dispatch
+			}
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableDispatchWorkflowPath+"@main"] = []byte(dispatch)
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraDirectPollWorkflowPath+"@main"] = []byte(jiraDirectPollWorkflowFixture)
 			if tt.local != "" {
 				fc.FileContents["acme/api/.github/workflows/reusable-poll-jira.yml"] = []byte(tt.local)
 			}
@@ -694,6 +707,16 @@ func TestConverge_GitHubJiraPoll_WarnsAboutListVariableItCannotForward(t *testin
 				}
 			})
 		}
+	})
+
+	t.Run("user-owned copy of the direct caller", func(t *testing.T) {
+		managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v1.0.0"}, false, false, scaffold.JiraAuthorizationSecrets, true)
+		require.NoError(t, err)
+		fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken))
+		fc.FileContents[jiraCallerKey] = []byte(strings.Replace(string(managed), scaffold.JiraPollCallerMarker+"\n", "", 1))
+		cr, _, warnings := runJiraConvergeWarnings(t, fc, jiraAuthFromEnvConfig, nil)
+		require.NoError(t, cr.Error)
+		assert.Empty(t, warnings, "the record check needs no Jira authorization lists")
 	})
 }
 
