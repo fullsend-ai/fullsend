@@ -106,6 +106,7 @@ STUB
 #   pct100     100% displayed but blocks and inodes still available
 #   exhausted  nothing available
 #   dash-inodes  df -Pi reports "-" for every inode figure (Btrfs-style)
+#   zero-inodes  GNU df -Pi on Btrfs: "0 0 0 -" for the inode figures
 cat > "${SHIM_DIR}/df" <<'STUB'
 #!/usr/bin/env bash
 [[ "$#" -eq 2 ]] || exit 2
@@ -125,6 +126,13 @@ case "${TEST_DF_MODE:-}" in
   dash-inodes)
     if [[ "${1}" == "-Pi" ]]; then
       printf '/dev/test - - - - %s\n' "${2}"
+    else
+      printf '/dev/test 100 1 99 1%% %s\n' "${2}"
+    fi
+    ;;
+  zero-inodes)
+    if [[ "${1}" == "-Pi" ]]; then
+      printf '/dev/test 0 0 0 - %s\n' "${2}"
     else
       printf '/dev/test 100 1 99 1%% %s\n' "${2}"
     fi
@@ -422,6 +430,34 @@ if [[ "${RUN_RC}" -eq 0 ]] \
   pass "diagnose treats Btrfs dynamic inode accounting as ok and can report HEALTHY"
 else
   fail "diagnose mishandled Btrfs inode output (rc=${RUN_RC}): ${RUN_OUT}; $(cat "${diag_file}" 2>/dev/null)"
+fi
+
+# Diagnose: GNU df reports "0 0 0 -" inode figures on Btrfs.
+setup_case valid
+echo inactive > "${CASE_STATE}/service-state"
+run_diagnose env TEST_DF_MODE=zero-inodes TEST_FS_TYPE=btrfs
+diag_file="${CASE_STATE}/bundle/fullsend-gitlab-runner-01/diagnostics.txt"
+if [[ "${RUN_RC}" -eq 0 ]] \
+  && grep -Fxq 'ROOT_INODES=ok' "${diag_file}" \
+  && grep -Fxq 'GRAPHROOT_INODES=ok' "${diag_file}" \
+  && grep -Fxq 'DISK_FULL=no' "${diag_file}" \
+  && grep -Fxq 'FINDING=HEALTHY' "${diag_file}"; then
+  pass "diagnose treats zero-count Btrfs inode output as ok and can report HEALTHY"
+else
+  fail "diagnose mishandled zero-count Btrfs inode output (rc=${RUN_RC}): ${RUN_OUT}; $(cat "${diag_file}" 2>/dev/null)"
+fi
+
+# Diagnose: zero inode counts on a non-Btrfs filesystem stay unknown.
+setup_case valid
+echo inactive > "${CASE_STATE}/service-state"
+run_diagnose env TEST_DF_MODE=zero-inodes TEST_FS_TYPE=ext2/ext3
+diag_file="${CASE_STATE}/bundle/fullsend-gitlab-runner-01/diagnostics.txt"
+if [[ "${RUN_RC}" -eq 0 ]] \
+  && grep -Fxq 'GRAPHROOT_INODES=unknown' "${diag_file}" \
+  && grep -Fxq 'FINDING=REVIEW' "${diag_file}"; then
+  pass "diagnose keeps unknown for zero inode counts on a non-Btrfs filesystem"
+else
+  fail "diagnose accepted zero inode counts on a non-Btrfs filesystem (rc=${RUN_RC}): ${RUN_OUT}; $(cat "${diag_file}" 2>/dev/null)"
 fi
 
 # Diagnose: "-" inode figures on a non-Btrfs filesystem stay unknown.

@@ -344,8 +344,8 @@ esac
 # check is "unknown", never "ok". Exhaustion comes from the available count
 # (column 4), not the utilization percentage: GNU df rounds the percentage up,
 # so a filesystem with free space left can display 100%. Btrfs allocates inodes
-# dynamically and df -Pi reports "-" for its inode figures; that is "ok" only
-# after stat confirms the filesystem type is btrfs.
+# dynamically and df -Pi reports "-" (or, on GNU df, "0 0 0 -") for its inode
+# figures; that is "ok" only after stat confirms the filesystem type is btrfs.
 disk_check_state() {
   local df_flags="$1" filesystem="$2" as_runner="$3" df_output df_rc total avail
   local fs_type fs_type_rc
@@ -370,7 +370,9 @@ disk_check_state() {
     else
       echo "ok"
     fi
-  elif [[ "${df_flags}" == "-Pi" && "${total}" == "-" && "${avail}" == "-" ]]; then
+  elif [[ "${df_flags}" == "-Pi" && \
+          ( ( "${total}" == "-" && "${avail}" == "-" ) || \
+            ( "${total}" == "0" && "${avail}" == "0" ) ) ]]; then
     fs_type="$("${as_user[@]}" stat -f -c '%T' -- "${filesystem}" 2>/dev/null)"
     fs_type_rc=$?
     if [[ "${fs_type_rc}" -eq 0 && "${fs_type}" == "btrfs" ]]; then
