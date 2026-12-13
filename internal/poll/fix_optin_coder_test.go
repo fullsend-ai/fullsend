@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// TestFixOptInCoderAuthoredMRDispatchesLabelFree is the #7421 coder half
+// TestFixOptIn_CoderAuthoredMRDispatchesLabelFree is the #7421 coder half
 // of the fullsend-fix opt-in gate: a changes-requested marker on an MR
 // authored by the configured fullsend coder identity dispatches fix with
 // no fullsend-fix label — GitHub's out-of-the-box behaviour, so the
@@ -16,7 +16,7 @@ import (
 // classify the author as the coder from the registered Coder ID; without
 // it the gate fails closed for every author (see the locked
 // non-coder-bot test).
-func TestFixOptInCoderAuthoredMRDispatchesLabelFree(t *testing.T) {
+func TestFixOptIn_CoderAuthoredMRDispatchesLabelFree(t *testing.T) {
 	for _, mode := range []struct {
 		name string
 		f    func(t *testing.T)
@@ -67,7 +67,7 @@ func TestFixOptInCoderAuthoredMRDispatchesLabelFree(t *testing.T) {
 	}
 }
 
-// TestFixOptInClassifiesAuthorKindOnTheWire pins the classification the
+// TestFixOptIn_ClassifiesAuthorKindOnTheWire pins the classification the
 // poller writes into state.change_proposal.author_kind (#7421): the
 // bot/human values the gate treats alike plus the coder value exempt
 // from the label gate, asserted on the dispatched pipeline payload's
@@ -77,7 +77,7 @@ func TestFixOptInCoderAuthoredMRDispatchesLabelFree(t *testing.T) {
 // counts, which are identical for bot, human and unknown authors). The
 // fourth class — unknown, carried by the omitempty wire form as an
 // absent key — is pinned by the unknown-author test below.
-func TestFixOptInClassifiesAuthorKindOnTheWire(t *testing.T) {
+func TestFixOptIn_ClassifiesAuthorKindOnTheWire(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		author UserRef
@@ -122,14 +122,14 @@ func TestFixOptInClassifiesAuthorKindOnTheWire(t *testing.T) {
 	}
 }
 
-// TestFixOptInUnknownCoderConfigFailsClosed pins the fail-closed default
+// TestFixOptIn_UnknownCoderConfigFailsClosed pins the fail-closed default
 // for the unconfigured edge: with no registered Coder identity configured, an
 // MR authored by a bot IS the coder as far as any installation can tell —
 // yet the gate still requires the opt-in label, because an unconfigured
 // coder identity must fail closed for the coder rather than fail open for
 // everyone. This is the older-job-script behaviour until the poll job
 // exports FULLSEND_GITLAB_CODER_USER_ID.
-func TestFixOptInUnknownCoderConfigFailsClosed(t *testing.T) {
+func TestFixOptIn_UnknownCoderConfigFailsClosed(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	seedOptInMarker(mc, distinctCoder, nil, now)
@@ -148,7 +148,7 @@ func TestFixOptInUnknownCoderConfigFailsClosed(t *testing.T) {
 	}
 }
 
-// TestFixOptInUnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire drives the
+// TestFixOptIn_UnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire drives the
 // producer side of mrAuthorKind's unknown branch end to end: every other
 // fixture seeds a nonzero author ID, so nothing exercises the poller through
 // the mrAuthorID == 0 return the router fails closed on. An MR whose author
@@ -160,7 +160,7 @@ func TestFixOptInUnknownCoderConfigFailsClosed(t *testing.T) {
 // Count-based coverage could not see a poller drift here: dispatch counts
 // match for bot, human and unknown authors alike, so the absent key is what
 // pins the producer.
-func TestFixOptInUnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire(t *testing.T) {
+func TestFixOptIn_UnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		labels []string
