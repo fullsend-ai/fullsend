@@ -682,13 +682,10 @@ func (c *LiveClient) postInlineComments(ctx context.Context, proj string, number
 			fetched, err := c.getMergeRequestDiffRefs(ctx, proj, number)
 			if err == nil {
 				refs = fetched
-			} else if forge.IsTransient(err) {
-				// A transient failure here (5xx, rate limit, network) would
-				// otherwise silently downgrade every inline discussion in
-				// this batch to a note with no diagnostic trail. Non-transient
-				// errors (e.g. 404 in test stubs) continue to fall back
-				// silently, matching postDiffDiscussion's own error handling
-				// below.
+			} else {
+				// No error here is an expected fallback trigger, and every one
+				// downgrades the whole batch of inline discussions to notes, so
+				// always leave a diagnostic trail.
 				log.Printf("get merge request !%d diff refs failed, falling back to notes: %v", number, err)
 			}
 			break
@@ -699,13 +696,12 @@ func (c *LiveClient) postInlineComments(ctx context.Context, proj string, number
 		if rc.Line > 0 && refs.usable(commitSHA) {
 			if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
 				continue
-			} else if forge.IsTransient(err) {
-				// A 4xx here means GitLab rejected the diff position,
-				// which is an expected, silent fallback case handled by
-				// the note path below. forge.IsTransient(err) instead
-				// means a 5xx, rate limit, or network failure — that may
-				// indicate a systemic Discussions API problem, so log it
-				// rather than letting it degrade unnoticed to a note.
+			} else if apiErr := (*APIError)(nil); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+				// Only a 400 (GitLab rejecting the diff position) is the
+				// expected, silent fallback. Everything else — 401/403/429,
+				// 5xx, network or decode failures — is logged before the
+				// note path below. forge.IsTransient and
+				// forge.IsDefinitiveRejection are both too coarse here.
 				log.Printf("post diff discussion on !%d (%s:%d) failed, falling back to note: %v", number, rc.Path, rc.Line, err)
 			}
 		}
