@@ -1130,14 +1130,16 @@ func TestRunCommentsDoNotCapOutLabelAdd(t *testing.T) {
 	mc.searchResult = []jira.Issue{idleTestIssue(123, now.Add(-48*time.Hour), now.Add(-time.Minute))}
 	setLastCheck(mc, "PROJ-123", "acme", "platform", lastCheck)
 	author := jira.User{AccountID: "u1", AccountType: "atlassian"}
+	commenter := jira.User{AccountID: "commenter", AccountType: "atlassian"}
+	newestComment := now.Add(-20 * time.Second)
 	// The comments are listed before the changelog, so without the drop
 	// they would fill the cap ahead of the label add.
 	for i := range maxEventsPerIssue + 25 {
 		mc.comments["PROJ-123"] = append(mc.comments["PROJ-123"], jira.Comment{
 			ID:      fmt.Sprintf("%d", i),
 			Body:    "/fs-triage go",
-			Created: now.Add(-time.Duration(i+2) * time.Second).Format(jiraTimeLayout),
-			Author:  author,
+			Created: newestComment.Add(-time.Duration(i) * time.Second).Format(jiraTimeLayout),
+			Author:  commenter,
 		})
 	}
 	labelAt := now.Add(-time.Minute)
@@ -1159,8 +1161,11 @@ func TestRunCommentsDoNotCapOutLabelAdd(t *testing.T) {
 	if strings.Contains(logs.String(), "capping dispatch") {
 		t.Errorf("comments counted toward the per-issue cap:\n%s", logs)
 	}
-	if got := storedLastCheckAt(t, mc, "PROJ-123"); got.Before(labelAt) {
-		t.Errorf("lastCheck = %v, want moved past the label add at %v", got, labelAt)
+	if mc.userGroupsCalls[commenter.AccountID] != 0 {
+		t.Error("looked up the commenter's role")
+	}
+	if got := storedLastCheckAt(t, mc, "PROJ-123"); !got.Equal(newestComment) {
+		t.Errorf("lastCheck = %v, want newest comment at %v", got, newestComment)
 	}
 }
 

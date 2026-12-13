@@ -33,20 +33,17 @@ import (
 )
 
 const (
-	// prefix starts every label. The tool's agent matches every label add,
-	// whatever the label says.
-	prefix = "fs-triage-"
-	// maxLabel is the number of code points of the longest label the tool
-	// adds: the most a comment body carried on the GitHub target.
-	maxLabel = 4096
+	triggerLabel   = "fs-triage"
+	maxLabelRunes  = 255
+	maxFillerRunes = 4096
 )
 
-// batchCase describes the Jira content of one case. Every issue holds one
-// label add of the prefix followed by filler.
+// batchCase describes the Jira content of one case. Every issue starts with
+// filler labels and gets one trigger label add.
 type batchCase struct {
 	about  string
 	issues int    // more than a cycle can take
-	filler string // one code point, repeated after the prefix
+	filler string // one code point, repeated in the filler labels
 	// fillerLen is the number of filler code points, or -1 for the most that
 	// still lets a cycle take the record limit.
 	fillerLen int
@@ -61,15 +58,15 @@ var cases = map[string]batchCase{
 	},
 	"size": {
 		about:     "the largest plain-text records, up to the size limit",
-		issues:    60,
+		issues:    100,
 		filler:    "a",
-		fillerLen: maxLabel - len(prefix),
+		fillerLen: maxFillerRunes,
 	},
 	"wide": {
 		about:     "the largest records of three-byte characters, up to the size limit",
 		issues:    60,
 		filler:    "語",
-		fillerLen: maxLabel - len(prefix),
+		fillerLen: maxFillerRunes,
 	},
 }
 
@@ -120,10 +117,10 @@ func build(name, targetRepo, out string) (int, error) {
 		return runCycle(c, c.fillerLen, targetRepo, out)
 	}
 
-	// Find the longest label with which a cycle still takes the record
-	// limit: a longer one makes the size limit stop the cycle first.
+	// Find the most label filler with which a cycle still takes the record
+	// limit. More filler makes the size limit stop the cycle first.
 	limit := config.MaxJiraPollMaxDispatchesPerCycle
-	lo, hi := 0, maxLabel-len(prefix)
+	lo, hi := 0, maxFillerRunes
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
 		records, err := runCycle(c, mid, targetRepo, out)
@@ -146,11 +143,19 @@ func runCycle(c batchCase, fillerLen int, targetRepo, out string) (int, error) {
 	srv, state := jiramock.NewServer()
 	defer srv.Close()
 
-	label := prefix + strings.Repeat(c.filler, fillerLen)
+	// Use state labels for padding so only the trigger label has a transition.
+	var padding []string
+	for fillerLen > 0 {
+		prefix := fmt.Sprintf("pad-%02d-", len(padding))
+		n := min(fillerLen, maxLabelRunes-len(prefix))
+		padding = append(padding, prefix+strings.Repeat(c.filler, n))
+		fillerLen -= n
+	}
 	for i := 1; i <= c.issues; i++ {
 		key := fmt.Sprintf("PROJ-%d", i)
 		state.AddIssue(key, nil)
-		state.AddLabelChange(key, label)
+		state.SetIssueLabels(key, append([]string(nil), padding...))
+		state.AddLabelChange(key, triggerLabel)
 	}
 
 	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
