@@ -103,18 +103,7 @@ func (m *Matcher) RefusedAgents(event *normevent.Event) ([]string, error) {
 		(event.Actor.RoleVerified != nil && !*event.Actor.RoleVerified) {
 		return nil, nil
 	}
-	var allowed, refused []harnessdispatch.TriggeredHarness
-	for _, h := range m.Candidates {
-		role := ""
-		if h.Harness != nil {
-			role = h.Harness.Role
-		}
-		if harnessdispatch.IsHarnessAuthorizedWith(event, role, m.Auth) {
-			allowed = append(allowed, h)
-		} else {
-			refused = append(refused, h)
-		}
-	}
+	allowed, refused := harnessdispatch.PartitionAuthorizedHarnessesWith(m.Candidates, event, m.Auth)
 	// MatchHarnesses also reports a refused agent's trigger that fails to
 	// evaluate, which Match, evaluating only allowed agents, never sees.
 	matched, err := harnessdispatch.MatchHarnesses(refused, event)
