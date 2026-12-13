@@ -202,6 +202,16 @@ func TestApplyIssueFromURL_InstanceMismatch(t *testing.T) {
 			url:    "https://jira.example.com/browse/OPS-2",
 		},
 		{
+			name:   "jira URL whose context path differs only in case",
+			config: jiraContextPathConfig,
+			url:    "https://jira.example.com/JIRA/browse/OPS-2",
+		},
+		{
+			name: "gitlab URL whose relative URL root differs only in case",
+			env:  map[string]string{"CI_SERVER_URL": "https://git.example.com/gitlab"},
+			url:  "https://git.example.com/GitLab/grp/proj/-/issues/1",
+		},
+		{
 			name: "github enterprise URL while the client uses github.com",
 			url:  "https://ghe.example.com/corp/app/issues/3",
 		},
@@ -386,6 +396,19 @@ func TestIssuesCmds_FromURLReplacesNumber(t *testing.T) {
 	err := c.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "[number from-url] is required")
+}
+
+func TestIssuesCmds_FromURLRejectsExplicitNonPositiveNumber(t *testing.T) {
+	clearForgeURLEnv(t)
+	for _, number := range []string{"0", "-3"} {
+		c := newIssuesGetCmd()
+		c.SetArgs([]string{"--from-url", "https://github.com/acme/widgets/issues/42", "--number", number})
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		err := c.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "--number must be a positive integer, got "+number)
+	}
 }
 
 func TestRunIssuesGet_FromURL(t *testing.T) {

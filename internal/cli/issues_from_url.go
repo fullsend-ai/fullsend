@@ -79,6 +79,22 @@ type issueTargetFlags struct {
 func addFromURLFlag(cmd *cobra.Command, target *string) {
 	cmd.Flags().StringVar(target, "from-url", "", fromURLFlagUsage)
 	cmd.MarkFlagsOneRequired("number", "from-url")
+	// An explicit --number 0 (or negative) is indistinguishable from an
+	// omitted --number once parsed, so the URL's number would silently
+	// replace it. Reject it here, where Changed is known, with the same
+	// error the commands give without --from-url.
+	prev := cmd.PreRunE
+	cmd.PreRunE = func(c *cobra.Command, args []string) error {
+		if c.Flags().Changed("number") && c.Flags().Changed("from-url") {
+			if n, err := c.Flags().GetInt("number"); err == nil && n <= 0 {
+				return fmt.Errorf("--number must be a positive integer, got %d", n)
+			}
+		}
+		if prev != nil {
+			return prev(c, args)
+		}
+		return nil
+	}
 }
 
 // applyIssueFromURL resolves fromURL (when set) and returns the target it
@@ -265,7 +281,8 @@ func instanceMismatch(trackerName, rawURL, instance, setting string) error {
 
 // stripInstancePath reports whether u is on the instance at instanceURL
 // (same scheme, host and effective port, and under its path) and returns
-// u's path segments below the instance path.
+// u's path segments below the instance path. The path is compared exactly
+// (case-sensitively); only the scheme and host ignore case.
 func stripInstancePath(u *url.URL, instanceURL string) ([]string, bool) {
 	inst, err := url.Parse(strings.TrimSpace(instanceURL))
 	if err != nil || inst.Host == "" || !sameOrigin(u, inst) {
@@ -280,7 +297,8 @@ func stripInstancePath(u *url.URL, instanceURL string) ([]string, bool) {
 		return nil, false
 	}
 	for i, s := range root {
-		if !strings.EqualFold(segments[i], s) {
+		// URL paths are case-sensitive, unlike the scheme and host.
+		if segments[i] != s {
 			return nil, false
 		}
 	}
