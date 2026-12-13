@@ -22,20 +22,6 @@ func gitlabCycleOptions(d RecordDispatcher) Options {
 	return opts
 }
 
-// lastCheckSet reports, for each key, whether p's lastCheck is set.
-func lastCheckSet(t *testing.T, p *Poller, keys ...string) map[string]bool {
-	t.Helper()
-	set := make(map[string]bool, len(keys))
-	for _, key := range keys {
-		got, err := p.readLastCheck(context.Background(), key)
-		if err != nil {
-			t.Fatalf("read lastCheck for %s: %v", key, err)
-		}
-		set[key] = !got.IsZero()
-	}
-	return set
-}
-
 // On the GitLab target, max_dispatches_per_cycle stops a cycle with issues
 // waiting: with a limit of 3 and five active issues, only the first three
 // issues' records are dispatched and committed, the other two are neither
