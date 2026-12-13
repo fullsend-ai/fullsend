@@ -103,13 +103,19 @@ func ValidateSlotClean(w *world.World) error {
 	return nil
 }
 
-// cleanupContextTimeout bounds the guarded cleanup mutations and gates
-// each ownership check at entry (a check is refused before it starts
-// once the cleanup context is done); the cleanup-time preparatory reads
-// — the reaction notifications probe, the owners-auth and dispatch
-// config reads — still run unbounded, a declared follow-up. Cleanup
-// detaches from the scenario's context (see CleanupScenario), so it
-// needs its own ceiling: a normal scenario's cleanup finishes in
+// cleanupContextTimeout bounds the whole cleanup: the guarded cleanup
+// mutations, each ownership check at entry (a check is refused before
+// it starts once the cleanup context is done), and the cleanup-time
+// preparatory forge reads the mutations prepare — the reaction
+// notifications probe, the owners-auth, dispatch (kill-switch) and
+// runtime / allowed-resources / agents config reads — which run on
+// the cleanup context, so a hanging forge read is cut at the same
+// ceiling instead of holding the After hook past its bound (a read
+// cut there fails its guarded step, logged, fail-closed; the reaction
+// probe, cut there, reads as no reactions and skips the disable
+// silently).
+// Cleanup detaches from the scenario's context (see CleanupScenario),
+// so it needs its own ceiling: a normal scenario's cleanup finishes in
 // seconds, and the bound — well under the behaviour suite's per-attempt
 // go test timeout — is a hang ceiling that exists so detached cleanup
 // cannot run forever when a forge hangs, not an above-worst-case
@@ -430,7 +436,7 @@ func CleanupScenario(ctx context.Context, w *world.World) {
 	// --- Reaction notification cleanup ---
 	// Disable reaction notifications so the next scenario on this slot
 	// is not affected by sticky config state.
-	if reactionsEnabledInConfig(w) {
+	if reactionsEnabledInConfig(ctx, w) {
 		if err := verifyLease(ctx, w); err != nil {
 			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
 		} else if err := DisableReactionNotifications(ctx, w); err != nil {

@@ -58,10 +58,12 @@ func givenReactionsEnabled(w *world.World) error {
 
 // DisableReactionNotifications removes the status_notifications from
 // the enrolled repo's config.yaml. Exported so CleanupScenario can
-// call it during scenario teardown.
+// call it during scenario teardown. The preparatory config read runs
+// on ctx — cleanup's own bounded context — so a hung forge read is
+// cut at the cleanup ceiling instead of holding the After hook.
 func DisableReactionNotifications(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -117,13 +119,17 @@ func thenIssueDoesNotHaveReaction(w *world.World, content string) error {
 }
 
 // reactionsEnabledInConfig checks if status_notifications.reaction is
-// set in the repo config. Used by cleanup to decide whether to reset.
-func reactionsEnabledInConfig(w *world.World) bool {
+// set in the repo config. Used by cleanup to decide whether to reset;
+// the probe reads on ctx — cleanup's own bounded context — so a hung
+// forge read is cut at the cleanup ceiling instead of holding the
+// After hook (a failed read reports no reactions, leaving the disable
+// to the scenario that owns the slot next).
+func reactionsEnabledInConfig(ctx context.Context, w *world.World) bool {
 	if w.SCM == nil || w.Org == "" || w.RepoName == "" {
 		return false
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return false
 	}
