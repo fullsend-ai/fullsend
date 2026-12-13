@@ -285,14 +285,6 @@ func TestRunIssuesField_ExitCodes(t *testing.T) {
 }
 
 func TestRunIssuesField_Unsupported(t *testing.T) {
-	for _, run := range []func(context.Context, *issuesFieldConfig) error{runIssuesGetFields, runIssuesSetFields} {
-		cfg := issuesFieldConfig{trackerName: trackerGitLab, project: "acme/widgets", number: 5, fields: []string{"Reach:number=1", "Notes:string=x"}}
-		err := run(context.Background(), &cfg)
-		assertNotIssueTargetDenied(t, err)
-		assert.True(t, tracker.IsNotSupported(err))
-		assertExitCode(t, err, IssueOperationUnsupportedExitCode)
-		assert.Contains(t, err.Error(), "only jira and github are implemented")
-	}
 	// A Jira client without the Fielder capability is unsupported too.
 	cfg := issuesFieldConfig{trackerName: trackerJira, project: "PROJ", number: 5, fields: []string{"Reach"}, testClient: nonFielderClient{}}
 	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
@@ -301,6 +293,9 @@ func TestRunIssuesField_Unsupported(t *testing.T) {
 	cfg = issuesFieldConfig{trackerName: trackerGitHub, project: "acme/widgets", number: 5, fields: []string{"Reach"}, testClient: tracker.NewForgeClient(forge.NewFakeClient())}
 	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
 	cfg = issuesFieldConfig{trackerName: trackerGitHub, project: "acme/widgets", number: 5, fields: []string{"Reach"}, githubProject: "acme/3", testClient: nonFielderClient{}}
+	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
+	// A GitLab client without the Fielder capability is unsupported too.
+	cfg = issuesFieldConfig{trackerName: trackerGitLab, project: "acme/widgets", number: 5, fields: []string{"Reach"}, testClient: nonFielderClient{}}
 	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
 }
 

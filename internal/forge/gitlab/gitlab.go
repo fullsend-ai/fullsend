@@ -199,8 +199,12 @@ func (c *LiveClient) do(ctx context.Context, method, path string, body any) (*ht
 // request exactly once, for callers whose request is not safe to repeat after
 // an ambiguous outcome (for example a DELETE whose response was lost).
 func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body any, attempts int) (*http.Response, error) {
-	reqURL := c.apiURL(path)
+	return c.send(ctx, method, c.apiURL(path), "/api/v4", path, body, attempts)
+}
 
+// send makes the request to reqURL with the retry policy of doAttempts.
+// path names the request in errors, and logPrefix+path in the request log.
+func (c *LiveClient) send(ctx context.Context, method, reqURL, logPrefix, path string, body any, attempts int) (*http.Response, error) {
 	var bodyData []byte
 	if body != nil {
 		var err error
@@ -231,7 +235,7 @@ func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body a
 		if err == nil {
 			status = resp.StatusCode
 		}
-		logRequest(ctx, method, path, status)
+		logRequest(ctx, method, logPrefix+path, status)
 		if err != nil {
 			if isTransientError(err) && isIdempotent(method) && attempt < attempts-1 {
 				delay := retryDelay(nil, attempt)

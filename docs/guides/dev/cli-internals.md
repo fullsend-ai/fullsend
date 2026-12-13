@@ -246,14 +246,14 @@ fullsend
 │   │   ├── --component <name>               #     Component to remove, matched exactly
 │   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
-│   ├── get-fields                           #   Print typed issue fields as JSON, several per call (jira, github; gitlab exits 14)
-│   │   ├── --tracker <tracker>              #     Tracker backend: jira or github
-│   │   ├── --project <key>                  #     Jira project key, or GitHub owner/repo
+│   ├── get-fields                           #   Print typed issue fields as JSON, several per call (jira, github, gitlab)
+│   │   ├── --tracker <tracker>              #     Tracker backend: jira, github, or gitlab
+│   │   ├── --project <key|path>             #     Jira project key, GitHub owner/repo, or GitLab full project path
 │   │   ├── --number <int>                   #     Issue number
 │   │   ├── --field <spec>                   #     NAME or NAME:TYPE (repeatable); string, number, or date (default: the field's own type)
-│   │   ├── --hidden                         #     Use hidden storage for every field (Jira issue entity property; GitHub issue body block)
+│   │   ├── --hidden                         #     Use hidden storage for every field (Jira issue entity property; GitHub issue body block; GitLab description block)
 │   │   ├── --github-project <owner/n>       #     GitHub only: use this project's fields instead of native issue fields
-│   │   ├── --token <token>                  #     GitHub token override; rejected for Jira (runner credentials)
+│   │   ├── --token <token>                  #     GitHub or GitLab token override; rejected for Jira (runner credentials)
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
 │   ├── set-fields                           #   Set typed issue fields, several per call, keeping the others (idempotent); exit 15 undefined, 16 invalid
 │   │   └── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
@@ -1143,7 +1143,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
-| `internal/cli/issues_field.go` | ~540 | `fullsend issues get-fields` and `set-fields` (Jira and GitHub): typed multi-field reads and idempotent writes through `tracker.Fielder`, `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
+| `internal/cli/issues_field.go` | ~570 | `fullsend issues get-fields` and `set-fields` (Jira, GitHub, and GitLab): typed multi-field reads and idempotent writes through `tracker.Fielder` (`tracker.JiraClient`, `tracker.ForgeClient`, `tracker.GitLabFieldClient`), `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
 | `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
 | `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |
