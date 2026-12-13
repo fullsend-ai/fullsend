@@ -236,6 +236,93 @@ func TestJiraIssueField_Errors(t *testing.T) {
 	})
 }
 
+// newImpactFake returns newFieldFake with two custom fields named Impact:
+// a number (customfield_30) and a select (customfield_31), both on the
+// edit screen.
+func newImpactFake(t *testing.T) (*JiraClient, *FakeJiraClient) {
+	t.Helper()
+	jc, fake := newFieldFake(t)
+	fake.FieldState.Defined = append(fake.FieldState.Defined,
+		jira.Field{ID: "customfield_30", Name: "Impact", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+		jira.Field{ID: "customfield_31", Name: "Impact", Custom: true, Schema: jira.FieldSchema{Type: "option"}})
+	fake.FieldState.EditMeta["customfield_30"] = jira.EditMetaField{Key: "customfield_30", Schema: jira.FieldSchema{Type: "number"}}
+	fake.FieldState.EditMeta["customfield_31"] = jira.EditMetaField{Key: "customfield_31", Schema: jira.FieldSchema{Type: "option"},
+		AllowedValues: []jira.FieldOption{{ID: "20", Value: "Massive"}, {ID: "21", Value: "Minimal"}}}
+	return jc, fake
+}
+
+func TestJiraIssueField_TypeDisambiguatesCustomFields(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("explicit type selects the one matching custom field", func(t *testing.T) {
+		jc, fake := newImpactFake(t)
+		fv, err := setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Impact", Type: FieldNumber}, "2", nil)
+		require.NoError(t, err)
+		assert.True(t, fv.Changed)
+		assert.Equal(t, "customfield_30", fv.FieldID)
+		assert.JSONEq(t, `2`, string(fake.FieldState.Values["PROJ-5"]["customfield_30"]))
+		assert.NotContains(t, fake.FieldState.Values["PROJ-5"], "customfield_31")
+
+		got, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Impact", Type: FieldNumber})
+		require.NoError(t, err)
+		assert.Equal(t, "customfield_30", got.FieldID)
+		assert.Equal(t, 2.0, got.Value)
+
+		fv, err = setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "impact", Type: FieldString}, "Minimal", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "customfield_31", fv.FieldID, "a case-folded name is narrowed the same way")
+		assert.JSONEq(t, `{"id":"21","value":"Minimal"}`, string(fake.FieldState.Values["PROJ-5"]["customfield_31"]))
+	})
+
+	t.Run("refusals write nothing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			extra     []jira.Field
+			spec      FieldSpec
+			undefined bool
+			wantErr   string
+		}{
+			{"two numeric fields", []jira.Field{{ID: "customfield_32", Name: "Impact", Custom: true, Schema: jira.FieldSchema{Type: "number"}}},
+				FieldSpec{Name: "Impact", Type: FieldNumber}, false, "ambiguous (matches customfield_30, customfield_32)"},
+			{"no candidate holds the type", nil,
+				FieldSpec{Name: "Impact", Type: FieldDate}, false, `no Jira field named "Impact" holds a date (matches customfield_30, customfield_31)`},
+			{"missing name", nil,
+				FieldSpec{Name: "Effort", Type: FieldNumber}, true, `no Jira field is named "Effort"`},
+			{"explicit ID keeps its type", nil,
+				FieldSpec{Name: "customfield_31", Type: FieldNumber}, false, "holds a string, not a number"},
+			{"native field still wins", []jira.Field{{ID: "customfield_33", Name: "Due date", Custom: true, Schema: jira.FieldSchema{Type: "string"}}},
+				FieldSpec{Name: "Due date", Type: FieldString}, false, `field "Due date" (duedate) holds a date, not a string`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				jc, fake := newImpactFake(t)
+				fake.FieldState.Defined = append(fake.FieldState.Defined, tc.extra...)
+				value := "2"
+				if tc.spec.Type == FieldDate {
+					value = "2026-12-31"
+				}
+				_, err := setIssueField(ctx, jc, "PROJ", 5, tc.spec, value, nil)
+				require.Error(t, err)
+				assert.Equal(t, tc.undefined, IsFieldUndefined(err))
+				assert.Equal(t, !tc.undefined, IsFieldInvalid(err))
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Zero(t, fake.FieldState.FieldWrites)
+
+				_, err = getIssueField(ctx, jc, "PROJ", 5, tc.spec)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr, "get-fields resolves the same way")
+			})
+		}
+	})
+
+	t.Run("name without a type stays ambiguous", func(t *testing.T) {
+		jc, _ := newImpactFake(t)
+		_, err := getIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Impact"})
+		require.Error(t, err)
+		assert.True(t, IsFieldInvalid(err))
+		assert.Contains(t, err.Error(), "ambiguous (matches customfield_30, customfield_31)")
+	})
+}
+
 func TestJiraSetIssueField_AuthorizeBeforeWrite(t *testing.T) {
 	for _, hidden := range []bool{false, true} {
 		jc, fake := newFieldFake(t)

@@ -1076,7 +1076,13 @@ rather than reporting an unchecked value as valid.
   name, or by global ID such as `gid://gitlab/Issuables::CustomField/7`.
   Exact name matches win over matches that differ only in letter case.
   When a name matches more than one custom field, the command fails as
-  ambiguous. Pass the field ID instead.
+  ambiguous. Pass the field ID instead. On Jira, a field with an explicit
+  type (`NAME:TYPE`) picks the one same-named custom field that holds
+  that type. For example, `Impact:number` selects the numeric `Impact`
+  field when a select field is also named `Impact`. If more than one of
+  them holds the type, the name is still ambiguous. If none does, the
+  command fails with a type error. Both fail with `16`. A field ID
+  always selects exactly that field, and its type is still checked.
 
 ### Storage by tracker
 
