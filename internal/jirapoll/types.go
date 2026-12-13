@@ -51,9 +51,16 @@ const (
 // RecordDispatcher schedules dispatch records directly on the target forge
 // (an output driver). When Options.Dispatcher is set, Run hands each issue's
 // records to it after the dispatch file is written, and commits an issue's
-// lastCheck only when every one of its records was dispatched.
+// lastCheck only when every one of its records was dispatched. GitLab's
+// transport-budget refusals do not hold the checkpoint.
 type RecordDispatcher interface {
 	Dispatch(ctx context.Context, record DispatchRecord) error
+}
+
+// recordBudgetChecker lets the direct GitHub poll hold a whole issue before
+// dispatch or cycle accounting if any of its records cannot fit.
+type recordBudgetChecker interface {
+	CheckRecordBudget(record DispatchRecord) error
 }
 
 // ErrStopDispatch marks a dispatch failure that every later record would

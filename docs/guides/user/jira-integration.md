@@ -1329,8 +1329,8 @@ signature carries the time it expires, 25 hours after the poll signs the
 record, and an HMAC-SHA256 of the repository name, that time and the record
 under `FULLSEND_DISPATCH_SECRET`, a random key that install writes as a
 repository secret when the repository has none. The poller moves an issue's
-`lastCheck` only after GitHub has accepted every record of the issue that it
-sends; a record over GitHub's input limit is not sent (see
+`lastCheck` only after GitHub has accepted every record for the issue. If a
+record exceeds the input budget, the poller holds the whole issue (see
 [Poll coordination](#poll-coordination)). When GitHub refuses a record, or a
 rate limit or the 10-minute limit on sending stops the poll part way through
 an issue, the issue keeps its `lastCheck`, and its records go out again from
@@ -2268,17 +2268,22 @@ in its own `workflow_dispatch` event (see
 the records of one issue or one cycle can take more than 768 KB. GitHub
 accepts at most 65,535 characters of inputs in one event, so the record and
 its signature, JSON-encoded together, may take at most 65,535 bytes (text
-never has fewer bytes than characters). A record over the limit is never
-sent. It does not hold back its issue's `lastCheck`, and the run fails with
-`<N> dispatch record(s) exceeded the transport budget and were not sent`.
+never has fewer bytes than characters). Before sending any records for an
+issue, the poller checks each record against that limit. If any record is too
+large, the poller sends none of the issue's records and keeps its
+`lastCheck`. Other issues can still dispatch and advance. The poll fails
+and reports the held issue's key and the size of its encoded inputs.
 A record carries no comment text, because a comment starts no agent on Jira
 (see [Ask for an agent with a label](#ask-for-an-agent-with-a-label)). A record
 with a few short labels takes about 1 KB of inputs, but every record of an
 issue carries all of the issue's labels, and the encoding counts characters
-such as `<`, `>` and `&` at 7 bytes each. So enough long labels, for example
-250 labels of 255 letters, have every record of the issue refused. To ask
-again, remove the labels the issue does not need, then add the agent's label,
-removing it first if the issue still has it.
+such as `<`, `>` and `&` at 7 bytes each. For example, 250 labels of 255 letters
+can put an issue over the limit. Remove unnecessary labels while keeping the
+agent's trigger label. The poller rebuilds the original request from the
+updated issue on a later cycle while the trigger addition is still in the
+configured backfill window (see **Backfill window** below). Once it ages
+out, remove the trigger label if it is still present and add it again to
+make a fresh request.
 
 Before an issue's records are sent, the poller looks in them for the values
 of `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL`, `FULLSEND_JIRA_CLIENT_ID` and
@@ -2475,6 +2480,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | `Jira polling is disabled` and no dispatches | `tracker.jira.poll.enabled` is not `true`, or every Jira entity source sets `discovery: false` | Set `tracker.jira.poll.enabled: true`, or remove `discovery: false` from the Jira entity source to poll |
 | Duplicate dispatches | `lastCheck` was cleared or missing | The poller treats a missing `lastCheck` as "never polled" and processes all recent changes. This is self-correcting — the next cycle advances `lastCheck` past the duplicates |
 | Duplicate dispatches that keep happening | Two poll cycles for the same repository ran at the same time: a second workflow or job polls the repository, or a scheduler other than the managed one lets cycles overlap | The poller keeps no per-issue lock, so overlapping cycles dispatch the same requests twice. Run one poller per repository and keep its cycles from overlapping; on GitHub Actions the poll job needs a concurrency group with `cancel-in-progress: false`. See [Scheduled workflow](#scheduled-workflow) |
+| `WARNING: holding <KEY>: its inputs take <N> bytes, over GitHub's limit` | A dispatch record exceeds the input budget. The poller holds the issue's records and keeps its `lastCheck` | Remove unnecessary labels so the original request can be retried. After the backfill window, add the agent's trigger label again as a new request. See [Poll coordination](#poll-coordination) |
 | Duplicate dispatches every cycle for one issue, and the poll run fails (GitHub) | In every cycle, GitHub refuses one of the issue's records, or a rate limit or the 10-minute limit on sending stops the poll part way through the issue. The issue keeps its `lastCheck`, and the records sent before the refusal or the stop go out again each time; after a stop, the issues behind it are not sent either. The poll log shows `WARNING: dispatching <agent> for <KEY>: ... (lastCheck not advanced; the issue is retried next cycle)`, which says `dispatching stopped for this cycle` after a stop | Fix the cause the warning names; for a rate limit, see [Poll coordination](#poll-coordination). The repeats stop once GitHub accepts every record of the issue that the poller sends, or once its requests are older than the backfill window, when they are lost. Each repeat starts another run, so the agent can act on the same request more than once |
 | `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, alone or above the error `all N active issues failed to process` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed or took longer than its time limit; the `WARNING` lines above the error give each issue's cause, which can be other than write access |
 | Old label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the backfill window (24 hours by default) is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone ask again by removing the label and adding it back |

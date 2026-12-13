@@ -295,38 +295,42 @@ func TestGitHubDispatcher_SendsSignedRecord(t *testing.T) {
 // a record whose inputs take exactly GitHub's limit is sent, and one byte
 // more is refused with dispatch.ErrTransportBudget before any call.
 func TestGitHubDispatcher_InputBudgetBoundary(t *testing.T) {
-	padded := func(n int) jirapoll.DispatchRecord {
-		return jirapoll.DispatchRecord{Agent: "triage", StatusNumber: strings.Repeat("x", n), EventPayload: json.RawMessage(`{}`)}
+	padded := func(padding string) jirapoll.DispatchRecord {
+		return jirapoll.DispatchRecord{Agent: "triage", StatusNumber: padding, EventPayload: json.RawMessage(`{}`)}
 	}
-	size := func(r jirapoll.DispatchRecord) int {
+	encode := func(r jirapoll.DispatchRecord) []byte {
 		raw, err := json.Marshal(r)
 		require.NoError(t, err)
 		encoded, err := json.Marshal(map[string]string{RecordInput: string(raw), SignatureInput: SignRecord("s3cret", "acme/widgets", time.Now().Add(RecordValidity), raw)})
 		require.NoError(t, err)
-		return len(encoded)
+		return encoded
 	}
-	n := maxDispatchInputs - size(padded(0))
-	require.Equal(t, maxDispatchInputs, size(padded(n)))
+	n := maxDispatchInputs - len(encode(padded("")))
+	for name, char := range map[string]string{"ASCII": "x", "multibyte": "é"} {
+		t.Run(name, func(t *testing.T) {
+			padding := strings.Repeat(char, n/len(char)) + strings.Repeat("x", n%len(char))
+			fits, over := padded(padding), padded(padding+"x")
+			require.Len(t, encode(fits), maxDispatchInputs)
+			encoded := encode(over)
+			require.Len(t, encoded, maxDispatchInputs+1)
+			if len(char) > 1 {
+				assert.Less(t, utf8.RuneCount(encoded), maxDispatchInputs)
+			}
 
-	fake := &fakeWorkflowDispatcher{}
-	require.NoError(t, githubDispatcher(fake).Dispatch(context.Background(), padded(n)))
-	assert.Equal(t, 1, fake.calls)
+			fake := &fakeWorkflowDispatcher{}
+			d := githubDispatcher(fake)
+			require.NoError(t, d.CheckRecordBudget(fits))
+			err := d.CheckRecordBudget(over)
+			require.ErrorIs(t, err, dispatch.ErrTransportBudget)
+			assert.ErrorContains(t, err, "65536 bytes")
+			assert.Zero(t, fake.calls, "checking the budget makes no calls")
 
-	err := githubDispatcher(fake).Dispatch(context.Background(), padded(n+1))
-	assert.ErrorIs(t, err, dispatch.ErrTransportBudget)
-	assert.Equal(t, 1, fake.calls, "a refused record makes no call")
-
-	// The budget counts bytes: a record of two-byte characters is refused
-	// with far fewer than 65,535 characters in its inputs.
-	wide := jirapoll.DispatchRecord{Agent: "triage", StatusNumber: strings.Repeat("é", 33000), EventPayload: json.RawMessage(`{}`)}
-	raw, err := json.Marshal(wide)
-	require.NoError(t, err)
-	encoded, err := json.Marshal(map[string]string{RecordInput: string(raw), SignatureInput: SignRecord("s3cret", "acme/widgets", time.Now(), raw)})
-	require.NoError(t, err)
-	require.Less(t, utf8.RuneCount(encoded), maxDispatchInputs)
-	require.Greater(t, len(encoded), maxDispatchInputs)
-	assert.ErrorIs(t, githubDispatcher(fake).Dispatch(context.Background(), wide), dispatch.ErrTransportBudget)
-	assert.Equal(t, 1, fake.calls)
+			require.NoError(t, d.Dispatch(context.Background(), fits))
+			assert.Equal(t, 1, fake.calls)
+			assert.ErrorIs(t, d.Dispatch(context.Background(), over), dispatch.ErrTransportBudget)
+			assert.Equal(t, 1, fake.calls, "a refused record makes no call")
+		})
+	}
 }
 
 func TestGitHubDispatcher_StopsOnRateLimitAndDeadline(t *testing.T) {
@@ -345,9 +349,8 @@ func TestGitHubDispatcher_StopsOnRateLimitAndDeadline(t *testing.T) {
 		"rate limit":      {ctx: context.Background(), err: &gh.APIError{StatusCode: http.StatusTooManyRequests, Message: "slow down"}, stop: true, calls: 1},
 		"deadline passed": {ctx: context.Background(), deadline: time.Now().Add(-time.Second), stop: true},
 		"cycle cancelled": {ctx: cancelled, stop: true},
-		// The deadline comes first: past it, an oversized record stops the
-		// cycle, which holds its issue, rather than being refused, which
-		// would let the issue's lastCheck advance.
+		// The deadline comes first: past it, even an oversized record
+		// stops sending for the cycle.
 		"deadline passed, oversized": {ctx: context.Background(), deadline: time.Now().Add(-time.Second), record: &oversized, stop: true},
 		"workflow missing":           {ctx: context.Background(), err: &gh.APIError{StatusCode: http.StatusNotFound, Message: "Not Found"}, calls: 1},
 	} {

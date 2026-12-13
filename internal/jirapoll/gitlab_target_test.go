@@ -173,14 +173,14 @@ func TestRunGitLabTarget_FailedDispatchKeepsCheckpoint(t *testing.T) {
 func TestRunGitLabTarget_TransportBudgetRefusalAdvancesCheckpoint(t *testing.T) {
 	mc := newMockClient()
 	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-	d := &recordingDispatcher{refuseFor: map[string]bool{"PROJ-2": true}}
-	p := newTestPoller(mc, &repoCapturingMatcher{}, gitlabTargetOptions(d))
+	d := &recordingDispatcher{errFor: refuseCode}
+	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-2": true}}, gitlabTargetOptions(d))
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v, want a clean cycle: the refusal is permanent, not retried", err)
 	}
-	if len(d.dispatched) != 2 {
-		t.Fatalf("dispatched %d records, want 2", len(d.dispatched))
+	if len(d.dispatched) != 3 || d.dispatched[2].StatusNumber != "PROJ-2" || d.dispatched[2].Agent != "triage" {
+		t.Fatalf("attempted %v, want PROJ-2's triage record sent after its code record was refused", sentKeys(d.dispatched))
 	}
 
 	ctx := context.Background()
