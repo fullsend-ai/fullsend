@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -47,46 +48,61 @@ func countLines(s, substr string) int {
 	return n
 }
 
+// The watchdog's own timer tests below run in a synctest bubble: the clock
+// is fake, so a sleep takes no real time and ends exactly on its deadline,
+// and a loaded machine cannot stretch one past a threshold the test sits
+// under. synctest.Wait lets the poll goroutine finish the tick it is on
+// before the test looks at what it did.
+
 // TestStallWatchdog_EventsKeepItQuiet: a stream that keeps producing events is
 // never killed, however long the run lasts.
 func TestStallWatchdog_EventsKeepItQuiet(t *testing.T) {
-	var kills atomic.Int32
-	w := startStallWatchdogTo(io.Discard, 150*time.Millisecond, ui.New(io.Discard), func() { kills.Add(1) })
-	require.NotNil(t, w)
-	defer w.stop()
+	synctest.Test(t, func(t *testing.T) {
+		var kills atomic.Int32
+		w := startStallWatchdogTo(io.Discard, 150*time.Millisecond, ui.New(io.Discard), func() { kills.Add(1) })
+		require.NotNil(t, w)
+		defer w.stop()
 
-	// Three times the timeout, with an event well inside every window.
-	deadline := time.Now().Add(450 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		w.note()
-		time.Sleep(15 * time.Millisecond)
-	}
+		// Three times the timeout, with an event well inside every window.
+		deadline := time.Now().Add(450 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			w.note()
+			time.Sleep(15 * time.Millisecond)
+		}
+		synctest.Wait()
 
-	assert.Zero(t, kills.Load(), "a stream that keeps emitting events must not be killed")
-	assert.NoError(t, w.stalledErr())
+		assert.Zero(t, kills.Load(), "a stream that keeps emitting events must not be killed")
+		assert.NoError(t, w.stalledErr())
+	})
 }
 
 // TestStallWatchdog_SilenceKills: past the threshold the sandbox command is
 // killed and the run fails with the distinct sentinel, not a generic error.
 func TestStallWatchdog_SilenceKills(t *testing.T) {
-	var kills atomic.Int32
-	w := startStallWatchdogTo(io.Discard, 100*time.Millisecond, ui.New(io.Discard), func() { kills.Add(1) })
-	require.NotNil(t, w)
-	defer w.stop()
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+		var kills atomic.Int32
+		w := startStallWatchdogTo(io.Discard, timeout, ui.New(io.Discard), func() { kills.Add(1) })
+		require.NotNil(t, w)
+		defer w.stop()
 
-	assert.Eventually(t, func() bool { return kills.Load() > 0 }, 2*time.Second, 10*time.Millisecond,
-		"watchdog did not invoke the kill path after the stall timeout")
+		// The kill lands within one poll interval of the threshold.
+		time.Sleep(timeout + StallDetectionLatency(timeout))
+		synctest.Wait()
+		require.Equal(t, int32(1), kills.Load(), "watchdog did not invoke the kill path after the stall timeout")
 
-	err := w.stalledErr()
-	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrStalled)
-	assert.Contains(t, err.Error(), "no runtime events for 100ms")
+		err := w.stalledErr()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrStalled)
+		assert.Contains(t, err.Error(), "no runtime events for 100ms")
 
-	// The kill fires once, and stop() after the fact keeps the verdict.
-	time.Sleep(150 * time.Millisecond)
-	assert.Equal(t, int32(1), kills.Load(), "the watchdog must kill once, then stand down")
-	w.stop()
-	assert.ErrorIs(t, w.stalledErr(), ErrStalled)
+		// The kill fires once, and stop() after the fact keeps the verdict.
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, int32(1), kills.Load(), "the watchdog must kill once, then stand down")
+		w.stop()
+		assert.ErrorIs(t, w.stalledErr(), ErrStalled)
+	})
 }
 
 // TestStallWatchdog_ZeroDisables: FULLSEND_STALL_TIMEOUT=0 means no watchdog,
@@ -109,25 +125,29 @@ func TestStallWatchdog_ZeroDisables(t *testing.T) {
 func TestStallWatchdog_WarnsOncePerStallEpisode(t *testing.T) {
 	t.Setenv("GITHUB_ACTIONS", "true")
 
-	var kills atomic.Int32
-	annotations := &syncBuf{}
-	w := startStallWatchdogTo(annotations, 500*time.Millisecond, ui.New(io.Discard), func() { kills.Add(1) })
-	require.NotNil(t, w)
-	defer w.stop()
+	synctest.Test(t, func(t *testing.T) {
+		var kills atomic.Int32
+		annotations := &syncBuf{}
+		w := startStallWatchdogTo(annotations, 500*time.Millisecond, ui.New(io.Discard), func() { kills.Add(1) })
+		require.NotNil(t, w)
+		defer w.stop()
 
-	// Past the half-threshold (250ms), still short of the kill (500ms). The
-	// poll runs every 25ms, so a per-poll warning would print several.
-	time.Sleep(350 * time.Millisecond)
-	assert.Equal(t, 1, countLines(annotations.String(), "::warning::"),
-		"expected exactly one warning per stall episode, got: %q", annotations.String())
-	assert.Contains(t, annotations.String(), "::warning::no agent events for 250ms")
+		// Past the half-threshold (250ms), still short of the kill (500ms). The
+		// poll runs every 25ms, so a per-poll warning would print several.
+		time.Sleep(350 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, 1, countLines(annotations.String(), "::warning::"),
+			"expected exactly one warning per stall episode, got: %q", annotations.String())
+		assert.Contains(t, annotations.String(), "::warning::no agent events for 250ms")
 
-	// An event ends the episode; the next silence warns again.
-	w.note()
-	time.Sleep(350 * time.Millisecond)
-	assert.Equal(t, 2, countLines(annotations.String(), "::warning::"),
-		"an event should rearm the warning for the next stall episode")
-	assert.Zero(t, kills.Load(), "warning at half the threshold must not kill the run")
+		// An event ends the episode; the next silence warns again.
+		w.note()
+		time.Sleep(350 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, 2, countLines(annotations.String(), "::warning::"),
+			"an event should rearm the warning for the next stall episode")
+		assert.Zero(t, kills.Load(), "warning at half the threshold must not kill the run")
+	})
 }
 
 // TestStallWatchdog_NoWarningAfterStop: once stop() returns, a queued tick
@@ -136,20 +156,32 @@ func TestStallWatchdog_WarnsOncePerStallEpisode(t *testing.T) {
 func TestStallWatchdog_NoWarningAfterStop(t *testing.T) {
 	t.Setenv("GITHUB_ACTIONS", "true")
 
-	annotations := &syncBuf{}
-	w := startStallWatchdogTo(annotations, 200*time.Millisecond, ui.New(io.Discard), func() {})
-	require.NotNil(t, w)
+	synctest.Test(t, func(t *testing.T) {
+		annotations := &syncBuf{}
+		w := startStallWatchdogTo(annotations, 200*time.Millisecond, ui.New(io.Discard), func() {})
+		require.NotNil(t, w)
 
-	// Deep in the warn window (past 100ms, short of the 200ms kill), so ticks
-	// queued around stop() would warn if the disarm didn't suppress them.
-	time.Sleep(140 * time.Millisecond)
-	w.stop()
-	before := countLines(annotations.String(), "::warning::")
+		// Deep in the warn window (past 100ms, short of the 200ms kill), so ticks
+		// queued around stop() would warn if the disarm didn't suppress them.
+		time.Sleep(140 * time.Millisecond)
+		synctest.Wait()
+		w.stop()
+		before := countLines(annotations.String(), "::warning::")
+		require.Equal(t, 1, before, "the half-timeout warning must have fired before stop()")
 
-	// Several more poll intervals: any warning emitted now is the race.
-	time.Sleep(100 * time.Millisecond)
-	assert.Equal(t, before, countLines(annotations.String(), "::warning::"),
-		"a stopped watchdog must not emit new warnings, got: %q", annotations.String())
+		// Several more poll intervals: any warning emitted now is the race.
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, before, countLines(annotations.String(), "::warning::"),
+			"a stopped watchdog must not emit new warnings, got: %q", annotations.String())
+
+		// The queued tick itself, for an episode that has not warned yet:
+		// drawn after stop(), it must find the watchdog disarmed.
+		w.note()
+		w.warnIfStillSilent(w.lastEvent.Load())
+		assert.Equal(t, before, countLines(annotations.String(), "::warning::"),
+			"a tick drawn after stop() must not warn, got: %q", annotations.String())
+	})
 }
 
 // TestStallWatchdog_LateEventSuppressesWarning: note() is not serialized with
@@ -322,15 +354,21 @@ func TestParseClaudeStream_OversizedLinesResetTheSilenceClock(t *testing.T) {
 func TestStallWatchdog_NoAnnotationsOutsideCI(t *testing.T) {
 	t.Setenv("GITHUB_ACTIONS", "")
 
-	annotations := &syncBuf{}
-	console := &syncBuf{}
-	w := startStallWatchdogTo(annotations, 100*time.Millisecond, ui.New(console), func() {})
-	require.NotNil(t, w)
-	defer w.stop()
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+		annotations := &syncBuf{}
+		console := &syncBuf{}
+		w := startStallWatchdogTo(annotations, timeout, ui.New(console), func() {})
+		require.NotNil(t, w)
+		defer w.stop()
 
-	assert.Eventually(t, func() bool { return strings.Contains(console.String(), "no agent events for 50ms") },
-		2*time.Second, 10*time.Millisecond, "the warning must still reach the printer outside CI")
-	assert.Empty(t, annotations.String(), "no workflow annotations outside CI")
+		// Past the half-threshold by one poll interval, short of the kill.
+		time.Sleep(timeout/2 + StallDetectionLatency(timeout))
+		synctest.Wait()
+		assert.Contains(t, console.String(), "no agent events for 50ms",
+			"the warning must still reach the printer outside CI")
+		assert.Empty(t, annotations.String(), "no workflow annotations outside CI")
+	})
 }
 
 // TestRuntimeRun_DoesNotRebindTheCallerContext guards the regression that

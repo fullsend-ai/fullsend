@@ -528,7 +528,9 @@ func TestPiRuntimeRun_FoldsSubagentUsageOnStall(t *testing.T) {
 // TestPiRuntimeRun_KeepsTheParentResultOnStall: pi's parent tokens and cost
 // come only from agent_end. A pi that writes it and then hangs (a lingering
 // child or open handle) is killed as stalled, and the parent's spend must
-// still reach the metrics next to the stall.
+// still reach the metrics next to the stall. The timeout is seconds so that
+// a fake that is slow to start on a loaded machine is not killed before it
+// has written agent_end.
 func TestPiRuntimeRun_KeepsTheParentResultOnStall(t *testing.T) {
 	t.Setenv("FULLSEND_PI_MODEL", "")
 	t.Setenv(piProviderEnv, "")
@@ -549,7 +551,7 @@ func TestPiRuntimeRun_KeepsTheParentResultOnStall(t *testing.T) {
 	_, err = PiRuntime{}.Run(context.Background(), RunParams{
 		SandboxName: "sb", AgentBaseName: "review", RepoDir: "/sandbox/workspace/repo",
 		Timeout:      60 * time.Second,
-		StallTimeout: 300 * time.Millisecond,
+		StallTimeout: 2 * time.Second,
 		OnEvent:      func(AgentEvent) {},
 	}, ui.New(os.Stderr), time.Now(), &metrics)
 
