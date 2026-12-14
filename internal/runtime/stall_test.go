@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -516,6 +517,29 @@ func TestStallKill_ReleasesTheClientWhenTheSweepFails(t *testing.T) {
 	assert.Contains(t, out.String(), "gateway unreachable")
 }
 
+// TestStallKill_SanitizesTheSweepError: the sweep's stderr is written inside
+// the sandbox, so the warning that quotes it must not let it forge a
+// workflow command, start a log line of its own or colour the terminal.
+// sanitizeOutput flattens those. It does not redact paths or secrets, so
+// the test asserts neither.
+func TestStallKill_SanitizesTheSweepError(t *testing.T) {
+	t.Parallel()
+
+	execFn := func(string, string, time.Duration) (string, string, int, error) {
+		return "", "boom\n::error::forged\x1b[31m red", 1, nil
+	}
+	var out bytes.Buffer
+
+	stallKill(execFn, "sb-4", &out, func() {})()
+
+	got := out.String()
+	assert.Contains(t, got, "could not terminate the stalled agent inside the sandbox")
+	assert.Contains(t, got, "forged", "the sweep's own message must still be reported")
+	assert.NotContains(t, got, "::", "a workflow command marker must be broken up")
+	assert.NotContains(t, got, "\x1b", "an escape sequence must be removed")
+	assert.Equal(t, 1, strings.Count(got, "\n"), "the warning must stay on one line")
+}
+
 // TestStallKill_QuietWhenNothingWasRunning: a sweep that signalled nothing
 // says nothing, so the stall verdict is not diluted by a "killed 0" line.
 func TestStallKill_QuietWhenNothingWasRunning(t *testing.T) {
@@ -610,6 +634,54 @@ func TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall(t *testing.T) {
 	assert.Equal(t, 0, exit)
 	assert.Equal(t, 1, metrics.NumTurns, "the result must have been read")
 	assert.NoFileExists(t, sweepLog, "the watchdog must not sweep a run that already reported its result")
+}
+
+// TestClaudeRuntime_Run_FallbackAttemptHasItsOwnWatchdog is the Claude twin
+// of TestPiRuntimeRun_StalledFallbackAttemptRecordsItsModel. The watchdog
+// arms per attempt, and an attempt's result line stops it for good. The
+// primary here is not served, so its result stops its watchdog; the
+// fallback then writes one line and goes silent. With one watchdog armed in
+// Run for all attempts, the fallback would run unwatched until the run
+// timeout. The stall timeout is seconds so that a fake that is slow to
+// start on a loaded machine is not killed before the primary has answered.
+func TestClaudeRuntime_Run_FallbackAttemptHasItsOwnWatchdog(t *testing.T) {
+	binDir := t.TempDir()
+	sweepLog := filepath.Join(binDir, "sweeps.log")
+	notServed := filepath.Join(binDir, "not-served.ndjson")
+	require.NoError(t, os.WriteFile(notServed, []byte(fmt.Sprintf(claudeModelNotAvailableStream, "claude-opus-5-5")), 0o644))
+	script := "#!/bin/sh\n" +
+		"case \"$*\" in\n" +
+		"  *'stray processes killed'*)\n" +
+		"    echo sweep >> " + sweepLog + "\n" +
+		"    echo 'stray processes killed: 1'\n" +
+		"    exit 0 ;;\n" +
+		"  *\"--model 'claude-opus-5-5'\"*) cat " + notServed + "; exit 1 ;;\n" +
+		"  *\"--model 'claude-opus-4-6'\"*)\n" +
+		"    printf '{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-opus-4-6\",\"session_id\":\"s\"}\\n'\n" +
+		"    exec sleep 60 ;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var metrics RunMetrics
+	_, err := ClaudeRuntime{}.Run(context.Background(), RunParams{
+		SandboxName:   "sb-fallback-stall",
+		AgentBaseName: "test-agent",
+		RepoDir:       "/sandbox/workspace/repo",
+		Model:         "opus",
+		Timeout:       20 * time.Second,
+		StallTimeout:  2 * time.Second,
+		OnEvent:       func(AgentEvent) {},
+	}, ui.New(io.Discard), time.Now(), &metrics)
+
+	require.ErrorIs(t, err, ErrStalled, "the fallback attempt's silent stream must fail as stalled")
+	assert.Equal(t, []string{"claude-opus-5-5"}, metrics.FallbackFrom, "the run left the primary before it stalled")
+	assert.Equal(t, "claude-opus-4-6", metrics.Model, "the stalled attempt's model is the run's model")
+
+	logged, readErr := os.ReadFile(sweepLog)
+	require.NoError(t, readErr, "the stall kill must have swept the sandbox")
+	assert.Equal(t, 1, countLines(string(logged), "sweep"), "the sandbox must be swept exactly once")
 }
 
 // TestParseCodexStream_ProgressLinesResetTheSilenceClock: codex item.started
