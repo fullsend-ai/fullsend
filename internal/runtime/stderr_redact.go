@@ -112,7 +112,7 @@ var stderrWrappedFieldKeyRe = regexp.MustCompile(`(?i)(?:^|[\s{,("'])[A-Za-z0-9_
 // optional auth scheme word: a run of 8 or more characters up to whitespace,
 // a quote or a delimiter. stderrURLSchemeRe tells a URL from a value.
 var (
-	stderrWrappedFieldQuotedRe = regexp.MustCompile(`^\s*(?:"((?:[^"\\\r\n]|\\.){8,})|'((?:[^'\\\r\n]|\\.){8,}))`)
+	stderrWrappedFieldQuotedRe = regexp.MustCompile(`^\s*(?:"((?:[^"\\\r\n]|\\.)+)|'((?:[^'\\\r\n]|\\.)+))`)
 	stderrWrappedFieldBareRe   = regexp.MustCompile(`(?i)^\s*(?:(?:basic|bearer|token)\s+)?([^\s'",;}\]]{8,})`)
 	stderrURLSchemeRe          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
 )
@@ -130,6 +130,10 @@ func maskWrappedFieldValue(line string) string {
 		start, end := loc[2], loc[3]
 		if start < 0 {
 			start, end = loc[4], loc[5]
+		}
+		// The 8-byte minimum counts bytes, so an escape pair counts as two.
+		if end-start < 8 {
+			return line
 		}
 		// A quoted name followed by a separator is a key with its value on
 		// the same line ('refresh_token': '...'); leave it for the shared

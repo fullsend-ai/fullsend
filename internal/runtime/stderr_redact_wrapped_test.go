@@ -148,6 +148,14 @@ func TestStderrRedactingWriter_WrappedFieldValueScope(t *testing.T) {
 			in:   "password_policy:\n  rotationDays90: 30\n",
 			want: "password_policy:\n  rotationDays90: 30\n",
 		},
+		"eight-byte quoted value with a backslash": {
+			in:   "password:\n  \"a\\b1c2d3\"\n",
+			want: "password:\n  \"***\"\n",
+		},
+		"seven-byte quoted value": {
+			in:   "password:\n  \"a1b2c3d\"\n",
+			want: "password:\n  \"a1b2c3d\"\n",
+		},
 		"short bare value": {
 			in:   "password:\n  build42ok\n",
 			want: "password:\n  ***\n",
