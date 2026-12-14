@@ -1088,10 +1088,12 @@ func TestCodexRun_SpawnWithoutAdmissionFailsTheRun(t *testing.T) {
 // watchdog, and still gets the usage fold and the admission check: the sweep
 // kills processes, and the rollouts and the findings log stay on disk. With
 // every spawn admitted the run fails as stalled alone; with admissions
-// missing, that failure is reported with the stall, not hidden by it.
+// missing, that failure is reported with the stall, not hidden by it. The
+// timeout is seconds so that a fake that is slow to start on a loaded machine
+// is not killed before it has written the stream.
 func TestCodexRun_StallStillFoldsChildUsageAndChecksAdmissions(t *testing.T) {
 	t.Setenv("FULLSEND_TEST_CODEX_EXIT", "stall")
-	codexChildrenRunParams.StallTimeout = 300 * time.Millisecond
+	codexChildrenRunParams.StallTimeout = 2 * time.Second
 	t.Cleanup(func() { codexChildrenRunParams.StallTimeout = 0 })
 
 	for admitted, unadmitted := range map[int]bool{4: false, 2: true} {
