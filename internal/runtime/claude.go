@@ -556,9 +556,10 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 			// and its own 10-minute cap does not end that wait. The run
 			// timeout bounds it, as it did before the watchdog existed.
 			// The watchdog stays off for the rest of the attempt, the turn
-			// Claude takes when that command ends included. Re-arming on the
-			// next stream line would catch a wedge there before the run
-			// timeout does.
+			// Claude takes when that command ends included. It cannot re-arm
+			// on the next stream line: a background task's lifecycle lines
+			// follow the result while the command is still running, so a
+			// line does not prove that a new turn has started.
 			stall.stop()
 		case InitEvent:
 			if sessionID == "" {
