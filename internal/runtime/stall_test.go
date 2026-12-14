@@ -505,6 +505,46 @@ func TestClaudeRuntime_Run_StallSweepsTheSandboxOnce(t *testing.T) {
 	assert.Equal(t, 1, countLines(string(logged), "sweep"), "the sandbox must be swept exactly once")
 }
 
+// TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall: after its turn
+// Claude Code keeps a `claude -p` run open, writing nothing, while a
+// background command the conversation started is still running. The same
+// fake as above writes a result line and then stays silent for longer than
+// the stall timeout before exiting 0: the run must end as the success it
+// reported, with no sweep, not be killed as stalled. The timeout is seconds,
+// not the 300ms of the test above, because here a fake that is slow to start
+// on a loaded machine would be killed before its first line.
+func TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall(t *testing.T) {
+	binDir := t.TempDir()
+	sweepLog := filepath.Join(binDir, "sweeps.log")
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do last=\"$a\"; done\n" +
+		"case \"$last\" in\n" +
+		"  *'stray processes killed'*)\n" +
+		"    echo sweep >> " + sweepLog + "\n" +
+		"    echo 'stray processes killed: 1'\n" +
+		"    exit 0 ;;\n" +
+		"esac\n" +
+		"printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}\\n'\n" +
+		"printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"result\":\"done\"}\\n'\n" +
+		"sleep 3\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var metrics RunMetrics
+	exit, err := ClaudeRuntime{}.Run(context.Background(), RunParams{
+		SandboxName:   "sb-bg-wait",
+		AgentBaseName: "test-agent",
+		RepoDir:       "/sandbox/workspace/repo",
+		Timeout:       60 * time.Second,
+		StallTimeout:  2 * time.Second,
+	}, ui.New(io.Discard), time.Now(), &metrics)
+
+	require.NoError(t, err, "silence after the result is the background wait, not a stall")
+	assert.Equal(t, 0, exit)
+	assert.Equal(t, 1, metrics.NumTurns, "the result must have been read")
+	assert.NoFileExists(t, sweepLog, "the watchdog must not sweep a run that already reported its result")
+}
+
 // TestParseCodexStream_ProgressLinesResetTheSilenceClock: codex item.started
 // and item.updated lines map to no AgentEvent, but they are well-formed
 // stream lines, so they must feed the watchdog — the same rule as pi and

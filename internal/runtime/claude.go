@@ -550,6 +550,15 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 		switch e := evt.(type) {
 		case ResultEvent:
 			lastResult = &e
+			// The turn is over, and silence after it is not a stall: Claude
+			// Code keeps a `claude -p` run open, writing nothing, while a
+			// background command the conversation started is still running,
+			// and its own 10-minute cap does not end that wait. The run
+			// timeout bounds it, as it did before the watchdog existed.
+			// ponytail: disarmed for the rest of the attempt, the turn Claude
+			// takes when that command ends included; re-arm on the next line
+			// if a wedge there must be caught before the run timeout.
+			stall.stop()
 		case InitEvent:
 			if sessionID == "" {
 				sessionID = e.SessionID

@@ -147,6 +147,12 @@ func resolveRunOverrides(flags runOverrideFlags, getenv func(string) string, run
 // which 15m is assumed, not measured, to cover. 15m is not yet backed by
 // measured inter-line gaps from real output.jsonl artifacts; repos that know
 // their cadence, or run longer quiet commands, tune FULLSEND_STALL_TIMEOUT.
+//
+// The bash ceiling bounds a foreground Claude command only. After its turn
+// Claude Code waits, silent and with no such bound, on a background command
+// the conversation started, so the Claude runtime stops the watchdog at the
+// result (runAttempt in internal/runtime/claude.go) and the run timeout
+// bounds that wait.
 const defaultStallTimeout = 15 * time.Minute
 
 // subagentLivenessTick mirrors DEFAULT_LIVENESS_MS in
