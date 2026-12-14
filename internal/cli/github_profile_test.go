@@ -370,7 +370,7 @@ func TestGitHubForgeSandboxEnvLinesThroughTheRuntimeLoader(t *testing.T) {
 		"placeholder": {[]string{"GH_TOKEN=openshell:resolve:env:GH_TOKEN"}, "ghes.example.com:8443|openshell:resolve:env:GH_TOKEN"},
 		"unset":       {nil, "ghes.example.com:8443|"},
 	} {
-		cmd := exec.Command("/bin/sh", "-c", agentruntime.EnvDataLoad(envFile)+` && printf '%s|%s' "$GH_HOST" "$GH_ENTERPRISE_TOKEN"`)
+		cmd := exec.Command("/bin/sh", "-c", agentruntime.EnvDataLoad(envFile, true)+` && printf '%s|%s' "$GH_HOST" "$GH_ENTERPRISE_TOKEN"`)
 		cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=/home/agent"}, tc.env...)
 		var stderr strings.Builder
 		cmd.Stderr = &stderr

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	ne "github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 func complete() ne.Coverage { return ne.Coverage{Status: ne.CoverageComplete} }
@@ -74,24 +75,36 @@ func workItem(t *testing.T) *ne.Entity {
 	}
 }
 
-var commentEvent = map[string]any{"type": "comment.created", "comment": map[string]any{"body": "/fs-fix"}}
+// newCommentEvent returns a valid Normalized Event v1 comment_added event.
+func newCommentEvent() *normevent.Event {
+	return &normevent.Event{
+		Repo:       "o/r",
+		Entity:     normevent.Entity{Kind: normevent.EntityWorkItem, ID: 7, URL: "https://github.com/o/r/issues/7"},
+		Transition: normevent.Transition{Kind: normevent.TransitionCommentAdded, Comment: &normevent.Comment{Body: "/fs-fix"}},
+		Actor:      normevent.Actor{ID: "1", Kind: normevent.ActorHuman, Role: normevent.RoleWrite},
+		State:      normevent.State{Labels: []string{"bug"}},
+		Source:     normevent.Source{System: normevent.SystemGitHub, RawType: "issue_comment"},
+	}
+}
+
+var commentEvent = newCommentEvent()
 
 func TestEvaluate(t *testing.T) {
 	tests := []struct {
 		name    string
 		mutate  func(*ne.Entity)
 		expr    string
-		event   map[string]any
+		event   *normevent.Event
 		want    Result
 		wantErr bool
 	}{
 		// Event context.
-		{name: "present event, guarded access", expr: `event != null && event.type == "comment.created" && entity.state == "open"`, event: commentEvent, want: True},
-		{name: "null event, guarded access", expr: `event != null && event.type == "comment.created" && entity.state == "open"`, want: False},
-		{name: "present event, unguarded access", expr: `event.type == "comment.created"`, event: commentEvent, want: True},
-		{name: "null event, unguarded access is an error", expr: `event.type == "comment.created"`, wantErr: true},
+		{name: "present event, guarded access", expr: `event != null && event.transition.kind == "comment_added" && entity.state == "open"`, event: commentEvent, want: True},
+		{name: "null event, guarded access", expr: `event != null && event.transition.kind == "comment_added" && entity.state == "open"`, want: False},
+		{name: "present event, unguarded access", expr: `event.transition.comment.body == "/fs-fix"`, event: commentEvent, want: True},
+		{name: "null event, unguarded access is an error", expr: `event.transition.kind == "comment_added"`, wantErr: true},
 		{name: "null event is CEL null", expr: `event == null && entity.state == "open"`, want: True},
-		{name: "null event, unguarded access absorbed by true entity branch", expr: `entity.state == "open" || event.type == "x"`, want: True},
+		{name: "null event, unguarded access absorbed by true entity branch", expr: `entity.state == "open" || event.transition.kind == "x"`, want: True},
 		{name: "entity-only predicate, null event", expr: `entity.state == "open" && "bug" in entity.labels`, want: True},
 		{name: "entity-only predicate, present event", expr: `entity.state == "open" && "bug" in entity.labels`, event: commentEvent, want: True},
 		{name: "entity-only predicate, proven false", expr: `entity.state == "closed"`, want: False},
@@ -314,7 +327,7 @@ func TestBind(t *testing.T) {
 }
 
 func TestValidate(t *testing.T) {
-	require.NoError(t, Validate(`event != null && event.type == "x"`))
+	require.NoError(t, Validate(`event != null && event.transition.kind == "x"`))
 	require.NoError(t, Validate(`entity.comments.exists(c, c.command == "/fs-fix")`))
 	require.NoError(t, Validate(`entity.labels.map(l, l.size() > 0, l).size() > 0`))
 	require.Error(t, Validate(""), "an entity-source harness needs a predicate")
@@ -349,7 +362,9 @@ func TestValidateBoundsMacroExpansion(t *testing.T) {
 			select {
 			case err := <-done:
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "expression nodes")
+				// Either the per-macro operand bound or the compiled AST
+				// bound (maxPredicateNodes) stops the expansion.
+				assert.Regexp(t, `expression nodes|expression count exceeds limit`, err.Error())
 			case <-time.After(10 * time.Second):
 				t.Fatal("compiling a deeply chained predicate was not bounded")
 			}
@@ -408,7 +423,8 @@ func TestEvaluateCancelledContextSkipsSetup(t *testing.T) {
 }
 
 func TestPartialListValue(t *testing.T) {
-	p := newPartialList([]any{"a"}, unknownAt([]any{"labels"}))
+	w := newWork(context.Background())
+	p := w.newPartialList([]any{"a"}, unknownAt([]any{"labels"}))
 	assert.Equal(t, types.ListType, p.Type())
 	assert.Equal(t, types.ListType, p.ConvertToType(types.TypeType))
 	assert.Equal(t, p, p.ConvertToType(types.ListType))
@@ -422,10 +438,10 @@ func TestPartialListValue(t *testing.T) {
 	assert.True(t, types.IsError(p.Get(types.String("x"))))
 	assert.True(t, types.IsUnknown(p.Size()))
 	assert.True(t, types.IsUnknown(p.Get(types.Int(0))))
-	assert.True(t, types.IsUnknown(concat(p, p).(*partialList).remainder))
-	assert.Len(t, concat(p, p).(*partialList).known, 2)
-	assert.True(t, types.IsError(concat(p, types.String("x"))))
-	assert.True(t, types.IsError(concat(types.String("x"), p)))
+	assert.True(t, types.IsUnknown(w.concat(p, p).(*partialList).remainder))
+	assert.Len(t, w.concat(p, p).(*partialList).known, 2)
+	assert.True(t, types.IsError(w.concat(p, types.String("x"))))
+	assert.True(t, types.IsError(w.concat(types.String("x"), p)))
 
 	it := p.Iterator()
 	assert.Equal(t, types.IteratorType, it.Type())

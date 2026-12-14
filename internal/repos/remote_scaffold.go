@@ -58,9 +58,28 @@ func FetchRemoteScaffold(ctx context.Context, ghClient forge.Client,
 	agentRunnerTags, controlRunnerTags []string,
 	vendored bool,
 ) (scaffold.InstallFiles, error) {
+	return fetchRemoteScaffoldFrom(ctx, ghClient, shimOwner, shimRepo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, vendored)
+}
+
+// fetchScaffold is FetchRemoteScaffold for the repository r is bound to:
+// GitHub templates are fetched from it and their callers reference it.
+// GitLab templates always come from fullsend-ai/fullsend.
+func (r *RefResolver) fetchScaffold(ctx context.Context,
+	manifestRef, resolvedSHA, forgeName string,
+	agentRunnerTags, controlRunnerTags []string,
+	vendored bool,
+) (scaffold.InstallFiles, error) {
+	return fetchRemoteScaffoldFrom(ctx, r.client, r.owner, r.repo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, vendored)
+}
+
+func fetchRemoteScaffoldFrom(ctx context.Context, ghClient forge.Client,
+	upOwner, upRepo, manifestRef, resolvedSHA, forgeName string,
+	agentRunnerTags, controlRunnerTags []string,
+	vendored bool,
+) (scaffold.InstallFiles, error) {
 	switch forgeName {
 	case ForgeGitHub:
-		return fetchRemoteGitHubScaffold(ctx, ghClient, manifestRef, resolvedSHA, vendored)
+		return fetchRemoteGitHubScaffold(ctx, ghClient, upOwner, upRepo, manifestRef, resolvedSHA, vendored)
 	case ForgeGitLab:
 		return fetchRemoteGitLabScaffold(ctx, ghClient, manifestRef, resolvedSHA, agentRunnerTags, controlRunnerTags)
 	default:
@@ -69,14 +88,15 @@ func FetchRemoteScaffold(ctx context.Context, ghClient forge.Client,
 }
 
 func fetchRemoteGitHubScaffold(ctx context.Context, client forge.Client,
-	manifestRef, resolvedSHA string, vendored bool,
+	upOwner, upRepo, manifestRef, resolvedSHA string, vendored bool,
 ) (scaffold.InstallFiles, error) {
-	content, err := client.GetFileContentAtRef(ctx, shimOwner, shimRepo, scaffoldGitHubShimPath, manifestRef)
+	content, err := client.GetFileContentAtRef(ctx, upOwner, upRepo, scaffoldGitHubShimPath, manifestRef)
 	if err != nil {
 		return nil, fmt.Errorf("fetching GitHub shim template at %s: %w", manifestRef, err)
 	}
 
 	opts := scaffold.RenderOptionsForInstall(vendored, resolvedSHA, manifestRef)
+	opts.UpstreamRepo = upOwner + "/" + upRepo
 	rendered, err := scaffold.RenderTemplate("templates/shim-per-repo.yaml", content, opts)
 	if err != nil {
 		return nil, fmt.Errorf("rendering remote GitHub shim: %w", err)
@@ -90,7 +110,7 @@ func fetchRemoteGitHubScaffold(ctx context.Context, client forge.Client,
 
 	// The fork pull request stub ships with the shim that triggers on it;
 	// a release from before the stub has neither, so it is skipped.
-	stubRaw, err := client.GetFileContentAtRef(ctx, shimOwner, shimRepo, scaffoldGitHubForkPRStubPath, manifestRef)
+	stubRaw, err := client.GetFileContentAtRef(ctx, upOwner, upRepo, scaffoldGitHubForkPRStubPath, manifestRef)
 	switch {
 	case err == nil:
 		stub, renderErr := scaffold.RenderForkPRStub(stubRaw, opts)
@@ -104,7 +124,7 @@ func fetchRemoteGitHubScaffold(ctx context.Context, client forge.Client,
 
 	for _, path := range scaffold.PerRepoThinCallerPaths() {
 		remotePath := "internal/scaffold/fullsend-repo/" + path
-		raw, fetchErr := client.GetFileContentAtRef(ctx, shimOwner, shimRepo, remotePath, manifestRef)
+		raw, fetchErr := client.GetFileContentAtRef(ctx, upOwner, upRepo, remotePath, manifestRef)
 		if fetchErr != nil {
 			if forge.IsNotFound(fetchErr) {
 				continue

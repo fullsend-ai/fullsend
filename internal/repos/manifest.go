@@ -228,6 +228,10 @@ type PlatformConfig struct {
 	MintURL     string `yaml:"mint_url,omitempty"`
 	MintMode    string `yaml:"mint_mode,omitempty"`
 	FullsendRef string `yaml:"fullsend_ref,omitempty"`
+	// FullsendRepo is the owner/repo slug hosting the reusable workflows
+	// non-vendored GitHub callers reference (default
+	// config.DefaultUpstreamRepo). GitHub-only; rejected under gitlab.
+	FullsendRepo string `yaml:"fullsend_repo,omitempty"`
 	// AppSet is the GitHub App set prefix (apps named "{app_set}-{role}")
 	// persisted as the FULLSEND_APP_SET repo variable. GitHub-only; the
 	// sentinel "none" resets a per-repo override back to the built-in
@@ -295,8 +299,11 @@ func (c ConfigBase) configSource() string {
 type RepoEntry struct {
 	Name        string `yaml:"name"`
 	FullsendRef string `yaml:"fullsend_ref,omitempty"`
-	MintURL     string `yaml:"mint_url,omitempty"`
-	MintMode    string `yaml:"mint_mode,omitempty"`
+	// FullsendRepo overrides github.fullsend_repo for this repository.
+	// GitHub-only; the sentinel "none" resets to the built-in default.
+	FullsendRepo string `yaml:"fullsend_repo,omitempty"`
+	MintURL      string `yaml:"mint_url,omitempty"`
+	MintMode     string `yaml:"mint_mode,omitempty"`
 	// AppSet overrides the GitHub App set prefix for this repository,
 	// persisted as the FULLSEND_APP_SET repo variable. GitHub-only; the
 	// sentinel "none" resets back to the built-in default.
@@ -403,6 +410,11 @@ type ResolvedConfig struct {
 	MintURLExplicit bool
 	MintMode        string
 	FullsendRef     string
+	// FullsendRepo is the owner/repo slug hosting the reusable workflows
+	// a non-vendored GitHub repository's callers reference, and the
+	// repository fullsend_ref resolves against (entry, then forge section,
+	// then config.DefaultUpstreamRepo). Empty for GitLab.
+	FullsendRepo string
 	// AppSet is the resolved GitHub App set prefix persisted as the
 	// FULLSEND_APP_SET repo variable. GitHub-only; empty for GitLab.
 	AppSet string
@@ -948,6 +960,11 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		if m.GitHub.FullsendRef != "" && !IsValidRef(m.GitHub.FullsendRef) {
 			return fmt.Errorf("github.fullsend_ref %q contains invalid characters; only alphanumeric, dot, underscore, and hyphen are allowed", m.GitHub.FullsendRef)
 		}
+		if m.GitHub.FullsendRepo != "" {
+			if err := ValidateFullsendRepo(m.GitHub.FullsendRepo); err != nil {
+				return fmt.Errorf("github.fullsend_repo: %w", err)
+			}
+		}
 		// app_set is well-formed except for the "none" sentinel, which
 		// resets a per-repo override back to the built-in default.
 		if m.GitHub.AppSet != "" && m.GitHub.AppSet != NoneSentinel {
@@ -972,6 +989,9 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 		}
 		if m.GitLab.AppSet != "" {
 			return fmt.Errorf("gitlab.app_set is not supported; app_set is a GitHub-only field")
+		}
+		if m.GitLab.FullsendRepo != "" {
+			return fmt.Errorf("gitlab.fullsend_repo is not supported; fullsend_repo is a GitHub-only field")
 		}
 
 		if len(m.GitLab.Repos) > 0 && m.GitLab.URL == "" {
@@ -1063,6 +1083,9 @@ func (m *Manifest) validatePlatformRepos(forgeName string, platform *PlatformCon
 			if entry.AppSet != "" {
 				return fmt.Errorf("%s.repos[%d]: app_set is only supported for GitHub repos", forgeName, i)
 			}
+			if entry.FullsendRepo != "" {
+				return fmt.Errorf("%s.repos[%d]: fullsend_repo is only supported for GitHub repos", forgeName, i)
+			}
 		}
 		if entry.AllowInsecurePipelineVariables {
 			if forgeName != ForgeGitLab {
@@ -1115,6 +1138,13 @@ func (m *Manifest) validatePlatformRepos(forgeName string, platform *PlatformCon
 		// Validate per-repo fullsend_ref override.
 		if entry.FullsendRef != "" && entry.FullsendRef != NoneSentinel && !IsValidRef(entry.FullsendRef) {
 			return fmt.Errorf("%s.repos[%d]: per-repo fullsend_ref %q contains invalid characters; only alphanumeric, dot, underscore, and hyphen are allowed", forgeName, i, entry.FullsendRef)
+		}
+		// Validate per-repo fullsend_repo override (GitHub). The "none"
+		// sentinel resets to the built-in default.
+		if entry.FullsendRepo != "" && entry.FullsendRepo != NoneSentinel {
+			if err := ValidateFullsendRepo(entry.FullsendRepo); err != nil {
+				return fmt.Errorf("%s.repos[%d]: per-repo fullsend_repo: %w", forgeName, i, err)
+			}
 		}
 
 		if _, err := m.validateConfigSource(fmt.Sprintf("%s.repos[%d].config_base.source", forgeName, i), entry.ConfigBase.Source); err != nil {
@@ -1459,6 +1489,12 @@ func (m *Manifest) resolveWithEntry(owner, repo, forgeName string, platform *Pla
 		cfg.MintURL = resolveField(entry.MintURL, platform.MintURL, mintURLDefault)
 		cfg.MintURLExplicit = cfg.MintURL != "" && (entry.MintURL != "" || platform.MintURL != "")
 		cfg.FullsendRef = resolveField(entry.FullsendRef, platform.FullsendRef, "")
+		// FullsendRepo: per-repo override, then the forge section, then the
+		// canonical repository. "none" resets to the canonical repository.
+		cfg.FullsendRepo = resolveField(entry.FullsendRepo, platform.FullsendRepo, config.DefaultUpstreamRepo)
+		if cfg.FullsendRepo == "" {
+			cfg.FullsendRepo = config.DefaultUpstreamRepo
+		}
 		// AppSet: per-repo override, then manifest default, then the
 		// built-in default. The "none" sentinel resolves to empty, which
 		// we then map back to the built-in default (a reset, not a disable).
@@ -2015,6 +2051,120 @@ func gitlabControlRunnerTags(m *Manifest) []string {
 		return nil
 	}
 	return m.GitLab.ControlRunnerTags
+}
+
+// GitLabRunnerTagOverlapWarning warns when the control runner tags would also
+// let a job run on the agent (sandbox) runners.
+//
+// In detail, it returns a warning when every effective
+// gitlab.control_runner_tags entry is also in gitlab.agent_runner_tags, or
+// "" otherwise. GitLab runs a job only on a runner that has all of the
+// job's tags, so when the control tags are a subset of the agent tags,
+// control jobs can land on the sandbox runner fleet. The check is a
+// conservative heuristic: it sees only the configured tags, not the tags
+// each runner is registered with, and assumes sandbox runners carry no tags
+// beyond agent_runner_tags. A partial overlap (control [shared, general],
+// agent [shared, sandbox]) does not warn: under that assumption a runner
+// needs both control tags, and the agent runners lack "general".
+// Control jobs on the sandbox fleet pay the full sandbox setup on every
+// poll and queue agent jobs behind them (#10200). Either set being empty
+// means no warning: an unset control_runner_tags renders as tags: [] and
+// never inherits the agent tags. This is advisory, not a validation error,
+// because some instances have no other runner pool.
+func GitLabRunnerTagOverlapWarning(m *Manifest) string {
+	agent := gitlabAgentRunnerTags(m)
+	control := gitlabControlRunnerTags(m)
+	if len(agent) == 0 || len(control) == 0 {
+		return ""
+	}
+	agentSet := make(map[string]bool, len(agent))
+	for _, tag := range agent {
+		agentSet[tag] = true
+	}
+	var tags []string
+	seen := make(map[string]bool, len(control))
+	for _, tag := range control {
+		if !agentSet[tag] {
+			return ""
+		}
+		if !seen[tag] {
+			tags = append(tags, fmt.Sprintf("%q", tag))
+			seen[tag] = true
+		}
+	}
+	return fmt.Sprintf("every gitlab.control_runner_tags entry (%s) is also in gitlab.agent_runner_tags, so poll and dispatcher jobs can run on the sandbox runner fleet: "+
+		"every control job pays the full sandbox setup and agent jobs queue behind polls. "+
+		"Point control_runner_tags at general-purpose runners or a separate control fleet", strings.Join(tags, ", "))
+}
+
+// GitLabControlRunnerTagsUnsetWarning warns when gitlab.agent_runner_tags is
+// set but gitlab.control_runner_tags is not, or returns "" otherwise.
+//
+// control_runner_tags never inherits agent_runner_tags, so this combination
+// renders the poll and dispatcher jobs with tags: [] while the agent job
+// keeps its tags. On a tag-restricted runner fleet with no untagged pool,
+// those control jobs queue forever or land on a shared runner without
+// fullsend tooling, and the agent job hides the breakage (#9529). This is
+// advisory, not a validation error, because untagged control jobs are the
+// intended default on instances with a general-purpose untagged pool.
+func GitLabControlRunnerTagsUnsetWarning(m *Manifest) string {
+	if len(gitlabAgentRunnerTags(m)) == 0 || len(gitlabControlRunnerTags(m)) > 0 {
+		return ""
+	}
+	return "gitlab.agent_runner_tags is set but gitlab.control_runner_tags is not, so control-plane jobs (poll and dispatcher) render with tags: [] (untagged). " +
+		"If your runners are tag-restricted with no untagged pool, those jobs never start. " +
+		"Set control_runner_tags, for example: fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'"
+}
+
+// GitLabControlRunnerTagsUnsetWarnings refines
+// GitLabControlRunnerTagsUnsetWarning with a per-project runner lookup. It
+// returns nothing when the manifest does not combine agent_runner_tags with
+// unset control_runner_tags, or when every target project has an online,
+// unpaused runner that accepts untagged jobs, since untagged control jobs
+// then start. A project with no such runner gets its own warning. When the
+// lookup cannot answer (no GitLab client, a client without runner lookup, an
+// API error such as a 403) or there is no target project, it falls back to
+// the manifest-level warning, once.
+func GitLabControlRunnerTagsUnsetWarnings(ctx context.Context, m *Manifest, clients ForgeClientFactory, targets []ResolvedRepo) []string {
+	fallback := GitLabControlRunnerTagsUnsetWarning(m)
+	if fallback == "" {
+		return nil
+	}
+	var projects []ResolvedRepo
+	for _, rr := range targets {
+		if rr.Forge == ForgeGitLab {
+			projects = append(projects, rr)
+		}
+	}
+	if len(projects) == 0 || clients == nil {
+		return []string{fallback}
+	}
+	fc, err := clients.ConfigFor(ForgeGitLab)
+	if err != nil {
+		return []string{fallback}
+	}
+	inspector, ok := fc.Client.(forge.GitLabRunnerInspector)
+	if !ok {
+		return []string{fallback}
+	}
+
+	var warnings []string
+	lookupFailed := false
+	for _, rr := range projects {
+		has, err := inspector.ProjectHasUntaggedRunner(ctx, rr.Owner, rr.Repo)
+		if err != nil {
+			lookupFailed = true
+			continue
+		}
+		if !has {
+			warnings = append(warnings, fmt.Sprintf("gitlab.agent_runner_tags is set but gitlab.control_runner_tags is not, and no runner available to %s/%s accepts untagged jobs, so control-plane jobs (poll and dispatcher) rendered with tags: [] will never start. "+
+				"Set control_runner_tags, for example: fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'", rr.Owner, rr.Repo))
+		}
+	}
+	if lookupFailed {
+		warnings = append(warnings, fallback)
+	}
+	return warnings
 }
 
 func rejectGitHubRunnerTags(p *PlatformConfig) error {

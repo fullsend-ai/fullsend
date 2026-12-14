@@ -67,7 +67,7 @@ var roleTable = map[string]Role{
 	"review": {
 		Name: "review",
 		Permissions: map[string]string{
-			"contents": "read", "pull_requests": "write", "issues": "write",
+			"contents": "write", "pull_requests": "write", "issues": "write",
 			"checks": "read", "metadata": "read",
 		},
 		Providers:    []string{vertexProvider, "github-ro", OpenAIProviderName},

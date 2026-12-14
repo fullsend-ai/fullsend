@@ -61,6 +61,7 @@ sole supported installation model
 - Reusable workflows: each repository's `fullsend.yaml` shim calls the upstream `reusable-dispatch.yml` (`fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml`), which runs every agent stage as an inline job; the only standalone stage workflow is `reusable-prioritize.yml`, called by the explicit prioritize thin caller. The per-org thin stage callers and `reusable-{code,fix,review,retro,triage}.yml` were removed with per-org mode (the per-org architecture described in the linked ADRs is historical and deprecated). Infrastructure patches ship once upstream and propagate to all repositories without re-install ([ADR 0031](ADRs/0031-reusable-workflows-for-action-installed-distribution.md)). **Vendoring** (`vendor: true` in `repos.yaml` for `repos install`, `--vendor` for `github setup`; [ADR 0047](ADRs/0047-vendored-installs-with-vendor-flag.md)) commits workflows and agent content at install time; layered installs (default) fetch upstream at runtime.
 - Event-driven stage dispatch: eliminate `workflow_dispatch` + `gh workflow run` fan-out from the (now removed per-org) `dispatch.yml` in favor of synchronous `workflow_call` so the dispatched run stays linked to the caller ([ADR 0041](ADRs/0041-synchronous-workflow-call-event-dispatch.md)).
 - Multi-repo management: a `fullsend repos` subcommand group with a declarative `repos.yaml` manifest for managing per-repo installations at scale — install, convergence (provision, sync, upgrade), status, and uninstall across repos and orgs ([ADR 0057](ADRs/0057-repos-management.md), [ADR 0074](ADRs/0074-repos-command-consolidation.md)).
+- Apply of `repos.yaml` on merge (GitHub): `repos install` adds a managed workflow that calls a reusable workflow at the `fullsend_ref` of the repository, which must resolve to an immutable reviewed commit. The workflow writes a dry run on pull requests that change `repos.yaml`. On a default-branch push, it runs `repos install` with a token from a mint `installer` role. The mint gives `write` only to that upstream workflow, for the calling repository only. Privileged apply requires an enforcing branch protection rule or ruleset with code-owner review and stale-approval dismissal, and a trusted verifier outside the installer job confirms the effective bypass state before every write issuance; apply fails closed without either. A scheduled `repos status` shows drift. Install sends its own `repos.yaml` changes as a pull request, and secrets are not in git. GitLab token rotation and Forgejo are open. Decided, not yet implemented ([ADR 0101](ADRs/0101-apply-repos-yaml-on-merge-under-a-mint-installer-role.md)).
 - Declarative managed repository configuration: every repository in `repos.yaml` has a canonical managed `.fullsend/config.yaml` (no `config` key is needed), resolved from `defaults.config`, then `github.config` or `gitlab.config`, then the repository entry's `config` (each accepts every per-repo field, including `runtime` and `allowed_remote_resources`, except `trace_context`, which only a concrete repository entry accepts), and `.fullsend/config.base.yaml` is managed too: it must match the declared `config_base` preset, or not exist when none resolves. An undeclared base stops the run before any write; a markerless overlay stops only that repository (reported as failed, nothing written to it) while the other repositories converge. Every managed write compares the current effective configuration with the proposed overlay over the proposed preset through the runtime accessor chain and rejects an implicit relaxation ([ADR 0122](ADRs/0122-declarative-repo-configuration.md)).
 - Dispatch version-skew resolution: per-repo `reusable-dispatch.yml` inlines stage workflow jobs directly, eliminating `@v0` references to `reusable-{stage}.yml` ([ADR 0062](ADRs/0062-dispatch-version-skew.md)).
 - Ready-made configuration presets: `fullsend github setup --config <path-or-url>` commits the preset unchanged as `.fullsend/config.base.yaml` and writes any explicitly-passed persistent setup flags (`--runtime`, `--agents`, `--mint-url`, `--inference-*`) into `.fullsend/config.yaml`, overriding matching preset values; a stub overlay is written only when no persistent flags are passed. Setup warns when an explicit flag restates the inherited base or compiled default, because that overlay pin will not receive later lower-layer updates. `fullsend repos install` converges the same preset through `defaults.config_base` / per-repo `config_base` in `repos.yaml` (optional `sha256`, `none` to disable inheritance), replacing `.fullsend/config.base.yaml` wholesale without clobbering `.fullsend/config.yaml`; install separately converges `.fullsend/config.yaml` from the manifest for every manifest repository (ADR 0122). Shared-infrastructure presets will reduce per-adopter enrollment (target state): mint via `job_workflow_ref` trust per [ADR 0059](ADRs/0059-public-mint-mode-with-wildcard-allowlists.md); inference authorization model undecided ([ADR 0069](ADRs/0069-ready-made-configuration-presets.md); a preset can carry an inference gateway's `url` and `audience`, with per-repository enrollment enforced by the gateway, per [ADR 0137](ADRs/0137-inference-gateway-credential-route.md)); enrollment remains required until follow-on ADRs land.
@@ -162,6 +163,11 @@ repo baseline and overrides)
 
 **Decided:**
 
+- Static peer context: harnesses may declare concise guidance about their
+  capabilities and limits for recipients whose effective entity slots match.
+  Fullsend selects notes after harness composition and repository bindings are
+  resolved. These notes do not affect authorization or dispatch
+  ([ADR 0178](ADRs/0178-give-agents-context-about-enabled-peers.md)).
 - Output schema enforcement: a harness post-script validates every agent's
   output against a declared JSON schema on the host. Non-compliant output
   triggers a retry (capped); exhaustion is a hard failure — no unvalidated
@@ -319,10 +325,13 @@ repo baseline and overrides)
   classified by semantic type — inline command (`sh -c`), local file path,
   resource reference, scalar value, or structural container — published in the
   [Harness Field Reference](contributing/harness-fields.md). Type-flagging in
-  `Harness.Lint()` remains planned
-  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)), not yet
-  implemented (Lint diagnostics non-fatal, with fail-fast as a tracked
-  follow-up). Incompatible field-type changes require a version bump;
+  `Harness.Lint()` is implemented for path-typed fields
+  ([#8723](https://github.com/fullsend-ai/fullsend/issues/8723)): values that
+  are not path-shaped are flagged at error severity, so `fullsend lint` fails
+  on them, while `fullsend lock` and `fullsend run` print the diagnostic and
+  continue (fail-fast remains a tracked follow-up). Findings declared in a
+  URL `base:` harness are warnings, since consumers cannot edit them. Incompatible field-type
+  changes require a version bump;
   compatible additions do not require one. Version-aware loaders reject
   malformed, zero, negative, and unsupported versions at parse time as load
   failures, and mixed-version `base:` layers are rejected before any merge
@@ -330,9 +339,8 @@ repo baseline and overrides)
   harnesses ([ADR 0127](ADRs/0127-harness-schema-versioning-and-field-types.md)).
 - `preflight_check` is a literal host command, not a script resource: it runs
   via `sh -c` without setting a working directory and is not resource-resolved;
-  `Harness.Lint()` flags path-like values at error severity, so `fullsend
-  lint` fails on them; `fullsend lock` and `fullsend run` print the diagnostic
-  and continue
+  `Harness.Lint()` fails on path-like values at error severity, while
+  `fullsend lock` and `run` stay non-fatal (print and continue)
   ([ADR 0128](ADRs/0128-preflight-check-literal-command.md)). The nested
   `validation_loop.preflight_check` runs in a minimal allowlisted environment —
   host `PATH`, `HOME`, and `TMPDIR`, runner-forced `FULLSEND_DIR` and
@@ -343,17 +351,26 @@ repo baseline and overrides)
   diagnostics carry only redacted command text and output.
 - Preflight coverage for all scripts: a top-level `preflight_check` field is a
   single host-dependency gate for `pre_script`, `post_script`, and
-  `validation_loop`, running before `pre_script` and before sandbox creation.
-  The field is planned but not yet implemented. Once it is usable, the nested
-  `validation_loop.preflight_check` is deprecated, but existing nested checks
-  continue running during migration. A separately named resource-delivered
-  preflight script for complex probes remains future work
+  `validation_loop`, running exactly once per run — before `pre_script` and
+  before sandbox creation — with the same literal-command semantics,
+  path-like lint guard, and credential-safe environment as the nested check.
+  In `base:` composition the field merges as a scalar: a child's non-blank
+  value replaces the base's, an absent, empty, or whitespace-only child
+  inherits the base's, and values never append or combine. The nested `validation_loop.preflight_check` is
+  deprecated — `Harness.Lint()` warns and names the top-level replacement, and
+  removal is separately gated — but existing nested checks continue to run
+  after the top-level check during migration. A separately named
+  resource-delivered preflight script for complex probes remains future work
   ([ADR 0129](ADRs/0129-extend-preflight-coverage-to-pre-and-post-scripts.md)).
 
 **Open questions:**
 
 - Does the harness live inside the sandbox (configuring the agent from within its isolation boundary) or outside it (preparing the environment before the agent starts)? (Security hooks are injected as a runner-owned `hooks.json` loaded via `--settings`; see [ADR 0027](ADRs/0027-allowed-and-disallowed-tools-for-agents.md). General harness placement remains open.)
-- How is codebase context assembled? (See [codebase-context.md](problems/codebase-context.md).)
+- How is codebase context assembled? (Static peer context is selected by
+  effective entity slots in
+  [ADR 0178](ADRs/0178-give-agents-context-about-enabled-peers.md); broader
+  repository and organization context remains open; see
+  [codebase-context.md](problems/codebase-context.md).)
 - How do we version and test harness configurations? (See [testing-agents.md](problems/testing-agents.md).) (Functional tests in fullsend-ai/agents test the full pipeline including harness-assembled configuration — [ADR 0052](ADRs/0052-functional-tests-for-agent-pipelines.md), [ADR 0139](ADRs/0139-agent-functional-test-suite-lives-in-agents-repo.md). Harness versioning is decided in [ADR 0127](ADRs/0127-harness-schema-versioning-and-field-types.md); per-version field-value schemas remain open.)
 
 ## Agent Runtime
@@ -378,7 +395,7 @@ flowchart TB
     CC["Claude Code\nclaude -p --agent\nhooks via --settings"]
     PI["pi\npi --print --mode json\nhooks via fullsend-hooks.js"]
     CX["codex\ncodex exec --json\nhooks via hooks.json + adapter"]
-    OC["opencode\nopencode run --format json\nno hooks yet (#7824)"]
+    OC["opencode\nopencode run --format json\nnative security-hook plugin"]
     DM["dummy\nscripted ops\n(behaviour tests)"]
     DP["dummy-playback\nplaylist replay\n(behaviour tests)"]
   end
@@ -406,7 +423,35 @@ flowchart TB
 
 **Decided (implementation):**
 
-- The `fullsend run` runner delegates in-sandbox agent execution to a `runtime.Runtime` interface; production orgs default to Claude Code, with [pi](https://github.com/earendil-works/pi) available as an opt-in second runtime (`runtime: pi`, Claude-on-Vertex through the same WIF credential path), [codex](https://github.com/openai/codex) as a third (`runtime: codex`, OpenAI models through a custom model provider whose bearer token comes from a runner-seeded file, or `gateway/` models through a runner-owned gateway provider ([ADR 0137](ADRs/0137-inference-gateway-credential-route.md)), with the sandbox tool hooks behind a translating adapter — [ADR 0099](ADRs/0099-codex-agent-runtime.md) and [ADR 0100](ADRs/0100-codex-sandbox-hooks.md)), and [OpenCode](https://github.com/anomalyco/opencode) as a fourth (`runtime: opencode`, Claude-on-Vertex through the same WIF credential path; read-only agents only until the security-hook plugin adapter in [unbound-force#515](https://github.com/unbound-force/unbound-force/issues/515) lands). Runtime selection is configured per repo with `runtime:` in `.fullsend/config.yaml` (per-agent `runtime`/`model`/`effort`/`subagents` on the agent's `agents:` entry sit above it and below the `--runtime`/`--model`/`--effort` flags and `FULLSEND_*` variables, [ADR 0091](ADRs/0091-per-agent-runtime-model-effort.md)) and resolved via `runtime.ResolveForAgent()`. Test-only runtimes — **dummy** (scripted operations) and **dummy-playback** (playlist-based replay of canned results) — execute in the real OpenShell sandbox for behaviour tests without inference. Bootstrap uses a portable `BootstrapInput` interface with optional extensions such as `SandboxHooksBootstrap` for the runtime-neutral sandbox tool hooks ([ADR 0090](ADRs/0090-runtime-neutral-sandbox-hooks-contract.md)); runtimes declare further capabilities through small optional interfaces (`DebugLogNamer`, `ContextBridger`) rather than `Name()` checks in the runner. Transcript and debug artifact handling use a separate `TranscriptHandler` interface. See [runtimes.md](runtimes.md) for the per-runtime security feature matrix required when adding a new backend.
+- The `fullsend run` runner delegates in-sandbox agent execution to a
+  `runtime.Runtime` interface; production orgs default to Claude Code, with
+  [pi](https://github.com/earendil-works/pi) available as an opt-in second
+  runtime (`runtime: pi`, Claude-on-Vertex through the same WIF credential
+  path), [codex](https://github.com/openai/codex) as a third (`runtime: codex`,
+  OpenAI models through a custom model provider whose bearer token comes from a
+  runner-seeded file, or `gateway/` models through a runner-owned gateway
+  provider ([ADR 0137](ADRs/0137-inference-gateway-credential-route.md)), with
+  the sandbox tool hooks behind a translating adapter — [ADR 0099](ADRs/0099-codex-agent-runtime.md)
+  and [ADR 0100](ADRs/0100-codex-sandbox-hooks.md)), and
+  [OpenCode](https://github.com/anomalyco/opencode) as a fourth
+  (`runtime: opencode`, Claude-on-Vertex through the same WIF credential path;
+  native security-hook plugin on version 1.19.1, with security enabled for
+  every role). Runtime selection is configured per repo with `runtime:` in
+  `.fullsend/config.yaml` (per-agent `runtime`/`model`/`effort`/`subagents` on
+  the agent's `agents:` entry sit above it and below the
+  `--runtime`/`--model`/`--effort` flags and `FULLSEND_*` variables,
+  [ADR 0091](ADRs/0091-per-agent-runtime-model-effort.md)) and resolved via
+  `runtime.ResolveForAgent()`. Test-only runtimes — **dummy** (scripted
+  operations) and **dummy-playback** (playlist-based replay of canned
+  results) — execute in the real OpenShell sandbox for behaviour tests without
+  inference. Bootstrap uses a portable `BootstrapInput` interface with optional
+  extensions such as `SandboxHooksBootstrap` for the runtime-neutral sandbox
+  tool hooks ([ADR 0090](ADRs/0090-runtime-neutral-sandbox-hooks-contract.md));
+  runtimes declare further capabilities through small optional interfaces
+  (`DebugLogNamer`, `ContextBridger`) rather than `Name()` checks in the runner.
+  Transcript and debug artifact handling use a separate `TranscriptHandler`
+  interface. See [runtimes.md](runtimes.md) for the per-runtime security feature
+  matrix required when adding a new backend.
 - Harness `overlays:` ([ADR 0088](ADRs/0088-cel-guarded-overlays.md)) will be
   able to set any harness field except `base`, `trigger`, `overlays`, `slug`,
   `role`, and `forge`. An overlay that sets a guarded field (any field except
@@ -563,30 +608,37 @@ The existing design principle is that [the repo is the coordinator](problems/age
   input drivers to discover work from remote systems (Jira first), coordinates
   via source-native write-then-verify locks, and feeds the same dispatch pipeline
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
-  scope is per-repo mode only. In the target state the `jira-poll` driver no
-  longer uses those locks (see the next item).
-- Jira poll candidate selection (target state): one poller per repository
-  reads every issue that changed within the backfill window
-  (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
+  scope is per-repo mode only. The `jira-poll` driver no longer uses those
+  locks (see the next item).
+- Jira poll candidate selection: one poller per repository reads every issue
+  that changed within the backfill window (`poll.backfill_window_hours` on
+  `connections.jira` or `tracker.jira`, default 24), oldest change
   first unless the configured query sets its own order, skips issues whose
   Jira `updated` is not newer than their
   per-repository checkpoint, and dispatches up to
-  `tracker.jira.poll.max_dispatches_per_cycle` records per cycle (default 100,
+  `poll.max_dispatches_per_cycle` records per cycle (default 100,
   at most 250) within a five-minute cycle limit, with no row limit on the
   candidate pool, no random pick, and no per-issue lock
   ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially
   superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md) and
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
+- On Jira, a person asks for an agent by label only: comments, typed
+  commands such as `/fs-code` included, do not start agents there for now.
+  Triage still starts by itself when a person opens or edits an issue.
+  Fullsend removes the label when it starts the run, so asking again is
+  adding the label again; in the target state it also removes the label when
+  it refuses the request
+  ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under
-  `authorization:`. With no `jira` entry, every Jira event resolves through the
-  admin-only project role roster. The entry lists Jira groups and account IDs
-  for the `write` and `triage` roles, which are authoritative for slash
-  commands and other non-label events, and Jira label-added events are
-  authorized by Jira's Edit Issues permission by default. With an entry, the
-  roster is loaded only for slash commands without lists or under
-  `labels: project_roles` (which, with no lists, resolves every event through
-  the roster, as with no entry)
+  `authorization:`. With no `jira` entry, every Jira event but a comment, which
+  needs no role, resolves through the admin-only project role roster. The entry
+  lists Jira groups and account IDs for the `write` and `triage` roles, which
+  are authoritative for the other non-label events, and Jira label-added events
+  are authorized by Jira's Edit Issues permission by default. With an entry,
+  the roster is loaded only under `labels: project_roles` (which, with no
+  lists, resolves every event but a comment through the roster, as with no
+  entry)
   ([ADR 0153](ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)).
   Running the `jira-poll` driver with no `jira` entry is deprecated: the
   poller warns at start, and a later release requires the entry, with the
@@ -694,10 +746,27 @@ The existing design principle is that [the repo is the coordinator](problems/age
   human events; explicit or overlay minima remain target behavior. Non-GitHub
   event paths map source-native roles to normalized roles without cross-system
   identity verification. Bot actors are migrating to provider-backed exact role
-  resolution: adapters classify actors from source-native metadata; recognized bots receive a
-  canonical `actor.bot_role` such as `review`, and bot actors retain
-  `actor.role: none` with `actor.role_verified` reflecting completion of the
-  bot-role lookup; unknown or unresolved bots fail closed on non-label paths.
+  resolution: adapters classify actors from source-native metadata; recognized
+  bots receive a canonical `actor.bot_role` such as `review`, and bot actors
+  retain `actor.role: none` with `actor.role_verified` reflecting completion of
+  the bot-role lookup; unknown or unresolved bots fail closed on non-label
+  paths ([ADR 0107](ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)).
+  Under ADR 0168's target state, Fullsend-authored non-label contributions use
+  repository-scoped Sigstore keyless attestations based on workflow OIDC in
+  preference to provider lookup. Implementations must continue to follow the
+  current Authorization v1 and NormalizedEvent v1 contracts until a versioned
+  contract update defines how verified attestations populate normalized actor
+  fields and how each source transitions to signed identity. During migration,
+  provider lookup remains a fallback for legacy objects and sources without a
+  carrier; a present but invalid attestation fails closed. Under this target
+  behavior, a create event whose stable object identity is not yet attested
+  does not dispatch under ADR 0107; the writer must attach the finalized
+  signature and cause a follow-up dispatch. The target protocol's initial
+  carriers cover comments, reviews, and issue or pull-request content across
+  forges and Jira where the platform OIDC issuer and metadata carrier are
+  supported. Signatures bind role and run context to source content, but do not
+  make that content trustworthy or grant platform permissions.
+  Cross-repo verification remains open ([ADR 0168](ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md)).
   A verified human label addition separately grants `triage`-equivalent
   authority for its exact accepted transition and proven projection without
   synthesizing a verified actor role; a higher harness minimum also requires
@@ -714,8 +783,14 @@ The existing design principle is that [the repo is the coordinator](problems/age
 - Repositories can opt out of Jira actor authorization at dispatch with
   `check_project_members: false`, including for customer and bot actors. This
   waives the human triage floor and harness minimums at Jira dispatch;
-  model-bound admission is unchanged. The Jira poller still filters bot and
-  self-authored events before dispatch. Harness filters still apply
+  model-bound admission is unchanged. The poller's bot filter is heuristic:
+  it checks `accountType: app`, a display name starting with `Automation for `
+  or ending in a delimited `bot` or `automation` suffix (case-insensitive),
+  and its own `/myself` account ID. Automation using a named user or ordinary
+  `atlassian` account without those name signals counts as human and is
+  admitted. Harness triggers should exclude known automation account IDs
+  (`event.actor.id != "automation-account-id"`) to limit feedback loops.
+  Harness filters still apply
   ([ADR 0177](ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md)).
 - Data security boundary (target state): each source-system record that
   fullsend controls is admitted to model input only after its exact current
@@ -788,7 +863,7 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [#8418](https://github.com/fullsend-ai/fullsend/issues/8418) and
   [#8421](https://github.com/fullsend-ai/fullsend/issues/8421).
 
-- Decided, not yet implemented: a saga journal stores versioned JSON in the
+- Decided, partly implemented: a saga journal stores versioned JSON in the
   control repository, initially on GitLab, independently of the source forge
   and tracker. Workflow-supplied trusted host adapters claim work and reconcile
   it on subsequent invocations. They retain separate dispatch, execution and
@@ -797,6 +872,39 @@ The existing design principle is that [the repo is the coordinator](problems/age
   CI finalization provides only a best-effort checkpoint. Domain adapters
   retain operation, completion and compensation semantics
   ([ADR 0165](ADRs/0165-recover-work-through-repository-owned-operation-journals.md)).
+  Implemented so far: the storage and host-operation primitives, as the
+  experimental [`fullsend journal`](cli/journal.md) command. No existing agent
+  run, poller or dispatch uses them yet; workflow integration and hosted
+  conformance are tracked in
+  [#9253](https://github.com/fullsend-ai/fullsend/issues/9253).
+- Repository resolution for implementation epics: a two-phase resolution
+  skill (optional component-mapping hints, then LLM-verified resolution
+  against architecture context with cited evidence) resolves the set of
+  repositories a strategy touches; a decomposition pipeline assigns
+  each epic exactly one repository (one epic per planned PR). Results
+  are written to a
+  group-configured Jira URL field, which polling agents use as a
+  discovery signal
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
+- Descriptor-driven planning workloads: a decomposition pipeline's stages
+  (fetch, decompose, review, revise, submit) resolve workload behavior from
+  a validated, versioned descriptor selected once at entry, instead of
+  hard-coding one workload's planning policy in shared code. Adding a
+  workload means adding a descriptor and its policies; the legacy
+  single-workload behavior is preserved as a compatibility path, and
+  each workload is to own its own discovery query (decided; the caller
+  supplies it today)
+  ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- Default-agent label naming convention (target state): default-agent-owned
+  labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
+  parameter, up to 50 characters, no whitespace, commas, or `::`) with one
+  semantic owner per label and consumer-owned queue triggers
+  (`fs:triage:ready`, `fs:code:ready`, `fs:review:ready`). Deterministic host
+  code enforces reserved-label filtering and preserves a finite control set
+  under transport limits without exempting arbitrary `fs:*` labels. Existing
+  control semantics stay unchanged, rollout is consumer-first with dual-read
+  compatibility, and platform-owned labels remain outside this convention
+  ([ADR 0103](ADRs/0103-default-agent-label-naming-convention.md)).
 
 **Open questions:**
 
@@ -815,8 +923,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   protocol.
 - Is GitHub's event system sufficient for forge-native duplicate protection, or
   do we need additional coordination beyond label/state conventions and agent
-  idempotency? (Jira polling per ADR 0063 uses entity-property locks and runner
-  lock refresh, which ADR 0085 removes for the `jira-poll` driver in favor of
+  idempotency? (Jira polling per ADR 0063 used entity-property locks and runner
+  lock refresh, which ADR 0085 removed for the `jira-poll` driver in favor of
   one poller per repository; ADR 0165 chooses an operation journal for
   recoverable effects, while adapter implementation and external-system
   guarantees remain open.)
@@ -836,6 +944,14 @@ The existing design principle is that [the repo is the coordinator](problems/age
   [ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
 - How should concurrent agent runs that touch the same conversation thread be
   coordinated ([ADR 0086](ADRs/0086-conversation-surface-for-agent-participation.md))?
+- Where do repository-resolution component mappings live long-term — with the
+  consumer, or in the architecture-context repository
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md))?
+- Is the Jira component signal or noise for repository resolution — does
+  maintaining a component mapping pay off, or should resolution run from the
+  description and architecture context alone? The group owner decides,
+  informed by the backtest's with-and-without-mapping comparison
+  ([ADR 0176](ADRs/0176-repository-driven-epic-creation.md)).
 
 ## Policy Store
 
@@ -909,7 +1025,7 @@ Observability is a cross-cutting concern that touches every other component. Eac
   BT-created issues and comment properties for issues created elsewhere.
 - Eval measurements: the concept of scoring traces ([fail-open](glossary.md#fail-open)). [OTEL primary facts](glossary.md#otel-primary-facts) stay on the run trace (`run-telemetry.jsonl`); [OTEL derived products](glossary.md#otel-derived-products) are the scores (`eval-measurements.jsonl`) ([ADR 0087](ADRs/0087-eval-measurements-online-trace-scoring.md)). See [Eval Measurements](guides/infrastructure/eval-measurements.md). When `OTEL_EXPORTER_OTLP_*` is set, scores also export as `gen_ai.evaluation.result` span events on the same TraceID (same OTLP path as agent traces; fail-open).
 
-- Tool-call span topology: every id-bearing tool call the runtime reports — Claude Code and pi; codex emits no call ids — becomes an `execute_tool` child span of its iteration's `agent` span, up to 1,024 per iteration. The spans carry semantic-convention metadata only, timed on the runner (pi spans start when `tool_execution_start` was read, others at receipt); tool content stays on the `agent` span's message record ([ADR 0108](ADRs/0108-tool-call-span-topology.md)).
+- Tool-call span topology: every id-bearing tool call the runtime reports — Claude Code and pi; codex emits no call ids — becomes an `execute_tool` child span of its iteration's `agent` span, up to 1,024 per iteration. The spans carry semantic-convention metadata only, timed on the runner (pi spans start when `tool_execution_start` was read, others at receipt); tool content stays on the `agent` span's message record ([ADR 0108](ADRs/0108-tool-call-span-topology.md)). Mixed-model iterations additionally emit one `usage <model>` child per `per_model_usage` entry so child-provider tokens and cost are not attributed to the parent ([ADR 0050](ADRs/0050-distributed-tracing-instrumentation.md) annotation, #7550).
 
 **Open questions:**
 
@@ -941,7 +1057,7 @@ the inheritance model: fullsend defaults, then repo baseline (`config.base.yaml`
 **Decided:**
 
 - Config-level agent registration: an `agents` list in the per-repo config declares agent harness sources as pinned URLs or local paths, replacing compiled-in agent discovery ([ADR 0058](ADRs/0058-agent-registration.md)).
-- Runtime resolution: `fullsend run <name>` resolves agents in two tiers: (1) entries from the config's `agents` list (highest priority), (2) runtime fallback to the `fullsend-ai/agents` repository for known first-party agents not in config. The agents-repo fallback is a transitional mechanism for the agent extraction; it will be removed once all users have migrated to config-driven registration (ADR 0058 Phase 5). On a GitHub host other than github.com (`GITHUB_SERVER_URL`, with `GITHUB_API_URL` set to that instance's API), the fallback resolves the ref and reads the harness through that host's API, recording it under `https://<host>/fullsend-ai/agents/raw/<sha>/…`, which must be covered by `allowed_remote_resources`; that host is also added to the run's fetch policy, which otherwise admits only `github.com` and `raw.githubusercontent.com`. The relative companion files that harness references (agent, policy, scripts) are read the same way, pinned to the same commit and subject to the same allowlist. Directory resources (a relative skill or plugin directory, or the helper files next to a script) are read the same way: the directory is listed and its files are read through that host's API at the same commit, with the same token and allowlist check, instead of by git sparse checkout from `raw.githubusercontent.com`, and are bounded by the same file-count and size limits. The offline cache lookup does not yet resolve on such a host: it still uses the `raw.githubusercontent.com` prefix.
+- Runtime resolution: `fullsend run <name>` resolves agents in two tiers: (1) entries from the config's `agents` list (highest priority), (2) runtime fallback to the `fullsend-ai/agents` repository for known first-party agents not in config. The agents-repo fallback is a transitional mechanism for the agent extraction; it will be removed once all users have migrated to config-driven registration (ADR 0058 Phase 5). On a GitHub host other than github.com (`GITHUB_SERVER_URL`, with `GITHUB_API_URL` set to that instance's API), the fallback resolves the ref and reads the harness through that host's API, recording it under `https://<host>/fullsend-ai/agents/raw/<sha>/…`, which must be covered by `allowed_remote_resources`; that host is also added to the run's fetch policy, which otherwise admits only `github.com` and `raw.githubusercontent.com`. The relative companion files that harness references (agent, policy, scripts) are read the same way, pinned to the same commit and subject to the same allowlist. Directory resources (a relative skill or plugin directory, or the helper files next to a script) are read the same way: the directory is listed and its files are read through that host's API at the same commit, with the same token and allowlist check, instead of by git sparse checkout from `raw.githubusercontent.com`, and are bounded by the same file-count and size limits. The offline cache lookup does not yet resolve on such a host: it still uses the `raw.githubusercontent.com` prefix. When a Forgejo agent source is configured (`FULLSEND_FORGEJO_URL`, `FULLSEND_FORGEJO_AGENTS_REPO`, `FULLSEND_FORGEJO_AGENTS_REF`), it replaces the GitHub fallback: definitions are read from that Forgejo instance, pinned to a full commit SHA, and recorded under Forgejo raw URLs that `allowed_remote_resources` must cover. A failure to resolve or read from the Forgejo source is an error; there is no fallback to GitHub (see [`fullsend run`](cli/run.md)).
 - Config lookup: config entries are looked up directly via `findConfigAgentEntry`; the agents-repo fallback operates independently when the agent is not found in config. Builds on [ADR 0045](ADRs/0045-forge-portable-harness-schema.md) harness identity model.
 - CLI management: `fullsend agent add|list|set|update|remove` manages config entries and auto-pins URLs to a commit SHA with an integrity hash.
 - Agent generation: `fullsend agent new <name>` writes a complete custom agent — harness, agent definition, result schema, post-script, and the base policy a per-repo install does not vendor; its built-in providers are bare names whose definitions and profiles come from the `fullsend` binary — validates it with the loader dispatch uses, and registers it through the `agent add` path above. A `trigger:` is mandatory, because a trigger-less harness registers and validates and is then silently never dispatched; `--role` is a closed table of the roles the hosted mint serves, so an unservable role fails locally rather than as a `403` at first dispatch ([ADR 0102](ADRs/0102-generate-custom-agents-from-the-cli.md)).
@@ -1361,7 +1477,7 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ║ │   SafeDownload repo: sanitized, host settings restored    │ ║
                  ║ │   hooks, symlinks and ancestry overrides removed          │ ║
                  ║ │   downloaded Git config rebuilt from declared format      │ ║
-                 ║ │   shallow state restored from pre-upload snapshot         │ ║
+                 ║ │   shallow state restored, or verified deepen kept         │ ║
                  ║ │ Post-agent secret scan (redact from extracted output).    │ ║
                  ║ │                                                           │ ║
                  ║ │ Post-script (scripts/post-code.sh, with PUSH_TOKEN):      │ ║

@@ -236,6 +236,15 @@ The `admin` command group's `uninstall`/`analyze`/`enable`/`disable` subcommands
 | ADRs | `docs/ADRs/0060-cross-org-mint-authorization-via-org-variables.md`, `docs/ADRs/0083-repo-level-foreign-allow-list.md` |
 | Go source | `internal/cli/admin.go` |
 
+### `ci`
+
+| Category | Files |
+|----------|-------|
+| CLI reference | None (hidden workflow helper) |
+| Guides | `docs/guides/dev/cli-internals.md`, `docs/guides/dev/e2e-testing.md` |
+| Contributing | `docs/contributing/ci-workflows.md` |
+| Go source | `internal/cli/ci.go`, `internal/cli/ci_check_e2e_authorization.go`, `internal/e2eauth/check.go` |
+
 ### `github`
 
 | Category | Files |
@@ -295,7 +304,7 @@ The `admin` command group's `uninstall`/`analyze`/`enable`/`disable` subcommands
 |----------|-------|
 | CLI reference | _(no dedicated page)_ |
 | Guides | `docs/guides/user/issues-commands.md`, `docs/guides/user/jira-integration.md`, `docs/guides/infrastructure/layered-config-reference.md`, `docs/guides/dev/cli-internals.md` |
-| Go source | `internal/cli/issues.go`, `internal/cli/issues_transition.go` |
+| Go source | `internal/cli/issues.go`, `internal/cli/issues_find_duplicates.go`, `internal/cli/issues_transition.go`, `internal/cli/issues_label.go`, `internal/cli/issues_component.go`, `internal/cli/issues_field.go` |
 
 ## Minor commands
 

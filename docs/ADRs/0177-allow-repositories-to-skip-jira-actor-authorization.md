@@ -49,9 +49,16 @@ poller's existing event selection still apply. The event retains the actor
 identity and carries an unresolved role when the poller has an actor ID.
 The exception includes external actors such as Jira Service Management portal
 customers. The dispatch gate also admits bot and automation actors, including
-the poller's own account, but the Jira poller filters these events before
-dispatch. Disabling actor authorization preserves that polling filter. The
-dispatch exception bypasses actor role verification as well as role thresholds. Harness CEL still determines which admitted events match.
+the poller's own account. The poller filters only `accountType: app`,
+display names starting with `Automation for ` or ending in a delimited
+`bot` or `automation` suffix (case-insensitive), and its authenticated
+`/myself` account. Automation acting as a named user or an integration using
+an ordinary `atlassian` account without these name signals counts as human
+and is admitted; it can start write-capable agents and create feedback loops.
+Harness triggers should exclude known automation account IDs, for example
+`event.actor.id != "automation-account-id"`. The dispatch exception bypasses
+actor role verification as well as role thresholds. Harness CEL still determines
+which admitted events match.
 This dispatch exception does not waive model-bound record admission gates.
 
 ## Forge scope

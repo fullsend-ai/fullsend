@@ -53,6 +53,9 @@ on the `vouched` branch.
 **How to request:** Open a
 [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request)
 discussion. A maintainer will review and comment `/vouch` if approved.
+The `vouch-command` workflow then adds you to
+[`VOUCHED.td`](https://github.com/fullsend-ai/fullsend/blob/vouched/.github/VOUCHED.td)
+and closes the request discussion automatically.
 
 **Who approves:** Any single maintainer.
 

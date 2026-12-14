@@ -51,12 +51,6 @@ type PoolConfig struct {
 	GCPProjectID string
 	// Logf is the suite logger.
 	Logf func(string, ...any)
-	// PrivateOrgs reports that no other suite runner leases the pool's
-	// orgs (a GitHub emulator started for this suite). The shared
-	// e2e-lock bridge to legacy runners (orglock.go) is then left out:
-	// with no legacy runner to keep out, its admission window only drains
-	// every worker once the lock is 15 minutes old.
-	PrivateOrgs bool
 }
 
 func (p PoolConfig) validate() error {
@@ -133,11 +127,16 @@ type LeaseDriver interface {
 }
 
 // LeaseVerifier is implemented by a LeaseDriver that can tell whether a
-// slot it leased is still its caller's. Scenario cleanup mutates the
-// repository and auxiliary repositories by name, and the name may
-// have been taken over by another holder (for example after GC deleted
-// a slow lessee's repo), so cleanup asks before each mutation and skips
-// it when the answer is no or cannot be determined.
+// slot it leased is still its caller's. Step-time mutations and scenario
+// cleanup both mutate the repository and auxiliary repositories by name,
+// and the name may have been taken over by another holder (for example
+// after GC deleted a slow lessee's repo), so the check is installed when
+// the scenario acquires its leased repository and reinstalled by the
+// After hook for cleanup, guarding both: a guarded step-time write fails
+// when the answer is no or cannot be determined, and cleanup skips the
+// mutation. A LeaseDriver that does not implement it therefore fails
+// guarded step-time writes (the scenario fails), not just has its
+// cleanup mutations skipped.
 type LeaseVerifier interface {
 	// StillOwnsLease reports whether the repository currently under
 	// (org, repo) is still the one this driver's lease claimed. It
@@ -188,6 +187,18 @@ type Driver interface {
 type MintURLReporter interface {
 	// MintURL returns the suite's mint URL, or "" when none is known.
 	MintURL() string
+}
+
+// AgentSourceEnvReporter is an optional Driver interface reporting the
+// environment that points fullsend at the agent definitions the driver's
+// environment hosts, such as the agent-definition repository the
+// forgejo-dev stack seeds, so built-in agents resolve there instead of
+// from fullsend-ai/agents on GitHub. It is separate from Driver so
+// external Driver implementations keep compiling.
+type AgentSourceEnvReporter interface {
+	// AgentSourceEnv returns the environment variables to set for
+	// fullsend; empty when the driver hosts no agent definitions.
+	AgentSourceEnv() map[string]string
 }
 
 // CLIRunnerFunc is the signature for running a fullsend CLI command.

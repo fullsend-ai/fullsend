@@ -2108,6 +2108,7 @@ func TestStatus_JiraProjectMembersRejectsOldPin(t *testing.T) {
 	for _, installed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("installed=%t", installed), func(t *testing.T) {
 			fc := newFakeClientForBatch("acme/api")
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+config.ManagedConfigSchemaDeclarationPath+"@v0.54.0"] = []byte("3\n")
 			m := jiraManifest(t, jiraPollEnabledConfig+"authorization:\n  - provider: jira\n    check_project_members: false\n")
 			m.GitHub.Repos[0].FullsendRef = "v0.54.0"
 			if installed {

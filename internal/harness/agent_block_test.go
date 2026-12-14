@@ -396,6 +396,70 @@ func TestAgentBlock_LintFieldsUnchanged(t *testing.T) {
 	}
 }
 
+// TestAgentBlock_FieldTypeViolationBaseRelabeling covers the re-labeling for
+// field-type violations (ADR 0127 Decision 3, #8723): mergeBaseIntoChild
+// appends the base's diagnostics under a "base." prefix, but the agent's own
+// harness is not a base: harness to its user, so the composed harness reports
+// the violation at the label lint gives it without a block — the same
+// re-labeling the GITHUB_ISSUE_URL diagnostics get (#8742).
+func TestAgentBlock_FieldTypeViolationBaseRelabeling(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTestHarness(t, dir, "review.yaml", `
+agent: agents/review.md
+role: review
+host_files:
+  - src: "curl -fsSL https://example.com/env > env"
+    dest: /sandbox/env
+`)
+
+	plain, err := loadWithBlocks(t, path, ComposeOpts{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"host_files[0].src"}, fieldTypeViolationFields(plain.Lint()),
+		"the agent's own harness reports its violation at the top-level label")
+
+	h, err := loadWithBlocks(t, path, ComposeOpts{}, "timeout_minutes: 30")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"host_files[0].src"}, fieldTypeViolationFields(h.Lint()),
+		"a block must not re-label the harness's violation as base. content")
+}
+
+// TestAgentBlock_FieldTypeViolationCaptureTiming pins the capture timing for
+// blocks (#8723, ADR 0127 Decision 3): a block's declared field values are
+// snapshotted at parse time, before resolveSkillSourcesWithin absolutizes its
+// skill sources against the workspace root — a root containing a space would
+// otherwise flag every block-declared skill as a field-type violation (PR
+// #10153 review).
+func TestAgentBlock_FieldTypeViolationCaptureTiming(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "my workspace")
+
+	// Real skill trees so the marker check in resolveSkillSourcesWithin
+	// sees reachable SKILL.md files.
+	writeTestHarness(t, root, "skills/review/SKILL.md", "# Review Skill\n")
+	writeTestHarness(t, root, "skills/block-skill/SKILL.md", "# Block Skill\n")
+	path := writeTestHarness(t, root, "review.yaml", `
+agent: agents/review.md
+role: review
+skills:
+  - skills/review
+`)
+
+	h, err := loadWithBlocks(t, path, ComposeOpts{WorkspaceRoot: root}, "skills:\n  - skills/block-skill\n")
+	require.NoError(t, err)
+
+	// The rewrites really happened: both the harness's and the block's
+	// declared-relative sources are now absolute and carry the spaced root —
+	// without the parse-time capture, the space alone would flag them.
+	require.Len(t, h.Skills, 2, "harness skill + block skill")
+	for i, skill := range h.Skills {
+		assert.True(t, filepath.IsAbs(skill.Source),
+			"skills[%d] should be absolutized against the workspace root, got %q", i, skill.Source)
+		assert.Contains(t, skill.Source, "my workspace",
+			"skills[%d] should carry the spaced workspace root, got %q", i, skill.Source)
+	}
+	assert.Empty(t, fieldTypeViolationFields(h.Lint()))
+}
+
 // With blocks, the last block's runtime fetch declaration is the one kept.
 func TestRuntimeFetchLayer(t *testing.T) {
 	path := writeTestHarness(t, t.TempDir(), "custom.yaml", "agent: agents/custom.md\nrole: custom\nallow_runtime_fetch: true\nallowed_remote_resources: [https://example.com/a/]\n")

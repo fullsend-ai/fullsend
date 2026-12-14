@@ -316,6 +316,82 @@ func TestCheckManagedSafetyGate_TrackingLocalDeclarationAllowsWiden(t *testing.T
 	assert.Empty(t, CheckManagedSafetyGate(current, candidate))
 }
 
+func jiraConn(baseURL string, projects ...string) string {
+	return "connections:\n  jira:\n    kind: jira\n    base_url: " + baseURL +
+		"\n    allowed_targets:\n      projects: [" + strings.Join(projects, ", ") + "]\n"
+}
+
+func TestCheckManagedSafetyGate_ConnectionWidenViaParent(t *testing.T) {
+	current := mustLayer(t, "", jiraConn("https://a.atlassian.net", "PROJ"))
+	candidate := mustLayer(t, "", jiraConn("https://a.atlassian.net", "PROJ", "OTHER"))
+	got := CheckManagedSafetyGate(current, candidate)
+	require.Len(t, got, 1)
+	assert.Equal(t, "connections.jira.allowed_targets", got[0].Key)
+	assert.Equal(t, "jira (https://a.atlassian.net): projects=[PROJ]", got[0].Current)
+	assert.Equal(t, "jira (https://a.atlassian.net): projects=[PROJ, OTHER]", got[0].Candidate)
+
+	assert.Empty(t, CheckManagedSafetyGate(candidate, current), "removing a grant is a narrowing")
+	assert.Empty(t, CheckManagedSafetyGate(current, current))
+}
+
+func TestCheckManagedSafetyGate_ConnectionPolicyNotCarriedToAnotherHost(t *testing.T) {
+	// The same projects on a different Jira host are new grants: a policy
+	// is never applied to another host because the provider kind matches.
+	current := mustLayer(t, "", jiraConn("https://a.atlassian.net", "PROJ"))
+	candidate := mustLayer(t, "", jiraConn("https://b.atlassian.net/", "PROJ"))
+	got := CheckManagedSafetyGate(current, candidate)
+	require.Len(t, got, 1)
+	assert.Equal(t, "connections.jira.allowed_targets", got[0].Key)
+
+	trailing := mustLayer(t, "", jiraConn("https://a.atlassian.net/", "PROJ"))
+	assert.Empty(t, CheckManagedSafetyGate(current, trailing), "only a trailing slash differs")
+
+	apiMoved := mustLayer(t, "", jiraConn("https://a.atlassian.net", "PROJ")+"    api_url: https://gateway.example.com\n")
+	require.Len(t, CheckManagedSafetyGate(current, apiMoved), 1, "a different API gateway is a different endpoint")
+}
+
+func TestCheckManagedSafetyGate_ConnectionLocalDeclarationAllowsWiden(t *testing.T) {
+	current := mustLayer(t, "", jiraConn("https://a.atlassian.net", "PROJ"))
+	candidate := mustLayer(t, jiraConn("https://b.atlassian.net", "PROJ"), jiraConn("https://a.atlassian.net", "PROJ"))
+	assert.Empty(t, CheckManagedSafetyGate(current, candidate))
+}
+
+func TestCheckManagedSafetyGate_LegacyTrackerComparedAsConnection(t *testing.T) {
+	// tracker.jira translates in memory to connections.jira, so a primary
+	// project change in the parent is an implicit creation grant, and moving
+	// the same policy to connections.jira on the same host widens nothing.
+	legacy := "tracker:\n  jira:\n    base_url: https://a.atlassian.net\n    project: PROJ\n"
+	current := mustLayer(t, "", legacy)
+	moved := mustLayer(t, "", "tracker:\n  jira:\n    base_url: https://a.atlassian.net\n    project: OTHER\n")
+	got := CheckManagedSafetyGate(current, moved)
+	require.Len(t, got, 1)
+	assert.Equal(t, "tracker.jira.allowed_targets", got[0].Key)
+	assert.Equal(t, "jira (https://a.atlassian.net): projects=[OTHER]", got[0].Candidate)
+
+	assert.Empty(t, CheckManagedSafetyGate(current, mustLayer(t, "", jiraConn("https://a.atlassian.net", "PROJ"))))
+	require.Len(t, CheckManagedSafetyGate(current, mustLayer(t, "", jiraConn("https://b.atlassian.net", "PROJ"))), 1)
+}
+
+func TestCheckManagedSafetyGate_UnresolvableCandidateFailsClosed(t *testing.T) {
+	current := mustLayer(t, "", ghTracking("orgs", "acme"))
+	// tracker cannot be combined with entity connections.
+	candidate := mustLayer(t, "", ghTracking("orgs", "acme")+jiraConn("https://a.atlassian.net", "PROJ"))
+	got := CheckManagedSafetyGate(current, candidate)
+	require.Len(t, got, 1)
+	assert.Equal(t, "connections", got[0].Key)
+	assert.Equal(t, "resolved", got[0].Current)
+	assert.Equal(t, "unresolvable entity-source configuration", got[0].Candidate)
+
+	// An unresolvable current configuration grants nothing.
+	assert.Len(t, CheckManagedSafetyGate(candidate, current), 1)
+
+	// The report does not claim the current configuration resolved when it
+	// does not.
+	both := CheckManagedSafetyGate(candidate, candidate)
+	require.Len(t, both, 1)
+	assert.Equal(t, "unresolvable entity-source configuration", both[0].Current)
+}
+
 func TestCheckManagedSafetyGate_NilInputs(t *testing.T) {
 	got := CheckManagedSafetyGate(nil, NewEmptyPerRepoOverlay())
 	require.Len(t, got, 1, "a missing comparison operand must fail closed, not read as \"no relaxations\"")
@@ -352,13 +428,6 @@ func TestFormatTrackingTargets(t *testing.T) {
 	assert.Equal(t, "gitlab: groups=[g] repos=[]", formatTrackingTargets(&TrackingConfig{GitLab: &GitLabTrackingConfig{
 		AllowedTargets: GitLabAllowedTargets{Groups: []string{"g"}, Repos: []string{}},
 	}}))
-}
-
-func TestTrackingSafetyKey(t *testing.T) {
-	gh := &TrackingConfig{GitHub: &GitHubTrackingConfig{}}
-	assert.Equal(t, "tracker", trackingSafetyKey(nil, nil))
-	assert.Equal(t, "tracker.github.allowed_targets", trackingSafetyKey(gh, nil))
-	assert.Equal(t, "tracker.jira.allowed_targets", trackingSafetyKey(gh, &TrackingConfig{Jira: &JiraTrackingConfig{}}))
 }
 
 func TestFormatSafetyRelaxationsAndKeys(t *testing.T) {

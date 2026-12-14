@@ -81,6 +81,11 @@ see [Repo Management](repo-management.md).
   `mint_url` declared in the managed configuration or preset differ,
   install, dry run, and status report a conflict for that repository before
   any write.
+- **The safety gate compares `allowed_targets` per connection.** Each
+  resolved connection is compared by name, kind, and endpoint, so a Jira
+  project or endpoint change inherited from a preset is now reported as an
+  undeclared relaxation. A managed configuration accepted before can be
+  rejected until `repos.yaml` declares the relaxation.
 - **`--fullsend-binary` and `--fullsend-source` need `vendor: true`.** They
   are accepted only when at least one selected repository resolves
   `vendor: true`.
@@ -408,10 +413,14 @@ Install rejects a rewrite that makes the effective configuration less
 restrictive than the current one unless `repos.yaml` declares that
 relaxation. The compared keys are `kill_switch`, `roles`,
 `allowed_remote_resources`, agent `enabled: false` suppressions,
-`tracker.<provider>.allowed_targets`, `inference.gateway.url`,
+`tracker.<provider>.allowed_targets`, `connections.<name>.allowed_targets`,
+`connections` (reported when the managed configuration's connections and
+entity sources do not resolve), `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
 `artifacts.by_source.<source>`, `progress.verbosity`, and
-`progress.by_source.<source>`. The output names the affected keys.
+`progress.by_source.<source>`. The output names the affected keys. When the
+current configuration does not resolve it is treated as granting nothing, so
+every `allowed_targets` grant in the candidate must be declared in `repos.yaml`.
 
 After the repository is in `repos.yaml`, stop running `github setup` on it.
 A setup run that rewrites `.fullsend/config.yaml` removes the ownership

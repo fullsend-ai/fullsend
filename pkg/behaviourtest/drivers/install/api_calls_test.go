@@ -79,12 +79,22 @@ func repoKind(repo string) string {
 	return repo
 }
 
+// newCallerAllocator returns a default allocator (slot GC included) whose
+// every org resolves to client, trying slots in index order.
+func newCallerAllocator(t *testing.T, layout PoolLayout, client forge.Client) *slotAllocator {
+	t.Helper()
+	a, err := newSlotAllocator(layout, func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
+	require.NoError(t, err)
+	a.shuffle = func([]Slot) {}
+	return a
+}
+
 func TestSlotAllocator_LabelsAPICallsByCaller(t *testing.T) {
 	layout := PoolLayout{FirstOrgIndex: 1, OrgCount: 1, SlotsPerOrg: 2}
 	p := newFakePool(layout)
 	org := layout.Orgs()[0]
 	client := newCallerClient(p.clients[org])
-	a := newBridgeAllocator(t, layout, func(context.Context, string) (forge.Client, error) { return client, nil }, nil)
+	a := newCallerAllocator(t, layout, client)
 	ctx := context.Background()
 
 	first, _, err := a.Claim(ctx)
@@ -94,33 +104,37 @@ func TestSlotAllocator_LabelsAPICallsByCaller(t *testing.T) {
 
 	assert.Equal(t, []string{apiCallerClaim}, client.seen("list"))
 	assert.Equal(t, []string{apiCallerClaim}, client.seen("create slot"))
-	assert.Equal(t, []string{apiCallerLock}, client.seen("create lock-repo"), "the first join creates the lock")
-	assert.Equal(t, []string{apiCallerLock}, client.seen("get lock-repo"))
-	assert.Equal(t, []string{apiCallerLock}, client.seen("update lock-repo"), "the second join writes holders.json")
 
 	require.NoError(t, a.Release(ctx, first))
 	require.NoError(t, a.Release(ctx, second))
 
 	assert.Equal(t, []string{apiCallerRelease}, client.seen("delete slot"))
-	assert.Equal(t, []string{apiCallerLock}, client.seen("delete lock-repo"), "the last leave deletes the lock")
-	assert.Equal(t, []string{apiCallerLock}, client.seen("update lock-repo"), "leaving is lock traffic, not release traffic")
 }
 
-func TestSlotAllocator_LabelsLeaveAtPassEnd(t *testing.T) {
-	layout := PoolLayout{FirstOrgIndex: 1, OrgCount: 1, SlotsPerOrg: 1}
+func TestSlotAllocator_LeasesWithoutOrgLock(t *testing.T) {
+	layout := PoolLayout{FirstOrgIndex: 1, OrgCount: 1, SlotsPerOrg: 2}
 	p := newFakePool(layout)
 	org := layout.Orgs()[0]
 	client := newCallerClient(p.clients[org])
-	a := newBridgeAllocator(t, layout, func(context.Context, string) (forge.Client, error) { return client, nil }, nil)
+	a := newCallerAllocator(t, layout, client)
+	ctx := context.Background()
 
-	m, reason, err := a.orgLock.join(context.Background(), client, org)
-	require.NoError(t, err, reason)
+	// Two concurrent leases in one org come from repo-slot leases alone.
+	first, _, err := a.Claim(ctx)
+	require.NoError(t, err)
+	second, _, err := a.Claim(ctx)
+	require.NoError(t, err)
+	assert.NotEqual(t, first, second)
+	require.NoError(t, a.Release(ctx, first))
+	require.NoError(t, a.Release(ctx, second))
+
 	client.mu.Lock()
-	client.callers = map[string]map[string]bool{}
-	client.mu.Unlock()
-
-	a.leaveOrgLock(forge.WithAPICaller(context.Background(), apiCallerClaim), client, m)
-	assert.Equal(t, []string{apiCallerLock}, client.seen("delete lock-repo"))
+	defer client.mu.Unlock()
+	for call := range client.callers {
+		assert.NotContains(t, call, "lock-repo", "no call touches the org's %s repository", e2etest.LockRepo)
+	}
+	_, err = p.fc.GetRepo(ctx, org, e2etest.LockRepo)
+	assert.True(t, forge.IsNotFound(err), "no %s repository is created, got %v", e2etest.LockRepo, err)
 }
 
 func TestSlotAllocator_LabelsGCCalls(t *testing.T) {
@@ -128,7 +142,7 @@ func TestSlotAllocator_LabelsGCCalls(t *testing.T) {
 	p := newFakePool(layout)
 	org := layout.Orgs()[0]
 	client := newCallerClient(p.clients[org])
-	a := newBridgeAllocator(t, layout, func(context.Context, string) (forge.Client, error) { return client, nil }, nil)
+	a := newCallerAllocator(t, layout, client)
 
 	a.collectDueOrg(forge.WithAPICaller(context.Background(), apiCallerClaim), client, org)
 

@@ -109,7 +109,7 @@ var mintProbeRolePermissions = map[string]map[string]map[string]string{
 		"read":  {"contents": "read", "packages": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"review": {
-		"write": {"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
+		"write": {"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
 		"read":  {"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"retro": {
@@ -128,10 +128,22 @@ var mintProbeRolePermissions = map[string]map[string]map[string]string{
 
 // mintProbeOptionalPermissions duplicates optionalRolePermissions in
 // internal/mintcore/github.go: permissions the mint may drop while an
-// installation has not accepted an App permission update.
+// installation has not accepted an App permission update, or grant at the
+// lower level the installation has accepted.
 var mintProbeOptionalPermissions = map[string]map[string]bool{
 	"coder": {"packages": true},
 }
+
+// mintProbeDowngradeOnlyPermissions duplicates downgradeOnlyRolePermissions in
+// internal/mintcore/github.go: permissions that may be granted at a lower
+// level but never dropped entirely.
+var mintProbeDowngradeOnlyPermissions = map[string]map[string]bool{
+	"review": {"contents": true},
+}
+
+// mintProbePermRank orders GitHub permission levels, like permRank in
+// internal/mintcore/github.go.
+var mintProbePermRank = map[string]int{"read": 1, "write": 2, "admin": 3}
 
 // mintProbeScopeDenials are the mint's 403 messages for a same-org repos
 // scope it refuses (validateReposScope in internal/mintcore). Only these
@@ -761,8 +773,8 @@ func checkMintProbeClaims(res *world.MintProbeResult, org, shimRepo, host string
 }
 
 // checkMintProbePermissions compares the granted permissions with the
-// role's canonical set at the level. Optional permissions may be absent;
-// nothing else may differ.
+// role's canonical set at the level. Optional permissions may be absent
+// or granted at a lower level; nothing else may differ.
 func checkMintProbePermissions(res *world.MintProbeResult, role, level string) error {
 	want, err := mintProbeExpectedPermissions(role, level)
 	if err != nil {
@@ -773,6 +785,7 @@ func checkMintProbePermissions(res *world.MintProbeResult, role, level string) e
 		got, ok := res.GrantedPermissions[perm]
 		switch {
 		case !ok && mintProbeOptionalPermissions[role][perm]:
+		case ok && (mintProbeOptionalPermissions[role][perm] || mintProbeDowngradeOnlyPermissions[role][perm]) && mintProbePermRank[got] > 0 && mintProbePermRank[got] < mintProbePermRank[access]:
 		case !ok:
 			diffs = append(diffs, fmt.Sprintf("missing %s:%s", perm, access))
 		case got != access:

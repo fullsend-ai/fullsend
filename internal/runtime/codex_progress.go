@@ -735,7 +735,9 @@ func isCodexStreamCapture(data []byte) bool {
 // stream capture, so a caller scanning a directory can skip them.
 //
 // This is the input for the runner's exit-code override (PR D): `codex exec`
-// can exit 0 on a failed turn, so the verdict has to come from the stream.
+// exits 1 on a failed or interrupted turn, but it can exit 0 when its event
+// stream closes before the turn completes, so the verdict has to come from
+// the stream.
 func codexStreamVerdict(data []byte, source string) (TranscriptError, bool) {
 	if !isCodexStreamCapture(data) {
 		return TranscriptError{}, false

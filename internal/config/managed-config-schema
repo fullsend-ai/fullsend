@@ -10,4 +10,6 @@
 # check_project_members is likewise gated by checkJiraProjectMembersSupport;
 # preserve its capability line below across parser refactors.
 # capability: jira-check-project-members
-3
+# 4 adds entity-source configuration v1 (#9884): entity_sources, entity
+# connection kinds, and agents[].entities bindings.
+4

@@ -91,6 +91,15 @@ func authTestIssue(key string, now time.Time) jira.Issue {
 	}
 }
 
+// openedBy makes reporter the actor of issue's first-poll opened event. A
+// comment starts no agent on Jira (ADR 0096), so it needs no role, and the
+// run tests below give the actor whose role they check an opened event, not
+// a comment.
+func openedBy(issue jira.Issue, reporter string) jira.Issue {
+	issue.Fields.Reporter = jira.User{AccountID: reporter, AccountType: "atlassian"}
+	return issue
+}
+
 func authTestComment(id, author, body string, at time.Time) jira.Comment {
 	return jira.Comment{
 		ID:      id,
@@ -113,8 +122,7 @@ func authTestPoller(mc *mockClient, m EventMatcher, auth Authorization) *Poller 
 	return newTestPoller(mc, m, Options{
 		TargetRepo:    "acme/platform",
 		JiraBaseURL:   "https://acme.atlassian.net",
-		JiraProject:   "PROJ",
-		N:             50,
+		JiraProjects:  []string{"PROJ"},
 		Authorization: auth,
 	})
 }
@@ -155,7 +163,7 @@ func TestRunAuth_JiraEditorsLabelSkipsProjectRoles(t *testing.T) {
 	}
 }
 
-func TestRunAuth_ListsAuthorizeSlashCommands(t *testing.T) {
+func TestRunAuth_ListsAuthorizeAccountsAndGroups(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleErr = errAdminOnly
@@ -164,13 +172,8 @@ func TestRunAuth_ListsAuthorizeSlashCommands(t *testing.T) {
 		"group-triage": {{Name: "example-team", GroupID: "gid-team"}},
 		"stranger":     {{Name: "other-team", GroupID: "gid-other"}},
 	}
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{
-		authTestComment("1", "acct-writer", "/fs-code please", now.Add(-50*time.Minute)),
-		authTestComment("2", "group-dev", "/fs-code please", now.Add(-40*time.Minute)),
-		authTestComment("3", "acct-triager", "/fs-code please", now.Add(-30*time.Minute)),
-		authTestComment("4", "group-triage", "/fs-triage", now.Add(-20*time.Minute)),
-		authTestComment("5", "stranger", "/fs-code please", now.Add(-10*time.Minute)),
+	for i, actor := range []string{"acct-writer", "group-dev", "acct-triager", "group-triage", "stranger"} {
+		mc.searchResult = append(mc.searchResult, openedBy(authTestIssue(fmt.Sprintf("PROJ-%d", i+1), now), actor))
 	}
 
 	m := newGateMatcher(harnessdispatch.AuthOptions{})
@@ -217,10 +220,9 @@ func TestRunAuth_AccountListsMakeNoJiraCalls(t *testing.T) {
 	mc := newMockClient()
 	mc.roleErr = errAdminOnly
 	mc.userGroupsErr = fmt.Errorf("unexpected GetUserGroups call")
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{
-		authTestComment("1", "acct-triager", "/fs-code", now.Add(-20*time.Minute)),
-		authTestComment("2", "stranger", "/fs-triage", now.Add(-10*time.Minute)),
+	mc.searchResult = []jira.Issue{
+		openedBy(authTestIssue("PROJ-1", now), "acct-triager"),
+		openedBy(authTestIssue("PROJ-2", now), "stranger"),
 	}
 
 	p := authTestPoller(mc, newGateMatcher(harnessdispatch.AuthOptions{}), Authorization{
@@ -242,10 +244,7 @@ func TestRunAuth_EmptyConfiguredListsDenyEveryone(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleErr = errAdminOnly
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{
-		authTestComment("1", "dev", "/fs-code", now.Add(-10*time.Minute)),
-	}
+	mc.searchResult = []jira.Issue{openedBy(authTestIssue("PROJ-1", now), "dev")}
 
 	// The lists were configured but every entry has been removed: nobody is
 	// named, so nobody is authorized, and the project role roster (which a
@@ -264,9 +263,10 @@ func TestRunAuth_ListGroupsCachedPerCycle(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.userGroups = map[string][]jira.UserGroupInfo{"dev": {{Name: "devs"}}}
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now), authTestIssue("PROJ-2", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{authTestComment("1", "dev", "/fs-code", now.Add(-20*time.Minute))}
-	mc.comments["PROJ-2"] = []jira.Comment{authTestComment("2", "dev", "/fs-code", now.Add(-10*time.Minute))}
+	mc.searchResult = []jira.Issue{
+		openedBy(authTestIssue("PROJ-1", now), "dev"),
+		openedBy(authTestIssue("PROJ-2", now), "dev"),
+	}
 
 	p := authTestPoller(mc, newGateMatcher(harnessdispatch.AuthOptions{}), Authorization{
 		Configured: true,
@@ -287,8 +287,7 @@ func TestRunAuth_ListGroupLookupFailureFailsIssue(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.userGroupsErr = fmt.Errorf("jira api: 503")
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{authTestComment("1", "dev", "/fs-code", now.Add(-10*time.Minute))}
+	mc.searchResult = []jira.Issue{openedBy(authTestIssue("PROJ-1", now), "dev")}
 
 	p := authTestPoller(mc, newGateMatcher(harnessdispatch.AuthOptions{}), Authorization{
 		Configured: true,
@@ -348,8 +347,7 @@ func TestRunAuth_LabelsProjectRoles(t *testing.T) {
 	}
 
 	m := newGateMatcher(harnessdispatch.AuthOptions{})
-	// Lists configured for comments do not apply to labels under
-	// project_roles.
+	// The lists do not apply to labels under project_roles.
 	p := authTestPoller(mc, m, Authorization{
 		Configured: true,
 		Write:      ActorList{Accounts: []string{"editor"}},
@@ -391,26 +389,42 @@ func TestRunAuth_LabelsProjectRolesLoadFailureFailsCycle(t *testing.T) {
 	}
 }
 
-func TestRunAuth_NoProviderSlashCommandUsesProjectRoles(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	mc := newMockClient()
-	mc.roleMembership = map[string]string{"dev": "Developers", "other": "Viewers"}
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now), authTestIssue("PROJ-2", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{authTestComment("1", "dev", "/fs-code", now.Add(-20*time.Minute))}
-	mc.comments["PROJ-2"] = []jira.Comment{authTestComment("2", "other", "/fs-code", now.Add(-10*time.Minute))}
+// TestRunAuth_CommentNeedsNoRole: a comment starts no agent on Jira (ADR
+// 0096), so it needs no role under any jira entry, or none. A cycle whose
+// only event is a typed command from a project Developer in a listed group
+// loads no project role roster and looks up no groups.
+func TestRunAuth_CommentNeedsNoRole(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		auth Authorization
+	}{
+		{"no jira entry", Authorization{}},
+		{"labels: project_roles without lists", Authorization{Configured: true, Labels: LabelsProjectRoles}},
+		{"group lists", Authorization{Configured: true, Write: ActorList{Groups: []string{"devs"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			mc.roleMembership = map[string]string{"dev": "Developers"}
+			mc.userGroups = map[string][]jira.UserGroupInfo{"dev": {{Name: "devs"}}}
+			mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
+			// Checked since the issue opened: the comment is its only event.
+			setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-30*time.Minute))
+			mc.comments["PROJ-1"] = []jira.Comment{authTestComment("1", "dev", "/fs-code please", now.Add(-10*time.Minute))}
 
-	m := newGateMatcher(harnessdispatch.AuthOptions{})
-	p := authTestPoller(mc, m, Authorization{})
-	if err := p.Run(context.Background()); err != nil {
-		t.Fatalf("Run() error: %v", err)
-	}
-	assertAgents(t, p, "dev", "code", "triage")
-	assertAgents(t, p, "other")
-	if got := m.roleOf("dev"); got != "write" {
-		t.Errorf("actor.role = %q, want write", got)
-	}
-	if mc.roleActorsCalls != 1 {
-		t.Errorf("GetProjectRoleActors called %d times, want 1", mc.roleActorsCalls)
+			m := newGateMatcher(harnessdispatch.AuthOptions{})
+			p := authTestPoller(mc, m, tc.auth)
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatalf("Run() error: %v", err)
+			}
+			if got := m.roleOf("dev"); got != "none" {
+				t.Errorf("actor.role = %q, want none", got)
+			}
+			assertAgents(t, p, "dev")
+			if mc.roleActorsCalls != 0 || len(mc.userGroupsCalls) != 0 {
+				t.Errorf("Jira role calls: GetProjectRoleActors=%d GetUserGroups=%v, want none", mc.roleActorsCalls, mc.userGroupsCalls)
+			}
+		})
 	}
 }
 
@@ -511,16 +525,20 @@ func TestRunAuth_SelfAuthoredEventsFilteredWithLists(t *testing.T) {
 	}
 }
 
-func TestRunAuth_EntryWithoutListsNonCommandEventsSkipProjectRoles(t *testing.T) {
-	// With a jira entry that sets no lists, only slash commands consult the
-	// roster: an issue opened (first poll) and a plain comment are not
-	// resolved and do not pass a role threshold, and the admin-only roster
-	// is never loaded.
+func TestRunAuth_EntryWithoutListsSkipsProjectRoles(t *testing.T) {
+	// With a jira entry that sets no lists, no event consults the roster:
+	// an issue opened (first poll), a plain comment and a typed command
+	// are not resolved and do not pass a role threshold, and the
+	// admin-only roster is never loaded. A comment starts no agent on
+	// Jira (ADR 0096), so a typed command needs no role either.
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleErr = errAdminOnly
 	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{authTestComment("1", "commenter", "thanks!", now.Add(-10*time.Minute))}
+	mc.comments["PROJ-1"] = []jira.Comment{
+		authTestComment("1", "commenter", "thanks!", now.Add(-10*time.Minute)),
+		authTestComment("2", "typist", "/fs-code please", now.Add(-5*time.Minute)),
+	}
 
 	m := newGateMatcher(harnessdispatch.AuthOptions{})
 	p := authTestPoller(mc, m, Authorization{Configured: true})
@@ -530,7 +548,7 @@ func TestRunAuth_EntryWithoutListsNonCommandEventsSkipProjectRoles(t *testing.T)
 	if mc.roleActorsCalls != 0 {
 		t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
 	}
-	for _, actor := range []string{"reporter-id", "commenter"} {
+	for _, actor := range []string{"reporter-id", "commenter", "typist"} {
 		if got := m.roleOf(actor); got != "none" {
 			t.Errorf("actor.role for %s = %q, want none", actor, got)
 		}
@@ -606,10 +624,10 @@ func TestRunAuth_ListsAuthorizeIssueOpened(t *testing.T) {
 func TestResolveRole_ListsApplyToNonCommandEvents(t *testing.T) {
 	p := &Poller{
 		opts: Options{
-			JiraProject:   "PROJ",
+			JiraProjects:  []string{"PROJ"},
 			Authorization: Authorization{Configured: true, Triage: ActorList{Accounts: []string{"t"}}},
 		},
-		roleMembership: map[string]string{"t": "Administrators"},
+		rosters: testRosters("PROJ", map[string]string{"t": "Administrators"}),
 	}
 	opened := JiraEvent{Type: "opened", IssueKey: "PROJ-1", Reporter: jira.User{AccountID: "t"}}
 	if got := p.toNormalizedEvent(opened).Actor.Role; got != "triage" {
@@ -635,21 +653,23 @@ func TestRoleSourceFor(t *testing.T) {
 		want  roleSource
 	}{
 		{"no entry: label", Authorization{}, label, roleFromProjectRoles},
-		{"no entry: slash command", Authorization{}, comment, roleFromProjectRoles},
-		{"no entry: plain comment", Authorization{}, plain, roleFromProjectRoles},
+		{"no entry: slash command", Authorization{}, comment, roleNotResolved},
+		{"no entry: plain comment", Authorization{}, plain, roleNotResolved},
 		{"no entry: opened", Authorization{}, opened, roleFromProjectRoles},
 		{"label default", entry, label, roleNotResolved},
 		{"label jira_editors with lists", Authorization{Configured: true, Write: lists.Write, Labels: LabelsJiraEditors}, label, roleNotResolved},
 		{"label allowlist", Authorization{Configured: true, Labels: LabelsAllowlist}, label, roleFromLists},
 		{"label project_roles", Authorization{Configured: true, Write: lists.Write, Labels: LabelsProjectRoles}, label, roleFromProjectRoles},
-		{"comment without lists", Authorization{Configured: true, Labels: LabelsAllowlist}, comment, roleFromProjectRoles},
-		{"comment with lists", lists, comment, roleFromLists},
+		{"slash command without lists", entry, comment, roleNotResolved},
+		{"slash command without lists, labels allowlist", Authorization{Configured: true, Labels: LabelsAllowlist}, comment, roleNotResolved},
+		{"comment with lists", lists, comment, roleNotResolved},
+		{"plain comment with lists", lists, plain, roleNotResolved},
 		{"plain comment without lists", entry, plain, roleNotResolved},
 		{"opened without lists", entry, opened, roleNotResolved},
 		{"opened with lists", lists, opened, roleFromLists},
 		{"project_roles without lists: label", Authorization{Configured: true, Labels: LabelsProjectRoles}, label, roleFromProjectRoles},
-		{"project_roles without lists: slash command", Authorization{Configured: true, Labels: LabelsProjectRoles}, comment, roleFromProjectRoles},
-		{"project_roles without lists: plain comment", Authorization{Configured: true, Labels: LabelsProjectRoles}, plain, roleFromProjectRoles},
+		{"project_roles without lists: slash command", Authorization{Configured: true, Labels: LabelsProjectRoles}, comment, roleNotResolved},
+		{"project_roles without lists: plain comment", Authorization{Configured: true, Labels: LabelsProjectRoles}, plain, roleNotResolved},
 		{"project_roles without lists: opened", Authorization{Configured: true, Labels: LabelsProjectRoles}, opened, roleFromProjectRoles},
 		{"project_roles with lists: opened", Authorization{Configured: true, Write: lists.Write, Labels: LabelsProjectRoles}, opened, roleFromLists},
 		{"jira_editors without lists: opened", Authorization{Configured: true, Labels: LabelsJiraEditors}, opened, roleNotResolved},
@@ -664,22 +684,42 @@ func TestRoleSourceFor(t *testing.T) {
 	}
 }
 
-func TestEnsureRoleStructure_NoProjectKey(t *testing.T) {
+func TestEnsureRoleStructure_ProjectOutsideSet(t *testing.T) {
 	mc := newMockClient()
-	p := &Poller{client: mc}
-	if err := p.ensureRoleStructure(context.Background()); err != nil {
-		t.Fatalf("ensureRoleStructure() error: %v", err)
-	}
-	if err := p.ensureRoleStructure(context.Background()); err != nil {
-		t.Fatalf("ensureRoleStructure() second call error: %v", err)
+	p := &Poller{client: mc, opts: Options{JiraProjects: []string{"PROJ"}}}
+	for _, project := range []string{"OTHER", ""} {
+		roster, err := p.ensureRoleStructure(context.Background(), project)
+		if err != nil {
+			t.Fatalf("ensureRoleStructure(%q) error: %v", project, err)
+		}
+		if roster != nil {
+			t.Errorf("ensureRoleStructure(%q) returned a roster for a project outside the set", project)
+		}
 	}
 	if mc.roleActorsCalls != 0 {
-		t.Errorf("GetProjectRoleActors called %d times without a project key, want 0", mc.roleActorsCalls)
+		t.Errorf("GetProjectRoleActors called %d times for projects outside the set, want 0", mc.roleActorsCalls)
+	}
+}
+
+func TestEnsureRoleStructure_LoadsOncePerProject(t *testing.T) {
+	mc := newMockClient()
+	p := &Poller{client: mc, opts: Options{JiraProjects: []string{"PROJ"}}}
+	for range 2 {
+		roster, err := p.ensureRoleStructure(context.Background(), "PROJ")
+		if err != nil {
+			t.Fatalf("ensureRoleStructure() error: %v", err)
+		}
+		if roster == nil {
+			t.Fatal("ensureRoleStructure() returned no roster for a project in the set")
+		}
+	}
+	if mc.roleActorsCalls != 1 {
+		t.Errorf("GetProjectRoleActors called %d times, want 1 per project per cycle", mc.roleActorsCalls)
 	}
 }
 
 func TestRoleLoadError(t *testing.T) {
-	err := &roleLoadError{err: errAdminOnly}
+	err := &roleLoadError{project: "PROJ", err: errAdminOnly}
 	if err.Error() != errAdminOnly.Error() {
 		t.Errorf("Error() = %q", err.Error())
 	}
@@ -689,35 +729,41 @@ func TestRoleLoadError(t *testing.T) {
 }
 
 func TestRunAuth_JiraProjectMembersOptOut(t *testing.T) {
-	for _, accountType := range []string{"atlassian", "customer", "app"} {
-		t.Run(accountType, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, accountType, displayName string
+		filtered                       bool
+	}{
+		{name: "human", accountType: "atlassian", displayName: "A Person"},
+		{name: "customer", accountType: "customer", displayName: "A Customer"},
+		{name: "app", accountType: "app", filtered: true},
+		{name: "automation name", accountType: "atlassian", displayName: "Automation for Jira", filtered: true},
+		// Automation using an ordinary named user has no detectable bot signal.
+		{name: "named-user integration", accountType: "atlassian", displayName: "Integration User"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now().Truncate(time.Second)
 			mc := newMockClient()
 			mc.roleErr = errAdminOnly
-			mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-			mc.comments["PROJ-1"] = []jira.Comment{
-				authTestComment("1", "stranger", "/fs-code please", now.Add(-10*time.Minute)),
-			}
-			mc.comments["PROJ-1"][0].Author.AccountType = accountType
+			issue := authTestIssue("PROJ-1", now)
+			issue.Fields.Created = now.Add(-10 * time.Minute).Format(jiraTimeLayout)
+			issue.Fields.Reporter = jira.User{AccountID: "stranger", AccountType: tc.accountType, DisplayName: tc.displayName}
+			mc.searchResult = []jira.Issue{issue}
 			m := newGateMatcher(harnessdispatch.AuthOptions{SkipJiraActorAuthorization: true})
 			p := authTestPoller(mc, m, Authorization{Configured: true, SkipActorAuthorization: true})
 			if err := p.Run(t.Context()); err != nil {
 				t.Fatalf("Run() error: %v", err)
 			}
-			if accountType == "app" {
-				// Polling selection still filters app actors before authorization.
+			if tc.filtered {
 				assertAgents(t, p, "stranger")
 			} else {
 				assertAgents(t, p, "stranger", "code", "triage")
 			}
 			if mc.roleActorsCalls != 0 || len(mc.userGroupsCalls) != 0 {
-				t.Fatalf("unexpected actor lookups: %d project role calls and %d group lookups",
-					mc.roleActorsCalls, len(mc.userGroupsCalls))
+				t.Fatalf("unexpected actor lookups: %d project role calls and %d group lookups", mc.roleActorsCalls, len(mc.userGroupsCalls))
 			}
-			if got := m.roleOf("stranger"); accountType != "app" && got != "none" {
+			if got := m.roleOf("stranger"); !tc.filtered && got != "none" {
 				t.Errorf("actor.role = %q, want none", got)
 			}
-
 		})
 	}
 }

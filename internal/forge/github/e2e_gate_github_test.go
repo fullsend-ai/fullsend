@@ -134,6 +134,47 @@ func TestRemoveIssueLabel_NotFound(t *testing.T) {
 	assert.True(t, forge.IsNotFound(err))
 }
 
+func TestRemoveIssueLabel_Forbidden(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv).RemoveIssueLabel(context.Background(), "o", "r", 5, "ok-to-test")
+	require.Error(t, err)
+	assert.True(t, forge.IsForbidden(err), "a non-rate-limit 403 is a permission refusal")
+	assert.False(t, forge.IsNotFound(err))
+}
+
+func TestGetIssue_Forbidden(t *testing.T) {
+	gets := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets++
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
+	}))
+	defer srv.Close()
+
+	_, err := newTestClient(t, srv).GetIssue(context.Background(), "o", "r", 5)
+	require.Error(t, err)
+	assert.Equal(t, 1, gets)
+	assert.True(t, forge.IsForbidden(err), "a non-rate-limit 403 is a permission refusal")
+	assert.False(t, forge.IsNotFound(err))
+}
+
+func TestAddIssueLabels_Forbidden(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]any{"message": "Resource not accessible by integration"})
+	}))
+	defer srv.Close()
+
+	err := newTestClient(t, srv).AddIssueLabels(context.Background(), "o", "r", 5, "ok-to-test")
+	require.Error(t, err)
+	assert.True(t, forge.IsForbidden(err), "a non-rate-limit 403 is a permission refusal")
+}
+
 func TestGetPullRequestAuthorizationContext(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/repos/o/r/pulls/5", r.URL.Path)

@@ -204,6 +204,9 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 	}
 
 	var warnings []string
+	if w := GitLabRunnerTagOverlapWarning(manifest); w != "" {
+		warnings = append(warnings, w)
+	}
 	if len(repoFilter) > 0 {
 		// Select exactly what repos install selects, including concrete
 		// glob-covered repositories that glob expansion does not list. A
@@ -214,6 +217,10 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 			return nil, err
 		}
 	}
+
+	// Runner lookup runs after selection so it covers exactly the projects
+	// status reports on.
+	warnings = append(warnings, GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, resolved)...)
 
 	if maxConcurrency < 1 {
 		maxConcurrency = 8
@@ -294,8 +301,10 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 				}
 				return
 			}
-			cfg.ForgeConfig = fc
-			status := checkRepoStatus(ctx, cfg, dcfg, refResolver, store)
+			cfg.ForgeConfig = fc.ForUpstreamRepo(cfg.Forge, cfg.FullsendRepo)
+			// Resolve refs against, and fetch templates from, the
+			// repository's configured github.fullsend_repo, as install does.
+			status := checkRepoStatus(ctx, cfg, dcfg, refResolver.ForRepo(cfg.FullsendRepo), store)
 			results[idx] = status
 		}(i, rr)
 	}
@@ -346,7 +355,7 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 	// effective fullsend_ref, as install renders it (#9292).
 	// The installed overlay is read here only for a pinned ref; a read
 	// error is reported by checkManagedConfigDrift.
-	if cfg.ConfigManaged && pinnedFullsendRef(cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag) {
+	if cfg.ConfigManaged && pinnedFullsendRef(cfg.FullsendRepo, cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag) {
 		existing, _, _ := readManagedConfigOverlayFile(ctx, cfg)
 		cfg.ConfigSchema = selectManagedConfigSchema(ctx, cfg, existing, dcfg.UpstreamRef, dcfg.UpstreamTag, resolver)
 	}
@@ -518,7 +527,7 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		switch {
 		case resolver != nil:
 			expectedSHA = resolver.Resolve(ctx, cfg.FullsendRef)
-		case dcfg.UpstreamRef != "" && (cfg.FullsendRef == dcfg.UpstreamTag || cfg.FullsendRef == dcfg.UpstreamRef):
+		case dcfg.UpstreamRef != "" && matchesRunningRelease(cfg.FullsendRepo, cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag):
 			// Release-default match: the manifest ref is the running
 			// release's own tag (written back by install without a
 			// GitHub client — see ExpectedScaffoldContent's release-

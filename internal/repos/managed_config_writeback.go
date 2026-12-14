@@ -170,6 +170,7 @@ func PreflightProposedManagedSafety(ctx context.Context, m *Manifest, clients Fo
 			errs = append(errs, fmt.Errorf("creating %q client for %s: %w", rr.Forge, name, err))
 			continue
 		}
+		fc = fc.ForUpstreamRepo(rr.Forge, resolved.FullsendRepo)
 		resolved.ForgeConfig = fc
 		components, err := ProbeComponentsForAuth(ctx, fc.Client, rr.Owner, rr.Repo, rr.Forge, resolved.InferenceAuth, fc, nil)
 		if err != nil {
@@ -445,6 +446,7 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 // pristine, so install defaults that widen permissions are not granted to
 // it implicitly.
 func pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedConfig) (bool, error) {
+	fc = fc.ForUpstreamRepo(resolved.Forge, resolved.FullsendRepo)
 	resolved.ForgeConfig = fc
 	_, baseFound, err := readManagedConfigBaseFile(ctx, resolved)
 	if err != nil {
@@ -483,11 +485,14 @@ func installDefaultsFor(rr ResolvedRepo, resolved ResolvedConfig, pristine bool)
 
 // installDefaultsPossible reports whether the resolved configuration alone
 // leaves room for an install default: no declared preset (which keeps
-// inheriting its own tracker) and no explicit tracker setting.
+// inheriting its own tracker), no explicit tracker setting, and no entity
+// connection or entity source, which declares the canonical creation policy
+// and cannot be combined with a tracker default.
 // It needs no forge read, so EnsureManagedConfigDefaults checks it before
 // reading layers or probing components.
 func installDefaultsPossible(resolved ResolvedConfig) bool {
-	return resolved.Config == "" && resolved.Managed.IssueTracking() == nil
+	return resolved.Config == "" && resolved.Managed.IssueTracking() == nil &&
+		!config.DeclaresEntityConfig(resolved.Managed)
 }
 
 // ManifestReadOnly reports whether the manifest at path cannot be written:

@@ -19,8 +19,12 @@ import (
 // subject's own role. Raw source state (state, checks, commits, changed
 // files) is not an actor-originated action and is kept, subject only to
 // source-revision checks, including those of collections nested in records.
-// The update timestamp and actor-dependent approval gate results are
-// unknown: any actor can advance or change them.
+// The approval gate is the forge-native approval-policy result for the
+// proposal revision: the forge applied its configured review requirements and
+// decided which reviews count, so it is kept as reported rather than
+// recomputed from admitted approvals (Authorization Contract v2). It is not a
+// fullsend trust verdict; current approvals keep their actor admission. The
+// update timestamp is unknown: any actor can advance it.
 func (b *builder) entity(e *normentity.Entity) {
 	b.title(e)
 	if a := e.Author.Ptr(); a != nil {
@@ -99,7 +103,6 @@ func (b *builder) entity(e *normentity.Entity) {
 	if cp := e.ChangeProposal.Ptr(); cp != nil {
 		filterList(b, "changed_files", &cp.ChangedFiles, nil)
 		filterList(b, "commits", &cp.Commits, nil)
-		b.approval(cp)
 	}
 }
 
@@ -157,21 +160,6 @@ func (b *builder) updatedAt(e *normentity.Entity) {
 	}
 	e.UpdatedAt = normentity.Unknown[normentity.Timestamp](normentity.ReasonPartial)
 	b.field("updated_at", Unresolved, ReasonUpdatedAtNotAttributed)
-}
-
-// approval keeps a raw approval gate only when it is independent of actors. A
-// shared document cannot have applied this harness's actor admission to the
-// approvals behind "satisfied" or "unsatisfied", and CEL can test either
-// result, so both become unknown. Only "not_required" is kept.
-func (b *builder) approval(cp *normentity.ChangeProposal) {
-	ap := cp.Approval.Ptr()
-	if ap == nil {
-		return
-	}
-	if g, ok := ap.Gate.Value(); ok && g != normentity.GateNotRequired {
-		ap.Gate = normentity.Unknown[normentity.ApprovalGate](normentity.ReasonPartial)
-		b.field("change_proposal.approval.gate", Unresolved, ReasonApprovalNotRecomputed)
-	}
 }
 
 // action gates an action record by its current-revision actor.

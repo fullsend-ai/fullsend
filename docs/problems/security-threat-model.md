@@ -170,7 +170,11 @@ Agents amplify authority. If a compromised account can trigger agent actions, th
 - Should agent authority be tied to individual human identity, or to roles?
   (The actor-admission gate uses verified roles and each harness's minimum under
   [ADR 0151](../ADRs/0151-harness-human-role-minimums.md); that decision does
-  not grant agent capabilities or settle identity-specific policy.)
+  not grant agent capabilities or settle identity-specific policy. Fullsend-authored
+  non-label contributions use repository-scoped Sigstore keyless role
+  attestations based on workflow OIDC across forge and Jira sources under
+  [ADR 0168](../ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md);
+  broader authority policy remains open.)
 - How do we handle the bootstrap problem — who sets up the initial agent configuration, and how is that secured?
 
 ## Threat 3: Agent drift
@@ -549,10 +553,15 @@ None of these is a complete answer. They are options with different failure mode
 - **Provenance requirements (DCO, signed commits).** Raise the cost of disposable accounts somewhat. A polished campaign can still sign; a DCO trailer is a claim, not a proof.
 
 - A repository can opt out of Jira actor authorization at dispatch, including
-  for external/customer and bot/automation actors. The Jira poller still
-  filters bot, automation, and self-authored events before dispatch. In that
-  configuration, Jira participants who can produce matching events can use
-  them to trigger agent runs ([ADR 0177](../ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md)).
+  for external/customer and bot/automation actors. The poller filters only
+  `accountType: app`, display names starting with `Automation for ` or ending
+  in a delimited `bot` or `automation` suffix (case-insensitive), and its
+  authenticated `/myself` account ID. Automation acting as a named user or an
+  ordinary `atlassian` account without those name signals counts as human;
+  it can start write-capable agents and create feedback loops. Harness
+  triggers should exclude known automation IDs, for example
+  `event.actor.id != "automation-account-id"`. Jira participants who produce
+  matching events can trigger agent runs ([ADR 0177](../ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md)).
 
 ### Open questions
 

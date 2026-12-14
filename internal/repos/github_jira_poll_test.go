@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
@@ -651,6 +652,7 @@ func TestConverge_GitHubJiraPoll_WarnsAboutListVariableItCannotForward(t *testin
 
 func TestConverge_JiraProjectMembers_RejectsOldPinBeforeWrites(t *testing.T) {
 	fc := newFakeClientForBatch("acme/api")
+	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+config.ManagedConfigSchemaDeclarationPath+"@v0.54.0"] = []byte("3\n")
 	m := jiraManifest(t, jiraPollEnabledConfig+"authorization:\n  - provider: jira\n    check_project_members: false\n")
 	m.GitHub.Repos[0].FullsendRef = "v0.54.0"
 	cfg := convergeCfgWithDefaults(m)

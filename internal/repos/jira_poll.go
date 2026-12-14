@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 
@@ -21,10 +22,10 @@ type jiraPollRequest struct {
 	Client forge.Client
 	Owner  string
 	Repo   string
-	// Jira is the repository's effective tracker.jira mapping. It is
+	// Jira is the repository's resolved Jira discovery scope. It is
 	// non-nil and validated when polling is enabled (Ensure), and may be
 	// nil when it is disabled (Remove).
-	Jira *config.JiraTrackingConfig
+	Jira *config.JiraDiscoveryScope
 	// EmailConfigured reports that FULLSEND_JIRA_EMAIL exists or is
 	// written by this run, so the poll consumer passes the account email.
 	// It is false when the repository uses OAuth 2.0 client credentials,
@@ -95,11 +96,14 @@ var jiraPollReconcilers = map[string]jiraPollReconciler{
 type jiraPollState struct {
 	// checkProjectMembersSet includes explicit true: older CLIs reject the key itself.
 	checkProjectMembersSet bool
-	// jira is the effective tracker.jira mapping when the selected
-	// tracker provider is Jira, else nil.
-	jira *config.JiraTrackingConfig
-	// enabled reports that the effective tracker.jira.poll.enabled is
-	// true: the poll resources must be present.
+	// scope is the resolved Jira discovery scope (see
+	// config.EntityConfig.JiraDiscoveryScope) when the effective
+	// configuration has a Jira lookup scope (tracker.jira or a Jira entity
+	// source), else nil.
+	scope *config.JiraDiscoveryScope
+	// enabled reports that a selected Jira source permits discovery (for
+	// tracker.jira, poll.enabled is true): the poll resources must be
+	// present.
 	enabled bool
 	// tokenExists and emailExists report that FULLSEND_JIRA_TOKEN and
 	// FULLSEND_JIRA_EMAIL existed before this run. Probed only when
@@ -154,13 +158,16 @@ func jiraUsesOAuth(st jiraPollState, cfg ConvergeConfig) bool {
 
 // effectiveJiraPollState returns the Jira polling state that the effective
 // configuration sets: the managed configuration layered over the declared
-// preset (the same layers committed as the .fullsend files). It holds the
-// tracker.jira mapping, or nil when the selected tracker provider is not
-// Jira, whether polling is enabled, and the variables the jira authorization
-// lists read. When polling is enabled the connection settings are validated,
-// so an incomplete mapping fails before any write. URL, project and query
-// never come from flags or the environment. The secret probes are filled in
-// later by probeJiraPollSecrets.
+// preset (the same layers committed as the .fullsend files), resolved into
+// the canonical entity-source model (config.ResolveEntityConfig) so legacy
+// tracker.jira settings and explicit Jira entity sources are read the same
+// way the jira-poll driver reads them. It holds the resolved Jira discovery
+// scope, or nil when there is no Jira lookup scope, whether a selected Jira
+// source permits discovery, and the variables the jira authorization lists
+// read. When discovery is enabled the scope is validated, so an incomplete
+// or unsupported configuration fails before any write. URL, project and
+// query never come from flags or the environment. The secret probes are
+// filled in later by probeJiraPollSecrets.
 func effectiveJiraPollState(resolved ResolvedConfig, preset []byte) (jiraPollState, error) {
 	layered, err := config.LayerOnBase(resolved.Managed, preset)
 	if err != nil {
@@ -170,21 +177,74 @@ func effectiveJiraPollState(resolved ResolvedConfig, preset []byte) (jiraPollSta
 	ja := layered.JiraAuthorization()
 	authEnv := ja.JiraEnvNames()
 	keySet := ja != nil && ja.CheckProjectMembers != nil
-	tracking := layered.IssueTracking()
-	if tracking.Provider() != config.TrackingProviderJira {
+	// Jira sources do not depend on the configuration origin, so none is
+	// supplied, as in the jira-poll driver.
+	ec, err := config.ResolveEntityConfig(layered, nil)
+	if err != nil {
+		return jiraPollState{}, fmt.Errorf("%s/%s: invalid entity-source configuration: %w", resolved.Owner, resolved.Repo, err)
+	}
+	legacyJira := ec.LegacyTracker.Provider() == config.TrackingProviderJira
+	if !legacyJira && !hasJiraSource(ec) {
 		return jiraPollState{authEnv: authEnv, checkProjectMembersSet: keySet}, nil
 	}
-	if tracking.Jira.PollEnabled() {
-		if err := tracking.Jira.ValidateConnection(); err != nil {
+	if legacyJira {
+		// An incomplete legacy block translates to no source. It fails
+		// only when its poll is enabled: with polling disabled there are
+		// no poll resources to manage, and its connection is reported
+		// where it is used. A complete block's enablement comes from the
+		// translated source's discovery setting below.
+		j := ec.LegacyTracker.Jira
+		if err := j.ValidateConnection(); err != nil {
+			if !j.PollEnabled() {
+				return jiraPollState{authEnv: authEnv}, nil
+			}
 			return jiraPollState{}, fmt.Errorf("%s/%s: tracker.jira.poll.enabled is true: %w", resolved.Owner, resolved.Repo, err)
 		}
 	}
+	scope, err := ec.JiraDiscoveryScope()
+	if err != nil {
+		return jiraPollState{}, fmt.Errorf("%s/%s: resolving the Jira discovery scope: %w", resolved.Owner, resolved.Repo, err)
+	}
+	if scope.Enabled {
+		if err := checkJiraPollScopeSupported(ec, scope); err != nil {
+			return jiraPollState{}, fmt.Errorf("%s/%s: %w", resolved.Owner, resolved.Repo, err)
+		}
+	}
 	return jiraPollState{
-		jira:                   tracking.Jira,
-		enabled:                tracking.Jira.PollEnabled(),
+		scope:                  scope,
+		enabled:                scope.Enabled,
 		authEnv:                authEnv,
 		checkProjectMembersSet: keySet,
 	}, nil
+}
+
+// hasJiraSource reports whether ec has an active Jira entity source.
+func hasJiraSource(ec *config.EntityConfig) bool {
+	for _, src := range ec.Sources {
+		if !src.Inert && src.Connection.Kind == config.ConnectionKindJira {
+			return true
+		}
+	}
+	return false
+}
+
+// checkJiraPollScopeSupported rejects, before any write, an enabled Jira
+// discovery scope that install cannot provision or that the poller cannot
+// run. Install writes the default Jira credential secrets (FULLSEND_JIRA_*),
+// which belong to the default connection named jira, declared explicitly as
+// connections.jira or translated from tracker.jira. The jira-poll driver
+// uses those credentials only for that connection (loadJiraPollSettings in
+// internal/cli/poll.go), so discovery through any other Jira connection
+// would fail every scheduled poll before contacting Jira.
+func checkJiraPollScopeSupported(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
+	for _, name := range scope.Sources {
+		c := ec.Sources[name].Connection
+		if c.Name != config.ConnectionKindJira {
+			return fmt.Errorf("entity source %q discovers through connection %q, but install provisions the Jira credentials (%s) only for the connection named %s; rename the connection to %s or disable discovery",
+				name, c.Name, forge.SecretJiraToken, config.ConnectionKindJira, config.ConnectionKindJira)
+		}
+	}
+	return nil
 }
 
 // jiraAuthorizationEnvMarker appears in reusable-poll-jira.yml at every ref
@@ -242,7 +302,7 @@ func checkJiraAuthorizationEnvSupport(ctx context.Context, d convergeDiscovery, 
 		return fmt.Errorf("%s/%s: config.yaml reads %s with groups_from/accounts_from, and %s %q cannot be checked for support without an upstream GitHub client",
 			resolved.Owner, resolved.Repo, names, source, ref)
 	}
-	content, err := refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, reusableJiraPollWorkflowPath, ref)
+	content, err := refResolver.getFileAtRef(ctx, reusableJiraPollWorkflowPath, ref)
 	if err != nil && !forge.IsNotFound(err) {
 		return fmt.Errorf("%s/%s: checking %s %q for groups_from/accounts_from support: %w",
 			resolved.Owner, resolved.Repo, source, ref, err)
@@ -333,7 +393,7 @@ func validateJiraPollInputs(d convergeDiscovery, cfg ConvergeConfig) error {
 	}
 	if cfg.JiraToken == "" {
 		if !d.jira.tokenExists {
-			return fmt.Errorf("%s: tracker.jira.poll.enabled is true but %s is missing; supply --jira-token or --jira-client-id and --jira-client-secret on the first Jira-enabled install",
+			return fmt.Errorf("%s: Jira discovery is enabled but %s is missing; supply --jira-token or --jira-client-id and --jira-client-secret on the first Jira-enabled install",
 				repo, forge.SecretJiraToken)
 		}
 		if d.jira.tokenDefect != "" {
@@ -399,7 +459,9 @@ func jiraSecretValues(cfg ConvergeConfig) map[string]string {
 }
 
 // convergeJiraPoll converges the repository's Jira polling to its effective
-// tracker.jira.poll.enabled. Enabled: the supplied credential secrets are
+// Jira discovery setting (see effectiveJiraPollState): a Jira entity source
+// with discovery enabled, including the source normalized in memory from
+// tracker.jira with poll.enabled: true. Enabled: the supplied credential secrets are
 // written (an omitted flag keeps the existing secret), existing secrets of
 // the other credential set are removed (see jiraUsesOAuth), then the
 // forge's poll resources are ensured. Disabled or omitted: the forge's poll
@@ -415,7 +477,7 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 		Client: client,
 		Owner:  resolved.Owner,
 		Repo:   resolved.Repo,
-		Jira:   d.jira.jira,
+		Jira:   d.jira.scope,
 		DryRun: cfg.DryRun,
 		Render: delivery.render,
 	}
@@ -525,7 +587,7 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 	}
 
 	if reconciler == nil {
-		detail := fmt.Sprintf("tracker.jira.poll.enabled is true, but this release does not manage Jira poll resources on %s yet", resolved.Forge)
+		detail := fmt.Sprintf("Jira discovery is enabled, but this release does not manage Jira poll resources on %s yet", resolved.Forge)
 		progress(repoFullName, "jira", detail)
 		return append(actions, ComponentAction{
 			Component: jiraPollComponent,
@@ -562,7 +624,7 @@ func checkJiraProjectMembersSupport(ctx context.Context, d convergeDiscovery, cf
 		return nil
 	}
 	resolved := d.resolved
-	check := func(owner, repo, ref, source string) error {
+	check := func(owner, repo, ref, source string, customWrapper bool) error {
 		if resolver == nil {
 			return fmt.Errorf("%s/%s: %s %q cannot be checked for check_project_members support without an upstream GitHub client", resolved.Owner, resolved.Repo, source, ref)
 		}
@@ -570,7 +632,15 @@ func checkJiraProjectMembersSupport(ctx context.Context, d convergeDiscovery, cf
 		if err != nil && !forge.IsNotFound(err) {
 			return fmt.Errorf("%s/%s: checking %s %q for check_project_members support: %w", resolved.Owner, resolved.Repo, source, ref, err)
 		}
-		if err != nil || !slices.Contains(strings.Split(string(content), "\n"), jiraProjectMembersCapabilityMarker) {
+		if forge.IsNotFound(err) {
+			detail := fmt.Sprintf("%s/%s: check_project_members support could not be determined for %s %q: %s is missing; verify the CLI installed by this workflow", resolved.Owner, resolved.Repo, source, ref, config.ManagedConfigSchemaDeclarationPath)
+			if customWrapper {
+				log.Printf("WARNING: %s", detail)
+				return nil
+			}
+			return fmt.Errorf("%s", detail)
+		}
+		if !slices.Contains(strings.Split(string(content), "\n"), jiraProjectMembersCapabilityMarker) {
 			return fmt.Errorf("%s/%s: %s %q does not support check_project_members; update the reference to a release that includes it before adding the key", resolved.Owner, resolved.Repo, source, ref)
 		}
 		return nil
@@ -586,7 +656,7 @@ func checkJiraProjectMembersSupport(ctx context.Context, d convergeDiscovery, cf
 				target, ref, hasRef := strings.Cut(uses, "@")
 				parts := strings.SplitN(target, "/", 3)
 				if hasRef && len(parts) == 3 {
-					if err := check(parts[0], parts[1], ref, scaffold.JiraPollCallerPath); err != nil {
+					if err := check(parts[0], parts[1], ref, "user-owned poll workflow "+uses, !strings.EqualFold(parts[0]+"/"+parts[1], shimOwner+"/"+shimRepo)); err != nil {
 						return err
 					}
 				}
@@ -603,5 +673,5 @@ func checkJiraProjectMembersSupport(ctx context.Context, d convergeDiscovery, cf
 	if ref == "" {
 		return nil
 	}
-	return check(shimOwner, shimRepo, ref, source)
+	return check(shimOwner, shimRepo, ref, source, false)
 }

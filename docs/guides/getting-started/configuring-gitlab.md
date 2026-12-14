@@ -212,8 +212,8 @@ and typed pins predating the secured contract are unsupported.
 > **GitLab tier:** Project access tokens require GitLab Premium or
 > Ultimate **on gitlab.com**; self-managed Community Edition can create
 > them without a paid tier. `repos install` also creates two pipeline
-> schedules with sub-hourly cron intervals (`*/5 * * * *` and
-> `2,17,32,47 * * * *`). GitLab.com Free allows schedules, but limits each
+> schedules with sub-hourly cron intervals (every 5 and every 15 minutes).
+> GitLab.com Free allows schedules, but limits each
 > schedule to 24 pipeline triggers per day, so the five-minute schedules
 > are effectively throttled to about once per hour; this is separate from
 > the project-access-token restriction. Treat manual role-token enrollment and
@@ -376,10 +376,21 @@ Install then converges the project:
   leftover shared token from a repository installed before the role-only
   rollout — that requires manual cleanup.
 * Creates two pipeline schedules: `fullsend slash poll` (every 5 minutes)
-  and `fullsend event poll` (at minutes 2, 17, 32, 47). When
-  `tracker.jira.poll.enabled` is true it also manages a third schedule,
-  `fullsend jira poll` (cron `1-59/5 * * * *`), created only when Jira polling
-  is enabled. Re-running install
+  and `fullsend event poll` (every 15 minutes). When
+  Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a
+  Jira entity source has `discovery` enabled) it also manages a third schedule,
+  `fullsend jira poll` (every 5 minutes, one minute after the slash poll),
+  created only when Jira polling is enabled. Each project's schedules start
+  at a minute offset derived from its project path, so projects sharing a
+  runner pool do not all poll on the same minute. For example, a project with
+  offset 0 polls slash commands at `0-59/5 * * * *`, events at
+  `2-59/15 * * * *` and Jira at `1-59/5 * * * *`. The offset is
+  deterministic, so re-running install does not change it. Schedules created
+  before the offset was introduced keep their original cron until they are
+  recreated. The Jira poll schedule and schedules owned by the
+  [trigger-only service account](#trigger-only-service-account) are recreated
+  automatically on the next install, and a fresh install recreates the slash
+  and event schedules. Re-running install
   reports either schedule as drift if it exists but has been disabled,
   without changing it; pass `--reactivate-schedules` to have install
   re-enable it. Leave that flag unset on repos using [Off-system
@@ -414,8 +425,10 @@ Install creates three resources:
   `FULLSEND_TRIGGER_TOKEN` CI/CD variable.
 * A generated webhook secret, stored in the protected, masked
   `FULLSEND_WEBHOOK_SECRET` CI/CD variable.
-* A project webhook for issue, merge request, and comment events. It triggers
-  a pipeline on the protected default branch.
+* A project webhook for merge request and comment events, and for issue
+  events while an enabled agent needs them (see
+  [Which events the webhook subscribes to](#which-events-the-webhook-subscribes-to)).
+  It triggers a pipeline on the protected default branch.
 
 Opening an issue dispatches triage through the webhook. The agent job runs
 triage only when the issue author has Developer access or higher. For a
@@ -430,6 +443,41 @@ secret values.
 Re-runs change nothing when everything is in place, and repair a missing or
 drifted webhook or token. Pass `--rotate-gitlab-trigger-token` to rotate the
 token. Install revokes the old token after it updates the webhook.
+
+#### Which events the webhook subscribes to
+
+Every GitLab event the webhook sends starts a dispatcher job, so install
+subscribes only to the events the enabled agents can act on:
+
+* **Comment (`note_events`) and merge request (`merge_requests_events`)
+  events are always on.** Slash commands, review, fix and retro need them.
+* **Issue events (`issues_events`) are on unless both triage and code are
+  explicitly disabled.** Those are the two agents an issue event can start:
+  triage when an issue is opened, and code when `ready-to-code` is added.
+  Only when both have an `agents:` entry with `enabled: false` does install
+  turn issue events off, so issue opens, closes, edits and label changes no
+  longer create dispatcher pipelines. Confidential issue events are never
+  subscribed.
+
+Install derives this from the `.fullsend/config.yaml` and
+`.fullsend/config.base.yaml` committed on the default branch, using the same
+rule as the poller's router: triage and code are routable unless an `agents:`
+entry sets `enabled: false`, and an enabled `agents:` entry also routes. The
+`roles:` key does not matter here, because the router never reads it, so a
+`roles: [review, fix]` install with no disabled entries keeps issue events on.
+When no configuration is committed yet, or it cannot be read, issue events stay
+on. Install re-converges the flags on every run, so enabling triage or code
+later and re-running install turns issue events back on. `repos status` reports
+a webhook whose flags no longer match as drifted until then. The polling
+schedules still discover every issue event, so a turned-off event is picked up
+at the next poll instead of immediately.
+
+**Upgrade note.** After you upgrade, the next `repos install` on a repository
+that disables both triage and code re-syncs its existing webhook with issue
+events off. Until CLI versions match, running `repos status` with an older CLI
+against such a repository reports that webhook as drifted. If config cannot be
+read, the check fails open and keeps issue events on, and the poller remains
+the backstop. To keep issue events, don't disable both agents.
 
 #### Who owns the trigger token
 
@@ -1175,11 +1223,15 @@ reason and resource IDs.
   `GitLab trigger dispatch prerequisites verified`. When the trigger account
   defers instead, the gate is not reached, but install still warns, one line
   per finding, about every committed CI job or include that a trigger, agent
-  child (`source=pipeline`) or scheduled (`source=schedule`) pipeline would run
-  besides fullsend's own, because the managed polling schedules run on the
-  protected default branch whichever route dispatches. `repos status` lists
-  the same findings under `gitlab_unrelated_ci_work` whatever the trigger
-  account's state. They are a warning and add no drift. The check only reads:
+  child (`source=pipeline`), API-dispatched agent (`source=api`) or scheduled
+  (`source=schedule`) pipeline would run besides fullsend's own. Polling
+  dispatches each agent as a `source=api` pipeline, so a job admitted by a
+  default-branch rule alone runs inside every dispatched agent pipeline; add
+  `$CI_PIPELINE_SOURCE != "api"` (and the other reported sources) to its
+  rules. The managed polling schedules also run on the protected default
+  branch whichever route dispatches. `repos status` lists the same findings
+  under `gitlab_unrelated_ci_work` whatever the trigger account's state. They
+  are a warning and add no drift. The check only reads:
   every managed polling schedule (`fullsend slash poll`, `fullsend event poll`)
   must carry no pipeline variables (legacy schedules still set
   `FULLSEND_POLL_MODE`), and the live
@@ -1216,7 +1268,8 @@ reason and resource IDs.
   status, repair, rotation, or uninstall, even if schedules remain
   installer-owned. The gate also defers when a committed CI
   job, other than fullsend's own, would run in a trigger, agent child
-  (`source=pipeline`) or scheduled (`source=schedule`) pipeline, and while the
+  (`source=pipeline`), API-dispatched agent (`source=api`) or scheduled
+  (`source=schedule`) pipeline, and while the
   committed dispatch scripts, including helpers that run before authorization,
   do not match the shipped compatible scripts, or the managed poll, agent,
   and dispatcher jobs do not keep their shipped job configuration, including
@@ -2052,21 +2105,81 @@ cross-fallback. An unset `gitlab.control_runner_tags` renders `tags: []`
 (untagged), **not** the agent tags; an unset `gitlab.agent_runner_tags`
 likewise renders `tags: []`. If your runner fleet is entirely
 tag-restricted with no untagged pool, set `gitlab.control_runner_tags`
-explicitly or the poll job will sit pending indefinitely:
+explicitly or the poll job will sit pending indefinitely. `repos install`
+and `repos status` print an advisory warning when
+`gitlab.agent_runner_tags` is set but `gitlab.control_runner_tags` is not
+and no runner available to the project accepts untagged jobs (see
+[GitLab control runner tags unset](../../cli/repos.md#gitlab-control-runner-tags-unset)).
+Set it to the
+tag of your instance's general-purpose shared runners, and set both
+fields explicitly:
 
 ```bash
 fullsend repos set gitlab.agent_runner_tags '[fullsend-gitlab-runner]'
+fullsend repos set gitlab.control_runner_tags '[<shared-runner-tag>]'
 fullsend repos install <group/project> \
   --vertex-project "<gcp-project>"
 ```
 
-To route the poll job to a different fleet than the sandbox agents (for
-example, a cheaper high-concurrency runner without sandbox capacity),
-set `gitlab.control_runner_tags` explicitly:
+Replace `<shared-runner-tag>` with the tag that your GitLab administrator
+gives the instance's general-purpose shared runners.
+
+> **Keep control jobs off the sandbox runners.**
+> `gitlab.control_runner_tags` must **not** include
+> `fullsend-gitlab-runner` or any other `gitlab.agent_runner_tags` value
+> that targets the sandbox executor (the
+> [GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
+> custom executor, used by the fullsend runner hubs). Control jobs are the
+> event, slash, and Jira poll jobs and the webhook dispatcher. They only
+> call APIs, so they need no Podman sandbox and no OpenShell gateway. The
+> sandbox executor still runs its full setup for every job it receives,
+> which causes these problems:
+>
+> * **Agent jobs queue behind polls.** Every project runs its polls on a
+>   schedule. When control jobs share the sandbox runners, they can fill
+>   most of the job slots, and agent jobs from every project wait for a
+>   free slot.
+> * **Each control job pays the sandbox setup cost.** The executor's
+>   prepare step prunes Podman storage, checks the Podman secret store,
+>   pulls the runner image, and starts a per-job OpenShell gateway with
+>   image provenance checks. A poll that takes about two minutes on a
+>   general-purpose runner can take much longer there, and can fail.
+> * **Prepare steps can call the GitHub API.** The executor verifies the
+>   job image's provenance, which can need unauthenticated
+>   `api.github.com` lookups. Verified release tags are
+>   cached for 24 hours, and verified commits and pins (by image digest)
+>   are cached across jobs, so lookups happen mainly for an image that is
+>   not verified yet or whose cache entry has expired. Transient errors and
+>   rate limits are retried within a bounded wait
+>   (a fixed 60 seconds in total per request), but runners
+>   that share one egress IP still share GitHub's unauthenticated rate
+>   limit. A lookup that still fails is reported as a retryable system
+>   failure ("retry the job"), not as an untrusted image. See
+>   [When version resolution fails](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md#openshell-version-per-job)
+>   in the GitLab Runner VM README for the caches and the error messages.
+
+Some instances have no usable general-purpose runner pool. For example,
+on GitLab.com Free the shared runners' compute-minute quota can run out
+within days of polling, so projects fall back to the fullsend runner hub (see
+[#9592](https://github.com/fullsend-ai/fullsend/issues/9592) and
+[#9527](https://github.com/fullsend-ai/fullsend/issues/9527)). On those
+instances, run a separate lightweight control fleet without the sandbox
+executor, give it its own tag, and route control jobs to it.
+[ADR 0125](../../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md)
+treats the poller and dispatcher as API-only jobs, and
+[#7761](https://github.com/fullsend-ai/fullsend/issues/7761) proposes a
+`fullsend-api` tag for such a fleet:
 
 ```bash
 fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 ```
+
+Until such a fleet exists, the only way to run control jobs is on the
+sandbox fleet. Expect agent jobs to wait longer while they share it.
+`repos install` and `repos status` print an advisory warning when every
+`gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`. The
+warning doesn't change exit codes. See
+[GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
 
 > **Migration note.** Upgrading an existing install that only had the
 > legacy `gitlab.runner_tags` key changes the poll job's default: the
@@ -2147,7 +2260,9 @@ that predates this rendering hardcode `fullsend-runner:dev`. Install replaces
 that with the pinned release's image too.
 
 For a release pin or an unset pin, the image already contains the CLI the jobs
-need. The jobs' `before_script` (`.gitlab/ci/scripts/install-fullsend-cli.sh`)
+need. The poll and agent jobs' `before_script` runs
+`.gitlab/ci/scripts/install-fullsend-cli.sh`. The webhook dispatcher job runs
+it from `run-dispatcher-job.sh`, after the early-drop checks. The script
 checks `fullsend --version` and skips the download when the CLI in the image
 reports exactly the pinned release. For an unset pin, the script still looks
 up the latest release tag first, so a cached `latest` image that predates the
@@ -2183,14 +2298,14 @@ Use the fullsend runner hub on the **same GitLab instance** you set as
 `gitlab.url`. A hub on a different instance cannot pick up the job.
 
 * **GitLab.com** (`https://gitlab.com`) — use the
-  [GitLab.com fullsend runner hub](https://gitlab.com/fullsend/runner-hub).
+  [GitLab.com fullsend runner hub](https://gitlab.com/fullsend-ai/runner-hub).
   Follow that project's
-  [README](https://gitlab.com/fullsend/runner-hub/-/blob/main/README.md)
+  [README](https://gitlab.com/fullsend-ai/runner-hub/-/blob/main/README.md)
   to have its runners assigned to your project or group. The hub README
   is the source of truth for onboarding; this guide does not repeat those
   steps.
 * **Self-managed instances** — use that instance's own fullsend runner
-  hub, typically a `fullsend/runner-hub` project on the same host.
+  hub, typically a `fullsend-ai/runner-hub` project on the same host.
   Follow **that** project's `README.md`, not the GitLab.com one.
   Onboarding tokens, groups, and runner registration are instance-local.
   Pointing a self-managed project at the GitLab.com hub (or the reverse)
@@ -2201,7 +2316,12 @@ a runner with the tag you set in `gitlab.agent_runner_tags` (Settings → CI/CD
 → Runners). When `gitlab.control_runner_tags` differs from
 `gitlab.agent_runner_tags`, repeat this check for the control tag too —
 both tag sets need their own registered runner under Settings → CI/CD →
-Runners.
+Runners. The fullsend runner hubs run the sandbox executor and are meant
+for agent jobs, so assign them for `gitlab.agent_runner_tags` only. The
+runner for the control tag must be a general-purpose runner or a separate
+control fleet, not a sandbox hub runner. See
+[Runner Configuration](#runner-configuration) for the reasons and for
+instances with no other runner pool.
 
 ## Verifying the Installation
 
@@ -2233,24 +2353,56 @@ Confirm:
   from `gitlab.agent_runner_tags`, both need their own registered runner
   (see [Assigning runners](#assigning-runners)).
 * **Dispatcher pipelines** — With the webhook fast path enabled, every
-  issue, merge request, and comment event creates a `trigger` pipeline
-  that runs the dispatcher job. GitLab creates that pipeline before
-  fullsend can read `TRIGGER_PAYLOAD`, so the pipeline appears even for
-  events that dispatch nothing. An issue edit that does not change labels
-  (title, description, assignee) is ignored: the job logs
-  `ignoring issue #N update without changes.labels` and succeeds without
-  starting an agent pipeline. An edited comment on an issue or merge
-  request is ignored the same way: the job logs
-  `webhook: ignoring note edit on ...` and succeeds without dispatching.
-  A merge request update is ignored too. An edit or push logs
-  `ignoring merge request !N update without changes.labels`, and a label
-  change logs `ignoring merge request !N label change`, because merge
-  request labels do not dispatch agents. A failed dispatcher job means the
-  payload was rejected, not ignored. Typical causes are a label change the
-  API re-fetch contradicts or cannot tie to the acting user, a malformed
-  label change, a stale or replayed event, or an unsupported action such
-  as an issue or merge request reopen. Nothing is dispatched for a
-  rejected payload, and the job log names the check that failed.
+  subscribed event creates a `trigger` pipeline that runs the dispatcher job
+  (issue events stay on unless both triage and code are explicitly disabled; see
+  [Which events the webhook subscribes to](#which-events-the-webhook-subscribes-to)).
+  GitLab creates that pipeline before fullsend can read `TRIGGER_PAYLOAD`, so
+  the pipeline appears even for events that dispatch nothing. An issue edit
+  that does not change labels (title, description, assignee) is ignored: the
+  job logs `ignoring issue #N update without changes.labels` and succeeds
+  without starting an agent pipeline.
+
+  Three kinds of event never dispatch anything, and the job ends them
+  early, before it installs the fullsend CLI, so each takes about a second.
+  The job logs `webhook: ... before the CLI install`, shows the
+  `nothing dispatched` marker, and succeeds:
+
+  * An edited comment on an issue or merge request
+    (`webhook: ignoring note edit before the CLI install`).
+  * A merge request update that changes no labels, such as a push or a title
+    edit (`webhook: ignoring merge request update without changes.labels
+    before the CLI install`). A merge request label change is not ended
+    early. It runs the full job, which logs
+    `ignoring merge request !N label change`, because merge request labels do
+    not dispatch agents.
+  * A new comment written by one of fullsend's own accounts, the Poller or the
+    Analyst (`webhook: ignoring a note by a managed bot account before the CLI
+    install`). Install records those accounts' numeric user IDs in the
+    protected, unmasked `FULLSEND_GITLAB_BOT_USER_IDS` CI/CD variable, a
+    comma-separated list, and rewrites it on every run, so a Poller generation
+    change updates it. A comment that carries the changes-requested marker
+    (`<!-- fullsend:changes-requested -->`) is never ended early, because the
+    full dispatcher routes the Analyst's marker to the fix agent.
+
+  The early exits only ever end a job. They never start, admit or route
+  anything. A payload the job cannot fully read, a missing or malformed
+  `FULLSEND_GITLAB_BOT_USER_IDS` (any entry that is not a positive integer), a
+  missing `jq`, or anything else unexpected runs the full dispatcher instead.
+  The variable is only a hint, and a pipeline or trigger variable can override
+  it. Other managed accounts, such as the Coder, are not listed: the driver
+  treats a note as bot-authored when its author is the job's Poller or the
+  Analyst, or when GitLab reports `bot: true`, so it only ignores other
+  managed accounts when GitLab reports `bot: true`, which nested author
+  objects can omit. Their comments therefore still reach the full dispatcher.
+
+  Each event that is not ended early still takes a job on a runner carrying
+  `gitlab.control_runner_tags`, so size that runner pool for your comment and
+  merge request traffic. A failed dispatcher job means the payload was
+  rejected, not ignored. Typical causes are a label change the API re-fetch
+  contradicts or cannot tie to the acting user, a malformed label change, a
+  stale or replayed event, or an unsupported action such as an issue or merge
+  request reopen. Nothing is dispatched for a rejected payload, and the job
+  log names the check that failed.
 * **Role identities** — On instances with project service accounts, a fresh
   install shows `fullsend-poller`, `fullsend-analyst`, and `fullsend-coder`
   (plus any `fullsend-role-*` accounts) under Project information → Members
@@ -2315,6 +2467,65 @@ role provisioning) so `fullsend-analyst` can authenticate. If
 or if their cadence is too slow for the instance, run `fullsend poll` on your
 external scheduler instead — see [Off-system polling](#off-system-polling)
 — and check its output for the same comment.
+
+### When an agent pipeline fails before its job runs
+
+The poller records an event as handled once it creates the agent pipeline. The
+job can still fail before its script runs, for example while the runner
+prepares the job (an image pull or a custom executor `prepare` step). Nothing
+inside the job can then report the failure. The poller watches for this case
+on its later poll cycles.
+
+The poller keeps a record of each agent pipeline it creates, including the
+ones the webhook dispatcher creates. On each cycle it reads the jobs of every
+pipeline still in its records. A job counts as "did not start" when it failed
+with the failure reason `runner_system_failure`, `unmet_prerequisites` or
+`scheduler_failure`, or when no runner ever started it. A job whose script ran
+keeps the normal in-job handling, even when it failed. A run-status comment
+for the pipeline (`<!-- fullsend:agent-status:<pipeline ID> -->`) also shows
+that the script ran.
+
+When a job did not start, the poller does three things:
+
+* It posts a comment on the merge request or issue. The comment names the
+  stage, links the failed pipeline, and says whether a retry is scheduled.
+* It starts the same stage again with the same signed dispatch values,
+  through the same route as the first pipeline. The first retry waits about
+  10 minutes and the second about 30 minutes.
+* After two retries for the same stage, target and commit, it stops. The last
+  comment says the retries are used up and names the command that runs the
+  stage by hand: `/fs-review`, `/fs-fix`, `/fs-triage` or `/fs-code`.
+
+Each comment carries a hidden marker with the stage, commit SHA, pipeline ID
+and attempt number (`<!-- fullsend:agent-not-started:... -->`). The poller
+uses the marker to post each comment once, and the comments show how many
+retries ran. If posting a comment fails, the poller tries again on later
+cycles, including the final "retries are used up" comment. A scheduled
+retry waits until its comment is posted, so a failed comment is never lost to
+the retry that replaces the pipeline it names.
+
+Just before a scheduled retry the poller reads the failed pipeline again. It
+drops the retry when the pipeline has recovered, for example because someone
+retried the failed job in GitLab, and holds it while such a job is running.
+
+The poller drops a scheduled retry when the attempt is no longer current:
+
+* A retry started, or the job ran. Only a run-status comment from a bot
+  account (a service account or project access token) counts; the same text
+  from an ordinary user does not.
+* The merge request has a new head commit.
+* The merge request or issue is closed, merged, or deleted.
+* A newer dispatch of the same stage happened, such as a new review or
+  someone with the required project role commenting the stage's `/fs-*`
+  command (Reporter for `/fs-triage` and `/fs-review`, Developer for the other
+  stages). A command from a user without that role is ignored, as routing
+  ignores it.
+
+Each poll mode keeps its records on its own poll-state branch and keeps them
+for about a day. The cap of two retries therefore applies per poll mode: a
+slash-command dispatch and an events dispatch of the same stage, target and
+commit can each use it. Retries happen on poll cycles, so a retry can start up
+to one poll interval after its wait ends.
 
 ## Differences from GitHub
 

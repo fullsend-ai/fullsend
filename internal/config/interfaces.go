@@ -63,6 +63,7 @@ type ConfigReader interface {
 type PerRepoConfigReader interface {
 	ConfigReader
 	SecretSourcesReader
+	EntitySourcesReader
 	ConfigRoles() []string
 	ConfigRuntime() string
 	ConfigForge() string
@@ -76,7 +77,6 @@ type PerRepoConfigReader interface {
 	// "the file resolves to the default" (e.g. fullsend run's
 	// warn-and-skip-minting fallback) use this instead of ConfigMintURL.
 	ConfigMintURLFromFile() string
-	ConfigKeepHistory() bool
 	ConfigInferenceProvider() string
 	ConfigInferenceProject() string
 	ConfigInferenceRegion() string
@@ -145,7 +145,6 @@ type PerRepoConfigWriter interface {
 	SetRoles([]string)
 	SetRuntime(string)
 	SetMintURL(string)
-	SetKeepHistory(bool)
 	SetInferenceProvider(string)
 	SetInferenceProject(string)
 	SetInferenceRegion(string)
@@ -272,6 +271,11 @@ func (c *perRepoConfig) AgentEntries() []AgentEntry {
 					merged.inheritedHarness = append(slices.Clone(merged.inheritedHarness), merged.Harness)
 				}
 				merged.Harness = oi.entry.Harness
+			}
+			// entities: compose by slot name; an explicit list replaces
+			// that slot's inherited list.
+			if oi.entry.Entities != nil {
+				merged.Entities = composeEntityBindings(merged.Entities, oi.entry.Entities)
 			}
 		}
 		result = append(result, merged)
@@ -463,21 +467,6 @@ func (c *perRepoConfig) ConfigForge() string {
 		return c.parent.ConfigForge()
 	}
 	return ""
-}
-
-// ConfigKeepHistory reports whether sticky comment updates should
-// append previous content as a collapsed "Previous run" block.
-// KeepHistory is a *bool: nil falls through to parent, non-nil
-// (including explicit false) is the local decision. Code default
-// is true (history appended).
-func (c *perRepoConfig) ConfigKeepHistory() bool {
-	if c.KeepHistory != nil {
-		return *c.KeepHistory
-	}
-	if c.parent != nil {
-		return c.parent.ConfigKeepHistory()
-	}
-	return true
 }
 
 // ConfigTracker returns the provider selected by the tracker mapping
@@ -696,11 +685,6 @@ func (c *perRepoConfig) SetRoles(roles []string) { c.Roles = roles }
 
 // SetRuntime replaces the configured agent runtime.
 func (c *perRepoConfig) SetRuntime(runtime string) { c.Runtime = runtime }
-
-// SetKeepHistory sets whether sticky comment updates append history.
-// Stores a *bool so that an explicit false is distinguishable from
-// unset (nil) across layers.
-func (c *perRepoConfig) SetKeepHistory(v bool) { c.KeepHistory = &v }
 
 // SetMintURL sets the token mint URL.
 func (c *perRepoConfig) SetMintURL(mintURL string) { c.MintURL = mintURL }

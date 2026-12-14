@@ -670,7 +670,7 @@ func checkPinnedOpenAIWIFContract(ctx context.Context, resolved ResolvedConfig, 
 		}
 	}
 	ok, err := openAIWIFWorkflowsForward(func(path string) ([]byte, error) {
-		return refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, path, ref)
+		return refResolver.getFileAtRef(ctx, path, ref)
 	}, gcp)
 	if err != nil {
 		return fmt.Errorf("fetching reusable workflows at the %s to verify %s support (existing credentials were left unchanged): %w",
@@ -684,9 +684,9 @@ func checkPinnedOpenAIWIFContract(ctx context.Context, resolved ResolvedConfig, 
 	// Validate the same rendered callers installation will deliver, before
 	// variables or credentials can change. Missing historical thin callers
 	// remain absent, matching FetchRemoteScaffold's installation behavior.
-	callers, err := scaffold.CollectPerRepoInstallFiles(false, rref.ref, rref.tag)
+	callers, err := scaffold.CollectPerRepoInstallFilesWith(scaffold.RenderOptions{UpstreamRef: rref.ref, UpstreamTag: rref.tag, UpstreamRepo: refResolver.Repo()})
 	if rref.manifestRef != "" {
-		callers, err = FetchRemoteScaffold(ctx, refResolver.client, rref.manifestRef, rref.ref, resolved.Forge, nil, nil, false)
+		callers, err = refResolver.fetchScaffold(ctx, rref.manifestRef, rref.ref, resolved.Forge, nil, nil, false)
 	}
 	if err != nil {
 		return fmt.Errorf("fetching callers at the %s to verify %s support (existing credentials were left unchanged): %w", what, InferenceAuthOpenAIWIF, err)
@@ -776,9 +776,11 @@ func callerGrantsIDToken(content []byte) bool {
 // openAIWIFCallerServes reports whether every reusable workflow an installed
 // caller runs can serve an openai-wif repository. Each target is resolved
 // as the caller does: a local workflow from the default branch, an upstream
-// workflow at the ref the caller pins. A caller with no resolvable target, or
-// whose calling job does not grant id-token: write, does not serve.
-func openAIWIFCallerServes(ctx context.Context, client forge.Client, owner, repo string, caller []byte, gcp gcpSecretSet) (bool, error) {
+// workflow (in fullsend-ai/fullsend or upstreamRepo, the configured
+// github.fullsend_repo) at the ref the caller pins. A caller with no
+// resolvable target, or whose calling job does not grant id-token: write,
+// does not serve.
+func openAIWIFCallerServes(ctx context.Context, client forge.Client, owner, repo, upstreamRepo string, caller []byte, gcp gcpSecretSet) (bool, error) {
 	targets, ok := callerUses(caller)
 	if !ok || len(targets) == 0 {
 		return false, nil
@@ -796,14 +798,21 @@ func openAIWIFCallerServes(ctx context.Context, client forge.Client, owner, repo
 			path = strings.TrimPrefix(uses, "./")
 			read = func(p string) ([]byte, error) { return client.GetFileContent(ctx, owner, repo, p) }
 		default:
+			// The target repository must be fullsend-ai/fullsend or the
+			// configured github.fullsend_repo.
 			spec, ref, found := strings.Cut(uses, "@")
-			prefix := shimOwner + "/" + shimRepo + "/"
-			if !found || ref == "" || !strings.HasPrefix(spec, prefix) {
+			parts := strings.SplitN(spec, "/", 3)
+			if !found || ref == "" || len(parts) != 3 {
 				return false, nil
 			}
-			path = strings.TrimPrefix(spec, prefix)
+			target := parts[0] + "/" + parts[1]
+			if !strings.EqualFold(target, shimOwner+"/"+shimRepo) && (upstreamRepo == "" || !strings.EqualFold(target, upstreamRepo)) {
+				return false, nil
+			}
+			upOwner, upRepo := parts[0], parts[1]
+			path = parts[2]
 			read = func(p string) ([]byte, error) {
-				return client.GetFileContentAtRef(ctx, shimOwner, shimRepo, p, ref)
+				return client.GetFileContentAtRef(ctx, upOwner, upRepo, p, ref)
 			}
 		}
 		if !slices.Contains(openAIWIFReusableWorkflows, path) {
@@ -844,7 +853,7 @@ func installedOpenAIWIFWorkflowsForward(ctx context.Context, resolved ResolvedCo
 		callers = append(callers, content)
 	}
 	for _, caller := range callers {
-		ok, err := openAIWIFCallerServes(ctx, client, resolved.Owner, resolved.Repo, caller, gcp)
+		ok, err := openAIWIFCallerServes(ctx, client, resolved.Owner, resolved.Repo, resolved.ForgeConfig.UpstreamRepo, caller, gcp)
 		if err != nil || !ok {
 			return false, err
 		}

@@ -71,6 +71,10 @@ type AgentEntry struct {
 	Subagents map[string]*string `yaml:"subagents,omitempty"`
 	Trigger   string             `yaml:"trigger,omitempty"`
 	Harness   *AgentHarness      `yaml:"harness,omitempty"`
+	// Entities binds the agent's harness entity slots to lists of entity
+	// source names (entity-source configuration v1). It composes by slot
+	// name across layers: an explicit list replaces that slot's list.
+	Entities EntityBindings `yaml:"entities,omitempty"`
 
 	// inheritedHarness holds the harness: blocks of parent config layers,
 	// outermost first, below Harness. Set only by the keyed merge.
@@ -78,9 +82,9 @@ type AgentEntry struct {
 }
 
 // HasSettings reports whether the entry tunes runtime, model, effort,
-// subagents, trigger or harness fields.
+// subagents, trigger, harness or entities fields.
 func (a AgentEntry) HasSettings() bool {
-	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != "" || len(a.HarnessBlocks()) > 0
+	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != "" || len(a.HarnessBlocks()) > 0 || len(a.Entities) > 0
 }
 
 // HarnessBlocks returns the entry's non-empty harness: blocks in
@@ -332,7 +336,8 @@ const (
 	// This is the default when labels: is omitted.
 	JiraLabelsEditors = "jira_editors"
 	// JiraLabelsAllowlist checks the label author against the jira
-	// provider's write and triage lists, like a slash command.
+	// provider's write and triage lists, like an issue being opened or
+	// edited.
 	JiraLabelsAllowlist = "allowlist"
 	// JiraLabelsProjectRoles resolves the label author's role from the
 	// Jira project role roster (needs the Administer Projects permission).
@@ -447,9 +452,10 @@ func (p *AuthorizationProvider) JiraEnvNames() []string {
 var validJiraEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // HasJiraLists reports whether the jira provider sets a write: or triage:
-// list, even an empty one. When it does, the lists are authoritative for
-// Jira actors (an actor they do not name is denied) and the Jira project
-// role roster is not consulted for them.
+// list, even an empty one. When it does, the lists decide every Jira event
+// that is not a comment and does not follow the labels: rule (an actor they
+// do not name is denied), and the Jira project role roster is not consulted
+// for those events.
 func (p *AuthorizationProvider) HasJiraLists() bool {
 	return p != nil && (p.Write != nil || p.Triage != nil)
 }
@@ -678,11 +684,8 @@ func ValidProviders() []string {
 // repo, per agent, or as a repos.yaml default; "dummy" and "dummy-playback"
 // are for behaviour tests only.
 //
-// NOTE: opencode does not yet provide sandbox hooks for write-capable agents
-// (code, fix). The exit-97 guard is keyed on security.enabled, not agent role:
-// with security enabled it requires the adapter, while disabling security does
-// not block write-capable roles. Role-aware enforcement is deferred to
-// unbound-force#515 with the hook adapter.
+// OpenCode's native plugin implements the shared sandbox hooks. fullsend run
+// requires security.enabled for every OpenCode role, including custom roles.
 func ValidRuntimes() []string {
 	return []string{"claude", "pi", "codex", "opencode", "dummy", "dummy-playback"}
 }
@@ -757,6 +760,38 @@ type ModelsConfig struct {
 // "fix" both carry role: coder.
 func ValidAgentNames() []string {
 	return []string{"triage", "code", "review", "fix", "retro", "prioritize"}
+}
+
+// builtinAgentRoles maps each built-in agent (ValidAgentNames) to the roles:
+// values that enable it. Agent names and roles differ for code (role coder),
+// and the fix stage reuses the coder app, so either fix or coder enables it
+// (see DefaultAgentRoles).
+var builtinAgentRoles = map[string][]string{
+	"triage":     {"triage"},
+	"code":       {"coder"},
+	"review":     {"review"},
+	"fix":        {"fix", "coder"},
+	"retro":      {"retro"},
+	"prioritize": {"prioritize"},
+}
+
+// BuiltinAgentSelected reports whether the configured roles (ConfigRoles,
+// the roles: key or `--agents` at setup) select the built-in agent name.
+// Only nil roles (the key omitted) means roles are not configured, and every
+// built-in agent is selected. A non-nil empty list is an explicit
+// `roles: []` and selects no built-in agent. A name that is not a built-in
+// agent is always selected, since roles do not scope custom agents.
+func BuiltinAgentSelected(name string, roles []string) bool {
+	if roles == nil {
+		return true
+	}
+	enabling, ok := builtinAgentRoles[strings.ToLower(name)]
+	if !ok {
+		return true
+	}
+	return slices.ContainsFunc(roles, func(r string) bool {
+		return slices.Contains(enabling, strings.TrimSpace(r))
+	})
 }
 
 // validEffortLevels are the reasoning effort levels accepted by the claude
@@ -1022,7 +1057,7 @@ func validateAgentEntriesAt(agents []AgentEntry, positions []int, allowlist []st
 			// merge (the merged entry carries the parent's source), so by the
 			// time an entry reaches validation without one it must be built in.
 			if !entry.HasSettings() {
-				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger or harness)", i)
+				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger, harness or entities)", i)
 			}
 			if entry.Name == "" {
 				return fmt.Errorf("agents[%d]: agent entry without a source must name the agent it tunes", i)
@@ -1157,13 +1192,6 @@ type perRepoConfig struct {
 	KillSwitch *bool           `yaml:"kill_switch,omitempty"`
 	Runtime    string          `yaml:"runtime,omitempty"`
 
-	// KeepHistory controls whether sticky comment updates append the
-	// previous body as a collapsed "Previous run" <details> block. When
-	// nil (omitted), falls through to parent (code default true —
-	// history appended). When explicitly false, updates replace the body
-	// in-place with no history.
-	KeepHistory *bool `yaml:"keep_history,omitempty"`
-
 	Roles  []string     `yaml:"roles,omitempty"`
 	Agents []AgentEntry `yaml:"agents,omitempty"`
 	// AllowedRemoteResources holds the locally-set allowed remote
@@ -1197,6 +1225,11 @@ type perRepoConfig struct {
 	// more-specific layer replaces a whole entry.
 	Connections map[string]SecretConnection `yaml:"connections,omitempty"`
 	Secrets     map[string]SecretSource     `yaml:"secrets,omitempty"`
+
+	// EntitySources names entity-source scopes on entity connections
+	// (entity-source configuration v1). It merges by name through the
+	// parent chain; a more-specific layer replaces a whole entry.
+	EntitySources map[string]EntitySource `yaml:"entity_sources,omitempty"`
 
 	// Artifacts limits what the run artifact publishes (ADR 0161).
 	// content overrides the parent layer; by_source merges per key.
@@ -1335,7 +1368,6 @@ type perRepoConfigMarshal struct {
 	Tracker                *TrackingConfig             `yaml:"tracker,omitempty"`
 	KillSwitch             *bool                       `yaml:"kill_switch,omitempty"`
 	Runtime                string                      `yaml:"runtime,omitempty"`
-	KeepHistory            *bool                       `yaml:"keep_history,omitempty"`
 	Roles                  *[]string                   `yaml:"roles,omitempty"`
 	Agents                 []AgentEntry                `yaml:"agents,omitempty"`
 	AllowedRemoteResources *[]string                   `yaml:"allowed_remote_resources,omitempty"`
@@ -1346,6 +1378,7 @@ type perRepoConfigMarshal struct {
 	Models                 *ModelsConfig               `yaml:"models,omitempty"`
 	Connections            map[string]SecretConnection `yaml:"connections,omitempty"`
 	Secrets                map[string]SecretSource     `yaml:"secrets,omitempty"`
+	EntitySources          map[string]EntitySource     `yaml:"entity_sources,omitempty"`
 	Artifacts              *ArtifactsConfig            `yaml:"artifacts,omitempty"`
 	Progress               *ProgressConfig             `yaml:"progress,omitempty"`
 	TraceContext           *TraceContextConfig         `yaml:"trace_context,omitempty"`
@@ -1364,13 +1397,13 @@ func (c *perRepoConfig) MarshalYAML() (interface{}, error) {
 		Tracker:             c.Tracker,
 		KillSwitch:          c.KillSwitch,
 		Runtime:             c.Runtime,
-		KeepHistory:         c.KeepHistory,
 		Agents:              c.Agents,
 		StatusNotifications: c.Notifications,
 		MintURL:             c.MintURL,
 		TraceContext:        c.TraceContextBlock,
 		Connections:         c.Connections,
 		Secrets:             c.Secrets,
+		EntitySources:       c.EntitySources,
 	}
 	// Only emit inference block when at least one field is set locally.
 	if c.Inference != nil && *c.Inference != (PerRepoInferenceConfig{}) {
@@ -1406,6 +1439,12 @@ func (c *perRepoConfig) Validate() error {
 		return err
 	}
 	if err := c.ValidateSecretSources(); err != nil {
+		return err
+	}
+	// Entity-source references (connections, binding names) resolve on the
+	// merged view; without a trusted configuration origin, native defaults
+	// are checked where they are used.
+	if _, err := ResolveEntityConfig(c, nil); err != nil {
 		return err
 	}
 	// Agents are validated against the effective allowlist — the
@@ -1529,6 +1568,12 @@ func (c *perRepoConfig) validateLocalFields() error {
 	// Connection references may resolve in another layer, so this checks
 	// only this layer's own entries; Validate checks the merged view.
 	if err := validateSecretSources(c.Connections, c.Secrets, false); err != nil {
+		return err
+	}
+	if err := validateEntitySourceEntries(c.EntitySources); err != nil {
+		return err
+	}
+	if err := validateAgentEntityBindings(c.Agents); err != nil {
 		return err
 	}
 	if err := validateArtifacts(c.Artifacts); err != nil {

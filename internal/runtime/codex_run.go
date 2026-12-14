@@ -217,8 +217,8 @@ func translateCodexModel(model string, gateway bool) (codexModel, error) {
 // `codex` on PATH is npm's node launcher, so a planted shim would run before
 // the native binary ever starts, and the node that runs the launcher is
 // pinned with it.
-func codexBinaryPin() string {
-	return binaryPin(codexBinaryVar, codexNodeVar, "codex")
+func codexBinaryPin(hooksEnabled bool) string {
+	return binaryPin(codexBinaryVar, codexNodeVar, "codex", hooksEnabled)
 }
 
 // codexAssetGuard is the POSIX sh fragment run before codex: the runner-owned
@@ -390,7 +390,7 @@ func buildCodexRunCommand(params RunParams, model codexModel, effort string, hoo
 
 	parts := []string{"cd " + shellQuote(params.RepoDir)}
 	parts = append(parts,
-		"&& "+codexBinaryPin(),
+		"&& "+codexBinaryPin(hooksEnabled),
 		// PATH is captured before .env and restored after it for codex
 		// itself, so a .env cannot change the PATH codex runs with; the hook
 		// children take envDataTrustedPathVar instead. `readonly` means a
@@ -724,6 +724,12 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 			msg += ", and its backfill of the turn's items failed, so a dropped completed item stayed lost"
 		}
 		printer.StepWarn(msg + "; the progress log is incomplete")
+	}
+	// A denied spawn emits no stream item; print the guard's denials so a
+	// selected sub-agent that never ran shows in the run's own output.
+	if checkSpawns {
+		digests.ReportedDenials = reportCodexSpawnDenials(params.SandboxName, printer, digests.ReportedDenials, params.ProgressVerbosity)
+		recordRunnerHeldDigests(params.SandboxName, digests)
 	}
 	if childIDs.UnreadSpawn {
 		return exitCode, fmt.Errorf("%s: a spawn_agent item longer than %d bytes could not be read", codexSpawnWithoutAdmission, streamBufSize)

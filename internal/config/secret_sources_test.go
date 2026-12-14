@@ -82,6 +82,18 @@ secrets:
 	}
 }
 
+// The runtime check skips the optional Jira start label, while explicit
+// validation still rejects it.
+func TestValidateRuntimeSecretSourcesSkipsJiraStartLabel(t *testing.T) {
+	cfg := loadLayered(t, "connections:\n  jira:\n    kind: jira\n    base_url: https://acme.atlassian.net\n    jira_agent_start_label: \"bad label\"\n", "")
+	if err := ValidateRuntimeSecretSources(cfg); err != nil {
+		t.Fatalf("ValidateRuntimeSecretSources: %v", err)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "jira_agent_start_label must not contain") {
+		t.Fatalf("Validate error = %v, want jira_agent_start_label rejection", err)
+	}
+}
+
 func TestSecretSourcesAbsent(t *testing.T) {
 	cfg := loadLayered(t, "version: \"1\"\n", "")
 	r := cfg.(SecretSourcesReader)

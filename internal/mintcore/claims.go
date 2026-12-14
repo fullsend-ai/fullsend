@@ -85,7 +85,7 @@ func IsPerRepoMode(repository string, perRepoWIFRepos map[string]bool) bool {
 // repository_owner must be non-empty (defense-in-depth).
 func AuthorizeToken(claims *Claims, perRepoWIFRepos map[string]bool) error {
 	if claims.RepositoryOwner == "" {
-		return fmt.Errorf("missing repository_owner claim")
+		return withAuthReason(authReasonMalformedToken, fmt.Errorf("missing repository_owner claim"))
 	}
 	if !IsPerRepoMode(claims.Repository, perRepoWIFRepos) {
 		return fmt.Errorf("repository %q is not enrolled for per-repo mint access", claims.Repository)
@@ -107,7 +107,7 @@ func AuthorizeToken(claims *Claims, perRepoWIFRepos map[string]bool) error {
 // See ADR 0082 §2 (revised 2026-08-05).
 func ValidateWorkflowRef(ref string, workflowHostRepos map[string]bool, allowedWorkflowFiles []string) error {
 	if ref == "" {
-		return fmt.Errorf("missing job_workflow_ref claim")
+		return withAuthReason(authReasonMalformedToken, fmt.Errorf("missing job_workflow_ref claim"))
 	}
 
 	lowerRef := strings.ToLower(ref)

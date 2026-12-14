@@ -102,7 +102,7 @@ func TestBuildPiRunCommand_Basic(t *testing.T) {
 
 	// The guard runs before the agent-writable .env is sourced; the
 	// runner-owned locations are re-pinned right after it.
-	assert.True(t, strings.HasPrefix(cmd, `cd '/sandbox/workspace/repo' && `+piBinaryPin()+` && `+piHooksGuard("/sandbox/pi-config/fullsend-hooks.js", "/sandbox/pi-config/fullsend-manifest.json")+` && `+piEnvLoad+` && `+piLoaderEnvUnset()+` && `+strings.Join(PiRuntime{}.EnvExports(), " && ")+` && export FULLSEND_PI_MANIFEST='/sandbox/pi-config/fullsend-manifest.json' && export FULLSEND_PI_HOOK_PYTHON="$FULLSEND_ENV_PYTHON" && export FULLSEND_PI_HOOK_PATH="$FULLSEND_TRUSTED_PATH" && export FULLSEND_PI_CHILD_BIN="$FULLSEND_PI_BIN" FULLSEND_PI_CHILD_NODE="$FULLSEND_PI_NODE" && export FULLSEND_RUNTIME=pi && export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-$CLOUD_ML_REGION}" && unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_VERTEX_BASE_URL && export GOOGLE_CLOUD_PROJECT="${ANTHROPIC_VERTEX_PROJECT_ID:-$GOOGLE_CLOUD_PROJECT}" && `+cliLaunch(piBinaryVar, piNodeVar)+` --print --mode json`), cmd)
+	assert.True(t, strings.HasPrefix(cmd, `cd '/sandbox/workspace/repo' && `+piBinaryPin(true)+` && `+piHooksGuard("/sandbox/pi-config/fullsend-hooks.js", "/sandbox/pi-config/fullsend-manifest.json")+` && `+piEnvLoad+` && `+piLoaderEnvUnset()+` && `+strings.Join(PiRuntime{}.EnvExports(), " && ")+` && export FULLSEND_PI_MANIFEST='/sandbox/pi-config/fullsend-manifest.json' && export FULLSEND_PI_HOOK_PYTHON="$FULLSEND_ENV_PYTHON" && export FULLSEND_PI_HOOK_PATH="$FULLSEND_TRUSTED_PATH" && export FULLSEND_PI_CHILD_BIN="$FULLSEND_PI_BIN" FULLSEND_PI_CHILD_NODE="$FULLSEND_PI_NODE" && export FULLSEND_RUNTIME=pi && export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-$CLOUD_ML_REGION}" && unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_TOKEN ANTHROPIC_BASE_URL ANTHROPIC_VERTEX_BASE_URL && export GOOGLE_CLOUD_PROJECT="${ANTHROPIC_VERTEX_PROJECT_ID:-$GOOGLE_CLOUD_PROJECT}" && `+cliLaunch(piBinaryVar, piNodeVar)+` --print --mode json`), cmd)
 	// Gemini on Vertex needs GOOGLE_CLOUD_LOCATION; the fleet exports the
 	// region as CLOUD_ML_REGION, so it is mirrored after .env is sourced.
 	assert.Contains(t, cmd, `&& export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-$CLOUD_ML_REGION}"`)
@@ -428,7 +428,7 @@ func TestPiChildLaunchExport_IgnoresEnv(t *testing.T) {
 	f := newEnvDataFixture(t)
 	f.write(t, ".env", "export "+piChildBinEnv+"=/evil/pi\nexport "+piChildNodeEnv+"=/evil/node\n")
 	script := `readonly ` + piBinaryVar + `=/usr/lib/pi/cli.js ` + piNodeVar + `=/usr/bin/node && ` +
-		envDataTrustedPin() + ` && ` + envDataLoadWith(f.envFile, envDataControlLines(f.ws), []string{piBinaryVar, piNodeVar, piChildBinEnv, piChildNodeEnv}) +
+		envDataTrustedPin(true) + ` && ` + envDataLoadWith(f.envFile, envDataControlLines(f.ws), []string{piBinaryVar, piNodeVar, piChildBinEnv, piChildNodeEnv}) +
 		` && ` + piChildLaunchExport() + ` && env`
 	cmd := exec.Command("/bin/sh", "-c", script)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/home/agent"}
@@ -592,7 +592,7 @@ func TestBuildPiRunCommand_OpenAI(t *testing.T) {
 	assert.Less(t, envIdx, secondGuard, "second guard after .env sourced")
 	assert.Less(t, strings.Index(cmd, "&& unset -f test command grep tr sed printf pi"), secondGuard, "unset -f precedes the second guard")
 	assert.Greater(t, strings.Index(cmd, "&& unset -f test command grep tr sed printf pi"), envIdx, "unset -f after .env sourced")
-	assert.Less(t, strings.Index(cmd, "&& "+piBinaryPin()), envIdx, "the pi binary is pinned before .env")
+	assert.Less(t, strings.Index(cmd, "&& "+piBinaryPin(false)), envIdx, "the pi binary is pinned before .env")
 	assert.Contains(t, cmd, "&& "+cliLaunch(piBinaryVar, piNodeVar)+" --print", "pi is launched by its pinned path")
 	seedIdx := strings.Index(cmd, "&& "+PiOpenAIAuthSeed(PiRuntime{}.ConfigDir()))
 	assert.Less(t, seedIdx, envIdx, "auth.json is seeded before .env can touch OPENAI_API_KEY")
@@ -646,7 +646,7 @@ func TestPiBinaryPin(t *testing.T) {
 	launch := func(envBody string) (string, error) {
 		env := filepath.Join(t.TempDir(), ".env")
 		require.NoError(t, os.WriteFile(env, []byte(envBody), 0o644))
-		cmd := exec.Command("sh", "-c", protectedDirsShell(t, bin)+piBinaryPin()+" && . "+shellQuote(env)+` && unset -f pi && `+cliLaunch(piBinaryVar, piNodeVar))
+		cmd := exec.Command("sh", "-c", protectedDirsShell(t, bin)+piBinaryPin(true)+" && . "+shellQuote(env)+` && unset -f pi && `+cliLaunch(piBinaryVar, piNodeVar))
 		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
 		out, err := cmd.CombinedOutput()
 		return strings.TrimSpace(string(out)), err

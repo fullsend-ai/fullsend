@@ -131,14 +131,15 @@ On Jira the `jira` provider under `authorization` in `.fullsend/config.yaml`
 ([ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md))
 is opt-in, exactly as specified in
 [v1](../v1/README.md#forge-native-permission-mapping). With no `jira` entry,
-every Jira event resolves through the project role roster. With an entry, the
+every Jira event but a comment resolves through the project role roster; a
+comment event's `actor.role` is never resolved (`none`). With an entry, the
 mapping source for each event is the provider's `write` and `triage` lists
 (authoritative once either list is set), the project role roster, or no
 resolved role (`none`), per event type and the provider's `labels` rule. The
 rest of this paragraph describes the project role roster, the source used for
-every event when no `jira` entry exists (or when an entry sets
-`labels: project_roles` and no list) and for slash commands when any other
-entry sets no list.
+every event but a comment when no `jira` entry exists (or when an entry sets
+`labels: project_roles` and no list) and for label additions under
+`labels: project_roles`.
 The roster is the project's role membership for the
 configured `tracker.jira.project`, resolved once per poll cycle for event-backed
 dispatch. Entity-source CEL may reuse a completed
@@ -725,7 +726,25 @@ authorized fact that could affect the result; otherwise fullsend expands the
 query or leaves the dependent result unknown. A provider aggregate may replace
 individual reads only if it preserves the actor-filtered meaning under the
 eligible CEL verdicts for the current check and proves the coverage needed for
-that result. Unanalyzable dynamic access requires a conservative broader plan
+that result. The forge-native approval gate
+(`entity.change_proposal.approval.gate` in
+[Normalized entity v1](../../normalized-entity/v1/README.md#reviewers-and-current-approvals))
+is not such an aggregate: it is the forge's evaluation of its configured
+review policy for the current proposal revision, and the forge decides which
+reviews count. A reviewer whose review the forge accepts under that policy
+can change the gate; that is the policy the repository configured. Fullsend
+keeps a known gate in each harness's authorized CEL view without
+recomputing it from admitted actors, provided the gate and its policy
+evidence are bound to the current proposal revision. The gate is not a
+fullsend trust verdict, does not satisfy `human_min_role`, and does not mean
+overall mergeability. A harness that needs a fullsend role condition MUST
+express it separately over admitted `current_approvals` or `reviewers`,
+subject to their coverage; their actor admission is unchanged. A harness
+written when the gate was always unknown, or that assumed it reflected only
+admitted actors, can now see `satisfied` or `unsatisfied`, and MUST add such
+an explicit `current_approvals` or `reviewers` condition if it depends on
+either property.
+Unanalyzable dynamic access requires a conservative broader plan
 or a fail-closed unresolved outcome.
 Cached fields or history may satisfy a planned read only after their source
 revision and query coverage are validated for the current check. Accepted

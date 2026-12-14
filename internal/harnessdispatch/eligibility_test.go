@@ -3,6 +3,7 @@ package harnessdispatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	ne "github.com/fullsend-ai/fullsend/internal/normentity"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 // eligibilityEntity returns an open GitHub issue labeled "bug" whose labels
@@ -116,6 +118,71 @@ func TestDecideEntityEligibility(t *testing.T) {
 			}
 			assert.Equal(t, tt.resolve, resolved, "entity resolution runs only after the authorization gate passes")
 			assert.Equal(t, tt.want == EntityEligible, got.Outcome.MayStartSandbox())
+		})
+	}
+}
+
+// TestDecideEntityEligibility_ResourceLimits pins the outcomes of inputs over
+// the entity CEL resource envelope: none may be eligible or a non-match.
+func TestDecideEntityEligibility_ResourceLimits(t *testing.T) {
+	// More labels than the per-collection member bound: the collection binds
+	// as partial even though its coverage is complete.
+	bigLabels := eligibilityEntity(t, ne.CoverageComplete)
+	bigLabels.Labels.Known = make([]string, 6000)
+	for i := range bigLabels.Labels.Known {
+		bigLabels.Labels.Known[i] = fmt.Sprintf("l%d", i)
+	}
+	// More extension values than the entity value bound.
+	hugeEntity := eligibilityEntity(t, ne.CoverageComplete)
+	props := make(map[string]ne.ExtensionEntry, 200_000)
+	for i := range 200_000 {
+		props[fmt.Sprintf("p%d", i)] = ne.ExtensionEntry{SourceKey: "k"}
+	}
+	hugeEntity.Extensions = &ne.Extensions{Properties: props}
+
+	invalidEvent := mustEvent(t, "issue-opened.json")
+	invalidEvent.Repo = ""
+	oversizedEvent := mustEvent(t, "issue-opened.json")
+	oversizedEvent.State.Labels = make([]string, 100_000)
+	for i := range oversizedEvent.State.Labels {
+		oversizedEvent.State.Labels[i] = fmt.Sprintf("label-%d", i)
+	}
+
+	tests := []struct {
+		name       string
+		trigger    string
+		entity     *ne.Entity
+		event      *normevent.Event
+		want       EntityOutcome
+		reason     string
+		authorized bool
+	}{
+		{name: "truncated collection cannot prove absence", trigger: `!("missing" in entity.labels)`, entity: bigLabels, want: EntityDeferred, reason: "unresolved", authorized: true},
+		{name: "truncated collection membership of a missing member", trigger: `"missing" in entity.labels`, entity: bigLabels, want: EntityDeferred, reason: "unresolved", authorized: true},
+		{name: "truncated collection keeps a known witness", trigger: `"l0" in entity.labels`, entity: bigLabels, want: EntityEligible, authorized: true},
+		{name: "entity over the value bound", trigger: `entity.state == "open" || true`, entity: hugeEntity, want: EntityDeferred, reason: "resource limit", authorized: true},
+		{name: "invalid event", trigger: `true`, entity: bigLabels, event: invalidEvent, want: EntityDenied, reason: "invalid event"},
+		{name: "oversized event", trigger: `true`, entity: bigLabels, event: oversizedEvent, want: EntityDenied, reason: "bytes"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			authorized := false
+			got := DecideEntityEligibility(context.Background(), EntityEvaluation{
+				Harness:       "h",
+				Trigger:       tt.trigger,
+				EntitySources: true,
+				Event:         tt.event,
+				Authorize: func(context.Context) error {
+					authorized = true
+					return nil
+				},
+				ResolveEntity: resolveTo(tt.entity),
+			})
+			assert.Equal(t, tt.want, got.Outcome, got.Reason)
+			if tt.reason != "" {
+				assert.Contains(t, got.Reason, tt.reason)
+			}
+			assert.Equal(t, tt.authorized, authorized, "a rejected event is denied before the authorization gate")
 		})
 	}
 }

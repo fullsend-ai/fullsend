@@ -4,13 +4,13 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-
-	"github.com/fullsend-ai/fullsend/internal/config"
 )
 
 // JiraPollCallerPath is the repository path of the Fullsend-managed GitHub
 // Jira poll caller (#9109). `repos install` writes it while the effective
-// tracker.jira.poll.enabled is true and removes it otherwise.
+// Jira discovery is enabled (a Jira entity source with discovery enabled,
+// including tracker.jira.poll.enabled: true normalized in memory) and
+// removes it otherwise.
 const JiraPollCallerPath = ".github/workflows/fullsend-poll-jira.yml"
 
 // jiraPollCallerTemplate is the embedded template rendered to
@@ -115,10 +115,11 @@ func IsManagedJiraPollCaller(content []byte) bool {
 }
 
 // upstreamReusableWorkflowUses returns the uses: value of the named reusable
-// workflow in the upstream repository at the ref in opts.
+// workflow in the upstream repository (opts.UpstreamRepo, defaulting to
+// config.DefaultUpstreamRepo) at the ref in opts.
 func upstreamReusableWorkflowUses(name string, opts RenderOptions) string {
 	ref := resolvedRef(opts)
-	uses := config.DefaultUpstreamRepo + "/.github/workflows/" + name + "@" + ref
+	uses := resolvedUpstreamRepo(opts) + "/.github/workflows/" + name + "@" + ref
 	if opts.UpstreamTag != "" && opts.UpstreamTag != ref {
 		uses += "  # " + opts.UpstreamTag
 	}

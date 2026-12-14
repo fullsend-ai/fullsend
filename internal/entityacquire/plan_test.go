@@ -49,16 +49,19 @@ func TestDerivePlan(t *testing.T) {
 		{
 			name:        "all needs complete",
 			expr:        `entity.comments.all(c, c.text != "")`,
+			facts:       []Need{NeedText},
 			collections: map[Need]Proof{NeedComments: ProofComplete},
 		},
 		{
 			name:        "map needs complete",
 			expr:        `entity.comments.map(c, c.text).exists(t, t == "x")`,
+			facts:       []Need{NeedText},
 			collections: map[Need]Proof{NeedComments: ProofComplete},
 		},
 		{
 			name:        "positional index needs complete",
 			expr:        `entity.comments[0].text == "x"`,
+			facts:       []Need{NeedText},
 			collections: map[Need]Proof{NeedComments: ProofComplete},
 		},
 		{
@@ -80,14 +83,44 @@ func TestDerivePlan(t *testing.T) {
 		{
 			name:        "nested exists body stays positive",
 			expr:        `entity.comments.exists(c, entity.labels.exists(l, l == c.text))`,
+			facts:       []Need{NeedText},
 			collections: map[Need]Proof{NeedComments: ProofWitness, NeedLabels: ProofWitness},
 		},
 		{
 			name:        "only the referenced categories",
 			expr:        `entity.state == "open" && (entity.labels.exists(l, l == "x") || entity.comments.exists(c, c.command == "/go"))`,
-			facts:       []Need{NeedState},
+			facts:       []Need{NeedState, NeedText},
 			collections: map[Need]Proof{NeedLabels: ProofWitness, NeedComments: ProofWitness},
 		},
+		{
+			name:        "comments without text read no text",
+			expr:        `entity.comments.exists(c, c.actor.login == "a") && !entity.reviews.exists(r, r.review_state == "approved")`,
+			collections: map[Need]Proof{NeedComments: ProofWitness, NeedReviews: ProofComplete},
+		},
+		{name: "body without text reads no text", expr: `entity.body.actor.login == "a"`, facts: []Need{NeedBody}},
+		{name: "body text", expr: `entity.body.text.contains("x")`, facts: []Need{NeedBody, NeedText}},
+		{name: "body command", expr: `entity.body.command == "/go"`, facts: []Need{NeedBody, NeedText}},
+		{name: "constant text index", expr: `entity["body"]["text"] == "x"`, facts: []Need{NeedBody, NeedText}},
+		{
+			name:        "constant text index on a comment",
+			expr:        `entity.comments.exists(c, c["command"] == "/go")`,
+			facts:       []Need{NeedText},
+			collections: map[Need]Proof{NeedComments: ProofWitness},
+		},
+		{
+			name:        "dynamic member key may name text",
+			expr:        `entity.comments.exists(c, c[entity.title] == "x")`,
+			facts:       []Need{NeedTitle, NeedText},
+			collections: map[Need]Proof{NeedComments: ProofWitness},
+		},
+		{
+			name:        "presence of a comment's text",
+			expr:        `entity.comments.exists(c, has(c.text))`,
+			facts:       []Need{NeedText},
+			collections: map[Need]Proof{NeedComments: ProofWitness},
+		},
+		{name: "title alone reads no action text", expr: `entity.title == "x"`, facts: []Need{NeedTitle}},
+		{name: "text is not an entity member", expr: `entity.text == "x"`},
 		{name: "change proposal scalar", expr: `entity.change_proposal.draft == false`, facts: []Need{NeedChangeProposal}},
 		{
 			name:        "change proposal collection",
@@ -104,8 +137,23 @@ func TestDerivePlan(t *testing.T) {
 		{
 			name:        "change proposal as a value",
 			expr:        `entity.change_proposal != null`,
-			facts:       []Need{NeedChangeProposal},
+			facts:       []Need{NeedChangeProposal, NeedApprovalGate},
 			collections: map[Need]Proof{NeedChangedFiles: ProofComplete, NeedCommits: ProofComplete},
+		},
+		{
+			name:  "approval gate",
+			expr:  `entity.change_proposal.approval.gate == "satisfied"`,
+			facts: []Need{NeedChangeProposal, NeedApprovalGate},
+		},
+		{
+			name:  "approval as a value",
+			expr:  `has(entity.change_proposal.approval)`,
+			facts: []Need{NeedChangeProposal, NeedApprovalGate},
+		},
+		{
+			name:  "change proposal scalars without the gate",
+			expr:  `entity.change_proposal.base_ref == "main" && !entity.change_proposal.draft`,
+			facts: []Need{NeedChangeProposal},
 		},
 		{name: "literals", expr: `[entity.title].exists(t, t == "x") && {"a": entity.body}.a != null`, facts: []Need{NeedTitle, NeedBody}},
 		{name: "member call target", expr: `entity.title.startsWith("x")`, facts: []Need{NeedTitle}},
@@ -157,6 +205,9 @@ func TestNeedAppliesTo(t *testing.T) {
 	assert.True(t, NeedReviews.AppliesTo(ne.KindChangeProposal))
 	assert.True(t, NeedConversation.AppliesTo(ne.KindConversation))
 	assert.False(t, NeedCommits.AppliesTo(ne.KindConversation))
+	assert.True(t, NeedApprovalGate.AppliesTo(ne.KindChangeProposal))
+	assert.False(t, NeedApprovalGate.AppliesTo(ne.KindWorkItem))
+	assert.False(t, NeedApprovalGate.IsCollection())
 	assert.True(t, NeedComments.IsCollection())
 	assert.False(t, NeedState.IsCollection())
 }

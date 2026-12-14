@@ -30,6 +30,77 @@ func TestSearchReturnsAddedIssues(t *testing.T) {
 	assert.Len(t, issues, 2)
 }
 
+// Search returns each requested entity property an issue has, as Jira
+// does, and no property it was not asked for.
+func TestSearchReturnsRequestedProperties(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	defer srv.Close()
+
+	state.AddIssue("PROJ-1", nil)
+	state.AddIssue("PROJ-2", nil)
+
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, client.SetEntityProperty(ctx, "PROJ-1", "acme.lastCheck", "2026-11-25T10:00:00Z"))
+	require.NoError(t, client.SetEntityProperty(ctx, "PROJ-1", "acme.other", "x"))
+
+	issues, err := client.SearchIssues(ctx, "project = PROJ", 0, "acme.lastCheck")
+	require.NoError(t, err)
+	require.Len(t, issues, 2)
+	for _, issue := range issues {
+		switch issue.Key {
+		case "PROJ-1":
+			assert.Equal(t, map[string]json.RawMessage{"acme.lastCheck": json.RawMessage(`"2026-11-25T10:00:00Z"`)}, issue.Properties)
+		case "PROJ-2":
+			assert.Nil(t, issue.Properties)
+		}
+	}
+}
+
+// Search sorts the rows by updated when the first key of the query's ORDER BY
+// is an unquoted updated: oldest change first for ASC, and newest first for
+// DESC or no direction. A second sort key is ignored: rows with the same
+// updated come in byte order of the key, the mock's own choice.
+func TestSearchSortsByUpdated(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	defer srv.Close()
+
+	for _, key := range []string{"PROJ-3", "PROJ-2", "PROJ-1", "PROJ-4"} {
+		state.AddIssue(key, nil)
+	}
+	// PROJ-4 keeps its creation time, the oldest updated value. The other
+	// three tie, and were added in reverse key order.
+	at := time.Now().Add(-30 * time.Minute)
+	for _, key := range []string{"PROJ-3", "PROJ-2", "PROJ-1"} {
+		state.AddLabelChangeAt(key, "ready-to-code", at)
+	}
+
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	oldestFirst := []string{"PROJ-4", "PROJ-1", "PROJ-2", "PROJ-3"}
+	newestFirst := []string{"PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4"}
+	for _, tc := range []struct {
+		jql  string
+		want []string
+	}{
+		{"project = PROJ ORDER BY updated ASC", oldestFirst},
+		{"project = PROJ order by updated asc, key", oldestFirst},
+		{"project = PROJ ORDER BY updated DESC", newestFirst},
+		{"project = PROJ ORDER BY updated", newestFirst},
+	} {
+		issues, err := client.SearchIssues(context.Background(), tc.jql, 0)
+		require.NoError(t, err)
+		var keys []string
+		for _, issue := range issues {
+			keys = append(keys, issue.Key)
+		}
+		assert.Equal(t, tc.want, keys, tc.jql)
+	}
+}
+
 // An issue without labels is served with "labels": [], as Jira serves it,
 // not null.
 func TestIssueWithoutLabelsHasEmptyList(t *testing.T) {
@@ -104,14 +175,14 @@ func TestTimestampedActivityHelpers(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, comments, 1)
 	assert.Equal(t, "dev-001", comments[0].Author.AccountID)
-	created, err := time.Parse("2006-01-02T15:04:05.000-0700", comments[0].Created)
+	created, err := time.Parse(jiraTimeLayout, comments[0].Created)
 	require.NoError(t, err)
 	assert.True(t, created.Equal(at), "comment created = %s, want %s", created, at)
 
 	entries, err := client.ListChangelog(ctx, "PROJ-1")
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
-	changed, err := time.Parse("2006-01-02T15:04:05.000-0700", entries[0].Created)
+	changed, err := time.Parse(jiraTimeLayout, entries[0].Created)
 	require.NoError(t, err)
 	assert.True(t, changed.Equal(at.Add(time.Minute)), "changelog created = %s", changed)
 }
@@ -262,6 +333,43 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 }
 
+// A GET of an issue runs alongside the helpers that write its fields
+// (here updated, via comments) without a data race under -race.
+func TestGetIssueConcurrentWithActivity(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	defer srv.Close()
+
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	ctx := context.Background()
+	state.AddIssue("PROJ-1", nil)
+
+	// The writer runs until every GET has returned, so the two overlap.
+	stop := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				state.AddComment("PROJ-1", "comment")
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-writerDone
+	}()
+	for range 50 {
+		_, err := client.GetIssue(ctx, "PROJ-1")
+		require.NoError(t, err)
+	}
+}
+
 // SetIssueLabels replaces the issue's label list without a changelog
 // entry, and Labels reads it back: the transport-bounds scenarios place a
 // large label state at issue creation this way instead of one
@@ -293,4 +401,57 @@ func TestSetIssueLabels(t *testing.T) {
 	labels := state.Labels("PROJ-1")
 	require.Len(t, labels, 31)
 	require.Equal(t, "ready-to-code", labels[len(labels)-1])
+}
+
+// The served updated value follows the issue's activity forward, as Jira's
+// does, and entity property writes leave it alone (ADR 0160 relies on
+// both).
+func TestUpdatedFollowsActivity(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	defer srv.Close()
+
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	served := func() (created, updated time.Time) {
+		t.Helper()
+		issues, err := client.SearchIssues(ctx, "project = PROJ", 0)
+		require.NoError(t, err)
+		require.Len(t, issues, 1)
+		created, err = time.Parse(jiraTimeLayout, issues[0].Fields.Created)
+		require.NoError(t, err)
+		updated, err = time.Parse(jiraTimeLayout, issues[0].Fields.Updated)
+		require.NoError(t, err)
+		return created, updated
+	}
+
+	state.AddIssue("PROJ-1", nil)
+	created, updated := served()
+	assert.True(t, updated.Equal(created), "a new issue's updated = %s, want its created %s", updated, created)
+
+	t1 := time.Now().Add(-30 * time.Minute).Truncate(time.Millisecond)
+	t2 := t1.Add(5 * time.Minute)
+	t0 := t1.Add(-time.Minute)
+
+	state.AddCommentFromActorAt("PROJ-1", "first", "dev-001", "Dev", t1)
+	_, updated = served()
+	assert.True(t, updated.Equal(t1), "after a comment, updated = %s, want %s", updated, t1)
+
+	state.AddLabelChangeAt("PROJ-1", "ready-to-code", t2)
+	_, updated = served()
+	assert.True(t, updated.Equal(t2), "after a label change, updated = %s, want %s", updated, t2)
+
+	state.AddCommentFromActorAt("PROJ-1", "older", "dev-001", "Dev", t0)
+	_, updated = served()
+	assert.True(t, updated.Equal(t2), "an older comment moved updated back to %s", updated)
+
+	// A comment for an issue the mock does not hold is still accepted.
+	state.AddCommentFromActorAt("PROJ-404", "orphan", "dev-001", "Dev", time.Now())
+
+	require.NoError(t, client.SetEntityProperty(ctx, "PROJ-1", "fullsend.poll.o.r.lastCheck", time.Now().UTC().Format(time.RFC3339Nano)))
+	require.NoError(t, client.DeleteEntityProperty(ctx, "PROJ-1", "fullsend.poll.o.r.lastCheck"))
+	_, updated = served()
+	assert.True(t, updated.Equal(t2), "property calls moved updated to %s", updated)
 }
