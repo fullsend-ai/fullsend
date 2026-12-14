@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/telemetry"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
@@ -70,6 +71,7 @@ func useFakeOpenshellRepoDownload(t *testing.T, policy, outputFile string) func(
 		"  'sandbox download')\n" +
 		"    dest=\"$5\"\n" +
 		"    mkdir -p \"$dest\"\n" +
+		"    case \"$4\" in */.security/) exit 0 ;; esac\n" +
 		outputArm +
 		"    n=$(( $(cat " + shellQuoteForTest(countPath) + " 2>/dev/null || echo 0) + 1 ))\n" +
 		"    echo \"$n\" > " + shellQuoteForTest(countPath) + "\n" +
@@ -412,6 +414,102 @@ if [ "$marker" = yes ] && [ -n "$TARGET_REPO_DIR" ]; then exit 1; fi
 	assert.Empty(t, fields[0], "the post-script gets an empty REPO_DIR for a non-final validated iteration")
 	assert.Equal(t, filepath.Join(runDir, "iteration-1", "output"), fields[1])
 	assert.Contains(t, out, "Validation passed (iteration 1)")
+}
+
+func TestRunAgent_OpenShellLogOrdering(t *testing.T) {
+	repo := newShallowTestRepo(t)
+	milestone := filepath.Join(t.TempDir(), "validated")
+	calls := filepath.Join(t.TempDir(), "log-calls")
+	useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
+	base, err := exec.LookPath("openshell")
+	require.NoError(t, err)
+	wrapDir := t.TempDir()
+	const fixture = "ghp_FAKEtesttoken000000000000000000000000"
+	wrapper := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = logs ]; then
+  printf '%%s\n' "$4" >> %s
+  if [ -f %s ]; then
+    printf '%%s\n' %s
+  else
+    printf 'before validation\n'
+  fi
+  exit 0
+fi
+exec %s "$@"
+`, shellQuoteForTest(calls), shellQuoteForTest(milestone), shellQuoteForTest("after validation: "+fixture), shellQuoteForTest(base))
+	require.NoError(t, os.WriteFile(filepath.Join(wrapDir, "openshell"), []byte(wrapper), 0o755))
+	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	clearance := filepath.Join(t.TempDir(), "clearance")
+	t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
+	validation := fmt.Sprintf("#!/bin/sh\n: > %s\n", shellQuoteForTest(milestone))
+	dir := writeValidationLoopFullsendDir(t, validation, "", 1, "")
+	harnessFile := filepath.Join(dir, "harness", "code.yaml")
+	data, err := os.ReadFile(harnessFile)
+	require.NoError(t, err)
+	const disabled = "security:\n  enabled: false"
+	require.Contains(t, string(data), disabled)
+	require.NoError(t, os.WriteFile(harnessFile, []byte(strings.Replace(string(data), disabled, "security:\n  enabled: true", 1)), 0o644))
+	outputBase := t.TempDir()
+	_, err = runValidationLoopAgent(t, dir, outputBase, repo)
+	require.NoError(t, err)
+	runDir := filepath.Join(outputBase, mustRunDir(t, outputBase))
+	assert.Equal(t, []string{"sandbox", "gateway"}, readLines(t, calls))
+	for _, name := range []string{"openshell-sandbox.log", "openshell-gateway.log"} {
+		log, err := os.ReadFile(filepath.Join(runDir, "logs", name))
+		require.NoError(t, err)
+		assert.Contains(t, string(log), "after validation")
+		assert.NotContains(t, string(log), fixture)
+	}
+	cleared, err := os.ReadFile(clearance)
+	require.NoError(t, err)
+	assert.Equal(t, runDir, string(cleared))
+}
+
+func TestRunAgentValidationLoop_SelectedResultGate(t *testing.T) {
+	marker, ok := security.OutputRemovalDocument(security.RemovalReasonUnwritable)
+	require.True(t, ok)
+	const result = `{"ok":true}`
+	for _, tc := range []struct {
+		name, selected, final string
+		wantPost              bool
+	}{
+		{"selected result removed", string(marker), result, false},
+		{"only final result removed", result, string(marker), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newShallowTestRepo(t)
+			downloads := useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
+			outputBase := t.TempDir()
+			postRecords := filepath.Join(t.TempDir(), "posted")
+			// Inline validation fails; only iteration 1 passes the output-only sweep.
+			validation := fmt.Sprintf(`#!/bin/sh
+set -eu
+mkdir -p output
+case "${PWD##*/}" in
+  iteration-1) printf '%%s' %s > output/agent-result.json ;;
+  iteration-2) printf '%%s' %s > output/agent-result.json; exit 1 ;;
+  *) exit 2 ;;
+esac
+[ -z "$TARGET_REPO_DIR" ]
+`, shellQuoteForTest(tc.selected), shellQuoteForTest(tc.final))
+			postScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$FULLSEND_VALIDATED_ITERATION_DIR\" >> %s\n", shellQuoteForTest(postRecords))
+			dir := writeValidationLoopFullsendDir(t, validation, postScript, 2, "")
+			out, err := runValidationLoopAgent(t, dir, outputBase, repo)
+			require.NoError(t, err)
+			require.Equal(t, 2, downloads())
+			require.Contains(t, out, "Validation passed (iteration 1)")
+			runDir := filepath.Join(outputBase, mustRunDir(t, outputBase))
+			final, err := os.ReadFile(filepath.Join(runDir, "iteration-2", "output", "agent-result.json"))
+			require.NoError(t, err)
+			require.Equal(t, tc.final, string(final))
+			if tc.wantPost {
+				assert.Equal(t, []string{filepath.Join(runDir, "iteration-1", "output")}, readLines(t, postRecords))
+			} else {
+				assert.NoFileExists(t, postRecords)
+				assert.Contains(t, out, "the output scan removed the result file")
+			}
+		})
+	}
 }
 
 // TestRunAgent_RelativeTargetRepoExportsAbsoluteDir proves a relative

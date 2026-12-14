@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,7 @@ func newPrepareArtifactsCmd() *cobra.Command {
 		artifactDir string
 		fullsendDir string
 		eventFile   string
+		clearance   string
 	)
 	cmd := &cobra.Command{
 		Use:   "prepare-artifacts",
@@ -56,7 +58,11 @@ be resolved or the copy fails, --artifact-dir is left empty and the command
 exits non-zero.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			level, err := runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr())
+			var stageAll func(string, string) error
+			if cmd.Flags().Changed("scan-clearance") {
+				stageAll = func(output, dest string) error { return artifacts.PrepareClearedRun(output, dest, clearance) }
+			}
+			level, err := prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr(), stageAll)
 			if err != nil {
 				return err
 			}
@@ -68,6 +74,7 @@ exits non-zero.`,
 	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "directory to build the copy CI uploads in; emptied first (required)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", ".", "fullsend config directory holding config.yaml")
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "normalized event JSON passed to fullsend run, if any")
+	cmd.Flags().StringVar(&clearance, "scan-clearance", "", "require this invocation's scan clearance for full artifacts (CI)")
 	_ = cmd.MarkFlagRequired("output-dir")
 	_ = cmd.MarkFlagRequired("artifact-dir")
 	return cmd
@@ -77,6 +84,10 @@ exits non-zero.`,
 // prepares the copy. Any failure after the directory is emptied leaves it
 // empty, so the raw output is never uploaded in its place.
 func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer) (string, error) {
+	return prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, stderr, nil)
+}
+
+func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, stageAll func(string, string) error) (string, error) {
 	if err := artifacts.ResetArtifactDir(outputDir, artifactDir); err != nil {
 		return "", err
 	}
@@ -103,12 +114,33 @@ func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 			fmt.Fprintf(stderr, "::warning::%s\n", msg)
 		}
 	}
-	if err := artifacts.Prepare(outputDir, artifactDir, res.level); err != nil {
-		fmt.Fprintf(stderr, "fullsend: preparing run artifact failed; nothing is prepared: %v\n", err)
-		return "", fmt.Errorf("preparing artifacts: %w", err)
+	if stageAll != nil && res.level == config.ArtifactContentAll {
+		err = stageAll(outputDir, artifactDir)
+	} else {
+		err = artifacts.Prepare(outputDir, artifactDir, res.level)
+	}
+	if err != nil {
+		// Filesystem errors can contain names chosen by the agent. Report a
+		// fixed message in CI without discarding the wrapped cause.
+		return "", &artifactStagingError{cause: err}
 	}
 	return res.level, nil
 }
+
+type artifactStagingError struct{ cause error }
+
+func (e *artifactStagingError) Error() string {
+	switch {
+	case errors.Is(e.cause, artifacts.ErrMissingScanClearance):
+		return artifacts.ErrMissingScanClearance.Error()
+	case errors.Is(e.cause, artifacts.ErrOutputFileTooLarge):
+		return "preparing artifacts: an output file exceeds the 256 MiB limit"
+	default:
+		return "preparing artifacts failed; nothing is prepared"
+	}
+}
+
+func (e *artifactStagingError) Unwrap() error { return e.cause }
 
 // artifactResolution is the resolved level plus what it was resolved from.
 type artifactResolution struct {

@@ -32,8 +32,9 @@ var (
 // want: real structural sanitizers and an injected writer. It keeps the
 // injection seam a parameter rather than a mutable package global.
 func scanOutputFilesWithDefaults(outputDir, traceID, progressVerbosity string, printer *ui.Printer, writeFile func(string, []byte, os.FileMode) error) error {
-	return scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity, printer, writeFile,
-		security.SanitizeJSONDocument, security.SanitizeJSONLines)
+	return scanOutputFilesWithOptions(outputDir, traceID, progressVerbosity, printer, outputScanOptions{
+		write: writeFile, document: security.SanitizeJSONDocument, lines: security.SanitizeJSONLines,
+	})
 }
 
 // TestScanOutputFiles_SkipsTelemetryArtifacts pins that the host-side output
@@ -521,7 +522,9 @@ func TestScanOutputFiles_SanitizerErrorContainsFileAndContinues(t *testing.T) {
 	later := filepath.Join(dir, "b-notes.txt")
 	require.NoError(t, os.WriteFile(later, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
 
-	err := scanOutputFilesWithWriter(dir, "trace-id", "", ui.New(&bytes.Buffer{}), os.WriteFile, failingSanitizer, security.SanitizeJSONLines)
+	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{
+		write: os.WriteFile, document: failingSanitizer, lines: security.SanitizeJSONLines,
+	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not sanitize a-result.json")
 
@@ -630,7 +633,9 @@ func TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings(t *testing.
 	stubDoc := func(in []byte, p *security.Pipeline) ([]byte, []security.Finding, error) {
 		return []byte(`{"a": 2}`), nil, nil
 	}
-	require.NoError(t, scanOutputFilesWithWriter(dir, "trace", "", ui.New(&bytes.Buffer{}), os.WriteFile, stubDoc, security.SanitizeJSONLines))
+	require.NoError(t, scanOutputFilesWithOptions(dir, "trace", "", ui.New(&bytes.Buffer{}), outputScanOptions{
+		write: os.WriteFile, document: stubDoc, lines: security.SanitizeJSONLines,
+	}))
 	got, err := os.ReadFile(docPath)
 	require.NoError(t, err)
 	assert.Equal(t, `{"a": 2}`, string(got))

@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/artifacts"
 )
 
 const (
@@ -354,6 +356,52 @@ func TestPublicTranscriptWarning_SanitizesSource(t *testing.T) {
 	assert.NotContains(t, msg, "::")
 	assert.NotContains(t, msg, "\n")
 	assert.NotContains(t, msg, "\x1b")
+}
+
+func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
+	for _, tc := range []struct {
+		name, level string
+		cleared     bool
+	}{
+		{"cleared full artifact", "all", true},
+		{"missing clearance", "all", false},
+		{"metadata needs no clearance", "metadata", false},
+		{"none needs no clearance", "none", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fullsendDir, out, dest := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: "+tc.level+"\n")
+			otherRun := filepath.Join(out, "fs-cod-def456")
+			require.NoError(t, os.Mkdir(otherRun, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(otherRun, "notes.txt"), []byte("another run"), 0o600))
+			clearance := filepath.Join(t.TempDir(), "clearance")
+			if tc.cleared {
+				require.NoError(t, os.WriteFile(clearance, []byte(filepath.Join(out, prepareTestRunDir)), 0o600))
+			}
+			require.NoError(t, os.Mkdir(dest, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dest, "stale.txt"), []byte("stale"), 0o600))
+			level, err := runPrepareCmd(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-clearance", clearance)
+			if tc.level == "all" && !tc.cleared {
+				require.ErrorIs(t, err, artifacts.ErrMissingScanClearance)
+				assert.Empty(t, level)
+				assert.Empty(t, preparedFiles(t, dest))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.level, level)
+			switch tc.level {
+			case "all":
+				want := preparedFiles(t, filepath.Join(out, prepareTestRunDir))
+				for i := range want {
+					want[i] = prepareTestRunDir + "/" + want[i]
+				}
+				assert.ElementsMatch(t, want, preparedFiles(t, dest))
+			case "metadata":
+				assert.ElementsMatch(t, []string{prepareTestRunDir + "/metrics.json", prepareTestRunDir + "/run-telemetry.jsonl"}, preparedFiles(t, dest))
+			case "none":
+				assert.Empty(t, preparedFiles(t, dest))
+			}
+		})
+	}
 }
 
 func TestPrepareArtifactsCmd_UnsetCopiesEverything(t *testing.T) {

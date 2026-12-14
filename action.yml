@@ -639,6 +639,9 @@ runs:
           MINT_FLAGS+=(--mint-url "${MINT_URL}")
         fi
         # Replace this shell so Actions cancellation signals reach the CLI.
+        FULLSEND_ARTIFACT_SCAN_CLEARANCE="$(mktemp "${RUNNER_TEMP}/fullsend-scan.XXXXXX")"
+        export FULLSEND_ARTIFACT_SCAN_CLEARANCE
+        echo "scan-clearance=${FULLSEND_ARTIFACT_SCAN_CLEARANCE}" >> "${GITHUB_OUTPUT}"
         exec fullsend run "${AGENT}" \
           --fullsend-dir "${FULLSEND_DIR}" \
           --output-dir "${GITHUB_WORKSPACE}/output" \
@@ -722,14 +725,17 @@ runs:
       shell: bash
       env:
         FULLSEND_DIR: ${{ inputs.fullsend-dir }}
+        SCAN_CLEARANCE: ${{ steps.run.outputs.scan-clearance }}
       run: |
         set -uo pipefail
+        trap 'if [[ -n "${SCAN_CLEARANCE}" ]]; then rm -f -- "${SCAN_CLEARANCE}"; fi' EXIT
         FULLSEND_DIR="${FULLSEND_DIR:-${GITHUB_WORKSPACE}}"
         ARTIFACT_DIR="${RUNNER_TEMP}/fullsend-artifact"
         echo "dir=${ARTIFACT_DIR}" >> "${GITHUB_OUTPUT}"
         if LEVEL="$(fullsend prepare-artifacts \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --artifact-dir "${ARTIFACT_DIR}" \
+          --scan-clearance "${SCAN_CLEARANCE}" \
           --fullsend-dir "${FULLSEND_DIR}")"; then
           echo "Run artifact content level: ${LEVEL}"
         else

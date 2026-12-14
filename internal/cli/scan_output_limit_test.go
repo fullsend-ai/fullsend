@@ -70,12 +70,11 @@ func TestPostScriptOversizedQuarantine(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agent-result.json"), []byte(`{"ok":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// A nonexistent parent deterministically makes both quarantine operations fail.
+	// Inject an unavailable quarantine without relying on runner permissions.
 	const rel = "missing/oversized.json"
 	path := filepath.Join(dir, rel)
-	var unreadable int
-	failure := readFailure(path, rel, artifacts.ErrOutputFileTooLarge, &unreadable)
-	scan := &outputScanError{err: failure, files: unreadable, failed: failedOutputPaths([]error{failure})}
+	failure := containOutputFailure(path, artifacts.ErrOutputFileTooLarge, func(string) error { return os.ErrPermission })
+	scan := &outputScanError{err: failure, files: 1, failed: failedOutputPaths([]error{failure})}
 	if !errors.Is(scan, errUncontainedOversizedOutput) {
 		t.Fatalf("expected containment failure, got %v", scan)
 	}

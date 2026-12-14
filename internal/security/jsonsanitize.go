@@ -71,9 +71,8 @@ func IsJSONDocument(doc []byte) bool {
 // where every non-empty line is a valid JSON document. Callers use it to detect
 // a multi-document JSON stream regardless of file extension (#5705).
 func IsJSONLines(content []byte) bool {
-	lines := bytes.Split(content, []byte("\n"))
 	nonEmpty := 0
-	for _, line := range lines {
+	for line := range bytes.SplitSeq(content, []byte("\n")) {
 		trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), utf8BOM))
 		if len(trimmed) == 0 {
 			continue

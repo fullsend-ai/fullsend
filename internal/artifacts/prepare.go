@@ -40,6 +40,45 @@ const MaxOutputFileBytes = 256 << 20
 // ErrOutputFileTooLarge indicates that an output file exceeded the byte limit.
 var ErrOutputFileTooLarge = errors.New("output file exceeds the size limit")
 
+// ErrMissingScanClearance means the CI invocation did not clear a run for
+// full staging. Metadata staging does not need that clearance.
+var ErrMissingScanClearance = errors.New("full artifact requires clearance from this invocation's output scan")
+
+// ClearedRun resolves the one run authorized by a runner-owned clearance file.
+// Its parent must be the requested output directory; other runs are not copied.
+func ClearedRun(outputDir, clearanceFile string) (string, error) {
+	info, err := os.Lstat(clearanceFile)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return "", ErrMissingScanClearance
+	}
+	data, err := os.ReadFile(clearanceFile)
+	if err != nil {
+		return "", ErrMissingScanClearance
+	}
+	runDir := string(data)
+	base, err := filepath.Abs(outputDir)
+	if err != nil || filepath.Dir(runDir) != base || !evalmeasure.IsHostRunDir(filepath.Base(runDir)) || filepath.Clean(runDir) != runDir {
+		return "", ErrMissingScanClearance
+	}
+	info, err = os.Lstat(runDir)
+	if err != nil || !info.IsDir() {
+		return "", ErrMissingScanClearance
+	}
+	return runDir, nil
+}
+
+// PrepareClearedRun stages only the authorized run, retaining its run folder.
+func PrepareClearedRun(outputDir, artifactDir, clearanceFile string) error {
+	if err := ResetArtifactDir(outputDir, artifactDir); err != nil {
+		return err
+	}
+	runDir, err := ClearedRun(outputDir, clearanceFile)
+	if err != nil {
+		return err
+	}
+	return prepare(runDir, filepath.Join(artifactDir, filepath.Base(runDir)), config.ArtifactContentAll, MaxOutputFileBytes)
+}
+
 // MetadataFiles is the metadata-level allowlist: the run-level files a
 // metadata artifact may hold. A file added to output/ later stays out
 // until this list names it.
@@ -155,9 +194,8 @@ func within(parent, child string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// prepareAll copies the whole output tree. Symlinks are recreated as
-// symlinks with the same target, so the upload sees what it saw when it
-// uploaded output/ directly.
+// prepareAll copies the regular files of the output tree. Never hand a
+// symlink to an uploader, which may follow it outside the staging directory.
 func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 	if _, err := os.Lstat(outputDir); errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -171,16 +209,15 @@ func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 			return err
 		}
 		if rel == "." {
+			if !d.IsDir() {
+				return errors.New("output root is not a directory")
+			}
 			return nil
 		}
 		dst := filepath.Join(artifactDir, rel)
 		switch {
 		case d.Type()&fs.ModeSymlink != 0:
-			target, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(target, dst)
+			return nil
 		case d.IsDir():
 			info, err := d.Info()
 			if err != nil {
@@ -189,7 +226,7 @@ func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 			return os.MkdirAll(dst, info.Mode().Perm()|0o700)
 		case d.Type().IsRegular():
 			if err := copyFile(path, dst, maxFileBytes); err != nil {
-				return fmt.Errorf("staging output file %s: %w", rel, err)
+				return fmt.Errorf("staging output file: %w", err)
 			}
 			return nil
 		default:

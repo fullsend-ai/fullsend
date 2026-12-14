@@ -113,14 +113,15 @@ func TestPrepare_All(t *testing.T) {
 	before := listTree(t, out)
 
 	require.NoError(t, Prepare(out, artifactDir, "all"))
-	assert.Equal(t, before, listTree(t, artifactDir), "all copies the whole tree")
+	assert.Equal(t, listTreeWithoutLink(before), listTree(t, artifactDir), "all copies regular files only")
 	got, err := os.ReadFile(filepath.Join(artifactDir, testRunDir, "run-telemetry.jsonl"))
 	require.NoError(t, err)
 	assert.Equal(t, contentTelemetry, string(got), "all leaves telemetry as written")
-	target, err := os.Readlink(filepath.Join(artifactDir, testRunDir, "link.json"))
-	require.NoError(t, err)
-	assert.Equal(t, "metrics.json", target, "symlinks stay symlinks")
 	assert.Equal(t, before, listTree(t, out), "output is untouched")
+}
+
+func listTreeWithoutLink(tree []string) []string {
+	return slices.DeleteFunc(slices.Clone(tree), func(path string) bool { return path == testRunDir+"/link.json" })
 }
 
 func TestPrepare_Metadata(t *testing.T) {

@@ -88,15 +88,14 @@ func TestCollectPostScanSecurityArtifactsAuditChainBranches(t *testing.T) {
 		assert.Contains(t, buf.String(), "Audit log integrity check FAILED")
 	})
 
-	t.Run("verification error is a warning only", func(t *testing.T) {
+	t.Run("non-regular audit log fails closed", func(t *testing.T) {
 		runDir := t.TempDir()
-		// A findings file that is a directory makes VerifyChain fail to open it,
-		// which the collector reports as a warning rather than a run failure.
+		// The collector refuses to open a non-regular findings file.
 		require.NoError(t, os.MkdirAll(filepath.Join(runDir, "security", "findings.jsonl"), 0o755))
 
 		var buf bytes.Buffer
 		err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", nil, download)
-		require.NoError(t, err, "a verification error must not fail the run")
+		require.Error(t, err)
 		assert.Contains(t, buf.String(), "Audit log verification error")
 	})
 }

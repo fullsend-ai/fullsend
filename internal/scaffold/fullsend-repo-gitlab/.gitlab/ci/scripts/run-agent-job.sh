@@ -1266,6 +1266,9 @@ fullsend_check_ci_server_origin() {
 }
 # END fullsend_check_ci_server_origin
 if ! fullsend_check_ci_server_origin; then exit 1; fi
+_FS_SCAN_CLEARANCE=$(mktemp) || exit 1
+_FS_EXIT_CLEANUP+=("${_FS_SCAN_CLEARANCE}")
+FULLSEND_ARTIFACT_SCAN_CLEARANCE="${_FS_SCAN_CLEARANCE}" \
 fullsend run "${STAGE}" \
   --fullsend-dir .fullsend \
   --target-repo "${_FS_TARGET_REPO}" \
@@ -1300,6 +1303,7 @@ _FS_ARTIFACT_DIR="${CI_PROJECT_DIR}/fullsend-artifact"
 if _FS_ARTIFACT_LEVEL=$(fullsend prepare-artifacts \
   --output-dir "${CI_PROJECT_DIR}/output" \
   --artifact-dir "${_FS_ARTIFACT_DIR}" \
+  --scan-clearance "${_FS_SCAN_CLEARANCE}" \
   --fullsend-dir .fullsend \
   ${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}); then
   echo "Run artifact content level: ${_FS_ARTIFACT_LEVEL}"

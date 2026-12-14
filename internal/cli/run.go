@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/url"
@@ -2684,7 +2685,8 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				printer.StepWarn(fmt.Sprintf("Skipping post-script %s: --no-post-script", h.PostScript))
 				return
 			}
-			gate := postScriptGate(h, validationPassed, transcriptErrorOverride, runErr, filepath.Join(runDir, fmt.Sprintf("iteration-%d", runCount), "output"))
+			postRepoDir, postValidatedIterDir := postScriptRepoEnv(h, runDir, hostRepositoryDownloadDir, repoExtractedOK, validatedIterNum)
+			gate := postScriptGate(h, validationPassed, transcriptErrorOverride, runErr, postScriptOutputDir(runDir, runCount, postValidatedIterDir))
 			if gate.message != "" {
 				printer.StepWarn(gate.message)
 			}
@@ -2759,14 +2761,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			// iteration's repo state — it fails closed with "Extracted repo
 			// not found" instead of pushing. See #5393 follow-up.
 			//
-			// FULLSEND_VALIDATED_ITERATION_DIR (set below) is set for
-			// forward compatibility, but the scaffold-embedded post-scripts
-			// don't consume it yet — that port is tracked separately in
-			// fullsend-ai/agents#411, since agent scripts now live in that
-			// repo, not internal/scaffold/fullsend-repo/. Until that lands,
-			// post-review.sh/post-triage.sh/post-retro.sh/post-prioritize.sh
-			// still scan for the last iteration-*/output blindly.
-			postRepoDir, postValidatedIterDir := postScriptRepoEnv(h, runDir, hostRepositoryDownloadDir, repoExtractedOK, validatedIterNum)
 			postCmd.Env = append(postCmd.Env, fmt.Sprintf("REPO_DIR=%s", postRepoDir))
 			// FULLSEND_VALIDATED_ITERATION_DIR tells the post-script which
 			// iteration's output was validated. The path is always absolute
@@ -2799,10 +2793,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 					runErr = fmt.Errorf("post-script %s failed: %w", h.PostScript, err)
 				}
 			} else {
+				if gate.scanOnly {
+					rootSpan.SetAttributes(attribute.Bool("fullsend.post_script.completed_after_scan_failure", true))
+				}
 				printer.StepDone(fmt.Sprintf("Post-script completed (%.1fs)", time.Since(postStart).Seconds()))
 			}
 		}()
 	}
+	logsCollected := false
 	defer func() {
 		// The gateway refreshers re-seed this sandbox; stop them before it
 		// goes, and before the post-script and its remint run. The Jira
@@ -2814,7 +2812,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			stop()
 		}
 		// Collect OpenShell logs before sandbox deletion for post-mortem debugging.
-		collectOpenshellLogs(sandboxName, runDir, printer)
+		if !logsCollected {
+			collectOpenshellLogs(sandboxName, runDir, printer)
+		}
 
 		if keepSandbox {
 			printer.StepWarn(fmt.Sprintf("Sandbox kept (--keep-sandbox): %s", sandboxName))
@@ -3701,14 +3701,23 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 	// 9f. Post-agent output scan — redact secrets from extracted output.
 	if h.SecurityEnabled() {
+		// Download and verify the sandbox chain before adding host findings to it.
+		auditErr := collectPostScanSecurityArtifacts(runDir, sandboxName, printer, progressVerbosity, nil, sandbox.Download)
+		// Include sandbox logs in the scan, rather than adding them afterward.
+		collectOpenshellLogs(sandboxName, runDir, printer)
+		logsCollected = true
 		printer.StepStart("Running post-agent output scan")
 		scanErr := scanOutputFiles(runDir, securityTraceID, progressVerbosity, printer)
 		if scanErr != nil {
 			printer.StepFail(failureLine("Output scan failed", scanErr, progressVerbosity))
 		}
-		// Collect the sandbox audit trail even when the scan failed: those runs
-		// are the ones where it matters most.
-		if err := collectPostScanSecurityArtifacts(runDir, sandboxName, printer, progressVerbosity, scanErr, sandbox.Download); err != nil {
+		outcome := postScanArtifactsOutcome(scanErr, auditErr)
+		if path := os.Getenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE"); path != "" && scanPermitsFullArtifact(outcome) {
+			if err := os.WriteFile(path, []byte(runDir), 0o600); err != nil {
+				printer.StepWarn("Could not record output scan clearance; a full artifact will not be uploaded")
+			}
+		}
+		if err := outcome; err != nil {
 			// Join the terminal outcome rather than return the scan failure
 			// alone. A run whose agent also failed keeps its agentFailedError,
 			// so the post-script gate still runs the post-script with
@@ -4967,6 +4976,33 @@ func (e *postScanError) Error() string {
 	return errors.Join(e.terminal, e.scan, e.chain).Error()
 }
 
+func (e *postScanError) QuietStatusDetail() string {
+	var parts []string
+	if e.terminal != nil {
+		var agentErr *agentFailedError
+		switch {
+		case errors.As(e.terminal, &agentErr):
+			parts = append(parts, agentErr.Error())
+		case strings.HasPrefix(e.terminal.Error(), "agent timed out after "):
+			parts = append(parts, "agent timed out")
+		default:
+			parts = append(parts, "agent run did not complete successfully")
+		}
+	}
+	if e.scan != nil {
+		var detail quietStatusDetailer
+		if errors.As(e.scan, &detail) {
+			parts = append(parts, detail.QuietStatusDetail())
+		} else {
+			parts = append(parts, postAgentScanFailurePrefix)
+		}
+	}
+	if e.chain != nil {
+		parts = append(parts, "audit log collection or integrity check failed")
+	}
+	return strings.Join(parts, "; ")
+}
+
 func (e *postScanError) Unwrap() []error {
 	errs := make([]error, 0, 3)
 	for _, err := range []error{e.terminal, e.scan, e.chain} {
@@ -5015,6 +5051,7 @@ type postScriptDecision struct {
 	run           bool
 	message       string
 	agentExitCode int
+	scanOnly      bool // the post-script is running despite a contained scan-only failure
 }
 
 // postScriptGate decides whether the post-script runs once the agent is done.
@@ -5031,6 +5068,9 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	if errors.Is(runErr, errUncontainedOversizedOutput) {
 		return postScriptDecision{message: "Skipping post-script: the output scan could not contain an oversized file"}
 	}
+	if errors.Is(runErr, errUncontainedOutput) {
+		return postScriptDecision{message: "Skipping post-script: some unscanned output could not be contained"}
+	}
 	// A result file the scan could not write or sanitize is only still parseable
 	// because the quarantine could not replace it either: its bytes were never
 	// redacted, so posting it would publish them (#5705). This is checked before
@@ -5039,10 +5079,21 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	// failure.
 	var scanErr *outputScanError
 	scanFailed := errors.As(runErr, &scanErr)
-	if scanFailed {
-		if resultFile, ok := agentResultFile(h, outputDir); ok && scanErr.failedOn(resultFile) {
+	for _, resultFile := range []string{agentResultPath(h, outputDir), filepath.Join(outputDir, "result.json")} {
+		if resultFile == "" {
+			continue
+		}
+		if scanFailed && scanErr.failedOn(resultFile) {
 			return postScriptDecision{message: "Skipping post-script: the output scan could not redact the result file"}
 		}
+		if data, err := readOutputFile(resultFile, agentResultMaxBytes); err == nil {
+			if _, removed := security.OutputRemoval(data); removed {
+				return postScriptDecision{message: "Skipping post-script: the output scan removed the result file"}
+			}
+		}
+	}
+	if scanFailed && transcriptErrorOverride {
+		return postScriptDecision{message: "Skipping post-script: agent reported error via transcript"}
 	}
 	// A scan-only failure may still report the result it left intact, but a run
 	// that also timed out, broke its audit chain or reported a transcript error
@@ -5076,14 +5127,15 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	// completed report into silence: when the agent's own result file survived
 	// the scan and still parses, the post-script runs and the run still fails
 	// (#5705).
-	if scanOnly && !transcriptErrorOverride {
+	if scanOnly {
 		resultFile, ok := agentResultFile(h, outputDir)
 		if !ok {
 			return postScriptDecision{message: "Skipping post-script: the output scan failed and left no result file that parses"}
 		}
 		return postScriptDecision{
-			run:     true,
-			message: fmt.Sprintf("The output scan failed but left %s: running the post-script; the run still fails", filepath.Base(resultFile)),
+			run:      true,
+			message:  fmt.Sprintf("The output scan failed but left %s: running the post-script; the run still fails", filepath.Base(resultFile)),
+			scanOnly: true,
 		}
 	}
 	if runErr != nil {
@@ -5147,25 +5199,26 @@ func scanOnlyRunError(runErr error) bool {
 // runner reads; a larger file counts as no result.
 const agentResultMaxBytes = 4 << 20
 
-// agentResultFile returns the agent's result file in outputDir when it exists
-// and holds a JSON object. The name is the harness's FULLSEND_OUTPUT_FILE,
-// defaulting to agent-result.json as fullsend-check-output does.
-func agentResultFile(h *harness.Harness, outputDir string) (string, bool) {
+func agentResultPath(h *harness.Harness, outputDir string) string {
 	name := h.RunnerEnv["FULLSEND_OUTPUT_FILE"]
 	if name == "" {
 		name = "agent-result.json"
 	}
 	if name != filepath.Base(name) || name == "." || name == ".." {
+		return ""
+	}
+	return filepath.Join(outputDir, name)
+}
+
+// agentResultFile returns the configured result when it is a JSON object and
+// not a fail-closed marker. It defaults to agent-result.json.
+func agentResultFile(h *harness.Harness, outputDir string) (string, bool) {
+	path := agentResultPath(h, outputDir)
+	if path == "" {
 		return "", false
 	}
-	path := filepath.Join(outputDir, name)
-	f, err := os.Open(path)
+	data, err := readOutputFile(path, agentResultMaxBytes)
 	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, agentResultMaxBytes+1))
-	if err != nil || len(data) > agentResultMaxBytes {
 		return "", false
 	}
 	var obj map[string]any
@@ -5857,6 +5910,13 @@ func postScriptRepoEnv(h *harness.Harness, runDir, hostRepositoryDownloadDir str
 		validatedIterDir = filepath.Join(runDir, fmt.Sprintf("iteration-%d/output", validatedIterNum))
 	}
 	return repoDir, validatedIterDir
+}
+
+func postScriptOutputDir(runDir string, runCount int, validatedOutputDir string) string {
+	if validatedOutputDir != "" {
+		return validatedOutputDir
+	}
+	return filepath.Join(runDir, fmt.Sprintf("iteration-%d", runCount), "output")
 }
 
 // sweepResult holds the outcome of a post-loop validation sweep.
@@ -8035,8 +8095,9 @@ func printExtractedOutputFiles(printer *ui.Printer, extracted []string, elapsed 
 // (ADR 0163) it prints counts only: file paths and finding details, which
 // can carry agent-chosen names and matched text, stay in findings.jsonl.
 func scanOutputFiles(outputDir, traceID, progressVerbosity string, printer *ui.Printer) error {
-	return scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity, printer, os.WriteFile,
-		security.SanitizeJSONDocument, security.SanitizeJSONLines)
+	return scanOutputFilesWithOptions(outputDir, traceID, progressVerbosity, printer, outputScanOptions{
+		write: os.WriteFile, document: security.SanitizeJSONDocument, lines: security.SanitizeJSONLines,
+	})
 }
 
 // sanitizeDocumentFn sanitizes one JSON document. It is injected as a parameter
@@ -8047,9 +8108,32 @@ type sanitizeDocumentFn func([]byte, *security.Pipeline) ([]byte, []security.Fin
 // sanitizeLinesFn sanitizes one JSONL stream record by record.
 type sanitizeLinesFn func([]byte, *security.Pipeline) ([]byte, []security.Finding, error)
 
-func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, printer *ui.Printer, writeFile func(string, []byte, os.FileMode) error, sanitizeDocument sanitizeDocumentFn, sanitizeLines sanitizeLinesFn) error {
+type outputScanOptions struct {
+	write      func(string, []byte, os.FileMode) error
+	document   sanitizeDocumentFn
+	lines      sanitizeLinesFn
+	read       func(string, int64) ([]byte, error)
+	walk       func(string, fs.WalkDirFunc) error
+	quarantine func(string) error
+	annotation *bool // nil uses the runner environment
+}
+
+func scanOutputFilesWithOptions(outputDir, traceID, progressVerbosity string, printer *ui.Printer, opts outputScanOptions) error {
+	if opts.read == nil {
+		opts.read = readOutputFile
+	}
+	if opts.walk == nil {
+		opts.walk = filepath.WalkDir
+	}
+	if opts.quarantine == nil {
+		opts.quarantine = quarantineOutput
+	}
+	annotations := os.Getenv("GITHUB_ACTIONS") == "true"
+	if opts.annotation != nil {
+		annotations = *opts.annotation
+	}
 	quiet := config.ProgressIsQuiet(progressVerbosity)
-	if _, err := os.Stat(outputDir); os.IsNotExist(err) {
+	if _, err := os.Lstat(outputDir); os.IsNotExist(err) {
 		printer.StepInfo("No output files to scan")
 		return nil
 	}
@@ -8065,9 +8149,34 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 	// walk callback so every remaining file is still scanned and redacted. The
 	// run still fails closed once the walk finishes (#5705).
 	var writeErrs []error
-	findingsPath := filepath.Join(outputDir, "security", "findings.jsonl")
+	var auditErr error
+	findingsDir := filepath.Join(outputDir, "security")
+	findingsPath := filepath.Join(findingsDir, "findings.jsonl")
+	apply := func(path, relPath string, input, output []byte, findings []security.Finding, alert func(*ui.Printer, []byte)) {
+		if len(findings) == 0 && bytes.Equal(input, output) {
+			return
+		}
+		if annotations && alert != nil {
+			alert(printer, output)
+		}
+		findingCount += len(findings)
+		for _, finding := range findings {
+			if !quiet {
+				printer.StepWarn(fmt.Sprintf("Sanitized [%s] in %s: %s", finding.Name, relPath, finding.Detail))
+			}
+			if auditErr == nil {
+				auditErr = appendHostOutputFinding(findingsDir, findingsPath, security.TracedFinding{
+					TraceID: traceID, Timestamp: time.Now().UTC().Format(time.RFC3339), Phase: "host_output", Finding: finding,
+				})
+			}
+		}
+		if err := opts.write(path, output, 0o644); err != nil {
+			unwritable++
+			writeErrs = append(writeErrs, containOutputFailure(path, fmt.Errorf("could not write sanitized %s: %w", relPath, err), opts.quarantine))
+		}
+	}
 
-	err := filepath.WalkDir(outputDir, func(path string, d os.DirEntry, err error) error {
+	err := opts.walk(outputDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			// An entry the walk cannot open is output that cannot be scanned:
 			// everything under it would reach the artifact unredacted. The walk
@@ -8075,15 +8184,24 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 			writeErrs = append(writeErrs, walkFailure(outputDir, path, err, &unreadable))
 			return nil
 		}
+		if path == outputDir && !d.IsDir() {
+			return errUncontainedOutput
+		}
 		if d.IsDir() {
 			// Skip the security findings directory itself.
-			if d.Name() == "security" {
+			if path == findingsDir {
 				return filepath.SkipDir
 			}
 			// The staged skill trees are runner input, not agent output.
 			if path == filepath.Join(outputDir, "skills") {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		relPath, _ := filepath.Rel(outputDir, path)
+		if !d.Type().IsRegular() {
+			unreadable++
+			writeErrs = append(writeErrs, containOutputFailure(path, fmt.Errorf("could not inspect non-regular output %s", relPath), opts.quarantine))
 			return nil
 		}
 		// The persona manifest is runner-written input as well (#6158).
@@ -8098,13 +8216,13 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 		if path == filepath.Join(outputDir, telemetry.TelemetryFile) {
 			return nil
 		}
-		content, readErr := readOutputFile(path, artifacts.MaxOutputFileBytes)
-		relPath, _ := filepath.Rel(outputDir, path)
+		content, readErr := opts.read(path, artifacts.MaxOutputFileBytes)
 		if readErr != nil {
 			// A file that cannot be read cannot be scanned, so its bytes would
 			// reach the artifact unredacted. It is contained like a write
 			// failure and the run fails closed (#5705).
-			writeErrs = append(writeErrs, readFailure(path, relPath, readErr, &unreadable))
+			unreadable++
+			writeErrs = append(writeErrs, containOutputFailure(path, fmt.Errorf("could not read %s: %w", relPath, readErr), opts.quarantine))
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(path))
@@ -8114,11 +8232,15 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 		// extensions (such as a .json file holding multiple records) are also
 		// recognized by content and handled per record rather than falling
 		// through to the plain-text scan.
-		isLines := ext == ".jsonl" || ext == ".ndjson" || (!security.IsJSONDocument(content) && security.IsJSONLines(content))
+		isDocument := security.IsJSONDocument(content)
+		streamExt := ext == ".jsonl" || ext == ".ndjson"
+		isLines := (!isDocument && (streamExt || security.IsJSONLines(content))) ||
+			(isDocument && streamExt && !bytes.Contains(bytes.TrimSpace(content), []byte("\n")))
 		if isLines {
-			out, jsonLineFindings, scanErr := sanitizeLines(content, pipeline)
+			out, jsonLineFindings, scanErr := opts.lines(content, pipeline)
 			if scanErr != nil {
-				writeErrs = append(writeErrs, sanitizeFailure(path, relPath, scanErr, &unsanitizable))
+				unsanitizable++
+				writeErrs = append(writeErrs, containOutputFailure(path, fmt.Errorf("could not sanitize %s: %w", relPath, scanErr), opts.quarantine))
 				return nil
 			}
 			// A record that was replaced with a marker is not a whole-file
@@ -8127,22 +8249,7 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 			// contains a marker-equal line (a re-scanned artifact, a fixture,
 			// or a line the agent wrote on purpose) does not raise a false
 			// error when this pass removed nothing.
-			if len(jsonLineFindings) > 0 || !bytes.Equal(out, content) {
-				alertOnRecordRemoval(printer, out)
-				findingCount += len(jsonLineFindings)
-				for _, f := range jsonLineFindings {
-					if !quiet {
-						printer.StepWarn(fmt.Sprintf("Sanitized [%s] in %s: %s", f.Name, relPath, f.Detail))
-					}
-					security.AppendFinding(findingsPath, security.TracedFinding{
-						TraceID: traceID, Timestamp: time.Now().UTC().Format(time.RFC3339),
-						Phase: "host_output", Finding: f,
-					})
-				}
-				if writeErr := writeFile(path, out, 0o644); writeErr != nil {
-					writeErrs = append(writeErrs, writeFailure(path, relPath, writeErr, &unwritable))
-				}
-			}
+			apply(path, relPath, content, out, jsonLineFindings, alertOnRecordRemoval)
 			return nil
 		}
 
@@ -8151,62 +8258,26 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 		// BOM, so a document that carries one is not left to the text scan,
 		// where a redaction could still break its syntax. Non-JSON files fall
 		// through to the plain text scan below.
-		if security.IsJSONDocument(content) {
-			out, jsonFindings, jsonErr := sanitizeDocument(content, pipeline)
+		if isDocument {
+			out, jsonFindings, jsonErr := opts.document(content, pipeline)
 			if jsonErr != nil {
-				writeErrs = append(writeErrs, sanitizeFailure(path, relPath, jsonErr, &unsanitizable))
+				unsanitizable++
+				writeErrs = append(writeErrs, containOutputFailure(path, fmt.Errorf("could not sanitize %s: %w", relPath, jsonErr), opts.quarantine))
 				return nil
 			}
-			if len(jsonFindings) > 0 || !bytes.Equal(out, content) {
-				findingCount += len(jsonFindings)
-				for _, f := range jsonFindings {
-					if !quiet {
-						printer.StepWarn(fmt.Sprintf("Sanitized [%s] in %s: %s", f.Name, relPath, f.Detail))
-					}
-					security.AppendFinding(findingsPath, security.TracedFinding{
-						TraceID: traceID, Timestamp: time.Now().UTC().Format(time.RFC3339),
-						Phase: "host_output", Finding: f,
-					})
-				}
-				alertOnOutputRemoval(printer, out)
-				if writeErr := writeFile(path, out, 0o644); writeErr != nil {
-					writeErrs = append(writeErrs, writeFailure(path, relPath, writeErr, &unwritable))
-				}
-			}
+			apply(path, relPath, content, out, jsonFindings, alertOnOutputRemoval)
 			return nil
 		}
 
 		// Non-JSON files: run plain text pipeline scan.
-		text := string(content)
-		result := pipeline.Scan(text)
+		result := pipeline.Scan(string(content))
 		if len(result.Findings) > 0 {
-			findingCount += len(result.Findings)
-			for _, f := range result.Findings {
-				if !quiet {
-					printer.StepWarn(fmt.Sprintf("Sanitized [%s] in %s: %s", f.Name, relPath, f.Detail))
-				}
-				security.AppendFinding(findingsPath,
-					security.TracedFinding{
-						TraceID:   traceID,
-						Timestamp: time.Now().UTC().Format(time.RFC3339),
-						Phase:     "host_output",
-						Finding:   f,
-					})
-			}
-			// Sanitized may be empty when all content was invisible characters.
-			// Nothing here writes a fail-closed marker: a document that parsed
-			// as JSON took the structural path above, so this text scan cannot
-			// turn valid JSON into invalid JSON, and the alert has nothing to
-			// report.
-			out := result.Sanitized
-			if writeErr := writeFile(path, []byte(out), 0o644); writeErr != nil {
-				writeErrs = append(writeErrs, writeFailure(path, relPath, writeErr, &unwritable))
-			}
+			apply(path, relPath, content, []byte(result.Sanitized), result.Findings, nil)
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return errors.Join(errUncontainedOutput, err)
 	}
 
 	if unreadable > 0 {
@@ -8220,23 +8291,44 @@ func scanOutputFilesWithWriter(outputDir, traceID, progressVerbosity string, pri
 	}
 	if findingCount > 0 {
 		printer.StepWarn(fmt.Sprintf("Sanitized %d finding(s) in output files", findingCount))
-	} else {
+	} else if len(writeErrs) == 0 && auditErr == nil {
 		printer.StepDone("Output files clean — no issues found")
 	}
+	var scanErr error
 	if err := errors.Join(writeErrs...); err != nil {
-		return &outputScanError{
+		scanErr = &outputScanError{
 			err:    err,
 			files:  unreadable + unwritable + unsanitizable,
 			failed: failedOutputPaths(writeErrs),
 		}
 	}
-	return nil
+	if auditErr != nil {
+		return &postScanArtifactsError{scan: scanErr, chain: fmt.Errorf("recording host output findings: %w", auditErr)}
+	}
+	return scanErr
+}
+
+func appendHostOutputFinding(dir, path string, finding security.TracedFinding) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return errors.New("findings directory is not a real directory")
+	}
+	if err := checkRegularOutput(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return security.AppendFinding(path, finding)
 }
 
 // readOutputFile rejects oversized files before format detection. The size
 // check avoids allocating a large buffer for a file already over the limit;
 // the bounded read enforces the limit even if the file grows after Stat.
 func readOutputFile(path string, maxBytes int64) ([]byte, error) {
+	if err := checkRegularOutput(path); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -8250,6 +8342,17 @@ func readOutputFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, artifacts.ErrOutputFileTooLarge
 	}
 	return readBoundedOutput(f, maxBytes)
+}
+
+func checkRegularOutput(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("output is not a regular file")
+	}
+	return nil
 }
 
 func readBoundedOutput(r io.Reader, maxBytes int64) ([]byte, error) {
@@ -8346,7 +8449,7 @@ func (e *outputScanError) QuietStatusDetail() string {
 // agent-chosen text (ADR 0163).
 func alertOnOutputRemoval(printer *ui.Printer, sanitized []byte) {
 	reason, removed := security.OutputRemoval(sanitized)
-	if !removed || os.Getenv("GITHUB_ACTIONS") != "true" {
+	if !removed {
 		return
 	}
 	printer.Raw("::error::Output file replaced with a fail-closed marker: " + reason + "\n")
@@ -8360,43 +8463,22 @@ func alertOnOutputRemoval(printer *ui.Printer, sanitized []byte) {
 // prints it in the step log. Only the marker's fixed reason reaches the line,
 // never a path or a matched value (ADR 0163).
 func alertOnRecordRemoval(printer *ui.Printer, sanitized []byte) {
-	if os.Getenv("GITHUB_ACTIONS") != "true" {
-		return
-	}
 	for _, reason := range security.OutputRecordRemovals(sanitized) {
 		printer.Raw("::error::Output record replaced with a fail-closed marker: " + reason + "\n")
 	}
 }
 
-// writeFailure records a sanitized-output write error. The returned error always
-// names the file and wraps the cause, whatever the progress level: only printed
-// lines are trimmed at quiet (the count warnings below, failureLine and
-// quietRunError), while the run error recorded by telemetry keeps the full text.
-// The completion comment posts a count instead of the agent-chosen name at quiet
-// (failureStatusDetail, ADR 0163).
-func writeFailure(path, relPath string, writeErr error, unwritable *int) error {
-	*unwritable = *unwritable + 1
-	quarantineErr := quarantineOutput(path)
-	return &outputFileFailure{path: path, err: errors.Join(
-		fmt.Errorf("could not write sanitized %s: %w", relPath, writeErr), quarantineErr)}
-}
-
+var errUncontainedOutput = errors.New("unscanned output could not be contained")
 var errUncontainedOversizedOutput = errors.New("oversized output file could not be replaced or removed")
 
-// readFailure records an output file that could not be read. Its bytes cannot be
-// scanned, so it is contained like a write failure: the file is replaced with a
-// marker, or removed, when the filesystem allows it, and the run fails closed
-// afterwards (#5705). Like every failure here, the error names the file at every
-// progress level; only the printed line is trimmed at quiet, and the completion
-// comment gets a count (failureStatusDetail, ADR 0163).
-func readFailure(path, relPath string, readErr error, unreadable *int) error {
-	*unreadable = *unreadable + 1
-	quarantineErr := quarantineOutput(path)
-	if errors.Is(readErr, artifacts.ErrOutputFileTooLarge) && quarantineErr != nil {
-		quarantineErr = errors.Join(errUncontainedOversizedOutput, quarantineErr)
+func containOutputFailure(path string, cause error, quarantine func(string) error) error {
+	if err := quarantine(path); err != nil {
+		cause = errors.Join(cause, errUncontainedOutput, err)
+		if errors.Is(cause, artifacts.ErrOutputFileTooLarge) {
+			cause = errors.Join(cause, errUncontainedOversizedOutput)
+		}
 	}
-	return &outputFileFailure{path: path, err: errors.Join(
-		fmt.Errorf("could not read %s: %w", relPath, readErr), quarantineErr)}
+	return &outputFileFailure{path: path, err: cause}
 }
 
 // walkFailure records an entry the walk could not open. Nothing under it was
@@ -8411,20 +8493,7 @@ func walkFailure(outputDir, path string, walkErr error, unreadable *int) error {
 	if err != nil {
 		relPath = path
 	}
-	return &outputFileFailure{path: path, err: fmt.Errorf("could not read %s: %w", relPath, walkErr)}
-}
-
-// sanitizeFailure records a sanitization error and contains the file it could
-// not sanitize, so the walk continues to the remaining files instead of leaving
-// them unredacted. The unredacted bytes are replaced with the marker when the
-// filesystem allows it, as on a write failure (#5705). The error names the file
-// and wraps the cause at every progress level; the completion comment gets a
-// count at quiet (failureStatusDetail, ADR 0163).
-func sanitizeFailure(path, relPath string, scanErr error, unsanitizable *int) error {
-	*unsanitizable = *unsanitizable + 1
-	quarantineErr := quarantineOutput(path)
-	return &outputFileFailure{path: path, err: errors.Join(
-		fmt.Errorf("could not sanitize %s: %w", relPath, scanErr), quarantineErr)}
+	return &outputFileFailure{path: path, err: errors.Join(errUncontainedOutput, fmt.Errorf("could not read %s: %w", relPath, walkErr))}
 }
 
 // quarantineOutput replaces path with the fail-closed marker, removing it if even
@@ -8433,12 +8502,12 @@ func sanitizeFailure(path, relPath string, scanErr error, unsanitizable *int) er
 // still on disk, and the returned error says so instead of leaving the failed
 // quarantine unreported while the run's failure looks like a plain write error.
 func quarantineOutput(path string) error {
-	if marker, ok := security.OutputRemovalDocument(security.RemovalReasonUnwritable); ok {
+	if marker, ok := security.OutputRemovalDocument(security.RemovalReasonUnwritable); ok && checkRegularOutput(path) == nil {
 		if err := os.WriteFile(path, marker, 0o644); err == nil {
 			return nil
 		}
 	}
-	if err := os.Remove(path); err != nil {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		// No path reaches the message: the file name can be agent-chosen
 		// (ADR 0163), and the caller already names it when it is safe to.
 		return errors.New("unredacted output file could not be replaced or removed")
@@ -8468,11 +8537,12 @@ func collectPostScanSecurityArtifacts(runDir, sandboxName string, printer *ui.Pr
 	}
 	var chainErr error
 	findingsJSONL := filepath.Join(runDir, "security", "findings.jsonl")
-	if _, statErr := os.Stat(findingsJSONL); statErr == nil {
+	if statErr := checkRegularOutput(findingsJSONL); statErr == nil {
 		cv, verifyErr := security.VerifyChain(findingsJSONL)
 		switch {
 		case verifyErr != nil:
 			printer.StepWarn(failureLine("Audit log verification error", verifyErr, progressVerbosity))
+			chainErr = verifyErr
 		case !cv.Valid:
 			line, err := auditChainFailure(cv.BrokenMsg, progressVerbosity)
 			printer.StepFail(line)
@@ -8480,6 +8550,21 @@ func collectPostScanSecurityArtifacts(runDir, sandboxName string, printer *ui.Pr
 		case cv.Entries > 0:
 			printer.StepDone(fmt.Sprintf("Audit log integrity verified (%d entries)", cv.Entries))
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		printer.StepWarn(failureLine("Audit log verification error", statErr, progressVerbosity))
+		chainErr = statErr
+	}
+	return postScanArtifactsOutcome(scanErr, chainErr)
+}
+
+func postScanArtifactsOutcome(scanErr, chainErr error) error {
+	var audit *postScanArtifactsError
+	if errors.As(chainErr, &audit) {
+		chainErr = audit.chain
+	}
+	if errors.As(scanErr, &audit) {
+		chainErr = errors.Join(chainErr, audit.chain)
+		scanErr = audit.scan
 	}
 	if scanErr != nil {
 		// The wrap keeps a scan error's own fixed quiet wording reachable
@@ -8491,6 +8576,16 @@ func collectPostScanSecurityArtifacts(runDir, sandboxName string, printer *ui.Pr
 		return nil
 	}
 	return &postScanArtifactsError{scan: scanErr, chain: chainErr}
+}
+
+func scanPermitsFullArtifact(outcome error) bool {
+	if outcome == nil {
+		return true
+	}
+	var artifactsErr *postScanArtifactsError
+	var scanErr *outputScanError
+	return errors.As(outcome, &artifactsErr) && artifactsErr.chain == nil &&
+		errors.As(artifactsErr.scan, &scanErr) && !errors.Is(scanErr, errUncontainedOutput)
 }
 
 func injectTraceID(sandboxName, traceID string) error {

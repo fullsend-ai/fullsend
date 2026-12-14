@@ -6364,7 +6364,7 @@ func TestPostScriptGate(t *testing.T) {
 			dir := writeResult(t, "agent-result.json", string(marker))
 			got := postScriptGate(noLoop, false, false, &outputScanError{err: errors.New("could not sanitize agent-result.json"), files: 1}, dir)
 			assert.False(t, got.run, reason)
-			assert.Contains(t, got.message, "left no result file that parses", reason)
+			assert.Contains(t, got.message, "removed the result file", reason)
 		}
 	})
 	t.Run("no loop, output scan could not redact the result", func(t *testing.T) {

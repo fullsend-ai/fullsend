@@ -347,12 +347,21 @@ download the artifact until it expires. The output scan masks secret
 literals; it does not remove personal data, customer names or other private
 business text.
 
-`fullsend run` leaves `output/` untouched. At the end of the job,
-`fullsend prepare-artifacts` builds a filtered copy at the level you set, and
-CI uploads only that copy. The output scan rejects files larger than 256 MiB
-without sanitizing a truncated copy. If it cannot replace or remove an oversized
-file, it skips the post-script. At the `all` level, artifact preparation also
-refuses to stage a copy if any regular file exceeds 256 MiB. It leaves no partial
-artifact to upload. This staging check does not inspect symlink targets. The
-field reference is
+`fullsend run` scans the extracted output, including OpenShell logs. At the
+end of the job, `fullsend prepare-artifacts` builds a separate copy at the
+level you set, and CI uploads only that copy. The scan rejects files larger than
+256 MiB without reading a truncated copy. If uncleared output cannot be replaced
+or removed, the run skips its post-script and CI does not stage a full artifact.
+Staging omits symlinks and also refuses an `all` copy with any regular file over
+256 MiB. It leaves no partial artifact to upload.
+
+The shipped CI wrappers pass `--scan-clearance` to stage only the run cleared by
+the current invocation. They use `FULLSEND_ARTIFACT_SCAN_CLEARANCE` to tell the
+runner where to record its scan outcome. An empty or invalid clearance blocks
+`all` staging, not `metadata` or `none`. If the installed CLI doesn't recognize
+`--scan-clearance`, the wrapper skips the upload. Upgrade the CLI rather than
+removing the flag. A manual invocation can omit the flag when preparing an
+existing sample output directory locally.
+
+The field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).
