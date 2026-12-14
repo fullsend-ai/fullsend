@@ -139,9 +139,13 @@ for tool in go gcloud openshell gh gitleaks pre-commit gitlint python3; do
     fail "${tool} is installed; the control image carries only what control jobs use"
   fi
 done
-if ls /usr/lib/libonnxruntime.so* /usr/lib64/libonnxruntime.so* >/dev/null 2>&1; then
-  fail "the ONNX Runtime library is installed"
-fi
+# Check each directory on its own: one `ls` over both globs exits nonzero
+# when either is unmatched, which would hide a library found in the other.
+for onnx_glob in "/usr/lib/libonnxruntime.so*" "/usr/lib64/libonnxruntime.so*"; do
+  if compgen -G "${onnx_glob}" >/dev/null; then
+    fail "the ONNX Runtime library is installed (${onnx_glob})"
+  fi
+done
 if [ -e /opt/fullsend/models ]; then
   fail "the ML model directory /opt/fullsend/models exists"
 fi
