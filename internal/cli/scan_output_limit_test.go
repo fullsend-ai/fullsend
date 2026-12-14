@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"testing/iotest"
 
 	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/harness"
@@ -15,21 +14,10 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-func TestReadBoundedOutput(t *testing.T) {
-	r := strings.NewReader("data")
-	if got, err := readBoundedOutput(r, 4); string(got) != "data" || err != nil {
-		t.Fatalf("at limit: got %q, %v", got, err)
-	}
-	r.Reset("data too long")
-	if got, err := readBoundedOutput(r, 4); got != nil || !errors.Is(err, artifacts.ErrOutputFileTooLarge) || r.Len() != len("data too long")-5 {
-		t.Fatalf("over limit: got %q, %v, %d bytes left", got, err, r.Len())
-	}
-	if got, err := readBoundedOutput(iotest.ErrReader(os.ErrPermission), 4); got != nil || !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("read error: got %q, %v", got, err)
-	}
-}
-
 func TestScanOutputFiles_Oversized(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exercises the production size cap")
+	}
 	dir := t.TempDir()
 	oversized := filepath.Join(dir, "a-large.json")
 	// A sparse fixture exercises the production limit without a large buffer.

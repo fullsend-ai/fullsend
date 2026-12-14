@@ -1596,7 +1596,7 @@ filtered copy, and CI uploads only that copy
 
 | Level | Artifact holds |
 |---|---|
-| `all` | Everything in `output/`. This is the default, so an unset block keeps the artifact as before. |
+| `all` | Regular output files, omitting symlinks. The shipped CI wrappers stage only the run cleared by the output scan. Staging rejects files over 256 MiB and leaves no partial artifact on error. This is the default. |
 | `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl` of each run directory, with content removed as listed below. |
 | `none` | No artifact is uploaded. The job still succeeds. |
 

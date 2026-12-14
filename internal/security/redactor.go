@@ -90,6 +90,16 @@ func NewSecretRedactor() *SecretRedactor {
 	}
 }
 
+// NewSecretRedactorWithRuntimeSecrets uses a private, fixed set of exact
+// values rather than the live process registry.
+func NewSecretRedactorWithRuntimeSecrets(values ...string) *SecretRedactor {
+	snapshot := slices.DeleteFunc(slices.Clone(values), func(v string) bool { return len(v) < minRuntimeSecretLen })
+	slices.SortStableFunc(snapshot, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	r := NewSecretRedactor()
+	r.runtimeSecrets = func() []string { return snapshot }
+	return r
+}
+
 func (s *SecretRedactor) Name() string { return "secret_redactor" }
 
 func (s *SecretRedactor) Scan(text string) ScanResult {

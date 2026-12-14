@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +29,7 @@ var (
 	pemEnd   = "-----END RSA" + " PRIVATE KEY-----"
 )
 
-// scanOutputFilesWithDefaults is the scanOutputFilesWithWriter call most tests
+// scanOutputFilesWithDefaults is the options call most tests
 // want: real structural sanitizers and an injected writer. It keeps the
 // injection seam a parameter rather than a mutable package global.
 func scanOutputFilesWithDefaults(outputDir, traceID, progressVerbosity string, printer *ui.Printer, writeFile func(string, []byte, os.FileMode) error) error {
@@ -110,171 +111,137 @@ func TestScanOutputFiles_SkipsStagedSkillsAndPersonaManifest(t *testing.T) {
 // string leaves so that the file on disk remains structurally valid JSON and
 // secrets are completely redacted (fail-closed, #5705).
 func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
-	dir := t.TempDir()
-
-	// Case 1: Standard secret token in string field.
-	jsonFile1 := filepath.Join(dir, "agent-result.json")
-	validJSON1 := `{"action":"comment","body":"Token: ghp_FAKEtesttoken000000000000000000000000\n"}`
-	require.NoError(t, os.WriteFile(jsonFile1, []byte(validJSON1), 0o644))
-
-	// Case 2: json_field with an embedded escaped quote and secret.
-	jsonFile2 := filepath.Join(dir, "escaped.json")
-	validJSON2 := `{"findings":[{"password":"secret_password_1234\"rest"}]}`
-	require.NoError(t, os.WriteFile(jsonFile2, []byte(validJSON2), 0o644))
-
-	// Case 3: A secret containing a backslash / newline split.
-	jsonFile3 := filepath.Join(dir, "split.json")
-	validJSON3 := `{"auth":"Authorization: Bearer abc\ndefghijkl1234"}`
-	require.NoError(t, os.WriteFile(jsonFile3, []byte(validJSON3), 0o644))
-
-	// Case 4: Secret token in object key, large integers (> 2^53), float precision, and HTML characters.
-	jsonFile4 := filepath.Join(dir, "key_and_numbers.json")
-	validJSON4 := `{"ghp_FAKEtesttoken000000000000000000000000": 1, "count": 12345678901234567891, "ratio": 1.0, "html": "<tag>&val</tag>"}`
-	require.NoError(t, os.WriteFile(jsonFile4, []byte(validJSON4), 0o644))
-
-	// Case 5: Slices containing string secrets and colliding keys.
-	jsonFile5 := filepath.Join(dir, "slice_and_collision.json")
-	validJSON5 := `{"tokens":["ghp_FAKEtesttoken000000000000000000000001"],"ghp_FAKEtesttoken000000000000000000000002":1,"ghp_FAKEtesttoken000000000000000000000003":2}`
-	require.NoError(t, os.WriteFile(jsonFile5, []byte(validJSON5), 0o644))
-
-	// Structural findings plus a private key spanning separate values must
-	// produce a valid JSON removal marker instead of partial redaction.
-	jsonFile8 := filepath.Join(dir, "private_key_and_password.json")
-	validJSON8 := `["see -----BEGIN RSA` + ` PRIVATE KEY----- marker", {"note": "and -----END RSA` + ` PRIVATE KEY----- marker", "password": "a-long-sensitive-value"}]`
-	require.NoError(t, os.WriteFile(jsonFile8, []byte(validJSON8), 0o644))
-
-	// Regression for #5705: an env assignment mentioned in ordinary prose is
-	// redacted structurally without corrupting JSON syntax.
-	jsonFile6 := filepath.Join(dir, "scribe_secret_backend.json")
-	validJSON6 := `{"body":"Changed SCRIBE_SECRET_BACKEND=environment_backend"}`
-	require.NoError(t, os.WriteFile(jsonFile6, []byte(validJSON6), 0o644))
-
-	// The private-key pattern can match across separate JSON string values in
-	// raw text, even though neither value contains a complete key block.
-	// Structural scanning must not let such a cross-value match corrupt JSON,
-	// and must mask only the members it covers rather than drop the document.
-	jsonFile7 := filepath.Join(dir, "private_key_markers.json")
-	validJSON7 := `["see -----BEGIN RSA` + ` PRIVATE KEY----- marker", {"note": "and -----END RSA` + ` PRIVATE KEY----- marker"}]`
-	require.NoError(t, os.WriteFile(jsonFile7, []byte(validJSON7), 0o644))
-
-	jsonFile9 := filepath.Join(dir, "split_pem_lines.json")
-	validJSON9 := `["-----BEGIN RSA` + ` PRIVATE KEY-----","MIIEpAIBAAKCAQEA0000000000000000","-----END RSA` + ` PRIVATE KEY-----"]`
-	require.NoError(t, os.WriteFile(jsonFile9, []byte(validJSON9), 0o644))
-
-	var buf bytes.Buffer
-	printer := ui.New(&buf)
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", printer))
-
-	for _, p := range []struct {
-		path   string
-		secret string
-	}{
-		{jsonFile1, "ghp_FAKEtest"},
-		{jsonFile2, "secret_password_1234"},
-		{jsonFile3, "abcdefghijkl1234"},
-		{jsonFile4, "ghp_FAKEtest"},
-		{jsonFile5, "ghp_FAKEtest"},
-	} {
-		content, err := os.ReadFile(p.path)
-		require.NoError(t, err)
-		assert.True(t, json.Valid(content), "sanitized %s must remain valid JSON: %s", filepath.Base(p.path), string(content))
-		assert.NotContains(t, string(content), p.secret, "secret must be redacted from %s", filepath.Base(p.path))
-	}
-
-	// Decode the escaped-newline case and check the decoded credential. The
-	// unescaped spelling does not occur in the raw JSON, so a raw substring
-	// assertion alone would pass even if sanitization missed it.
-	content3, err := os.ReadFile(jsonFile3)
-	require.NoError(t, err)
-	var split struct {
-		Auth string `json:"auth"`
-	}
-	require.NoError(t, json.Unmarshal(content3, &split))
-	assert.NotContains(t, split.Auth, "abc\ndefghijkl1234", "decoded credential must be redacted")
-	var escapedResult struct {
-		Findings []struct {
-			Password string `json:"password"`
-		} `json:"findings"`
-	}
-	escapedBytes, err := os.ReadFile(jsonFile2)
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(escapedBytes, &escapedResult))
-	require.Len(t, escapedResult.Findings, 1)
-	assert.NotContains(t, escapedResult.Findings[0].Password, "secret_password_1234", "embedded secret must be redacted")
-	assert.Equal(t, "secr...", escapedResult.Findings[0].Password, "the value is wholly masked without changing surrounding JSON")
-
-	content4, err := os.ReadFile(jsonFile4)
-	require.NoError(t, err)
-	assert.Contains(t, string(content4), "12345678901234567891", "large integer precision must be preserved")
-	assert.Contains(t, string(content4), "1.0", "float formatting must be preserved")
-	assert.Contains(t, string(content4), "<tag>&val</tag>", "HTML characters must not be escaped")
-	var keySanitized map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(content4, &keySanitized))
-	for key := range keySanitized {
-		assert.NotContains(t, key, "ghp_FAKEtest", "secret must be redacted from JSON object keys")
-	}
-
-	content5, err := os.ReadFile(jsonFile5)
-	require.NoError(t, err)
-	var collisionResult struct {
-		Tokens []string `json:"tokens"`
-	}
-	var collisionDocument map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(content5, &collisionDocument))
-	require.NoError(t, json.Unmarshal(content5, &collisionResult))
-	assert.Len(t, collisionResult.Tokens, 1)
-	assert.NotContains(t, collisionResult.Tokens[0], "ghp_FAKEtest", "array token must be redacted and retained")
-
-	var preservedValues []int
-	var sanitizedKeys []string
-	for key, rawValue := range collisionDocument {
-		if key == "tokens" {
-			continue
+	t.Run("agent-result", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `{"action":"comment","body":"Token: ghp_FAKEtesttoken000000000000000000000000\n"}`)
+		if bytes.Contains(got, []byte("ghp_FAKEtest")) {
+			t.Error("fixture value was not redacted")
 		}
-		sanitizedKeys = append(sanitizedKeys, key)
-		var value int
-		require.NoError(t, json.Unmarshal(rawValue, &value))
-		preservedValues = append(preservedValues, value)
+	})
+	t.Run("escaped", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `{"findings":[{"password":"secret_password_1234\"rest"}]}`)
+		if bytes.Contains(got, []byte("secret_password_1234")) {
+			t.Error("fixture value was not redacted")
+		}
+		var escapedResult struct {
+			Findings []struct {
+				Password string `json:"password"`
+			} `json:"findings"`
+		}
+		require.NoError(t, json.Unmarshal(got, &escapedResult))
+		require.Len(t, escapedResult.Findings, 1)
+		assert.NotContains(t, escapedResult.Findings[0].Password, "secret_password_1234", "embedded secret must be redacted")
+		assert.Equal(t, "secr...", escapedResult.Findings[0].Password, "the value is wholly masked without changing surrounding JSON")
+	})
+	t.Run("split", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `{"auth":"Authorization: Bearer abc\ndefghijkl1234"}`)
+		if bytes.Contains(got, []byte("abcdefghijkl1234")) {
+			t.Error("fixture value was not redacted")
+		}
+		var split struct {
+			Auth string `json:"auth"`
+		}
+		require.NoError(t, json.Unmarshal(got, &split))
+		assert.NotContains(t, split.Auth, "abc\ndefghijkl1234", "decoded credential must be redacted")
+	})
+	t.Run("key_and_numbers", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `{"ghp_FAKEtesttoken000000000000000000000000": 1, "count": 12345678901234567891, "ratio": 1.0, "html": "<tag>&val</tag>"}`)
+		if bytes.Contains(got, []byte("ghp_FAKEtest")) {
+			t.Error("fixture value was not redacted")
+		}
+		assert.Contains(t, string(got), "12345678901234567891", "large integer precision must be preserved")
+		assert.Contains(t, string(got), "1.0", "float formatting must be preserved")
+		assert.Contains(t, string(got), "<tag>&val</tag>", "HTML characters must not be escaped")
+		var keySanitized map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(got, &keySanitized))
+		for key := range keySanitized {
+			assert.NotContains(t, key, "ghp_FAKEtest", "secret must be redacted from JSON object keys")
+		}
+	})
+	t.Run("slice_and_collision", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `{"tokens":["ghp_FAKEtesttoken000000000000000000000001"],"ghp_FAKEtesttoken000000000000000000000002":1,"ghp_FAKEtesttoken000000000000000000000003":2}`)
+		if bytes.Contains(got, []byte("ghp_FAKEtest")) {
+			t.Error("fixture value was not redacted")
+		}
+		var collisionResult struct {
+			Tokens []string `json:"tokens"`
+		}
+		var collisionDocument map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(got, &collisionDocument))
+		require.NoError(t, json.Unmarshal(got, &collisionResult))
+		assert.Len(t, collisionResult.Tokens, 1)
+		assert.NotContains(t, collisionResult.Tokens[0], "ghp_FAKEtest", "array token must be redacted and retained")
+
+		var preservedValues []int
+		var sanitizedKeys []string
+		for key, rawValue := range collisionDocument {
+			if key == "tokens" {
+				continue
+			}
+			sanitizedKeys = append(sanitizedKeys, key)
+			var value int
+			require.NoError(t, json.Unmarshal(rawValue, &value))
+			preservedValues = append(preservedValues, value)
+		}
+		assert.ElementsMatch(t, []int{1, 2}, preservedValues, "both colliding-key values must survive under distinct sanitized keys")
+		assert.Len(t, sanitizedKeys, 2, "both colliding keys must be retained")
+		sort.Strings(sanitizedKeys)
+		assert.NotEqual(t, sanitizedKeys[0], sanitizedKeys[1], "colliding keys must be made distinct")
+	})
+	t.Run("scribe_secret_backend", func(t *testing.T) {
+		path, got := scanJSONFixture(t, `{"body":"Changed SCRIBE_SECRET_BACKEND=environment_backend"}`)
+		var scribeResult map[string]string
+		require.NoError(t, json.Unmarshal(got, &scribeResult))
+		assert.NotContains(t, scribeResult["body"], "SCRIBE_SECRET_BACKEND=environment_backend", "incident-shaped assignment should be redacted")
+		assert.Contains(t, scribeResult["body"], "SCRIBE_SECRET_BACKEND=", "assignment context should remain visible")
+		t.Run("jq", func(t *testing.T) {
+			if testing.Short() {
+				t.Skip("optional incident parser check")
+			}
+			if _, err := exec.LookPath("jq"); err != nil {
+				t.Skip("jq not installed")
+			}
+			if out, err := exec.Command("jq", ".", path).CombinedOutput(); err != nil {
+				t.Fatalf("jq could not parse output: %v: %s", err, out)
+			}
+		})
+	})
+	t.Run("private_key_markers", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `["see -----BEGIN RSA`+` PRIVATE KEY----- marker", {"note": "and -----END RSA`+` PRIVATE KEY----- marker"}]`)
+		assert.NotContains(t, string(got), "PRIVATE KEY-----", "both marker members must be masked")
+		assertSplitPrivateKeyRemoval(t, got)
+	})
+	t.Run("private_key_and_password", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `["see -----BEGIN RSA`+` PRIVATE KEY----- marker", {"note": "and -----END RSA`+` PRIVATE KEY----- marker", "password": "a-long-sensitive-value"}]`)
+		assert.NotContains(t, string(got), "PRIVATE KEY-----",
+			"masking a password member must not hide the private-key markers")
+		assertSplitPrivateKeyRemoval(t, got)
+	})
+	t.Run("split_pem_lines", func(t *testing.T) {
+		_, got := scanJSONFixture(t, `["-----BEGIN RSA`+` PRIVATE KEY-----","MIIEpAIBAAKCAQEA0000000000000000","-----END RSA`+` PRIVATE KEY-----"]`)
+		assert.NotContains(t, string(got), "PRIVATE KEY-----", "split PEM-like material must be masked")
+		assert.NotContains(t, string(got), "MIIEpAIBAAKCAQEA", "base64 key material between the markers must be masked")
+		assertSplitPrivateKeyRemoval(t, got)
+	})
+}
+
+func scanJSONFixture(t *testing.T, input string) (string, []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixture.json")
+	if err := os.WriteFile(path, []byte(input), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	assert.ElementsMatch(t, []int{1, 2}, preservedValues, "both colliding-key values must survive under distinct sanitized keys")
-	assert.Len(t, sanitizedKeys, 2, "both colliding keys must be retained")
-	sort.Strings(sanitizedKeys)
-	assert.NotEqual(t, sanitizedKeys[0], sanitizedKeys[1], "colliding keys must be made distinct")
-
-	content6, err := os.ReadFile(jsonFile6)
-	require.NoError(t, err)
-	assert.True(t, json.Valid(content6), "sanitized #5705 fixture must remain valid JSON")
-	var scribeResult map[string]string
-	require.NoError(t, json.Unmarshal(content6, &scribeResult))
-	assert.NotContains(t, scribeResult["body"], "SCRIBE_SECRET_BACKEND=environment_backend", "incident-shaped assignment should be redacted")
-	assert.Contains(t, scribeResult["body"], "SCRIBE_SECRET_BACKEND=", "assignment context should remain visible")
-
-	content7, err := os.ReadFile(jsonFile7)
-	require.NoError(t, err)
-	assert.True(t, json.Valid(content7), "cross-value private-key match must not corrupt JSON")
-	assert.NotContains(t, string(content7), "PRIVATE KEY-----", "both marker members must be masked")
-	assertSplitPrivateKeyRemoval(t, content7)
-	content8, err := os.ReadFile(jsonFile8)
-	require.NoError(t, err)
-	assert.True(t, json.Valid(content8), "backstop handling must preserve valid JSON")
-	assert.NotContains(t, string(content8), "PRIVATE KEY-----",
-		"masking a password member must not hide the private-key markers")
-	assertSplitPrivateKeyRemoval(t, content8)
-	content9, err := os.ReadFile(jsonFile9)
-	require.NoError(t, err)
-	assert.True(t, json.Valid(content9))
-	assert.NotContains(t, string(content9), "PRIVATE KEY-----", "split PEM-like material must be masked")
-	assert.NotContains(t, string(content9), "MIIEpAIBAAKCAQEA", "base64 key material between the markers must be masked")
-	assertSplitPrivateKeyRemoval(t, content9)
-
-	// jq is the parser implicated by the original incident; exercise it when
-	// available, while keeping the Go validity assertions portable.
-	if _, err := exec.LookPath("jq"); err == nil {
-		cmd := exec.Command("jq", ".", jsonFile6)
-		assert.NoError(t, cmd.Run(), "jq must parse the sanitized incident-shaped fixture")
-	} else {
-		t.Logf("jq not found; the incident-fidelity jq parse check did not run (json.Valid was the only proxy)")
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})); err != nil {
+		t.Fatal(err)
 	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(got) {
+		t.Fatalf("invalid JSON after scan: %s", got)
+	}
+	return path, got
 }
 
 // TestScanOutputFiles_DuplicateJSONKeys verifies that JSON files containing
@@ -380,28 +347,18 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 // the line in the step log and the exit status stays 0.
 func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 	const secret = `"v1","k2"`
-	require.True(t, security.RegisterRuntimeSecret(secret))
 
 	for name, tc := range map[string]struct {
-		env  map[string]string
-		want string
+		annotation bool
+		want       string
 	}{
 		"github actions": {
-			env:  map[string]string{"GITHUB_ACTIONS": "true"},
-			want: "::error::Output file replaced with a fail-closed marker: redaction would invalidate JSON",
+			annotation: true,
+			want:       "::error::Output file replaced with a fail-closed marker: redaction would invalidate JSON",
 		},
-		"forgejo actions": {
-			env:  map[string]string{"GITHUB_ACTIONS": "true", "FORGEJO_ACTIONS": "true"},
-			want: "::error::Output file replaced with a fail-closed marker: redaction would invalidate JSON",
-		},
-		"local run": {env: nil, want: ""},
+		"local run": {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("GITHUB_ACTIONS", "")
-			t.Setenv("FORGEJO_ACTIONS", "")
-			for key, value := range tc.env {
-				t.Setenv(key, value)
-			}
 			dir := t.TempDir()
 			path := filepath.Join(dir, "agent-result.json")
 			// The secret spans the closing quote, comma and next key, so it
@@ -409,7 +366,7 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(`{"k1":"v1","k2":"v2"}`), 0o644))
 
 			var output bytes.Buffer
-			require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&output)))
+			require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation, pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}))
 
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)
@@ -431,8 +388,6 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 // (#5705).
 func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
 	const secret = `"v1","k2"`
-	require.True(t, security.RegisterRuntimeSecret(secret))
-	t.Setenv("GITHUB_ACTIONS", "true")
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-result.json")
@@ -440,7 +395,7 @@ func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, content, 0o644))
 
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&output)))
+	require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true), pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}))
 
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -477,22 +432,13 @@ func TestScanOutputFiles_ReturnsErrorWhenSanitizedWriteFails(t *testing.T) {
 // and the run's failure must say so, instead of looking like a plain write error
 // (#5705).
 func TestScanOutputFiles_ReportsFailedQuarantine(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission checks do not apply to root")
-	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret.txt")
 	require.NoError(t, os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o444))
-	require.NoError(t, os.Chmod(dir, 0o555))
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	if f, err := os.Create(filepath.Join(dir, "probe")); err == nil {
-		_ = f.Close()
-		_ = os.Remove(f.Name())
-		t.Skip("filesystem does not enforce unwritable directory permissions")
-	}
 
-	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
-		return os.ErrPermission
+	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{
+		write:      func(string, []byte, os.FileMode) error { return os.ErrPermission },
+		quarantine: func(string) error { return errors.New("unredacted output file could not be replaced or removed") },
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not write sanitized secret.txt")
@@ -553,31 +499,22 @@ func TestScanOutputFiles_EmitsAnnotationForJSONLRecordRemoval(t *testing.T) {
 		"{\"event\":\"end\",\"text\":\"" + end + "\"}\n"
 
 	for name, tc := range map[string]struct {
-		env  map[string]string
-		want string
+		annotation bool
+		want       string
 	}{
 		"github actions": {
-			env:  map[string]string{"GITHUB_ACTIONS": "true"},
-			want: "::error::Output record replaced with a fail-closed marker: a secret spanned multiple records",
+			annotation: true,
+			want:       "::error::Output record replaced with a fail-closed marker: a secret spanned multiple records",
 		},
-		"forgejo actions": {
-			env:  map[string]string{"GITHUB_ACTIONS": "true", "FORGEJO_ACTIONS": "true"},
-			want: "::error::Output record replaced with a fail-closed marker: a secret spanned multiple records",
-		},
-		"local run": {env: nil, want: ""},
+		"local run": {},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("GITHUB_ACTIONS", "")
-			t.Setenv("FORGEJO_ACTIONS", "")
-			for key, value := range tc.env {
-				t.Setenv(key, value)
-			}
 			dir := t.TempDir()
 			path := filepath.Join(dir, "transcript.jsonl")
 			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 
 			var output bytes.Buffer
-			require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&output)))
+			require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation}))
 
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)
@@ -603,7 +540,6 @@ func TestScanOutputFiles_HandlesJSONLAndNDJSON(t *testing.T) {
 
 	for _, ext := range []string{".jsonl", ".ndjson", ".json"} {
 		t.Run(ext, func(t *testing.T) {
-			t.Setenv("GITHUB_ACTIONS", "")
 			dir := t.TempDir()
 			path := filepath.Join(dir, "transcript"+ext)
 			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
@@ -647,7 +583,6 @@ func TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings(t *testing.
 // Such a line is a re-scanned artifact, a fixture, or a line the agent wrote on
 // purpose (#5705).
 func TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine(t *testing.T) {
-	t.Setenv("GITHUB_ACTIONS", "true")
 	marker, ok := security.OutputRemovalDocument(security.RemovalReasonCrossRecord)
 	require.True(t, ok)
 	content := string(marker) + "\n" +
@@ -657,7 +592,7 @@ func TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&output)))
+	require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true)}))
 
 	assert.NotContains(t, output.String(), "::error::", "a clean stream must not raise an annotation")
 	got, err := os.ReadFile(path)
@@ -750,7 +685,6 @@ func TestScanOutputFiles_CleanJSON(t *testing.T) {
 
 func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
 	const secretNum = "9617284530196743"
-	require.True(t, security.RegisterRuntimeSecret(secretNum))
 
 	dir := t.TempDir()
 	jsonPath := filepath.Join(dir, "numeric.json")
@@ -760,7 +694,7 @@ func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
 	require.NoError(t, os.WriteFile(jsonlPath, []byte(fmt.Sprintf(`{"id":%s}`+"\n", secretNum)), 0o644))
 
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&output)))
+	require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secretNum))}))
 
 	gotJSON, err := os.ReadFile(jsonPath)
 	require.NoError(t, err)
@@ -801,23 +735,19 @@ func TestScanOutputFiles_WriteFailureRemovesUnredactedBytes(t *testing.T) {
 // runs, and the run fails closed (#5705). Before this, the file was only named in
 // a warning and shipped.
 func TestScanOutputFiles_UnreadableFileFailsClosed(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission checks do not apply to root")
-	}
 	dir := t.TempDir()
 	unreadable := filepath.Join(dir, "a-unreadable.txt")
 	const secret = "ghp_FAKEtesttoken000000000000000000000000"
 	require.NoError(t, os.WriteFile(unreadable, []byte("Token: "+secret), 0o644))
-	require.NoError(t, os.Chmod(unreadable, 0o000))
-	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
-	if file, err := os.Open(unreadable); err == nil {
-		_ = file.Close()
-		t.Skip("filesystem does not enforce unreadable file permissions")
-	}
 	later := filepath.Join(dir, "b-notes.txt")
 	require.NoError(t, os.WriteFile(later, []byte("Token: "+secret), 0o644))
 
-	err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{}))
+	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{read: func(candidate string, limit int64) ([]byte, error) {
+		if candidate == unreadable {
+			return nil, os.ErrPermission
+		}
+		return readOutputFile(candidate, limit)
+	}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not read a-unreadable.txt")
 
@@ -841,23 +771,28 @@ func TestScanOutputFiles_UnreadableFileFailsClosed(t *testing.T) {
 // walk cannot open fails the run: nothing under it was scanned, so its bytes
 // would otherwise reach the artifact unredacted (#5705).
 func TestScanOutputFiles_UnreadableDirectoryFailsClosed(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission checks do not apply to root")
-	}
 	dir := t.TempDir()
 	blocked := filepath.Join(dir, "agent-dir")
 	require.NoError(t, os.MkdirAll(blocked, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(blocked, "notes.txt"), []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
-	require.NoError(t, os.Chmod(blocked, 0o000))
-	t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
-	if entries, err := os.ReadDir(blocked); err == nil {
-		_ = entries
-		t.Skip("filesystem does not enforce unreadable directory permissions")
-	}
 
-	err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{}))
+	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{
+		walk: func(root string, visit fs.WalkDirFunc) error {
+			return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+				if path == blocked {
+					if err := visit(path, d, os.ErrPermission); err != nil {
+						return err
+					}
+					return filepath.SkipDir
+				}
+				return visit(path, d, err)
+			})
+		},
+	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not read agent-dir")
+	assert.ErrorIs(t, err, errUncontainedOutput)
+	assert.False(t, scanPermitsFullArtifact(postScanArtifactsOutcome(err, nil)))
 }
 
 // TestScanOutputFiles_QuietReadFailureKeepsPathInErrorOnly pins the quiet
@@ -865,21 +800,17 @@ func TestScanOutputFiles_UnreadableDirectoryFailsClosed(t *testing.T) {
 // (ADR 0163) — stays out of the printed log but stays in the run error, so
 // telemetry records which file could not be scanned.
 func TestScanOutputFiles_QuietReadFailureKeepsPathInErrorOnly(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission checks do not apply to root")
-	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-chosen-secret-name.txt")
 	require.NoError(t, os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
-	require.NoError(t, os.Chmod(path, 0o000))
-	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
-	if file, err := os.Open(path); err == nil {
-		_ = file.Close()
-		t.Skip("filesystem does not enforce unreadable file permissions")
-	}
 
 	var output bytes.Buffer
-	err := scanOutputFiles(dir, "trace-id", "quiet", ui.New(&output))
+	err := scanOutputFilesWithOptions(dir, "trace-id", "quiet", ui.New(&output), outputScanOptions{read: func(candidate string, limit int64) ([]byte, error) {
+		if candidate == path {
+			return nil, os.ErrPermission
+		}
+		return readOutputFile(candidate, limit)
+	}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "agent-chosen-secret-name.txt",
 		"the run error keeps the path at quiet, so telemetry can name it")

@@ -53,3 +53,18 @@ func TestSecretRedactor_RuntimeSecretsLongestFirst(t *testing.T) {
 	res := NewSecretRedactor().Scan("token opaqueAABBBBBBBB and opaqueAA")
 	assert.Equal(t, "token *** and ***", res.Sanitized)
 }
+
+// TestSecretRedactorPrivateRuntimeSecrets checks that isolated pipelines can
+// use fixture values without registering them for other callers.
+func TestSecretRedactorPrivateRuntimeSecrets(t *testing.T) {
+	values := []string{"sampleAA", "sampleAABBBBBBBB", "tiny"}
+	redactor := NewSecretRedactorWithRuntimeSecrets(values...)
+	values[1] = "otherExample"
+	const fixture = "sampleAABBBBBBBB tiny otherExample"
+	if got := redactor.Scan(fixture).Sanitized; got != "*** tiny otherExample" {
+		t.Fatalf("private literal set: got %q", got)
+	}
+	if got := NewSecretRedactor().Scan(fixture); len(got.Findings) != 0 {
+		t.Fatalf("private values affected the default redactor: %+v", got.Findings)
+	}
+}

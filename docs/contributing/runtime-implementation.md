@@ -826,14 +826,18 @@ origins and warnings are documented in
 
 If the host output scan cannot read, sanitize, or rewrite a file, it tries to
 replace the file with a removal marker or delete it. It continues scanning the
-remaining files, then fails the run with the collected errors. At `quiet`, the
-printed log and completion comment count failed files rather than naming them
-(ADR 0163). The run error and telemetry retain the paths and causes.
+remaining files, then fails the run with the collected errors. The printed log
+counts scan failures at every verbosity. At `quiet`, the completion comment also
+uses counts, and the log omits individual redaction warnings (ADR 0163). The run
+error and telemetry retain the paths and causes.
 
 When the scan is the run's only failure, the post-script can still publish the
 harness's result (`agent-result.json` by default) if it survived the scan and
 contains a JSON object. A removal marker or a file the scan failed to sanitize
-does not qualify. The run still fails even if the post-script runs.
+does not qualify. When the post-script completes successfully after a scan-only
+failure, the root span records `fullsend.post_script.completed_after_scan_failure=true`.
+The run still exits non-zero and its root span keeps error status. The attribute
+reports script completion, not confirmation that the script published to a forge.
 
 The host scan rejects files over 256 MiB before format detection. If it cannot
 replace or delete an oversized file, it skips the post-script even when the

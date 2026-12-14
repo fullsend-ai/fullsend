@@ -324,9 +324,6 @@ func copyFile(src, dst string, maxBytes int64) error {
 	if err != nil {
 		return err
 	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return ErrOutputFileTooLarge
-	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
 	if err != nil {
 		return err
@@ -334,12 +331,18 @@ func copyFile(src, dst string, maxBytes int64) error {
 	if maxBytes == 0 {
 		_, err = io.Copy(out, in)
 	} else {
-		err = copyBounded(out, in, maxBytes)
+		err = CopyOutputBounded(out, in, info.Size(), maxBytes)
 	}
 	return errors.Join(err, out.Close())
 }
 
-func copyBounded(dst io.Writer, src io.Reader, maxBytes int64) error {
+// CopyOutputBounded rejects an oversized file based on its reported size,
+// then checks the actual byte count in case the file grew. On error the
+// destination may hold partial data; callers must discard it.
+func CopyOutputBounded(dst io.Writer, src io.Reader, size, maxBytes int64) error {
+	if size > maxBytes {
+		return ErrOutputFileTooLarge
+	}
 	n, err := io.Copy(dst, io.LimitReader(src, maxBytes+1))
 	if err != nil {
 		return err

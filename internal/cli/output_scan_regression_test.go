@@ -104,6 +104,39 @@ func TestPostScanQuietCombinedStatus(t *testing.T) {
 	assert.ErrorIs(t, combined, timeout)
 }
 
+func TestPostScanEmptyErrors(t *testing.T) {
+	if err := postScanRunError(nil, nil); err != nil {
+		t.Fatalf("expected no error without causes, got %v", err)
+	}
+	for _, err := range []error{&postScanError{}, &postScanArtifactsError{}} {
+		if got := err.Error(); got != "" {
+			t.Errorf("empty %T formatted as %q", err, got)
+		}
+	}
+}
+
+func TestScanOutputSkipsNonRegularEntries(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "fixture.txt")
+	require.NoError(t, os.WriteFile(target, []byte("fixture"), 0o600))
+	link := filepath.Join(dir, "notes.txt")
+	require.NoError(t, os.Symlink(target, link))
+	err := scanOutputFilesWithOptions(dir, "trace", "quiet", ui.New(&bytes.Buffer{}), outputScanOptions{
+		read: func(string, int64) ([]byte, error) {
+			t.Fatal("the scanner must not read non-regular entries")
+			return nil, nil
+		},
+	})
+	var scan *outputScanError
+	require.ErrorAs(t, err, &scan)
+	assert.True(t, scan.failedOn(link))
+	_, err = os.Lstat(link)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	contents, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "fixture", string(contents))
+}
+
 func TestScanReadContainment(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

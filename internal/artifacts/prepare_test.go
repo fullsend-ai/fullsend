@@ -38,11 +38,18 @@ func TestPrepare_AllOversized(t *testing.T) {
 
 func TestBoundedCopy(t *testing.T) {
 	var dst strings.Builder
+	if err := CopyOutputBounded(&dst, strings.NewReader("data"), 4, 4); err != nil || dst.String() != "data" {
+		t.Fatalf("exact limit: got %q, %v", dst.String(), err)
+	}
+	dst.Reset()
+	if err := CopyOutputBounded(&dst, iotest.ErrReader(os.ErrPermission), 5, 4); !errors.Is(err, ErrOutputFileTooLarge) || dst.Len() != 0 {
+		t.Fatalf("expected size precheck before I/O: got %q, %v", dst.String(), err)
+	}
 	src := strings.NewReader("too long")
-	if err := copyBounded(&dst, src, 4); !errors.Is(err, ErrOutputFileTooLarge) || src.Len() != len("too long")-5 {
+	if err := CopyOutputBounded(&dst, src, 4, 4); !errors.Is(err, ErrOutputFileTooLarge) || src.Len() != len("too long")-5 {
 		t.Fatalf("expected bounded rejection: got %v, %d bytes left", err, src.Len())
 	}
-	if err := copyBounded(&dst, iotest.ErrReader(os.ErrPermission), 4); !errors.Is(err, os.ErrPermission) {
+	if err := CopyOutputBounded(&dst, iotest.ErrReader(os.ErrPermission), 0, 4); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("expected read error: got %v", err)
 	}
 }

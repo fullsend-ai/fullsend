@@ -74,7 +74,7 @@ artifact.
 
 | Level | Choose it when | Artifact holds |
 |---|---|---|
-| `all` (default) | The run reads only public data. | Everything in `output/`. |
+| `all` (default) | The run reads only public data. | Regular files from the run cleared for upload. See [the output size limit](#upgrading-output-size-limit). |
 | `metadata` | You want run health (cost, turns, traces) without the conversation. | `metrics.json`, `eval-measurements.jsonl` and a stripped `run-telemetry.jsonl` per run directory. |
 | `none` | Even metrics, span names and identifiers must stay private. | Nothing; no artifact is uploaded. |
 
@@ -290,6 +290,13 @@ annotations on the run.
 When fullsend cannot work out the level, it uploads nothing rather than the
 raw `output/`.
 
+If you see `Output file replaced with a fail-closed marker` or `Output record
+replaced with a fail-closed marker`, the scan removed output it could not
+safely redact in place. GitHub Actions displays `::error::` commands as
+annotations; Forgejo Actions prints them in the step log. GitLab does not
+emit these annotations. Check the staged output for removal markers or
+`security/findings.jsonl` if your artifact level includes it.
+
 ### The full transcript warning
 
 The warning appears when all of these are true:
@@ -365,3 +372,11 @@ existing sample output directory locally.
 
 The field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).
+
+### Upgrading: Output size limit
+
+`fullsend run` now rejects individual output files larger than 256 MiB.
+`fullsend prepare-artifacts` also refuses to stage an `all` artifact with an
+oversized file. Before upgrading, adjust harnesses that write large reports or
+logs to cap or split their output below the limit. The `metadata` and `none`
+artifact levels do not bypass the run's scan limit.

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/telemetry"
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -443,12 +445,7 @@ exec %s "$@"
 	t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
 	validation := fmt.Sprintf("#!/bin/sh\n: > %s\n", shellQuoteForTest(milestone))
 	dir := writeValidationLoopFullsendDir(t, validation, "", 1, "")
-	harnessFile := filepath.Join(dir, "harness", "code.yaml")
-	data, err := os.ReadFile(harnessFile)
-	require.NoError(t, err)
-	const disabled = "security:\n  enabled: false"
-	require.Contains(t, string(data), disabled)
-	require.NoError(t, os.WriteFile(harnessFile, []byte(strings.Replace(string(data), disabled, "security:\n  enabled: true", 1)), 0o644))
+	enableValidationLoopSecurity(t, dir)
 	outputBase := t.TempDir()
 	_, err = runValidationLoopAgent(t, dir, outputBase, repo)
 	require.NoError(t, err)
@@ -465,18 +462,37 @@ exec %s "$@"
 	assert.Equal(t, runDir, string(cleared))
 }
 
+func enableValidationLoopSecurity(t *testing.T, dir string) {
+	t.Helper()
+	harnessFile := filepath.Join(dir, "harness", "code.yaml")
+	data, err := os.ReadFile(harnessFile)
+	require.NoError(t, err)
+	const disabled = "security:\n  enabled: false"
+	require.Contains(t, string(data), disabled)
+	require.NoError(t, os.WriteFile(harnessFile, []byte(strings.Replace(string(data), disabled, "security:\n  enabled: true", 1)), 0o644))
+}
+
 func TestRunAgentValidationLoop_SelectedResultGate(t *testing.T) {
+	for _, key := range []string{"OTEL_SDK_DISABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"} {
+		t.Setenv(key, "")
+	}
 	marker, ok := security.OutputRemovalDocument(security.RemovalReasonUnwritable)
 	require.True(t, ok)
 	const result = `{"ok":true}`
 	for _, tc := range []struct {
 		name, selected, final string
 		wantPost              bool
+		oversizedIteration    int
 	}{
-		{"selected result removed", string(marker), result, false},
-		{"only final result removed", result, string(marker), true},
+		{"selected result removed", string(marker), result, false, 0},
+		{"only final result removed", result, string(marker), true, 0},
+		{"selected result fails scan", result, result, false, 1},
+		{"only final result fails scan", result, result, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.oversizedIteration != 0 && testing.Short() {
+				t.Skip("exercises the production size cap")
+			}
 			repo := newShallowTestRepo(t)
 			downloads := useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
 			outputBase := t.TempDir()
@@ -486,28 +502,48 @@ func TestRunAgentValidationLoop_SelectedResultGate(t *testing.T) {
 set -eu
 mkdir -p output
 case "${PWD##*/}" in
-  iteration-1) printf '%%s' %s > output/agent-result.json ;;
-  iteration-2) printf '%%s' %s > output/agent-result.json; exit 1 ;;
+  iteration-1) printf '%%s' %s > output/agent-result.json; n=1 ;;
+  iteration-2) printf '%%s' %s > output/agent-result.json; n=2 ;;
   *) exit 2 ;;
 esac
-[ -z "$TARGET_REPO_DIR" ]
-`, shellQuoteForTest(tc.selected), shellQuoteForTest(tc.final))
+if [ "$n" -eq %d ]; then
+  dd if=/dev/zero of=output/agent-result.json bs=1 count=1 seek=%d 2>/dev/null
+fi
+[ "$n" -eq 1 ] && [ -z "$TARGET_REPO_DIR" ]
+`, shellQuoteForTest(tc.selected), shellQuoteForTest(tc.final), tc.oversizedIteration, artifacts.MaxOutputFileBytes)
 			postScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$FULLSEND_VALIDATED_ITERATION_DIR\" >> %s\n", shellQuoteForTest(postRecords))
 			dir := writeValidationLoopFullsendDir(t, validation, postScript, 2, "")
+			enableValidationLoopSecurity(t, dir)
 			out, err := runValidationLoopAgent(t, dir, outputBase, repo)
-			require.NoError(t, err)
+			if tc.oversizedIteration != 0 {
+				require.ErrorIs(t, err, artifacts.ErrOutputFileTooLarge)
+			} else {
+				require.NoError(t, err)
+			}
 			require.Equal(t, 2, downloads())
 			require.Contains(t, out, "Validation passed (iteration 1)")
 			runDir := filepath.Join(outputBase, mustRunDir(t, outputBase))
 			final, err := os.ReadFile(filepath.Join(runDir, "iteration-2", "output", "agent-result.json"))
 			require.NoError(t, err)
-			require.Equal(t, tc.final, string(final))
+			if tc.oversizedIteration == 2 {
+				require.JSONEq(t, string(marker), string(final))
+			} else {
+				require.Equal(t, tc.final, string(final))
+			}
 			if tc.wantPost {
 				assert.Equal(t, []string{filepath.Join(runDir, "iteration-1", "output")}, readLines(t, postRecords))
 			} else {
 				assert.NoFileExists(t, postRecords)
-				assert.Contains(t, out, "the output scan removed the result file")
+				if tc.oversizedIteration == 1 {
+					assert.Contains(t, out, "the output scan could not redact the result file")
+				} else {
+					assert.Contains(t, out, "the output scan removed the result file")
+				}
 			}
+			trace, err := os.ReadFile(onlyTelemetryFile(t, outputBase))
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPost && tc.oversizedIteration != 0,
+				bytes.Contains(trace, []byte("fullsend.post_script.completed_after_scan_failure")))
 		})
 	}
 }

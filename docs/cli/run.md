@@ -544,7 +544,8 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 | Without `validation_loop` | The agent exited non-zero, or exited 0 with an error reported in its transcript | `agent failed with exit code <code>` |
 
 - With a `validation_loop`, validation is the success gate: an iteration that exits non-zero but
-  writes output that validates still succeeds. A failed run skips the post-script.
+  writes output that validates can still succeed. If no iteration validates, the
+  post-script is skipped.
 - Without a loop, a failed agent that was not killed at the budget still gets its post-script when it left a result file of at most
   4 MiB that parses as a JSON object: `FULLSEND_OUTPUT_FILE` from the harness's runner env, or `agent-result.json`.
   The post-script runs with `FULLSEND_AGENT_EXIT_CODE` set, and the run still fails. With no such
@@ -554,6 +555,12 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
   `FULLSEND_AGENT_EXIT_REASON` set so it can report the interruption.
 - `<code>` is the `Agent exit code` value in the Results block. It is `1` when the agent exited 0
   but its transcript reported an error.
+- A post-run scan failure makes the run exit non-zero. If the scan contained all
+  affected files and the selected result still parses as a JSON object, the
+  post-script can still run. With validation, it uses the validated iteration's
+  output, even when that isn't the final iteration. A removed or unscanned result,
+  uncontained output, or an audit-chain failure blocks posting; a scan failure
+  does not make a timed-out run or a transcript error eligible.
 
 ## Provider profiles in run output
 
