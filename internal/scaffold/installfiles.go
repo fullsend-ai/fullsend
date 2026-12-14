@@ -367,11 +367,23 @@ func ControlJobsOnAgentRunners(agentRunnerTags, controlRunnerTags []string) bool
 // control jobs. Prereleases of this version publish the image too.
 const ControlImageFirstRelease = "0.60.0"
 
+// controlImageLatestPublished reports whether ControlImageRepository has a
+// RunnerImageLatestTag image. That tag moves only when a non-prerelease
+// release is published, so it does not exist until the
+// ControlImageFirstRelease final ships (#10503). Set it to true once that
+// release has published ghcr.io/fullsend-ai/fullsend-control:latest. It is a
+// variable only so tests can cover both states.
+var controlImageLatestPublished = false
+
 // controlImagePublishedFor reports whether ControlImageRepository has an
-// image at tag: "latest" and "dev" are decided by the caller, and a release
-// tag has one only from ControlImageFirstRelease on. A tag that is not a
-// release version is treated as published.
+// image at tag: "dev" is decided by the caller, "latest" only once
+// controlImageLatestPublished, and a release tag has one only from
+// ControlImageFirstRelease on. A tag that is not a release version is
+// treated as published.
 func controlImagePublishedFor(tag string) bool {
+	if tag == RunnerImageLatestTag {
+		return controlImageLatestPublished
+	}
 	m := runnerReleaseRefPattern.FindStringSubmatch("v" + tag)
 	if m == nil {
 		return true
@@ -412,6 +424,8 @@ func coreVersionParts(v string) [3]int {
 //
 //   - for a release before ControlImageFirstRelease: the control image was
 //     not published for it;
+//   - for RunnerImageLatestTag, until controlImageLatestPublished: no
+//     release has published a control image under that tag yet;
 //   - for RunnerImageDevTag: a branch or commit SHA pin makes
 //     install-fullsend-cli.sh build the CLI from source, which needs the Go
 //     toolchain that only the runner image carries;

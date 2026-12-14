@@ -2252,7 +2252,7 @@ jobs (`.gitlab/ci/fullsend-poll.yml`) and the webhook dispatcher
 | `gitlab.fullsend_ref` | Agent job image | Control job image |
 |---|---|---|
 | A release, `vX.Y.Z` (the default: install writes the CLI's release here) | `fullsend-runner:X.Y.Z`, the image published for that release | `fullsend-control:X.Y.Z` |
-| Unset, with a locally built CLI | `fullsend-runner:latest`, which moves only when a release is published (the jobs also install the latest release CLI) | `fullsend-control:latest` |
+| Unset, with a locally built CLI | `fullsend-runner:latest`, which moves only when a release is published (the jobs also install the latest release CLI) | `fullsend-runner:latest`, because no release has published `fullsend-control:latest` yet. It exists only from v0.60.0, the first release that publishes the control image |
 | A branch such as `main`, or an untagged commit SHA | `fullsend-runner:dev`, which is rebuilt from `main` | `fullsend-runner:dev`, because these pins build the CLI from source, which needs the Go toolchain that only the runner image has |
 
 Control jobs also keep the runner image, at the same tag, when every
