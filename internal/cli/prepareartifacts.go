@@ -54,7 +54,10 @@ artifacts.content. The rule applied is printed on stderr.
 --run-policy-file also applies the policy recorded by fullsend run before
 sandbox startup, including Jira restrictions on forge-sourced fixes. This
 must be the fresh host-only file given to run --artifact-policy-file, never
-a file extracted from sandbox output. Missing or invalid policy files
+a file extracted from sandbox output. The path must be policy.json inside a
+mode-0700 fullsend-artifact-policy.* directory under RUNNER_TEMP (the OS
+temporary directory locally). Symlinks and files without mode 0600 are
+rejected. Missing or invalid policy files
 withhold the upload.
 
 Prints the resolved level on stdout. Fails closed: when the level cannot

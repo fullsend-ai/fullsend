@@ -19,6 +19,30 @@ to the CLI. With an explicit `fullsend_version` override and both GCP credential
 supplied, it also runs GCP preparation for compatibility with older Vertex CLIs.
 OpenAI-only callers without GCP credentials skip this step.
 
+### Reusing the CLI within a job
+
+A job that calls `action.yml` more than once (for example an
+`agent: __install_only__` call followed by the agent run) installs the CLI
+only once, without any workflow change. The first call records its
+installation in `${RUNNER_TEMP}/fullsend/.install-record.json`. A later call
+reports `install-method=reused` (also the `install-method` action output) and
+skips the network only when all of these hold:
+
+- No vendored `.fullsend/bin/fullsend` exists; a vendored binary always wins.
+- The record names the same trimmed `version` input, the same action
+  checkout (`GITHUB_ACTION_PATH`), run ID, run attempt and job.
+- The record and `${RUNNER_TEMP}/fullsend/fullsend` are regular files (not
+  symlinks) owned by the runner user, and the binary's SHA-256 matches the
+  record.
+
+Any other case installs normally. A `fullsend` found elsewhere on `PATH` is
+never reused. To benefit, a workflow must pass the identical `version`
+expression to every call in the job. The calls in
+`reusable-dispatch.yml` use the same expression. Preserve that alignment
+when changing either call. This reuse check prevents version mistakes; it
+does not authenticate files against another process running as the runner
+user. Source-build checkouts are removed after the build, including on failure.
+
 If `uses:` and `fullsend_version` diverge, the workflows/agents and
 CLI diverge, potentially causing mismatch in behavior and failures.
 

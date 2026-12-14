@@ -2354,6 +2354,8 @@ jobs:
     needs: route
     if: needs.route.outputs.stage == 'fix'
     runs-on: ${{ inputs.runner_image }}
+    env:
+      FIX_JIRA_CONFIGURED: ${{ secrets.FULLSEND_JIRA_TOKEN != '' || (secrets.FULLSEND_JIRA_CLIENT_ID != '' && secrets.FULLSEND_JIRA_CLIENT_SECRET != '') }}
     concurrency:
       group: fullsend-fix-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: true
@@ -2530,6 +2532,9 @@ jobs:
         run: bash .defaults/.github/scripts/check-fix-eligibility.sh
 
       - name: Install Fullsend for Jira origin lookup
+        id: jira-install
+        if: env.FIX_JIRA_CONFIGURED == 'true'
+        continue-on-error: true
         uses: ./.defaults/
         env:
           FULLSEND_OPENAI_AUDIENCE: ${{ vars.FULLSEND_OPENAI_AUDIENCE }}
@@ -2540,8 +2545,10 @@ jobs:
           fullsend-dir: .fullsend
           version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
 
+      # Use the caller's trusted base configuration, before checking out PR code.
       - name: Resolve fix Jira origin
         id: jira-origin
+        if: env.FIX_JIRA_CONFIGURED == 'true' && steps.jira-install.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           SOURCE_REPO: ${{ github.repository }}
@@ -2549,15 +2556,18 @@ jobs:
         run: |
           set -euo pipefail
           status=unavailable
-          if result=$(fullsend resolve-fix-jira-origin --repo "${SOURCE_REPO}" \
+          if ! fullsend resolve-fix-jira-origin --help >/dev/null 2>&1; then
+            echo "::warning::Installed Fullsend does not support Jira origin lookup; upgrade the pinned version to enable Jira access"
+          elif result=$(fullsend resolve-fix-jira-origin --repo "${SOURCE_REPO}" \
             --pr "${PR_NUMBER}" --fullsend-dir .fullsend); then
-            if ! status=$(printf '%s' "${result}" | jq -ser 'select(length == 1) | .[0].status | select(type == "string" and test("^[a-z_]+$"))'); then
+            if ! status=$(printf '%s' "${result}" | jq -ser 'select(length == 1) | .[0].status | select(type == "string" and test("^[a-z_]+\\z"))'); then
               status=unavailable
               echo "::warning::Invalid Jira origin result; Jira access is disabled for this fix run"
             fi
           else
             echo "::warning::Jira origin lookup failed; Jira access is disabled for this fix run"
           fi
+          echo "Fix Jira origin: ${status}"
           echo "status=${status}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout target repository at PR HEAD

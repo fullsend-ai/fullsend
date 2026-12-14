@@ -13,6 +13,9 @@ import (
 )
 
 func TestFixJiraLookupOldCLIAndMalformedOutput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("executes CLI fixtures")
+	}
 	var workflow struct {
 		Jobs map[string]struct {
 			Steps []actionStep `yaml:"steps"`
@@ -31,12 +34,14 @@ func TestFixJiraLookupOldCLIAndMalformedOutput(t *testing.T) {
 		{"bad JSON", "printf '%s' broken", "unavailable"},
 		{"missing status", "printf '%s' '{}'", "unavailable"},
 		{"multiple results", `printf '%s' '{"status":"available"}{"status":"available"}'`, "unavailable"},
+		{"trailing newline", `printf '%s' '{"status":"available\n"}'`, "unavailable"},
 		{"multiline status", `printf '%s' '{"status":"available\nother=value"}'`, "unavailable"},
+		{"not configured", `printf '%s' '{"status":"not_configured"}'`, "not_configured"},
 		{"available", `printf '%s' '{"status":"available"}'`, "available"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte("#!/bin/sh\n"+tc.cli+"\n"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte("#!/bin/sh\nif [ \"$2\" = --help ]; then exit 0; fi\n"+tc.cli+"\n"), 0o700))
 			output := filepath.Join(dir, "outputs")
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "GITHUB_OUTPUT="+output, "SOURCE_REPO=org/repo", "PR_NUMBER=42")
@@ -53,6 +58,9 @@ func TestFixJiraLookupOldCLIAndMalformedOutput(t *testing.T) {
 }
 
 func TestRepeatedSourceInstallUsesIndependentCheckout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("executes subprocess fixtures")
+	}
 	steps := loadRootActionSteps(t)
 	dir := t.TempDir()
 	// Emulate Git's remote-already-exists failure, without a network request.
@@ -82,10 +90,18 @@ fi
 	}
 	assert.NotEqual(t, paths[0], paths[1])
 	assert.Contains(t, steps["Build fullsend from source"].Run, `cd "${SOURCE_DIR}"`)
+	assert.Contains(t, steps["Remove fullsend source checkout"].If, "always()")
+	assert.Contains(t, steps["Remove fullsend source checkout"].Run, `rm -rf -- "${SOURCE_DIR}"`)
+	assert.Equal(t, "clone-source", steps["Clone fullsend at ref for source build"].ID)
+	assert.Equal(t, "${{ steps.clone-source.outputs.source-dir }}", steps["Build fullsend from source"].Env["SOURCE_DIR"])
 }
 
 func TestJiraPrivacyPolicyHandoffOnBothForges(t *testing.T) {
 	steps := loadRootActionSteps(t)
+	assert.Equal(t, "artifact-policy", steps["Allocate run artifact policy"].ID)
+	for _, name := range []string{"Run fullsend", "Prepare fullsend artifacts", "Remove run artifact policy"} {
+		assert.Equal(t, "${{ steps.artifact-policy.outputs.path }}", steps[name].Env["ARTIFACT_POLICY_FILE"], name)
+	}
 	assert.Contains(t, steps["Allocate run artifact policy"].Run, `${RUNNER_TEMP}/fullsend-artifact-policy.`)
 	assert.Contains(t, steps["Run fullsend"].Run, `--artifact-policy-file "${ARTIFACT_POLICY_FILE}"`)
 	assert.Contains(t, steps["Prepare fullsend artifacts"].Run, `--run-policy-file "${ARTIFACT_POLICY_FILE}"`)
@@ -165,6 +181,9 @@ exit 1
 }
 
 func TestPrepareArtifactsStepCLICompatibility(t *testing.T) {
+	if testing.Short() {
+		t.Skip("executes subprocess fixtures")
+	}
 	const policy = `{"version":1,"content":"metadata","jira_access":true}`
 	for _, tc := range []struct {
 		name, help, policy string
@@ -249,6 +268,9 @@ exit 1
 }
 
 func TestGitLabPrepareArtifactsCLICompatibility(t *testing.T) {
+	if testing.Short() {
+		t.Skip("executes CLI fixtures")
+	}
 	const policy = `{"version":1,"content":"metadata","jira_access":true}`
 	for _, tc := range []struct {
 		name, help, policy string
@@ -280,4 +302,38 @@ func TestGitLabPrepareArtifactsCLICompatibility(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFixJiraLookupOptionalSetupContract(t *testing.T) {
+	var workflow struct {
+		Jobs map[string]struct {
+			Env   map[string]string `yaml:"env"`
+			Steps []struct {
+				Name     string            `yaml:"name"`
+				ID       string            `yaml:"id"`
+				If       string            `yaml:"if"`
+				Continue bool              `yaml:"continue-on-error"`
+				With     map[string]string `yaml:"with"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/reusable-dispatch.yml")(t), &workflow))
+	job := workflow.Jobs["fix"]
+	assert.Equal(t, "${{ secrets.FULLSEND_JIRA_TOKEN != '' || (secrets.FULLSEND_JIRA_CLIENT_ID != '' && secrets.FULLSEND_JIRA_CLIENT_SECRET != '') }}", job.Env["FIX_JIRA_CONFIGURED"])
+	var installerVersion, runVersion string
+	for _, step := range job.Steps {
+		switch step.Name {
+		case "Install Fullsend for Jira origin lookup":
+			assert.Equal(t, "jira-install", step.ID)
+			assert.Equal(t, "env.FIX_JIRA_CONFIGURED == 'true'", step.If)
+			assert.True(t, step.Continue, "optional lookup setup must not abort the fix")
+			installerVersion = step.With["version"]
+		case "Resolve fix Jira origin":
+			assert.Equal(t, "env.FIX_JIRA_CONFIGURED == 'true' && steps.jira-install.outcome == 'success'", step.If)
+		case "Run fix agent":
+			runVersion = step.With["version"]
+		}
+	}
+	require.NotEmpty(t, installerVersion)
+	assert.Equal(t, installerVersion, runVersion, "the real run must reuse the same pinned CLI")
 }

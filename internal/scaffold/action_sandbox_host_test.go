@@ -15,10 +15,11 @@ import (
 // actionStep mirrors just enough of a composite action step to check its
 // condition and run its script in isolation.
 type actionStep struct {
-	Name string `yaml:"name"`
-	ID   string `yaml:"id"`
-	If   string `yaml:"if"`
-	Run  string `yaml:"run"`
+	Env  map[string]string `yaml:"env"`
+	Name string            `yaml:"name"`
+	ID   string            `yaml:"id"`
+	If   string            `yaml:"if"`
+	Run  string            `yaml:"run"`
 }
 
 func loadRootActionSteps(t *testing.T) map[string]actionStep {

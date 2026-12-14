@@ -31,7 +31,7 @@ func TestJiraFixPrivacyPolicy(t *testing.T) {
 				assert.Contains(t, rule, "Jira access")
 				level, _ = resolveRunProgressVerbosity(rc, dir, event, false)
 				assert.Equal(t, "tools", level, "ordinary fixes use only their forge policy")
-				policyFile := filepath.Join(t.TempDir(), "policy.json")
+				policyFile := newRunPolicyPath(t)
 				require.NoError(t, writeRunArtifactPolicy(policyFile, dir, event, true, nil))
 				info, err := os.Stat(policyFile)
 				require.NoError(t, err)
@@ -58,7 +58,7 @@ func TestJiraFixPrivacyPolicy(t *testing.T) {
 
 func TestRunArtifactPolicyFailsClosed(t *testing.T) {
 	dir, output, artifact := prepareFixture(t, "")
-	path := filepath.Join(t.TempDir(), "policy.json")
+	path := newRunPolicyPath(t)
 	for _, data := range []string{"", "{", `{"version":2,"content":"all"}`, `{"version":1,"content":"unsafe"}`} {
 		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
 		_, err := runPrepareArtifacts(output, artifact, dir, "", &bytes.Buffer{}, path)
@@ -85,7 +85,7 @@ func TestWriteRunArtifactPolicyInvalidSettings(t *testing.T) {
 	} {
 		for _, jira := range []bool{false, true} {
 			dir, output, artifact := prepareFixture(t, cfg)
-			path := filepath.Join(t.TempDir(), "policy.json")
+			path := newRunPolicyPath(t)
 			var out bytes.Buffer
 			require.NoError(t, writeRunArtifactPolicy(path, dir, "", jira, ui.New(&out)))
 			assert.Contains(t, out.String(), "recording artifact content")
@@ -106,7 +106,7 @@ func TestWriteRunArtifactPolicyInvalidSettings(t *testing.T) {
 
 func TestPrepareArtifactsRunnerPolicyFlag(t *testing.T) {
 	dir, output, artifact := prepareFixture(t, "artifacts:\n  by_source:\n    jira: metadata\n")
-	path := filepath.Join(t.TempDir(), "policy.json")
+	path := newRunPolicyPath(t)
 	require.NoError(t, writeRunArtifactPolicy(path, dir, "", true, nil))
 	level, err := runPrepareCmd(t, "--output-dir", output, "--artifact-dir", artifact, "--fullsend-dir", dir, "--run-policy-file", path)
 	require.NoError(t, err)
@@ -122,7 +122,7 @@ func TestPrepareArtifactsRunnerPolicyFlag(t *testing.T) {
 // as "no Jira access", whatever artifacts.content allows.
 func TestRunArtifactPolicyEarlyStartupFailureWithholds(t *testing.T) {
 	dir, output, artifact := prepareFixture(t, "artifacts:\n  content: all\n")
-	path := filepath.Join(t.TempDir(), "policy.json")
+	path := newRunPolicyPath(t)
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
 	var stderr bytes.Buffer
 	level, err := runPrepareArtifacts(output, artifact, dir, "", &stderr, path)
@@ -136,4 +136,16 @@ func TestRunArtifactPolicyEarlyStartupFailureWithholds(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(" \n"), 0o600))
 	_, err = readRunArtifactPolicy(path)
 	assert.ErrorContains(t, err, "policy is empty")
+}
+
+func newRunPolicyPath(t *testing.T) string {
+	t.Helper()
+	root := os.Getenv("RUNNER_TEMP")
+	if root == "" {
+		root = os.TempDir()
+	}
+	dir, err := os.MkdirTemp(root, "fullsend-artifact-policy.")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "policy.json")
 }

@@ -505,7 +505,7 @@ func TestRunnerSecretNameRefused_AllowsOrdinaryNames(t *testing.T) {
 		assert.False(t, runnerSecretNameRefused(name), name)
 	}
 	// The named workflow secrets keep their single source.
-	for _, name := range []string{"JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "OTEL_EXPORTER_OTLP_HEADERS",
+	for _, name := range []string{"JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "FIX_JIRA_CONFIGURED", "OTEL_EXPORTER_OTLP_HEADERS",
 		"GIT_BOT_EMAIL", "OPENSHELL_VERSION", "TARGET_REPO_DIR", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CORE_PROJECT"} {
 		assert.True(t, runnerSecretNameRefused(name), name)
 	}

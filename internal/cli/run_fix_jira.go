@@ -189,9 +189,29 @@ type runProviderPlan struct {
 	shadowed   []string
 }
 
-// gateFixJiraProvider runs only for the built-in fix entry point, before
-// provider creation or env expansion. Resolve aliases/local definitions too,
-// so removing the bare name cannot leave a second copy attached.
+// isFixAgent reports whether a run is the built-in fix agent or a harness
+// derived from it. Composition retains the base definition when a child changes
+// its name and prompt. The coder role is shared with code runs and is not used.
+func isFixAgent(agent string, h *harness.Harness) bool {
+	if agent == "fix" {
+		return true
+	}
+	for _, ref := range h.AgentDefinitions() {
+		if i := strings.IndexAny(ref, "#?"); i >= 0 {
+			ref = ref[:i]
+		}
+		if strings.EqualFold(path.Base(ref), "fix.md") {
+			return true
+		}
+	}
+	return false
+}
+
+// gateFixJiraProvider runs only for the fix agent and harnesses derived from
+// it, before provider creation or env expansion. Resolve aliases/local
+// definitions too, so removing the bare name cannot leave a second copy
+// attached. On a forge without origin support it fails closed: the Jira
+// providers are removed rather than left ungated.
 func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir string, number int, offline bool, h *harness.Harness,
 	resolved *resolve.ResolveResult, conn jiraConn, getenv func(string) string,
 	newClient func() (forge.Client, error), plans ...*runProviderPlan) (*fixJiraOrigin, error) {
@@ -199,9 +219,10 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 	if platform == "" {
 		platform = repos.ForgeGitHub
 	}
-	if agent != "fix" || (platform != repos.ForgeGitHub && platform != repos.ForgeGitLab) {
+	if !isFixAgent(agent, h) {
 		return nil, nil
 	}
+	originSupported := platform == repos.ForgeGitHub || platform == repos.ForgeGitLab
 	declared := make(map[string]struct{}, len(h.Providers))
 	for _, name := range h.Providers {
 		declared[name] = struct{}{}
@@ -228,7 +249,8 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 	origin := fixJiraOrigin{Status: "not_configured"}
 	if len(names) > 0 {
 		origin.Status = "unavailable"
-		if !offline {
+		repo := getenv("REPO_FULL_NAME")
+		if !offline && originSupported && validFixRepo(platform, repo) {
 			client, err := newClient()
 			if err == nil {
 				if number <= 0 {
@@ -237,7 +259,7 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 				if number <= 0 && platform == repos.ForgeGitLab {
 					number, _ = strconv.Atoi(getenv("MR_NUMBER"))
 				}
-				origin = fetchFixJiraOrigin(ctx, client, getenv("REPO_FULL_NAME"), number, conn)
+				origin = fetchFixJiraOrigin(ctx, client, repo, number, conn)
 			}
 		}
 	}

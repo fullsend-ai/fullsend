@@ -144,6 +144,12 @@ inputs:
     default: ""
 
 outputs:
+  install-method:
+    description: >-
+      How this invocation obtained the CLI: "vendored", "release", "source",
+      or "reused" (an installation recorded earlier in the same job for the
+      same version input; see docs/guides/dev/testing-workflows.md).
+    value: ${{ steps.detect.outputs.install-method }}
   skipped:
     description: >-
       "true" when the harness pre-script requested a skip via the
@@ -208,6 +214,37 @@ runs:
 
         VERSION="$(printf '%s' "${VERSION:-latest}" | tr -d '[:space:]')"
         VERSION="${VERSION:-latest}"
+        echo "requested-version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+        # Reuse only an installation that an earlier invocation of this action
+        # recorded in this same job (for example an install-only call followed
+        # by the agent run). The vendored binary was handled above and always
+        # wins. A fullsend found elsewhere on PATH is never reused: the record
+        # must name the same requested version and action checkout, belong to
+        # this run attempt, and match the binary's SHA-256, and the record and
+        # binary must be plain files owned by the runner user.
+        INSTALL_DIR="${RUNNER_TEMP}/fullsend"
+        RECORD="${INSTALL_DIR}/.install-record.json"
+        BIN="${INSTALL_DIR}/fullsend"
+        if [[ -f "${RECORD}" && ! -L "${RECORD}" && -f "${BIN}" && ! -L "${BIN}" \
+            && -O "${RECORD}" && -O "${BIN}" && -x "${BIN}" ]]; then
+          want="$(jq -cn \
+            --arg version "${VERSION}" \
+            --arg action_path "${GITHUB_ACTION_PATH}" \
+            --arg run_id "${GITHUB_RUN_ID}" \
+            --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+            --arg job "${GITHUB_JOB}" \
+            '{version: $version, action_path: $action_path, run_id: $run_id, run_attempt: $run_attempt, job: $job}')"
+          have="$(jq -c 'del(.sha256)' "${RECORD}" 2>/dev/null || true)"
+          recorded_sha="$(jq -r '.sha256 // empty' "${RECORD}" 2>/dev/null || true)"
+          actual_sha="$(sha256sum "${BIN}" | cut -d' ' -f1)"
+          if [[ -n "${recorded_sha}" && "${have}" == "${want}" && "${recorded_sha}" == "${actual_sha}" ]]; then
+            echo "Reusing the fullsend installation recorded earlier in this job for version ${VERSION}"
+            echo "install-method=reused" >> "${GITHUB_OUTPUT}"
+            echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+            exit 0
+          fi
+        fi
 
         # Resolve 'latest' to the actual tag before checking the release API.
         if [[ "${VERSION}" == "latest" ]]; then
@@ -456,10 +493,41 @@ runs:
         cp bin/fullsend "${RUNNER_TEMP}/fullsend/fullsend"
         echo "${RUNNER_TEMP}/fullsend" >> "${GITHUB_PATH}"
 
+    - name: Remove fullsend source checkout
+      if: always() && steps.clone-source.outputs.source-dir != ''
+      shell: bash
+      env:
+        SOURCE_DIR: ${{ steps.clone-source.outputs.source-dir }}
+      run: rm -rf -- "${SOURCE_DIR}"
+
     - name: Print fullsend version
       id: print-version
       shell: bash
       run: fullsend --version
+
+    # Leaves the record that a later invocation of this action in the same
+    # job may reuse (see "Detect install method"). Skipped for a reused or
+    # vendored install, which never create a new record.
+    - name: Record trusted installation
+      if: steps.detect.outputs.install-method == 'release' || steps.detect.outputs.install-method == 'source'
+      shell: bash
+      env:
+        REQUESTED_VERSION: ${{ steps.detect.outputs.requested-version }}
+      run: |
+        set -euo pipefail
+        BIN="${RUNNER_TEMP}/fullsend/fullsend"
+        RECORD="${RUNNER_TEMP}/fullsend/.install-record.json"
+        rm -f "${RECORD}"
+        umask 077
+        jq -n \
+          --arg version "${REQUESTED_VERSION}" \
+          --arg action_path "${GITHUB_ACTION_PATH}" \
+          --arg run_id "${GITHUB_RUN_ID}" \
+          --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+          --arg job "${GITHUB_JOB}" \
+          --arg sha256 "$(sha256sum "${BIN}" | cut -d' ' -f1)" \
+          '{version: $version, action_path: $action_path, run_id: $run_id, run_attempt: $run_attempt, job: $job, sha256: $sha256}' \
+          > "${RECORD}"
 
     # A runner that sets OPENSHELL_GATEWAY_ENDPOINT uses an OpenShell gateway
     # that runs elsewhere. Sandboxes are created on that gateway, so the
@@ -594,7 +662,9 @@ runs:
       run: |
         set -euo pipefail
         umask 077
-        path="$(mktemp "${RUNNER_TEMP}/fullsend-artifact-policy.XXXXXXXX")"
+        directory="$(mktemp -d "${RUNNER_TEMP}/fullsend-artifact-policy.XXXXXXXX")"
+        path="${directory}/policy.json"
+        touch "${path}"
         echo "path=${path}" >> "${GITHUB_OUTPUT}"
 
     - name: Run fullsend
@@ -805,7 +875,9 @@ runs:
       shell: bash
       env:
         ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
-      run: rm -f -- "${ARTIFACT_POLICY_FILE}"
+      run: |
+        rm -f -- "${ARTIFACT_POLICY_FILE}"
+        rmdir -- "$(dirname "${ARTIFACT_POLICY_FILE}")"
 
     - name: Upload fullsend artifacts
       if: always() && inputs.agent != '__install_only__' && contains(fromJSON('["all","metadata"]'), steps.prepare-artifacts.outputs.level)

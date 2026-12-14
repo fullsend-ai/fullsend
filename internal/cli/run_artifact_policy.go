@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
@@ -41,8 +44,11 @@ func writeRunArtifactPolicy(path, directory, eventFile string, jiraAccess bool, 
 	default:
 		return fmt.Errorf("resolving run artifact policy: %w", err)
 	}
-	data, _ := json.Marshal(runArtifactPolicy{Version: 1, Content: level, JiraAccess: jiraAccess})
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	data, err := json.Marshal(runArtifactPolicy{Version: 1, Content: level, JiraAccess: jiraAccess})
+	if err != nil {
+		return fmt.Errorf("encoding run artifact policy: %w", err)
+	}
+	if err := publishRunArtifactPolicy(path, data); err != nil {
 		return fmt.Errorf("writing run artifact policy: %w", err)
 	}
 	return nil
@@ -50,7 +56,7 @@ func writeRunArtifactPolicy(path, directory, eventFile string, jiraAccess bool, 
 
 func readRunArtifactPolicy(path string) (runArtifactPolicy, error) {
 	var policy runArtifactPolicy
-	data, err := os.ReadFile(path)
+	data, err := loadRunArtifactPolicy(path)
 	if err != nil {
 		return policy, fmt.Errorf("reading runner artifact policy: %w", err)
 	}
@@ -67,4 +73,101 @@ func readRunArtifactPolicy(path string) (runArtifactPolicy, error) {
 		return policy, fmt.Errorf("invalid runner artifact policy version or content level")
 	}
 	return policy, nil
+}
+
+// Policy files live in a private per-invocation directory under the CI runner's
+// temporary root (or the OS temporary root locally). This is containment, not
+// authentication against another process running as the runner user.
+func validateRunArtifactPolicyPath(name string) (string, error) {
+	root := os.Getenv("RUNNER_TEMP")
+	if root == "" {
+		root = os.TempDir()
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolving policy root: %w", err)
+	}
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name || filepath.Base(name) != "policy.json" {
+		return "", fmt.Errorf("policy must be an absolute policy.json path in a private runner temporary directory")
+	}
+	parent := filepath.Dir(name)
+	rel, err := filepath.Rel(root, parent)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("policy directory is outside the runner temporary root")
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolving policy root: %w", err)
+	}
+	realParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return "", fmt.Errorf("resolving policy directory: %w", err)
+	}
+	if realParent != filepath.Join(realRoot, rel) || !strings.HasPrefix(filepath.Base(parent), "fullsend-artifact-policy.") {
+		return "", fmt.Errorf("policy directory must not traverse symlinks and must be allocated for this run")
+	}
+	info, err := os.Stat(realParent)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return "", fmt.Errorf("policy directory must have mode 0700")
+	}
+	return filepath.Join(realParent, "policy.json"), nil
+}
+
+func checkRunArtifactPolicyFile(name string) (os.FileInfo, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		return nil, fmt.Errorf("policy must be a regular file with mode 0600")
+	}
+	return info, nil
+}
+
+func publishRunArtifactPolicy(name string, data []byte) error {
+	name, err := validateRunArtifactPolicyPath(name)
+	if err != nil {
+		return err
+	}
+	if _, err := checkRunArtifactPolicyFile(name); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(name), ".policy-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+
+	return os.Rename(f.Name(), name)
+}
+
+func loadRunArtifactPolicy(name string) ([]byte, error) {
+	name, err := validateRunArtifactPolicyPath(name)
+	if err != nil {
+		return nil, err
+	}
+	before, err := checkRunArtifactPolicyFile(name)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	after, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(before, after) {
+		return nil, fmt.Errorf("policy file changed while opening")
+	}
+	return io.ReadAll(f)
 }
