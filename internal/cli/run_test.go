@@ -285,7 +285,7 @@ func TestRunAgent_HarnessLoadPipeline(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -316,7 +316,7 @@ func TestRunAgent_YMLFallback(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -329,7 +329,7 @@ func TestRunAgent_HarnessNotFound(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "nonexistent", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "nonexistent", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no config and agents-repo fallback unavailable")
 }
@@ -362,7 +362,7 @@ func TestRunAgent_HarnessLoadWithOrgConfig(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -398,7 +398,7 @@ func TestRunAgent_FetchOnlyHarnessRemoteResourcesNotSubset(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "validating allowed remote resources")
 	assert.Contains(t, err.Error(), `"https://disallowed.example.com/" is not covered by the org allowlist`)
@@ -430,7 +430,7 @@ func TestRunAgent_PerRepoConfig(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -732,7 +732,7 @@ func TestRunAgent_MalformedOrgConfig(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "loading fullsend config")
 }
@@ -759,7 +759,7 @@ func TestRunAgent_MalformedOrgConfigWithURLRefs(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "loading fullsend config")
 }
@@ -781,7 +781,7 @@ func TestRunAgent_URLRefsNoOrgConfig(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no config and agents-repo fallback unavailable")
 }
@@ -825,7 +825,7 @@ func TestRunAgent_WithURLBase(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -883,7 +883,7 @@ openshell:
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	// The test will fail after the orchestration block (e.g. during
 	// bootstrapCommon or pre-script setup), but it must NOT fail at
 	// the gateway check or provider/profile steps.
@@ -937,7 +937,7 @@ func TestRunAgent_BareBuiltinProviderResolvesEmbeddedDefinitionAndProfile(t *tes
 	var buf bytes.Buffer
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	// The stub cannot bootstrap an agent past sandbox creation, but the run
 	// must get past the provider/profile orchestration steps without error.
 	require.Error(t, err)
@@ -973,7 +973,7 @@ func runAgentWithProviderFiles(t *testing.T, harnessYAML string, files map[strin
 	}
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	var buf bytes.Buffer
-	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	// The stub fails the first in-sandbox exec, after provider setup.
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "importing")
@@ -1103,7 +1103,7 @@ func TestRunAgent_UnlistedProfileDirectoryFileIsNotImported(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	// The stub cannot bootstrap an agent past sandbox creation, but the run
 	// must get past the profile-import step without error.
 	require.Error(t, err)
@@ -1144,7 +1144,7 @@ func TestRunAgent_URLBaseNoAllowlist(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not in allowed_remote_resources")
 }
@@ -1173,7 +1173,7 @@ func TestRunAgent_URLBaseMalformedOrgConfig(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "loading fullsend config")
 }
@@ -1290,7 +1290,7 @@ func TestRunAgent_ConfigAgentLocalPath(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "custom", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "custom", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -1328,7 +1328,7 @@ func TestRunAgent_ConfigAgentURL(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -1363,7 +1363,7 @@ func TestRunAgent_ConfigAgentOverridesScaffold(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -1385,7 +1385,7 @@ func TestRunAgent_AgentNotInConfig(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not in config and agents-repo fallback unavailable")
 }
@@ -1405,7 +1405,7 @@ func TestRunAgent_UnknownAgentName(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "nonexistent", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "nonexistent", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not in config and agents-repo fallback unavailable")
 }
@@ -4622,7 +4622,7 @@ func TestRunAgent_RelativeOutputDirResolvesBeforeGateway(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "rel-out", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "rel-out", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 	assert.NotContains(t, err.Error(), "resolving output dir")
@@ -5294,7 +5294,7 @@ func TestRunAgent_PreflightCheck_Passing(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	// Must pass the preflight guard and reach the openshell check.
 	assert.Contains(t, err.Error(), "openshell")
@@ -5309,7 +5309,7 @@ func TestRunAgent_PreflightCheck_Failing(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "preflight_check failed")
 }
@@ -5323,7 +5323,7 @@ func TestRunAgent_PreflightCheck_NoCheckConfigured(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -5356,7 +5356,7 @@ func TestRunAgent_PreflightCheck_NilValidationLoop(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -5379,7 +5379,7 @@ func TestRunAgent_PreflightCheck_Timeout(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out")
 }
@@ -5395,7 +5395,7 @@ func TestRunAgent_PreflightCheck_HostSetTokenReferenceRejected(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "${GH_TOKEN}")
 	assert.Contains(t, err.Error(), "env.runner")
@@ -5414,7 +5414,7 @@ func TestRunAgent_PreflightCheck_DeclaredTokenReferenceRejected(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "${GH_TOKEN}")
 	assert.NotContains(t, err.Error(), "declared-secret-value-1")
@@ -5431,7 +5431,7 @@ func TestRunAgent_PreflightCheck_DeclaredReferenceReachesChild(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -5446,7 +5446,7 @@ func TestRunAgent_PreflightCheck_OutOfAllowlistUnsetRejected(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "${MYSTERY_VAR}")
 	assert.Contains(t, err.Error(), "env.runner")
@@ -5467,7 +5467,7 @@ func TestRunAgent_PreflightCheck_BareRefsLeftToShell(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 }
@@ -5481,7 +5481,7 @@ func TestRunAgent_PreflightCheck_FailureRedactsDeclaredSecret(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "preflight_check failed")
 	assert.Contains(t, err.Error(), "[REDACTED:SENTINEL_SECRET]")
@@ -5500,7 +5500,7 @@ func TestRunAgent_PreflightCheck_TimeoutRedactsDeclaredSecret(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out")
 	assert.Contains(t, err.Error(), "[REDACTED:SENTINEL_SECRET]")
@@ -5533,7 +5533,7 @@ func TestRunAgent_PreflightCheck_TopLevelRunsOnceBeforePreScriptAndSandbox(t *te
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	// The stub never creates a sandbox, so a run that passed the top-level
 	// check and the pre-script still ends here — the loud failure that
 	// proves the earlier stages ran.
@@ -5577,7 +5577,7 @@ func TestRunAgent_PreflightCheck_TopLevelFailureGatesAllLaterStages(t *testing.T
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	// Field-qualified failure: the source
 	// label names the top-level field, never the nested one.
@@ -5629,7 +5629,7 @@ func TestRunAgent_PreflightCheck_TopLevelTimeoutGatesAllLaterStages(t *testing.T
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	// Field-qualified timeout: the source
 	// label names the top-level field, never the nested one.
@@ -5672,7 +5672,7 @@ func TestRunAgent_PreflightCheck_TopLevelRunsBeforePreScriptSkip(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	// A skip is neutral: the passing eager gate must neither fail the
 	// run nor push it past the skip into a full run.
 	require.NoError(t, err)
@@ -5745,7 +5745,7 @@ func TestRunAgent_PreflightCheck_TopLevelAbsentOrWhitespaceKeepsStatusQuo(t *tes
 
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 			err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-				statusOpts{}, printer, false, runOverrideFlags{})
+				statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 			// Status-quo terminal state: the run proceeded through every
 			// stage to the loud sandbox-stub refusal, exactly as before
 			// the feature.
@@ -5804,7 +5804,7 @@ func TestRunAgent_PreflightCheck_BothFieldsOrderingAndGating(t *testing.T) {
 
 		rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 		// Both checks pass and the pre-script runs; the stub never creates
 		// a sandbox, so the run still ends at the loud sandbox refusal.
 		require.Error(t, err)
@@ -5838,7 +5838,7 @@ func TestRunAgent_PreflightCheck_BothFieldsOrderingAndGating(t *testing.T) {
 
 		rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 		require.Error(t, err)
 		// Field-qualified failure: the
 		// source label names the top-level field, never the nested one.
@@ -7171,7 +7171,7 @@ func TestRunAgent_ErrorOnMissingPolicy(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "policy field is required")
@@ -7208,7 +7208,7 @@ func TestRunAgent_ErrorOnMissingRole(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid harness: role field is required")
@@ -9303,7 +9303,7 @@ func TestRunAgent_FallsBackToFULLSEND_MINT_URL(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
@@ -9473,7 +9473,7 @@ func TestRunAgent_MintURLFileWinsOverEnv(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
@@ -9535,7 +9535,7 @@ func TestRunAgent_MintURLFromBaseFileWinsOverEnv(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
@@ -9586,7 +9586,7 @@ func TestRunAgent_MintURLFlagWinsOverFile(t *testing.T) {
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
 	sOpts := statusOpts{mintURL: "https://mint-from-flag.example.com"}
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
@@ -9634,7 +9634,7 @@ func TestRunAgent_MintURLFromFileSkipsWithoutOIDC(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "agent token minting failed", "a file-sourced mint_url without OIDC must not hard-fail the run")
@@ -9695,7 +9695,7 @@ func TestRunAgent_MintURLFromFileFailsClosedWhenEnvAlsoSet(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "agent token minting failed", "a competing FULLSEND_MINT_URL must stay fail-closed even though the file wins the endpoint")
@@ -9743,7 +9743,7 @@ func TestRunAgent_MintURLFromFileFailsClosedInGitHubActions(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "agent token minting failed", "a missing id-token: write permission inside Actions must fail loudly, not fall back to the ambient GH_TOKEN")
@@ -9782,7 +9782,7 @@ func TestRunAgent_MintURLFlagFailsClosedWithoutOIDC(t *testing.T) {
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
 	sOpts := statusOpts{mintURL: "https://mint-from-flag.example.com"}
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "agent token minting failed", "an explicit --mint-url must stay fail-closed even without OIDC")
@@ -9828,7 +9828,7 @@ func TestRunAgent_MintsRuntimePrivilegeLevel(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
@@ -9872,7 +9872,7 @@ func TestRunAgent_WarnsWhenNoMintURL(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, buf.String(), "skipping token minting")
@@ -9914,7 +9914,7 @@ func TestRunAgent_MintTokenError(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "agent token minting failed")
@@ -9966,7 +9966,7 @@ func TestRunAgent_GitLabSkipsMint(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	// Expect error from openshell, not from minting
 	require.Error(t, err)
@@ -10010,7 +10010,7 @@ func TestRunAgent_GitLabMissingRoleFailsClosed(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, gitlabroles.ErrUnconfigured)
@@ -10042,7 +10042,7 @@ func TestRunAgent_FieldTypeViolationShownBeforeFileValidation(t *testing.T) {
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(&buf)
-	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "validating files")
@@ -10096,7 +10096,7 @@ func TestRunAgent_SetsEnvFromFlags(t *testing.T) {
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
 	sOpts := statusOpts{statusRepo: "myorg/myrepo", statusNum: 42}
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	// Expect error from openshell (we get past env validation)
 	require.Error(t, err)
@@ -10151,7 +10151,7 @@ func TestRunAgent_StatusNotifierSetup(t *testing.T) {
 		statusNum:  42,
 		mintURL:    "https://mint.example.com",
 	}
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, sOpts, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 
 	// Will error downstream (openshell not available), but status notifier setup should succeed
 	require.Error(t, err)
@@ -10212,7 +10212,7 @@ func TestRunAgent_CancelledReviewUsesCurrentHeadGuidance(t *testing.T) {
 		statusNum:     42,
 		mintURL:       "https://mint.example.com",
 		trackerSource: "github",
-	}, ui.New(&buf), false, runOverrideFlags{})
+	}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	comments := fc.IssueComments["org/my-repo/42"]
 	require.NotEmpty(t, comments, "output: %s; all comments: %#v", buf.String(), fc.IssueComments)
@@ -10290,7 +10290,7 @@ func TestRunAgent_CancelledReviewMintsFromFileOnlyMintURL(t *testing.T) {
 		statusRepo:    "org/my-repo",
 		statusNum:     42,
 		trackerSource: "github",
-	}, ui.New(&buf), false, runOverrideFlags{})
+	}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	comments := fc.IssueComments["org/my-repo/42"]
 	require.NotEmpty(t, comments, "output: %s; all comments: %#v", buf.String(), fc.IssueComments)
@@ -10367,7 +10367,7 @@ func TestRunAgent_CancelledReviewFileMintURLWinsOverEnv(t *testing.T) {
 		statusRepo:    "org/my-repo",
 		statusNum:     42,
 		trackerSource: "github",
-	}, ui.New(&buf), false, runOverrideFlags{})
+	}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	comments := fc.IssueComments["org/my-repo/42"]
 	require.NotEmpty(t, comments, "output: %s; all comments: %#v", buf.String(), fc.IssueComments)
@@ -10453,7 +10453,7 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 			statusNum:     42,
 			mintURL:       "https://mint.example.com",
 			trackerSource: "github",
-		}, printer, false, runOverrideFlags{})
+		}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	}()
 	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -10526,7 +10526,7 @@ func TestRunAgent_CancelledReviewLeavesCommentPendingWhenHeadLookupFails(t *test
 			statusNum:     42,
 			mintURL:       "https://mint.example.com",
 			trackerSource: "github",
-		}, ui.New(io.Discard), false, runOverrideFlags{})
+		}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	}()
 	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -10587,7 +10587,7 @@ func TestRunAgent_ReadonlyRepoFromBase(t *testing.T) {
 
 			var buf bytes.Buffer
 			// The run fails later, when the dummy runtime finds no scenario; only the steps before that matter.
-			_ = runAgent(context.Background(), "review", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+			_ = runAgent(context.Background(), "review", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 
 			out := buf.String()
 			require.Contains(t, out, "Scanning target repo context files", "the run must get past the read-only step")

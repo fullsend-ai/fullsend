@@ -15,19 +15,19 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-// This file is a host-to-host handoff, outside output/, the target repository,
-// and sandbox mounts. CI creates a fresh path for each invocation. It records
-// the actual runtime decision, never a later read of a mutable PR description.
+// runArtifactPolicy is a host-to-host handoff, outside output/, the target
+// repository, and sandbox mounts. CI creates a fresh path for each invocation.
+// It records the actual runtime decision, never a later read of a mutable PR description.
 type runArtifactPolicy struct {
 	Version    int    `json:"version"`
 	Content    string `json:"content"`
 	JiraAccess bool   `json:"jira_access"`
 }
 
-// An invalid artifacts.content or artifacts.by_source setting does not stop
-// the run: it warns and records content "none", so artifacts stay withheld and
-// the real Jira-access decision is kept. Any other resolution failure, and a
-// failed write, still returns an error.
+// writeRunArtifactPolicy records the run decision. Invalid artifacts.content
+// or artifacts.by_source settings do not stop the run: it warns and records
+// content "none", so artifacts stay withheld and the real Jira-access decision
+// is kept. Any other resolution failure, and a failed write, still returns an error.
 func writeRunArtifactPolicy(path, directory, eventFile string, jiraAccess bool, printer *ui.Printer) error {
 	level := ""
 	res, err := resolveArtifactLevel(directory, eventFile, jiraAccess)
@@ -75,9 +75,10 @@ func readRunArtifactPolicy(path string) (runArtifactPolicy, error) {
 	return policy, nil
 }
 
-// Policy files live in a private per-invocation directory under the CI runner's
-// temporary root (or the OS temporary root locally). This is containment, not
-// authentication against another process running as the runner user.
+// validateRunArtifactPolicyPath confines policy files to a private directory
+// under the CI runner's temporary root (or the OS temporary root locally).
+// This is containment, not authentication against another process running as
+// the runner user.
 func validateRunArtifactPolicyPath(name string) (string, error) {
 	root := os.Getenv("RUNNER_TEMP")
 	if root == "" {

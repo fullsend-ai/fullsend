@@ -23,7 +23,7 @@ func TestGitLabFixJiraOriginCredentialGate(t *testing.T) {
 	end := strings.Index(body[start:], "\nfullsend run \"${STAGE}\"")
 	require.Greater(t, end, 0)
 	gate := body[start : start+end]
-	for _, status := range []string{"available", "no_origin", "invalid_origin", "unavailable", "malformed", "failed", "two_results", "uppercase", "non_string", "control_chars", "trailing_newline"} {
+	for _, status := range []string{"available", "no_origin", "invalid_origin", "unavailable", "malformed", "failed", "two_results", "space", "uppercase", "non_string", "control_chars", "trailing_newline"} {
 		t.Run(status, func(t *testing.T) {
 			bin := t.TempDir()
 			mock := `#!/bin/sh
@@ -40,6 +40,7 @@ case "$ORIGIN_STATUS" in
   failed) exit 1 ;;
   malformed) echo 'not JSON' ;;
   two_results) printf '{"status":"unavailable"}\n{"status":"available"}\n' ;;
+  space) printf '{"status":"avail able"}\n' ;;
   uppercase) printf '{"status":"Available"}\n' ;;
   non_string) printf '{"status":["available"]}\n' ;;
   trailing_newline) printf '{"status":"available\\n"}\n' ;;

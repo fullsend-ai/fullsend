@@ -262,7 +262,7 @@ func TestRunAgent_DurableHostFileGate(t *testing.T) {
 
 			var out bytes.Buffer
 			err = runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
-				resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+				resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.Error(t, err, "the stub never creates a sandbox")
 			if tc.wantErr != "" {
 				assert.Contains(t, err.Error(), tc.wantErr)

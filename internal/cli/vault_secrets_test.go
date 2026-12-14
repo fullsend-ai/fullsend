@@ -669,7 +669,7 @@ secrets:
 
 			var out bytes.Buffer
 			err = runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-				resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+				resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 			if err == nil {
 				t.Fatal("the stub never creates a sandbox, so runAgent must return an error")
 			}
@@ -742,7 +742,7 @@ secrets:
 func runVaultGitHubAgent(t *testing.T, dir string, out *bytes.Buffer) error {
 	t.Helper()
 	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(out), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(out), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 // Vault-resolved OTLP headers replace the native value and reach the OTLP

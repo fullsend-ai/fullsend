@@ -127,7 +127,7 @@ func TestRunAgent_UnreadableEventFileFailsBeforeProgressLevel(t *testing.T) {
 	var out strings.Builder
 	err := runAgent(context.Background(), "code", dir, t.TempDir(), repoDir, fakeSandboxBinary(t),
 		nil, false, "", "github", filepath.Join(t.TempDir(), "missing.json"), resolveFlags{maxDepth: 10, maxResources: 50},
-		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+		statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reading event file")
 	assert.NotContains(t, out.String(), "Progress log:")

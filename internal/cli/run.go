@@ -490,7 +490,7 @@ func newRunCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			agentName := args[0]
 			printer := ui.New(os.Stdout)
-			return runAgent(cmd.Context(), agentName, fullsendDir, outputBase, targetRepo, fullsendBinary, envFiles, noPostScript, debugFilter, forgeFlag, eventFile, rFlags, sOpts, printer, keepSandbox, oFlags)
+			return runAgent(cmd.Context(), agentName, fullsendDir, outputBase, targetRepo, fullsendBinary, envFiles, noPostScript, debugFilter, forgeFlag, eventFile, rFlags, sOpts, printer, keepSandbox, oFlags, fixJiraDependencies{})
 		},
 	}
 
@@ -522,7 +522,7 @@ func newRunCmd() *cobra.Command {
 	return cmd
 }
 
-func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRepo, fullsendBinary string, envFiles []string, noPostScript bool, debug string, forgeFlag string, eventFile string, rFlags resolveFlags, sOpts statusOpts, printer *ui.Printer, keepSandbox bool, oFlags runOverrideFlags, fixDeps ...fixJiraDependencies) (runErr error) {
+func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRepo, fullsendBinary string, envFiles []string, noPostScript bool, debug string, forgeFlag string, eventFile string, rFlags resolveFlags, sOpts statusOpts, printer *ui.Printer, keepSandbox bool, oFlags runOverrideFlags, fixDeps fixJiraDependencies) (runErr error) {
 	printer.Banner(Version())
 	printer.Blank()
 	printer.Header("Running agent: " + agentName)
@@ -1127,16 +1127,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 	// Look up the live origin with the selected runtime role credential,
 	// before provider creation or harness environment expansion.
-	deps := fixJiraDependencies{
-		newClient: func() (forge.Client, error) { return resolvePostReviewClient(forgePlatform, "", "") },
-		discover:  discoverJiraGatewayURL,
+	deps := fixDeps
+	if deps.newClient == nil {
+		deps.newClient = func() (forge.Client, error) { return resolvePostReviewClient(forgePlatform, "", "") }
 	}
-	if len(fixDeps) > 0 {
-		deps = fixDeps[0]
+	if deps.discover == nil {
+		deps.discover = discoverJiraGatewayURL
 	}
-	var fixProviders runProviderPlan
-	fixOrigin, err := gateFixJiraProvider(ctx, agentName, forgePlatform, filepath.Join(absFullsendDir, "providers"), sOpts.statusNum, rFlags.offline, h, &result, runJiraConn, os.Getenv,
-		deps.newClient, &fixProviders)
+	fixOrigin, fixProviders, err := gateFixJiraProvider(ctx, agentName, forgePlatform, filepath.Join(absFullsendDir, "providers"), sOpts.statusNum, rFlags.offline, h, &result, runJiraConn, os.Getenv,
+		deps.newClient, printer)
 	if err != nil {
 		return err
 	}

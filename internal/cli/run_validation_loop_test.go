@@ -141,7 +141,7 @@ func runValidationLoopAgent(t *testing.T, dir, outputBase, repoDir string) (stri
 	var out strings.Builder
 	err := runAgent(context.Background(), "code", dir, outputBase, repoDir, fakeSandboxBinary(t),
 		nil, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50},
-		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+		statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 	return out.String(), err
 }
 

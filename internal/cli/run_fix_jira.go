@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -36,8 +37,9 @@ type fixJiraOrigin struct {
 	URL    string `json:"url,omitempty"`
 }
 
-// Dependencies belong to this invocation; tests do not replace process-wide
-// HTTP transports or Jira discovery options.
+// fixJiraDependencies belongs to this invocation; tests do not replace
+// process-wide HTTP transports or Jira discovery options. Nil fields use the
+// production defaults.
 type fixJiraDependencies struct {
 	newClient func() (forge.Client, error)
 	discover  jiraGatewayDiscoverer
@@ -149,7 +151,7 @@ func readFixJiraOrigin(body string) fixJiraOrigin {
 	return fixJiraOrigin{Status: "available", Source: "jira", Key: record["key"], URL: record["url"]}
 }
 
-func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, number int, conn jiraConn) fixJiraOrigin {
+func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, number int, conn jiraConn, printer *ui.Printer) fixJiraOrigin {
 	unavailable := fixJiraOrigin{Status: "unavailable"}
 	parts := strings.SplitN(repo, "/", 2)
 	if client == nil || len(parts) != 2 || parts[0] == "" || parts[1] == "" || number <= 0 {
@@ -158,7 +160,14 @@ func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, n
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	pr, err := client.GetPullRequestInfo(ctx, parts[0], parts[1], number)
-	if err != nil || pr == nil {
+	if err != nil {
+		if !errors.Is(err, forge.ErrNotFound) {
+			warnFixJiraFailure(printer, "forge lookup", err)
+		}
+		return unavailable
+	}
+	if pr == nil {
+		warnFixJiraFailure(printer, "forge lookup", errors.New("empty response"))
 		return unavailable
 	}
 	if pr.IsFork || !strings.EqualFold(pr.HeadRepo, repo) || !strings.EqualFold(pr.BaseRepo, repo) {
@@ -172,12 +181,37 @@ func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, n
 	if err != nil {
 		return unavailable
 	}
-	base, _ := url.Parse(strings.TrimRight(configured.BaseURL, "/"))
-	issue, _ := url.Parse(origin.URL)
+	base, err := url.Parse(strings.TrimRight(configured.BaseURL, "/"))
+	if err != nil {
+		return unavailable
+	}
+	issue, err := url.Parse(origin.URL)
+	if err != nil {
+		return unavailable
+	}
 	if !strings.EqualFold(base.Host, issue.Host) || base.Scheme != issue.Scheme || issue.Path != base.Path+"/browse/"+origin.Key {
 		return fixJiraOrigin{Status: "tenant_mismatch"}
 	}
 	return origin
+}
+
+// warnFixJiraFailure reports unexpected failures after the caller has checked
+// operation-specific expected outcomes. Only fixed categories are printed:
+// upstream errors may contain credentials, private endpoints, or response bodies.
+func warnFixJiraFailure(printer *ui.Printer, operation string, err error) {
+	if printer == nil {
+		return
+	}
+	category := "unexpected failure"
+	switch {
+	case errors.Is(err, context.Canceled):
+		category = "request canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		category = "request timed out"
+	case forge.IsTransient(err):
+		category = "transient failure"
+	}
+	printer.StepWarn("Fix Jira " + operation + ": " + category + "; Jira access is disabled")
 }
 
 // runProviderPlan keeps the effective definitions used by the Jira gate and
@@ -214,13 +248,13 @@ func isFixAgent(agent string, h *harness.Harness) bool {
 // providers are removed rather than left ungated.
 func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir string, number int, offline bool, h *harness.Harness,
 	resolved *resolve.ResolveResult, conn jiraConn, getenv func(string) string,
-	newClient func() (forge.Client, error), plans ...*runProviderPlan) (*fixJiraOrigin, error) {
+	newClient func() (forge.Client, error), printer *ui.Printer) (*fixJiraOrigin, runProviderPlan, error) {
 	// Local runs may leave --forge unset; the forge client defaults to GitHub.
 	if platform == "" {
 		platform = repos.ForgeGitHub
 	}
 	if !isFixAgent(agent, h) {
-		return nil, nil
+		return nil, runProviderPlan{}, nil
 	}
 	originSupported := platform == repos.ForgeGitHub || platform == repos.ForgeGitLab
 	declared := make(map[string]struct{}, len(h.Providers))
@@ -232,7 +266,7 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 		var err error
 		local, err = harness.LoadProviderDefs(providersDir, declared)
 		if err != nil {
-			return nil, fmt.Errorf("loading fix provider definitions: %w", err)
+			return nil, runProviderPlan{}, fmt.Errorf("loading fix provider definitions: %w", err)
 		}
 	}
 	resolved.Providers = dedupResolvedProviders(resolved.Providers)
@@ -252,14 +286,16 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 		repo := getenv("REPO_FULL_NAME")
 		if !offline && originSupported && validFixRepo(platform, repo) {
 			client, err := newClient()
-			if err == nil {
+			if err != nil {
+				warnFixJiraFailure(printer, "client initialization", err)
+			} else {
 				if number <= 0 {
 					number, _ = strconv.Atoi(getenv("PR_NUMBER"))
 				}
 				if number <= 0 && platform == repos.ForgeGitLab {
 					number, _ = strconv.Atoi(getenv("MR_NUMBER"))
 				}
-				origin = fetchFixJiraOrigin(ctx, client, repo, number, conn)
+				origin = fetchFixJiraOrigin(ctx, client, repo, number, conn, printer)
 			}
 		}
 	}
@@ -271,10 +307,7 @@ func gateFixJiraProvider(ctx context.Context, agent, platform, providersDir stri
 		all = slices.DeleteFunc(all, func(p harness.ProviderDef) bool { return slices.Contains(names, p.Name) })
 		local = slices.DeleteFunc(local, func(p harness.ProviderDef) bool { return slices.Contains(names, p.Name) })
 	}
-	if len(plans) > 0 && plans[0] != nil {
-		*plans[0] = runProviderPlan{local: local, all: all, resolved: resolved.Providers, shadowed: shadowed}
-	}
-	return &origin, nil
+	return &origin, runProviderPlan{local: local, all: all, resolved: resolved.Providers, shadowed: shadowed}, nil
 }
 
 func (origin *fixJiraOrigin) envLine() string {

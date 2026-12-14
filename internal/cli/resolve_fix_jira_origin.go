@@ -11,6 +11,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/repos"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 var fixRepoSegment = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -31,9 +32,9 @@ func validFixRepo(platform, repo string) bool {
 	return true
 }
 
-// The workflow calls this without Jira credentials, after fix authorization
-// and before forwarding any Jira secrets into the run action. Run rechecks
-// the live description before attaching the provider.
+// newResolveFixJiraOriginCmd resolves eligibility without Jira credentials,
+// after fix authorization and before forwarding Jira secrets into the run
+// action. Run rechecks the live description before attaching the provider.
 func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge.Client, error)) *cobra.Command {
 	newClient := resolvePostReviewClient
 	if len(factories) > 0 {
@@ -56,13 +57,16 @@ func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge
 				return fmt.Errorf("--repo must be in owner/repo format")
 			}
 			origin := fixJiraOrigin{Status: "unavailable"}
+			printer := ui.New(cmd.ErrOrStderr())
 			cfg, err := config.LoadConfig(directory, config.LoadOpts{MissingOK: true})
 			if err == nil {
 				conn := lookupJiraConn(cfg)
 				if _, err := conn.get(); err == nil {
 					client, err := newClient(platform, "", baseURL)
-					if err == nil {
-						origin = fetchFixJiraOrigin(cmd.Context(), client, repo, number, conn)
+					if err != nil {
+						warnFixJiraFailure(printer, "client initialization", err)
+					} else {
+						origin = fetchFixJiraOrigin(cmd.Context(), client, repo, number, conn, printer)
 					}
 				}
 			}

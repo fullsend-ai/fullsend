@@ -34,6 +34,7 @@ func TestFixJiraLookupOldCLIAndMalformedOutput(t *testing.T) {
 		{"bad JSON", "printf '%s' broken", "unavailable"},
 		{"missing status", "printf '%s' '{}'", "unavailable"},
 		{"multiple results", `printf '%s' '{"status":"available"}{"status":"available"}'`, "unavailable"},
+		{"space in status", `printf '%s' '{"status":"avail able"}'`, "unavailable"},
 		{"trailing newline", `printf '%s' '{"status":"available\n"}'`, "unavailable"},
 		{"multiline status", `printf '%s' '{"status":"available\nother=value"}'`, "unavailable"},
 		{"not configured", `printf '%s' '{"status":"not_configured"}'`, "not_configured"},
