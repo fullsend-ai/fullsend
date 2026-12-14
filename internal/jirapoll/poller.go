@@ -963,10 +963,16 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
 			for _, record := range matched {
-				records = append(records, issueRecord{record: record, at: event.UpdatedAt})
+				records = append(records, issueRecord{record: record, at: event.UpdatedAt, eventType: event.Type, labelAction: event.LabelAction})
 			}
 		}
 	}
+
+	// One poll cycle starts at most one run per agent for an issue: a new
+	// issue's synthetic opened event and its request label otherwise
+	// start the same agent twice. Collapsing comes before the cap below,
+	// so a collapsed record takes none of the issue's room.
+	records = collapseIssueRecords(issue.Key, records)
 
 	// One issue contributes at most 250 records and, in the dispatch file,
 	// 768 KB (ADR 0085, Decision item 3). The checkpoint advances past
@@ -988,6 +994,69 @@ func deduplicate(events []JiraEvent) []JiraEvent {
 		unique = append(unique, event)
 	}
 	return unique
+}
+
+// dispatchTarget identifies the run a dispatch record starts.
+type dispatchTarget struct {
+	agent, role, sourceRepo string
+}
+
+// collapseIssueRecords keeps at most one of the records one issue produced
+// this cycle for each agent, role and source repository, so that several
+// events of the issue (a new issue's synthetic opened event and its request
+// label, say) start one run, not one each. The record kept is one whose
+// event added a label, because the run removes the Jira request label only
+// for that event (removeJiraRequestLabel in internal/cli); among equals it
+// is the one whose event is latest, then the later one in records. A record
+// produced by a comment is never collapsed. The records kept stay in the
+// order given, and one line names each agent with records collapsed.
+func collapseIssueRecords(issueKey string, records []issueRecord) []issueRecord {
+	survivor := make(map[dispatchTarget]int)
+	collapsed := make(map[string]int) // agent → records collapsed
+	for i, r := range records {
+		if r.eventType == "comment_added" {
+			continue
+		}
+		target := dispatchTarget{r.record.Agent, r.record.Role, r.record.SourceRepo}
+		j, ok := survivor[target]
+		if !ok {
+			survivor[target] = i
+			continue
+		}
+		collapsed[r.record.Agent]++
+		if preferRecord(r, records[j]) {
+			survivor[target] = i
+		}
+	}
+	if len(collapsed) == 0 {
+		return records
+	}
+
+	kept := make([]issueRecord, 0, len(records))
+	for i, r := range records {
+		target := dispatchTarget{r.record.Agent, r.record.Role, r.record.SourceRepo}
+		if r.eventType == "comment_added" || survivor[target] == i {
+			kept = append(kept, r)
+		}
+	}
+	var counts []string
+	for _, agent := range slices.Sorted(maps.Keys(collapsed)) {
+		counts = append(counts, fmt.Sprintf("%s (%d)", agent, collapsed[agent]))
+	}
+	log.Printf("%s: collapsed duplicate dispatch records this cycle, one run per agent for an issue: %s", issueKey, strings.Join(counts, ", "))
+	return kept
+}
+
+// preferRecord reports whether collapseIssueRecords keeps a, which comes
+// later in the issue's records, over b: a's event added a label and b's did
+// not, or both or neither did and a's event is not older than b's.
+func preferRecord(a, b issueRecord) bool {
+	aAdded := a.eventType == "label_changed" && a.labelAction == "added"
+	bAdded := b.eventType == "label_changed" && b.labelAction == "added"
+	if aAdded != bAdded {
+		return aAdded
+	}
+	return !a.at.Before(b.at)
 }
 
 // filterBotEvents removes events from bot accounts, including the
