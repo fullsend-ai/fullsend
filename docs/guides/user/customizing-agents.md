@@ -115,7 +115,17 @@ validation_loop:
   schema: schemas/my-custom-schema.json
 ```
 
-Setting `validation_loop.preflight_check` swaps the dependency probe. It runs in a minimal, credential-safe environment, and an out-of-scope `${VAR}` reference fails the run before the probe executes. See the [harness reference](../../reference/harness-reference.md) for the full contract.
+Setting a top-level `preflight_check` adds an early dependency gate on top of
+the harness:
+
+1. Set `preflight_check` as a top-level harness field with the probe command.
+2. The command runs once per run, before `pre_script` and sandbox creation.
+3. During migration, an inherited nested `validation_loop.preflight_check`
+   still runs after the top-level gate. The nested field is deprecated:
+   `fullsend lint` warns and names the top-level replacement.
+
+See the [harness reference](../../reference/harness-reference.md) for the full
+contract, including the command form, its environment, and failure behavior.
 
 ### What you can override
 
@@ -379,7 +389,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends rustc \
 ```
 
 Use `ghcr.io/fullsend-ai/fullsend-code:latest` as the parent instead when you
-also need the Go toolchain. Pin the parent tag to a digest before CI use.
+also need the toolchains it adds (Go, a JDK and Maven, Kerberos headers for
+Python C extensions, ruff and mypy). Pin the parent tag to a digest before CI use.
 
 The published images run as the non-root `sandbox` user. If your image
 switches to `USER root` to install packages, switch back with `USER sandbox`
@@ -400,10 +411,11 @@ pulled with the job's `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`.
 On Claude and pi runs the sandbox already has `/sandbox/workspace/bin` on its
 `PATH`, after the image's own directories. A file there adds a command; it
 does not replace a command the image already provides, such as `git`,
-`python3` or `node`. Codex and OpenCode runs restore the `PATH` from before
-the workspace `.env` is read, so `/sandbox/workspace/bin` is not on the codex
-or OpenCode agent's `PATH`; call the script by its absolute path there. To make a script
-available as a command on Claude and pi runs, drop it there:
+`python3` or `node`. Codex restores the `PATH` from before the workspace `.env`
+is read, so call scripts by their absolute path there. OpenCode Bash tool calls
+append `/sandbox/workspace/bin` to a fixed trusted system path, but do not
+inherit `.env.d` PATH additions. To make a script available as a command on
+Claude and pi runs, drop it there:
 
 1. Create your script (e.g. `scripts/my-tool.sh`):
 
@@ -430,7 +442,7 @@ fails with `dest "..." is reserved for the runner` when a `dest` is one of:
 - `/sandbox/workspace/bin/` followed by `claude`, `codex`, `pi`, `opencode`,
   `fullsend` or `fullsend-check-output`
 - anything under `/sandbox/claude-config`, `/sandbox/codex-config`,
-  `/sandbox/pi-config`, `/sandbox/workspace/.fullsend`,
+  `/sandbox/pi-config`, `/sandbox/opencode-config`, `/sandbox/workspace/.fullsend`,
   `/sandbox/workspace/.security`, `/sandbox/.venv` or `/sandbox/go/bin`
 
 `dest` must also be an absolute path under `/sandbox/` or `/tmp/` with no `..`

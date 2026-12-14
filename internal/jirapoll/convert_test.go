@@ -23,6 +23,9 @@ func TestToNormalizedEvent_MatchesFixture(t *testing.T) {
 		t.Fatalf("unmarshal fixture: %v", err)
 	}
 
+	// The commenter is a project Developer, but a comment starts no agent on
+	// Jira (ADR 0096), so it needs no role and the fixture's actor.role is
+	// none.
 	p := &Poller{
 		opts: Options{
 			TargetRepo:  "acme/platform",
@@ -554,8 +557,8 @@ func TestToNormalizedEvent_IsEntityAssignee(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ne := p.toNormalizedEvent(tc.event)
-			if ne.Actor.Role != normevent.RoleWrite {
-				t.Errorf("actor.role = %q, want write", ne.Actor.Role)
+			if ne.Actor.Role != normevent.RoleNone {
+				t.Errorf("actor.role = %q, want none (a comment needs no role)", ne.Actor.Role)
 			}
 			if ne.Actor.IsEntityAuthor != tc.wantAuthor {
 				t.Errorf("actor.is_entity_author = %v, want %v", ne.Actor.IsEntityAuthor, tc.wantAuthor)
@@ -936,10 +939,10 @@ func TestResolveRole_ExternalActor(t *testing.T) {
 
 	// Actor not in membership map should resolve to "external".
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ-123",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "unknown-user",
 			AccountType: "atlassian",
 		},
@@ -993,10 +996,10 @@ func TestResolveRole_CrossProjectFailsClosed(t *testing.T) {
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ2-7",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "dev-user",
 			AccountType: "atlassian",
 		},
@@ -1021,10 +1024,10 @@ func TestResolveRole_SameProjectSucceeds(t *testing.T) {
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ1-7",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "dev-user",
 			AccountType: "atlassian",
 		},
@@ -1048,10 +1051,10 @@ func TestResolveRole_AdminActor(t *testing.T) {
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ-123",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "admin-user",
 			AccountType: "atlassian",
 		},

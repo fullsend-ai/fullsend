@@ -221,11 +221,10 @@ cross-field equality.
 
 For `comment_added`, adapters extract `command` and `instruction` from the
 **raw** comment body before applying the 4096-character truncation stored in
-`comment.body` (a `/fs-*` command body is exempt on the GitLab target: the
-Jira source carries it whole past the cap there so the dispatch door can
-measure and refuse it, while the GitHub target keeps the cap for command
-bodies too — its transport has no chunk budget; JSON Schema `maxLength` counts
-Unicode code points). This keeps slash-command routing and
+`comment.body` (on the GitLab target the Jira source carries a `/fs-*` command
+body whole past the cap, while the GitHub target keeps the cap for command
+bodies too: see [Jira poll adapter](jira-poll-adapter.md); JSON Schema
+`maxLength` counts Unicode code points). This keeps slash-command routing and
 fix instructions intact even when the stored body is truncated for transport.
 
 This moves instruction extraction from downstream workflow steps (e.g.
@@ -586,10 +585,9 @@ as a full NormalizedEvent. Both forms carry the note body at
 the `/fs-fix` instruction and the retro comment.
 
 A body that starts with `/fs-` is carried untruncated through this door, and
-dispatch fails closed when the payload exceeds the chunk budget; the
-Jira-sourced GitHub target keeps the 4096-code-point adapter cap for command
-bodies instead, its transport having no chunk budget. Any other body is bounded to 270
-Unicode code points, with a truncation marker appended when it is cut. The
+dispatch fails closed when the payload exceeds the chunk budget. Any other
+body is bounded to 270 Unicode code points, with a truncation marker appended
+when it is cut. The
 bound came down from the 800 of earlier releases. The chunk budget is the sum
 of every attacker-controlled field plus the config: an escape-heavy body, a
 full labels bound and maximal — separately bounded — branch refs,
@@ -614,7 +612,7 @@ GitLab is a normative v1 source system ([gitlab-implementation.md](../../../prob
 | MR events | Cron-polled MR or `gitlab-webhook` `merge_request` payload → `entity.kind: change_proposal`. The webhook fast path accepts only the `open`, `merge`, and `close` actions; see [GitLab webhook transition provenance](#gitlab-webhook-transition-provenance-gitlab-webhook) (native `merge_request_event` CI dispatch removed in [#7322](https://github.com/fullsend-ai/fullsend/issues/7322); see [ADR 0067](../../../ADRs/0067-gitlab-cron-polling-event-dispatch.md) and [ADR 0125](../../../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md)) |
 | Issue opened | Cron poll (`created_at` > both the discovery watermark and a persisted installation cutoff, `state == "opened"`) → `entity.kind: work_item`, `transition.kind: opened`; backstop for a missed webhook delivery, keyed like the webhook's issue open so a delivered webhook is not dispatched twice. The cutoff is set when install/converge seeds the events branch, falling back to the start of the first events poll when none is persisted; it is persisted once and independent of the watermark, so an issue created before installation is never recovered. |
 | MR opened | Cron poll (`created_at` > watermark) → `transition.kind: opened` (review) |
-| MR pushed | Cron poll (`state == "opened"`, the version that introduced the current head replaced a different head, version `created_at` > watermark) → `transition.kind: synchronized` (review); keyed on the head SHA so a head is dispatched once; the actor is the MR author because diff versions record no pusher, so fork MRs are not dispatched (re-review a fork MR with `/fs-review`, the only slash command the router accepts on fork MRs) |
+| MR pushed | Cron poll (`state == "opened"`, the version that introduced the current head replaced a different head, version `created_at` > watermark) → `transition.kind: synchronized` (review); keyed on the head SHA so a head is dispatched once; the actor is the MR author because diff versions record no pusher, so fork MRs are not dispatched (re-review a fork MR with `/fs-review`, the only agent-dispatching slash command the router accepts on fork MRs; the `/fs-fix-stop` control command is also accepted — it applies the `fullsend-no-fix` label and needs no origin metadata) |
 | MR merge | Cron poll (`merged_at` > watermark) → `transition.kind: merged` (retro; GitLab merge and close are distinct events) |
 | MR closed (unmerged) | Cron poll (`closed_at` > watermark, `merged_at` empty) → `transition.kind: closed` (retro) |
 | Notes | `note` → `transition.kind: comment_added` |

@@ -340,7 +340,7 @@ change attribution can retain it for host-side diagnostics, but binds its CEL
 can attribute selected field changes when its relevant history is complete;
 the issue and comment property read APIs return keys and values without a
 writer, so a property needs independent trusted provenance before becoming an
-actionable known CEL value. Fullsend's operational lock, checkpoint, and
+actionable known CEL value. Fullsend's operational write-check, checkpoint, and
 comment-marker properties stay in host-side coordination state by default;
 their API visibility does not establish trustworthy authorship or a dispatch
 grant.

@@ -55,7 +55,7 @@ An older fullsend binary cannot reject a `schema_version` field it does not reco
 
 ## Consequences
 
-- Authors get a documented field-type contract; the "path vs command" ambiguity is resolved at the schema level. Machine-checking arrives with the `Harness.Lint()` type-flagging rule, which is not yet implemented.
+- Authors get a documented field-type contract; the "path vs command" ambiguity is resolved at the schema level. Machine-checking arrives with the `Harness.Lint()` type-flagging rule, which is not yet implemented. *(Now implemented for path-typed fields: `Harness.Lint()` flags values that are not path-shaped at SeverityError; see [#8723](https://github.com/fullsend-ai/fullsend/issues/8723).)*
 - Backward compatible: harnesses without `schema_version` are treated as version 1 by version-aware loaders; invalid or unsupported versions fail load before composition.
 - A `schema_version` bump is required for an incompatible field-type change and must update `harness-fields.md` in the same change. Backward-compatible field additions do not require a bump; this ADR does not set the versioning policy for other kinds of breaking schema change.
 - fullsend stays the sole owner of harness interpretation; agents authors consume the published contract rather than reverse-engineering Go code.

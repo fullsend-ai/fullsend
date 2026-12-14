@@ -56,9 +56,9 @@ func newProjectRolesClient() *projectRolesClient {
 	}
 }
 
-func (c *projectRolesClient) SearchIssues(ctx context.Context, jql string, limit int) ([]jira.Issue, error) {
+func (c *projectRolesClient) SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
 	c.searchCalls++
-	return c.mockClient.SearchIssues(ctx, jql, limit)
+	return c.mockClient.SearchIssues(ctx, jql, limit, properties...)
 }
 
 func (c *projectRolesClient) GetProjectRoleActors(_ context.Context, project string) (map[string]jira.ProjectRoleActors, error) {
@@ -104,7 +104,7 @@ func TestSearchJQL(t *testing.T) {
 		{
 			name:     "one project, default predicate",
 			projects: []string{"PROJ"},
-			want:     `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`,
+			want:     `project = "PROJ" AND (statusCategory != Done)`,
 		},
 		{
 			name:     "one project, configured predicate with ORDER BY",
@@ -224,8 +224,8 @@ func TestRun_InvalidScopeMakesNoJiraRequest(t *testing.T) {
 }
 
 // TestRun_TwoProjectsShareOneSearch: the set is searched once, scoped to
-// both projects, so M and the pagination budget apply across the set and
-// N selects across it.
+// both projects and to the backfill window, with no row limit, and every
+// active issue of the set is processed in the search's order.
 func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newProjectRolesClient()
@@ -241,8 +241,6 @@ func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
 		JQL:          `labels = x OR project = OTHER ORDER BY created ASC`,
-		M:            3,
-		N:            2,
 	})
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -250,22 +248,22 @@ func TestRun_TwoProjectsShareOneSearch(t *testing.T) {
 	if mc.searchCalls != 1 {
 		t.Errorf("SearchIssues called %d times, want once for the whole set", mc.searchCalls)
 	}
-	if mc.lastLimit != 3 {
-		t.Errorf("SearchIssues limit = %d, want M = 3 across the set", mc.lastLimit)
+	if mc.lastLimit != 0 {
+		t.Errorf("SearchIssues limit = %d, want 0: no row limit across the set", mc.lastLimit)
 	}
-	if want := `project in ("ALPHA", "BETA") AND (labels = x OR project = OTHER) ORDER BY created ASC`; mc.lastQuery != want {
+	if want := `(project in ("ALPHA", "BETA") AND (labels = x OR project = OTHER)) AND updated >= "-24h" ORDER BY created ASC`; mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
-	// N = 2 issues of the 3 candidates are processed: each processed issue
-	// gets its lastCheck read under the lock.
-	locked := 0
+	// Every issue of the set is processed: each gets its write-check
+	// property.
+	processed := 0
 	for _, key := range []string{"ALPHA-1", "BETA-1", "ALPHA-2", "BETA-2", "ALPHA-3"} {
 		if _, ok := mc.properties[key]; ok {
-			locked++
+			processed++
 		}
 	}
-	if locked > 2 {
-		t.Errorf("%d issues were processed, want at most N = 2 across the set", locked)
+	if processed != 5 {
+		t.Errorf("%d issues were processed, want all 5 across the set", processed)
 	}
 }
 
@@ -277,20 +275,16 @@ func TestRun_MixedProjectRoleResolution(t *testing.T) {
 	mc.rosters["ALPHA"] = map[string]string{"dev": "Developers"}
 	mc.rosters["BETA"] = map[string]string{"dev": "Viewers", "lead": "Administrators"}
 	mc.searchResult = []jira.Issue{
-		multiProjectIssue("1", "ALPHA-1", now),
-		multiProjectIssue("2", "BETA-1", now),
-		multiProjectIssue("3", "ALPHA-2", now),
+		openedBy(multiProjectIssue("1", "ALPHA-1", now), "dev"),
+		openedBy(multiProjectIssue("2", "BETA-1", now), "dev"),
+		openedBy(multiProjectIssue("3", "ALPHA-2", now), "lead"),
 	}
-	mc.comments["ALPHA-1"] = []jira.Comment{authTestComment("10", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["BETA-1"] = []jira.Comment{authTestComment("20", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["ALPHA-2"] = []jira.Comment{authTestComment("30", "lead", "/fs-code go", now.Add(-10*time.Minute))}
 
 	m := newGateMatcher(harnessdispatch.AuthOptions{})
 	p := newTestPoller(mc, m, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
-		N:            50,
 	})
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -323,17 +317,14 @@ func TestRun_ProjectRosterFailureFailsClosedThenRetries(t *testing.T) {
 	mc.rosters["BETA"] = map[string]string{"dev": "Developers"}
 	mc.rosterErr["BETA"] = errAdminOnly
 	mc.searchResult = []jira.Issue{
-		multiProjectIssue("1", "ALPHA-1", now),
-		multiProjectIssue("2", "BETA-1", now),
+		openedBy(multiProjectIssue("1", "ALPHA-1", now), "dev"),
+		openedBy(multiProjectIssue("2", "BETA-1", now), "dev"),
 	}
-	mc.comments["ALPHA-1"] = []jira.Comment{authTestComment("10", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["BETA-1"] = []jira.Comment{authTestComment("20", "dev", "/fs-code go", now.Add(-10*time.Minute))}
 
 	opts := Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
-		N:            50,
 	}
 	p := newTestPoller(mc, newGateMatcher(harnessdispatch.AuthOptions{}), opts)
 	err := p.Run(context.Background())
@@ -396,7 +387,6 @@ func TestRun_DuplicateCanonicalIssueProcessedOnce(t *testing.T) {
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
-		N:            50,
 	})
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)

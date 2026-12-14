@@ -11,6 +11,8 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/repos"
+	"github.com/fullsend-ai/fullsend/internal/sticky"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 const reviewSkipMarker = "<!-- fullsend:review-skip -->"
@@ -65,7 +67,9 @@ func newReviewDedupCmd() *cobra.Command {
 			result := decideReviewDedup(cmd.Context(), client, owner, repoName, pr, appSet, appClientID)
 			writeReviewDedupOutput(cmd, result)
 			if publish && result.Skip {
-				if err := publishReviewSkip(cmd.Context(), client, owner, repoName, pr, result.PriorURL); err != nil {
+				// Progress goes to stderr: stdout carries the key=value
+				// lines the workflow parses.
+				if err := publishReviewSkip(cmd.Context(), client, owner, repoName, pr, result.PriorURL, ui.New(cmd.ErrOrStderr())); err != nil {
 					fmt.Fprintln(cmd.ErrOrStderr(), "::warning::Could not publish review skip note; running review")
 					fmt.Fprintln(cmd.OutOrStdout(), "skipped=false")
 					return nil
@@ -228,6 +232,11 @@ func latestVerifiedReviewComment(comments []forge.IssueComment, owner, appSet, a
 
 func reviewHashAndHead(body string) (string, string) {
 	section := body
+	// Read-side shim: reviews posted by pre-#9334 CLIs folded prior
+	// results below a sticky:history-start sentinel; the diff-hash and
+	// head markers to compare live in the current section above it. The
+	// machinery that wrote the sentinel is gone (#9517) — keep reading
+	// it until those review comments have aged out of open PRs.
 	if idx := strings.Index(section, "<!-- sticky:history-start -->"); idx >= 0 {
 		section = section[:idx]
 	}
@@ -294,16 +303,22 @@ func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head, c
 }
 
 // publishReviewSkip posts a new skip note at the end of the thread for every
-// skipped review, like every other posting door; it never lists comments,
-// resolves the posting identity, or updates an earlier note in place.
-func publishReviewSkip(ctx context.Context, client forge.Client, owner, repo string, pr int, priorURL string) error {
+// skipped review, like every other posting door; it never updates an earlier
+// note in place. Once the note is posted, the poster's earlier skip notes are
+// minimized as outdated (#9957), best effort: a failure there is logged to
+// printer and the skip still counts as published.
+func publishReviewSkip(ctx context.Context, client forge.Client, owner, repo string, pr int, priorURL string, printer *ui.Printer) error {
 	body := reviewSkipMarker + "\nFullsend skipped this synchronize review because the effective diff is unchanged from the previous approved review"
 	if priorURL != "" {
 		body += " (" + priorURL + ")"
 	}
 	body += ". No new review findings were generated."
-	_, err := client.CreateIssueComment(ctx, owner, repo, pr, body)
-	return err
+	created, err := client.CreateIssueComment(ctx, owner, repo, pr, body)
+	if err != nil {
+		return err
+	}
+	sticky.MinimizeSuperseded(ctx, client, owner, repo, pr, reviewSkipMarker, created, printer)
+	return nil
 }
 
 // supersedeReviewSkip edits the bot's earlier skip notes in place — unlike

@@ -339,9 +339,10 @@ if [[ "${status}" == "ok" ]]; then
   # change, has no effect: the all-clear is posted as a new comment at the
   # end of the thread, following any earlier findings. It is passed only
   # when the runner's CLI still lists it: a fullsend pinned between #6966
-  # and this change honours it (the all-clear replaces the earlier
-  # findings comment instead of stacking collapsed history blocks), while
-  # a CLI that has removed the flag must never see it — this script is
+  # and #9399 honours it (the all-clear replaces the earlier findings
+  # comment instead of stacking collapsed history blocks); from #9399 until
+  # this change it is still listed but a warned no-op. A CLI that has
+  # removed the flag must never see it — this script is
   # rendered once into each repository and never regenerated, and an
   # unknown flag would fail the run under `set -euo pipefail`. With no
   # comment in the result the all-clear is the summary alone.

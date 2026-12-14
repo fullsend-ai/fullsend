@@ -41,7 +41,7 @@ func TestJiraPollStepConfig_ReachesTargetRepoRefusal(t *testing.T) {
 	settings, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
 
-	_, err = validateJiraPollArgs(settings, "test-org/..", filepath.Join(t.TempDir(), "dispatches.json"), dir)
+	_, err = validateJiraPollArgs(settings, "test-org/..", filepath.Join(t.TempDir(), "dispatches.json"), dir, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must not contain '..'")
 }

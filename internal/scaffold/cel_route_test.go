@@ -1,9 +1,13 @@
 package scaffold
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -778,7 +782,7 @@ func TestReviewDedupWorkflowGlue(t *testing.T) {
 // TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings runs the route
 // job's yq "Validate agents config" step: an entry without a source is valid
 // when it sets any setting config.AgentEntry.HasSettings counts, including
-// trigger (the review routing opt-in) and subagents.
+// trigger (the review routing opt-in), subagents, and entities bindings.
 func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	requireYQ(t)
 	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
@@ -789,6 +793,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	}{
 		{"trigger only", "agents:\n  - name: review\n    trigger: >-\n      event.transition.kind == \"comment_added\"\n", false},
 		{"subagents only", "agents:\n  - name: review\n    subagents:\n      default: sonnet\n", false},
+		{"entities only", "agents:\n  - name: code\n    entities:\n      source: [jira]\n      target: [native]\n", false},
 		{"model only", "agents:\n  - name: triage\n    model: opus\n", false},
 		{"name only", "agents:\n  - name: review\n", true},
 		{"unquoted boolean trigger", "agents:\n  - name: review\n    trigger: false\n", false},
@@ -798,6 +803,8 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		{"harness block as an alias", "agents:\n  - name: code\n    harness: &blk\n      timeout_minutes: 90\n  - name: fix\n    harness: *blk\n", false},
 		{"empty harness block", "agents:\n  - name: review\n    harness: {}\n", true},
 		{"null harness block", "agents:\n  - name: review\n    harness: ~\n", true},
+		{"empty entities block", "agents:\n  - name: code\n    entities: {}\n", true},
+		{"null entities block", "agents:\n  - name: code\n    entities: ~\n", true},
 		{"name only beside a bad merge key", "x: &s hello\nother:\n  <<: *s\nagents:\n  - name: review\n", true},
 	}
 	run := func(t *testing.T, base, config string) (string, error) {
@@ -820,6 +827,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -835,6 +843,9 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
+		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
+		{"base empty entities block", "agents:\n  - name: lint\n    entities: {}\n", nameOnly, true},
+		{"base null entities block", "agents:\n  - name: lint\n    entities: ~\n", nameOnly, true},
 		{"base source as a string", "agents:\n  - harness/lint.yaml\n", nameOnly, false},
 		{"base source in a map", "agents:\n  - source: https://example.com/harness/Lint.yaml#sha256=abc\n", nameOnly, false},
 		{"base turns the agent off", "agents:\n  - name: lint\n    enabled: false\n", nameOnly, false},
@@ -847,6 +858,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -864,6 +876,92 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		require.NoError(t, err, "%s", out)
 		assert.Contains(t, out, "::warning::yq failed reading agent entries from config.base.yaml")
 	})
+}
+
+// TestValidateAgentsConfigStepTracksHasSettingsFields prevents the Route
+// workflow's yq precheck from drifting when AgentEntry.HasSettings gains a
+// new setting. The workflow must stay lightweight because it runs before the
+// dispatch CLI is installed, so parity is enforced by this repository test.
+func TestValidateAgentsConfigStepTracksHasSettingsFields(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", "internal", "config", "config.go"))
+	require.NoError(t, err)
+	file, err := parser.ParseFile(token.NewFileSet(), "config.go", content, 0)
+	require.NoError(t, err)
+
+	structFields := map[string]string{}
+	var hasSettings *ast.FuncDecl
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.TypeSpec:
+			if n.Name.Name != "AgentEntry" {
+				return true
+			}
+			st, ok := n.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, field := range st.Fields.List {
+				if len(field.Names) == 0 || field.Tag == nil {
+					continue
+				}
+				tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
+				yamlName := strings.Split(tag.Get("yaml"), ",")[0]
+				if yamlName != "" && yamlName != "-" {
+					structFields[field.Names[0].Name] = yamlName
+				}
+			}
+		case *ast.FuncDecl:
+			if n.Name.Name == "HasSettings" {
+				hasSettings = n
+			}
+		}
+		return true
+	})
+	require.NotNil(t, hasSettings)
+	require.Len(t, hasSettings.Recv.List, 1)
+	require.Len(t, hasSettings.Recv.List[0].Names, 1)
+	receiver := hasSettings.Recv.List[0].Names[0].Name
+
+	settings := map[string]bool{}
+	hasHarnessBlocks := false
+	ast.Inspect(hasSettings.Body, func(node ast.Node) bool {
+		selector, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if selector.Sel.Name == "HarnessBlocks" {
+			hasHarnessBlocks = true
+		}
+		base, ok := selector.X.(*ast.Ident)
+		if !ok || base.Name != receiver {
+			return true
+		}
+		if yamlName, ok := structFields[selector.Sel.Name]; ok {
+			settings[yamlName] = true
+		}
+		return true
+	})
+	if hasHarnessBlocks {
+		settings["harness"] = true
+	}
+	require.NotEmpty(t, settings)
+
+	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
+	checks := make(map[string]string, 2)
+	for _, marker := range []string{"BAD_SOURCE=$(yq", "BASE_ENTRIES=$(yq"} {
+		start := strings.Index(script, marker)
+		require.GreaterOrEqual(t, start, 0, "Route precheck must define %s", marker)
+		end := strings.IndexByte(script[start:], '\n')
+		if end < 0 {
+			end = len(script) - start
+		}
+		checks[marker] = script[start : start+end]
+	}
+	for yamlName := range settings {
+		for marker, expression := range checks {
+			assert.Contains(t, expression, "."+yamlName, "%s must account for AgentEntry.HasSettings field %q", marker, yamlName)
+		}
+	}
 }
 
 // TestCELRouteSanitizerCopiesMatch keeps the gha_text copies in the CEL

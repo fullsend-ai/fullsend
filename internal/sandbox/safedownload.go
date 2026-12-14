@@ -407,7 +407,7 @@ func sanitizeDownload(localDir string, snapshot RepositorySnapshot) error {
 		if trustedStore(trusted, relKey, gitDir, absLocal) {
 			continue
 		}
-		if err := restoreTrustedShallowAt(gitDir, shallowState{}); err != nil {
+		if err := restoreTrustedShallowAt(filepath.Dir(absLocal), gitDir, shallowState{}, ""); err != nil {
 			return fmt.Errorf("reconciling module store %s: %w", relKey, err)
 		}
 	}
@@ -886,15 +886,7 @@ func runBoundedGit(cwd, gitDir string, stdin []byte, args ...string) ([]byte, er
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = cwd
-	// Inherited Git selectors and tracing are omitted, and global and system
-	// config are disabled so repository config is the only config source.
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"LC_ALL=C",
-		"TMPDIR=" + os.TempDir(),
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-	}
+	cmd.Env = isolatedGitEnv()
 	cmd.WaitDelay = time.Second
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -913,6 +905,19 @@ func runBoundedGit(cwd, gitDir string, stdin []byte, args ...string) ([]byte, er
 		return nil, fmt.Errorf("git %s: %w", gitSubcommand(args), runErr)
 	}
 	return stdout.Bytes(), nil
+}
+
+// isolatedGitEnv is the environment for host Git run by the sanitizer.
+// Inherited Git selectors and tracing are omitted, and global and system
+// config are disabled so repository config is the only config source.
+func isolatedGitEnv() []string {
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"LC_ALL=C",
+		"TMPDIR=" + os.TempDir(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	}
 }
 
 // gitSubcommand returns the command name for error messages, skipping global
@@ -1118,7 +1123,9 @@ func removeReplacementRefs(cwd, gitDir string) error {
 // A checkout input must come back a checkout, because a plain output could
 // resolve Git metadata through a parent repository on later host use. The
 // root .git/shallow is replaced with the state captured from the host before
-// upload, so the sandbox cannot introduce or narrow that boundary.
+// upload, or with a host-built deepened boundary whose new cutoffs are
+// verified ancestors of the trusted ones, so the sandbox cannot introduce an
+// arbitrary boundary or narrow it.
 func sanitizeAndRestore(stagingDir string, snapshot RepositorySnapshot) error {
 	if err := sanitizeDownload(stagingDir, snapshot); err != nil {
 		return err
@@ -1136,7 +1143,7 @@ func sanitizeAndRestore(stagingDir string, snapshot RepositorySnapshot) error {
 	if snapshot.isCheckout && plain {
 		return rejectRepository(fmt.Errorf("downloaded directory %s is a plain directory, but the input repository was a git checkout; a checkout input must remain a git checkout", stagingDir))
 	}
-	return restoreTrustedShallow(stagingDir, snapshot.shallow)
+	return restoreTrustedShallow(stagingDir, snapshot.shallow, snapshot.format.objectFormat)
 }
 
 // safeDownloadAttempts is the number of full download attempts
