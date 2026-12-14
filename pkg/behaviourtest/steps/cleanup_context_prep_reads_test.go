@@ -15,17 +15,18 @@ import (
 )
 
 // Acceptance tests for #10369: the cleanup bound (cleanupContextTimeout)
-// must cover the whole cleanup, preparatory forge reads included. Today
-// the helpers that prepare the guarded mutations still read the repo
-// config on context.Background(), so a forge that blocks a config read
-// until its context is cancelled holds the After hook past its ceiling.
+// must cover the whole cleanup, preparatory forge reads included. Before
+// this change the helpers that prepare the guarded mutations read the
+// repo config on context.Background(), so a forge that blocks a config
+// read until its context is cancelled held the After hook past its
+// ceiling — the regression this file pins.
 //
 // blockingCleanupSCM is the shared fixture: a forge whose config read
 // (GetFileContent) blocks until the context it was given is done and
 // then fails with that context's error. A read on the cleanup context
 // unblocks exactly when the ceiling cuts it; a read on
-// context.Background(), as the preparatory reads do today, never
-// returns — the hang the criteria describe.
+// context.Background(), as the preparatory reads did before this
+// change, never returns — the hang the criteria describe.
 
 // blockingCleanupSCM wraps fakeCleanupSCM so every config read blocks
 // until its context is done. Every other scm.Driver method keeps
@@ -55,12 +56,16 @@ func expiredCleanupContext(t *testing.T) context.Context {
 }
 
 // assertPrepReadAbortsOnDoneCtx runs call — a cleanup helper with a
-// preparatory config read behind it — on the expired cleanup context.
-// The helper must return promptly with the context's error: the
-// blocked forge read only ever returns to a cancelled context, so a
-// helper that stays away is reading on a context that is never
-// cancelled (today's context.Background()).
-func assertPrepReadAbortsOnDoneCtx(t *testing.T, name string, call func(ctx context.Context) error) {
+// preparatory config read behind it — on the expired cleanup context,
+// against the blocking forge the helper reads through. The helper must
+// return promptly with the context's error: the blocked forge read
+// only ever returns to a cancelled context, so a helper that stays
+// away is reading on a context that is never cancelled (the pre-fix
+// context.Background()). It must also commit nothing: a preparatory
+// read cut on the cleanup context fails its guarded step before any
+// mutation, so a commit on the way out means the helper ignored its
+// context's error.
+func assertPrepReadAbortsOnDoneCtx(t *testing.T, name string, scm *blockingCleanupSCM, call func(ctx context.Context) error) {
 	t.Helper()
 	ctx := expiredCleanupContext(t)
 	done := make(chan error, 1)
@@ -69,6 +74,8 @@ func assertPrepReadAbortsOnDoneCtx(t *testing.T, name string, call func(ctx cont
 	case err := <-done:
 		require.ErrorIs(t, err, context.DeadlineExceeded,
 			"%s must abort its preparatory config read with the cleanup context's error", name)
+		assert.False(t, scm.commitFileCalled,
+			"%s must not commit after its preparatory read was cut", name)
 	case <-time.After(2 * time.Second):
 		t.Fatalf("%s did not return on the expired cleanup context: its preparatory forge read hung, so it still reads on a context that is never cancelled", name)
 	}
@@ -122,7 +129,7 @@ func TestCleanupScenario_ReturnsWithinBoundWhenPreparatoryForgeReadsHang(t *test
 	elapsed := requireCompletesWithin(t, "CleanupScenario", 2*time.Second, func() {
 		CleanupScenario(context.Background(), w)
 	})
-	assert.Less(t, elapsed, time.Second, "the hanging preparatory read is cut at the ceiling, not waited out")
+	assert.Less(t, elapsed, time.Second, "a hung preparatory read would hold cleanup past this hang ceiling; the cut itself is pinned by the deadline-exceeded log asserted below")
 	assert.False(t, scm.commitFileCalled, "a cleanup cut at its ceiling must not commit anything")
 	joined := strings.Join(logs, "\n")
 	assert.Contains(t, joined, "deactivate kill switch", "the cut kill-switch preparatory read is logged as a failed cleanup step")
@@ -157,7 +164,7 @@ func TestCleanupScenario_ReactionProbeCutByCleanupContextCeiling(t *testing.T) {
 	elapsed := requireCompletesWithin(t, "CleanupScenario", 2*time.Second, func() {
 		CleanupScenario(context.Background(), w)
 	})
-	assert.Less(t, elapsed, time.Second, "the blocked probe read is cut at the ceiling, not waited out")
+	assert.Less(t, elapsed, time.Second, "a blocked probe read would hold cleanup past this hang ceiling; the cut itself is pinned by the recorded read in TestCleanupScenario_ReactionProbeReadRunsAndIsCutAtTheCeiling")
 	assert.False(t, scm.commitFileCalled, "the cut probe reads as no-reactions before any disable commit")
 }
 
@@ -169,13 +176,14 @@ func TestCleanupScenario_ReactionProbeCutByCleanupContextCeiling(t *testing.T) {
 func TestDisableReactionNotifications_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 	t.Parallel()
 
+	scm := &blockingCleanupSCM{&fakeCleanupSCM{}}
 	w := &world.World{
 		Org:       "org",
 		RepoOwner: "org",
 		RepoName:  "repo",
-		SCM:       &blockingCleanupSCM{&fakeCleanupSCM{}},
+		SCM:       scm,
 	}
-	assertPrepReadAbortsOnDoneCtx(t, "DisableReactionNotifications", func(ctx context.Context) error {
+	assertPrepReadAbortsOnDoneCtx(t, "DisableReactionNotifications", scm, func(ctx context.Context) error {
 		return DisableReactionNotifications(ctx, w)
 	})
 }
@@ -188,13 +196,14 @@ func TestDisableReactionNotifications_PrepReadAbortsOnExpiredCleanupContext(t *t
 func TestDeactivateKillSwitch_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 	t.Parallel()
 
+	scm := &blockingCleanupSCM{&fakeCleanupSCM{}}
 	w := &world.World{
 		Org:       "org",
 		RepoOwner: "org",
 		RepoName:  "repo",
-		SCM:       &blockingCleanupSCM{&fakeCleanupSCM{}},
+		SCM:       scm,
 	}
-	assertPrepReadAbortsOnDoneCtx(t, "DeactivateKillSwitch", func(ctx context.Context) error {
+	assertPrepReadAbortsOnDoneCtx(t, "DeactivateKillSwitch", scm, func(ctx context.Context) error {
 		return DeactivateKillSwitch(ctx, w)
 	})
 }
@@ -207,13 +216,14 @@ func TestDeactivateKillSwitch_PrepReadAbortsOnExpiredCleanupContext(t *testing.T
 func TestDeactivateKillSwitchBase_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 	t.Parallel()
 
+	scm := &blockingCleanupSCM{&fakeCleanupSCM{}}
 	w := &world.World{
 		Org:       "org",
 		RepoOwner: "org",
 		RepoName:  "repo",
-		SCM:       &blockingCleanupSCM{&fakeCleanupSCM{}},
+		SCM:       scm,
 	}
-	assertPrepReadAbortsOnDoneCtx(t, "DeactivateKillSwitchBase", func(ctx context.Context) error {
+	assertPrepReadAbortsOnDoneCtx(t, "DeactivateKillSwitchBase", scm, func(ctx context.Context) error {
 		return DeactivateKillSwitchBase(ctx, w)
 	})
 }
@@ -226,13 +236,14 @@ func TestDeactivateKillSwitchBase_PrepReadAbortsOnExpiredCleanupContext(t *testi
 func TestDisableOwnersAuth_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 	t.Parallel()
 
+	scm := &blockingCleanupSCM{&fakeCleanupSCM{}}
 	w := &world.World{
 		Org:       "org",
 		RepoOwner: "org",
 		RepoName:  "repo",
-		SCM:       &blockingCleanupSCM{&fakeCleanupSCM{}},
+		SCM:       scm,
 	}
-	assertPrepReadAbortsOnDoneCtx(t, "disableOwnersAuth", func(ctx context.Context) error {
+	assertPrepReadAbortsOnDoneCtx(t, "disableOwnersAuth", scm, func(ctx context.Context) error {
 		return disableOwnersAuth(ctx, w)
 	})
 }
@@ -245,13 +256,14 @@ func TestDisableOwnersAuth_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 func TestRestoreRuntime_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 	t.Parallel()
 
+	scm := &blockingCleanupSCM{&fakeCleanupSCM{}}
 	w := &world.World{
 		Org:       "org",
 		RepoOwner: "org",
 		RepoName:  "repo",
-		SCM:       &blockingCleanupSCM{&fakeCleanupSCM{}},
+		SCM:       scm,
 	}
-	assertPrepReadAbortsOnDoneCtx(t, "RestoreRuntime", func(ctx context.Context) error {
+	assertPrepReadAbortsOnDoneCtx(t, "RestoreRuntime", scm, func(ctx context.Context) error {
 		return RestoreRuntime(ctx, w)
 	})
 }
@@ -264,13 +276,14 @@ func TestRestoreRuntime_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 func TestRestoreAllowedResources_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 	t.Parallel()
 
+	scm := &blockingCleanupSCM{&fakeCleanupSCM{}}
 	w := &world.World{
 		Org:       "org",
 		RepoOwner: "org",
 		RepoName:  "repo",
-		SCM:       &blockingCleanupSCM{&fakeCleanupSCM{}},
+		SCM:       scm,
 	}
-	assertPrepReadAbortsOnDoneCtx(t, "RestoreAllowedResources", func(ctx context.Context) error {
+	assertPrepReadAbortsOnDoneCtx(t, "RestoreAllowedResources", scm, func(ctx context.Context) error {
 		return RestoreAllowedResources(ctx, w)
 	})
 }
@@ -282,13 +295,14 @@ func TestRestoreAllowedResources_PrepReadAbortsOnExpiredCleanupContext(t *testin
 func TestRestoreAgents_PrepReadAbortsOnExpiredCleanupContext(t *testing.T) {
 	t.Parallel()
 
+	scm := &blockingCleanupSCM{&fakeCleanupSCM{}}
 	w := &world.World{
 		Org:       "org",
 		RepoOwner: "org",
 		RepoName:  "repo",
-		SCM:       &blockingCleanupSCM{&fakeCleanupSCM{}},
+		SCM:       scm,
 	}
-	assertPrepReadAbortsOnDoneCtx(t, "RestoreAgents", func(ctx context.Context) error {
+	assertPrepReadAbortsOnDoneCtx(t, "RestoreAgents", scm, func(ctx context.Context) error {
 		return RestoreAgents(ctx, w)
 	})
 }

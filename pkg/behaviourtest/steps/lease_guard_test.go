@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
@@ -321,6 +324,58 @@ func TestCleanupScenario_ReactionNotificationsNotDisabledOnReplacedSlot(t *testi
 
 	assert.Empty(t, scm.commits)
 	assert.Contains(t, logs, "behaviour cleanup: disable reaction notifications: "+markedLeaseLost())
+}
+
+// TestCleanupScenario_ReactionNotificationsDisabledOnOwnedSlot pins the
+// reaction cleanup's success path: when the probe finds reactions
+// enabled and the scenario still owns its leased slot, cleanup strips
+// status_notifications and commits the config. The lost-lease and
+// probe-cut variants are pinned beside and above; this is the branch
+// that actually mutates, the one none of them reach.
+func TestCleanupScenario_ReactionNotificationsDisabledOnOwnedSlot(t *testing.T) {
+	cfg := []byte("version: \"1\"\nstatus_notifications:\n  reaction:\n    start: eyes\n")
+	scm := &fakeCleanupSCM{fileContent: cfg}
+	var logs []string
+	w := &world.World{
+		Org: "org", RepoOwner: "org", RepoName: "test-repo-01", SCM: scm,
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+	reactionsEnabled, probeErr := reactionsEnabledInConfig(context.Background(), w)
+	require.NoError(t, probeErr, "precondition: the probe config read succeeds")
+	require.True(t, reactionsEnabled, "precondition: the config enables reactions")
+	w.LeaseOwned = func(context.Context) (bool, error) { return true, nil }
+
+	CleanupScenario(context.Background(), w)
+
+	require.Len(t, scm.commits, 1, "the reaction disable is committed on an owned slot")
+	rec := scm.commits[0]
+	assert.Equal(t, filepath.Join(".fullsend", "config.yaml"), rec.path)
+	parsed, err := config.ParsePerRepoConfigWriter(rec.content)
+	require.NoError(t, err)
+	assert.Nil(t, parsed.StatusNotifications(), "the committed config no longer carries status_notifications")
+	assert.NotContains(t, strings.Join(logs, "\n"), "disable reaction notifications", "the successful disable is not a logged cleanup failure")
+}
+
+// TestCleanupScenario_ReactionProbeParseFailureSkipsDisableWithLog pins
+// the probe's malformed-config fallback: a config.yaml that fails to
+// parse reads as no reactions, the disable is skipped (fail-closed,
+// nothing committed), and the skip is logged with the parse error
+// instead of passing silently.
+func TestCleanupScenario_ReactionProbeParseFailureSkipsDisableWithLog(t *testing.T) {
+	scm := &fakeCleanupSCM{fileContent: []byte("version: \"1\"\nstatus_notifications:\n  reaction: [unterminated\n")}
+	var logs []string
+	w := &world.World{
+		Org: "org", RepoOwner: "org", RepoName: "test-repo-01", SCM: scm,
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+	reactionsEnabled, probeErr := reactionsEnabledInConfig(context.Background(), w)
+	require.Error(t, probeErr, "precondition: the probe's config fails to parse")
+	require.False(t, reactionsEnabled, "a malformed config reads as no reactions")
+
+	CleanupScenario(context.Background(), w)
+
+	assert.Empty(t, scm.commits, "a malformed config skips the disable; nothing is committed")
+	assert.Contains(t, strings.Join(logs, "\n"), "behaviour cleanup: probe reaction notifications: parsing config")
 }
 
 func TestCleanupScenario_OwnersAuthCleanupGuarded(t *testing.T) {
