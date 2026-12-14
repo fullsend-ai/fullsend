@@ -133,7 +133,7 @@ func reactionsEnabledInConfig(ctx context.Context, w *world.World) (bool, error)
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
 	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
-		return false, fmt.Errorf("reading repo config for reaction notifications: %w", err)
+		return false, fmt.Errorf("reading config: %w", err)
 	}
 	cfg, err := config.ParsePerRepoConfigWriter(cfgData)
 	if err != nil {
