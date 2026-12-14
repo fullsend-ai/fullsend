@@ -22,6 +22,8 @@ type flakyReadClient struct {
 	mu       sync.Mutex
 	notFound int
 	reads    int
+	// onMiss, when set, runs after each not-found answer.
+	onMiss func()
 }
 
 func (c *flakyReadClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Repository, error) {
@@ -31,8 +33,12 @@ func (c *flakyReadClient) GetRepo(ctx context.Context, owner, repo string) (*for
 	if miss {
 		c.notFound--
 	}
+	onMiss := c.onMiss
 	c.mu.Unlock()
 	if miss {
+		if onMiss != nil {
+			onMiss()
+		}
 		return nil, fmt.Errorf("%w: %s/%s", forge.ErrNotFound, owner, repo)
 	}
 	return c.orgClient.GetRepo(ctx, owner, repo)
@@ -172,7 +178,7 @@ func TestStillOwns_LookupErrorIsReturned(t *testing.T) {
 	assert.Equal(t, 1, f.client.readCount())
 }
 
-func TestStillOwns_CancelledDuringRetryReturnsContextError(t *testing.T) {
+func TestStillOwns_CancelledContextReturnsContextError(t *testing.T) {
 	f := newStillOwnsFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -182,6 +188,54 @@ func TestStillOwns_CancelledDuringRetryReturnsContextError(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.False(t, owns)
 	assert.Equal(t, 1, f.client.readCount())
+}
+
+func TestStillOwns_ContextEndsDuringBackoff(t *testing.T) {
+	f := newStillOwnsFixture(t)
+	orig := resetRetryDelay
+	resetRetryDelay = time.Hour
+	t.Cleanup(func() { resetRetryDelay = orig })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	f.client.failNextReads(resetMaxAttempts)
+	owns, err := f.a.StillOwns(ctx, f.slot)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, owns)
+	assert.Equal(t, 1, f.client.readCount(), "the backoff wait ends with the context")
+}
+
+func TestStillOwns_NotFoundThenDifferentRepoIsLostWithoutFurtherRetry(t *testing.T) {
+	f := newStillOwnsFixture(t)
+	ctx := context.Background()
+	require.NoError(t, f.pool.fc.DeleteRepo(ctx, f.slot.Org, f.slot.Repo))
+	_, err := f.pool.fc.CreateRepo(ctx, f.slot.Org, f.slot.Repo, newLeaseDescription(), false)
+	require.NoError(t, err)
+
+	f.client.failNextReads(1)
+	owns, err := f.a.StillOwns(ctx, f.slot)
+	require.NoError(t, err)
+	assert.False(t, owns)
+	assert.Equal(t, 2, f.client.readCount(), "the read that finds another repository is final")
+	assert.True(t, f.logs.contains(f.slot.String()+" is no longer this lease's: repository ID"))
+}
+
+func TestStillOwns_ReleasedDuringRetryIsNotOwned(t *testing.T) {
+	f := newStillOwnsFixture(t)
+	// Simulate a Release between reads whose delete a later read does not
+	// see yet: the slot leaves held while the repo is still readable.
+	f.client.onMiss = func() {
+		f.a.mu.Lock()
+		delete(f.a.held, f.slot)
+		f.a.mu.Unlock()
+	}
+
+	f.client.failNextReads(1)
+	owns, err := f.a.StillOwns(context.Background(), f.slot)
+	require.NoError(t, err)
+	assert.False(t, owns)
+	assert.Equal(t, 2, f.client.readCount())
+	assert.True(t, f.logs.contains(f.slot.String()+" is not this lease's: released during the not-found retry"))
 }
 
 func TestStillOwns_UnheldSlotLogsReason(t *testing.T) {
@@ -199,4 +253,5 @@ func TestLeaseMismatch(t *testing.T) {
 	assert.Equal(t, "no repository returned", l.mismatch(nil))
 	assert.Equal(t, "repository ID 8 != lease 7", l.mismatch(&forge.Repository{ID: 8}))
 	assert.Equal(t, "description nonce mismatch", l.mismatch(&forge.Repository{Description: "theirs"}))
+	assert.Equal(t, "no repository ID or description nonce to compare", lease{repoID: 7}.mismatch(&forge.Repository{Description: "theirs"}))
 }

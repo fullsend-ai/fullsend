@@ -76,7 +76,16 @@ const (
 	// leaseNotFoundRetryWindow is how long after a lease is recorded a
 	// not-found read of its repo is re-read (see StillOwns) before the
 	// lease is reported lost. GitHub can 404 a just-created repo until
-	// propagation completes (see awaitCreation).
+	// propagation completes (see awaitCreation), even after an earlier
+	// read found it: in #10482 a read about 1s after a confirmed create
+	// returned 404. The window is counted from the claim, just after the
+	// create, so time spent before the first check (such as a mint
+	// deploy) only makes the repo older. It is well above the retry span
+	// (about 15s) and far below slotReclaimAge, the youngest age at which
+	// GC deletes a lease's repo; a repo replaced by another holder reads
+	// as a mismatch and is never retried. This is an estimate from one
+	// observed case: if a "not found after 1 attempt(s)" log shows up on
+	// a repo that still existed, widen it.
 	leaseNotFoundRetryWindow = 2 * time.Minute
 )
 
@@ -340,6 +349,8 @@ func (l lease) mismatch(repo *forge.Repository) string {
 		return "no repository returned"
 	case l.repoID != 0 && repo.ID != 0:
 		return fmt.Sprintf("repository ID %d != lease %d", repo.ID, l.repoID)
+	case l.description == "":
+		return "no repository ID or description nonce to compare"
 	default:
 		return "description nonce mismatch"
 	}
@@ -908,6 +919,13 @@ func (a *slotAllocator) StillOwns(ctx context.Context, slot Slot) (bool, error) 
 				return false, nil
 			}
 			if attempt > 1 {
+				// A Release during the backoff may have deleted the
+				// repo, and a read right after a delete can still
+				// return it.
+				if !a.isHeld(slot) {
+					a.logf("[slots] %s is not this lease's: released during the not-found retry", slot)
+					return false, nil
+				}
 				a.logf("[slots] %s found on attempt %d/%d after not found; still this lease's", slot, attempt, maxAttempts)
 			}
 			return true, nil
