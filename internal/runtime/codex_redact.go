@@ -163,13 +163,14 @@ func codexRedactFile(path string) error {
 
 // codexRedactTextFile rewrites a plain-text artifact in place with the shared
 // secret patterns and the debug-output ones applied (redactDebugOutput). Used
-// on the debug log, which is not JSONL.
+// on the debug log, which is not JSONL. The rewritten file is mode 0600,
+// whatever mode the download had, as for any file that may hold credentials.
 func codexRedactTextFile(path string) error {
-	data, mode, err := codexReadRegular(path)
+	data, _, err := codexReadRegular(path)
 	if err != nil {
 		return err
 	}
-	return codexReplaceFile(path, []byte(redactDebugOutput(string(data))), mode)
+	return codexReplaceFile(path, []byte(redactDebugOutput(string(data))), 0o600)
 }
 
 // downloadRedactedDebugLog downloads a runtime's debug log to localPath and

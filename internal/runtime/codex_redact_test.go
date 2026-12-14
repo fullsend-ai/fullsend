@@ -369,7 +369,7 @@ func TestDownloadRedactedDebugLog_RedactsAndMovesIntoPlace(t *testing.T) {
 	assert.Contains(t, got, "fetch GET /user")
 	info, err := os.Stat(localPath)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o640), info.Mode().Perm(), "the log keeps its permissions")
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the redacted log is owner-only, whatever the download's mode")
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Len(t, entries, 1, "no temporary file or directory is left next to the log")
