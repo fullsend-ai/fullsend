@@ -374,7 +374,8 @@ func TestParseCodexStream_FailedCollabItem(t *testing.T) {
 // printing; FULLSEND_TEST_ADMISSIONS_READ_FAIL does the same to the
 // admissions read; FULLSEND_TEST_DENIALS_READ_FAIL=1 makes the denials read
 // exit 1; FULLSEND_TEST_CODEX_EXIT sets the launch's exit status (killed:
-// SIGKILL, as the budget's context kill ends it); FULLSEND_TEST_CODEX_DROP=1
+// SIGKILL, as the budget's context kill ends it; stall: the launch goes
+// silent after the stream, for the stall watchdog); FULLSEND_TEST_CODEX_DROP=1
 // prints codex's dropped-notification warning on stderr before the stream,
 // FULLSEND_TEST_CODEX_BACKFILL_FAIL=1 exec's failed-backfill warning;
 // FULLSEND_TEST_DEBUG_LOG_READ_FAIL=1 makes the debug-log read exit 1, and
@@ -390,7 +391,8 @@ if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
     cat\ *) f=$(printf '%s' "${last#cat }" | tr -d "'" | tr '/' '_'); cat '` + storeDir + `'/"$f"; exit $? ;;
-    *"exec --json"*) [ "${FULLSEND_TEST_CODEX_DROP:-}" = 1 ] && echo "2026-10-22T16:00:00Z  WARN codex_app_server::in_process: ` + codexDroppedNotification + `" >&2; [ "${FULLSEND_TEST_CODEX_BACKFILL_FAIL:-}" = 1 ] && echo "2026-10-22T16:00:01Z  WARN codex_exec: ` + codexBackfillFailedMarkers[0] + `: boom" >&2; cat '` + streamFixture + `'; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = killed ] && kill -9 $$; exit "${FULLSEND_TEST_CODEX_EXIT:-0}" ;;
+    *"exec --json"*) [ "${FULLSEND_TEST_CODEX_DROP:-}" = 1 ] && echo "2026-10-22T16:00:00Z  WARN codex_app_server::in_process: ` + codexDroppedNotification + `" >&2; [ "${FULLSEND_TEST_CODEX_BACKFILL_FAIL:-}" = 1 ] && echo "2026-10-22T16:00:01Z  WARN codex_exec: ` + codexBackfillFailedMarkers[0] + `: boom" >&2; cat '` + streamFixture + `'; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = stall ] && exec sleep 60; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = killed ] && kill -9 $$; exit "${FULLSEND_TEST_CODEX_EXIT:-0}" ;;
+    *"stray processes killed"*) echo "stray processes killed: 1"; exit 0 ;;
     *` + codexChildRolloutsMarker + `*)
       if [ "${FULLSEND_TEST_ROLLOUTS_READ_FAIL:-}" = 1 ]; then echo "fake openshell: refusing the rollouts read" >&2; exit 1; fi
       sh -c "$(printf '%s' "$last" | sed 's#` + CodexRuntime{}.codexSessionsDir() + `#` + sessionsDir + `#g')"; exit $? ;;
@@ -1078,6 +1080,31 @@ func TestCodexRun_SpawnWithoutAdmissionFailsTheRun(t *testing.T) {
 			assert.Contains(t, out, "2 sub-agent thread(s) folded into the run metrics", "the fold ran first")
 			assert.Equal(t, 1, strings.Count(log, codexSpawnAdmitFinding))
 			assert.Equal(t, codexTokenTotals{1018, 1348, 391, 22996, 41590}, codexTotalsOf(metrics))
+		})
+	}
+}
+
+// A parent that stalls after its children finished is killed by the
+// watchdog, and still gets the usage fold and the admission check: the sweep
+// kills processes, and the rollouts and the findings log stay on disk. With
+// every spawn admitted the run fails as stalled alone; with admissions
+// missing, that failure is reported with the stall, not hidden by it.
+func TestCodexRun_StallStillFoldsChildUsageAndChecksAdmissions(t *testing.T) {
+	t.Setenv("FULLSEND_TEST_CODEX_EXIT", "stall")
+	codexChildrenRunParams.StallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { codexChildrenRunParams.StallTimeout = 0 })
+
+	for admitted, unadmitted := range map[int]bool{4: false, 2: true} {
+		t.Run(fmt.Sprintf("admitted=%d", admitted), func(t *testing.T) {
+			metrics, _, out, _, err := tryCodexRunWithChildren(t, "collab_spawn.ndjson", true, admitted)
+
+			require.ErrorIs(t, err, ErrStalled, "a stream that goes silent must fail as stalled")
+			assert.Equal(t, unadmitted, strings.Contains(err.Error(), codexSpawnWithoutAdmission),
+				"the admission check runs on a stalled run and its failure travels with the stall")
+			assert.Contains(t, out, "2 sub-agent thread(s) folded into the run metrics")
+			assert.Equal(t, codexTokenTotals{1018, 1348, 391, 22996, 41590}, codexTotalsOf(metrics),
+				"the children's spend must survive the stall kill")
+			assert.NotContains(t, out, "may be undercounted", "the sweep killed codex before the read")
 		})
 	}
 }
