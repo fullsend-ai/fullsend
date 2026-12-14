@@ -376,7 +376,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ inputs.event_action }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
           COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
           COMMENT_USER_LOGIN: ${{ github.event.comment.user.login }}
 
@@ -527,10 +526,19 @@ jobs:
             return 1
           }
 
-          COMMAND=""
-          if [[ -n "${COMMENT_BODY:-}" ]]; then
-            COMMAND="$(printf '%s\n' "${COMMENT_BODY}" | head -1 | tr -d '\r' | awk '{print $1}' | sed 's/[.,;:!?]*$//')"
-          fi
+          # The first word of the comment's first line (jq passes on only the
+          # line's leading blanks and first word). The comment is read
+          # from the event file and never bound to an environment variable:
+          # Linux refuses a single variable over 128 KiB, a comment of
+          # multibyte characters can be larger than that, and the step would
+          # then fail before "Build event payload" could refuse the command
+          # with a reply.
+          COMMAND="$(jq -r '
+            .comment.body // "" |
+            if type == "string" then
+              (split("\n")[0] // "") | capture("^(?<w>[ \t]*[^ \t]*)").w
+            else "" end
+          ' "${GITHUB_EVENT_PATH}" | tr -d '\r' | awk '{print $1}' | sed 's/[.,;:!?]*$//')"
 
           case "${EVENT_NAME}" in
             issue_comment)
@@ -951,7 +959,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ inputs.event_action }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
           ISSUE_IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
           BASH_STAGE: ${{ steps.bash-route.outputs.stage }}
           ROUTED_ACTION: ${{ steps.bash-route.outputs.event_action }}
@@ -978,11 +985,14 @@ jobs:
           # comments and triage takes issue comments; an issue event goes to
           # triage, a closed pull request to retro and any other pull request
           # event to review.
-          COMMAND=""
-          if [[ -n "${COMMENT_BODY:-}" ]]; then
-            # Same parsing as "Determine stage".
-            COMMAND="$(printf '%s\n' "${COMMENT_BODY}" | head -1 | tr -d '\r' | awk '{print $1}' | sed 's/[.,;:!?]*$//')"
-          fi
+          # Same parsing as "Determine stage", read from the event file for
+          # the reason given there.
+          COMMAND="$(jq -r '
+            .comment.body // "" |
+            if type == "string" then
+              (split("\n")[0] // "") | capture("^(?<w>[ \t]*[^ \t]*)").w
+            else "" end
+          ' "${GITHUB_EVENT_PATH}" | tr -d '\r' | awk '{print $1}' | sed 's/[.,;:!?]*$//')"
           IS_PR_EVENT=false
           if [[ "${EVENT_NAME}" == "pull_request_target" || "${EVENT_NAME}" == "pull_request" ]]; then
             IS_PR_EVENT=true
