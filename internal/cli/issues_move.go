@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
@@ -174,6 +175,11 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 		return err
 	}
 	if trackerName == trackerJira {
+		// The move mutates and closes the source, so the source project
+		// needs the same authorization as the destination.
+		if err := checkJiraIssueTarget(sourceProject, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+			return err
+		}
 		if err := checkJiraIssueTarget(targetProject, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
 		}
@@ -210,6 +216,19 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 	mover, ok := tc.(tracker.Mover)
 	if !ok {
 		return fmt.Errorf("tracker %s client does not support moving issues: %w", trackerName, tracker.ErrNotSupported)
+	}
+
+	if trackerName == trackerJira {
+		// Jira resolves an issue's earlier keys after it moves, so the typed
+		// source project can address an issue that now lives in a project
+		// that is not allowed. Authorize the canonical project before any write.
+		ref := issueRef(trackerName, sourceProject, number)
+		if err := checkJiraIssueCurrentProject(ctx, tc, ref, sourceProject, number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+			if forge.IsForbidden(err) {
+				return jiraReadRefused("read issue "+ref, err)
+			}
+			return err
+		}
 	}
 
 	moved, err := mover.MoveIssue(ctx, sourceProject, number, targetProject)

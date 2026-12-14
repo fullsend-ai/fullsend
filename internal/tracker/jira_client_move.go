@@ -47,6 +47,12 @@ func (c *JiraClient) MoveIssue(ctx context.Context, sourceProject string, number
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s: %w", issueKey(sourceProject, number), err)
 	}
+	// Jira resolves an issue's earlier keys after it moves, so the requested
+	// key can address an issue that already lives in the destination project.
+	if strings.EqualFold(src.ProjectKey, targetProject) {
+		return nil, fmt.Errorf("source issue %s already lives in project %q (now %s): refusing to move within the same project",
+			issueKey(sourceProject, number), src.ProjectKey, src.Key)
+	}
 	raw, err := c.jira.GetIssue(ctx, issueKey(sourceProject, number))
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s: %w", issueKey(sourceProject, number), wrapNotFound(err))

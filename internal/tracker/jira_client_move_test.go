@@ -631,3 +631,24 @@ func TestJiraDestBody(t *testing.T) {
 		t.Fatalf("empty body footer = %q", jiraDestBody("  \n", "PROJ-42"))
 	}
 }
+
+func TestJiraClient_MoveIssue_SourceAlreadyInDestination(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	// PROJ-42 is a historical key: the issue now lives in OPS as OPS-7.
+	f.Issues["PROJ-42"].Key = "OPS-7"
+	f.Issues["PROJ-42"].Fields.Project = &jira.ProjectRef{Key: "OPS"}
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "ops")
+	if err == nil || !strings.Contains(err.Error(), "same project") {
+		t.Fatalf("error = %v, want same project", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created issue although the source already lives in the destination")
+	}
+	if got := f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key; got != "new" {
+		t.Fatalf("source status category = %q, want unchanged", got)
+	}
+	if bodies := commentBodies(t, f, "PROJ-42"); len(bodies) != 0 {
+		t.Fatalf("commented on source: %v", bodies)
+	}
+}

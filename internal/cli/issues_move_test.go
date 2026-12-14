@@ -664,3 +664,54 @@ func TestValidJiraProjectKey(t *testing.T) {
 	assert.False(t, validJiraProjectKey("acme/gadgets"))
 	assert.False(t, validJiraProjectKey("PROJ#1"))
 }
+
+func TestRunIssuesMove_JiraDeniedSource(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	fake.Issues["SEC-7"] = &jira.Issue{
+		Key: "SEC-7",
+		Fields: jira.IssueFields{
+			Summary:   "Restricted project issue",
+			IssueType: &jira.IssueType{Name: "Task"},
+			Status:    jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}},
+			Project:   &jira.ProjectRef{Key: "SEC"},
+		},
+	}
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "SEC-7",
+		target:           "OPS",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.Empty(t, fake.CreatedIssues)
+	assert.Equal(t, "new", fake.Issues["SEC-7"].Fields.Status.StatusCategory.Key)
+	comments, cerr := fake.ListComments(context.Background(), "SEC-7")
+	require.NoError(t, cerr)
+	assert.Empty(t, comments)
+}
+
+func TestRunIssuesMove_JiraHistoricalKeyOutsideAllowlist(t *testing.T) {
+	tc, fake := jiraMoveFixture(t)
+	// PROJ-42 is an allowed key, but the issue it resolves to has since
+	// moved into SEC, which is not allowed.
+	fake.Issues["PROJ-42"].Key = "SEC-9"
+	fake.Issues["PROJ-42"].Fields.Project = &jira.ProjectRef{Key: "SEC"}
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "OPS",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.Empty(t, fake.CreatedIssues)
+	assert.Equal(t, "new", fake.Issues["PROJ-42"].Fields.Status.StatusCategory.Key)
+	comments, cerr := fake.ListComments(context.Background(), "PROJ-42")
+	require.NoError(t, cerr)
+	assert.Empty(t, comments)
+}

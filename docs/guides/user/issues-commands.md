@@ -736,7 +736,12 @@ different repositories or Jira projects.
 
 The destination must be an [allowed destination](#allowed-destinations).
 A denied `--target` exits with status `12` and does not create, comment,
-or close anything. A tracker 403 while creating the destination also
+or close anything. On Jira the source is checked the same way: both the
+`--source` project and the project the source issue currently lives in
+(Jira resolves an issue's old keys after a move) must be in
+`allowed_targets.projects`, otherwise the command exits `12` before any
+write. A Jira source that already lives in the destination project is
+refused. A tracker 403 while creating the destination also
 exits `12`. Failures after the destination exists (comment or close)
 are ordinary errors, not exit `12`.
 
