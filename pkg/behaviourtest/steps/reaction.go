@@ -125,7 +125,9 @@ func thenIssueDoesNotHaveReaction(w *world.World, content string) error {
 // After hook (a failed read still reports no reactions, leaving the
 // disable to the scenario that owns the slot next, and returns the
 // read error so the cleanup call site logs why the reset was skipped
-// instead of a cut probe passing silently).
+// instead of a cut probe passing silently; a config that fails to
+// parse reads the same way: no reactions, the parse error returned,
+// so the skipped disable is logged rather than passing silently).
 func reactionsEnabledInConfig(ctx context.Context, w *world.World) (bool, error) {
 	if w.SCM == nil || w.Org == "" || w.RepoName == "" {
 		return false, nil
@@ -137,7 +139,7 @@ func reactionsEnabledInConfig(ctx context.Context, w *world.World) (bool, error)
 	}
 	cfg, err := config.ParsePerRepoConfigWriter(cfgData)
 	if err != nil {
-		return false, nil
+		return false, fmt.Errorf("parsing config: %w", err)
 	}
 	sn := cfg.StatusNotifications()
 	if sn == nil {
