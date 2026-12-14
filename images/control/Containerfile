@@ -29,7 +29,9 @@
 # whose executor reads the OpenShell version from every job image.
 #
 # RUNNER_IMAGE selects the runner image to take the binary from. CI passes
-# the runner index it just published, by digest. The build context is
+# the runner image each platform leg just built: the locally loaded image
+# for the smoke test, and the pushed single-platform digest for the push.
+# The build context is
 # unused, so any directory works:
 #
 #   podman build -t fullsend-control:local \

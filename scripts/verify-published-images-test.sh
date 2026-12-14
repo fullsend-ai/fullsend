@@ -185,6 +185,14 @@ FAIL ${CONTROL} (arm64): missing or private
 2 check(s) failed" \
   --revision "${REV_A}" --retries 0 "${CONTROL}"
 
+# A refused anonymous pull is not retried: a private package does not turn
+# public within seconds.
+reset
+error "${CONTROL}" amd64 "Error: Requesting bearer token: invalid status code from registry 403 (Forbidden)"
+run_test "private image is not retried" 1 "FAIL ${CONTROL} (amd64): missing or private" \
+  --revision "${REV_A}" --retries 3 --arch amd64 "${CONTROL}"
+assert_calls "private image makes one call despite --retries" 1
+
 # Same, reported as unauthorized.
 reset
 error "${CONTROL}" amd64 "Error: reading manifest 0.60.0 in ghcr.io/fullsend-ai/fullsend-control: unauthorized: authentication required"

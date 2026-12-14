@@ -23,7 +23,9 @@
 #   wrong revision      the revision label is not --revision
 #
 # Registry reads can lag right after a push, so a failing skopeo call is
-# retried with exponential backoff before it counts as a failure.
+# retried with exponential backoff before it counts as a failure. A refused
+# anonymous pull (403, unauthorized, denied) is not retried: a private
+# package does not turn public within seconds.
 #
 # Usage:
 #   verify-published-images.sh --revision <sha> [--arch <arch>]...
@@ -143,7 +145,7 @@ inspect() {
       printf '%s\n' "${out}"
       return 0
     fi
-    if ((attempt >= retries)); then
+    if ((attempt >= retries)) || grep -Eiq 'forbidden|unauthorized|denied' "${errfile}"; then
       return 1
     fi
     attempt=$((attempt + 1))

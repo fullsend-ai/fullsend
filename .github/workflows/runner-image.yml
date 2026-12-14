@@ -14,6 +14,7 @@ on:
       - "images/control/**"
       - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/install-fullsend-cli.sh"
       - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/trust-ci-server-ca.sh"
+      - "scripts/verify-published-images.sh"
       - ".dockerignore"
       - ".github/workflows/runner-image.yml"
       - ".github/scripts/openshell-version.sh"
@@ -27,6 +28,7 @@ on:
       - "images/control/**"
       - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/install-fullsend-cli.sh"
       - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/trust-ci-server-ca.sh"
+      - "scripts/verify-published-images.sh"
       - ".dockerignore"
       - ".github/workflows/runner-image.yml"
       - ".github/scripts/openshell-version.sh"
@@ -202,8 +204,6 @@ jobs:
       # which sees the image loaded into the local daemon; the
       # docker-container builder cannot.
       - name: Build control image for smoke test
-        env:
-          FULLSEND_VERSION: ${{ steps.version.outputs.value }}
         run: |
           docker buildx build --builder default --load \
             --platform "${{ matrix.platform }}" \
@@ -262,6 +262,19 @@ jobs:
           outputs: type=image,name=${{ env.CONTROL_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true,compression=zstd,force-compression=true,oci-mediatypes=true
           cache-from: type=gha,scope=control-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=control-${{ matrix.arch }}
+
+      # The push build above runs on another builder than the smoke-test
+      # build, so test the exact image that was pushed before its digest
+      # can reach the publish job. Nothing is tagged yet.
+      - name: Smoke-test pushed control image
+        if: github.event_name != 'pull_request'
+        env:
+          CONTAINER_ENGINE: docker
+          CONTROL_REF: ${{ env.CONTROL_IMAGE_NAME }}@${{ steps.push-control.outputs.digest }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          docker pull --platform "${{ matrix.platform }}" "${CONTROL_REF}"
+          images/control/smoke-test.sh "${CONTROL_REF}" "${EXPECTED_VERSION}"
 
       - name: Export digests
         if: github.event_name != 'pull_request'
@@ -335,9 +348,20 @@ jobs:
           RUNNER_META_JSON: ${{ steps.meta.outputs.json }}
           CONTROL_META_JSON: ${{ steps.control-meta.outputs.json }}
         run: |
+          # The verify step after this one needs skopeo; fail before any
+          # tag moves rather than after.
+          if ! command -v skopeo >/dev/null; then
+            echo "::error::skopeo is not installed on this runner"
+            exit 1
+          fi
+
           # Never publish a partial index, and never publish one image
           # without the other: check every digest before moving any tag.
           for image in runner control; do
+            if [ ! -d "${image}" ]; then
+              echo "::error::no ${image} digests were uploaded"
+              exit 1
+            fi
             count=$(find "${image}" -maxdepth 1 -type f | wc -l)
             if [ "${count}" -ne 2 ]; then
               echo "::error::expected 2 ${image} platform digests, found ${count}"
@@ -366,8 +390,10 @@ jobs:
               if docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"; then
                 return 0
               fi
-              echo "imagetools create for ${name} failed (attempt ${attempt}/4); retrying in $((attempt * 15))s"
-              sleep $((attempt * 15))
+              if [ "${attempt}" -lt 4 ]; then
+                echo "imagetools create for ${name} failed (attempt ${attempt}/4); retrying in $((attempt * 15))s"
+                sleep $((attempt * 15))
+              fi
             done
             echo "::error::could not publish the ${name} index"
             return 1
@@ -379,11 +405,21 @@ jobs:
       # way, and check that they were built from this commit, so a missing
       # or private package fails this run instead of the first GitLab job.
       # A new package starts private: a fullsend-ai org owner must make it
-      # public (images/README.md).
+      # public (images/README.md). Only the tags no later run moves (the
+      # release version and the commit SHA) are checked: an overlapping run
+      # can legitimately move `dev`, `latest` or `X.Y` before this step.
+      # Release post-flight step B4 checks `latest`.
       - name: Verify published images
         env:
           RUNNER_META_JSON: ${{ steps.meta.outputs.json }}
           CONTROL_META_JSON: ${{ steps.control-meta.outputs.json }}
         run: |
-          mapfile -t refs < <(jq -r '.tags[]' <<<"${RUNNER_META_JSON}"; jq -r '.tags[]' <<<"${CONTROL_META_JSON}")
+          mapfile -t refs < <(
+            { jq -r '.tags[]' <<<"${RUNNER_META_JSON}"; jq -r '.tags[]' <<<"${CONTROL_META_JSON}"; } |
+              grep -E ':([0-9]+\.[0-9]+\.[0-9]+.*|[0-9a-f]{7})$' || true
+          )
+          if [ "${#refs[@]}" -lt 2 ]; then
+            echo "::error::expected an immutable tag for each image, found: ${refs[*]:-none}"
+            exit 1
+          fi
           scripts/verify-published-images.sh --revision "${GITHUB_SHA}" --retries 4 "${refs[@]}"

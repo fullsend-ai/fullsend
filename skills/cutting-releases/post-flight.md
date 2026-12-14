@@ -136,15 +136,19 @@ Expect eight `ok` lines and exit 0. The script checks that each tag
 exists for `amd64` and `arm64` and that its
 `org.opencontainers.image.revision` label is the tag's commit. Any
 `FAIL` line (missing or private, wrong architecture or wrong revision)
-is a blocker: fix it with a new patch release, not a hand-pushed image.
-"missing or private" means the registry refused the anonymous pull
-(`Requesting bearer token: ... 403 Forbidden`) or has no such tag. To
-tell the two apart, run `skopeo inspect --no-tags
-docker://<ref>` without `--no-creds` while logged in to `ghcr.io`. If it
-succeeds, the package is private: ask a `fullsend-ai` org owner to make
-it public (in the package settings, select **Change visibility**). A new
-package, such as `fullsend-control` after its first push, starts
-private.
+is a blocker. A private package needs a visibility change, below. A
+missing or wrong image needs a new patch release, not a hand-pushed
+image.
+
+"the tag does not exist" means the package is public but has no such
+tag. "the registry refused an anonymous pull" (`403 Forbidden`) means
+the package is private or does not exist. To tell those two apart, log
+in to `ghcr.io` and run the same check with credentials, for example
+`skopeo inspect --override-os linux --no-tags
+docker://ghcr.io/fullsend-ai/fullsend-control:$V`. If it succeeds, the
+package is private: ask a `fullsend-ai` org owner to make it public (in
+the package settings, select **Change visibility**). A new package, such
+as `fullsend-control` after its first push, starts private.
 
 ## C. Skip fullsend-ai repos
 

@@ -74,8 +74,9 @@ CLI from source, which needs Go, and when every control runner tag is also
 an agent runner tag, because the sandbox runners' executor reads the
 OpenShell version from every job image.
 
-It is published under the same tags as the runner image, in the same job,
-and copies its binary from the runner image each platform leg just built.
+It shares the runner image's tags. Each platform build job builds it from
+the runner image that job just built, and the `publish` job tags both
+images' indexes together.
 It must exist for a release before any scaffold that references it runs, so
 it ships from the same workflow as the runner image.
 GitLab runners pull it anonymously, so the package must be public. GHCR
@@ -150,13 +151,15 @@ publishes the multi-arch index. The jobs run in this order:
    consume the candidate base digest without publishing normal image tags.
 
 `runner-image.yml` builds the runner and control images in one
-`build-runner` job per platform. Each leg smoke-tests the runner image,
-builds the control image from that local runner image and smoke-tests it,
-then pushes both by digest. One `publish` job checks all four digests,
-tags both indexes, and then pulls every published tag anonymously with
-`scripts/verify-published-images.sh`. A release therefore gets both images
-or neither, and a missing or private package fails the run. Pull requests
-build and smoke-test both images but push nothing.
+`build-runner` job per platform. Each platform job smoke-tests the runner
+image, builds the control image from it, smoke-tests the control image,
+and pushes both images by digest. One `publish` job checks all four digests,
+tags both indexes, and then pulls the release version and commit SHA tags
+anonymously with `scripts/verify-published-images.sh`. A failed build leg
+therefore tags neither image, and a missing or private package fails
+the run. If the `publish` job itself fails, re-run it: the digests are kept
+for 7 days and re-tagging is idempotent. Pull requests build and smoke-test
+both images but push nothing.
 
 No QEMU is involved, and nothing is pulled from Docker Hub:
 [Docker Buildx](https://github.com/docker/setup-buildx-action) uses the
