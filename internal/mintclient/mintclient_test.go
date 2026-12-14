@@ -1402,3 +1402,120 @@ func TestOIDCRetry_WindowEndsRetriesAtAnyJitter(t *testing.T) {
 		})
 	}
 }
+
+// cloudflareErrorPage is an excerpt of the error page Cloudflare serves in
+// front of a Worker that threw (#10471): the code and Ray ID come well
+// after the first 200 bytes of markup.
+const cloudflareErrorPage = `<!DOCTYPE html>
+<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<!--[if IE 7]>    <html class="no-js ie7 oldie" lang="en-US"> <![endif]-->
+<head>
+<title>Worker threw exception | mint-preview.example.workers.dev | Cloudflare</title>
+<meta charset="UTF-8" />
+</head>
+<body>
+<h1 class="inline-block md:block mr-2 md:mb-2 font-light text-60 md:text-3xl text-black-dark leading-tight">
+  <span data-translate="error">Error</span>
+  <span class="cf-error-code">1101</span>
+</h1>
+<span class="cf-footer-item sm:block sm:mb-1">Cloudflare Ray ID: <strong class="font-semibold">8f1c2a3b4d5e6f70</strong></span>
+</body>
+</html>`
+
+func TestDescribeErrorBody(t *testing.T) {
+	html := http.Header{"Content-Type": {"text/html; charset=UTF-8"}}
+	for _, tc := range []struct {
+		name   string
+		header http.Header
+		body   string
+		want   string
+	}{
+		{name: "cloudflare page, ray from header", body: cloudflareErrorPage,
+			header: http.Header{"Content-Type": {"text/html; charset=UTF-8"}, "Cf-Ray": {"8f1c2a3b4d5e6f70-IAD"}},
+			want:   "HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD)"},
+		{name: "cloudflare page, ray from body", header: html, body: cloudflareErrorPage,
+			want: "HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70)"},
+		{name: "detected by body without content type", header: http.Header{}, body: "\n  " + cloudflareErrorPage,
+			want: "HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70)"},
+		{name: "unsafe cf-ray header falls back to the body", body: cloudflareErrorPage,
+			header: http.Header{"Content-Type": {"text/html"}, "Cf-Ray": {"bad value\x1b"}},
+			want:   "HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70)"},
+		{name: "text error code inside the page", header: html, body: "<html><body>error code: 1102</body></html>",
+			want: "HTML error page (Cloudflare Error 1102)"},
+		{name: "header form error code", header: html, body: "<html><h1>Error 1101 Ray ID: 8f1c2a3b4d5e6f70</h1></html>",
+			want: "HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70)"},
+		{name: "bare error number is no code", header: html, body: "<html><body>Error 500</body></html>",
+			want: "HTML error page (no Cloudflare error code or Ray ID): <html><body>Error 500</body></html>"},
+		{name: "text/plain error code is not a page", header: http.Header{"Content-Type": {"text/plain"}}, body: "error code: 1101",
+			want: "error code: 1101"},
+		{name: "host error code label", header: html, body: `<html><span class="code-label">Error code 522</span></html>`,
+			want: "HTML error page (Cloudflare Error 522)"},
+		{name: "no code, ray header", body: "<html><body>oops</body></html>",
+			header: http.Header{"Content-Type": {"text/html"}, "Cf-Ray": {"8f1c2a3b4d5e6f70-IAD"}},
+			want:   "HTML error page (no Cloudflare error code, Ray ID 8f1c2a3b4d5e6f70-IAD): <html><body>oops</body></html>"},
+		{name: "no code or ray", header: html, body: "<html><body>oops</body></html>",
+			want: "HTML error page (no Cloudflare error code or Ray ID): <html><body>oops</body></html>"},
+		{name: "json body", header: http.Header{"Content-Type": {"application/json"}}, body: `{"error":"internal error"}`,
+			want: `{"error":"internal error"}`},
+		{name: "plain text body", header: http.Header{}, body: strings.Repeat("x", 250),
+			want: strings.Repeat("x", 200) + "..."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := describeErrorBody(tc.header, []byte(tc.body)); got != tc.want {
+				t.Errorf("describeErrorBody() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQueryStatus_CloudflareHTML5xx(t *testing.T) {
+	var calls atomic.Int32
+	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+		w.Header().Set("Cf-Ray", "8f1c2a3b4d5e6f70-IAD")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, cloudflareErrorPage)
+	}))
+	defer statusServer.Close()
+
+	origEnv := envLookup
+	envLookup = func(string) string { return "" }
+	defer func() { envLookup = origEnv }()
+
+	_, _, err := QueryStatus(context.Background(), StatusRequest{MintURL: statusServer.URL},
+		func() (string, error) { return "ghp-test", nil })
+	if err == nil {
+		t.Fatal("expected error on HTTP 500")
+	}
+	want := "status endpoint returned HTTP 500: HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD)"
+	if !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %q, want to contain %q", err.Error(), want)
+	}
+	if strings.Contains(err.Error(), "<!DOCTYPE") {
+		t.Errorf("error = %q, want no markup", err.Error())
+	}
+	if got := calls.Load(); got != 3 {
+		t.Errorf("status endpoint called %d times, want 3 (5xx is retried)", got)
+	}
+}
+
+func TestQueryStatus_NonOKHTMLIsSummarized(t *testing.T) {
+	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, "<html><body>error code: 1020</body></html>")
+	}))
+	defer statusServer.Close()
+
+	origEnv := envLookup
+	envLookup = func(string) string { return "" }
+	defer func() { envLookup = origEnv }()
+
+	_, _, err := QueryStatus(context.Background(), StatusRequest{MintURL: statusServer.URL},
+		func() (string, error) { return "ghp-test", nil })
+	want := "status endpoint returned HTTP 403: HTML error page (Cloudflare Error 1020)"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %v, want to contain %q", err, want)
+	}
+}

@@ -42,8 +42,11 @@ import (
 //     whose GitHub API pre-flight check could not resolve the API host
 //     from its sandbox (steps.CollectFailureLogs, #10334), a Cloudflare
 //     preview-mint deploy that still hit a transient Cloudflare API
-//     error after its retries (#10309), and a step-time lease guard
-//     refusing to mutate because the scenario's leased slot was taken
+//     error after its retries (#10309), a Cloudflare HTML 5xx error page
+//     from a preview mint on *.workers.dev seen by the mint status or
+//     mint probe steps (steps.markPreviewMintHTML5xx, #10471), and a
+//     step-time lease guard refusing to mutate because the scenario's
+//     leased slot was taken
 //     over (steps.verifyLease: the guard fails closed before any
 //     write, and the retried scenario allocates a fresh slot; the
 //     provisioning-time races the install path raises stay scenario).

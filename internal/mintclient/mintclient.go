@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -362,6 +364,82 @@ func truncateBody(b []byte, max int) string {
 	return string([]rune(s)[:max]) + "..."
 }
 
+// htmlErrorPagePrefix starts describeErrorBody's summary of an HTML
+// response. Callers outside this package (the behaviour suite's mint
+// status steps) match on it, so keep it stable.
+const htmlErrorPagePrefix = "HTML error page"
+
+var (
+	// cfErrorCodeSpan is the error code element of Cloudflare's error
+	// page template, e.g. <span class="cf-error-code">1101</span>.
+	cfErrorCodeSpan = regexp.MustCompile(`cf-error-code[^>]*>\s*(\d{3,4})\s*<`)
+	// cfErrorCodeText is the code written as text inside the page, e.g.
+	// "Error code 522", "error code: 1015", or the header form
+	// "Error 1101 Ray ID: ...". These shapes come from public copies of
+	// Cloudflare's error pages, not from a page captured in our CI; a page
+	// that matches none is summarized without a code.
+	cfErrorCodeText = regexp.MustCompile(`(?i)\berror(?: code:?\s*(\d{3,4})\b|\s+(\d{3,4})\s+ray id\b)`)
+	// cfRayIDText is the Ray ID in the page footer, possibly wrapped in
+	// markup, e.g. Ray ID: <strong>8f1c2a3b4d5e6f70</strong>.
+	cfRayIDText = regexp.MustCompile(`(?i)Ray ID:?\s*(?:<[^>]*>\s*)*([0-9a-f]{16})\b`)
+	// cfRayHeader is the shape of a cf-ray header value, e.g.
+	// 8f1c2a3b4d5e6f70-IAD.
+	cfRayHeader = regexp.MustCompile(`^[0-9A-Za-z-]{1,64}$`)
+)
+
+// describeErrorBody returns a diagnostic excerpt of an error response
+// body. An HTML page, such as the error page Cloudflare serves in front
+// of a Worker, is summarized by its Cloudflare error code and Ray ID: the
+// first bytes of the markup carry neither (#10471). The Ray ID comes from
+// the cf-ray header, else from the page. When the page has no
+// recognizable error code, a truncated excerpt follows the summary. Any
+// other body is returned as a truncated excerpt.
+func describeErrorBody(header http.Header, body []byte) string {
+	if !isHTMLBody(header, body) {
+		return truncateBody(body, 200)
+	}
+	var details []string
+	code := ""
+	if m := cfErrorCodeSpan.FindSubmatch(body); m != nil {
+		code = string(m[1])
+	} else if m := cfErrorCodeText.FindSubmatch(body); m != nil {
+		code = string(m[1]) + string(m[2])
+	}
+	if code != "" {
+		details = append(details, "Cloudflare Error "+code)
+	}
+	ray := strings.TrimSpace(header.Get("Cf-Ray"))
+	if !cfRayHeader.MatchString(ray) {
+		ray = ""
+		if m := cfRayIDText.FindSubmatch(body); m != nil {
+			ray = string(m[1])
+		}
+	}
+	if ray != "" {
+		details = append(details, "Ray ID "+ray)
+	}
+	if code != "" {
+		return htmlErrorPagePrefix + " (" + strings.Join(details, ", ") + ")"
+	}
+	if ray == "" {
+		details = append(details, "no Cloudflare error code or Ray ID")
+	} else {
+		details = append([]string{"no Cloudflare error code"}, details...)
+	}
+	return htmlErrorPagePrefix + " (" + strings.Join(details, ", ") + "): " + truncateBody(body, 200)
+}
+
+// isHTMLBody reports whether a response is an HTML page: by its
+// Content-Type, or by a body that opens with an HTML document.
+func isHTMLBody(header http.Header, body []byte) bool {
+	if mt, _, err := mime.ParseMediaType(header.Get("Content-Type")); err == nil && mt == "text/html" {
+		return true
+	}
+	start := bytes.TrimLeft(body, " \t\r\n")
+	start = bytes.ToLower(start[:min(len(start), len("<!doctype html"))])
+	return bytes.HasPrefix(start, []byte("<!doctype html")) || bytes.HasPrefix(start, []byte("<html"))
+}
+
 // StatusResult holds the response from GET /v1/status.
 type StatusResult struct {
 	Org               string   `json:"org,omitempty"`
@@ -505,6 +583,7 @@ func isUnauthorizedErr(err error) bool {
 func callStatus(ctx context.Context, statusURL, bearerToken string) (*StatusResult, error) {
 	var body []byte
 	var statusCode int
+	var header http.Header
 	_, err := retry.Do(ctx, withBaseDelay(retry.Policy{MaxAttempts: 3}), func() error {
 		httpReq, rerr := http.NewRequestWithContext(ctx, http.MethodGet, statusURL, nil)
 		if rerr != nil {
@@ -524,9 +603,10 @@ func callStatus(ctx context.Context, statusURL, bearerToken string) (*StatusResu
 			return fmt.Errorf("reading response: %w", rerr)
 		}
 		statusCode = resp.StatusCode
+		header = resp.Header
 
 		if statusCode >= 500 {
-			return retry.Retryable(fmt.Errorf("status endpoint returned HTTP %d: %s", statusCode, truncateBody(body, 200)))
+			return retry.Retryable(fmt.Errorf("status endpoint returned HTTP %d: %s", statusCode, describeErrorBody(header, body)))
 		}
 		return nil
 	})
@@ -539,8 +619,7 @@ func callStatus(ctx context.Context, statusURL, bearerToken string) (*StatusResu
 	}
 
 	if statusCode != http.StatusOK {
-		excerpt := truncateBody(body, 200)
-		return nil, fmt.Errorf("status endpoint returned HTTP %d: %s", statusCode, excerpt)
+		return nil, fmt.Errorf("status endpoint returned HTTP %d: %s", statusCode, describeErrorBody(header, body))
 	}
 
 	var result StatusResult
