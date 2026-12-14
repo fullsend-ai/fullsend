@@ -115,9 +115,9 @@ type RunParams struct {
 	// StallTimeout terminates the run when the event stream stays silent for
 	// this long. Timeout is wall-clock and cannot tell a wedged agent from a
 	// thinking one, so without this a wedge is billed for the full window.
-	// Zero disables the watchdog. The CLI resolves it from
-	// FULLSEND_STALL_TIMEOUT and passes it here — runtimes do not read env
-	// themselves (#6526).
+	// Zero disables the watchdog, and is what a run gets unless
+	// FULLSEND_STALL_TIMEOUT is set: the CLI resolves that variable and
+	// passes the value here — runtimes do not read env themselves (#6526).
 	//
 	// Honoured by every streaming runtime — claude, pi, codex and opencode,
 	// the four that drain an NDJSON stream through sandbox.ExecStreamReader.

@@ -20,7 +20,7 @@ var ErrStalled = errors.New("agent stalled")
 
 // stallPollDivisor sets the watchdog poll interval as a fraction of the stall
 // timeout, so detection lands within ~5% of the threshold at any setting.
-// stallMaxPoll caps it for long timeouts (the default 15m polls every 30s).
+// stallMaxPoll caps it for long timeouts (a 15m timeout polls every 30s).
 const (
 	stallPollDivisor = 20
 	stallMaxPoll     = 30 * time.Second
@@ -71,7 +71,8 @@ const (
 // The watchdog owns no context of its own and never touches the caller's.
 //
 // A nil *stallWatchdog is a disabled watchdog: every method is a no-op, so
-// call sites need no branch for FULLSEND_STALL_TIMEOUT=0.
+// call sites need no branch for a run with the watchdog off
+// (FULLSEND_STALL_TIMEOUT unset or 0).
 type stallWatchdog struct {
 	timeout time.Duration
 	kill    func()

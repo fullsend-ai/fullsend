@@ -82,12 +82,12 @@ export const MIN_FALLBACK_MS = 1000;
 // DEFAULT_LIVENESS_MS paces the progress updates run() emits through pi's
 // onUpdate while a child is running. A child's stdout is consumed here, not
 // forwarded, so without them the parent's JSON stream is silent for the whole
-// child — up to timeoutSeconds, which equals the runner's default stall
-// timeout (FULLSEND_STALL_TIMEOUT, 15m) — and the stall watchdog would kill a
-// parent whose only fault was waiting on a long sub-agent. Each update is a
-// tool_execution_update line on the parent's stream, which the runner counts
-// as liveness; 30s matches the watchdog's poll cap. A child that is itself
-// wedged is bounded by its own timeoutSeconds, not by the watchdog.
+// child — up to timeoutSeconds — and the runner's stall watchdog, when a repo
+// turns it on (FULLSEND_STALL_TIMEOUT), would kill a parent whose only fault
+// was waiting on a long sub-agent. Each update is a tool_execution_update
+// line on the parent's stream, which the runner counts as liveness; 30s
+// matches the watchdog's poll cap. A child that is itself wedged is bounded
+// by its own timeoutSeconds, not by the watchdog.
 const DEFAULT_LIVENESS_MS = 30_000;
 const DEFAULT_THINKING = "medium";
 const DEFAULT_EXPLORE_TOOLS = ["read", "grep", "find", "ls"];

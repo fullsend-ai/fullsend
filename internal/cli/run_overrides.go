@@ -130,30 +130,32 @@ func resolveRunOverrides(flags runOverrideFlags, getenv func(string) string, run
 	return o, nil
 }
 
-// defaultStallTimeout is how long the runtime event stream may stay silent
-// before the run is killed as stalled. Streaming tool output counts as
-// liveness (every well-formed stream line resets the clock), so it only has
-// to cover genuinely silent stretches.
+// defaultStallTimeout is the stall timeout of a run that does not set
+// FULLSEND_STALL_TIMEOUT. It is 0: the watchdog is off unless a repo opts in.
+// No value is backed yet by measured inter-line gaps from real output.jsonl
+// artifacts, and a timeout that is too short kills a healthy run, so a
+// default that kills waits for that measurement.
 //
-// The 10m it clears is a Claude-only lower bound: Claude Code's bash
-// ceiling, BASH_MAX_TIMEOUT_MS, defaults to 600000ms and the model routinely
-// requests the full ceiling for test suites. Nothing bounds the other
-// runtimes the same way: pi's bash tool has no default timeout and writes a
-// tool_execution_update only when output arrives, codex writes nothing while
-// a command runs (parseCodexStreamLines), and opencode writes a tool line only
-// when the call ends. A quiet pi, codex or opencode command longer than 15m is
-// therefore killed as stalled. Claude without --include-partial-messages has
-// its own silent stretches (a long thinking block, a large Write tool_use),
-// which 15m is assumed, not measured, to cover. 15m is not yet backed by
-// measured inter-line gaps from real output.jsonl artifacts; repos that know
-// their cadence, or run longer quiet commands, tune FULLSEND_STALL_TIMEOUT.
+// What a repo choosing a value has to cover is the longest silent stretch of
+// a healthy run. Streaming tool output counts as liveness (every well-formed
+// stream line resets the clock), so only genuinely silent stretches matter.
+// On Claude a quiet foreground command is bounded by Claude Code's bash
+// ceiling: BASH_MAX_TIMEOUT_MS defaults to 600000ms and the model routinely
+// requests the full ceiling for test suites, so a value above 10m clears it.
+// Claude without --include-partial-messages has other silent stretches (a
+// long thinking block, a large Write tool_use) that are not measured.
+// Nothing bounds the other runtimes the same way: pi's bash tool has no
+// default timeout and writes a tool_execution_update only when output
+// arrives, codex writes nothing while a command runs (parseCodexStreamLines),
+// and opencode writes a tool line only when the call ends. A quiet pi, codex
+// or opencode command longer than the stall timeout is killed as stalled.
 //
 // The bash ceiling bounds a foreground Claude command only. After its turn
 // Claude Code waits, silent and with no such bound, on a background command
 // the conversation started, so the Claude runtime stops the watchdog at the
 // result (runAttempt in internal/runtime/claude.go) and the run timeout
 // bounds that wait.
-const defaultStallTimeout = 15 * time.Minute
+const defaultStallTimeout time.Duration = 0
 
 // subagentLivenessTick mirrors DEFAULT_LIVENESS_MS in
 // internal/runtime/pi_extension/fullsend-agent.js: while a pi sub-agent runs,
@@ -165,7 +167,7 @@ const subagentLivenessTick = 30 * time.Second
 // minStallTimeout floors a non-zero FULLSEND_STALL_TIMEOUT. At or below one
 // liveness tick a parent waiting on a healthy child would be killed as
 // stalled between ticks; two ticks give the margin (first-tick delay + the
-// gap to the next). 0 (explicitly disabled) is left untouched.
+// gap to the next). 0 (the watchdog is off) is left untouched.
 //
 // It is a var only so that the test that drives a stalled run through
 // runAgent can lower it and not wait a minute; nothing else assigns it.
@@ -190,9 +192,10 @@ func stallTimeoutFloor(runtimeName string) (time.Duration, string) {
 
 // resolveStallTimeout returns the event-inactivity timeout for the run:
 // FULLSEND_STALL_TIMEOUT when it parses as a non-negative Go duration ("0"
-// disables the watchdog), the default when it is unset. A malformed value
-// returns the default plus an error, so the caller can say so instead of
-// silently running without the watchdog it thinks it configured.
+// disables the watchdog), the default (off) when it is unset. A malformed
+// value returns the default plus an error, so the caller can say that the
+// run has no watchdog instead of silently running without the one the repo
+// thinks it configured.
 func resolveStallTimeout(getenv func(string) string) (time.Duration, error) {
 	raw := strings.TrimSpace(getenv(envStallTimeout))
 	if raw == "" {
@@ -231,7 +234,8 @@ func effectiveStallTimeout(stall, run time.Duration) time.Duration {
 func runStallTimeout(getenv func(string) string, run time.Duration, runtimeName string, printer *ui.Printer) time.Duration {
 	stall, err := resolveStallTimeout(getenv)
 	if err != nil {
-		printer.StepWarn(fmt.Sprintf("Stall watchdog: %v; using %s", err, stall))
+		// resolveStallTimeout returned the default, which is off.
+		printer.StepWarn(fmt.Sprintf("Stall watchdog: %v; the watchdog is off for this run", err))
 	}
 	if floor, why := stallTimeoutFloor(runtimeName); stall > 0 && stall < floor {
 		// Below the floor a healthy run can be silent for longer than the

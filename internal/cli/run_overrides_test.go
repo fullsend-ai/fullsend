@@ -187,13 +187,13 @@ func TestResolveStallTimeout(t *testing.T) {
 		want    time.Duration
 		wantErr bool
 	}{
-		{name: "unset uses the default", want: defaultStallTimeout},
+		{name: "unset leaves the watchdog off", want: 0},
 		{name: "explicit duration", env: "90s", want: 90 * time.Second},
 		{name: "surrounding space is trimmed", env: " 2m ", want: 2 * time.Minute},
 		{name: "zero disables the watchdog", env: "0", want: 0},
-		{name: "malformed value keeps the default and reports", env: "ten minutes", want: defaultStallTimeout, wantErr: true},
-		{name: "bare number is not a duration", env: "600", want: defaultStallTimeout, wantErr: true},
-		{name: "negative is rejected", env: "-1m", want: defaultStallTimeout, wantErr: true},
+		{name: "malformed value is reported and leaves the watchdog off", env: "ten minutes", want: 0, wantErr: true},
+		{name: "bare number is not a duration", env: "600", want: 0, wantErr: true},
+		{name: "negative is rejected", env: "-1m", want: 0, wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -225,10 +225,10 @@ func TestEffectiveStallTimeout(t *testing.T) {
 		{name: "equal to the run timeout is disabled", stall: 10 * time.Minute, run: 10 * time.Minute, want: 0},
 		{name: "above the run timeout is disabled", stall: 31 * time.Minute, run: 30 * time.Minute, want: 0},
 		{name: "explicitly disabled stays disabled", stall: 0, run: 30 * time.Minute, want: 0},
-		{name: "default vs default run timeout stays enabled", stall: defaultStallTimeout, run: 30 * time.Minute, want: defaultStallTimeout},
+		{name: "15m vs the default run timeout stays enabled", stall: 15 * time.Minute, run: 30 * time.Minute, want: 15 * time.Minute},
 		// The fleet's triage and prioritize harnesses run timeout_minutes: 10,
-		// under the default stall timeout: the watchdog can never fire there.
-		{name: "default vs a 10m harness is disabled", stall: defaultStallTimeout, run: 10 * time.Minute, want: 0},
+		// under a 15m stall timeout: the watchdog can never fire there.
+		{name: "15m vs a 10m harness is disabled", stall: 15 * time.Minute, run: 10 * time.Minute, want: 0},
 		// Detection latency, not the threshold, decides: 14m50s of silence is
 		// noticed up to 30s later, by which time the 15m deadline has won.
 		{name: "inside the detection interval is disabled", stall: 14*time.Minute + 50*time.Second, run: 15 * time.Minute, want: 0},
@@ -254,15 +254,17 @@ func TestRunStallTimeout(t *testing.T) {
 		want     time.Duration
 		contains []string
 	}{
-		{name: "default under a long run timeout is armed silently",
-			run: 30 * time.Minute, want: defaultStallTimeout},
+		{name: "unset leaves the watchdog off without complaining",
+			run: 30 * time.Minute, want: 0},
 		{name: "explicit value is armed silently",
 			env: "90s", run: 30 * time.Minute, want: 90 * time.Second},
 		{name: "zero disables without complaining",
 			env: "0", run: 30 * time.Minute, want: 0},
-		{name: "malformed value warns and falls back to the default",
-			env: "ten minutes", run: 30 * time.Minute, want: defaultStallTimeout,
-			contains: []string{"Stall watchdog:", envStallTimeout, "using 15m0s"}},
+		// want is a literal 0 on purpose: the warning says the watchdog is
+		// off, which is only true while the default is.
+		{name: "malformed value warns that the watchdog is off",
+			env: "ten minutes", run: 30 * time.Minute, want: 0,
+			contains: []string{"Stall watchdog:", envStallTimeout, "the watchdog is off for this run"}},
 		{name: "a run timeout the watchdog cannot beat disarms it and says so",
 			env: "20m", run: 10 * time.Minute, want: 0,
 			contains: []string{"Stall watchdog inactive", "20m0s", "10m0s", "30s detection interval"}},
