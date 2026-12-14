@@ -74,9 +74,10 @@ CLI from source, which needs Go, and when every control runner tag is also
 an agent runner tag, because the sandbox runners' executor reads the
 OpenShell version from every job image.
 
-It is published under the same tags as the runner image, from the runner
-index just published. It must exist for a release before any scaffold that
-references it runs, so it ships from the same workflow as the runner image.
+It is published under the same tags as the runner image, in the same job,
+and copies its binary from the runner image each platform leg just built.
+It must exist for a release before any scaffold that references it runs, so
+it ships from the same workflow as the runner image.
 GitLab runners pull it anonymously, so the package must be public. GHCR
 creates a new package as private on its first push, so a `fullsend-ai` org
 owner must make it public before the first release that references it
@@ -148,8 +149,14 @@ publishes the multi-arch index. The jobs run in this order:
    except on PR and merge-queue runs. Merge-queue code builds and smoke tests
    consume the candidate base digest without publishing normal image tags.
 
-`runner-image.yml` follows the same pattern with `build-runner` and
-`merge-runner`.
+`runner-image.yml` builds the runner and control images in one
+`build-runner` job per platform. Each leg smoke-tests the runner image,
+builds the control image from that local runner image and smoke-tests it,
+then pushes both by digest. One `publish` job checks all four digests,
+tags both indexes, and then pulls every published tag anonymously with
+`scripts/verify-published-images.sh`. A release therefore gets both images
+or neither, and a missing or private package fails the run. Pull requests
+build and smoke-test both images but push nothing.
 
 No QEMU is involved, and nothing is pulled from Docker Hub:
 [Docker Buildx](https://github.com/docker/setup-buildx-action) uses the
