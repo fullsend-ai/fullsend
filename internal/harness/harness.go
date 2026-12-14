@@ -477,8 +477,9 @@ type Harness struct {
 	// unresolvedForge holds the forge: sections of the harness under a
 	// harness: block while the block is composed with no forge selected;
 	// restoreUnresolvedForge puts them back.
-	unresolvedForge    map[string]*ForgeConfig `yaml:"-"`
-	baseForgePlatforms map[string]bool         `yaml:"-"` // forge keys the base chain declared before composition consumed them; see BaseForgePlatforms
+	unresolvedForge           map[string]*ForgeConfig `yaml:"-"`
+	inheritedAgentDefinitions []string                `yaml:"-"` // retained before child overrides the agent definition
+	baseForgePlatforms        map[string]bool         `yaml:"-"` // forge keys the base chain declared before composition consumed them; see BaseForgePlatforms
 }
 
 // Input source values for the input_source field and FULLSEND_INPUT_SOURCE
@@ -494,6 +495,12 @@ const (
 // ValidInputSource reports whether s is an accepted input_source value.
 func ValidInputSource(s string) bool {
 	return s == InputSourceExternal || s == InputSourceMaintainer
+}
+
+// AgentDefinitions returns the effective agent definition and definitions from
+// its base chain, including definitions overridden by a child harness.
+func (h *Harness) AgentDefinitions() []string {
+	return append([]string{h.Agent}, h.inheritedAgentDefinitions...)
 }
 
 // BaseForgePlatforms returns the sorted forge platform keys declared by any

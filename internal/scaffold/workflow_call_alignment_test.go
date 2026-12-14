@@ -912,6 +912,10 @@ func TestFixJiraOriginLookupPrecedesSecretDelivery(t *testing.T) {
 	require.Greater(t, end, 0)
 	section = section[:end]
 	check := strings.Index(section, "- name: Resolve fix Jira origin")
+	require.GreaterOrEqual(t, check, 0)
+	require.Contains(t, section, "run: bash .defaults/.github/scripts/check-fix-eligibility.sh")
+	require.Contains(t, section, "- name: Checkout target repository at PR HEAD")
+	require.Contains(t, section, "- name: Run fix agent")
 	assert.Greater(t, check, strings.Index(section, "run: bash .defaults/.github/scripts/check-fix-eligibility.sh"))
 	assert.Less(t, check, strings.Index(section, "- name: Checkout target repository at PR HEAD"))
 	assert.Less(t, check, strings.Index(section, "- name: Run fix agent"))

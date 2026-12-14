@@ -363,7 +363,14 @@ CI uploads only that copy. The field reference is
 A Jira-enabled fix keeps its GitHub or GitLab event identity, while applying
 the stricter of its forge and Jira settings for both progress logs and
 artifacts. Before sandbox startup, the runner records the artifact policy
-in a fresh host-only file. CI passes that file to
+in a fresh host-only file. The file is named `policy.json` inside a private
+`fullsend-artifact-policy.*` directory under `RUNNER_TEMP`, or the OS temporary
+directory for local runs. The directory must have mode `0700` and the file
+mode `0600`. The runner replaces the file atomically; reads and writes reject
+symlink paths and paths outside the temporary root. These checks contain file
+access; they do not authenticate data against other processes running as the
+runner user. Keep this directory outside sandbox mounts and repository output.
+CI passes that file to
 `prepare-artifacts --run-policy-file`; it does not read the decision from
 sandbox output or look up the PR description again. Missing or invalid
 policy files withhold the upload, so a run that stops during startup, before

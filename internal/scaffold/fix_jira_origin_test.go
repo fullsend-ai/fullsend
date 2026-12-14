@@ -12,6 +12,9 @@ import (
 )
 
 func TestGitLabFixJiraOriginCredentialGate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("executes CLI fixtures")
+	}
 	content, err := GitLabPerRepoFile(".gitlab/ci/scripts/run-agent-job.sh")
 	require.NoError(t, err)
 	body := string(content)
@@ -20,7 +23,7 @@ func TestGitLabFixJiraOriginCredentialGate(t *testing.T) {
 	end := strings.Index(body[start:], "\nfullsend run \"${STAGE}\"")
 	require.Greater(t, end, 0)
 	gate := body[start : start+end]
-	for _, status := range []string{"available", "no_origin", "invalid_origin", "unavailable", "malformed", "failed"} {
+	for _, status := range []string{"available", "no_origin", "invalid_origin", "unavailable", "malformed", "failed", "two_results", "uppercase", "non_string", "control_chars", "trailing_newline"} {
 		t.Run(status, func(t *testing.T) {
 			bin := t.TempDir()
 			mock := `#!/bin/sh
@@ -29,12 +32,18 @@ if [ -n "${FULLSEND_JIRA_TOKEN+x}${FULLSEND_JIRA_EMAIL+x}${FULLSEND_JIRA_CLIENT_
   exit 99
 fi
 case "$*" in
+  'resolve-fix-jira-origin --help') exit 0 ;;
   'resolve-fix-jira-origin --forge gitlab --base-url https://gitlab.example --repo org/repo --pr 42 --fullsend-dir .fullsend') ;;
   *) echo 'unexpected origin target' >&2; exit 98 ;;
 esac
 case "$ORIGIN_STATUS" in
   failed) exit 1 ;;
   malformed) echo 'not JSON' ;;
+  two_results) printf '{"status":"unavailable"}\n{"status":"available"}\n' ;;
+  uppercase) printf '{"status":"Available"}\n' ;;
+  non_string) printf '{"status":["available"]}\n' ;;
+  trailing_newline) printf '{"status":"available\\n"}\n' ;;
+  control_chars) printf '{"status":"avail\\nable"}\n' ;;
   *) printf '{"status":"%s"}\n' "$ORIGIN_STATUS" ;;
 esac
 `

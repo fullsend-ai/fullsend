@@ -71,3 +71,8 @@ API rate limit shared with other jobs using the same public IP address; the
 REST API is only the fallback. A token is still recommended. See [GitLab Jira polling requirements](../guides/user/jira-integration.md#requirements).
 
 For the complete command tree with implementation details, see [CLI internals](../guides/dev/cli-internals.md).
+
+The run-policy handoff uses `policy.json` in a mode-0700
+`fullsend-artifact-policy.*` directory under `RUNNER_TEMP` (the OS temporary
+directory locally). The file must have mode 0600; symlinks are rejected.
+See [Run artifacts and private data](../guides/user/run-artifacts-and-private-data.md).

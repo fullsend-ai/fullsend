@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -11,6 +12,24 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
+
+var fixRepoSegment = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// validFixRepo checks the repository argument for the forge. GitHub names
+// are exactly owner/repository; GitLab project paths may nest groups, so they
+// need at least two segments. Every segment must be a plain path component.
+func validFixRepo(platform, repo string) bool {
+	parts := strings.Split(repo, "/")
+	if len(parts) < 2 || (platform != repos.ForgeGitLab && len(parts) != 2) {
+		return false
+	}
+	for _, part := range parts {
+		if part == "." || part == ".." || !fixRepoSegment.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
 
 // The workflow calls this without Jira credentials, after fix authorization
 // and before forwarding any Jira secrets into the run action. Run rechecks
@@ -30,12 +49,11 @@ func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge
 			if number <= 0 {
 				return fmt.Errorf("--pr must be a positive integer")
 			}
-			parts := strings.SplitN(repo, "/", 2)
-			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-				return fmt.Errorf("--repo must be in owner/repo format")
-			}
 			if platform != repos.ForgeGitHub && platform != repos.ForgeGitLab {
 				return fmt.Errorf("--forge must be github or gitlab")
+			}
+			if !validFixRepo(platform, repo) {
+				return fmt.Errorf("--repo must be in owner/repo format")
 			}
 			origin := fixJiraOrigin{Status: "unavailable"}
 			cfg, err := config.LoadConfig(directory, config.LoadOpts{MissingOK: true})
