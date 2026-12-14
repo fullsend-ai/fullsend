@@ -1093,6 +1093,9 @@ func TestCodexRun_SpawnWithoutAdmissionFailsTheRun(t *testing.T) {
 // is not killed before it has written the stream.
 func TestCodexRun_StallStillFoldsChildUsageAndChecksAdmissions(t *testing.T) {
 	t.Setenv("FULLSEND_TEST_CODEX_EXIT", "stall")
+	// codexChildrenRunParams is shared by the run-level tests of this
+	// package. Changing it is safe only while this test is not parallel;
+	// the t.Setenv above panics if it becomes one.
 	orig := codexChildrenRunParams.StallTimeout
 	codexChildrenRunParams.StallTimeout = 2 * time.Second
 	t.Cleanup(func() { codexChildrenRunParams.StallTimeout = orig })

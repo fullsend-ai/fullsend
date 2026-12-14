@@ -84,6 +84,12 @@ func TestRunAgent_StalledRunKeepsItsArtifactsAndIsMarked(t *testing.T) {
 		t.Skip("drives the whole runAgent loop through a subprocess stub")
 	}
 	useStallRunStub(t)
+	// minStallTimeout and sandbox.RetrySleepFn (in the stub) are package
+	// state that this test changes and its cleanups restore. That is safe
+	// only while the test is not parallel: Go finishes the sequential tests,
+	// cleanups included, before it resumes the parallel ones, so
+	// TestRunStallTimeout reads the restored floor. Do not add t.Parallel():
+	// the t.Setenv calls here and in the stub panic if anyone does.
 	origFloor := minStallTimeout
 	minStallTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { minStallTimeout = origFloor })
