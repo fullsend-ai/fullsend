@@ -20,8 +20,6 @@ const githubEmulatorOrgSetupTimeout = time.Minute
 // addition: the emulator starts empty, so the pool's orgs are created
 // first when they do not exist, owned by the token's user.
 //
-// The emulator's orgs belong to this suite alone, so the shared e2e-lock
-// bridge to legacy runners is left out (PoolConfig.PrivateOrgs).
 // Everything else is the live code path: slot creation, Actions-readiness
 // polling, slot GC and the rate-limit gate run unchanged.
 func NewRepoPoolGitHubEmulator(pool PoolConfig) (Driver, error) {
@@ -53,7 +51,6 @@ func NewRepoPoolGitHubEmulator(pool PoolConfig) (Driver, error) {
 	// this factory backs the playback suite too (see NewPlaybackDriver).
 	opts := playbackSetupOpts()
 	opts.AppSet = envAppSet()
-	pool.PrivateOrgs = true
 	return buildPoolDriver(pool, nil, newMint, opts, traceStart{})
 }
 

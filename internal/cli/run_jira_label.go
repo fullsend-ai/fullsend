@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -46,4 +48,48 @@ func addJiraRunLabel(ctx context.Context, jc jiraConn, opts statusOpts, printer 
 		return
 	}
 	printer.StepDone("Jira run label applied")
+}
+
+// removeJiraRequestLabel answers a Jira label request as its run starts
+// (ADR 0096): when a person adding a label started this run, that label comes
+// off the issue, so adding it again asks again. Other labels and the run label
+// stay. Like addJiraRunLabel it is best effort: a failure is a warning and the
+// run goes on. A label left on starts no second run, because the poller reacts
+// to a label being added, not to a label being present.
+func removeJiraRequestLabel(ctx context.Context, jc jiraConn, opts statusOpts, event map[string]any, printer *ui.Printer) {
+	if extractMapString(event, "source", "system") != string(normevent.SystemJira) ||
+		extractMapString(event, "transition", "kind") != string(normevent.TransitionLabelChanged) ||
+		extractMapString(event, "transition", "label", "action") != "added" {
+		return
+	}
+	label := extractMapString(event, "transition", "label", "name")
+	if label == "" {
+		return
+	}
+	left := fmt.Sprintf("Jira request label %q left on the issue: ", label)
+	conn, err := jc.get()
+	if err != nil {
+		printer.StepWarn(left + redactFeedback(err.Error(), nil))
+		return
+	}
+	if label == conn.JiraAgentStartLabel {
+		printer.StepWarn(left + "it is also the run label")
+		return
+	}
+	if opts.trackerProject == "" || opts.statusNum <= 0 {
+		printer.StepWarn(left + "missing work-item identity")
+		return
+	}
+	client, err := newJiraTrackerClient(conn)
+	if err != nil {
+		printer.StepWarn(left + redactFeedback(err.Error(), nil))
+		return
+	}
+	labelCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := client.RemoveIssueLabel(labelCtx, opts.trackerProject, opts.statusNum, label); err != nil {
+		printer.StepWarn(fmt.Sprintf("Failed to remove Jira request label %q: %s", label, redactFeedback(err.Error(), nil)))
+		return
+	}
+	printer.StepDone(fmt.Sprintf("Jira request label %q removed", label))
 }

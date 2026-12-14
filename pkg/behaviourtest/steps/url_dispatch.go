@@ -144,7 +144,7 @@ func snapshotAgents(w *world.World) error {
 // RestoreAllowedResources sets allowed_remote_resources back to the
 // pre-scenario value captured by snapshotAllowedResources. Exported so
 // CleanupScenario can call it during scenario teardown.
-func RestoreAllowedResources(w *world.World) error {
+func RestoreAllowedResources(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before allowlist operations")
 	}
@@ -162,7 +162,7 @@ func RestoreAllowedResources(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: restore allowed_remote_resources", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: restore allowed_remote_resources", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
@@ -171,7 +171,7 @@ func RestoreAllowedResources(w *world.World) error {
 // RestoreAgents sets the agents list back to the pre-scenario value
 // captured by snapshotAgents. Exported so CleanupScenario can call it
 // during scenario teardown.
-func RestoreAgents(w *world.World) error {
+func RestoreAgents(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before agent operations")
 	}
@@ -189,7 +189,7 @@ func RestoreAgents(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: restore agents", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: restore agents", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil

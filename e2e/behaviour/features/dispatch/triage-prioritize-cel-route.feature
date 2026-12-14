@@ -5,6 +5,7 @@
 # The write actor (TEST_ACTOR_WRITE_PAT) posts the comments: the e2e
 # installation identity's comments are bot comments, which never start a
 # stage.
+@layer:tracker
 Feature: Triage and prioritize routing by a config trigger
 
   Background:

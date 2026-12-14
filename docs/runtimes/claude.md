@@ -367,6 +367,13 @@ These are the places Claude Code differs from pi — useful when comparing a run
 - **`tools:` is enforced unreliably** (≥ 2.1.119); pi enforces its `--tools` allowlist strictly. In
   both cases the sandbox, not the tool list, is the boundary
   ([ADR 0027](../ADRs/0027-allowed-and-disallowed-tools-for-agents.md)).
+- **Session-scheduling tools are always denied.** Every run passes
+  `--disallowedTools ScheduleWakeup,CronCreate,CronDelete,CronList,Monitor,RemoteTrigger,PushNotification`.
+  These tools are for interactive sessions. In a one-shot run, a pending `ScheduleWakeup` keeps the
+  process alive after the final result until the wakeup fires. The command-line deny removes them
+  from the model's tool list even when the agent definition names them in `tools:`, or sets no
+  `disallowedTools:`, and the repository's `.claude/settings.json` cannot allow them again. pi and
+  Codex don't expose these tools.
 - **Failed tool calls cannot be rewritten.** Claude Code fires `PostToolUse` only on success; a
   failed call goes to `PostToolUseFailure`, which accepts no output rewrite. Secrets or control
   characters in a failed command's output are detected and logged, and the agent is warned, but they

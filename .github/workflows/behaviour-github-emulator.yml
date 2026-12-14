@@ -47,7 +47,7 @@ env:
   # scripts/ci-seed-mint-apps.py run the stack, so a bump changes what
   # every scenario runs against. Bump on purpose, like an action pin.
   EMULATOR_REPO: fullsend-ai/github-emulator
-  EMULATOR_REF: 504ed2280235330c80378bc242f37f8e97b7be91 # 2026.11.21
+  EMULATOR_REF: 25587fbfc92d817ffdcf723f8cdcb4195e76b1af # 2026.12.10
 
 jobs:
   behaviour-github-emulator:

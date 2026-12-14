@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -226,6 +227,26 @@ func TestGivenVaultServer(t *testing.T) {
 		require.ErrorIs(t, givenVaultServer(w), godog.ErrSkip)
 		assert.Nil(t, w.VaultServer)
 	})
+	t.Run("skip from the starter skips every scenario of the feature", func(t *testing.T) {
+		const reason = "the Cloudflare quick-tunnel service is unavailable from this runner (rate limited); Vault scenarios skipped"
+		starts := 0
+		withVaultRegistry(t, func(func(string, ...any)) (install.VaultServer, string, error) {
+			starts++
+			return nil, reason, nil
+		})
+		for _, name := range []string{"first", "second", "third"} {
+			var logs []string
+			w := &world.World{
+				ScenarioURI:  "features/platform/vault-runner-secrets.feature",
+				ScenarioName: name,
+				Logf:         func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) },
+			}
+			require.ErrorIs(t, givenVaultServer(w), godog.ErrSkip, "scenario %s", name)
+			assert.Nil(t, w.VaultServer)
+			assert.Contains(t, strings.Join(logs, "\n"), reason)
+		}
+		assert.Equal(t, 1, starts, "the feature's later scenarios do not restart the server")
+	})
 	t.Run("error", func(t *testing.T) {
 		withVaultRegistry(t, func(func(string, ...any)) (install.VaultServer, string, error) {
 			return nil, "", errors.New("boom")
@@ -254,8 +275,8 @@ func TestVaultStepsRequireServerAndRepo(t *testing.T) {
 	require.ErrorContains(t, givenVaultTraceCollectorHeaders(ctx, &world.World{}), "no Vault test server")
 	require.ErrorContains(t, givenTrustedVaultSelection(&world.World{}, "JIRA_TOKEN", false), "no Vault test server")
 	require.ErrorContains(t, givenUntrustedVaultOverridePR(ctx, &world.World{}, "JIRA_TOKEN"), "no Vault test server")
-	require.ErrorContains(t, givenNativeTracesHeadersWrong(&world.World{}), "no repo configured")
-	require.ErrorContains(t, givenNativeTracesHeadersWrong(&world.World{Org: "o", RepoName: "r", SCM: &fakeVaultSCM{}}), "GitHub SCM driver")
+	require.ErrorContains(t, givenNativeTracesHeadersWrong(context.Background(), &world.World{}), "no repo configured")
+	require.ErrorContains(t, givenNativeTracesHeadersWrong(context.Background(), &world.World{Org: "o", RepoName: "r", SCM: &fakeVaultSCM{}}), "GitHub SCM driver")
 
 	srv := &fakeVaultServer{}
 	w := vaultWorld(srv, &fakeVaultSCM{})

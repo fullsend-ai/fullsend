@@ -108,6 +108,10 @@ func composeAgentBlocks(h *Harness, opts ComposeOpts) (*Harness, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Snapshot the block's declared field values before its skill
+		// sources are absolutized against the workspace root below: Lint()
+		// must judge the declared values, not the resolved ones (#8723).
+		block.captureFieldTypeViolations()
 		// allow_runtime_fetch: false turns runtime fetch off on purpose, so
 		// nothing below that block counts as dropped.
 		if b.Sets("allow_runtime_fetch") && !block.AllowRuntimeFetch {
@@ -134,6 +138,7 @@ func composeAgentBlocks(h *Harness, opts ComposeOpts) (*Harness, error) {
 		}
 		block.captureDeprecatedIssueURL()
 		own := len(block.issueURLDiags)
+		ownFieldTypes := len(block.fieldTypeDiags)
 		if err := mergeBaseIntoChild(base, block); err != nil {
 			return nil, fmt.Errorf("agents entry %q: harness: %w", opts.Agent, err)
 		}
@@ -142,6 +147,11 @@ func composeAgentBlocks(h *Harness, opts ComposeOpts) (*Harness, error) {
 		// so Lint labels its fields as it does without a block.
 		for j := own; j < len(block.issueURLDiags); j++ {
 			block.issueURLDiags[j].Field = strings.TrimPrefix(block.issueURLDiags[j].Field, "base.")
+		}
+		// The same re-labeling for the base's field-type diagnostics (ADR 0127
+		// Decision 3, #8723).
+		for j := ownFieldTypes; j < len(block.fieldTypeDiags); j++ {
+			block.fieldTypeDiags[j].Field = strings.TrimPrefix(block.fieldTypeDiags[j].Field, "base.")
 		}
 		if i < len(opts.Blocks)-1 {
 			if err := resolveLayerForgeAndOverlays(block, opts, false); err != nil {

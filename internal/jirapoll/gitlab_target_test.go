@@ -15,20 +15,36 @@ import (
 )
 
 // recordingDispatcher is a RecordDispatcher that records every dispatched
-// record, fails records for the issue keys in failFor, and refuses records
-// for the issue keys in refuseFor with dispatch.ErrTransportBudget — the way the
-// Jira dispatch door (poll.Poller.DispatchJiraEvent) refuses a record whose
-// payload cannot fit the transport budget.
+// record, fails records for the issue keys in failFor, stops the cycle at
+// records for the issue keys in stopFor (ErrStopDispatch, as the GitHub
+// dispatcher does at a rate limit), and refuses records for the issue keys
+// in refuseFor with dispatch.ErrTransportBudget — the way the Jira dispatch
+// door (poll.Poller.DispatchJiraEvent) refuses a record whose payload
+// cannot fit the transport budget.
 type recordingDispatcher struct {
 	failFor    map[string]bool
+	stopFor    map[string]bool
 	refuseFor  map[string]bool
+	maxBytes   int                        // when set, refuses a record whose JSON is longer, as GitHubDispatcher does
+	errFor     func(DispatchRecord) error // when set, answers before the maps
 	dispatched []DispatchRecord
 }
 
 func (d *recordingDispatcher) Dispatch(_ context.Context, record DispatchRecord) error {
 	d.dispatched = append(d.dispatched, record)
+	if d.errFor != nil {
+		if err := d.errFor(record); err != nil {
+			return err
+		}
+	}
+	if raw, _ := json.Marshal(record); d.maxBytes > 0 && len(raw) > d.maxBytes {
+		return fmt.Errorf("dispatch %s for %s: its %d bytes are over %d: %w", record.Agent, record.StatusNumber, len(raw), d.maxBytes, dispatch.ErrTransportBudget)
+	}
 	if d.failFor[record.StatusNumber] {
 		return errDispatchRejected
+	}
+	if d.stopFor[record.StatusNumber] {
+		return fmt.Errorf("%w: %w", ErrStopDispatch, errDispatchRejected)
 	}
 	if d.refuseFor[record.StatusNumber] {
 		return fmt.Errorf("dispatch %s for %s: %w", record.Agent, record.StatusNumber, dispatch.ErrTransportBudget)

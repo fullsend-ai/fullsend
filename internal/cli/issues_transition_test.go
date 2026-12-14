@@ -33,7 +33,7 @@ func TestIssuesTransitionCommand(t *testing.T) {
 	found, _, err := cmd.Find([]string{"transition"})
 	require.NoError(t, err)
 	assert.Equal(t, "transition", found.Name())
-	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "comment"} {
+	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "if-issue-type", "comment"} {
 		require.NotNil(t, found.Flags().Lookup(name))
 	}
 	for _, args := range [][]string{{"--number", "1"}, {"--state", "closed"}, {"--number", "1", "unexpected"}} {
@@ -41,6 +41,22 @@ func TestIssuesTransitionCommand(t *testing.T) {
 		c.SetArgs(args)
 		require.Error(t, c.Execute())
 	}
+	for _, value := range []string{"", ",", " , "} {
+		cmd = newIssuesTransitionCmd()
+		cmd.SetArgs([]string{"--number", "1", "--state", "closed", "--if-issue-type", value})
+		require.ErrorContains(t, cmd.Execute(), "--if-issue-type requires")
+	}
+}
+
+func TestIssuesTransitionCommandForwardsIssueTypes(t *testing.T) {
+	f := &transitionTracker{}
+	var out bytes.Buffer
+	cmd := newIssuesTransitionCmdWithConfig(&issuesTransitionConfig{
+		testClient: f, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ"),
+	})
+	cmd.SetArgs([]string{"--tracker", "jira", "--number", "1", "--state", "closed", "--if-issue-type", "Story, Bug"})
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, []string{"Story", "Bug"}, f.opts.AllowedIssueTypes)
 }
 
 func TestRunIssuesTransition(t *testing.T) {

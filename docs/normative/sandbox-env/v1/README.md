@@ -80,11 +80,10 @@ I rely on?", not as a flat list.
 **`always` and `conditional` — runner-guaranteed, modulo gates.** Within
 their gates these are reachable under any runtime, which is why
 `portable` admits them. The security-hook variables are the exception:
-only the claude, codex, and pi bootstraps append hook env, so
-`TIRITH_FAIL_ON`, `TIRITH_REQUIRED`, and `FULLSEND_EGRESS_ALLOWLIST` never
-reach an opencode sandbox. Their gate descriptions say so, and the
-per-runtime rules enforce it: those names validate under claude, codex,
-and pi, but not under opencode or `portable`.
+the claude, codex, pi, and opencode bootstraps deliver `TIRITH_FAIL_ON`,
+`TIRITH_REQUIRED`, and `FULLSEND_EGRESS_ALLOWLIST` to hook subprocesses.
+Their gate descriptions and per-runtime rules reflect this: those names
+validate under claude, codex, pi, and opencode, but not under `portable`.
 
 **`runtime_<name>` — guaranteed only when that runtime runs.** Across
 runtimes they are a portability gap: nothing promises `CLAUDE_CONFIG_DIR`

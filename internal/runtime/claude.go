@@ -160,13 +160,20 @@ func (r ClaudeRuntime) Bootstrap(input BootstrapInput) error {
 
 	agentDest := agentDestName(input.AgentName(), agentPath)
 
-	if err := uploadBytes(sandboxName, fmt.Sprintf("%s/agents/%s", configDir, agentDest), agentData); err != nil {
-		return fmt.Errorf("copying agent definition: %w", err)
-	}
+	// The agent definition and every persona file go up in one archive, so
+	// the cost does not grow with the number of personas.
+	agentFiles := []sandbox.FileUpload{{
+		Data:       agentData,
+		RemotePath: fmt.Sprintf("%s/agents/%s", configDir, agentDest),
+	}}
 	for _, p := range personaFiles {
-		if err := uploadBytes(sandboxName, fmt.Sprintf("%s/agents/%s.md", configDir, p.Name), p.Data); err != nil {
-			return fmt.Errorf("copying persona %q: %w", p.Name, err)
-		}
+		agentFiles = append(agentFiles, sandbox.FileUpload{
+			Data:       p.Data,
+			RemotePath: fmt.Sprintf("%s/agents/%s.md", configDir, p.Name),
+		})
+	}
+	if err := sandbox.UploadFiles(sandboxName, agentFiles); err != nil {
+		return fmt.Errorf("copying agent definition and personas: %w", err)
 	}
 
 	if err := uploadHarnessSkills(sandboxName, configDir+"/skills", input.SkillDirs()); err != nil {
@@ -779,15 +786,17 @@ func skillDestNames(skillDirs []string) []nameEntry {
 // skill.SandboxName (declared SKILL.md name, else basename) so nested forge
 // skills that share a leaf directory upload to distinct destinations.
 // Every destination name must be a single sandbox-safe path segment
-// (skill.ValidName) and collisions fail, both before any upload.
+// (skill.ValidName) and collisions fail, both before any upload. All skills
+// go up in one sandbox.UploadDirs call (one archive, one upload, one
+// extraction), so bootstrap cost does not grow with the skill count (#10219).
 func uploadHarnessSkills(sandboxName, skillsRoot string, skillDirs []string) error {
-	return uploadHarnessSkillsWith(sandbox.Upload, sandboxName, skillsRoot, skillDirs)
+	return uploadHarnessSkillsWith(sandbox.UploadDirs, sandboxName, skillsRoot, skillDirs)
 }
 
 // uploadHarnessSkillsWith is uploadHarnessSkills with the upload function
 // injected, so runtimes that stub sandbox uploads in tests (dummy) share
 // the same naming and collision rules.
-func uploadHarnessSkillsWith(upload sandboxUploadFunc, sandboxName, skillsRoot string, skillDirs []string) error {
+func uploadHarnessSkillsWith(uploadDirs sandboxUploadDirsFunc, sandboxName, skillsRoot string, skillDirs []string) error {
 	entries := skillDestNames(skillDirs)
 	for _, e := range entries {
 		if !skill.ValidName(e.name) {
@@ -797,20 +806,29 @@ func uploadHarnessSkillsWith(upload sandboxUploadFunc, sandboxName, skillsRoot s
 	if err := duplicateNameError("skill", entries); err != nil {
 		return err
 	}
-	for _, skillPath := range skillDirs {
-		if skillPath == "" {
+	if len(entries) == 0 {
+		return nil
+	}
+	// duplicateNameError lets the same path listed twice through; upload it
+	// once, as the per-skill loop's second upload just replaced the first.
+	dirs := make([]sandbox.NamedDir, 0, len(entries))
+	uploaded := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if uploaded[e.name] {
 			continue
 		}
-		name := skill.SandboxName(skillPath)
-		dest := skillsRoot + "/" + name
-		if err := upload(sandboxName, skillPath, dest); err != nil {
-			return fmt.Errorf("copying skill %q: %w", skillPath, err)
-		}
-		if base := filepath.Base(skillPath); base != name {
-			fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox as %q, its declared SKILL.md name\n", base, name)
+		uploaded[e.name] = true
+		dirs = append(dirs, sandbox.NamedDir{LocalPath: e.path, Name: e.name})
+	}
+	if err := uploadDirs(sandboxName, skillsRoot, dirs); err != nil {
+		return fmt.Errorf("copying skills to %q: %w", skillsRoot, err)
+	}
+	for _, d := range dirs {
+		if base := filepath.Base(d.LocalPath); base != d.Name {
+			fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox as %q, its declared SKILL.md name\n", base, d.Name)
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox\n", name)
+		fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox\n", d.Name)
 	}
 	return nil
 }
@@ -846,6 +864,23 @@ const (
 	claudeNonessentialTrafficEnv = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
 	claudeNonessentialSettings   = `{"env":{"` + claudeNonessentialTrafficEnv + `":"1"}}`
 )
+
+// claudeHeadlessDeniedTools are the session-scheduling tools every run denies
+// with --disallowedTools (#9231). They only make sense in an interactive
+// session: in a one-shot --print run a pending ScheduleWakeup keeps the
+// process alive after the final result until the wakeup fires. A
+// command-line deny removes them from the model's tool list whatever the
+// agent definition's tools: or the repository's permissions allow, so an
+// agent definition without its own disallowedTools: is covered too.
+var claudeHeadlessDeniedTools = []string{
+	"ScheduleWakeup",
+	"CronCreate",
+	"CronDelete",
+	"CronList",
+	"Monitor",
+	"RemoteTrigger",
+	"PushNotification",
+}
 
 // buildRunCommand renders the in-sandbox command line. When sandbox hooks are
 // enabled (params.HooksSettingsPath set), the launch refuses to start claude
@@ -918,6 +953,9 @@ func buildRunCommandWithDigests(params RunParams, hookDigests claudeHookDigests)
 		// exported value.
 		parts = append(parts, "--settings "+shellQuote(claudeNonessentialSettings))
 	}
+	// The option takes a variadic list, so it is followed by another flag,
+	// never by the positional prompt.
+	parts = append(parts, "--disallowedTools "+shellQuote(strings.Join(claudeHeadlessDeniedTools, ",")))
 
 	if params.Debug != "" {
 		parts = append(parts, fmt.Sprintf("--debug-file '%s/%s'", sandbox.SandboxWorkspace, claudeDebugLog))

@@ -369,10 +369,11 @@ func TestRunAgent_WarnsWhenLockEntryLeavesDependenciesUnpinned(t *testing.T) {
 	})
 }
 
-// TestRunAgent_UnpinnedWarningNamesForgePlatform checks that a thin child
-// over a base with forge.github files, locked without --forge, is told to
-// lock with --forge github when a github run composes those files (#8979).
-func TestRunAgent_UnpinnedWarningNamesForgePlatform(t *testing.T) {
+// TestRunAgent_PlainLockPinsThinChildBaseForgeFiles checks that a thin child
+// over a base with forge.github files, locked without --forge, has those
+// files pinned, so a github run does not warn about unpinned dependencies
+// (#8988; before it, the run asked for a --forge github lock, #8979).
+func TestRunAgent_PlainLockPinsThinChildBaseForgeFiles(t *testing.T) {
 	usePreScriptStub(t)
 	skip := []byte("#!/bin/bash\necho \"skipped=true\" >> \"${FULLSEND_PRESCRIPT_OUTPUT}\"\n")
 	baseContent := []byte("agent: agents/code.md\npolicy: policies/sandbox.yaml\nrole: test\npre_script: scripts/pre-code.sh\nforge:\n  github:\n    pre_script: scripts/gh.sh\n")
@@ -406,7 +407,8 @@ func TestRunAgent_UnpinnedWarningNamesForgePlatform(t *testing.T) {
 	}
 
 	out := run(t)
-	assert.Contains(t, out, "fullsend lock --update --forge github code")
+	assert.Contains(t, out, "Pinning 5 dependencies from lock file")
+	assert.NotContains(t, out, "does not pin")
 
 	require.NoError(t, runLock(context.Background(), "code", dir, "github", true, resolveFlags{}, ui.New(os.Stdout)))
 	assert.NotContains(t, run(t), "fullsend lock --update")
