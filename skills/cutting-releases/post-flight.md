@@ -113,26 +113,36 @@ Expect one line per harness that pins an image, each with an RC digest.
 Empty output or an error means the check did not run — treat it as a
 failure, not a pass.
 
-## B4. Verify the runner image
+## B4. Verify the runner and control images
 
 GitLab installs render `ghcr.io/fullsend-ai/fullsend-runner:<version>`
-into their dispatcher, poll and agent jobs, so a release without it
-breaks every GitLab job. Check the final's version tag and `latest`
-on both architectures. Set `V` to the version without the `v` (for
+into their agent jobs and `ghcr.io/fullsend-ai/fullsend-control:<version>`
+into their dispatcher and poll jobs, so a release without either image
+breaks the GitLab jobs that run it. Check the final's version tag and
+`latest` on both architectures for both images. The check pulls
+anonymously (`--no-creds`), as GitLab runners do, so it also fails when a
+package is private. Set `V` to the version without the `v` (for
 `v0.58.0`, `V=0.58.0`):
 
 ```
 V=X.Y.Z
-for tag in "$V" latest; do for arch in amd64 arm64; do
-  skopeo inspect --override-os linux --override-arch $arch --no-tags docker://ghcr.io/fullsend-ai/fullsend-runner:$tag \
-    | jq -r --arg t "$tag" '"\($t) \(.Architecture) \(.Labels["org.opencontainers.image.revision"]) \(.Labels["org.opencontainers.image.version"])"'
-done; done
+for image in fullsend-runner fullsend-control; do
+  for tag in "$V" latest; do for arch in amd64 arm64; do
+    skopeo inspect --no-creds --override-os linux --override-arch $arch --no-tags docker://ghcr.io/fullsend-ai/$image:$tag \
+      | jq -r --arg i "$image" --arg t "$tag" '"\($i) \($t) \(.Architecture) \(.Labels["org.opencontainers.image.revision"]) \(.Labels["org.opencontainers.image.version"])"'
+  done; done
+done
 ```
 
-Expect four lines. Each must show the requested architecture and a
+Expect eight lines. Each must show the requested architecture and a
 `revision` equal to the tag's commit (`git rev-parse <tag>^{commit}`).
 A missing tag, a missing architecture or another revision is a
 blocker: fix it with a new patch release, not a hand-pushed image.
+`Requesting bearer token: ... 403 Forbidden` means the package is
+missing or private. If the same command without `--no-creds` succeeds,
+it is private: ask a `fullsend-ai` org owner to make it public (in the
+package settings, select **Change visibility**). A new package, such as
+`fullsend-control` after its first push, starts private.
 
 ## C. Skip fullsend-ai repos
 
@@ -235,8 +245,8 @@ Note: `fullsend-ai` repos are excluded from this table — they use
 `@main` and were checked during pre-flight.
 
 Also report B2 (repin included, `v0` moved on both repos), B3
-(harness pins match the RC digests) and B4 (runner image tags, both
-architectures, revision). A failure in any of them is a blocker. Report
+(harness pins match the RC digests) and B4 (runner and control image
+tags, both architectures, revision, anonymous pull). A failure in any of them is a blocker. Report
 D2 (versioned docs return 200).
 
 Distinguish between:

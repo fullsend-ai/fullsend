@@ -11,6 +11,9 @@ on:
       - main
     paths:
       - "images/runner/**"
+      - "images/control/**"
+      - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/install-fullsend-cli.sh"
+      - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/trust-ci-server-ca.sh"
       - ".dockerignore"
       - ".github/workflows/runner-image.yml"
       - ".github/scripts/openshell-version.sh"
@@ -21,6 +24,9 @@ on:
   pull_request:
     paths:
       - "images/runner/**"
+      - "images/control/**"
+      - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/install-fullsend-cli.sh"
+      - "internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/trust-ci-server-ca.sh"
       - ".dockerignore"
       - ".github/workflows/runner-image.yml"
       - ".github/scripts/openshell-version.sh"
@@ -46,7 +52,11 @@ on:
 env:
   BUILDKIT_IMAGE: mirror.gcr.io/moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c
   RUNNER_IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/fullsend-runner
-  # Shared by the per-platform labels and the merged index tags.
+  # Slim image for the GitLab poll and webhook dispatcher jobs (#9527),
+  # built from the runner index merge-runner publishes and tagged the same.
+  CONTROL_IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/fullsend-control
+  # Shared by the per-platform labels and the merged index tags of both
+  # images.
   # No raw `latest` on main pushes (unlike the sandbox images): main
   # builds carry a dev pseudo-version binary. The default `latest=auto`
   # flavor still tags `latest` on non-prerelease semver tag pushes. `dev`
@@ -227,6 +237,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.index.outputs.image }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -250,9 +262,187 @@ jobs:
           tags: ${{ env.RUNNER_IMAGE_TAGS }}
 
       - name: Create and push manifest list
+        id: index
         working-directory: ${{ runner.temp }}/digests
         env:
           IMAGE_NAME: ${{ env.RUNNER_IMAGE_NAME }}
+          META_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          # Never publish a partial index.
+          count=$(find . -maxdepth 1 -type f | wc -l)
+          if [ "${count}" -ne 2 ]; then
+            echo "::error::expected 2 platform digests, found ${count}"
+            exit 1
+          fi
+          for hex in *; do
+            if ! grep -Eqx '[0-9a-f]{64}' <<<"${hex}"; then
+              echo "::error::not a sha256 digest: ${hex}"
+              exit 1
+            fi
+          done
+          mapfile -t tag_args < <(jq -r '.tags[] | "--tag=" + .' <<<"${META_JSON}")
+          sources=()
+          for hex in *; do
+            sources+=("${IMAGE_NAME}@sha256:${hex}")
+          done
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+          # build-control copies the binary from this exact index.
+          first_tag=$(jq -r '.tags[0]' <<<"${META_JSON}")
+          digest=$(docker buildx imagetools inspect "${first_tag}" --format '{{json .Manifest}}' | jq -r '.digest')
+          if ! grep -Eqx 'sha256:[0-9a-f]{64}' <<<"${digest}"; then
+            echo "::error::could not read the published index digest: ${digest}"
+            exit 1
+          fi
+          echo "image=${IMAGE_NAME}@${digest}" >> "${GITHUB_OUTPUT}"
+
+  # The slim control image (#9527): the runner image's fullsend binary on
+  # UBI 10 minimal. Built from the runner index merge-runner just published,
+  # so both images carry the same binary under the same tags. PRs push
+  # nothing, so they build against the runner image's :dev tag instead.
+  build-control:
+    needs: [build-runner, merge-runner]
+    if: >-
+      always() && needs.build-runner.result == 'success' &&
+      (needs.merge-runner.result == 'success' ||
+       (github.event_name == 'pull_request' && needs.merge-runner.result == 'skipped'))
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RUNNER_IMAGE: ${{ needs.merge-runner.outputs.image || format('ghcr.io/{0}/fullsend-runner:dev', github.repository_owner) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+
+      # The version build-runner stamped into the binary. PR builds copy
+      # the :dev binary, whose version this run does not know, so they skip
+      # the exact version check.
+      - name: Compute fullsend version
+        id: version
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request ]]; then
+            echo "value=" >> "${GITHUB_OUTPUT}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "value=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "value=dev-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.CONTROL_IMAGE_NAME }}
+          tags: ${{ env.RUNNER_IMAGE_TAGS }}
+
+      - name: Build control image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/control
+          file: images/control/Containerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: fullsend-control:ci-smoke
+          build-args: |
+            RUNNER_IMAGE=${{ env.RUNNER_IMAGE }}
+          cache-from: type=gha,scope=control-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=control-${{ matrix.arch }}
+
+      # Shared libraries, CLI version, the control job scripts' tools, the
+      # install-fullsend-cli.sh download skip, no runner-only tools, and the
+      # size budget.
+      - name: Smoke-test control image
+        env:
+          CONTAINER_ENGINE: docker
+          EXPECTED_VERSION: ${{ steps.version.outputs.value }}
+        run: images/control/smoke-test.sh fullsend-control:ci-smoke "${EXPECTED_VERSION}"
+
+      - name: Build and push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/control
+          file: images/control/Containerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            RUNNER_IMAGE=${{ env.RUNNER_IMAGE }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.CONTROL_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }},compression=zstd,force-compression=true,oci-mediatypes=true
+          cache-from: type=gha,scope=control-${{ matrix.arch }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-control-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  merge-control:
+    needs: build-control
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-control-*
+          merge-multiple: true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.CONTROL_IMAGE_NAME }}
+          tags: ${{ env.RUNNER_IMAGE_TAGS }}
+
+      - name: Create and push manifest list
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE_NAME: ${{ env.CONTROL_IMAGE_NAME }}
           META_JSON: ${{ steps.meta.outputs.json }}
         run: |
           # Never publish a partial index.
