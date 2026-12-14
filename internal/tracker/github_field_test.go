@@ -265,6 +265,35 @@ func TestGitHubIssueFields_Errors(t *testing.T) {
 	})
 }
 
+func TestGitHubIssueFields_SelectKind(t *testing.T) {
+	ctx := context.Background()
+	selectSpec := func(name string) FieldSpec {
+		return FieldSpec{Name: name, Type: FieldString, Kind: FieldKindSelect}
+	}
+	for _, project := range []bool{false, true} {
+		c, fake := newGitHubFieldFake(t)
+		prefix := "IF"
+		if project {
+			c, prefix = c.WithGitHubProject(forge.GitHubProjectRef{Owner: "acme", Number: 3}), "PF"
+		}
+		got, err := c.SetIssueFields(ctx, "acme/widgets", 5, []FieldAssignment{{Spec: selectSpec("RICE Confidence"), Value: "High"}}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, prefix+"_conf", got[0].FieldID)
+		assert.Equal(t, 1, fake.Writes)
+
+		_, err = c.SetIssueFields(ctx, "acme/widgets", 5, []FieldAssignment{
+			{Spec: selectSpec("RICE Confidence"), Value: "Low"}, {Spec: selectSpec(prefix + "_notes"), Value: "x"},
+		}, nil)
+		require.Error(t, err)
+		assert.True(t, IsFieldInvalid(err))
+		assert.Contains(t, err.Error(), `field "`+prefix+`_notes" (`+prefix+`_notes) is not a single select (GitHub type TEXT)`)
+		assert.Equal(t, 1, fake.Writes, "a text field blocks the whole write")
+
+		_, err = c.GetIssueFields(ctx, "acme/widgets", 5, []FieldSpec{selectSpec("Notes")})
+		assert.ErrorContains(t, err, "is not a single select")
+	}
+}
+
 func TestGitHubIssueFields_StoredValueValidity(t *testing.T) {
 	c, fake := newGitHubFieldFake(t)
 	fake.Issues["acme/widgets#5"].Values = map[string]forge.GitHubFieldValue{

@@ -45,6 +45,83 @@ func ParseFieldType(s string) (FieldType, error) {
 	return "", fmt.Errorf("invalid field type %q: expected string, number, or date: %w", s, ErrFieldInvalid)
 }
 
+// FieldKind is an optional constraint on the kind of tracker field a
+// FieldSpec names, beyond the type its value is read and written as. For
+// example, a single select and a text field are both read and written as
+// FieldString; FieldKindSelect requires the single select.
+type FieldKind string
+
+// The field kinds a FieldSpec can require.
+const (
+	// FieldKindSelect requires a single-select field (a Jira "option"
+	// field, a GitHub single-select field, or a GitLab single-select
+	// custom field). Its value is the option's value, a FieldString.
+	FieldKindSelect FieldKind = "select"
+)
+
+// FieldKinds lists the valid FieldKind values.
+var FieldKinds = []FieldKind{FieldKindSelect}
+
+// label describes the kind in messages.
+func (k FieldKind) label() string {
+	if k == FieldKindSelect {
+		return "single select"
+	}
+	return string(k)
+}
+
+// ParseFieldTypeKind parses a field type with an optional kind
+// constraint, TYPE or TYPE/KIND (e.g. "string/select"). The type is parsed
+// as by ParseFieldType; the kind must be one of FieldKinds and requires a
+// type that can hold it.
+func ParseFieldTypeKind(s string) (FieldType, FieldKind, error) {
+	t, k, hasKind := strings.Cut(s, "/")
+	typ, err := ParseFieldType(t)
+	if err != nil {
+		return "", "", err
+	}
+	if !hasKind {
+		return typ, "", nil
+	}
+	var kind FieldKind
+	for _, fk := range FieldKinds {
+		if string(fk) == k {
+			kind = fk
+		}
+	}
+	if kind == "" {
+		return "", "", fmt.Errorf("invalid field kind %q in %q: expected select: %w", k, s, ErrFieldInvalid)
+	}
+	if err := checkFieldKind(typ, kind); err != nil {
+		return "", "", err
+	}
+	return typ, kind, nil
+}
+
+// checkFieldKind checks that a field of type typ can have kind: a single
+// select holds a FieldString.
+func checkFieldKind(typ FieldType, kind FieldKind) error {
+	switch kind {
+	case "":
+		return nil
+	case FieldKindSelect:
+		if typ != FieldString {
+			return fmt.Errorf("field kind %q requires type string, not %q: %w", kind, typ, ErrFieldInvalid)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid field kind %q: expected select: %w", kind, ErrFieldInvalid)
+}
+
+// fieldConstraintLabel describes, in messages, what a field must be to
+// match type typ and kind (e.g. "holds a number", "is a single select").
+func fieldConstraintLabel(typ FieldType, kind FieldKind) string {
+	if kind != "" {
+		return "is a " + kind.label()
+	}
+	return "holds a " + string(typ)
+}
+
 // Field storage kinds reported in FieldValue.Storage. They name where a
 // field is stored, so a caller can tell which storage served it; one is
 // never silently substituted for another.
@@ -131,6 +208,12 @@ type FieldSpec struct {
 	// set a field. To get a field, an empty Type uses the type the tracker
 	// defines for a visible field, or the type a hidden value was stored as.
 	Type FieldType
+	// Kind, when not empty, requires the visible field to be of that kind
+	// (e.g. FieldKindSelect, a single select, which needs Type
+	// FieldString). On Jira it also picks among custom fields sharing a
+	// name. A field named by ID must still be of the kind. Hidden fields
+	// have no kind.
+	Kind FieldKind
 	// Hidden selects fullsend-managed storage not shown in the tracker UI,
 	// rather than the tracker's visible fields. Hidden fields need no
 	// administrator definition.
@@ -185,8 +268,9 @@ type FieldAssignment struct {
 // tracker's value encoding) itself, inside the operation, so a caller
 // needs no separate field listing. A field that must be defined by an
 // administrator but is not yields an error satisfying IsFieldUndefined;
-// a validation failure yields one satisfying IsFieldInvalid. Either one
-// fails the whole call and names the field.
+// a validation failure (including a field that is not of the
+// FieldSpec.Kind required) yields one satisfying IsFieldInvalid. Either
+// one fails the whole call and names the field.
 //
 // SetIssueFields changes only the named fields and is idempotent: a value
 // equal to the current one is not written again. Every value is validated
@@ -212,8 +296,8 @@ type Fielder interface {
 }
 
 // checkFieldSpecs validates the specs of one Fielder call: at least one,
-// each with a valid name, none repeated, and all hidden or all visible.
-// It returns whether the fields are hidden.
+// each with a valid name and kind, none repeated, and all hidden or all
+// visible. It returns whether the fields are hidden.
 func checkFieldSpecs(specs []FieldSpec) (hidden bool, err error) {
 	if len(specs) == 0 {
 		return false, fmt.Errorf("at least one field is required: %w", ErrFieldInvalid)
@@ -226,6 +310,14 @@ func checkFieldSpecs(specs []FieldSpec) (hidden bool, err error) {
 		}
 		if spec.Hidden != hidden {
 			return false, fmt.Errorf("fields of one call must be all hidden or all visible; field %q differs from field %q: %w", spec.Name, specs[0].Name, ErrFieldInvalid)
+		}
+		if spec.Kind != "" {
+			if spec.Hidden {
+				return false, fmt.Errorf("field %q: a hidden field cannot require a field kind (%s): %w", spec.Name, spec.Kind, ErrFieldInvalid)
+			}
+			if err := checkFieldKind(spec.Type, spec.Kind); err != nil {
+				return false, fmt.Errorf("field %q: %w", spec.Name, err)
+			}
 		}
 		if seen[spec.Name] {
 			return false, fmt.Errorf("field %q is named more than once: %w", spec.Name, ErrFieldInvalid)
