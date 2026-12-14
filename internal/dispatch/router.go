@@ -179,10 +179,10 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 		// fullsend coder identity re-enters fix label-free. A human, a
 		// non-coder bot, or an author the poller could not classify
 		// (ChangeProposalState.AuthorKind empty) must opt in with the
-		// fix label — either spelling, matching GitHub's eligibility
-		// check (fullsend-fix or its fs:fix:opt-in alias), where
-		// human-authored and non-coder-bot PRs need it. Unknown fails
-		// closed, like the fork gate above. Human slash commands
+		// fix label — matching GitHub, where human-authored
+		// and non-coder-bot PRs need it. Either spelling satisfies the
+		// gate (ADR 0103), like the no-fix spellings above. Unknown
+		// fails closed, like the fork gate above. Human slash commands
 		// (/fs-fix) are not gated here.
 		if event.State.ChangeProposal.AuthorKind != AuthorKindCoder &&
 			!slices.Contains(event.State.Labels, fixOptInLabel) &&
