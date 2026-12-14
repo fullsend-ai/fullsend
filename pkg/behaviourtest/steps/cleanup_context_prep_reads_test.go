@@ -94,8 +94,8 @@ func requireCompletesWithin(t *testing.T, name string, window time.Duration, fn 
 	return 0
 }
 
-// TestCleanupScenario_ReturnsWithinBoundWhenPreparatoryForgeReadsHang
-// the ceiling binds the whole cleanup. With a forge that
+// TestCleanupScenario_ReturnsWithinBoundWhenPreparatoryForgeReadsHang pins
+// that the ceiling binds the whole cleanup. With a forge that
 // blocks every config read until its context is cancelled, the bound
 // shrunk the way cleanup_truncation_test.go shrinks it, and a scenario
 // that leaves state needing restoration (the kill switch on),
