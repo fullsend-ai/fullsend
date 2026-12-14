@@ -652,8 +652,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   and [#9006](https://github.com/fullsend-ai/fullsend/issues/9006)).
 - Jira bot label hand-off (target state): the Jira poller stops dropping
   label-added events from its own account and from accounts the `jira` entry
-  lists by account ID. They take the repository's `labels:` rule like a
-  human's. Label additions from other bot accounts, such as Jira Automation,
+  lists by account ID. They are ADR 0107's bot label grant under the
+  repository's `labels:` rule. Label additions from other bot accounts, such as Jira Automation,
   and all other bot events stay dropped. Harness authors keep hand-off chains
   acyclic, and a Jira-only per-issue limit backstops them
   ([ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
