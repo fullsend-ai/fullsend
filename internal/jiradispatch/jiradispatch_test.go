@@ -512,7 +512,7 @@ func TestVerifyRecord(t *testing.T) {
 	assert.ErrorContains(t, err, "parse signed record")
 }
 
-// TestDocsStateTheLimits keeps the `fullsend poll` row of docs/cli/README.md
+// TestDocsStateTheLimits keeps the CLI reference
 // and the Jira guide on the dispatcher's two limits: a change to either
 // constant fails here until both documents say the new number.
 func TestDocsStateTheLimits(t *testing.T) {

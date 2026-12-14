@@ -34,10 +34,12 @@ func TestParseWorkflowRef(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "release/v1@x", got.branch, "a branch keeps its slashes and @")
 
+	_, err = parseWorkflowRef("acme/widgets/.github/workflows/poll.yml@refs/tags/v1")
+	require.ErrorContains(t, err, "must be the github.workflow_ref of a branch run")
+
 	for _, bad := range []string{
 		"",
 		"acme/widgets/.github/workflows/poll.yml",
-		"acme/widgets/.github/workflows/poll.yml@refs/tags/v1",
 		"acme/widgets/.github/workflows/poll.yml@refs/pull/1/merge",
 		"acme/widgets/.github/workflows/poll.yml@refs/heads/",
 		"acme/widgets/.github/workflows/@refs/heads/main",

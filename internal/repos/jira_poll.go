@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -517,7 +518,7 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 		if action.Action == "add" && cfg.DryRun {
 			progress(repoFullName, "dry-run", "Would add secret "+forge.SecretDispatch)
 		} else if action.Action == "add" {
-			progress(repoFullName, "sync", "Set secret "+forge.SecretDispatch)
+			progress(repoFullName, "sync", action.Detail)
 		}
 	}
 	values := jiraSecretValues(cfg)
@@ -652,17 +653,68 @@ func ensureGitHubDispatchSecret(ctx context.Context, client forge.Client, owner,
 		action.Action, action.Detail = "add", "would add "+forge.SecretDispatch
 		return action
 	}
+	// Discard ownership evidence for an earlier secret before writing a new one.
+	_, recorded, err := client.GetRepoVariable(ctx, owner, repo, forge.VarDispatchSecretCreatedAt)
+	if err == nil && recorded {
+		err = client.DeleteRepoVariable(ctx, owner, repo, forge.VarDispatchSecretCreatedAt)
+	}
+	if err != nil {
+		action.Action, action.Detail = "error", safeAPIError("checking stale dispatch key ownership", err).Error()
+		return action
+	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		action.Action, action.Detail = "error", fmt.Sprintf("failed to generate %s: %v", forge.SecretDispatch, err)
 		return action
 	}
 	secret := hex.EncodeToString(key)
-	if err := client.CreateRepoSecret(ctx, owner, repo, forge.SecretDispatch, secret); err != nil {
+	var created bool
+	if writer, ok := client.(forge.RepoSecretCreationReporter); ok {
+		created, err = writer.CreateOrUpdateRepoSecret(ctx, owner, repo, forge.SecretDispatch, secret)
+	} else {
+		err = client.CreateRepoSecret(ctx, owner, repo, forge.SecretDispatch, secret)
+	}
+	if err != nil {
 		action.Action, action.Detail = "error", fmt.Sprintf("failed to set %s: %s", forge.SecretDispatch,
 			redactSecretValues(err.Error(), map[string]string{forge.SecretDispatch: secret}))
 		return action
 	}
 	action.Action, action.Detail = "add", "set "+forge.SecretDispatch
+	if created {
+		info, err := client.GetRepoSecretProtection(ctx, owner, repo, forge.SecretDispatch)
+		if err != nil || !info.Exists || info.CreatedAt.IsZero() || !info.CreatedAt.Equal(info.UpdatedAt) {
+			action.Detail += " (could not verify ownership for automatic cleanup)"
+			return action
+		}
+		if err := client.CreateOrUpdateRepoVariable(ctx, owner, repo, forge.VarDispatchSecretCreatedAt, info.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+			action.Detail += " (could not record ownership for automatic cleanup)"
+		}
+	}
 	return action
+}
+
+// removeOwnedGitHubDispatchSecret deletes the recorded GitHub key generation
+// only. A key replaced or updated outside install is left in the repository.
+func removeOwnedGitHubDispatchSecret(ctx context.Context, client forge.Client, owner, repo string) (keys, markers int, err error) {
+	value, recorded, err := client.GetRepoVariable(ctx, owner, repo, forge.VarDispatchSecretCreatedAt)
+	if err != nil || !recorded {
+		return 0, 0, safeAPIError("reading dispatch key ownership", err)
+	}
+	created, parseErr := time.Parse(time.RFC3339Nano, value)
+	if parseErr == nil && !created.IsZero() {
+		info, err := client.GetRepoSecretProtection(ctx, owner, repo, forge.SecretDispatch)
+		if err != nil {
+			return 0, 0, safeAPIError("verifying dispatch key ownership", err)
+		}
+		if info.Exists && created.Equal(info.CreatedAt) && created.Equal(info.UpdatedAt) {
+			if err := client.DeleteRepoSecret(ctx, owner, repo, forge.SecretDispatch); err != nil {
+				return 0, 0, safeAPIError("deleting secret "+forge.SecretDispatch, err)
+			}
+			keys = 1
+		}
+	}
+	if err := client.DeleteRepoVariable(ctx, owner, repo, forge.VarDispatchSecretCreatedAt); err != nil {
+		return keys, 0, safeAPIError("deleting dispatch key ownership", err)
+	}
+	return keys, 1, nil
 }

@@ -70,7 +70,7 @@ func parityInstallConfig(forgeName, auth string) InstallConfig {
 // installSecretsForForge, which the secret parity check cannot discover on its
 // own. convergeJiraPoll writes the Jira polling credentials (jiraSecretValues)
 // for repos whose effective tracker.jira.poll.enabled is true on both forges,
-// and on GitHub FULLSEND_DISPATCH_SECRET for the direct path (#9746).
+// GitHub dispatch key ownership is tested in TestGitHubDispatchSecretOwnership.
 // convergeTraceSigningKey writes FULLSEND_TRACE_SIGNING_KEY on GitHub
 // (ADR 0154).
 // Hand-maintained, like installSideExtras: add any further out-of-band secret.
@@ -79,7 +79,7 @@ var installSideSecretExtras = func() map[string][]string {
 	for name := range jiraSecretValues(ConvergeConfig{JiraToken: "token", JiraEmail: "email"}) {
 		names = append(names, name)
 	}
-	return map[string][]string{ForgeGitHub: append(slices.Clone(names), forge.SecretTraceSigningKey, forge.SecretDispatch), ForgeGitLab: names}
+	return map[string][]string{ForgeGitHub: append(slices.Clone(names), forge.SecretTraceSigningKey), ForgeGitLab: names}
 }()
 
 func TestInstallUninstallVariableParity(t *testing.T) {

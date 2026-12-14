@@ -581,7 +581,8 @@ resources are removed and the Jira secrets are left in place. On GitHub, when
 the managed poll workflow sends each dispatch record as a signed
 workflow_dispatch event, install also writes FULLSEND_DISPATCH_SECRET, the key
 that signs and checks the records, if the repo has none. Disabling polling
-leaves that secret in place; 'repos uninstall' deletes it.
+keeps that secret. Uninstall deletes the GitHub key only when the recorded
+ownership matches the secret's current timestamps.
 
 Trace signing keys (ADR 0154) are provisioned on GitHub only. A fresh
 install generates a trace installation ID and an Ed25519 key pair,

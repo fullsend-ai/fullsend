@@ -7,12 +7,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
@@ -378,6 +380,20 @@ func TestCheckGitHubJiraPollWorkflowRefResolution(t *testing.T) {
 		require.ErrorContains(t, err, "upstream unavailable")
 	})
 
+	t.Run("direct sender lookup errors stop install", func(t *testing.T) {
+		for _, status := range []int{403, 503} {
+			fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken))
+			upstreamErr := &github.APIError{StatusCode: status, Message: "sender unavailable"}
+			client := directSenderReadFailure{FakeClient: fc, err: upstreamErr}
+			direct, err := checkGitHubJiraPollWorkflow(context.Background(),
+				newDiscovery(fc, ForgeGitHub, "v1.0.0", true), ConvergeConfig{}, NewRefResolver(client))
+			require.ErrorIs(t, err, upstreamErr)
+			assert.ErrorContains(t, err, reusableJiraDirectPollWorkflowPath)
+			assert.ErrorContains(t, err, "v1.0.0")
+			assert.False(t, direct)
+		}
+	})
+
 	t.Run("disabled Jira polling skips the check", func(t *testing.T) {
 		_, err := checkGitHubJiraPollWorkflow(context.Background(), newDiscovery(nil, ForgeGitHub, "v0.9.0", false), ConvergeConfig{}, nil)
 		require.NoError(t, err)
@@ -431,6 +447,18 @@ func TestCheckGitHubJiraPollWorkflowRefResolution(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, direct)
 	})
+}
+
+type directSenderReadFailure struct {
+	*forge.FakeClient
+	err error
+}
+
+func (c directSenderReadFailure) GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error) {
+	if path == reusableJiraDirectPollWorkflowPath {
+		return nil, c.err
+	}
+	return c.FakeClient.GetFileContentAtRef(ctx, owner, repo, path, ref)
 }
 
 func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
@@ -582,6 +610,30 @@ func TestUninstall_RemovesManagedJiraPollCaller(t *testing.T) {
 					return strings.Contains(msg, "checking managed Jira poll workflow before uninstall")
 				}))
 			}
+		})
+	}
+}
+
+func TestUninstall_PreservesPreExistingGitHubDispatchKey(t *testing.T) {
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, true)
+	require.NoError(t, err)
+	for name, caller := range map[string][]byte{
+		"managed caller":    managed,
+		"user-owned caller": []byte(strings.Replace(string(managed), scaffold.JiraPollCallerMarker+"\n", "", 1)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken, forge.SecretDispatch))
+			fc.FileContents[jiraCallerKey] = caller
+			result, _ := runJiraConverge(t, fc, jiraPollEnabledConfig, nil)
+			require.NoError(t, result.Error)
+			assert.Empty(t, dispatchSecretWrites(fc))
+			results, err := Uninstall(ctx, UninstallConfig{
+				Manifest: testManifest("acme/api"), Repos: []string{"acme/api"}, Direct: true, MaxConcurrency: 1,
+			}, newTestClientFactory(fc), uninstallCommitFn(fc), nil)
+			require.NoError(t, err)
+			require.True(t, results[0].Success, "uninstall error: %v", results[0].Error)
+			assert.True(t, fc.Secrets["acme/api/"+forge.SecretDispatch])
 		})
 	}
 }
@@ -874,4 +926,137 @@ func TestEnsureGitHubDispatchSecret(t *testing.T) {
 		assert.Contains(t, a.Detail, "rejected")
 		assert.NotContains(t, a.Detail, client.value)
 	})
+
+	t.Run("unrecorded key stays available and is preserved", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.Errors["CreateOrUpdateRepoVariable"] = errors.New("ownership write failed")
+		createdAt := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+		client := reportingDispatchKeyClient{FakeClient: fc,
+			metadata: forge.SecretProtection{Exists: true, CreatedAt: createdAt, UpdatedAt: createdAt}}
+		action := ensureGitHubDispatchSecret(ctx, client, "acme", "api", false)
+		assert.Equal(t, "add", action.Action)
+		assert.Contains(t, action.Detail, "could not record ownership")
+		assert.Equal(t, "none", ensureGitHubDispatchSecret(ctx, client, "acme", "api", false).Action)
+		keys, markers, err := removeOwnedGitHubDispatchSecret(ctx, client, "acme", "api")
+		require.NoError(t, err)
+		assert.Zero(t, keys)
+		assert.Zero(t, markers)
+		assert.True(t, fc.Secrets["acme/api/"+forge.SecretDispatch])
+	})
+
+	t.Run("stale ownership is cleared before a replacement write", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		require.NoError(t, fc.CreateOrUpdateRepoVariable(ctx, "acme", "api", forge.VarDispatchSecretCreatedAt, "2026-12-14T09:00:00Z"))
+		fc.Errors["DeleteRepoVariable"] = errors.New("ownership clearing failed")
+		assert.Equal(t, "error", ensureGitHubDispatchSecret(ctx, fc, "acme", "api", false).Action)
+		assert.Empty(t, dispatchSecretWrites(fc))
+		delete(fc.Errors, "DeleteRepoVariable")
+		fc.Errors["CreateRepoSecret"] = errors.New("replacement write failed")
+		assert.Equal(t, "error", ensureGitHubDispatchSecret(ctx, fc, "acme", "api", false).Action)
+		assert.NotContains(t, fc.VariableValues, "acme/api/"+forge.VarDispatchSecretCreatedAt)
+	})
+}
+
+type reportingDispatchKeyClient struct {
+	*forge.FakeClient
+	metadata forge.SecretProtection
+	updated  bool
+}
+
+func (c reportingDispatchKeyClient) CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (bool, error) {
+	err := c.CreateRepoSecret(ctx, owner, repo, name, value)
+	return !c.updated && err == nil, err
+}
+
+func (c reportingDispatchKeyClient) GetRepoSecretProtection(ctx context.Context, owner, repo, name string) (forge.SecretProtection, error) {
+	info, err := c.FakeClient.GetRepoSecretProtection(ctx, owner, repo, name)
+	if err == nil && info.Exists && name == forge.SecretDispatch {
+		info = c.metadata
+	}
+	return info, err
+}
+
+func TestGitHubDispatchSecretOwnership(t *testing.T) {
+	ctx := context.Background()
+	created := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	const secretKey = "acme/api/" + forge.SecretDispatch
+	const markerKey = "acme/api/" + forge.VarDispatchSecretCreatedAt
+	for _, tc := range []struct {
+		name        string
+		updated     bool
+		prepare     func(*reportingDispatchKeyClient)
+		wantRemoved bool
+		wantError   bool
+		keyKept     bool
+	}{
+		{name: "generated key is removed once", wantRemoved: true},
+		{name: "update confirmation is not ownership", updated: true},
+		{name: "rotated key is kept", prepare: func(c *reportingDispatchKeyClient) {
+			c.metadata.UpdatedAt = created.Add(time.Minute)
+		}},
+		{name: "invalid timestamp cannot authorize deletion", prepare: func(c *reportingDispatchKeyClient) {
+			c.VariableValues[markerKey] = "invalid"
+		}},
+		{name: "unreadable ownership is kept for retry", wantError: true, keyKept: true, prepare: func(c *reportingDispatchKeyClient) {
+			c.Errors["GetRepoVariable"] = errors.New("variables unavailable")
+		}},
+		{name: "key read failure is kept for retry", wantError: true, keyKept: true, prepare: func(c *reportingDispatchKeyClient) {
+			c.Errors["GetRepoSecretProtection"] = errors.New("secrets unavailable")
+		}},
+		{name: "delete error keeps ownership for retry", wantError: true, keyKept: true, prepare: func(c *reportingDispatchKeyClient) {
+			c.Errors["DeleteRepoSecret"] = errors.New("secret delete failed")
+		}},
+		{name: "marker deletion resumes after the key is gone", wantError: true, prepare: func(c *reportingDispatchKeyClient) {
+			c.Errors["DeleteRepoVariable"] = errors.New("variable delete failed")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newInstalledFakeClient("acme/api")
+			client := reportingDispatchKeyClient{FakeClient: fc, updated: tc.updated,
+				metadata: forge.SecretProtection{Exists: true, CreatedAt: created, UpdatedAt: created}}
+			assert.Equal(t, "add", ensureGitHubDispatchSecret(ctx, client, "acme", "api", true).Action)
+			assert.NotContains(t, fc.VariableValues, markerKey)
+			assert.Empty(t, dispatchSecretWrites(fc))
+			assert.Equal(t, "add", ensureGitHubDispatchSecret(ctx, client, "acme", "api", false).Action)
+			if tc.updated {
+				assert.NotContains(t, fc.VariableValues, markerKey)
+			} else {
+				assert.Equal(t, created.Format(time.RFC3339Nano), fc.VariableValues[markerKey])
+			}
+			assert.Equal(t, "none", ensureGitHubDispatchSecret(ctx, client, "acme", "api", false).Action)
+			assert.Len(t, dispatchSecretWrites(fc), 1)
+			if tc.prepare != nil {
+				tc.prepare(&client)
+			}
+			uninstall := func() UninstallResult {
+				results, err := Uninstall(ctx, UninstallConfig{
+					Manifest: testManifest("acme/api"), Repos: []string{"acme/api"}, Direct: true, MaxConcurrency: 1,
+				}, newTestClientFactory(client), uninstallCommitFn(fc), nil)
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				return results[0]
+			}
+			result := uninstall()
+			if tc.wantError {
+				require.Error(t, result.Error)
+				assert.Equal(t, tc.keyKept, fc.Secrets[secretKey])
+				assert.Contains(t, fc.VariableValues, markerKey)
+				delete(fc.Errors, "GetRepoVariable")
+				delete(fc.Errors, "GetRepoSecretProtection")
+				delete(fc.Errors, "DeleteRepoSecret")
+				delete(fc.Errors, "DeleteRepoVariable")
+				require.NoError(t, uninstall().Error)
+				assert.False(t, fc.Secrets[secretKey])
+			} else {
+				require.NoError(t, result.Error)
+				assert.Equal(t, !tc.wantRemoved, fc.Secrets[secretKey])
+			}
+			assert.NotContains(t, fc.VariableValues, markerKey)
+			count := len(fc.DeletedSecrets)
+			require.NoError(t, uninstall().Error)
+			for _, record := range fc.DeletedSecrets[count:] {
+				assert.NotEqual(t, forge.SecretDispatch, record.Name)
+			}
+		})
+	}
 }

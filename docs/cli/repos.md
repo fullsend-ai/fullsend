@@ -733,8 +733,9 @@ Install does not provision credentials for that connection, and the
   every Jira entity source sets `discovery: false`).** Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
   and `FULLSEND_JIRA_EMAIL` (or the client credentials) are left in place
   because other Jira consumers may still need them. `repos uninstall` deletes
-  all four. On GitHub, install also leaves `FULLSEND_DISPATCH_SECRET` in
-  place, and `repos uninstall` deletes it.
+  all four. On GitHub, disabling polling keeps `FULLSEND_DISPATCH_SECRET`.
+  Uninstall deletes the GitHub signing key when it can verify that install
+  created it and its timestamps still match.
 - **GitLab job exposure.** GitLab injects project-wide CI/CD variables into
   every protected-branch job. The scaffolded webhook dispatcher job, and the
   poll job in slash and event mode, clear the Jira variables (token, email,
@@ -769,11 +770,10 @@ Install does not provision credentials for that connection, and the
   `reusable-dispatch.yml`. For the direct caller,
   install writes the `FULLSEND_DISPATCH_SECRET` repository secret when the
   repository has none (32 random bytes as hex) and keeps an existing one;
-  `--dry-run` reports it as `would add`, and `repos uninstall` deletes it. The
-  poll job receives selected token credentials or OAuth client credentials.
-  For a direct caller you maintain, supply the signing secret to the poll
-  and record-check jobs yourself. Set it again if you reinstall after
-  `repos uninstall` removes it.
+  `--dry-run` reports it as `would add`. Uninstall keeps a pre-existing or
+  manually rotated key. The poll job receives the selected token or OAuth
+  credentials. For a direct caller you maintain, supply the signing secret
+  to the poll and record-check jobs yourself.
   Install adds, updates, or removes the caller in the scaffold commit, so
   `--direct` and pull-request delivery apply to it as they do to the shim.
   When install manages the caller, it checks that its upstream ref contains

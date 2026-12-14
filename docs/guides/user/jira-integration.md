@@ -1289,7 +1289,12 @@ the next poll starts a Code run.
    `tracker.jira.poll.enabled: true` in the repository's configuration (its
    `config:` block in `repos.yaml`, or a `config_base` preset; see
    [Custom JQL](#custom-jql)).
-2. Run `fullsend repos install` with one credential set:
+2. If your GitHub Actions policy allowlists individual reusable workflows,
+   allow `fullsend-ai/fullsend/.github/workflows/reusable-poll-jira-direct.yml`
+   at the selected Fullsend ref before installing or upgrading to direct
+   dispatch. The matrix caller needs only its existing allowlist entries.
+   See [GitHub Actions policy settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#allowing-select-actions-and-reusable-workflows-to-run).
+3. Run `fullsend repos install` with one credential set:
 
    - API token: `--jira-token "$FULLSEND_JIRA_TOKEN"`, with optional
      `--jira-email "$FULLSEND_JIRA_EMAIL"` for a bot user's token.
@@ -1303,7 +1308,10 @@ the next poll starts a Code run.
 Install writes `.github/workflows/fullsend-poll-jira.yml` in the same scaffold
 commit or pull request as the rest of the installation. The workflow:
 
-- runs every five minutes and on manual dispatch (`workflow_dispatch`);
+- runs every five minutes and on manual dispatch (`workflow_dispatch`).
+  For a manual direct poll, select a branch in the workflow picker and leave
+  `record` and `signature` blank. The upstream workflow's `fullsend_ref`
+  can still be a release tag;
 - calls Fullsend's `reusable-poll-jira-direct.yml`, which runs
   `fullsend poll --input-driver jira-poll` against the repository's
   `.fullsend/config.yaml`;
