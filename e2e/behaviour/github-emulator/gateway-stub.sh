@@ -25,11 +25,14 @@
 #
 # Why the port and file workarounds:
 # - fullsend refuses a gateway host with a port, so the gateway must answer
-#   on 443, and the emulator already listens on 0.0.0.0:443 (Linux refuses a
-#   second, address-specific listener on that port). The gateway listens on
-#   8443 and a nat OUTPUT rule sends GW_IP:443 there. The OpenShell sandbox
-#   supervisor runs in the host network namespace, so its upstream
-#   connections take the rule.
+#   on 443. run-job.sh runs the emulator on 0.0.0.0:9443, with NAT rules
+#   that forward port 443 on the VM's default-route address, RAW_ADDR and
+#   127.0.0.1 there. Those rules don't match GW_IP. An emulator older than
+#   release 2026.12.10 listens on 0.0.0.0:443 itself, and Linux refuses a
+#   second, address-specific listener on that port. So the gateway doesn't
+#   bind 443: it listens on 8443, and a NAT OUTPUT rule forwards GW_IP:443
+#   there. The OpenShell sandbox supervisor runs in the host network
+#   namespace, so its upstream connections match the rule.
 # - The rendered config serves plain HTTP on 8080 (Cloud Run terminates TLS)
 #   and routes /e2e-prefix back to 127.0.0.1:8080. It stays as rendered; one
 #   more bind adds TLS on 8443 with a certificate from the stack CA and

@@ -2914,7 +2914,138 @@ func TestWithoutAmbiguousRetry_DoesNotRetryTimeout(t *testing.T) {
 	err := client.DeleteRepo(forge.WithoutAmbiguousRetry(context.Background()), "org", "repo")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not retried")
+	var nre *NotRetriedError
+	require.ErrorAs(t, err, &nre, "the not-retried write timeout is typed so failclass can classify it")
+	assert.Contains(t, nre.Err.Error(), "not retried", "the give-up message is the typed error's message, unchanged")
+	// The handler sleeps past the client's timeout, so it may still be
+	// in flight when DeleteRepo returns: join its start before reading
+	// the count, so the assertion does not race the scheduler.
+	require.Eventually(t, func() bool { return attempts.Load() >= 1 }, 5*time.Second, 5*time.Millisecond, "the timed-out write reached the server")
 	assert.Equal(t, int32(1), attempts.Load())
+}
+
+func TestWithoutAmbiguousRetry_RetriesReplaySafeReads(t *testing.T) {
+	// Under WithoutAmbiguousRetry a GET or HEAD keeps its retries after
+	// an ambiguous failure: a replayed read cannot change server state,
+	// so the reads inside a guarded operation keep their backoff.
+	tests := []struct {
+		name   string
+		method string
+	}{
+		{name: "GET", method: http.MethodGet},
+		{name: "HEAD", method: http.MethodHead},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+" 5xx", func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			defer srv.Close()
+
+			client := &LiveClient{
+				token:     "test-token",
+				baseURL:   srv.URL,
+				http:      srv.Client(),
+				afterFunc: noWaitAfter,
+			}
+
+			_, err := client.do(forge.WithoutAmbiguousRetry(context.Background()), tt.method, "/repos/org/repo", nil)
+			require.Error(t, err)
+			assert.Equal(t, int32(maxRetries), attempts.Load(), "a replayed read is safe, so it keeps its retries")
+		})
+		t.Run(tt.name+" timeout", func(t *testing.T) {
+			// The handler sleeps past the client's timeout, so the last
+			// one may still be in flight when do returns: join the
+			// starts before reading the count, so the assertion does
+			// not race the scheduler.
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				time.Sleep(200 * time.Millisecond)
+			}))
+			defer srv.Close()
+
+			httpClient := srv.Client()
+			httpClient.Timeout = 50 * time.Millisecond
+			client := &LiveClient{
+				token:     "test-token",
+				baseURL:   srv.URL,
+				http:      httpClient,
+				afterFunc: noWaitAfter,
+			}
+
+			_, err := client.do(forge.WithoutAmbiguousRetry(context.Background()), tt.method, "/repos/org/repo", nil)
+			require.Error(t, err)
+			require.Eventually(t, func() bool { return attempts.Load() >= maxRetries }, 5*time.Second, 5*time.Millisecond, "a replayed read is safe, so it keeps its retries")
+			assert.Equal(t, int32(maxRetries), attempts.Load(), "a replayed read is safe, so it keeps its retries")
+		})
+	}
+}
+
+func TestWithoutAmbiguousRetry_DoesNotRetryMutatingRequests(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+	}{
+		{name: "POST", method: http.MethodPost},
+		{name: "PUT", method: http.MethodPut},
+		{name: "PATCH", method: http.MethodPatch},
+		{name: "DELETE", method: http.MethodDelete},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+" 5xx", func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			defer srv.Close()
+
+			client := &LiveClient{
+				token:     "test-token",
+				baseURL:   srv.URL,
+				http:      srv.Client(),
+				afterFunc: noWaitAfter,
+			}
+
+			_, err := client.do(forge.WithoutAmbiguousRetry(context.Background()), tt.method, "/repos/org/repo", nil)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			assert.Contains(t, apiErr.Message, "not retried")
+			assert.Equal(t, int32(1), attempts.Load())
+		})
+		t.Run(tt.name+" timeout", func(t *testing.T) {
+			// Same join as the read-timeout subtests above: the single
+			// handler goroutine may still be in flight when do returns,
+			// and the count must stay exact so a resend still fails.
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				time.Sleep(200 * time.Millisecond)
+			}))
+			defer srv.Close()
+
+			httpClient := srv.Client()
+			httpClient.Timeout = 50 * time.Millisecond
+			client := &LiveClient{
+				token:     "test-token",
+				baseURL:   srv.URL,
+				http:      httpClient,
+				afterFunc: noWaitAfter,
+			}
+
+			_, err := client.do(forge.WithoutAmbiguousRetry(context.Background()), tt.method, "/repos/org/repo", nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "not retried")
+			var nre *NotRetriedError
+			require.ErrorAs(t, err, &nre, "the not-retried write timeout is typed so failclass can classify it")
+			require.Eventually(t, func() bool { return attempts.Load() >= 1 }, 5*time.Second, 5*time.Millisecond, "the timed-out write reached the server")
+			assert.Equal(t, int32(1), attempts.Load())
+		})
+	}
 }
 
 func TestWithRetryGuard_RunsBeforeEachResend(t *testing.T) {
@@ -5880,6 +6011,23 @@ func TestAddIssueLabels_Empty(t *testing.T) {
 	require.NoError(t, client.AddIssueLabels(context.Background(), "org", "repo", 7))
 }
 
+func TestAddMergeRequestLabels(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "POST", r.Method)
+		assert.Equal(t, "/repos/org/repo/issues/7/labels", r.URL.Path)
+		var body struct {
+			Labels []string `json:"labels"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Equal(t, []string{"fullsend-no-fix"}, body.Labels)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	require.NoError(t, client.AddMergeRequestLabels(context.Background(), "org", "repo", 7, "fullsend-no-fix"))
+}
+
 func TestEnsureLabel(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method)
@@ -8207,6 +8355,53 @@ func TestCreateBlobFromFile_RedirectReplaysBody(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "blobsha", sha)
 	assert.Equal(t, int32(1), hits.Load())
+}
+
+func TestCreateBlobFromFile_TooLargeNamesSizeAndLimit(t *testing.T) {
+	path, _ := writeBlobTestFile(t, 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Sorry, your input was too large to process"})
+	}))
+	defer srv.Close()
+
+	_, err := newTestClient(t, srv).createBlobFromFile(context.Background(), "org", "repo", path)
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "file is 1024 bytes")
+	assert.Contains(t, msg, fmt.Sprintf("a %d-byte base64 request body", blobJSONLength(1024)))
+	assert.Contains(t, msg, "single-request limit")
+	assert.Contains(t, msg, "issues/10287")
+	assert.Contains(t, msg, "too large to process", "GitHub's message is kept")
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusUnprocessableEntity, apiErr.StatusCode)
+}
+
+func TestBlobTooLargeError_DetailMessageOnly(t *testing.T) {
+	apiErr := &APIError{
+		StatusCode: http.StatusUnprocessableEntity,
+		Message:    "Validation Failed",
+		Errors:     []APIErrorDetail{{Message: "Input was too large to process"}},
+	}
+	err := blobTooLargeError(apiErr, 1024, 2048)
+	assert.Contains(t, err.Error(), "single-request limit")
+	assert.ErrorIs(t, err, apiErr)
+}
+
+func TestCreateBlobFromFile_Other422Unchanged(t *testing.T) {
+	path, _ := writeBlobTestFile(t, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		json.NewEncoder(w).Encode(map[string]string{"message": "Validation Failed"})
+	}))
+	defer srv.Close()
+
+	_, err := newTestClient(t, srv).createBlobFromFile(context.Background(), "org", "repo", path)
+	require.Error(t, err)
+	assert.Equal(t, "github api: 422 Validation Failed", err.Error())
 }
 
 func TestListInheritedRepoVariables_BlankValuePresence(t *testing.T) {

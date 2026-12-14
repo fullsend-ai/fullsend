@@ -14,3 +14,31 @@ func IsAgentExplicitlyDisabled(agents []AgentEntry, name string) bool {
 	}
 	return false
 }
+
+// RoutedAgentNames returns the agent names the GitLab poller's router accepts
+// for a repository (internal/cli buildRouter): every agents: entry whose last
+// occurrence is enabled, plus every built-in agent (ValidAgentNames) that no
+// entry explicitly disables. The roles: key does not take part, because the
+// router never reads it. Entries come first, latest declaration first, then
+// the remaining built-ins in ValidAgentNames order.
+func RoutedAgentNames(entries []AgentEntry) []string {
+	seen := make(map[string]bool)
+	var names []string
+	for i := len(entries) - 1; i >= 0; i-- {
+		name := entries[i].DerivedName()
+		lower := strings.ToLower(name)
+		if !seen[lower] {
+			seen[lower] = true
+			if entries[i].IsEnabled() {
+				names = append(names, name)
+			}
+		}
+	}
+	for _, name := range ValidAgentNames() {
+		if !seen[name] && !IsAgentExplicitlyDisabled(entries, name) {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	return names
+}
