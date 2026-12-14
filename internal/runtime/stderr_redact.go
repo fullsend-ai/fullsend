@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/fullsend-ai/fullsend/internal/security"
 )
@@ -35,6 +37,16 @@ import (
 // overlapping ones) can still be cut.
 // The buffer holds at most stderrRedactMaxLine+stderrRedactOverlap bytes plus
 // the latest write.
+//
+// A sensitive field whose value a logger wraps onto the next line
+// ("access_token:" alone on a line, the value indented below it) is masked
+// there too: a full line that ends with such a field name and its separator
+// makes the writer mask a value at the start of the next line, and only that
+// line (maskWrappedFieldValue). Limits: a value wrapped over more than one
+// line is masked on its first line only; a value behind a per-line log
+// prefix, in a YAML list item, or a bare one with no digit or no letter is
+// not matched there (the shared patterns still apply to every line); a
+// version or model name after a field name is masked like a value.
 //
 // A PEM private key spans many lines, so no single line matches the shared
 // private_key pattern; the writer tracks the block across lines and chunks
@@ -83,6 +95,57 @@ type stderrRedactingWriter struct {
 	keyLines   int
 	midLine    bool
 	afterBegin bool
+	// fieldPending is set when the last full line ended with a sensitive
+	// field name and its separator and no value, so the value starts on the
+	// next line (maskWrappedFieldValue).
+	fieldPending bool
+}
+
+// stderrWrappedFieldKeyRe matches a line that ends with a sensitive field
+// name and its separator, with the value left for the next line, as a
+// logger that wraps long values prints it ("access_token:" then the value
+// indented on the next line).
+var stderrWrappedFieldKeyRe = regexp.MustCompile(`(?i)(?:^|[\s{,("'])[A-Za-z0-9_$.-]*(?:token|secret|password|passwd|credential|api[_-]?key|authorization|cookie)[A-Za-z0-9_$.-]*['"]?\s*[:=]\s*$`)
+
+// stderrWrappedFieldQuotedRe matches a quoted value at the start of the line
+// after such a field. stderrWrappedFieldBareRe matches a bare one, after an
+// optional auth scheme word: a run of 8 or more characters up to whitespace,
+// a quote or a delimiter. stderrURLSchemeRe tells a URL from a value.
+var (
+	stderrWrappedFieldQuotedRe = regexp.MustCompile(`^\s*['"]([^'"\r\n]{8,})`)
+	stderrWrappedFieldBareRe   = regexp.MustCompile(`(?i)^\s*(?:(?:basic|bearer|token)\s+)?([^\s'",;}\]]{8,})`)
+	stderrURLSchemeRe          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+)
+
+// maskWrappedFieldValue masks the value at the start of line, for a line
+// that follows one stderrWrappedFieldKeyRe matched. A bare value must hold
+// both a letter and a digit, as generated credentials and most passwords do,
+// and is left alone when it is a URL or ends in a colon (a nested key such
+// as "minLength:"), so ordinary text after a field name stays readable.
+func maskWrappedFieldValue(line string) string {
+	if loc := stderrWrappedFieldQuotedRe.FindStringSubmatchIndex(line); loc != nil {
+		// A quoted name followed by a separator is a key with its value on
+		// the same line ('refresh_token': '...'); leave it for the shared
+		// patterns, which need the name to find the value.
+		rest := line[loc[3]:]
+		if rest != "" && rest[0] == line[loc[2]-1] {
+			rest = rest[1:]
+		}
+		if r := strings.TrimLeft(rest, " \t"); strings.HasPrefix(r, ":") || strings.HasPrefix(r, "=") {
+			return line
+		}
+		return line[:loc[2]] + stderrKeyRunMask + line[loc[3]:]
+	}
+	loc := stderrWrappedFieldBareRe.FindStringSubmatchIndex(line)
+	if loc == nil {
+		return line
+	}
+	value := line[loc[2]:loc[3]]
+	if !strings.ContainsAny(value, "0123456789") || !strings.ContainsFunc(value, unicode.IsLetter) ||
+		strings.HasSuffix(value, ":") || stderrURLSchemeRe.MatchString(value) {
+		return line
+	}
+	return line[:loc[2]] + stderrKeyRunMask + line[loc[3]:]
 }
 
 func newStderrRedactingWriter(w io.Writer) *stderrRedactingWriter {
@@ -187,7 +250,23 @@ func (s *stderrRedactingWriter) Flush() error {
 }
 
 func (s *stderrRedactingWriter) emit(text []byte, newline bool) error {
-	out, dropped := s.maskKeyBlock(string(text), newline)
+	raw := string(text)
+	// Only a full line can leave a value for the next one; a chunk of a
+	// longer line cannot, since its text continues on the same line. A key
+	// line is never masked as a value, so a key nested under another one
+	// passes the wait on to its own value.
+	keyLine := newline && !s.inKey && stderrWrappedFieldKeyRe.MatchString(raw)
+	// A private-key marker is left for maskKeyBlock, which masks the whole
+	// block; masking it here would hide the marker and leave the block
+	// untracked. A chunk that ends partway through a marker counts too; a
+	// full line cannot carry a marker into the next one.
+	if s.fieldPending && !s.midLine && !s.inKey && !keyLine &&
+		!security.PEMLineBeginRe.MatchString(raw) &&
+		(newline || security.PEMPartialMarkerStart(raw) < 0) {
+		raw = maskWrappedFieldValue(raw)
+	}
+	s.fieldPending = keyLine
+	out, dropped := s.maskKeyBlock(raw, newline)
 	s.midLine = !newline
 	if dropped {
 		return nil
