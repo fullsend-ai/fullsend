@@ -74,7 +74,7 @@ func (s *lockAdviceSetup) runAgent(t *testing.T, offline bool) error {
 	t.Helper()
 	var out bytes.Buffer
 	return runAgent(context.Background(), "code", s.dir, "", t.TempDir(), "", nil, false, "", "", "",
-		resolveFlags{maxDepth: 10, maxResources: 50, offline: offline}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50, offline: offline}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 // dropCachedContent removes the cached copy of hash, as a pruned cache or a

@@ -49,7 +49,7 @@ func writeKillSwitchFixture(t *testing.T, overlay, base string) string {
 func runKillSwitchAgent(t *testing.T, dir string, sOpts statusOpts, out io.Writer) error {
 	t.Helper()
 	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, sOpts, ui.New(out), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, sOpts, ui.New(out), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 // TestRunAgent_KillSwitch checks that fullsend run reads kill_switch from the
@@ -209,7 +209,7 @@ func TestRunAgent_KillSwitchCustomAgentPostsNoComment(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runAgent(context.Background(), "qualityflow", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, configErrStatusOpts, ui.New(&buf), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, configErrStatusOpts, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Equal(t, "kill switch active; set kill_switch: false in config.yaml to resume", err.Error())
 	require.NotEmpty(t, roles)

@@ -134,7 +134,7 @@ func TestFetchFixJiraOrigin(t *testing.T) {
 		{"wrong tenant", "org/repo", "tenant_mismatch", 42, fixOriginClient(fixOriginBody), jiraTracking("https://other.atlassian.net", "")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			origin := fetchFixJiraOrigin(context.Background(), tc.client, tc.repo, tc.number, tc.conn)
+			origin := fetchFixJiraOrigin(context.Background(), tc.client, tc.repo, tc.number, tc.conn, nil)
 			assert.Equal(t, tc.status, origin.Status)
 		})
 	}
@@ -147,10 +147,10 @@ func TestFetchFixJiraOrigin(t *testing.T) {
 		info := client.PullRequestInfos["org/repo/42"]
 		mutate(&info)
 		client.PullRequestInfos["org/repo/42"] = info
-		assert.Equal(t, "fork", fetchFixJiraOrigin(context.Background(), client, "org/repo", 42, jiraTracking(testJiraSite, "")).Status)
+		assert.Equal(t, "fork", fetchFixJiraOrigin(context.Background(), client, "org/repo", 42, jiraTracking(testJiraSite, ""), nil).Status)
 	}
 
-	assert.Equal(t, "unavailable", fetchFixJiraOrigin(context.Background(), nil, "org/repo", 42, jiraConn{}).Status)
+	assert.Equal(t, "unavailable", fetchFixJiraOrigin(context.Background(), nil, "org/repo", 42, jiraConn{}, nil).Status)
 }
 
 // The marker's context path is validated relative to the trusted
@@ -174,7 +174,7 @@ func TestFetchFixJiraOriginContextPath(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := strings.ReplaceAll(marker(tc.path), testJiraSite, site)
-			origin := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(tc.base, ""))
+			origin := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(tc.base, ""), nil)
 			assert.Equal(t, tc.status, origin.Status)
 			if tc.status == "available" {
 				assert.Equal(t, "PROJ-42", origin.Key)
@@ -191,10 +191,10 @@ func TestFixJiraOriginConnectionCompatibility(t *testing.T) {
 	for _, site := range []string{"https://nested.example.atlassian.net", "https://jira.example.com"} {
 		body := strings.ReplaceAll(fixOriginBody, testJiraSite, site)
 		body = strings.ReplaceAll(body, "PROJ-42", "OLD_PROJ-42")
-		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(site, ""))
+		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(site, ""), nil)
 		assert.Equal(t, "available", got.Status)
 		assert.Equal(t, "OLD_PROJ-42", got.Key)
-		got = fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(testJiraSite, ""))
+		got = fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(testJiraSite, ""), nil)
 		assert.Equal(t, "tenant_mismatch", got.Status)
 	}
 	for _, raw := range []string{"http://jira.example.com", "https://user@jira.example.com", "https://jira.example.com:8443", "https://jira.example.com?token=x", "https://jira.example.com#fragment"} {
@@ -213,11 +213,10 @@ func TestGateFixJiraProviderPrecedence(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "alias.yaml"), []byte("name: alias\ntype: "+localType+"\n"), 0o600))
 			h := &harness.Harness{Providers: []string{"alias"}}
 			resolved := &resolve.ResolveResult{Providers: []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "alias", Type: remoteType}}}}
-			var plan runProviderPlan
 			lookups := 0
-			origin, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 42, false, h, resolved,
+			origin, plan, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 42, false, h, resolved,
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo"}),
-				func() (forge.Client, error) { lookups++; return fixOriginClient("No origin"), nil }, &plan)
+				func() (forge.Client, error) { lookups++; return fixOriginClient("No origin"), nil }, nil)
 			require.NoError(t, err)
 			assert.Empty(t, resolved.Providers, "a shadowed remote must never become active")
 			if localJira {
@@ -260,7 +259,7 @@ func TestGateFixJiraProvider(t *testing.T) {
 				resolved.Providers = []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "local-jira", Type: jiraProviderType}}}
 			}
 			calls := 0
-			origin, err := gateFixJiraProvider(context.Background(), tc.agent, tc.platform, t.TempDir(), 0, tc.offline, h, resolved,
+			origin, _, err := gateFixJiraProvider(context.Background(), tc.agent, tc.platform, t.TempDir(), 0, tc.offline, h, resolved,
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo", "PR_NUMBER": "42"}),
 				func() (forge.Client, error) {
 					calls++
@@ -268,7 +267,7 @@ func TestGateFixJiraProvider(t *testing.T) {
 						return nil, errors.New("no credential")
 					}
 					return fixOriginClient(tc.body), nil
-				})
+				}, nil)
 			require.NoError(t, err)
 			if tc.status == "" {
 				assert.Nil(t, origin)
@@ -316,9 +315,9 @@ func TestGateFixJiraProviderFailsClosed(t *testing.T) {
 			h.Providers = []string{"openai", "jira"}
 			resolved := &resolve.ResolveResult{Providers: []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "jira", Type: jiraProviderType}}}}
 			lookups := 0
-			origin, err := gateFixJiraProvider(context.Background(), tc.agent, tc.platform, t.TempDir(), 0, false, &h, resolved,
+			origin, _, err := gateFixJiraProvider(context.Background(), tc.agent, tc.platform, t.TempDir(), 0, false, &h, resolved,
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo", "PR_NUMBER": "42"}),
-				func() (forge.Client, error) { lookups++; return fixOriginClient(fixOriginBody), nil })
+				func() (forge.Client, error) { lookups++; return fixOriginClient(fixOriginBody), nil }, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tc.lookups, lookups)
 			if !tc.gated {
@@ -379,9 +378,9 @@ func TestGateFixJiraRejectsMalformedRepository(t *testing.T) {
 			info.HeadRepo, info.BaseRepo = tc.repo, tc.repo
 			client.PullRequestInfos[tc.repo+"/42"] = info
 			lookups := 0
-			origin, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), 42, false, h, &resolve.ResolveResult{},
+			origin, _, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), 42, false, h, &resolve.ResolveResult{},
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": tc.repo}),
-				func() (forge.Client, error) { lookups++; return client, nil })
+				func() (forge.Client, error) { lookups++; return client, nil }, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tc.status, origin.Status)
 			if tc.status != "available" {
@@ -399,17 +398,17 @@ func TestGateFixJiraLocalProvider(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "custom-jira.yaml"), []byte("name: custom-jira\ntype: fullsend-jira\n"), 0o600))
 		h := &harness.Harness{Providers: []string{"custom-jira"}}
-		origin, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 0, false, h, &resolve.ResolveResult{},
+		origin, _, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 0, false, h, &resolve.ResolveResult{},
 			jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo", "PR_NUMBER": "42"}),
-			func() (forge.Client, error) { return fixOriginClient(body), nil })
+			func() (forge.Client, error) { return fixOriginClient(body), nil }, nil)
 		require.NoError(t, err)
 		assert.Equal(t, readFixJiraOrigin(body).Status, origin.Status)
 		assert.Equal(t, origin.Status == "available", slices.Contains(h.Providers, "custom-jira"))
 	}
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "broken.yaml"), []byte("invalid: ["), 0o600))
-	_, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 0, false, &harness.Harness{Providers: []string{"broken"}}, &resolve.ResolveResult{},
-		jiraConn{}, os.Getenv, nil)
+	_, _, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 0, false, &harness.Harness{Providers: []string{"broken"}}, &resolve.ResolveResult{},
+		jiraConn{}, os.Getenv, nil, nil)
 	require.ErrorContains(t, err, "loading fix provider definitions")
 }
 
@@ -425,8 +424,8 @@ func TestGateFixJiraTargetNumber(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.env["REPO_FULL_NAME"] = "org/repo"
 			h := &harness.Harness{Providers: []string{"jira"}}
-			origin, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), tc.number, false, h, &resolve.ResolveResult{},
-				jiraTracking(testJiraSite, ""), jiraEnv(tc.env), func() (forge.Client, error) { return fixOriginClient(fixOriginBody), nil })
+			origin, _, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), tc.number, false, h, &resolve.ResolveResult{},
+				jiraTracking(testJiraSite, ""), jiraEnv(tc.env), func() (forge.Client, error) { return fixOriginClient(fixOriginBody), nil }, nil)
 			require.NoError(t, err)
 			assert.Equal(t, "available", origin.Status)
 		})
@@ -503,7 +502,7 @@ func TestFixJiraOriginEnvironment(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(body), 0o600))
 		cfg, err := config.LoadConfig(dir, config.LoadOpts{})
 		require.NoError(t, err)
-		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, lookupJiraConn(cfg))
+		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, lookupJiraConn(cfg), nil)
 		assert.Equal(t, "available", got.Status, body)
 	}
 }
@@ -652,7 +651,7 @@ func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
 // Clear both credential modes and legacy metadata before applying each fixture.
 func clearFixJiraEnvironment(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", "JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "JIRA_API_URL"} {
+	for _, key := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET", "JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "JIRA_API_URL", envJiraOrigin} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)
@@ -668,7 +667,7 @@ func TestDerivedFixWithOverriddenPromptRemainsGated(t *testing.T) {
 	h, _, err := harness.LoadWithBase(context.Background(), file, harness.ComposeOpts{})
 	require.NoError(t, err)
 	require.True(t, isFixAgent("custom", h))
-	origin, err := gateFixJiraProvider(context.Background(), "custom", "forgejo", t.TempDir(), 42, false, h, &resolve.ResolveResult{}, jiraConn{}, jiraEnv(nil), func() (forge.Client, error) { t.Fatal("unsupported forge must not query origin"); return nil, nil })
+	origin, _, err := gateFixJiraProvider(context.Background(), "custom", "forgejo", t.TempDir(), 42, false, h, &resolve.ResolveResult{}, jiraConn{}, jiraEnv(nil), func() (forge.Client, error) { t.Fatal("unsupported forge must not query origin"); return nil, nil }, nil)
 	require.NoError(t, err)
 	require.NotNil(t, origin)
 	assert.Equal(t, "unavailable", origin.Status)
@@ -678,7 +677,7 @@ func TestDerivedFixWithOverriddenPromptRemainsGated(t *testing.T) {
 // Endpoint validation must run before the parsed URLs are dereferenced.
 func TestFetchFixJiraOriginMalformedConnectionFailsClosed(t *testing.T) {
 	for _, base := range []string{"", "://", "jira.example.com", "https://[broken", "https://example.atlassian.net:%zz"} {
-		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, explicitJiraConn(base, ""))
+		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, explicitJiraConn(base, ""), nil)
 		assert.Equal(t, "unavailable", got.Status)
 	}
 }

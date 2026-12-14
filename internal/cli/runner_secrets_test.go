@@ -804,7 +804,7 @@ func runRunnerSecretAgentTo(t *testing.T, dir string, out io.Writer) error {
 	t.Helper()
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(out), false, runOverrideFlags{})
+		statusOpts{}, ui.New(out), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 // The CI path: the bundle arrives as a file, which is gone and whose path

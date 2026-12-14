@@ -826,7 +826,7 @@ func runJiraAgentPrinting(t *testing.T, dir string, printer *ui.Printer) (error,
 	t.Helper()
 	logPath := recordingProvidersStub(t)
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
-	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	data, readErr := os.ReadFile(logPath)
 	require.NoError(t, readErr)
 	return err, strings.Split(strings.TrimSpace(string(data)), "\n")
