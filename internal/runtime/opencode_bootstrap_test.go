@@ -586,6 +586,49 @@ func TestOpenCodeRuntimeRun_HappyPath(t *testing.T) {
 	assert.EqualValues(t, 1, metrics.ToolCalls.Load())
 }
 
+// TestOpenCodeRuntimeRun_SilentStreamFailsAsStalled is the opencode twin of
+// TestClaudeRuntime_Run_StallSweepsTheSandboxOnce: the fake writes one stream
+// line and goes silent, and Run must sweep the sandbox once and return
+// ErrStalled. TestStreamingRuntimesArmTheWatchdog only pins that the watchdog
+// calls are in the source; this pins that Run reads the verdict after the
+// stream ends and that it wins over what Wait reports for the killed client.
+func TestOpenCodeRuntimeRun_SilentStreamFailsAsStalled(t *testing.T) {
+	sb := openCodeTestSandbox(t)
+	t.Setenv(openCodeProviderEnv, "")
+	recordOpenCodeTrustedEnv(sb, openCodeTrustedEnv{
+		ConfigContent:   `{"permission":{"*":"deny"}}`,
+		CredentialsPath: "/runner/adc.json",
+		Hooks:           openCodeHookPolicy(OpenCodeRuntime{}.ConfigDir()+"/hooks", "/sandbox/workspace", &piAgentDef{}, nil),
+	})
+	binDir := t.TempDir()
+	sweepLog := filepath.Join(binDir, "sweeps.log")
+	script := `#!/bin/sh
+for last; do :; done
+case "$last" in
+  *'stray processes killed'*) echo sweep >> '` + sweepLog + `'; echo 'stray processes killed: 1'; exit 0 ;;
+  *"--format json"*) printf '%s\n' '{"type":"step_start","sessionID":"s1"}'; exec sleep 60 ;;
+esac
+exit 0
+`
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, err := OpenCodeRuntime{}.Run(context.Background(), RunParams{
+		SandboxName:   sb,
+		AgentBaseName: "triage",
+		Model:         "opus",
+		RepoDir:       "/sandbox/workspace/repo",
+		Timeout:       60 * time.Second,
+		StallTimeout:  300 * time.Millisecond,
+		OnEvent:       func(AgentEvent) {},
+	}, ui.New(&strings.Builder{}), time.Now(), &RunMetrics{})
+
+	require.ErrorIs(t, err, ErrStalled, "a stream that goes silent must fail as stalled, not as a plain exit")
+	logged, readErr := os.ReadFile(sweepLog)
+	require.NoError(t, readErr, "the stall kill must have swept the sandbox")
+	assert.Equal(t, 1, countLines(string(logged), "sweep"), "the sandbox must be swept exactly once")
+}
+
 // Each iteration clears agent overrides, re-uploads and re-verifies the agent
 // file Bootstrap wrote, and a run where OpenCode reports falling back to its
 // default agent fails.
