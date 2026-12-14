@@ -117,6 +117,43 @@ func TestAgentBlock_LayersInOrder(t *testing.T) {
 	assert.Equal(t, "high", h.Env.Sandbox["REVIEW_FINDING_SEVERITY_THRESHOLD"], "config.base.yaml's value stays when config.yaml does not replace it")
 }
 
+// max_cost_usd reaches a harness through a block as it does through base:
+// composition: a block that leaves the field out keeps the cap below it, a
+// block's value replaces that cap, an explicit 0 included, and a value no
+// harness accepts is rejected (harness budget v1).
+func TestAgentBlock_MaxCostUSD(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTestHarness(t, dir, "review.yaml", blockTestHarness+"max_cost_usd: 5\n")
+
+	for _, tc := range []struct {
+		name   string
+		blocks []string
+		want   float64
+	}{
+		{"a block without the field keeps the harness's cap", []string{"timeout_minutes: 30"}, 5},
+		{"a block's cap replaces the harness's", []string{"max_cost_usd: 2"}, 2},
+		{"an explicit 0 replaces it with unlimited", []string{"max_cost_usd: 0"}, 0},
+		{"a later block without the field keeps the earlier block's cap", []string{"max_cost_usd: 2", "timeout_minutes: 30"}, 2},
+		{"a later block's 0 wins over an earlier block's cap", []string{"max_cost_usd: 2", "max_cost_usd: 0"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := loadWithBlocks(t, path, ComposeOpts{}, tc.blocks...)
+			require.NoError(t, err)
+			require.NotNil(t, h.MaxCostUSD)
+			assert.Equal(t, tc.want, *h.MaxCostUSD)
+		})
+	}
+
+	for block, want := range map[string]string{
+		"max_cost_usd: -1":   "max_cost_usd must be non-negative",
+		"max_cost_usd: .nan": "max_cost_usd must be a finite number",
+		"max_cost_usd: .inf": "max_cost_usd must be a finite number",
+	} {
+		_, err := loadWithBlocks(t, path, ComposeOpts{}, block)
+		assert.ErrorContains(t, err, want, block)
+	}
+}
+
 func TestAgentBlock_DeclaredNames(t *testing.T) {
 	dir := t.TempDir()
 	writeTestHarness(t, dir, "ancestor.yaml", `
@@ -203,6 +240,7 @@ func TestAgentBlock_ConfigValidationChecksContent(t *testing.T) {
 		"{ timeout_minutes: [a, b] }":                   "cannot unmarshal",
 		"{ schema_version: 2 }":                         "schema_version 2 is not supported",
 		"{ effort: ultra }":                             `harness: effort "ultra" is not valid`,
+		"{ max_cost_usd: -1 }":                          "harness: max_cost_usd must be non-negative",
 		"{ overlays: [ { when: 'this is not CEL' } ] }": "harness: overlays[0].when",
 	} {
 		var entries []config.AgentEntry
