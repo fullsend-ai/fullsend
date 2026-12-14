@@ -2891,7 +2891,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}
 
+	// sandboxReplacements counts the sandboxes replaced after a GitHub API
+	// pre-flight DNS failure (step 9b-2). Each replacement jumps back to
+	// bootstrapSandbox, so steps 7 to 9b-2 run again on the new sandbox.
+	// Nothing in those steps registers a defer.
+	sandboxReplacements := 0
+
 	// 7. Bootstrap sandbox.
+bootstrapSandbox:
 	bootstrapStart := time.Now()
 	printer.StepStart("Bootstrapping sandbox")
 	// Resolve the forge egress entry for the sandbox SSRF allowlist.
@@ -3137,9 +3144,23 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		preflightStart := time.Now()
 		printer.StepStart("Checking GitHub API connectivity from sandbox")
 		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, h.SecurityEnabled(), printer)
+		if shouldReplaceSandboxAfterPreflight(connectErr, sandboxReplacements, keepSandbox) {
+			// A DNS fault can last as long as the sandbox does. Replace it
+			// and repeat the setup from step 7 (#10474). The credential
+			// egress checks after step 4a still hold for the replacement
+			// (see newRunSandboxReplacement).
+			sandboxReplacements++
+			r := newRunSandboxReplacement(ctx, sandboxName, allProviderNames, h.Image, h.Policy, readyTimeout,
+				openAIHandles, gatewayHandles, jiraHandles, printer)
+			if err := replaceRunSandbox(sandboxName, runDir, sandboxReplacements, r, printer); err != nil {
+				printer.StepFail("Failed to replace the sandbox")
+				return preflightReplacementFailure(connectErr, sandboxReplacements, err)
+			}
+			goto bootstrapSandbox
+		}
 		if connectErr != nil {
 			printer.StepFail("GitHub API unreachable from sandbox")
-			return fmt.Errorf("pre-flight connectivity check: %w", connectErr)
+			return preflightGitHubFailure(connectErr, sandboxReplacements)
 		}
 		if result.Skipped {
 			printer.StepInfo("GitHub API check skipped: " + result.SkipReason)
