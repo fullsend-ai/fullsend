@@ -6129,9 +6129,9 @@ func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iter
 const costBudgetRelativeTolerance = 1e-9
 
 // costBudgetReached reports whether totalCostUSD has reached the harness's
-// max_cost_usd cap. The cap is a hard budget: landing exactly on it means it
-// is spent, so >= — the aggregate is known before the next iteration starts,
-// and a retry at exactly the cap would be work the budget has already refused.
+// max_cost_usd cap. Landing exactly on the cap means it is spent, so >= — the
+// aggregate is known before the next iteration starts, and a retry at exactly
+// the cap would be work the budget has already refused.
 // The comparison is made within costBudgetRelativeTolerance, so that
 // summation error in the aggregate cannot leave an exactly-spent budget
 // unspent; the threshold scales with the cap, so it stays positive and a zero

@@ -222,6 +222,12 @@ Two independent precedence axes govern field resolution
 | `security`       | Child replaces base entirely (if non-nil)            | Absent (nil) = inherit |
 | `overlays`       | Concatenated (base + child); all matching entries merged at resolution with later precedence (ADR-0088) | Absent (nil) = inherit |
 
+When you add a scalar that inherits through `base:`, pick its Go type by what
+the zero value means. If zero means "not set" (`timeout_minutes`), use a plain
+value and inherit when it is zero. If zero is a value an author must be able
+to choose (`max_cost_usd: 0` is unlimited, `readonly_repo: false`), use a
+pointer and inherit only when it is nil.
+
 ## `ForgeConfig` struct
 
 `ForgeConfig` is the shared field payload used by both legacy `forge:`

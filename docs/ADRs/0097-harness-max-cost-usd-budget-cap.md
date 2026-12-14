@@ -53,7 +53,7 @@ decision.
 
 ## Decision
 
-Add an optional `max_cost_usd` field to the harness schema: a hard budget
+Add an optional `max_cost_usd` field to the harness schema: a budget
 in USD for one run, checked between iterations against the aggregated
 `total_cost_usd` across `validation_loop` retries. The run loop refuses to
 start another iteration once the cap is reached; in-flight work is never

@@ -16,7 +16,7 @@ This document is normative. The Go implementation lives in
 max_cost_usd: 5.00
 ```
 
-Optional float. A hard budget in USD for one run, checked against the run's
+Optional float. A budget in USD for one run, checked against the run's
 aggregated `total_cost_usd` summed across `validation_loop` retries. The
 budget is enforced against the runtime's self-reported cost — see
 [Cost reporting](#cost-reporting).
