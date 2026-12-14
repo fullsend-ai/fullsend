@@ -182,6 +182,35 @@ func TestStallWatchdog_LateEventSuppressesWarning(t *testing.T) {
 	assert.Equal(t, 1, countLines(annotations.String(), "::warning::"))
 }
 
+// TestStallWatchdog_LateEventSuppressesTheKill: the kill-path twin of the
+// test above. An event that lands after the tick computed a full timeout of
+// silence, but before the kill, ends the episode: the run is not killed and
+// the watchdog keeps watching. Driven through fireIfStillSilent directly, on
+// a watchdog with no poll goroutine, for the same reason.
+func TestStallWatchdog_LateEventSuppressesTheKill(t *testing.T) {
+	kills := 0
+	w := &stallWatchdog{
+		timeout: time.Hour,
+		kill:    func() { kills++ },
+		start:   time.Now(),
+		stopped: make(chan struct{}),
+		killed:  make(chan struct{}),
+	}
+
+	// The tick read lastEvent == 0, then an event arrived before the kill.
+	time.Sleep(2 * time.Millisecond) // note() must store a value distinct from 0
+	w.note()
+	assert.False(t, w.fireIfStillSilent(0), "the watchdog must keep watching after a late event")
+	assert.Zero(t, kills, "an event arriving after the silence calculation must suppress the kill")
+	assert.NoError(t, w.stalledErr())
+
+	// The same call with the current lastEvent kills, proving the lastEvent
+	// guard is what suppressed it above.
+	assert.True(t, w.fireIfStillSilent(w.lastEvent.Load()))
+	assert.Equal(t, 1, kills)
+	assert.ErrorIs(t, w.stalledErr(), ErrStalled)
+}
+
 // TestParsePiStream_DiscardedLinesResetTheSilenceClock: pi lines with no
 // AgentEvent mapping — tool_execution_update streams continuously while a
 // tool runs — must still count as liveness, so an actively streaming tool is

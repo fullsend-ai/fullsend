@@ -228,17 +228,33 @@ func (w *stallWatchdog) watch() {
 			silence := time.Since(w.start) - time.Duration(last)
 			switch {
 			case silence >= w.timeout:
-				if w.state.CompareAndSwap(watchdogArmed, watchdogFired) {
-					w.kill()
-					close(w.killed)
+				if w.fireIfStillSilent(last) {
+					return
 				}
-				return
 			case silence >= w.timeout/2 && warnedFor != last:
 				warnedFor = last
 				w.warnIfStillSilent(last)
 			}
 		}
 	}
+}
+
+// fireIfStillSilent kills the run for the stall episode that began at last
+// and reports whether the watchdog is done. It is not done only when an event
+// arrived after the tick computed its silence: note() is not serialized with
+// the tick, so last can be stale, and a run that has just resumed must not be
+// killed for a silence that is already over. The next tick measures again.
+// An event can still land after this check, and that one does not stop the
+// kill: it arrives after a full timeout of silence, which is the condition.
+func (w *stallWatchdog) fireIfStillSilent(last int64) bool {
+	if w.lastEvent.Load() != last {
+		return false
+	}
+	if w.state.CompareAndSwap(watchdogArmed, watchdogFired) {
+		w.kill()
+		close(w.killed)
+	}
+	return true
 }
 
 // warnIfStillSilent emits the half-timeout warning for the stall episode that
