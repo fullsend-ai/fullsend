@@ -128,17 +128,20 @@ Jira the second implementation of ADR 0107's label grant.
    reject telling agents apart by labeler: all of them write through one Jira
    account, which the #6835 guard needs.
 5. **Jira-only backstop.** Because harness authors alone cannot be trusted to
-   get a trigger right at upgrade, the poller also limits how many dispatches
-   one issue can receive from admitted label additions in a rolling window.
-   The count comes from the issue's changelog, not from an issue property such
-   as `lastCheck`, which anyone with Edit Issues can rewrite. It applies to
-   Jira only and changes nothing on other forges. Past the limit, further
-   admitted label additions on that issue are dropped with a warning, and stay
-   on the issue, until the window passes. Ordinary human activity, such as a
-   comment, does not reset the count, because the author of that activity
-   need not be authorized to dispatch. Only the rolling window
-   restores the budget. The limit, window, and setting are decided in the
-   follow-up implementation.
+   get a trigger right at upgrade, the poller also limits how many admitted
+   bot label additions on one issue may dispatch in a rolling window. It
+   counts additions, not dispatches: each turn of a loop needs a new
+   addition, so capping additions bounds the loop, and dispatching the same
+   addition again after a held checkpoint is bounded by the checkpoint and the
+   per-cycle limits. The count comes from the issue's changelog, not from an
+   issue property such as `lastCheck`, which anyone with Edit Issues can
+   rewrite. It applies to Jira only and changes nothing on other forges. Past
+   the limit, further admitted bot label additions on that issue are dropped
+   with a warning, and stay on the issue, until the window passes. Ordinary
+   human activity, such as a comment, does not reset the count, because the
+   author of that activity need not be authorized to dispatch. Only the
+   rolling window restores the budget. The limit, window, and setting are
+   decided in the follow-up implementation.
 6. **Untrusted content.** Jira is at parity with GitHub. An agent that reads
    issue text and adds a triggering label gives that text's author an indirect
    way to trigger the next agent. The label authorizes only its exact
