@@ -610,7 +610,8 @@ type MintProbeResult struct {
 // CI, Driver, Failures) are shared by reference — this is safe because
 // the shared types are safe for concurrent use:
 //   - scm/github.Driver holds only a forge.Client (concurrent-safe).
-//   - ci/githubactions.Driver holds a forge.Client and an immutable Token.
+//   - ci/githubactions.Driver holds a forge.Client and an immutable Token
+//     and SuiteDeadline.
 //   - install.Driver is concurrent-safe by contract.
 //   - behaviourfail.Recorder is mutex-protected.
 //
