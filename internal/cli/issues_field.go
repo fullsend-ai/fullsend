@@ -82,6 +82,7 @@ type issuesFieldConfig struct {
 	trackerName string
 	project     string
 	number      int
+	fromURL     string
 	// fields are the raw --field values.
 	fields      []string
 	hidden      bool
@@ -161,7 +162,7 @@ also reported as not valid.
 Each --field is NAME or NAME:TYPE. Without a type the field's own type is
 used. The text after the last colon is taken as the type only when it is
 string, number, or date, so a name may itself contain colons.
-` + issuesFieldLongCommon,
+` + issuesFieldLongCommon + fromURLHelp(false),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesGetFields(cmd.Context(), &cfg)
 		},
@@ -206,7 +207,7 @@ sent. On GitHub, the owner of the --github-project project must also own
 the issue's repository or be listed in allowed_targets.orgs. A denied
 project, whether refused by allowed_targets or by the tracker with HTTP
 403, exits with status 12.
-` + issuesFieldLongCommon,
+` + issuesFieldLongCommon + fromURLHelp(false),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesSetFields(cmd.Context(), &cfg)
 		},
@@ -219,13 +220,13 @@ func addIssuesFieldFlags(cmd *cobra.Command, cfg *issuesFieldConfig, fieldUsage 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira, github, or gitlab (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", "Jira project key (default: tracker.jira.project, or the one project of the Jira sources on connections.jira), GitHub owner/repo (required), or GitLab full project path (required)")
 	cmd.Flags().StringVar(&cfg.githubProject, "github-project", "", "GitHub only: use the fields of this GitHub Project, as OWNER/NUMBER (e.g. acme/3), as visible fields instead of native issue fields")
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
 	// StringArray, not StringSlice: a value may contain commas.
 	cmd.Flags().StringArrayVar(&cfg.fields, "field", nil, fieldUsage)
 	cmd.Flags().BoolVar(&cfg.hidden, "hidden", false, "use fullsend's hidden field storage for every field instead of visible tracker fields")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
-	_ = cmd.MarkFlagRequired("number")
+	addFromURLFlag(cmd, &cfg.fromURL)
 	_ = cmd.MarkFlagRequired("field")
 }
 
@@ -286,6 +287,21 @@ type issueFieldTarget struct {
 // reaches the network.
 func prepareIssuesField(cfg *issuesFieldConfig, authorizeTarget bool, parse func() error) (issueFieldTarget, error) {
 	var t issueFieldTarget
+	command := "get-fields"
+	if authorizeTarget {
+		command = "set-fields"
+	}
+	// The GitHub client is built from the connection named after the
+	// tracker (see issuesFielder), so the URL is checked against its
+	// base_url.
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:       command,
+		fullsendDir:   cfg.fullsendDir,
+		reader:        cfg.testConfigReader,
+		useConnection: true,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return t, err
+	}
 	if cfg.number <= 0 {
 		return t, fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}

@@ -188,6 +188,7 @@ type issuesGetConfig struct {
 	trackerName string
 	project     string
 	number      int
+	fromURL     string
 	token       string
 	fullsendDir string
 	fields      []string
@@ -247,7 +248,7 @@ when the tracker's pagination cap stopped the listing), and
 
 When Jira refuses a read of the issue or its comments with HTTP 403, the
 command exits with status 12. Other failures, including a GitHub or
-GitLab 403, exit with status 1.`,
+GitLab 403, exit with status 1.` + fromURLHelp(true),
 		Example: `  # Read an issue's full context
   fullsend issues get --tracker github --project acme/widgets --number 42
 
@@ -261,19 +262,27 @@ GitLab 403, exit with status 1.`,
 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", projectFlagUsage)
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringSliceVar(&cfg.fields, "fields", nil, "comma-separated Jira custom field IDs to include under custom_fields (e.g. customfield_10875; Jira only)")
 	cmd.Flags().IntVar(&cfg.maxComments, "max-comments", 0, "keep only the newest N comments, oldest first (0: all comments)")
 	cmd.Flags().IntVar(&cfg.maxBodyChars, "max-body-chars", 0, "clip the issue body to N characters (0: no limit)")
 	cmd.Flags().IntVar(&cfg.maxCommentChars, "max-comment-chars", 0, "clip each comment body to N characters (0: no limit)")
-	_ = cmd.MarkFlagRequired("number")
+	addFromURLFlag(cmd, &cfg.fromURL)
 
 	return cmd
 }
 
 func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:           "get",
+		fullsendDir:       cfg.fullsendDir,
+		reader:            cfg.testConfigReader,
+		allowPullRequests: true,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return err
+	}
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}
@@ -685,6 +694,7 @@ type issuesPostCommentConfig struct {
 	trackerName  string
 	project      string
 	number       int
+	fromURL      string
 	marker       string
 	result       string
 	token        string
@@ -742,7 +752,7 @@ the command fails without posting anything; rerun it.
 pointing at the directory containing it. For Jira, --project defaults
 to tracker.jira.project.
 
-The --result flag accepts a file path or "-" for stdin.`,
+The --result flag accepts a file path or "-" for stdin.` + fromURLHelp(true),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesPostComment(cmd.Context(), &cfg)
 		},
@@ -750,7 +760,7 @@ The --result flag accepts a file path or "-" for stdin.`,
 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", projectFlagUsage)
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
 	cmd.Flags().StringVar(&cfg.marker, "marker", "", "marker identifying this agent's comments (required)")
 	cmd.Flags().StringVar(&cfg.result, "result", "-", "path to comment body file, or '-' for stdin")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
@@ -758,7 +768,7 @@ The --result flag accepts a file path or "-" for stdin.`,
 	cmd.Flags().BoolVar(&cfg.onlyIfExists, "only-if-exists", false, "post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)")
 	addLegacyHistoryFlag(cmd)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", "path to .fullsend config directory (sources defaults, including the tracker.jira connection settings, from its config.yaml when flags are omitted)")
-	_ = cmd.MarkFlagRequired("number")
+	addFromURLFlag(cmd, &cfg.fromURL)
 	_ = cmd.MarkFlagRequired("marker")
 
 	return cmd
@@ -770,6 +780,14 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 		printer = ui.New(os.Stdout)
 	}
 
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:           "post-comment",
+		fullsendDir:       cfg.fullsendDir,
+		reader:            cfg.testConfigReader,
+		allowPullRequests: true,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return err
+	}
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}

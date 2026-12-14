@@ -54,6 +54,7 @@ type issuesLabelConfig struct {
 	trackerName string
 	project     string
 	number      int
+	fromURL     string
 	label       string
 	token       string
 	fullsendDir string
@@ -130,7 +131,7 @@ issue's current location, which can differ from --project when the issue
 or its repository was moved, must be allowed too: the issue is read once,
 using the name built from --project, before any label change. For GitHub
 and GitLab an allowed new location is changed under its new name.
-Other failures exit with status 1.`,
+Other failures exit with status 1.` + fromURLHelp(false),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesLabel(cmd.Context(), &cfg, op)
 		},
@@ -138,12 +139,12 @@ Other failures exit with status 1.`,
 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", projectFlagUsage)
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
 	cmd.Flags().StringVar(&cfg.label, "label", "", "label name (required)")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
-	_ = cmd.MarkFlagRequired("number")
+	addFromURLFlag(cmd, &cfg.fromURL)
 	_ = cmd.MarkFlagRequired("label")
 	if op.verb == labelAdd.verb {
 		cmd.Flags().BoolVar(&cfg.onlyIfExists, "only-if-exists", false, "add the label only if the tracker already knows it; otherwise change nothing and exit with status 13")
@@ -162,6 +163,15 @@ func runIssuesLabel(ctx context.Context, cfg *issuesLabelConfig, op labelOp) err
 		printer = ui.New(os.Stdout)
 	}
 
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:       op.use,
+		fullsendDir:   cfg.fullsendDir,
+		reader:        cfg.testConfigReader,
+		useConnection: true,
+		connection:    cfg.connection,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return err
+	}
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}
