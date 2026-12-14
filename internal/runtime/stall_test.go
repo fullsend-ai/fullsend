@@ -378,10 +378,6 @@ func TestStreamingRuntimesArmTheWatchdog(t *testing.T) {
 	}
 }
 
-// TestStallKill_TerminatesTheAgentThenReleasesTheClient: cancelling the exec
-// only SIGKILLs the local openshell client, so the kill must sweep the
-// sandbox first — otherwise the agent keeps writing the workspace and
-// spending tokens until teardown, and indefinitely under --keep-sandbox.
 // TestStallWatchdog_StalledErrWaitsForTheSweep: the sweep's TERM ends the
 // agent and the stream reaches EOF while the KILL pass can still be running,
 // so a Run that returned ErrStalled at once would report before the sweep's
@@ -409,6 +405,10 @@ func TestStallWatchdog_StalledErrWaitsForTheSweep(t *testing.T) {
 		"ErrStalled must not be reported before the sweep has finished and said so")
 }
 
+// TestStallKill_TerminatesTheAgentThenReleasesTheClient: cancelling the exec
+// only SIGKILLs the local openshell client, so the kill must sweep the
+// sandbox first — otherwise the agent keeps writing the workspace and
+// spending tokens until teardown, and indefinitely under --keep-sandbox.
 func TestStallKill_TerminatesTheAgentThenReleasesTheClient(t *testing.T) {
 	t.Parallel()
 
@@ -549,9 +549,11 @@ func TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall(t *testing.T) {
 // and item.updated lines map to no AgentEvent, but they are well-formed
 // stream lines, so they must feed the watchdog — the same rule as pi and
 // Claude, that any stream activity is liveness. (These lines bracket or
-// annotate work rather than stream a command's output; a long codex command
-// stays live via unified-exec yields, not per-command lines — see
-// parseCodexStreamLines.)
+// annotate work rather than stream a command's output: codex writes nothing
+// between a command's item.started and item.completed, and its polls of a
+// running command are invisible, so a codex command is one silent stretch
+// and one longer than the stall timeout is killed. The runner's codex floor
+// keeps that timeout above one poll — see parseCodexStreamLines.)
 func TestParseCodexStream_ProgressLinesResetTheSilenceClock(t *testing.T) {
 	w := startStallWatchdogTo(io.Discard, time.Hour, ui.New(io.Discard), func() {})
 	require.NotNil(t, w)
