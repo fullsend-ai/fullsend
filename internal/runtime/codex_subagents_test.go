@@ -1093,8 +1093,9 @@ func TestCodexRun_SpawnWithoutAdmissionFailsTheRun(t *testing.T) {
 // is not killed before it has written the stream.
 func TestCodexRun_StallStillFoldsChildUsageAndChecksAdmissions(t *testing.T) {
 	t.Setenv("FULLSEND_TEST_CODEX_EXIT", "stall")
+	orig := codexChildrenRunParams.StallTimeout
 	codexChildrenRunParams.StallTimeout = 2 * time.Second
-	t.Cleanup(func() { codexChildrenRunParams.StallTimeout = 0 })
+	t.Cleanup(func() { codexChildrenRunParams.StallTimeout = orig })
 
 	for admitted, unadmitted := range map[int]bool{4: false, 2: true} {
 		t.Run(fmt.Sprintf("admitted=%d", admitted), func(t *testing.T) {
