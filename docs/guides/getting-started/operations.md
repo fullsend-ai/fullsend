@@ -347,6 +347,7 @@ For organizations that separate GCP and GitHub responsibilities across teams, fu
 | Platform Admin | `fullsend repos uninstall <repos...>` | Tear down fullsend from repos and remove from manifest |
 | Fleet Admin | `fullsend repos status` | Compare manifest against actual per-repo state: detect missing or drifted components, ref drift, scaffold content drift, declared configuration-preset drift, an existing `.fullsend/config.base.yaml` with no resolved preset, managed `.fullsend/config.yaml` drift and markerless-overlay adoption (both layers are checked before first install too), `vendored-assets` drift (stale assets from an earlier vendored install, see [Turning vendoring off](../../cli/repos.md#turning-vendoring-off)), GitLab `protected-ref-pipeline` drift, and GitLab `gitlab-webhook` drift (webhook fast-path readiness) |
 | Fleet Admin | `fullsend repos set <path> <value>` | Set or remove (`--unset <path>`) any field in the manifest: defaults, forge sections, repository entries, and nested `config` fields. Replaces the removed `repos set-default` |
+| Fleet Admin | `fullsend repos migrate-tracker` | Preview, or with `--write` apply, the move of legacy `tracker` settings in the manifest to `connections` and `entity_sources` (see [`repos migrate-tracker`](../../cli/repos.md#repos-migrate-tracker)) |
 
 | Developer | `fullsend agent new <name>` | Generate a complete custom agent and register it |
 | Developer | `fullsend agent add <url-or-path>` | Register an agent in config (URL auto-pinned to commit SHA) |

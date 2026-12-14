@@ -39,6 +39,7 @@ managing fullsend across many repositories and organizations.`,
 	cmd.AddCommand(newReposUninstallCmd())
 	cmd.AddCommand(newReposStatusCmd())
 	cmd.AddCommand(newReposSetCmd())
+	cmd.AddCommand(newReposMigrateTrackerCmd())
 	return cmd
 }
 
