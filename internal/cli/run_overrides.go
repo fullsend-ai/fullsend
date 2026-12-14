@@ -166,7 +166,10 @@ const subagentLivenessTick = 30 * time.Second
 // liveness tick a parent waiting on a healthy child would be killed as
 // stalled between ticks; two ticks give the margin (first-tick delay + the
 // gap to the next). 0 (explicitly disabled) is left untouched.
-const minStallTimeout = 2 * subagentLivenessTick
+//
+// It is a var only so that the test that drives a stalled run through
+// runAgent can lower it and not wait a minute; nothing else assigns it.
+var minStallTimeout = 2 * subagentLivenessTick
 
 // codexPollSilence mirrors codex's DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
 // (codex-rs/core/src/unified_exec/mod.rs, 300000 at rust-v0.170.0): an empty
