@@ -78,18 +78,31 @@ weakens the cap. Per-runtime coverage, per
 | Claude Code | Only in a final result event | A crashed or killed iteration contributes $0 despite spending tokens |
 | pi | Summed from provider-priced usage | An entry for an unpriced provider/model reports $0 |
 | codex | None — codex sends no cost | The cap never trips; it is inert on this runtime |
+| opencode | Summed from the `step_finish` events of the stream | A step that does not finish contributes $0 |
 
 `fullsend run` emits a warning when a cap is set and a completed iteration
-reports no cost, so an inert cap is at least visible in the run log.
+reports no cost, so an inert cap is at least visible in the run log. A
+reported cost that is negative or not a finite number counts as unreported:
+it adds $0 to the aggregate, and the run log says so.
+
+Claude Code's `total_cost_usd` is a client-side estimate, computed from a
+price table bundled with the installed version
+([Track cost and usage](https://code.claude.com/docs/en/agent-sdk/cost-tracking)).
+It can differ from the billed amount when prices change or when that version
+does not recognize the model, which can happen for a model served through an
+inference gateway (`gateway/<model>`). The cap is checked against the
+estimate.
 
 The trust runs in both directions. fullsend does not cross-check the reported
 total, so an over-reporting runtime trips the cap before real spend reaches it
 and suppresses retries the budget would have allowed; nothing in the run log
-distinguishes that from a genuine overrun. One such report is open upstream:
+distinguishes that from a genuine overrun. One such report exists upstream:
 [anthropics/claude-code#53371](https://github.com/anthropics/claude-code/issues/53371)
-(`total_cost_usd` about 10x too high) was closed as a duplicate of an
-unrelated, unfixed issue, so it has no confirmed fix. Whether the Claude Code
-version pinned in the sandbox image is affected has not been verified.
+(`total_cost_usd` about 10x too high) was closed automatically as a duplicate
+of [#51198](https://github.com/anthropics/claude-code/issues/51198), an Admin
+`cost_report` API issue that was itself closed as not planned, so the report
+has no upstream resolution. Whether the Claude Code version pinned in the
+sandbox image is affected has not been verified.
 
 ## The `over_budget` marker
 
@@ -108,11 +121,22 @@ validation state: the post-loop validation sweep may still pass an earlier
 completed iteration of a run marked `over_budget`. Read it as "do not blame
 the model for stopping here", never as a success or failure signal.
 
+`duration_seconds`, which the same change added to `metrics.json`, is an
+observability field described in the
+[run reference](../../../cli/run.md#metricsjson-fields). It is not part of
+this contract.
+
 ## Version skew
 
-An older CLI ignores `max_cost_usd` (unknown fields are not rejected) and
-runs uncapped — prior behavior. An older consumer of `metrics.json` never
-sees `over_budget` (it is omitted when false) and is unaffected.
+An older CLI ignores `max_cost_usd` in a harness file (unknown fields are not
+rejected there) and runs uncapped — prior behavior. The `harness:` block of an
+`agents:` entry in `config.yaml`
+([ADR 0162](../../../ADRs/0162-agent-entries-may-carry-harness-overrides.md))
+is different: it rejects unknown fields, so an older CLI fails to load a
+config that sets `max_cost_usd` there. Set the cap in that block only once
+every repo that reads the config runs a CLI that has the field. An older
+consumer of `metrics.json` never sees `over_budget` (it is omitted when
+false) and is unaffected.
 
 ## Versioning
 

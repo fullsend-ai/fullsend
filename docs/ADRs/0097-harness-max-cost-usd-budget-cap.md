@@ -67,6 +67,12 @@ when it moves the comparison operator at the cap boundary (`>=` to `>`),
 weakens the `over_budget` if-and-only-if semantics, or redefines the meaning
 of an explicit `0`; clarifications and additive reserved keys stay in v1.
 
+## Forge scope
+
+Forge-neutral. The cap is a harness field that `fullsend run` enforces in its
+retry loop, the same way on GitHub, GitLab and Forgejo. It is top-level only:
+a `forge.<platform>` block cannot set or change it.
+
 ## Consequences
 
 - A repo can stop a retrying harness once its reported spend reaches a
