@@ -156,6 +156,36 @@ func TestResolveForge_PreflightCheckNotSettableFromForgeConfig(t *testing.T) {
 	})
 }
 
+// max_cost_usd is top-level only (docs/normative/harness-budget/v1). A value
+// under forge.<platform> is not a field of that block: the load drops it, so
+// it can neither set nor replace the cap. If ForgeConfig gains the field,
+// this test should fail and force a decision about the contract.
+func TestResolveForge_MaxCostUSDNotSettableFromForgeConfig(t *testing.T) {
+	load := func(t *testing.T, topLevel string) *Harness {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "test.yaml")
+		content := "agent: agents/test.md\nrole: test\n" + topLevel +
+			"forge:\n  github:\n    policy: policies/gh.yaml\n    max_cost_usd: 5\n"
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+		h, err := Load(path)
+		require.NoError(t, err)
+		require.NoError(t, h.ResolveForge("github"))
+		// The forge block did merge; it has nothing to say about the cap.
+		require.Equal(t, "policies/gh.yaml", h.Policy)
+		return h
+	}
+
+	t.Run("top-level unset: the forge block cannot set the cap", func(t *testing.T) {
+		assert.Nil(t, load(t, "").MaxCostUSD)
+	})
+
+	t.Run("top-level set: the forge block cannot replace the cap", func(t *testing.T) {
+		h := load(t, "max_cost_usd: 2.5\n")
+		require.NotNil(t, h.MaxCostUSD)
+		assert.InDelta(t, 2.5, *h.MaxCostUSD, 0.0001)
+	})
+}
+
 func TestResolveForge_SkillsConcat(t *testing.T) {
 	h := &Harness{
 		Agent:  "agents/test.md",

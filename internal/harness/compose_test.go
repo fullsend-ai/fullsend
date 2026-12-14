@@ -308,6 +308,27 @@ max_cost_usd: 0
 	assert.Zero(t, *h.MaxCostUSD)
 }
 
+// A negative cap is rejected on the composed load path too, when it arrives
+// through the base and the child leaves the field out.
+func TestLoadWithBase_LocalBase_MaxCostUSDNegativeBaseRejected(t *testing.T) {
+	dir := t.TempDir()
+
+	writeTestHarness(t, dir, "base.yaml", `
+agent: agents/base.md
+role: test
+max_cost_usd: -1
+`)
+
+	path := writeTestHarness(t, dir, "child.yaml", `
+base: base.yaml
+agent: agents/child.md
+role: test
+`)
+
+	_, _, err := LoadWithBase(context.Background(), path, ComposeOpts{})
+	require.ErrorContains(t, err, "max_cost_usd must be non-negative")
+}
+
 func TestLoadWithBase_LocalBase_SkillsConcat(t *testing.T) {
 	dir := t.TempDir()
 
